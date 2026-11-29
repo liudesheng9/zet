@@ -97,32 +97,70 @@ export function otherSide(trees, head) {
 }
 
 /**
- * The keys of judged pairs, in both directions (an A-B verdict also answers B-A): by address, and by the two Cards'
- * statement fingerprints when the record has them, so a move that renames the Cards (a Literature organize) does not
- * make the judge answer the same two statements again.
+ * The keys of judged pairs, in both directions (an A-B verdict also answers B-A): by statement key when the
+ * record has it (so a move that renames Cards or rewrites Links does not re-judge, while editing a Card's
+ * statement at a reused address DOES reopen judgment instead of being masked by bare `from>to`), else by
+ * statement fingerprint, else by bare address for legacy records written before fingerprints existed.
  */
 export function judgedKeys(records) {
   const keys = new Set()
   for (const r of records) {
-    keys.add(`${r.from}>${r.to}`); keys.add(`${r.to}>${r.from}`)
-    if (r.from_fp && r.to_fp) { keys.add(`#${r.from_fp}>${r.to_fp}`); keys.add(`#${r.to_fp}>${r.from_fp}`) }
-    if (r.from_sk && r.to_sk) { keys.add(`$${r.from_sk}>${r.to_sk}`); keys.add(`$${r.to_sk}>${r.from_sk}`) }
+    if (r.from_sk && r.to_sk) {
+      keys.add(`$${r.from_sk}>${r.to_sk}`); keys.add(`$${r.to_sk}>${r.from_sk}`)
+    } else if (r.from_fp && r.to_fp) {
+      keys.add(`#${r.from_fp}>${r.to_fp}`); keys.add(`#${r.to_fp}>${r.from_fp}`)
+    } else {
+      keys.add(`${r.from}>${r.to}`); keys.add(`${r.to}>${r.from}`)
+    }
   }
   return keys
 }
 
 /**
  * The statement key of one body: the statement with every Link kept in place but without its address, a Term link
- * read as its label, the reverse-link block and the source lines dropped. The zt statement fingerprint keeps ordinary
- * Links as written, so a move that rewrites the Links inside a statement changes it (deming2015growing, 2026-11-21);
- * this key does not change, and a changed formula, value or word still does.
+ * read as its label, the reverse-link block, the generated `**对应**` correspondence block, and the source lines
+ * dropped. Excluding `**对应**` ensures that writing a correspondence link to card C never invalidates previously
+ * judged negative pairs (A, B) whose substantive estimate did not change (Astra #17).
  */
 export function statementKey(body) {
-  const text = String(body || '').replace(/\r\n?/g, '\n').split('<!-- zt:reverse-links -->')[0]
+  const rawLines = String(body || '').replace(/\r\n?/g, '\n').split('<!-- zt:reverse-links -->')[0].split('\n')
+  const kept = []
+  let inCorr = false
+  for (const l of rawLines) {
+    if (l.trim().replace(/[：:]$/, '') === '**对应**') { inCorr = true; continue }
+    if (inCorr) {
+      if (/^\s*\*\*[^*]+\*\*\s*[：:]?\s*$/.test(l) || /^\s*(来源|出处|Source)\s*[：:]/.test(l)) inCorr = false
+      else continue
+    }
+    if (/^\s*(来源|出处|Source)\s*[：:]/.test(l)) continue
+    kept.push(l)
+  }
+  const text = kept.join('\n')
     .replace(/\[\[([^\]@]*)@[^\]]*\]\]/g, '$1')
     .replace(/\[\[[^\]]*\]\]/g, '[[]]')
-    .split('\n').filter((l) => !/^\s*(来源|出处|Source)\s*[：:]/.test(l)).join('\n').trim()
+    .trim()
   return crypto.createHash('sha256').update(text).digest('hex')
+}
+
+/**
+ * Extracts explicit `zt-term-sync` equivalent Term addresses from a Term Card's `等义术语：` line
+ * (matching `tools/zt-digest/src/term_sync.rs::LINK_LABEL`). Ordinary cross-book citations elsewhere in
+ * the body are ignored so `synced_terms / total_terms` and candidate widening stay accurate (Astra #18).
+ */
+export function termSyncEquivs(body) {
+  const lines = String(body || '').replace(/\r\n?/g, '\n').split('\n')
+  const line = lines.find((l) => l.trim().startsWith('等义术语：') || l.trim().startsWith('等义术语:'))
+  if (!line) return []
+  return linkTargets(line)
+}
+
+/** Deterministic survey content digest so stale answer files from earlier surveys cannot be misapplied (Astra #15). */
+export function surveyId(head, pairs) {
+  const canon = JSON.stringify({
+    head,
+    pairs: pairs.map((p) => [p.id, p.from, p.to, p.from_sk || '', p.to_sk || '']),
+  })
+  return crypto.createHash('sha256').update(canon).digest('hex').slice(0, 16)
 }
 
 /** The pairs no earlier judgment answered, by address or by statements, numbered again. */
@@ -147,15 +185,34 @@ function readJudged(file = judgedFile()) {
 }
 
 /**
+ * Counts how many inspected Term Cards have at least one cross-book equivalent Link from `zt-term-sync`.
+ * Used by survey() to report `synced_terms / total_terms` (S6 visibility without coupling term-sync).
+ */
+export function termSyncStats(equivalents) {
+  let total_terms = 0
+  let synced_terms = 0
+  for (const [term, targets] of equivalents.entries()) {
+    total_terms++
+    const book = String(term).split('/')[0]
+    if ((targets || []).some((addr) => String(addr).split('/')[0] !== book)) synced_terms++
+  }
+  return { total_terms, synced_terms }
+}
+
+/**
  * The candidate pairs, not already linked either way. `ours`: [{address, body, terms, specific}] (estimateTerms),
  * `theirs`: [{address, body, kind, own, head}]: `own` the Terms of their Card's text, `head` its model head's Terms
  * (empty for a Finding Card). A specific estimate pairs with a Card whose own text shares one of its Terms; an
- * estimate without Terms of its own pairs with a Card that shares a head Term in its text or its head.
+ * estimate without Terms of its own pairs with a Card in another book that shares a head Term in its text or its
+ * head (within-book head-term-only fallback pairs are suppressed to avoid N×M book-wide topic noise, O4).
  */
 export function pairsFor(ours, theirs) {
   const pairs = []
   for (const t of theirs) {
+    const tBook = String(t.address || '').split('/')[0]
     for (const o of ours) {
+      const sameBook = String(o.address || '').split('/')[0] === tBook
+      if (sameBook && !o.specific) continue
       const own = t.frame ? new Set([...t.own].filter((x) => !t.frame.has(x))) : t.own
       const pool = o.specific ? own : new Set([...own, ...t.head])
       const shared = [...pool].filter((x) => o.terms.has(x))
@@ -227,41 +284,73 @@ async function survey(head, out) {
   const ourAddresses = order.filter((o) => ['estimate', 'parameter'].includes(o.role) && o.line !== 'shared').map((o) => o.address)
   const ours = cards(ourAddresses)
   // Term equivalences: each Term of our estimand and its zt-term-sync Links to Term Cards.
+  // Batch get_card reads (40 per process) instead of spawning one zt-digest process per Term Card.
   const equivalents = new Map()
-  const termCard = (at) => reads([{ tool: 'get_card', arguments: { at } }])[0]
+  const rawHeadTerms = headTerms(m.head)
+  const ourFrame = frameTerms(ours.map((c) => termTargets(`${c.title}\n${c.body}`)))
+  const allTermAddrs = [...new Set([
+    ...rawHeadTerms,
+    ...ours.flatMap((c) => termTargets(`${c.title}\n${c.body}`).filter((t) => !ourFrame.has(t))),
+  ])]
+  const termByAddr = new Map()
+  for (let i = 0; i < allTermAddrs.length; i += 40) {
+    const chunk = allTermAddrs.slice(i, i + 40)
+    const got = reads(chunk.map((at) => ({ tool: 'get_card', arguments: { at } })))
+    for (const c of got) if (c && c.address) termByAddr.set(c.address, c)
+  }
   const equiv = (t) => {
     if (!equivalents.has(t)) {
-      const c = termCard(t)
-      equivalents.set(t, c ? (c.outbound || []).filter((l) => l.kind !== 'term' && !l.broken).map((l) => l.address) : [])
+      const c = termByAddr.get(t)
+      if (!c) {
+        equivalents.set(t, [])
+      } else if (typeof c.body === 'string') {
+        const broken = new Set((c.outbound || []).filter((l) => l.broken).map((l) => l.address))
+        equivalents.set(t, termSyncEquivs(c.body).filter((addr) => !broken.has(addr)))
+      } else {
+        equivalents.set(t, (c.outbound || []).filter((l) => l.kind !== 'term' && !l.broken).map((l) => l.address))
+      }
     }
     return equivalents.get(t)
   }
   const widened = (terms) => widen(terms, new Map(terms.map((t) => [t, equiv(t)])))
-  const estimandTerms = widened(headTerms(m.head))
-  const ourFrame = frameTerms(ours.map((c) => termTargets(`${c.title}\n${c.body}`)))
+  const estimandTerms = widened(rawHeadTerms)
   const oursTerms = ours.map((c) => ({ ...c, ...estimateTerms('', estimandTerms, widened(termTargets(`${c.title}\n${c.body}`).filter((t) => !ourFrame.has(t))), ourFrame) }))
   // Their side: the estimates of every other empirical model (with their head's Terms), and the Finding Cards of
-  // other books.
+  // other books. Batch get_model (20 per process) and get_cards across all models to avoid N*2 process starts.
   const literature = reads([{ tool: 'list_trees', arguments: {} }])[0].trees.filter((t) => t.kind === 'literature')
   const side = otherSide(reads(literature.map((t) => ({ tool: 'get_tree', arguments: { tree: t.tree } }))), head)
   const theirs = []
   const ownTerms = (c) => new Set(termTargets(`${c.title}\n${c.body}`))
-  for (const h of side.heads) {
-    const other = model(h)
-    const theirHead = new Set(headTerms(other.head))
-    const addresses = (other.build.order || []).filter((o) => ['estimate', 'parameter'].includes(o.role) && o.line !== 'shared').map((o) => o.address)
-    const theirCards = cards(addresses)
+  const otherModels = []
+  for (let i = 0; i < side.heads.length; i += 20) {
+    const chunk = side.heads.slice(i, i + 20)
+    otherModels.push(...reads(chunk.map((at) => ({ tool: 'get_model', arguments: { at } }))))
+  }
+  const modelSpecs = otherModels.map((other) => ({
+    theirHead: new Set(headTerms(other.head)),
+    addresses: (other.build.order || []).filter((o) => ['estimate', 'parameter'].includes(o.role) && o.line !== 'shared').map((o) => o.address),
+  }))
+  const allTheirEstimateAddrs = [...new Set(modelSpecs.flatMap((s) => s.addresses))]
+  const theirCardByAddr = new Map(cards(allTheirEstimateAddrs).map((c) => [c.address, c]))
+  for (const { theirHead, addresses } of modelSpecs) {
+    const theirCards = addresses.map((a) => theirCardByAddr.get(a)).filter(Boolean)
     const frame = frameTerms(theirCards.map((c) => [...ownTerms(c)]))
     for (const c of theirCards) theirs.push({ ...c, kind: 'estimate', own: ownTerms(c), frame, head: theirHead })
   }
   for (const c of cards(side.findings)) theirs.push({ ...c, kind: 'finding', own: ownTerms(c), head: new Set() })
   // A pair judged before (by this model's survey or the other model's) is not judged again.
   const pairs = unjudged(pairsFor(oursTerms, theirs), judgedKeys(readJudged()))
+  const { total_terms, synced_terms } = termSyncStats(equivalents)
+  const sid = surveyId(head, pairs)
   const text = (at) => { const c = [...ours, ...theirs].find((x) => x.address === at); return `${c.title}\n\n${c.body}` }
   fs.mkdirSync(out, { recursive: true })
-  fs.writeFileSync(path.join(out, 'pairs.json'), JSON.stringify({ head, estimand_terms: [...estimandTerms], pairs }, null, 2))
+  // Remove stale answer/audit/applied files from an earlier survey so reused p1..pN IDs or old apply results can never be misread.
+  for (const f of fs.readdirSync(out)) {
+    if (/^(?:answers(?:-\d+)?\.jsonl|audit_same_true\.json|applied\.json)$/.test(f)) fs.rmSync(path.join(out, f))
+  }
+  fs.writeFileSync(path.join(out, 'pairs.json'), JSON.stringify({ head, survey_id: sid, estimand_terms: [...estimandTerms], synced_terms, total_terms, pairs }, null, 2))
   const files = writeMessages(out, head, messages(pairs, text))
-  return { head, ours: ours.length, theirs: theirs.length, pairs: pairs.length, messages: files }
+  return { head, survey_id: sid, ours: ours.length, theirs: theirs.length, pairs: pairs.length, synced_terms, total_terms, messages: files }
 }
 
 /** Writes the judge's message files, after removing the ones an earlier survey left in `out`. */
@@ -286,31 +375,46 @@ async function apply(head, out, answersFile) {
   const { pairs } = JSON.parse(fs.readFileSync(path.join(out, 'pairs.json'), 'utf8'))
   const answers = fs.readFileSync(answersFile, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
   const links = linksFromAnswers(pairs, answers)
-  // Every answered pair goes into the box's judged record, whatever its verdict.
-  const byId = new Map(pairs.map((p) => [p.id, p]))
-  const judged = answers.filter((a) => byId.has(a.pair)).map((a) => ({ from: byId.get(a.pair).from, to: byId.get(a.pair).to, from_fp: byId.get(a.pair).from_fp, to_fp: byId.get(a.pair).to_fp, from_sk: byId.get(a.pair).from_sk, to_sk: byId.get(a.pair).to_sk, same: a.same, kind: a.kind, verdict: a.verdict, head, at: new Date().toISOString() }))
-  if (judged.length) {
-    fs.mkdirSync(path.dirname(judgedFile()), { recursive: true })
-    fs.appendFileSync(judgedFile(), judged.map((j) => `${JSON.stringify(j)}\n`).join(''))
-  }
   const calls = []
   const bodies = new Map()
   const body = (at) => {
     if (!bodies.has(at)) bodies.set(at, reads([{ tool: 'get_card', arguments: { at } }])[0])
     return bodies.get(at)
   }
+  const plannedTargets = new Map()
   for (const l of links) {
+    const targets = []
     for (const [at, target, line] of [[l.from, l.to, l.line], ...(l.back ? [[l.to, l.from, l.back]] : [])]) {
       const card = body(at)
       // A human Card is never a carrier.
       if (!card || card.workspace !== 'agent') continue
+      targets.push(at)
       const next = withCorrespondence(card.body, target, line)
       if (next) { card.body = next; calls.push({ tool: 'edit_card', arguments: { at, body: next } }) }
     }
+    plannedTargets.set(l.pair, targets)
   }
   const merged = new Map()
   for (const c of calls) merged.set(c.arguments.at, c)
+  // Write links FIRST before persisting positive judgments so a failed/interrupted write never silently
+  // suppresses the pair on the next survey (Astra #16).
   const result = merged.size ? writes([...merged.values()]) : { ok: 0, errors: [] }
+  const failedAt = new Set((result.errors || []).map((e) => e?.at || e?.arguments?.at || '').filter(Boolean))
+  const writeFailedAll = (result.errors || []).length > 0 && failedAt.size === 0
+  const byId = new Map(pairs.map((p) => [p.id, p]))
+  const judged = answers
+    .filter((a) => byId.has(a.pair))
+    .filter((a) => {
+      if (a.same !== true) return true
+      if (writeFailedAll) return false
+      const targets = plannedTargets.get(a.pair) || []
+      return targets.every((at) => !failedAt.has(at))
+    })
+    .map((a) => ({ from: byId.get(a.pair).from, to: byId.get(a.pair).to, from_fp: byId.get(a.pair).from_fp, to_fp: byId.get(a.pair).to_fp, from_sk: byId.get(a.pair).from_sk, to_sk: byId.get(a.pair).to_sk, same: a.same, kind: a.kind, verdict: a.verdict, head, at: new Date().toISOString() }))
+  if (judged.length) {
+    fs.mkdirSync(path.dirname(judgedFile()), { recursive: true })
+    fs.appendFileSync(judgedFile(), judged.map((j) => `${JSON.stringify(j)}\n`).join(''))
+  }
   fs.writeFileSync(path.join(out, 'applied.json'), JSON.stringify({ head, links, written: [...merged.keys()], errors: result.errors }, null, 2))
   return { head, links: links.length, written: merged.size, errors: result.errors.length }
 }
@@ -319,16 +423,23 @@ async function check(head, out) {
   const { reads } = await box()
   const applied = readApplied(out)
   const broken = []
+  const missing = []
   for (const l of applied.links) {
-    for (const at of [l.from, l.to]) {
-      const card = reads([{ tool: 'get_card', arguments: { at } }])[0]
-      if (!card) broken.push(at)
+    const fromCard = reads([{ tool: 'get_card', arguments: { at: l.from } }])[0]
+    const toCard = reads([{ tool: 'get_card', arguments: { at: l.to } }])[0]
+    if (!fromCard) broken.push(l.from)
+    if (!toCard) broken.push(l.to)
+    if (fromCard && fromCard.workspace === 'agent' && !linkTargets(section(fromCard.body, '对应')).includes(l.to)) {
+      missing.push(`${l.from}->${l.to}`)
+    }
+    if (l.back && toCard && toCard.workspace === 'agent' && !linkTargets(section(toCard.body, '对应')).includes(l.from)) {
+      missing.push(`${l.to}->${l.from}`)
     }
   }
   const again = await survey(head, path.join(out, 'second'))
   const judged = new Set(applied.links.map((l) => `${l.from}>${l.to}`))
   const fresh = JSON.parse(fs.readFileSync(path.join(out, 'second', 'pairs.json'), 'utf8')).pairs.filter((p) => judged.has(`${p.from}>${p.to}`))
-  return { head, broken: broken.length, proposed_again: fresh.length, ok: !broken.length && !fresh.length }
+  return { head, broken: broken.length, missing_links: missing.length, proposed_again: fresh.length, ok: !broken.length && !missing.length && !fresh.length }
 }
 
 async function main() {

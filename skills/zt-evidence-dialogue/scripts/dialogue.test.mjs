@@ -1,7 +1,7 @@
 // node --test dialogue.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { termTargets, linkTargets, section, headTerms, estimateTerms, otherSide, judgedKeys, unjudged, judgedFile, statementKey, widen, pairsFor, messages, withCorrespondence, linksFromAnswers } from './dialogue.mjs'
+import { termTargets, linkTargets, section, headTerms, estimateTerms, otherSide, judgedKeys, unjudged, judgedFile, statementKey, termSyncEquivs, surveyId, widen, pairsFor, messages, withCorrespondence, linksFromAnswers, termSyncStats } from './dialogue.mjs'
 
 test('Term links and plain Links are read apart', () => {
   const text = '社交技能[[社交技能@A/1|c|3]]与企业规模[[企业规模@A/1|c|9]]，见 [[A/5|c]]。'
@@ -58,15 +58,16 @@ test('an estimate pairs on the Term of what it measures, not on the book-wide Te
   assert.deepEqual([openness.specific, [...openness.terms]], [true, ['E/23|y']])
   assert.deepEqual([general.specific, [...general.terms]], [false, ['E/23|a']])
   const theirs = [
-    // their estimate names 增值税 only through its head, and openness in its own text
+    // their estimate in the same book names 增值税 only through its head, and openness in its own text
     { address: 'E/4|d|a|a|7|a', body: '', kind: 'estimate', own: new Set(['E/23|y']), head: new Set(['E/23|a']) },
     { address: 'E/4|d|a|a|6|a', body: '', kind: 'estimate', own: new Set(['E/23|w']), head: new Set(['E/23|a']) },
+    // another book's estimate sharing the head Term via term-sync still pairs with general
+    { address: 'F/2|a|a|3|a', body: '', kind: 'estimate', own: new Set(['F/1|z']), head: new Set(['E/23|a']) },
   ]
   const pairs = pairsFor([openness, general], theirs)
   assert.deepEqual(pairs.map((p) => [p.from, p.to, p.shared]), [
     ['E/5|a|a|5|a', 'E/4|d|a|a|7|a', ['E/23|y']],
-    ['E/5|a|a|4|b', 'E/4|d|a|a|7|a', ['E/23|a']],
-    ['E/5|a|a|4|b', 'E/4|d|a|a|6|a', ['E/23|a']],
+    ['E/5|a|a|4|b', 'F/2|a|a|3|a', ['E/23|a']],
   ])
 })
 
@@ -215,4 +216,53 @@ test('a Term most estimates of one model link (标准误, 设定) is the model\'
     { address: 'D/8|a|a|4|b', body: '', kind: 'estimate', own: new Set([se, hacienda]), frame: new Set([se]), head: new Set(['D/1|a|bj']) },
   ]
   assert.deepEqual(pairsFor(ours, theirs).map((p) => [p.from, p.to, p.shared]), [['D/6|b|a|4|b', 'D/8|a|a|4|b', [hacienda]]])
+})
+
+test('editing a card statement at a reused address reopens judgment instead of being masked by bare address key', () => {
+  const before = '估计：$\\beta=0.04$。\n\n来源：[[D]] 表 2'
+  const edited = '估计：$\\beta=0.19$。\n\n来源：[[D]] 表 2'
+  const record = judgedKeys([
+    { from: 'D/9|a|a|3', to: 'E/5|b', from_fp: 'f-old', to_fp: 't1', from_sk: statementKey(before), to_sk: 'k2' },
+    { from: 'D/9|a|a|4', to: 'E/5|c', from_fp: 'f2-old', to_fp: 't2' },
+  ])
+  const pairs = [
+    // Same address, edited statement -> must NOT be suppressed
+    { id: 'p1', from: 'D/9|a|a|3', to: 'E/5|b', from_fp: 'f-new', to_fp: 't1', from_sk: statementKey(edited), to_sk: 'k2' },
+    // Same address, unchanged statement -> still suppressed
+    { id: 'p2', from: 'D/9|a|a|3', to: 'E/5|b', from_fp: 'f-old', to_fp: 't1', from_sk: statementKey(before), to_sk: 'k2' },
+    // Fingerprint-only record with edited fingerprint at same address -> must NOT be suppressed
+    { id: 'p3', from: 'D/9|a|a|4', to: 'E/5|c', from_fp: 'f2-new', to_fp: 't2', from_sk: 'k3', to_sk: 'k4' },
+  ]
+  assert.deepEqual(unjudged(pairs, record).map((p) => [p.id, p.from, p.to]), [
+    ['p1', 'D/9|a|a|3', 'E/5|b'],
+    ['p2', 'D/9|a|a|4', 'E/5|c'],
+  ])
+})
+
+test('termSyncStats counts total inspected terms and cross-book synced terms', () => {
+  const eq = new Map([
+    ['E/1|a', ['F/2|b']],           // cross-book synced
+    ['E/1|b', ['E/1|c']],           // same-book link only, not cross-book synced
+    ['E/1|d', []],                  // unsynced
+    ['E/1|e', ['E/1|f', 'G/9|a']],  // has at least one cross-book link -> synced
+  ])
+  assert.deepEqual(termSyncStats(eq), { total_terms: 4, synced_terms: 2 })
+})
+
+test('statementKey ignores generated **对应** section so writing a correspondence link to C does not invalidate A-B', () => {
+  const base = '估计：$\\beta=0.04$。\n\n**依据**\n依赖 [[D/1]]。\n\n来源：[[D]] 表 2'
+  const withCorr = withCorrespondence(base, 'C/9|a', '印证 [[C/9|a]]：方向一致。')
+  assert.equal(statementKey(base), statementKey(withCorr))
+  assert.notEqual(statementKey(base), statementKey(base.replace('0.04', '0.09')))
+})
+
+test('termSyncEquivs reads only explicit 等义术语 links and ignores ordinary cross-book citations', () => {
+  const body = '## 释义\n该术语定义参见 [[OtherBook/1|a]]。\n\n等义术语：[[F/2|b]]、[[G/3|c]]\n\n来源：[[E]] §1'
+  assert.deepEqual(termSyncEquivs(body), ['F/2|b', 'G/3|c'])
+  const unsynced = '## 释义\n参见 [[OtherBook/1|a]]。\n\n来源：[[E]] §1'
+  assert.deepEqual(termSyncEquivs(unsynced), [])
+  assert.notEqual(
+    surveyId('K/5|a', [{ id: 'p1', from: 'K/5|a|1', to: 'M/1|a', from_sk: 's1', to_sk: 't1' }]),
+    surveyId('K/5|a', [{ id: 'p1', from: 'K/5|a|1', to: 'N/2|b', from_sk: 's1', to_sk: 't2' }]),
+  )
 })
