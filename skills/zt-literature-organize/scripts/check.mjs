@@ -27,7 +27,7 @@ export function unitChanges(old, list) {
   return faults
 }
 
-if (process.argv[1].endsWith('check.mjs')) {
+if (import.meta.main) {
   const [key, snapshot] = process.argv.slice(2)
   const list = tree(key)
   const kids = children(list)

@@ -109,7 +109,7 @@ async function keep(name, dest, minutes) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/(?=[A-Za-z]:)/, ''))) {
+if (import.meta.main) {
   const [command, first, second, third] = process.argv.slice(2)
   if (command === 'report' && first) report(first)
   else if (command === 'keep' && first && second) await keep(first, second, Number(third || 60))

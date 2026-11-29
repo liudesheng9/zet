@@ -9,8 +9,6 @@
 //   final        Stage 4+ (zt-model-import / acceptance): blocks on everything; requires strict `self_sufficient === true`,
 //                `formal_structured === true` for eligible L2 formal models (`level === 'formal' && !form`), and
 //                `evidence_bound === true` for L3 empirical models.
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 const ALL_FAULT_KEYS = [
   'closure', 'reach_in', 'forward', 'unanchored', 'parts', 'beyond_level', 'import_target', 'import_cycle',
@@ -236,6 +234,6 @@ export async function runCli(defaultStage = 'restructure', argv = process.argv.s
   process.exit(res.ok ? 0 : 1)
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   runCli('restructure')
 }

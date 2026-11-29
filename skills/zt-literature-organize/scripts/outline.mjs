@@ -48,7 +48,7 @@ export function outline(full, key, maxDepth = Infinity) {
   return lines
 }
 
-if (process.argv[1].endsWith('outline.mjs')) {
+if (import.meta.main) {
   const argv = process.argv.slice(2)
   const key = argv[0]
   const opt = name => { const i = argv.indexOf(name); return i < 0 ? undefined : argv[i + 1] }

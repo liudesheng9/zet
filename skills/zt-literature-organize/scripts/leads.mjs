@@ -60,7 +60,7 @@ function edit(args) {
 
 const depth = a => a.split(/[|/]/).length
 
-if (process.argv[1].endsWith('leads.mjs')) {
+if (import.meta.main) {
   const [key, file, flag] = process.argv.slice(2)
   const K = `${key}/`
   const stateFile = `${file}.state.json`

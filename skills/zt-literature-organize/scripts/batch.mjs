@@ -34,7 +34,7 @@ function send(args) {
   return reply
 }
 
-if (process.argv[1].endsWith('batch.mjs')) {
+if (import.meta.main) {
   const [key, file, flag] = process.argv.slice(2)
   const run = `organize/${key}-${process.pid}-${Date.now()}`
   const items = parseOps(fs.readFileSync(file, 'utf8'), key).map((item, n) => ({ op_key: `${run}/1/step/i${n}`, client_ref: `op${n + 1}`, ...item }))

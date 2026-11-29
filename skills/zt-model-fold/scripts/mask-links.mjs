@@ -5,7 +5,6 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { cards, writes } from './zt.mjs'
 
 /** A Link to the prefix itself or to any Card filed under it; Term links (`label@…`) never match. */
@@ -33,4 +32,4 @@ function main([mode, at, prefix]) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main(process.argv.slice(2))
+if (import.meta.main) main(process.argv.slice(2))

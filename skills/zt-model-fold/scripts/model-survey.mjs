@@ -9,8 +9,6 @@
 //   imports     a **引入** line: intended sharing between two models (#205); listed to read, never a join
 //   kin         relaxes, corresponds: the same framework seen from another side (does not join; read it)
 //   compare     contrasts, illustrates, refers: a comparison or a pointer (does not join)
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 const KIN = new Set(['relaxes', 'corresponds'])
 const COMPARE = new Set(['contrasts', 'illustrates', 'refers'])
@@ -120,4 +118,4 @@ async function main() {
   console.log('\nDecide each group by the nature of its models: one model shares the question and the primitives (agents, choices, technology, timing) and continues them; a Model Card that only borrows a result, compares, or changes the question or the primitives is a model of its own. The size of the book decides nothing.')
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+if (import.meta.main) main()

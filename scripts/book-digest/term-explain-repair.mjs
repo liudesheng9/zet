@@ -462,7 +462,7 @@ function onlyTerms(a) {
 }
 
 const a = args(process.argv.slice(2));
-if (import.meta.url === `file:///${process.argv[1].replace(/\\/g, '/').replace(/^\//, '')}`) {
+if (import.meta.main) {
   if (a._ === 'plan') await plan(a);
   else if (a._ === 'check') check(a);
   else if (a._ === 'apply') await apply(a);

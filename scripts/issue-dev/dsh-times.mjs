@@ -12,7 +12,6 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { fileURLToPath } from 'node:url'
 
 const SHELL_TOOLS = new Set(['pwsh', 'bash', 'shell', 'powershell', 'cmd'])
 const TEST_RE = /\bcargo\s+(test|nextest)\b|run-tests|\.tests?\.(mjs|js|ps1)\b|Invoke-Pester|\bnpm\s+(run\s+)?test\b|\bnode\s+--test\b|[\\/]tests?[\\/][^\s'"]*\.(ps1|mjs|js)\b/i
@@ -120,7 +119,7 @@ function arg(name, dflt) {
   return i > 0 && i + 1 < process.argv.length ? process.argv[i + 1] : dflt
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const session = arg('session', '')
   const issue = Number(arg('issue', 0)) || 0
   try {

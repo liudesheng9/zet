@@ -27,7 +27,7 @@ export function expandIssues(list) {
   return [...new Set(out)]
 }
 
-if (/issue-list\.mjs$/.test(process.argv[1] || '')) {
+if (import.meta.main) {
   const repo = flag('repo')
   let numbers
   try { numbers = expandIssues(JSON.parse(flag('issues') || 'null')) } catch (e) { done({ ok: false, error: e.message }, 1) }

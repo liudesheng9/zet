@@ -35,8 +35,6 @@
 // Advice (`introduces`): the notation symbols each setting uses first, in reading order; each must
 // be defined in that card (or the card moves after the one that defines it).
 // Exit 0 when every setting is in the setting part and the part is a dependency tree, 1 otherwise.
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 const SETTING = /^(设定|假设|假定|本章设定|本阶段的设定)/
 const SETTING_EXT = /^(设定|假设|假定|本章设定|本阶段的设定|定义|判据|均衡定义|解概念)/
@@ -662,4 +660,4 @@ async function main() {
   process.exit(r.ok ? 0 : 1)
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+if (import.meta.main) main()

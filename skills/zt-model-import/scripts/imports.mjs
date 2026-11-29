@@ -22,8 +22,6 @@
 //          the model again; a locked tree is refused.
 //   check  exit 0 when the model has no import fault (import_target, import_cycle), no premise in
 //          another model and no legacy line; tolerated premises, false shares and copies are advice.
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 /** Whether `at` lies in the block of `root`: the root, or a Card under one of its Side successors. */
 export const inBlock = (at, root) => at === root || (at.startsWith(root + '|') && /^[a-z]/.test(at.slice(root.length + 1)))
@@ -316,4 +314,4 @@ async function main() {
   process.exit(after.ok ? 0 : 1)
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+if (import.meta.main) main()

@@ -11,7 +11,6 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 /** The Term addresses a text links (`[[label@address]]`). */
 export function termTargets(text) {
@@ -342,4 +341,4 @@ async function main() {
   process.exit(result.ok === false ? 1 : 0)
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+if (import.meta.main) main()

@@ -12,8 +12,6 @@
 // migrated model again: tolerated before and after, and the build faults.
 // Exit 0 when the plan (or the apply) has no error, 1 otherwise.
 import fs from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 /** Whether `at` lies in the block of `root`: the root, or a Card under one of its Side successors. */
 export const inBlock = (at, root) => at === root || (at.startsWith(root + '|') && /^[a-z]/.test(at.slice(root.length + 1)))
@@ -128,4 +126,4 @@ async function main() {
   return failed ? 1 : 0
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().then((code) => process.exit(code))
+if (import.meta.main) main().then((code) => process.exit(code))

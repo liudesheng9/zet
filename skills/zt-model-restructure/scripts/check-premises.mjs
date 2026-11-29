@@ -12,8 +12,6 @@
 // as its own. A part another model lends by a legacy （共用） share is that model's: its equations
 // neither define nor count (#205); a part an **引入** line imports counts as the model's own.
 // Exit 0 with no hit, 1 otherwise.
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 
 const EQ_ID_SRC = String.raw`[A-Za-z]\.\d{1,2}[a-c]?|[A-Za-z]?\d{1,2}(?:\.\d{1,2})?[a-c]?`
 const EQ_NUM = new RegExp(`[（(](${EQ_ID_SRC})[)）]`, 'g')
@@ -185,4 +183,4 @@ async function main() {
   process.exit(hits.length ? 1 : 0)
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+if (import.meta.main) main()
