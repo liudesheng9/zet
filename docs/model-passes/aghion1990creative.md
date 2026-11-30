@@ -43,3 +43,30 @@
 - `zt-check --model aghion1990creative/2|a|b --charts`: 12 charts, 0 lint faults, 0 without a figure, 0 without a full 直觉. `zt-check --model … --skip-shared`: faults 0 (7 advisory R20 on chapter cards, unchanged).
 - Step-4 checks: check-settings `settings: all in the setting part, as a dependency tree` (two old `balance` advisories on `|a`); check-model `self_sufficient true`, stage final pass; check-network `network: clean`; check-premises 29 pointer hits, all in chapter cards `|a|1`…`|a|8` that list their own later results, none in a setting card (not changed by this pass).
 - Term relink after Stage 2: cards_changed 0, complete true, cards_refused 0. Final `zt-digest term-link -Step relink -CitationKey aghion1990creative -PlanOnly`: cards_changed 0, complete true, cards_refused 0. `list_broken_links`: no row for this tree.
+
+## Setting explanations (2026-11-29)
+
+Owner request: explain the critical equations of the setting part of `aghion1990creative/2|a|b` (setting card `2|a|b|a` and its Side branches), one explanation card per equation, each a Side successor of the card that states it. This pass is the worked record of the skill `zt-model-setting-explain`.
+
+| Equation | Parent | Explanation card |
+|---|---|---|
+| (2.1) production $y=\int F[x(i)]/c(i)\,di$ | `2\|a\|b\|a` | `2\|a\|b\|a\|j` |
+| (2.3) cost ladder $c_t=c_0\gamma^t$ | `2\|a\|b\|a` | `2\|a\|b\|a\|k` |
+| (2.5) efficiency wage = marginal revenue | `2\|a\|b\|a\|b` | `2\|a\|b\|a\|b\|d` |
+| (2.8) monopoly profit flow | `2\|a\|b\|a\|b` | `2\|a\|b\|a\|b\|e` |
+| A.1 $2F''+xF'''<0$ | `2\|a\|b\|a\|b\|a` | `2\|a\|b\|a\|b\|a\|a` |
+| A.2 boundary limits of $\widetilde{x}$ | `2\|a\|b\|a\|b\|b` | `2\|a\|b\|a\|b\|b\|a` |
+| (2.9) $F(x)=x^\alpha$ | `2\|a\|b\|a\|b\|c` | `2\|a\|b\|a\|b\|c\|a` |
+| (2.14) R&D firm Bellman equation | `2\|a\|b\|a\|c` | `2\|a\|b\|a\|c\|a` |
+| (2.16) research arbitrage | `2\|a\|b\|a\|c` | `2\|a\|b\|a\|c\|b` |
+| (2.17) patent value $\pi_t/(r+\lambda n_t)$ | `2\|a\|b\|a\|c` | `2\|a\|b\|a\|c\|c` |
+| (3.2) forward map $x_t=\min(G(x_{t+1}),N)$ | `2\|a\|b\|a\|d` | `2\|a\|b\|a\|d\|a` |
+| (4.9) planner Bellman equation | `2\|a\|b\|a\|e` | `2\|a\|b\|a\|e\|a` |
+| (4.15) learning by doing $\dot c/c=-gx$ | `2\|a\|b\|a\|f` | `2\|a\|b\|a\|f\|a` |
+| (5.1) CRRA arbitrage $w_t=\lambda\gamma^\sigma V_{t+1}$ | `2\|a\|b\|a\|g` | `2\|a\|b\|a\|g\|a` |
+| average R&D cost $K(z,\gamma)$ | `2\|a\|b\|a\|h` | `2\|a\|b\|a\|h\|b` |
+| A.3 $K$ strictly convex | `2\|a\|b\|a\|h\|a` | `2\|a\|b\|a\|h\|a\|a` |
+
+- Skipped (judged not critical, `advice uncovered`): (2.2) linear technology, the symmetric aggregate $x_t=\int x_t(i)di$, (2.4) inverse demand, (2.6)–(2.7) demand and price (explained inside (2.5) and (2.8)), the drastic-innovation conditions on $C(\cdot)$, (2.15) (completed by (2.16)), the aggregate (2.18), (2.19) market clearing, (3.1) (completed by (3.2)), the 2-cycle definition (3.3), the CRRA utility $u(c)$ (explained inside (5.1)), the restated (2.5) in `|h`. The §7 setting `2|a|b|a|i` states no equation.
+- `explain.mjs check`: 16 cards, 0 faults. The first check found six misannounced Link kinds (扩展/推广 read as relaxes, 代入 as rests-on) in `|b|c|a`, `|c|a`, `|c|c`, `|e|a`; the sentences were reworded.
+- After the pass: check-settings `settings: all in the setting part, as a dependency tree` (the two old `balance` advisories); check-model stage restructure pass; check-network `network: clean`; `zt-check --model … --charts` 12 charts, 0 faults; `zt-check --model … --skip-shared` faults 0.
