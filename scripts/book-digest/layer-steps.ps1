@@ -600,6 +600,9 @@ switch ($Step) {
         $units = @(Load 'units.json')
         if ($Layer -eq 'cards' -or -not $units.Count) {
             $gate = Gate
+            if ($gate -and $gate.ok -eq $false) {
+                Fail 'gate' $(if ($gate.error) { "$($gate.error)" } else { 'ledger gate unreadable' }) @{ results = @(); gate = $gate; mid = @() } @{ layer = $Layer }
+            }
             Reply (@{ ok = $true; layer = $Layer; results = 0; done = 0; failed = 0; partial = 0 } + (Gate-Fields $gate)) @{ results = @(); gate = $gate; mid = @() }
         }
 
@@ -731,19 +734,33 @@ switch ($Step) {
             $u = $units[0]
             $a = Run @('terms', '-Step', 'apply', '-Staging', $Out, '-Token', "$($u.token)", '-Apply')
             $aLock = Batch-LockRefusal $a
-            $gate = Gate
             if ($aLock) {
+                $gate = Gate
                 Fail-PlanningStop 'apply' $aLock @{ mid = $mid; gate = $gate; refusal = $aLock.refusal }
                 break
             }
             if ($a.json -and ($a.json.ok -eq $true -or $a.json.state -eq 'done')) {
                 $results += @{ unit = $u.id; status = 'done'; terms = [int]$a.json.terms; card = "$($a.json.card)" }
-            } else {
-                $cause = if ($a.json -and $a.json.error) { "$($a.json.error)" } else { Tail $a.tail }
-                $status = Fail-Unit $u $cause 'check_failed'
-                $results += @{ unit = $u.id; status = $status; cause = (Tail $cause) }
+                $gate = Gate
+                Reply (@{ ok = $true; layer = 'terms' } + (Results-Line $results) + @{ terms = [int]$a.json.terms; with_avoid = [int]$a.json.with_avoid; card = "$($a.json.card)" } + (Gate-Fields $gate)) @{ results = $results; mid = $mid; report = $a.json; gate = $gate }
             }
-            Reply (@{ ok = $true; layer = 'terms' } + (Results-Line $results) + @{ terms = [int]$a.json.terms; with_avoid = [int]$a.json.with_avoid; card = "$($a.json.card)" } + (Gate-Fields $gate)) @{ results = $results; mid = $mid; report = $a.json; gate = $gate }
+            # Reconcile ambiguous/truncated reply against ledger ONLY when not an explicit `zt-digest terms:` error,
+            # and only when the ledger shows this exact claim token completed (prevents erasing verification errors or stale-token credit).
+            $explicitError = ($a.code -ne 0 -and "$($a.tail)" -match '(?i)\bzt-digest\s+terms:')
+            if (-not $a.json -and -not $explicitError) {
+                $said = @(Unit-States $u.id) | Select-Object -First 1
+                if ($said -and ($said.state -eq 'done' -or $said.state -eq 'noop') -and $null -ne $said.token -and [int64]$said.token -eq [int64]$u.token) {
+                    $results += @{ unit = $u.id; status = 'done'; from = 'ledger' }
+                    $gate = Gate
+                    Reply (@{ ok = $true; layer = 'terms' } + (Results-Line $results) + (Gate-Fields $gate)) @{ results = $results; mid = $mid; report = $a.json; gate = $gate }
+                }
+            }
+            $cause = if ($a.json -and $a.json.error) { "$($a.json.error)" } else { Tail $a.tail }
+            # Omit hardcoded 'check_failed' so the ledger classifies transient read_view_changed / lock / transport vs. content faults.
+            $status = Fail-Unit $u $cause
+            $results += @{ unit = $u.id; status = $status; cause = (Tail $cause) }
+            $gate = Gate
+            Fail 'terms apply' $cause @{ results = $results; mid = $mid; report = $a.json; gate = $gate } (@{ layer = 'terms' } + (Results-Line $results) + (Gate-Fields $gate))
         }
         # finish-batch takes the whole layer's held units in one process (-UnitsFile); check typed
         # planning-stop refusal BEFORE any aggregation, continuation or recovery.

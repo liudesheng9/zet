@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 <#
 .SYNOPSIS
   The digest layers' deterministic steps (layer-steps.ps1, #175): one script call runs a whole chain and prints
@@ -106,18 +106,24 @@ switch -Regex ($cmd) {
         $u = @(Units $layer)
         if ($env:LS_HELD_RELEASE -and -not $held -and -not (Test-Path -LiteralPath $env:LS_RELEASED)) { Write-Output (ConvertTo-Json -Compress -Depth 8 @{ schema_version = 1; units = @($u | ForEach-Object { @{ id = $_.id; token = $_.token; state = 'claimed' } }) }); exit 0 }
         if ($held) { Write-Output (ConvertTo-Json -Compress -Depth 8 @{ schema_version = 1; units = $u }) }
-        else { Write-Output (ConvertTo-Json -Compress -Depth 8 @{ schema_version = 1; units = @($u | ForEach-Object { @{ id = $_.id; token = $_.token; state = $(if ($env:LS_STATE) { $env:LS_STATE } else { 'done' }); input_hash = $_.input_hash } }) }) }
+        else {
+            $tokOverride = if ($env:LS_STATE_TOKEN) { [int]$env:LS_STATE_TOKEN } else { $null }
+            Write-Output (ConvertTo-Json -Compress -Depth 8 @{ schema_version = 1; units = @($u | ForEach-Object { @{ id = $_.id; token = $(if ($null -ne $tokOverride) { $tokOverride } else { $_.token }); state = $(if ($env:LS_STATE) { $env:LS_STATE } else { 'done' }); input_hash = $_.input_hash } }) })
+        }
         exit 0
     }
     '^ledger gate' {
+        if ($env:LS_GATE_UNREADABLE) { Write-Output 'zt-digest ledger: sqlite busy'; exit 1 }
         $open = if ($env:LS_GATE_OPEN) { [int]$env:LS_GATE_OPEN } else { 0 }
+        if ($env:LS_GATE_AFTER_FAIL -and (Test-Path -LiteralPath $env:LS_GATE_AFTER_FAIL)) { $open = 1 }
         Write-Output (ConvertTo-Json -Compress @{ complete = ($open -eq 0); counts = @{ total = 2 + $open; done = 2; failed = 0; open = $open } })
         exit 0
     }
     '^ledger fail' {
         $flat = $args2 -join ' '
         Add-Content -LiteralPath $env:LS_CALLS -Value "FAULT $flat" -Encoding utf8
-        if ($flat -match 'card_locked') { Write-Output (ConvertTo-Json -Compress @{ state = 'failed' }) } else { Write-Output (ConvertTo-Json -Compress @{ state = 'retry' }) }
+        if ($env:LS_GATE_AFTER_FAIL) { Set-Content -LiteralPath $env:LS_GATE_AFTER_FAIL -Value 'failed' }
+        if ($flat -match 'card_locked|check_failed') { Write-Output (ConvertTo-Json -Compress @{ state = 'failed' }) } else { Write-Output (ConvertTo-Json -Compress @{ state = 'retry' }) }
         exit 0
     }
     '^group-start|^link-start' {
@@ -218,7 +224,25 @@ switch -Regex ($cmd) {
         exit 0
     }
     '^terms ' {
-        if (($args2 -join ' ') -match '-Step apply') { Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $true; state = 'done'; terms = 2; with_avoid = 1; card = 'Key/1|a' }) }
+        if (($args2 -join ' ') -match '-Step apply') {
+            if ($env:LS_TERMS_LOCK) {
+                Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $false; code = 'card_locked'; error = 'card_locked'; message = 'the Literature tree Key is locked by the owner'; refusal = @{ code = 'card_locked'; tree = 'Key'; lock_id = 'lk-t1'; message = 'the Literature tree Key is locked by the owner' } })
+                exit 2
+            }
+            if ($env:LS_TERMS_FAIL) {
+                Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $false; error = $env:LS_TERMS_FAIL })
+                exit 1
+            }
+            if ($env:LS_TERMS_VERIFY_ERR) {
+                Write-Output 'zt-digest terms: completed Terms Card changed'
+                exit 1
+            }
+            if ($env:LS_TERMS_UNREADABLE) {
+                Write-Output '{"ok":true,"stat'
+                exit 0
+            }
+            Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $true; state = 'done'; terms = 2; with_avoid = 1; card = 'Key/1|a' })
+        }
         elseif (($args2 -join ' ') -match '-Step merge') { Write-Output (ConvertTo-Json -Compress -Depth 8 @{ schema_version = 1; parts = 3; rows = 40; distinct = 31; jobs = @(@{ id = 'terms-merge'; files = @(); prompt = 'm' }) }) }
         else { Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $true; jobs = @(@{ id = 'terms'; files = @(); prompt = 'p' }) }) }
         exit 0
@@ -482,6 +506,86 @@ $env:LS_START_FAIL = '5'
 $hard = Step (@('-Step', 'start', '-Layer', 'digest', '-Owner', 'digest', '-Lease', '7200') + $common)
 Assert ($hard.json.ok -eq $false -and $hard.json.step -eq 'digest start') "a batch start that fails after 3 retries fails the step ($($hard.last))"
 Remove-Item Env:LS_START_FAIL
+
+# 11. terms finish failure semantics (swarm-term-discovery-proposal §3.5.4 / A6):
+#     - failure returns ok:false, reads post-fail gate AFTER Fail-Unit, and omits hardcoded 'check_failed'
+#     - unreadable output reconciles against ledger Unit-States before faulting
+#     - card_locked stops with ok:false and intact lock metadata without calling ledger fail
+$termsStart2 = Step (@('-Step', 'start', '-Layer', 'terms', '-Owner', 'terms') + $common)
+Assert ($termsStart2.json.ok -eq $true) "terms finish tests setup: start ok ($($termsStart2.last))"
+
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$gateMarker = Join-Path $scratch 'terms-failed-gate.txt'
+Remove-Item -LiteralPath $gateMarker -ErrorAction SilentlyContinue
+$env:LS_GATE_AFTER_FAIL = $gateMarker
+$env:LS_TERMS_FAIL = 'read_view_changed: archive revision advanced'
+$termsFail = Step (@('-Step', 'finish', '-Layer', 'terms', '-Owner', 'terms') + $common)
+$env:LS_TERMS_FAIL = ''
+$env:LS_GATE_AFTER_FAIL = ''
+Assert-Line $termsFail 'terms finish failure'
+Assert ($termsFail.json.ok -eq $false -and $termsFail.json.step -eq 'terms apply' -and "$($termsFail.json.error)" -match 'read_view_changed') "terms finish failure: returns ok:false with cause ($($termsFail.last))"
+$tfDetail = Get-Content -LiteralPath $termsFail.json.detail -Raw | ConvertFrom-Json
+Assert ($tfDetail.detail.gate.complete -eq $false -and [int]$tfDetail.detail.gate.counts.open -eq 1) "terms finish failure: gate is read AFTER Fail-Unit and reflects open=1"
+Assert (@($tfDetail.detail.results)[0].status -eq 'retry') "terms finish failure: transient error stays retryable (not hardcoded check_failed -> failed)"
+$tfCalls = @(Get-Content -LiteralPath $calls)
+$failIdx = ($tfCalls | Select-String -Pattern '^FAULT ledger fail' | Select-Object -First 1).LineNumber
+$gateIdx = ($tfCalls | Select-String -Pattern '^ledger gate' | Select-Object -First 1).LineNumber
+Assert ($failIdx -and $gateIdx -and $failIdx -lt $gateIdx) "terms finish failure: ledger fail runs before ledger gate (fail=$failIdx, gate=$gateIdx)"
+$faultLine = ($tfCalls | Where-Object { $_ -match '^FAULT ledger fail' } | Select-Object -First 1)
+Assert ($faultLine -and $faultLine -notmatch 'check_failed') "terms finish failure: ledger fail does not hardcode check_failed ($faultLine)"
+
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$env:LS_TERMS_UNREADABLE = '1'
+$env:LS_STATE = 'done'
+$termsReconciled = Step (@('-Step', 'finish', '-Layer', 'terms', '-Owner', 'terms') + $common)
+$env:LS_TERMS_UNREADABLE = ''
+$env:LS_STATE = ''
+Assert-Line $termsReconciled 'terms finish ledger reconcile'
+Assert ($termsReconciled.json.ok -eq $true -and [int]$termsReconciled.json.done -eq 1 -and $termsReconciled.json.gate_complete -eq $true) "terms finish unreadable reply: reconciles done unit from ledger ($($termsReconciled.last))"
+$trDetail = Get-Content -LiteralPath $termsReconciled.json.detail -Raw | ConvertFrom-Json
+Assert (@($trDetail.detail.results)[0].from -eq 'ledger') "terms finish unreadable reply: records from=ledger"
+Assert (-not ((Get-Content -LiteralPath $calls -Raw) -match 'ledger fail')) "terms finish unreadable reply: does not fault already-committed unit"
+
+# 11b. Astra audit regressions:
+#      - explicit Rust verification failure on an already-done unit MUST NOT be erased by reconciliation
+#      - truncated reply with a DIFFERENT completed token MUST NOT be reconciled as this caller's success
+#      - unreadable gate on no-unit finish MUST fail (ok:false) rather than stripping complete:false to ok:true
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$env:LS_TERMS_VERIFY_ERR = '1'
+$env:LS_STATE = 'done'
+$termsVerifyErr = Step (@('-Step', 'finish', '-Layer', 'terms', '-Owner', 'terms') + $common)
+$env:LS_TERMS_VERIFY_ERR = ''
+$env:LS_STATE = ''
+Assert-Line $termsVerifyErr 'terms finish verify error'
+Assert ($termsVerifyErr.json.ok -eq $false -and "$($termsVerifyErr.json.error)" -match 'completed Terms Card changed') "terms finish verify error: preserves Rust integrity refusal on done unit ($($termsVerifyErr.last))"
+
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$env:LS_TERMS_UNREADABLE = '1'
+$env:LS_STATE = 'done'
+$env:LS_STATE_TOKEN = '2'
+$termsWrongTok = Step (@('-Step', 'finish', '-Layer', 'terms', '-Owner', 'terms') + $common)
+$env:LS_TERMS_UNREADABLE = ''
+$env:LS_STATE = ''
+$env:LS_STATE_TOKEN = ''
+Assert-Line $termsWrongTok 'terms finish wrong token'
+Assert ($termsWrongTok.json.ok -eq $false) "terms finish unreadable reply: refuses to reconcile a different token's completion ($($termsWrongTok.last))"
+
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+Set-Content -LiteralPath (Join-Path $out 'layer-steps\terms\units.json') -Value '[]' -Encoding utf8
+$env:LS_GATE_UNREADABLE = '1'
+$termsBadGate = Step (@('-Step', 'finish', '-Layer', 'terms', '-Owner', 'terms') + $common)
+$env:LS_GATE_UNREADABLE = ''
+Assert-Line $termsBadGate 'terms finish unreadable gate'
+Assert ($termsBadGate.json.ok -eq $false -and $termsBadGate.json.step -eq 'gate') "terms finish no-unit unreadable gate: fails instead of returning empty ok:true ($($termsBadGate.last))"
+$null = Step (@('-Step', 'start', '-Layer', 'terms', '-Owner', 'terms') + $common)
+
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$env:LS_TERMS_LOCK = '1'
+$termsLocked = Step (@('-Step', 'finish', '-Layer', 'terms', '-Owner', 'terms') + $common)
+$env:LS_TERMS_LOCK = ''
+Assert-Line $termsLocked 'terms finish locked'
+Assert ($termsLocked.json.ok -eq $false -and $termsLocked.json.code -eq 'card_locked' -and $termsLocked.json.tree -eq 'Key' -and $termsLocked.json.lock_id -eq 'lk-t1') "terms finish lock: returns typed card_locked refusal ($($termsLocked.last))"
+Assert (-not ((Get-Content -LiteralPath $calls -Raw) -match 'ledger fail')) "terms finish lock: does not call ledger fail on lock refusal"
 
 Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue
 Write-Host ''
