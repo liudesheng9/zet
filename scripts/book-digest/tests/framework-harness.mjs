@@ -198,7 +198,6 @@ const finalizeScope = (opts = {}) => ({
   },
   cycle: { state: 'D:\\x\\Key\\finalize\\fix\\state.json', report: 'D:\\x\\Key\\finalize\\fix\\report.json', verdicts: null, faults_before: 1, faults_after: 0, refused: 0 },
   refresh: [
-    { layer: 'link-check', applicable: true, artifacts: ['report'], coverage: 'none', reason: '', branch_refreshable: true },
     { layer: 'organize', applicable: false, stage_owned: true, reason: 'its own stage generates this content (structure), so that stage owns the refresh; the changed-Card manifest is its input and is recorded here' },
     { layer: 'audit', applicable: true, artifacts: ['report'], coverage: 'none', reason: '', branch_refreshable: true },
   ],
@@ -214,7 +213,7 @@ const finalizeFinal = (name, opts = {}) => {
     status: residual ? 'partial' : 'done', complete: !residual, branch: b.branch, graph_revision: 8,
     audit: { scheduled: { unit: 'audit/book@1', revision: 1, graph_revision: 7 }, final: { unit: 'audit/book@2', revision: 2, graph_revision: 8 } },
     changes: { cards: b.counts.fix ? 1 : 0, trees: b.counts.fix ? 1 : 0, kinds: b.counts.fix ? ['structure'] : [], graph_revision: 8, change_hash: 'a'.repeat(64) },
-    refresh: [{ layer: 'link-check', unit: 'link-check/book@2', revision: 2, state: 'done', refreshed: true, applicable: true, reason: '' }, { layer: 'audit', unit: 'audit/book@2', revision: 2, state: 'done', refreshed: true, applicable: true, reason: '' }],
+    refresh: [{ layer: 'audit', unit: 'audit/book@2', revision: 2, state: 'done', refreshed: true, applicable: true, reason: '' }],
     // S26 (#169): the round the workflow claimed and completed from the ledger, and the final audit's
     // own Term quality. `audit ran` never means `all terms passed`.
     term_link: fixed && opts.termLinkOff !== true
@@ -1401,7 +1400,6 @@ function runtime(kind, opts = {}) {
         return { ok: true, ...(run(`zt-digest finalize -Step stage -Out "${out}" -Layer ${o.Layer}${more}`) || {}) }
       }
       case 'cards-start': {
-        if (scenario.linkCheckFails && /cards-link/.test(o.Work || '')) return { ok: false, step: 'plan', error: 'the card plan printed no line: zt-digest card: incomplete book relationship source catalogue' }
         if (opts.garbledCardPlan) return { ok: false, step: 'plan', error: 'the card plan printed no line: (abridged)' }
         const more = `${o.Rules ? ` -Rules "${o.Rules}"` : ''}${o.MaxCards ? ` -MaxCards ${o.MaxCards}` : ''}${o.Sample !== undefined ? ` -Sample ${o.Sample}` : ''}${o.ModelReview ? ' -ModelReview' : ''}${o.Notes ? ` -Notes "${o.Notes}"` : ''}${o.NoOrphans ? ' -NoOrphans' : ''}${o.Cards ? ` -Cards "${o.Cards}"` : ''}`
         const line = run(`zt-digest card -Step plan -Work "${o.Work}" -Compact -Book ${o.Book} -Staging "${out}"${more}`) || {}
@@ -2256,9 +2254,8 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
   check(after('cards-book') === 'evidence-link' && after('evidence-link') === 'explain', 'schedule: the whole-book card cycle waits for the model reviews (R248) and the evidence link, which follows the explanations (after the model and Findings layers)')
   check(stageOf('econ', 'events').after.join(',') === 'cards' && stageOf('econ', 'findings').after.join(',') === 'cards', 'schedule: Events and Findings run after the digest, so no stage holds a pool slot while it waits for the digest')
   check(/cards-book/.test(after('link-prepare')), 'schedule: the gap-only Link pass waits for the whole-book cycle')
-  check(after('organize') === 'link-check', 'schedule: Organize runs after the link checks settle')
-  // scheiner2022baghdad: the link check reads the whole book, and Term and Cited cards write into it.
-  check(after('link-check') === 'link,term-cards,cited-cards', `schedule: the link check waits for every writer of the tree (${after('link-check')})`)
+  check(!stageOf('econ', 'link-check'), 'schedule: link-check stage is removed')
+  check(after('organize') === 'link,term-cards,cited-cards', `schedule: Organize waits directly on link, term-cards, and cited-cards (${after('organize')})`)
   check(after('figures') === 'organize', 'schedule: Figures is released by Organize')
   check(after('prepare') === 'figure-explain' && after('figure-explain') === 'source', 'schedule: the figure explanations stand before Prepare, so book.zh.md is written once with them')
   check(JSON.stringify(builds.econ.bp.stages.find((s) => s.id === 'figure-explain').when).includes('"full"'), 'schedule: the figure explanations run in mode full only; the backfill is the zt-figure-explain workflow')
@@ -2274,7 +2271,7 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
     const resume = modes.resume || []
     const required = ['args', 'prepare', 'digest', 'cards', 'organize', 'audit', 'finalize', 'cleanup', 'report']
     check(required.every((id) => resume.includes(id)), `resume (${which}): mode resume runs the retained run's whole closure (${resume.length} stages: ${resume.join(',')})`)
-    check(resume.includes('terms') && resume.includes('link-prepare') && resume.includes('link') && resume.includes('link-check'), `resume (${which}): the term table and the changed-Card Link pass and check are part of the resume`)
+    check(resume.includes('terms') && resume.includes('link-prepare') && resume.includes('link') && !resume.includes('link-check'), `resume (${which}): the term table and the changed-Card Link pass are part of the resume (without link-check)`)
     // A stage the resume names must also let mode resume through its own `when` (grossman2002integration trial 19:
     // events and findings matched only ^(full|events)$ / ^(full|findings)$, so an open findings unit was never drained).
     const ctxResume = { mode: 'resume', args: { mode: 'resume', out: 'D:\\x\\Key' } }
@@ -2289,14 +2286,14 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
     check(!shut.length, `resume (${which}): every stage the resume names lets mode resume through its own condition (${shut.join(', ')})`)
     if (which === 'econ') {
       check(resume.includes('events') && resume.includes('findings') && resume.includes('models') && resume.includes('explain') && resume.includes('cards-book'), 'resume (econ): the economics layers and the whole-book cycle are drained')
-      check(['models', 'events', 'findings'].every((mode) => ['link-prepare', 'link', 'link-check', 'organize', 'audit', 'cleanup', 'report'].every((id) => (modes[mode] || []).includes(id))), 'repair modes (econ): models, events and findings drain the changed-Card Link work, Organize, the audit and the settlement')
+      check(['models', 'events', 'findings'].every((mode) => ['link-prepare', 'link', 'organize', 'audit', 'cleanup', 'report'].every((id) => (modes[mode] || []).includes(id)) && !(modes[mode] || []).includes('link-check')), 'repair modes (econ): models, events and findings drain the changed-Card Link work, Organize, the audit and the settlement')
       // Explain pass on ebrill2001modern (2026-10-31): mode explain only adds sections inside finished Derivation
       // parts (D9). It opens no Link gap and gives Organize nothing to decide, so it runs no Link stage and no
       // Organize, which would rewrite the Literature index and the structure Card of a hand-curated book.
       check((modes.explain || []).join(',') === 'args,source,prepare,explain,term-link,audit,cleanup,report', `mode explain (econ): only the explanations, the Term-link pass, the audit and the settlement (${(modes.explain || []).join(',')})`)
     } else {
       check(resume.includes('math-skeleton') && resume.includes('math-boundary') && resume.includes('math-proof') && resume.includes('math-theory') && resume.includes('math-check'), 'resume (math): every mathematics obligation and the final math check are drained')
-      check(['models'].every((mode) => ['link-prepare', 'link', 'link-check', 'math-theory', 'organize', 'audit', 'math-check', 'cleanup', 'report'].every((id) => (modes[mode] || []).includes(id))), 'repair modes (math): a repaired model reaches its Theory refresh and the math check')
+      check(['models'].every((mode) => ['link-prepare', 'link', 'math-theory', 'organize', 'audit', 'math-check', 'cleanup', 'report'].every((id) => (modes[mode] || []).includes(id)) && !(modes[mode] || []).includes('link-check')), 'repair modes (math): a repaired model reaches its Theory refresh and the math check')
       check((modes.explain || []).join(',') === 'args,source,prepare,explain,math-theory,term-link,audit,math-check,cleanup,report', `mode explain (math): no Link stage and no Organize (${(modes.explain || []).join(',')})`)
       for (const [stage, pattern] of [['math-skeleton', /resume/], ['math-boundary', /resume/], ['math-proof', /resume/], ['math-theory', /resume/], ['math-check', /resume/]]) {
         const found = builds.math.bp.stages.find((s) => s.id === stage)
@@ -2311,7 +2308,7 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
   check(builds.econ.bp.stages.concat(builds.math.bp.stages).filter((s) => s.params && !['args', 'source', 'figure-explain', 'prepare'].includes(s.id)).every((s) => s.params.key && s.params.key.$ref === 'stages.prepare.output.citation_key'), 'resume: every stage downstream of prepare reads the Citation key from the prepared run, so mode resume never repeats args.citationKey')
   // #181: mode resume carries only `out`, so every stage takes the book's Citation key from the prepared run. No
   // command and no agent prompt may name `undefined`; no step may hand zt-digest an empty -CitationKey/-Book; and
-  // Organize, Figures, the link-check card cycle and the Bridge must name the prepared run's key.
+  // Organize, Figures and the Bridge must name the prepared run's key.
   const RESUME_KEY = 'Book2026'
   const resumeKey = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { key: RESUME_KEY, retained: [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['digest', 'digest/g002@1']] })
   const resumeTexts = [...resumeKey.commands, ...resumeKey.calls.map((c) => String(c.prompt))]
@@ -2323,8 +2320,6 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
   check(!!organizeDecides && organizeDecides.prompt.includes(`[[${RESUME_KEY}]]`) && organizeDecides.prompt.includes(`[[${RESUME_KEY}/1]]`), `#181: the Organize decision names the prepared run's Citation key (${JSON.stringify((organizeDecides && organizeDecides.prompt) || '').slice(0, 160)})`)
   const figuresStep = resumeKey.bookCalls.find((c) => c.step === 'figures')
   check(!!figuresStep && figuresStep.options.CitationKey === RESUME_KEY, `#181: Figures names the prepared run's Citation key (${JSON.stringify(figuresStep && figuresStep.options)})`)
-  const linkCheckPlan = resumeKey.bookCalls.find((c) => c.step === 'cards-start' && /cards-link/.test((c.options || {}).Work || ''))
-  check(!!linkCheckPlan && linkCheckPlan.options.Book === RESUME_KEY, `#181: the link check's card plan names the prepared run's Citation key (${JSON.stringify(linkCheckPlan && linkCheckPlan.options)})`)
   const bridgePlan = resumeKey.bookCalls.find((c) => c.step === 'bridge-start')
   check(!!bridgePlan && bridgePlan.options.CitationKey === RESUME_KEY, `#181: the Bridge plan names the prepared run's Citation key (${JSON.stringify(bridgePlan && bridgePlan.options)})`)
   const resumeGate = await run('econ', { out: 'D:\\x\\Key', mode: 'resume', source: 'S.md' })
@@ -2336,7 +2331,7 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
   check(resumeRun.result.stage === 'prepare' && /no retained digest groups/.test(resumeRun.result.error), 'resume: a resume of a folder without a retained prepared run halts at prepare with its reason')
   const m = builds.math.bp
   const mathAfter = (id) => (m.stages.find((s) => s.id === id).after || []).join(',')
-  check(mathAfter('cards-book') === 'explain' && mathAfter('link-check') === 'link,term-cards,cited-cards' && mathAfter('math-theory') === 'link-check', 'schedule: the mathematics variant keeps Theory after the link check')
+  check(!m.stages.some((s) => s.id === 'link-check') && mathAfter('cards-book') === 'explain' && mathAfter('math-theory') === 'link,term-cards,cited-cards' && mathAfter('organize') === 'math-theory', `schedule: the mathematics variant wires math-theory directly after link, term-cards, cited-cards (${mathAfter('math-theory')})`)
   check(mathAfter('audit') === 'bridge,term-link' && mathAfter('math-check') === 'finalize' && mathAfter('cleanup') === 'math-check', 'schedule: the mathematics check describes the final audit revision, then the settlement')
   check(m.stages.some((s) => s.id === 'finalize'), 'schedule: the mathematics variant holds the finalization stage its base declares')
 }
@@ -2430,7 +2425,7 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
 // runs term-link after all its writers (only the read-only audit mode does not).
 // ================================================================================================================
 {
-  const WRITERS = ['digest', 'cards', 'events', 'findings', 'models', 'explain', 'cards-book', 'link', 'link-check', 'organize', 'figures', 'bridge', 'term-cards', 'cited', 'cited-cards', 'math-skeleton', 'math-boundary', 'math-proof', 'math-theory']
+  const WRITERS = ['digest', 'cards', 'events', 'findings', 'models', 'explain', 'cards-book', 'link', 'organize', 'figures', 'bridge', 'term-cards', 'cited', 'cited-cards', 'math-skeleton', 'math-boundary', 'math-proof', 'math-theory']
   for (const which of ['econ', 'math']) {
     const bp = builds[which].bp
     const byId = Object.fromEntries(bp.stages.map((s) => [s.id, s]))
@@ -2546,7 +2541,7 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
     const tl = modes['term-link'] || []
     check(tc.join(',') === 'args,source,prepare,term-cards,term-link,audit,cleanup,report', `S25 (${which}): mode term-cards runs args, source, prepare, both Term stages, the audit, the settlement and the report (${tc.join(',')})`)
     check(tl.join(',') === 'args,prepare,term-link,audit,cleanup,report', `S25 (${which}): mode term-link runs args, prepare, the deterministic pass, the audit, the settlement and the report (${tl.join(',')})`)
-    const downstream = ['digest', 'cards', 'models', 'explain', 'events', 'findings', 'link', 'link-prepare', 'link-check', 'organize', 'figures', 'bridge', 'finalize', 'terms', 'math-skeleton', 'math-boundary', 'math-proof', 'math-theory', 'math-check']
+    const downstream = ['digest', 'cards', 'models', 'explain', 'events', 'findings', 'link', 'link-prepare', 'organize', 'figures', 'bridge', 'finalize', 'terms', 'math-skeleton', 'math-boundary', 'math-proof', 'math-theory', 'math-check']
     check(downstream.every((id) => !tc.includes(id) && !tl.includes(id)), `S25 (${which}): neither backfill mode reruns a digest, Card, model, Link, Organize, Figure, Bridge or finalization stage`)
     check(!tl.includes('source'), `S25 (${which}): the deterministic term-link mode takes no source stage and starts no source probe`)
     check(tc.includes('source') && tl.includes('term-link'), `S25 (${which}): term-cards carries its source and term-link carries the deterministic pass`)
@@ -2819,10 +2814,9 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
 {
   // trial 20: a resume of a run whose later layers are complete reuses them; the Organize decisions, the skeleton, Figures,
   // Bridge, the hub writer and the audit never run again (the resume reran Organize's survey and decisions).
-  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1'], ['link-check', 'link-check/book@1']]
-  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit', 'link-check'] })
-  // scheiner2022baghdad: a resume started 182 link-check writers on a book whose link check was already published.
-  check(!rt.bookCalls.some((c) => c.step === 'cards-start' && /cards-link/.test((c.options || {}).Work || '')), 'resume reuse: a completed link check starts no writer')
+  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1']]
+  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit'] })
+  check(!rt.bookCalls.some((c) => c.step === 'cards-start' && /cards-link/.test((c.options || {}).Work || '')), 'resume reuse: link-check is removed and starts no writer')
   const labels = rt.calls.map((c) => c.label)
   check(!labels.some((l) => /^organize: (decisions|survey)|^hubs write|^audit cards|^bridge: plan|^finalize plan/.test(l)), `resume reuse: completed later layers are not redone (${labels.filter((l) => /^organize|^hubs|^audit|^bridge|^finalize/.test(l)).join(', ')})`)
 }
@@ -3008,9 +3002,7 @@ const stageOf = (which, id) => builds[which].bp.stages.find((s) => (s.id || `[${
   const layers = stagePublications.map((c) => (c.match(/-Layer ([a-z-]+)/) || [])[1])
   check(['organize', 'skeleton', 'figures'].every((l) => layers.includes(l)), `stage publish: Organize, the skeleton and Figures publish their own revisions (${layers.join(', ')})`)
   check(stagePublications.some((c) => /-Layer organize -Decisions "[^"]*\\organize\\decisions\.json" -Applied "[^"]*\\organize\\applied\.json"/.test(c)) && stagePublications.some((c) => /-Layer skeleton -Skeleton "[^"]*\\skeleton\\out\\skeleton\.json"/.test(c)) && stagePublications.some((c) => /-Layer figures -Report "[^"]*\\figures-report\.json"/.test(c)), 'stage publish: each publication names its declared artifacts')
-  // acemoglu2025nobel trial 1: the final audit found nothing to correct, so no refresh published link-check/book@1
-  // and the run stayed content-incomplete. The Link check stage publishes its own revision from its cycle report.
-  check(stagePublications.some((c) => /-Layer link-check -Report "[^"]*\\cards-link\\report\.json"/.test(c)), `stage publish: the Link check publishes its own revision from its cycle report (${layers.join(', ')})`)
+  check(!layers.includes('link-check'), `stage publish: link-check is removed (${layers.join(', ')})`)
 }
 {
   // docs/empirical-models-proposal.md §8: the model start step batches empirical models apart (-PerEmpirical, default 4),
@@ -3076,9 +3068,9 @@ for (const branch of ['fix', 'no_fix', 'conflict', 'unresolved']) {
     check(scoped.length === 1 && (scoped[0].options.Cards || '').length > 0, `finalize fix: the one correction cycle is scoped to the plan's Cards (${scoped.length})`)
     check((scoped[0].options.Rules || '') === 'R3', `finalize fix: the cycle checks exactly the plan rules (${scoped[0].options.Rules})`)
     check(bookCalls.filter((c) => c.step === 'cards-start' && /finalize[\\/]fix/.test((c.options || {}).Work || '')).length === 1, `finalize fix: exactly one compiler correction cycle runs (${bookCalls.filter((c) => c.step === 'cards-start').length} cycles)`)
-    check(finalizeLabels.join(',') === 'finalize plan,finalize scope,finalize refresh link-check,finalize final', `finalize fix: plan → cycle → scope → refresh → final (${finalizeLabels.join(',')})`)
+    check(finalizeLabels.join(',') === 'finalize plan,finalize scope,finalize final', `finalize fix: plan → cycle → scope → final with zero non-audit refreshes (${finalizeLabels.join(',')})`)
     const refreshes = bookCalls.filter((c) => c.step === 'finalize-refresh')
-    check(refreshes.length === 1 && refreshes[0].options.Layer === 'link-check' && !!refreshes[0].options.Report, `finalize fix: only the publication this branch re-derives is refreshed (${refreshes.length}: ${(refreshes[0] || {}).options && refreshes[0].options.Layer})`)
+    check(refreshes.length === 0, `finalize fix: zero non-audit refreshes run (${refreshes.length})`)
     check(!refreshes.some((c) => ['organize', 'hubs', 'bridge', 'figures', 'skeleton', 'theory'].includes(c.options.Layer)), 'finalize fix: a stage-owned publication is never republished from a stale artifact')
     // S26 (#169, R0438-R0440): the round's Term-link pass runs after the changed-Card manifest and
     // before the final read-only audit, for exactly the Cards the correction changed.
@@ -3122,7 +3114,7 @@ for (const branch of ['fix', 'no_fix', 'conflict', 'unresolved']) {
 {
   // atkinson2015lectures (2026-11-02): mode complete is launched again after a stage failed; the layers the first launch
   // finished (here the bridge) are reused, as mode resume reuses them, and the stages left run.
-  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1'], ['link-check', 'link-check/book@1']]
+  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1']]
   const rc = await run('econ', { out: 'D:\\x\\Key', citationKey: 'Key', mode: 'complete' }, { retained, retainedDone: ['bridge'] })
   const labels = rc.calls.map((c) => c.label)
   check(!labels.some((l) => /^bridge: plan/.test(l)) && labels.some((l) => /figures/.test(l)), `mode complete again: the finished bridge is reused and the figures still run (${labels.filter((l) => /^bridge|figures/.test(l)).join(', ')})`)
@@ -3132,8 +3124,8 @@ for (const branch of ['fix', 'no_fix', 'conflict', 'unresolved']) {
   // S26 (#169): a resume after the correction cycle was recorded but before the final audit must not
   // silently reuse a branch that never relinked: it continues from the retained manifest (no second
   // cycle, no skipped round) and publishes the final audit.
-  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1'], ['link-check', 'link-check/book@1']]
-  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit', 'link-check'], finalizeRecovered: true })
+  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1']]
+  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit'], finalizeRecovered: true })
   const labels = rt.calls.map((c) => c.label)
   check(labels.includes('finalize changes') && !labels.includes('finalize plan') && !labels.includes('finalize scope'), `finalize resume (S26): the recorded cycle is not re-entered (${labels.filter((l) => /^finalize/.test(l)).join(',')})`)
   const rtText = rt.calls.map((c) => c.prompt).join('\n')
@@ -3155,8 +3147,8 @@ for (const branch of ['fix', 'no_fix', 'conflict', 'unresolved']) {
 {
   // A resume of a finalization that already published its final audit reuses it (the current audit
   // publication carries the finalization refresh scope) instead of re-running the correction round.
-  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1'], ['link-check', 'link-check/book@1']]
-  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit', 'link-check'] })
+  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1']]
+  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit'] })
   const labels = rt.calls.map((c) => c.label)
   check(labels.includes('finalize changes') && !labels.includes('finalize final') && !labels.includes('finalize plan') && rt.result.finalize.reused === true, `finalize resume: a completed finalization is reused, never relinked again (${labels.filter((l) => /^finalize/.test(l)).join(',')})`)
 }
@@ -3164,16 +3156,16 @@ for (const branch of ['fix', 'no_fix', 'conflict', 'unresolved']) {
   // hansen2021demand (2026-10-29): the resume republished Term cards and redid the link check, then reused the run-1
   // audit, and Finalize planned from it. On resume the read-only audit runs again unless the finalization already
   // published its final audit.
-  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1'], ['link-check', 'link-check/book@1']]
-  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit', 'link-check'], finalizeNoManifest: true })
+  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1']]
+  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit'], finalizeNoManifest: true })
   const labels = rt.calls.map((c) => c.label)
   check(labels.includes('audit cards') && rt.result.audit && rt.result.audit.reused !== true, `hansen2021demand: a resume reads the audit again (${labels.filter((l) => /^audit|^finalize/.test(l)).join(',')})`)
   // A run that recorded no correction cycle answers a no-op line: the stage plans, and no step reads as a fault.
   check(labels.includes('finalize plan') && rt.result.finalize && rt.result.finalize.status !== 'failed', `hansen2021demand: finalize changes with no manifest is a no-op, then the plan (${labels.filter((l) => /^finalize/.test(l)).join(',')})`)}
 {
   // A resume after the finalization published its final audit keeps that audit.
-  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1'], ['link-check', 'link-check/book@1']]
-  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit', 'link-check'] })
+  const retained = [['terms', 'terms/book@1'], ['digest', 'digest/g001@1'], ['organize', 'organize/book@1'], ['skeleton', 'skeleton/book@1'], ['figures', 'figures/book@1'], ['bridge', 'bridge/book@1'], ['audit', 'audit/book@1']]
+  const rt = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained, retainedDone: ['organize', 'skeleton', 'figures', 'bridge', 'audit'] })
   const labels = rt.calls.map((c) => c.label)
   check(!labels.includes('audit cards') && rt.result.audit && rt.result.audit.reused === true, `hansen2021demand: a finished finalization's final audit is kept on resume (${labels.filter((l) => /^audit/.test(l)).join(',')})`)
 }
@@ -3192,7 +3184,7 @@ for (const [name, o] of [['a json code fence', { driveFenced: /^audit cards$/ }]
   // S26 (#169, R0440/S26-AC06): only the finalization's final write boundary and the Term-link
   // stage itself relink. A writer that also ran a Term-link pass would see stale text and make the
   // audit meaningless; the audit is read-only and never relinks either.
-  const others = ['zt-group-cycle', 'zt-cards-layer', 'zt-cards-book', 'zt-link-check', 'zt-model-layer', 'zt-explain', 'zt-event-layer', 'zt-finding-layer', 'zt-bridge', 'zt-organize', 'zt-figures', 'zt-audit', 'zt-digest-report', 'zt-math-boundary', 'zt-math-proof', 'zt-math-theory']
+  const others = ['zt-group-cycle', 'zt-cards-layer', 'zt-cards-book', 'zt-model-layer', 'zt-explain', 'zt-event-layer', 'zt-finding-layer', 'zt-bridge', 'zt-organize', 'zt-figures', 'zt-audit', 'zt-digest-report', 'zt-math-boundary', 'zt-math-proof', 'zt-math-theory']
   const read = (id) => fs.readFileSync(path.join(workflowDir, 'modules', `${id}.js`), 'utf8')
   check(/async function ztTermLinkPass/.test(read('zt-term-link-lib')), 'S26: the shared pass lives in zt-term-link-lib')
   check(/-Step link/.test(read('zt-term-link')) && /ztTermLinkPass\(ctx/.test(read('zt-finalize')), 'v4: the term-link stage is one link drive job; the finalization round keeps the shared pass')
@@ -3324,12 +3316,6 @@ for (const kind of ['econ', 'math']) {
 // zt-history-digest: reading notes, Links, Terms and citations, with no Model, Event or Finding layer
 // ================================================================================================================
 {
-  // scheiner2022baghdad: a link check that could not plan ended quietly, and Organize ran on unchecked Links.
-  const { report, bookCalls } = await run('econ', { ...base, figures: false }, { linkCheckFails: true })
-  check(report && report.halted && report.halted.stage === 'link-check', `a failed link check stops the run (${report && report.halted && report.halted.stage})`)
-  check(!bookCalls.some((c) => c.step === 'organize-survey'), 'a failed link check starts no Organize')
-}
-{
   // scheiner2022baghdad (2026-11-04): a resume reran the reading (then normalize) jobs of a finished Cited list, and its list-finish
   // would have written the list again without a claim.
   const again = await run('econ', { out: 'D:\\x\\Key', mode: 'resume' }, { retained: [['terms', 'terms/book@1'], ['cited', 'cited/book@1'], ['digest', 'digest/g001@1'], ['digest', 'digest/g002@1']], retainedDone: ['cited'] })
@@ -3350,7 +3336,7 @@ for (const kind of ['econ', 'math']) {
   check(profile.noEventCandidates === true, 'history: the group files carry no event candidates')
   check(!['models', 'explain', 'events', 'findings', 'math'].some((m) => h.modes[m]), 'history: no mode of a layer the variant leaves out')
   check(h.modes.resume && !h.modes.resume.some((s) => /^(models|explain|events|findings|math-)/.test(s)), 'history: mode resume names only base stages')
-  check(['terms', 'cited', 'digest', 'cards', 'cards-book', 'link', 'link-check', 'term-cards', 'cited-cards', 'organize', 'bridge', 'term-link', 'audit', 'finalize', 'report'].every((s) => h.modes.resume.includes(s)), 'history: mode resume keeps the notes, the Links, the Terms and the citations')
+  check(['terms', 'cited', 'digest', 'cards', 'cards-book', 'link', 'term-cards', 'cited-cards', 'organize', 'bridge', 'term-link', 'audit', 'finalize', 'report'].every((s) => h.modes.resume.includes(s)) && !h.modes.resume.includes('link-check'), 'history: mode resume keeps the notes, the Links, the Terms and the citations (without link-check)')
 }
 {
   const { calls, bookCalls, report } = await run('history', { ...base, figures: true })
@@ -3456,7 +3442,7 @@ for (const which of ['econ', 'math']) {
   // zt-digest-lib v32 carries the seam, and the frozen build keeps it verbatim: the reader, the code and
   // the stop marker every stage relies on are in the built script.
   const { modules, script } = builds.econ
-  check(modules['zt-book-terms'] === '9' && modules['zt-digest-lib'] === '63' && modules['zt-digest-prepare'] === '24' && modules['zt-digest-report'] === '25' && modules['zt-cited-cards'] === '9' && modules['zt-workflow-lib'] === '20' && modules['zt-term-link-lib'] === '4' && modules['zt-term-link'] === '5' && modules['zt-term-cards'] === '19' && modules['zt-finalize'] === '7' && modules['zt-audit'] === '7', `lock: the frozen build carries zt-book-terms v8, zt-digest-lib v53, zt-digest-prepare v22, zt-digest-report v24, zt-cited-cards v4, zt-workflow-lib v10, zt-term-link-lib v4, zt-term-link v5, zt-term-cards v11 and zt-finalize v7 and zt-audit v7 (${modules['zt-digest-lib']}, ${modules['zt-digest-prepare']}, ${modules['zt-digest-report']})`)
+  check(modules['zt-book-terms'] === '9' && modules['zt-digest-lib'] === '63' && modules['zt-digest-prepare'] === '24' && modules['zt-digest-report'] === '26' && modules['zt-cited-cards'] === '9' && modules['zt-workflow-lib'] === '20' && modules['zt-term-link-lib'] === '4' && modules['zt-term-link'] === '5' && modules['zt-term-cards'] === '19' && modules['zt-finalize'] === '8' && modules['zt-audit'] === '7' && !modules['zt-link-check'], `lock: the frozen build carries zt-digest-report v26, zt-finalize v8, and no zt-link-check (${modules['zt-digest-lib']}, ${modules['zt-digest-prepare']}, ${modules['zt-digest-report']}, ${modules['zt-finalize']})`)
   for (const piece of ['function zdLockRefusal', "const ZD_LOCK = 'card_locked'", 'error.lock_refusal = refusal', "code: ZD_LOCK"]) {
     check(script.includes(piece), `lock: the built script carries the seam (${piece})`)
   }
@@ -3601,8 +3587,6 @@ for (const which of ['econ', 'math']) {
     cbClaim: idx((c) => c.step === 'cards-book-start'),
     bookCycle: idx((c) => c.step === 'cards-start' && /\\cards$/.test((c.options || {}).Work || '')),
     cbFinish: idx((c) => c.step === 'cards-book-finish'),
-    linkCycle: idx((c) => c.step === 'cards-start' && /cards-link/.test((c.options || {}).Work || '')),
-    linkPublish: idx((c) => c.step === 'publish' && (c.options || {}).Layer === 'link-check'),
     survey: idx((c) => c.step === 'organize-survey'),
     orgApply: idx((c) => c.step === 'organize-apply'),
     notes: idx((c) => c.step === 'cards-start' && /cards-notes/.test((c.options || {}).Work || '')),
@@ -3624,7 +3608,7 @@ for (const which of ['econ', 'math']) {
     cReport: idx((c) => c.step === 'cleanup-report'),
   }
   const inc = (...keys) => keys.every((k, i) => at[k] >= 0 && (i === 0 || at[keys[i - 1]] < at[k]))
-  check(inc('prepare', 'cbPublish', 'cbClaim', 'bookCycle', 'cbFinish', 'linkPrep', 'linkCycle', 'linkPublish', 'survey', 'orgApply', 'notes', 'orgPublish', 'skStart', 'skFinish', 'skPublish', 'figures', 'figPublish', 'bridgePlan', 'bridgeReport', 'audit', 'fPlan', 'fScope', 'tlRound', 'fFinal', 'cStart', 'cApply', 'cReport'), `#176: the moved stages' drive steps run in their stage order (${JSON.stringify(at)})`)
+  check(inc('prepare', 'cbPublish', 'cbClaim', 'bookCycle', 'cbFinish', 'linkPrep', 'survey', 'orgApply', 'notes', 'orgPublish', 'skStart', 'skFinish', 'skPublish', 'figures', 'figPublish', 'bridgePlan', 'bridgeReport', 'audit', 'fPlan', 'fScope', 'tlRound', 'fFinal', 'cStart', 'cApply', 'cReport'), `#176: the moved stages' drive steps run in their stage order (${JSON.stringify(at)})`)
   check(at.cbPublish >= 0 && at.cbPublish < at.cbClaim && at.cbClaim < at.bookCycle, `#176: the whole-book revision is published, then claimed, then cycled (${at.cbPublish},${at.cbClaim},${at.bookCycle})`)
   check(report.stages.report && report.stages.report.status === 'done' && report.stages.source && report.stages.source.status === 'done', `#176: the source and report stages, which run no command, still complete (${report.stages.source && report.stages.source.status}, ${report.stages.report && report.stages.report.status})`)
   // A resume reads its retained layers' gates through the same steps and prepares nothing.

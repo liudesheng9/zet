@@ -255,9 +255,10 @@ pub(crate) fn apply_insert_plan_into(
         .with_term(term_name),
     )?;
     let parsed = crate::parse_card_text(&text)?;
+    let restatement = i64::from(crate::entry::is_restatement_entry(&parsed.body));
     conn.execute(
-        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, term_name)
-         VALUES(?1, NULL, 0, 0, NULL, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, term_name, card_title, is_restatement)
+         VALUES(?1, NULL, 0, 0, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             plan.location,
             text,
@@ -265,7 +266,9 @@ pub(crate) fn apply_insert_plan_into(
             card_type.id(),
             facet.map(model::Facet::id),
             emphasis.map(model::Emphasis::id),
-            term_name
+            term_name,
+            parsed.title,
+            restatement
         ],
     )?;
     let row_id = conn.last_insert_rowid();

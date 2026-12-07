@@ -46,6 +46,8 @@ if ($Rest[0] -eq 'ledger') { if ($Rest[1] -eq 'next') { Emit @{ units = @() } };
 $cmd = "$($Rest[0]) $($Rest[1])"
 if ($flat -match '-Step (\S+)') { $cmd = "$($Rest[0]) $($Matches[1])" }
 if ($env:MAS_FAIL -and $flat -match $env:MAS_FAIL) { Write-Output "zt-digest math: the compiler refused"; exit 1 }
+if ($env:MAS_JSON_FAIL -and $flat -match $env:MAS_JSON_FAIL) { Write-Output '{"error":"untyped compiler failure"}'; exit 1 }
+if ($env:MAS_LOCK -and $flat -match $env:MAS_LOCK) { Emit @{ ok = $false; code = 'card_locked'; layer = 'math'; tree = 'Key'; lock_id = 9; message = 'locked by owner' } }
 # Each command writes its evidence where the real compiler does, so the step can settle it.
 $staging = if ($flat -match '-Staging (\S+)') { $Matches[1] } else { '' }
 function Evidence([string]$Rel, [string]$Root = $staging) {
@@ -69,7 +71,8 @@ switch -Regex ($cmd) {
     '^math skeleton' { Emit @{ ok = $true; units = 5; created = 5; theories = 2; applied = ($flat -match ' -Apply'); file = 'D:\x\Key\math\units.json' } }
     '^math notation-apply' {
         if ($env:MAS_NO_ANSWER -eq '1') { Emit @{ ok = $false; error = 'no notation.json' } }
-        Emit @{ ok = $true; symbols = 3; card = 'Key/1|c' }
+        if ($env:MAS_ZERO_NOTATION -eq '1') { Emit @{ ok = $true; symbols = 0; card = $null; disposition = 'no_symbols' } }
+        Emit @{ ok = $true; symbols = 3; card = 'Key/1|c'; disposition = 'applied' }
     }
     '^math notation' { Emit @{ candidates = 3; jobs = @(@{ id = 'notation'; files = @('D:\x\Key\math\notation-prefix.md'); prompt = 'p' }) } }
     '^math boundary-apply' { Emit @{ created = 3; skipped_supplied = 0; jobs = @(@{ id = 'v-b-01'; files = @('D:\x\Key\math\review-prefix.md'); prompt = 'p' }) } }
@@ -192,6 +195,25 @@ Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $defaults = Step (@('-Step', 'boundary') + $common)
 $defaultCalls = Calls
 Assert ($defaults.json -and $defaults.json.ok -eq $true -and $defaultCalls -match 'math -Step boundary -Staging .* -UnitsPerJob 4 -Supply examples') 'defaults: the script holds its own per-job size (4) and supply policy (examples)'
+
+# 9. typed card_locked propagates code/tree/lock_id and halts before ledger math; 0-symbol notation reports disposition no_symbols.
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$env:MAS_LOCK = 'math -Step skeleton'
+$locked = Step (@('-Step', 'skeleton') + $common)
+$env:MAS_LOCK = ''
+$lockedCalls = Calls
+Assert ($locked.json -and $locked.json.ok -eq $false -and $locked.json.code -eq 'card_locked' -and $locked.json.tree -eq 'Key' -and $locked.json.lock_id -eq 9) "lock: card_locked propagates typed refusal ($($locked.text))"
+Assert ($lockedCalls -notmatch 'ledger math') 'lock: halts before ledger math registration'
+
+$env:MAS_ZERO_NOTATION = '1'
+$zeroNot = Step (@('-Step', 'notation-apply') + $common)
+$env:MAS_ZERO_NOTATION = ''
+Assert ($zeroNot.json -and $zeroNot.json.ok -eq $true -and $zeroNot.json.disposition -eq 'no_symbols' -and -not $zeroNot.json.card) "notation-apply: 0-symbol table reports disposition=no_symbols and no card ($($zeroNot.text))"
+
+$env:MAS_JSON_FAIL = 'math -Step boundary'
+$jsonFail = Step (@('-Step', 'boundary') + $common)
+$env:MAS_JSON_FAIL = ''
+Assert ($jsonFail.json -and $jsonFail.json.ok -eq $false -and $jsonFail.json.step -eq 'boundary') "fail: nonzero exit carrying error JSON never becomes empty ok=true plan ($($jsonFail.text))"
 
 Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue
 Write-Host ''

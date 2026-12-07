@@ -59,8 +59,8 @@ pattern!(REFUSED, r"(?i)^(\S+): ");
 pattern!(LIST_ITEM, r"(?i)^\s*-");
 pattern!(COMMA, r",");
 
-const STEPS: [&str; 16] = [
-    "brief", "validate", "plan-status", "apply", "derive", "review", "review-audit", "split", "close", "defer", "report", "resume", "explain", "explain-check",
+const STEPS: [&str; 17] = [
+    "brief", "fill", "validate", "plan-status", "apply", "derive", "review", "review-audit", "split", "close", "defer", "report", "resume", "explain", "explain-check",
     "explain-apply", "explain-report",
 ];
 /// Folds one move map (old address → new address, every Card a write renumbered) into the run's
@@ -173,6 +173,7 @@ struct Compiler {
     /// Multi-batch mode suppresses per-batch stdout and captures the last JSON object here.
     silent_out: bool,
     last_out: Option<Value>,
+    brief_cache: Option<context::BriefBatchCache>,
 }
 
 /// What explain-apply would do with one job's result file.
@@ -600,6 +601,9 @@ fn cli_inner(
     let work = if has_batches {
         String::new()
     } else {
+        if step == "fill" {
+            bail!("model -Step fill requires -BatchesFile");
+        }
         let w = a.required("Work")?;
         if w.is_empty() {
             bail!("Cannot bind argument to parameter 'Work' because it is an empty string.");
@@ -726,6 +730,7 @@ fn new_compiler_with_state(
         renamed: BTreeMap::new(),
         silent_out,
         last_out: None,
+        brief_cache: None,
     })
 }
 
@@ -763,9 +768,9 @@ fn validate_batches_manifest(
 ) -> Result<(String, Vec<BatchSpec>)> {
     if !matches!(
         step,
-        "brief" | "derive" | "review" | "review-audit" | "split" | "close" | "report" | "explain" | "explain-apply"
+        "brief" | "fill" | "derive" | "review" | "review-audit" | "split" | "close" | "report" | "explain" | "explain-apply"
     ) {
-        bail!("-BatchesFile supports brief, derive, review, review-audit, split, close, report, explain, explain-apply (not {step})");
+        bail!("-BatchesFile supports brief, fill, derive, review, review-audit, split, close, report, explain, explain-apply (not {step})");
     }
     if staging.trim().is_empty() {
         bail!("-BatchesFile requires an explicit -Staging folder");
@@ -784,7 +789,7 @@ fn validate_batches_manifest(
     let key_prefix = format!("{}/", key.to_ascii_lowercase());
     let requires_existing_state = matches!(
         step,
-        "derive" | "review" | "review-audit" | "split" | "close" | "report" | "explain" | "explain-apply"
+        "fill" | "derive" | "review" | "review-audit" | "split" | "close" | "report" | "explain" | "explain-apply"
     );
     for (idx, item) in items.iter().enumerate() {
         let obj = item.as_object().with_context(|| format!("-BatchesFile entry {idx} must be an object"))?;
@@ -930,35 +935,62 @@ fn run_batches(
         return Ok(0);
     }
 
+    let is_fill = base_p.step == "fill";
+    if is_fill && renew_units.trim().is_empty() {
+        anyhow::bail!("model -Step fill -BatchesFile requires -RenewUnits");
+    }
     let mut zt = crate::zt::start()?;
     let mut has_renew = false;
     let mut renewed_models: HashSet<String> = HashSet::new();
     let mut released_models: HashSet<String> = HashSet::new();
+    let mut model_claims: HashMap<String, (String, i64)> = HashMap::new();
+    let mut cached_prepared: Option<crate::ledger::Prepared> = None;
     let mut renew_summary = Value::Null;
     if !renew_units.trim().is_empty() {
         has_renew = true;
         let (pairs, mut unit_to_model) = load_renew_units_map(renew_units)?;
         if !pairs.is_empty() {
+            let token_by_unit: HashMap<&str, i64> = pairs.iter().map(|(u, t)| (u.as_str(), *t)).collect();
             let p = crate::ledger::Prepared::read(&base_p.staging, &mut zt)?;
-            // Also resolve unit -> model from the ledger itself if the units file omitted `inputs`.
-            if let Ok(conn) = crate::ledger::connect(&p.out.join("ledger.sqlite3"), false) {
-                for (uid, _) in &pairs {
-                    if !unit_to_model.contains_key(uid)
-                        && let Ok(raw_inp) = conn.query_row("SELECT inputs_json FROM units WHERE id=?1", [uid], |r| r.get::<_, String>(0))
-                        && let Ok(v) = serde_json::from_str::<Value>(&raw_inp)
-                    {
-                        let m = v.get("header").or_else(|| v.get("model")).and_then(Value::as_str).unwrap_or("").trim();
-                        if !m.is_empty() {
-                            unit_to_model.insert(uid.clone(), m.to_string());
+            // Bind every unit in -RenewUnits against the ledger's frozen `inputs_json` (refuse mismatches).
+            let conn = crate::ledger::connect(&p.out.join("ledger.sqlite3"), false)?;
+            for (uid, _) in &pairs {
+                if let Ok((layer, raw_inp)) = conn.query_row(
+                    "SELECT layer, inputs_json FROM units WHERE id=?1",
+                    [uid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    if is_fill && layer != "models" {
+                        anyhow::bail!("-RenewUnits entry `{uid}` belongs to ledger layer `{layer}`, not `models`");
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw_inp) {
+                        let db_model = v.get("header").or_else(|| v.get("model")).and_then(Value::as_str).unwrap_or("").trim();
+                        if !db_model.is_empty() {
+                            if let Some(json_model) = unit_to_model.get(uid)
+                                && !ps::eq(json_model, db_model)
+                            {
+                                anyhow::bail!(
+                                    "-RenewUnits entry `{uid}` claims model `{json_model}` but ledger records `{db_model}`"
+                                );
+                            }
+                            unit_to_model.insert(uid.clone(), db_model.to_string());
                         }
                     }
                 }
             }
-            let res = crate::ledger::renew_batch(&p, &pairs)?;
+            let res = if is_fill {
+                crate::ledger::renew_batch_with_lease(&p, &pairs, 7200)?
+            } else {
+                crate::ledger::renew_batch(&p, &pairs)?
+            };
             for ren in list(&res["renewed"]) {
                 let uid = s(&ren["unit"]);
                 if let Some(m) = unit_to_model.get(&uid) {
-                    renewed_models.insert(m.to_ascii_lowercase());
+                    let low = m.to_ascii_lowercase();
+                    renewed_models.insert(low.clone());
+                    if let Some(&tok) = token_by_unit.get(uid.as_str()) {
+                        model_claims.insert(low, (uid, tok));
+                    }
                 }
             }
             for rel in list(&res["released"]) {
@@ -967,17 +999,25 @@ fn run_batches(
                     released_models.insert(m.to_ascii_lowercase());
                 }
             }
+            cached_prepared = Some(p);
             renew_summary = res;
         }
     }
 
+    if is_fill && cached_prepared.is_none() {
+        cached_prepared = Some(crate::ledger::Prepared::read(&base_p.staging, &mut zt)?);
+    }
+
     let needs_lock_preflight = matches!(
         base_p.step.as_str(),
-        "brief" | "derive" | "review" | "split" | "close" | "report" | "explain" | "explain-apply"
+        "brief" | "fill" | "derive" | "review" | "split" | "close" | "report" | "explain" | "explain-apply"
     );
     let mut batch_results: Vec<Value> = Vec::with_capacity(specs.len());
     let mut all_jobs: Vec<Value> = Vec::new();
     let mut all_ok = true;
+    let is_brief = base_p.step == "brief";
+    let mut brief_cache = is_brief.then(context::BriefBatchCache::default);
+    let mut unlocked_view: Option<(Value, u64)> = None;
 
     for (idx, spec) in specs.iter().enumerate() {
         let mut p = Params {
@@ -1026,76 +1066,224 @@ fn run_batches(
             }
         }
 
-        if needs_lock_preflight {
-            match crate::lockcheck::preflight(&mut zt, "model", &base_p.step, &key) {
-                Ok(Some(refusal)) => {
-                    batch_results.push(json!({ "work": spec.work, "status": "locked", "refusal": refusal }));
-                    for rem in &specs[idx + 1..] {
-                        batch_results.push(json!({ "work": rem.work, "status": "not_run" }));
-                    }
-                    let code = crate::lockcheck::refusal_code(&refusal);
-                    let out = json!({
-                        "ok": false,
-                        "step": base_p.step,
-                        "code": code,
-                        "refusal": refusal,
-                        "renew": renew_summary,
-                        "batches": batch_results,
-                        "jobs": all_jobs,
-                    });
-                    util::print_line(&ps::json_compact(&out))?;
-                    return Ok(crate::lockcheck::LOCKED_EXIT);
+        let mut brief_backups: Vec<(String, Option<String>)> = Vec::new();
+        if is_brief {
+            brief_backups.push((
+                st_path.clone(),
+                if ps::exists(&st_path) { Some(std::fs::read_to_string(&st_path)?) } else { None },
+            ));
+            for m in &batch_models {
+                let m_dir = ps::join(&spec.work, &slug_of(m));
+                for fname in ["context.md", "brief-job.md", "tables.json", "inventory.json", "read-only.allow.txt"] {
+                    let fpath = ps::join(&m_dir, fname);
+                    brief_backups.push((
+                        fpath.clone(),
+                        if ps::exists(&fpath) { Some(std::fs::read_to_string(&fpath)?) } else { None },
+                    ));
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    if is_transport_fault(&err) {
-                        batch_results.push(json!({
-                            "work": spec.work,
-                            "status": "transport_fault",
-                            "error": format!("{err:#}"),
-                        }));
+            }
+        }
+        let restore_brief_backups = |backups: &[(String, Option<String>)]| -> Result<()> {
+            for (path, prev) in backups {
+                match prev {
+                    Some(text) => util::write_atomic(path, text)?,
+                    None => {
+                        if ps::exists(path) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        let max_attempts = if is_brief { 2 } else { 1 };
+        let mut attempt = 0;
+        let mut finished_batch: Option<Result<(i32, Value)>> = None;
+        let mut early_return: Option<i32> = None;
+
+        while attempt < max_attempts {
+            attempt += 1;
+            let mut view_before: Option<(Value, u64)> = None;
+            if is_brief {
+                match zt.archive_view() {
+                    Ok(view) => {
+                        if let Some(rev) = view["archive_revision"].as_u64() {
+                            let id = view["archive_identity"].clone();
+                            if let Some(cache) = brief_cache.as_mut() {
+                                cache.sync_archive_view(rev, &id);
+                            }
+                            view_before = Some((id, rev));
+                        }
+                    }
+                    Err(err) => {
+                        if is_transport_fault(&err) {
+                            batch_results.push(json!({
+                                "work": spec.work,
+                                "status": "transport_fault",
+                                "error": format!("{err:#}"),
+                            }));
+                            for rem in &specs[idx + 1..] {
+                                batch_results.push(json!({ "work": rem.work, "status": "not_run" }));
+                            }
+                            let out = json!({
+                                "ok": false,
+                                "step": base_p.step,
+                                "stop_reason": "transport",
+                                "error": format!("{err:#}"),
+                                "renew": renew_summary,
+                                "batches": batch_results,
+                                "jobs": all_jobs,
+                            });
+                            util::print_line(&ps::json_compact(&out))?;
+                            return Ok(1);
+                        }
+                        finished_batch = Some(Err(err));
+                        break;
+                    }
+                }
+            }
+
+            let skip_preflight = is_brief
+                && view_before.is_some()
+                && unlocked_view.as_ref() == view_before.as_ref();
+            if needs_lock_preflight && !skip_preflight {
+                let pf_res = if is_brief && !key.trim().is_empty() {
+                    crate::lockcheck::preflight_strict(&mut zt, "model", &base_p.step, &key)
+                } else {
+                    crate::lockcheck::preflight(&mut zt, "model", &base_p.step, &key)
+                };
+                match pf_res {
+                    Ok(Some(refusal)) => {
+                        batch_results.push(json!({ "work": spec.work, "status": "locked", "refusal": refusal }));
                         for rem in &specs[idx + 1..] {
                             batch_results.push(json!({ "work": rem.work, "status": "not_run" }));
                         }
+                        let code = crate::lockcheck::refusal_code(&refusal);
                         let out = json!({
                             "ok": false,
                             "step": base_p.step,
-                            "stop_reason": "transport",
-                            "error": format!("{err:#}"),
+                            "code": code,
+                            "refusal": refusal,
                             "renew": renew_summary,
                             "batches": batch_results,
                             "jobs": all_jobs,
                         });
                         util::print_line(&ps::json_compact(&out))?;
-                        return Ok(1);
+                        early_return = Some(crate::lockcheck::LOCKED_EXIT);
+                        break;
                     }
-                    all_ok = false;
-                    batch_results.push(json!({
-                        "work": spec.work,
-                        "status": "failed",
-                        "error": format!("{err:#}"),
-                    }));
-                    continue;
+                    Ok(None) => {
+                        if is_brief {
+                            unlocked_view = view_before.clone();
+                        }
+                    }
+                    Err(err) => {
+                        if is_transport_fault(&err) {
+                            batch_results.push(json!({
+                                "work": spec.work,
+                                "status": "transport_fault",
+                                "error": format!("{err:#}"),
+                            }));
+                            for rem in &specs[idx + 1..] {
+                                batch_results.push(json!({ "work": rem.work, "status": "not_run" }));
+                            }
+                            let out = json!({
+                                "ok": false,
+                                "step": base_p.step,
+                                "stop_reason": "transport",
+                                "error": format!("{err:#}"),
+                                "renew": renew_summary,
+                                "batches": batch_results,
+                                "jobs": all_jobs,
+                            });
+                            util::print_line(&ps::json_compact(&out))?;
+                            return Ok(1);
+                        }
+                        finished_batch = Some(Err(err));
+                        break;
+                    }
                 }
             }
-        }
 
-        let mut taken_zt = Some(zt);
-        let step_res: Result<(i32, Value)> = (|| {
-            let mut c = new_compiler(
-                p,
-                docs.clone(),
-                explain_args.to_string(),
-                limits.to_string(),
-                helper.to_string(),
-                taken_zt.take(),
-                true,
-            )?;
-            let rc_res = c.run_step();
-            taken_zt = c.zt.take();
-            let rc = rc_res?;
-            let last = c.last_out.unwrap_or_else(|| json!({}));
-            if !spec.jobs_file.is_empty() {
+            let mut taken_zt = Some(zt);
+            let mut taken_cache = brief_cache.take();
+            let step_res: Result<(i32, Value)> = if is_fill {
+                run_fill_batch(
+                    &p,
+                    spec,
+                    docs,
+                    explain_args,
+                    limits,
+                    helper,
+                    &mut taken_zt,
+                    cached_prepared.as_ref().expect("fill batch Prepared"),
+                    &model_claims,
+                )
+            } else {
+                (|| {
+                    let mut c = new_compiler(
+                        p.clone(),
+                        docs.clone(),
+                        explain_args.to_string(),
+                        limits.to_string(),
+                        helper.to_string(),
+                        taken_zt.take(),
+                        true,
+                    )?;
+                    c.brief_cache = taken_cache.take();
+                    let rc_res = c.run_step();
+                    taken_zt = c.zt.take();
+                    taken_cache = c.brief_cache.take();
+                    let rc = rc_res?;
+                    let last = c.last_out.unwrap_or_else(|| json!({}));
+                    Ok((rc, last))
+                })()
+            };
+            zt = match taken_zt {
+                Some(client) => client,
+                None => crate::zt::start()?,
+            };
+            brief_cache = taken_cache;
+
+            if is_brief {
+                let view_changed = match (&step_res, &view_before) {
+                    (Err(err), _) if format!("{err:#}").contains("read_view_changed") => true,
+                    (Ok(_), Some((id_b, rev_b))) => match zt.archive_view() {
+                        Ok(view_after) => {
+                            view_after["archive_revision"].as_u64() != Some(*rev_b)
+                                || view_after["archive_identity"] != *id_b
+                        }
+                        Err(err) if is_transport_fault(&err) => {
+                            restore_brief_backups(&brief_backups)?;
+                            finished_batch = Some(Err(err));
+                            break;
+                        }
+                        Err(_) => true,
+                    },
+                    _ => false,
+                };
+                if view_changed {
+                    restore_brief_backups(&brief_backups)?;
+                    if let Some(cache) = brief_cache.as_mut() {
+                        cache.invalidate_archive();
+                    }
+                    unlocked_view = None;
+                    if attempt < max_attempts {
+                        continue;
+                    }
+                    if step_res.is_ok() {
+                        finished_batch = Some(Err(anyhow::anyhow!(
+                            "read_view_changed: archive view changed during brief batch `{}`",
+                            spec.work
+                        )));
+                        break;
+                    }
+                }
+            }
+
+            if let Ok((_, last)) = &step_res
+                && !spec.jobs_file.is_empty()
+            {
                 let jobs = last.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
                 if let Some(parent) = std::path::Path::new(&spec.jobs_file).parent()
                     && !parent.as_os_str().is_empty()
@@ -1104,12 +1292,14 @@ fn run_batches(
                 }
                 util::write_atomic(&spec.jobs_file, &serde_json::to_string_pretty(&jobs)?)?;
             }
-            Ok((rc, last))
-        })();
-        zt = match taken_zt {
-            Some(client) => client,
-            None => crate::zt::start()?,
-        };
+            finished_batch = Some(step_res);
+            break;
+        }
+
+        if let Some(code) = early_return {
+            return Ok(code);
+        }
+        let step_res = finished_batch.expect("batch executed");
         match step_res {
             Ok((rc, last)) => {
                 let jobs = last.get("jobs").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1185,6 +1375,266 @@ fn run_batches(
     });
     util::print_line(&ps::json_compact(&out))?;
     Ok(if all_ok { 0 } else { 1 })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_fill_batch(
+    p: &Params,
+    spec: &BatchSpec,
+    docs: &Docs,
+    explain_args: &str,
+    limits: &str,
+    helper: &str,
+    taken_zt: &mut Option<crate::zt::Zt>,
+    prep: &crate::ledger::Prepared,
+    model_claims: &HashMap<String, (String, i64)>,
+) -> Result<(i32, Value)> {
+    let run_fresh = |step_p: Params,
+                     zt_slot: &mut Option<crate::zt::Zt>,
+                     f: &dyn Fn(&mut Compiler) -> Result<Value>|
+     -> Result<Value> {
+        let mut c = new_compiler(
+            step_p,
+            docs.clone(),
+            explain_args.to_string(),
+            limits.to_string(),
+            helper.to_string(),
+            zt_slot.take(),
+            true,
+        )?;
+        let res = f(&mut c);
+        *zt_slot = c.zt.take();
+        res
+    };
+
+    // Stage 1: read-only plan-status (includes BOM, formal plan_faults, cross_plan_ownership_faults).
+    let status_out = run_fresh(
+        Params { step: "plan-status".to_string(), models: String::new(), ..p.clone() },
+        taken_zt,
+        &|c| {
+            c.step_plan_status()?;
+            Ok(c.last_out.take().unwrap_or_else(|| json!({})))
+        },
+    )?;
+    let plans: Vec<Value> = list(&status_out["plans"]).into_iter().cloned().collect();
+    let leaf = ps::leaf(&spec.work);
+    let drive_dir = if !spec.jobs_file.is_empty() && !ps::parent(&spec.jobs_file).is_empty() {
+        ps::parent(&spec.jobs_file)
+    } else {
+        ps::join(&ps::join(&p.staging, "models"), "drive")
+    };
+    if !drive_dir.is_empty() && !leaf.is_empty() {
+        std::fs::create_dir_all(&drive_dir)?;
+        util::write_atomic(
+            ps::join(&drive_dir, &format!("plan-status.{leaf}.json")),
+            &serde_json::to_string_pretty(&plans)?,
+        )?;
+    }
+
+    let wanted: Vec<String> = COMMA
+        .split(&p.models)
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+    let in_scope = |m: &str| wanted.is_empty() || wanted.iter().any(|w| ps::eq(w, m));
+
+    let planned_rows: Vec<&Value> = plans
+        .iter()
+        .filter(|row| row["status"] == json!("planned") && in_scope(&s(&row["model"])))
+        .collect();
+    let plan_failed: Vec<String> = plans
+        .iter()
+        .filter(|row| row["status"] == json!("failed") && in_scope(&s(&row["model"])))
+        .map(|row| s(&row["model"]))
+        .collect();
+
+    // Stage 2: model-deps across claimed planned units (fail closed on missing claim, missing row, ok != true, or error).
+    let mut planned_targets: Vec<(String, i64, String)> = Vec::new();
+    let mut claim_failed: Vec<String> = Vec::new();
+    for row in &planned_rows {
+        let model = s(&row["model"]);
+        if let Some((uid, tok)) = model_claims.get(&model.to_ascii_lowercase()) {
+            planned_targets.push((uid.clone(), *tok, model));
+        } else if !model.is_empty() && !claim_failed.iter().any(|x| ps::eq(x, &model)) {
+            claim_failed.push(model);
+        }
+    }
+    // Transitive dependents of in-batch `plan_failed` siblings (`take`/`of`/`rests` + `imports`)
+    // must be treated as unavailable producers so model_deps_batch_excluding returns them to `registered`
+    // (`waiting: true`) and step_defer sets their plans aside before apply.
+    let mut blocked_in_batch: HashSet<String> = plan_failed.iter().map(|m| m.to_ascii_lowercase()).collect();
+    let mut import_only_waits: Vec<String> = Vec::new();
+    if !blocked_in_batch.is_empty() {
+        let mut parsed_planned: Vec<(String, Value)> = Vec::new();
+        for row in &planned_rows {
+            let model = s(&row["model"]);
+            let plan_path = ps::join(&ps::join(&p.work, &slug_of(&model)), "plan.json");
+            if let Ok(plan_val) = util::read_json(&plan_path) {
+                parsed_planned.push((model, plan_val));
+            }
+        }
+        loop {
+            let mut added = false;
+            for (model, plan_val) in &parsed_planned {
+                let low = model.to_ascii_lowercase();
+                if blocked_in_batch.contains(&low) {
+                    continue;
+                }
+                let ref_hits = crate::ledger::plan_cross_refs(plan_val)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|r| {
+                        r.split_once('#')
+                            .is_some_and(|(other, _)| blocked_in_batch.contains(&other.to_ascii_lowercase()))
+                    });
+                let import_hits = list(&plan_val["imports"]).into_iter().any(|imp| {
+                    let target = s(imp).split('#').next().unwrap_or("").trim().to_ascii_lowercase();
+                    !target.is_empty() && blocked_in_batch.contains(&target)
+                });
+                if ref_hits || import_hits {
+                    blocked_in_batch.insert(low);
+                    if import_hits && !ref_hits {
+                        import_only_waits.push(model.clone());
+                    }
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    let mut deferred: Vec<(String, &'static str)> = Vec::new();
+    if !planned_targets.is_empty() {
+        let pairs: Vec<(String, i64)> = planned_targets.iter().map(|(u, t, _)| (u.clone(), *t)).collect();
+        let mut zt = match taken_zt.take() {
+            Some(client) => client,
+            None => crate::zt::start()?,
+        };
+        let deps_res = crate::ledger::finish_batch::model_deps_batch_excluding(prep, &mut zt, &pairs, &blocked_in_batch);
+        *taken_zt = Some(zt);
+        let deps = deps_res?;
+        let mut by_unit: HashMap<String, &Value> = HashMap::new();
+        for row in list(&deps["results"]) {
+            let uid = s(&row["unit"]);
+            if !uid.is_empty() {
+                by_unit.insert(uid, row);
+            }
+        }
+        for (uid, _, model) in &planned_targets {
+            let reason = match by_unit.get(uid) {
+                None => Some("refused"),
+                Some(row) if row["ok"] == json!(true) && row["waiting"] == json!(true) => Some("waiting"),
+                Some(row) if row["ok"] != json!(true) || row["error"].as_str().is_some_and(|e| !e.is_empty()) => Some("refused"),
+                Some(_) => None,
+            };
+            if let Some(why) = reason
+                && !deferred.iter().any(|(m, _)| ps::eq(m, model))
+            {
+                deferred.push((model.clone(), why));
+            }
+        }
+    }
+    for model in import_only_waits {
+        if !claim_failed.iter().any(|x| ps::eq(x, &model))
+            && !deferred.iter().any(|(m, _)| ps::eq(m, &model))
+        {
+            deferred.push((model, "waiting"));
+        }
+    }
+
+    // Stage 3: defer released/waiting/refused models BEFORE reloading Compiler for apply (A11).
+    if !deferred.is_empty() {
+        let deferred_csv = deferred.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>().join(",");
+        run_fresh(
+            Params { step: "defer".to_string(), models: deferred_csv, ..p.clone() },
+            taken_zt,
+            &|c| {
+                c.step_defer()?;
+                Ok(c.last_out.take().unwrap_or_else(|| json!({})))
+            },
+        )?;
+    }
+
+    let go_rows: Vec<&Value> = planned_rows
+        .iter()
+        .copied()
+        .filter(|row| {
+            let m = s(&row["model"]);
+            !claim_failed.iter().any(|x| ps::eq(x, &m))
+                && !deferred.iter().any(|(d, _)| ps::eq(d, &m))
+        })
+        .collect();
+    let go_models: Vec<String> = go_rows.iter().map(|row| s(&row["model"])).collect();
+    let planned_hashes: HashMap<String, String> = go_rows
+        .iter()
+        .filter_map(|row| {
+            let m = s(&row["model"]).to_ascii_lowercase();
+            let h = s(&row["plan_hash"]);
+            (!m.is_empty() && !h.is_empty()).then_some((m, h))
+        })
+        .collect();
+    let derive = go_rows.iter().any(|p| p["derivations"].as_u64().unwrap_or(0) > 0);
+    let review = go_rows.iter().any(|p| {
+        p["review"] == json!(true)
+            || ps::eq(&s(&p["level"]), "empirical")
+            || (ps::eq(&s(&p["level"]), "formal") && p["math_unit"] != json!(true))
+    });
+
+    // Stage 4: reload fresh Compiler from disk AFTER model_deps_batch & defer (preserving refs/producer, A11)
+    // and restrict step_apply_only to surviving conflict-free `go_models` (A13), bound to `planned_hashes`.
+    let (jobs, apply_failed) = if go_models.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let apply_out = run_fresh(
+            Params { step: "apply".to_string(), models: go_models.join(","), ..p.clone() },
+            taken_zt,
+            &|c| {
+                c.step_apply_only(Some(&go_models), Some(&planned_hashes))?;
+                Ok(c.last_out.take().unwrap_or_else(|| json!({})))
+            },
+        )?;
+        let jobs = list(&apply_out["jobs"]).into_iter().cloned().collect::<Vec<_>>();
+        let failed = list(&apply_out["models"])
+            .into_iter()
+            .filter(|m| m["status"] == json!("failed"))
+            .map(|m| s(&m["model"]))
+            .collect::<Vec<_>>();
+        (jobs, failed)
+    };
+
+    let mut failed_models: Vec<String> = Vec::new();
+    for m in plan_failed.into_iter().chain(claim_failed).chain(apply_failed) {
+        if !m.is_empty() && !failed_models.iter().any(|x| ps::eq(x, &m)) {
+            failed_models.push(m);
+        }
+    }
+    let deferred_str = deferred
+        .iter()
+        .map(|(m, why)| format!("{m}:{why}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    let statuses_str = plans
+        .iter()
+        .map(|row| format!("{}:{}", s(&row["model"]), s(&row["status"])))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ok = failed_models.is_empty();
+    let mut out = json!({
+        "ok": ok,
+        "step": "fill",
+        "plans": plans.len(),
+        "derive": derive,
+        "review": review,
+        "deferred": deferred_str,
+        "statuses": statuses_str,
+        "jobs": jobs,
+    });
+    if !failed_models.is_empty() {
+        out["failed"] = json!(failed_models.join(","));
+    }
+    Ok((if ok { 0 } else { 1 }, out))
 }
 
 impl Compiler {
@@ -1377,6 +1827,278 @@ fn head_r2_note(model: &str, check_lines: &[String]) -> Option<String> {
         "## 修正：[[{model}]]\n\n构建检查（模型头卡短句 R2）：这张模型卡正文有以下句子超过 40 个汉字：\n{}\n把上述长句拆成 40 字以内的短句，保留全部问题、概要、数据、样本、比较对象、单位、限定条件和既有链接；不要改动 **结构**、**引入**、**分部**、**主要估计** 等脚本节，不要移动卡片。改完照常运行 CHECK。\n",
         r2.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
     ))
+}
+
+/// Extract `close` 修正 notes from `zt-check --model <head> --skip-shared` output (S7):
+/// 1. Blocking head `R2` (>40 chars) via [`head_r2_note`].
+/// 2. Blocking `R22` (bare LaTeX / unbalanced math), `FM1`–`FM6`, and `EM1`–`EM5` faults on the
+///    model head and its owned non-shared parts. `skip_fm` / `skip_em` prevent duplicating lines
+///    already emitted by `formal_check` / `evidence_check` in the same `close` round.
+fn skip_shared_close_entries(
+    model: &str,
+    own_addrs: &BTreeSet<String>,
+    check_lines: &[String],
+    skip_fm: bool,
+    skip_em: bool,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(note) = head_r2_note(model, check_lines) {
+        out.push((model.to_string(), note));
+    }
+    let mut by_card: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in check_lines {
+        let Some((addr_raw, msg_raw)) = line.trim().split_once(' ') else { continue };
+        let addr = addr_raw.trim();
+        let msg = msg_raw.trim();
+        if msg.contains("(advisory)") {
+            continue;
+        }
+        let is_own = ps::eq(addr, model) || own_addrs.iter().any(|o| ps::eq(o, addr));
+        if !is_own {
+            continue;
+        }
+        let rule = msg.split_whitespace().next().unwrap_or("");
+        // Skip head R2 here since `head_r2_note` already formats it separately.
+        if ps::eq(addr, model) && rule.eq_ignore_ascii_case("R2") {
+            continue;
+        }
+        let is_r = rule.len() >= 2
+            && rule[..1].eq_ignore_ascii_case("R")
+            && rule[1..].bytes().all(|b| b.is_ascii_digit());
+        let is_fm = !skip_fm
+            && rule.len() >= 3
+            && rule[..2].eq_ignore_ascii_case("FM")
+            && rule[2..].bytes().all(|b| b.is_ascii_digit());
+        let is_em = !skip_em
+            && rule.len() >= 3
+            && rule[..2].eq_ignore_ascii_case("EM")
+            && rule[2..].bytes().all(|b| b.is_ascii_digit());
+        if is_r || is_fm || is_em {
+            by_card.entry(addr.to_string()).or_default().push(msg.to_string());
+        }
+    }
+    let keep = "不要增删其余内容，不要移动卡片。改完照常运行 CHECK。";
+    for (addr, lines) in by_card {
+        out.push((
+            addr.clone(),
+            format!(
+                "## 修正：[[{addr}]]\n\n构建检查（--skip-shared 公式与卡片格式，模型 [[{model}]]）：\n{}\n{keep}\n",
+                lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+            ),
+        ));
+    }
+    out
+}
+
+/// Convert blocking faults from `zt-check --model <head> --settings --format json` into `close`
+/// 修正 notes (S7), routing every fault to an owned card (falling back to notation/setting/head)
+/// so no blocking `--settings` fault is silently dropped.
+fn settings_close_entries(
+    model: &str,
+    own_addrs: &BTreeSet<String>,
+    report: &Value,
+) -> Vec<(String, String)> {
+    if report["ok"].as_bool() == Some(true) {
+        return Vec::new();
+    }
+    let is_empirical = ps::eq(&s(&report["level"]), "empirical");
+    let keys: &[&str] = if is_empirical {
+        &[
+            "place",
+            "uncovered",
+            "unused",
+            "variant_change",
+            "spec_in_chapter",
+            "equation",
+            "assumption",
+            "start",
+            "order",
+            "roles",
+        ]
+    } else {
+        &[
+            "missing",
+            "place",
+            "outside",
+            "inside",
+            "stated",
+            "notation",
+            "start",
+            "misfiled",
+            "order",
+            "uncovered",
+            "unused",
+            "first",
+            "format",
+            "repeat",
+            "cite",
+        ]
+    };
+    let notation_target = if is_empirical {
+        s(&report["variables"])
+    } else {
+        s(&report["notation_card"])
+    };
+    let root_target = if is_empirical {
+        s(&report["data"])
+    } else {
+        s(&report["setting"])
+    };
+    let resolve_owned = |cand: &str| -> String {
+        if !cand.is_empty() && (ps::eq(cand, model) || own_addrs.iter().any(|o| ps::eq(o, cand))) {
+            return cand.to_string();
+        }
+        if !root_target.is_empty() && own_addrs.iter().any(|o| ps::eq(o, &root_target)) {
+            return root_target.clone();
+        }
+        model.to_string()
+    };
+    let mut by_card: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for k in keys {
+        for f in list(&report[k]) {
+            let fix = s(&f["fix"]);
+            if fix.is_empty() {
+                continue;
+            }
+            let raw_card = s(&f["card"]);
+            let target = if !raw_card.is_empty() {
+                resolve_owned(&raw_card)
+            } else if matches!(*k, "notation" | "first" | "unused") && !notation_target.is_empty() {
+                resolve_owned(&notation_target)
+            } else {
+                resolve_owned(&root_target)
+            };
+            by_card.entry(target).or_default().push(format!("{k}: {fix}"));
+        }
+    }
+    // Fail-closed: if `ok == false` even when detailed fix entries were absent, route a blocking note to head.
+    if by_card.is_empty() && report["ok"].as_bool() == Some(false) {
+        by_card
+            .entry(model.to_string())
+            .or_default()
+            .push("settings_blocking: --settings 检查未通过（请检查本模型设定与记号卡）。".to_string());
+    }
+    let keep = "不要增删其余内容，不要移动卡片（如涉及卡片归档位置问题请在回报中说明）。改完照常运行 CHECK。";
+    by_card
+        .into_iter()
+        .map(|(at, lines)| {
+            (
+                at.clone(),
+                format!(
+                    "## 修正：[[{at}]]\n\n构建检查（--settings 设定与记号，模型 [[{model}]]）：\n{}\n{keep}\n",
+                    lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Convert blocking faults from `zt-check --model <head> --network` into `close` 修正 notes (S7),
+/// avoiding duplication of formal Layer 1 faults already reported by `formal::role_entries`.
+fn network_close_entries(
+    model: &str,
+    own_addrs: &BTreeSet<String>,
+    st: &Value,
+    report: &zt_check::post_digest::network::NetworkReport,
+    skip_layer1_formal: bool,
+) -> Vec<(String, String)> {
+    if report.ok {
+        return Vec::new();
+    }
+    let mut block_head: BTreeMap<String, String> = BTreeMap::new();
+    for b in list(&st["blocks"]) {
+        let id = s(&b["id"]);
+        let head = s(&b["head"]);
+        if !id.is_empty() && !head.is_empty() {
+            block_head.insert(id, head);
+        }
+    }
+    let resolve_owned = |cand: &str| -> String {
+        if !cand.is_empty() && (ps::eq(cand, model) || own_addrs.iter().any(|o| ps::eq(o, cand))) {
+            return cand.to_string();
+        }
+        model.to_string()
+    };
+    let mut by_card: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in &report.forward {
+        let fix = s(&f["fix"]);
+        if fix.is_empty() {
+            continue;
+        }
+        let cards: Vec<String> = list(&f["cards"]).into_iter().map(s).filter(|c| !c.is_empty()).collect();
+        if cards.is_empty() {
+            by_card.entry(model.to_string()).or_default().push(format!("forward: {fix}"));
+        } else {
+            for c in cards {
+                by_card.entry(resolve_owned(&c)).or_default().push(format!("forward: {fix}"));
+            }
+        }
+    }
+    for u in &report.unanchored {
+        let fix = s(&u["fix"]);
+        if fix.is_empty() {
+            continue;
+        }
+        let b_id = s(&u["block"]);
+        let head = block_head.get(&b_id).map(String::as_str).unwrap_or("");
+        by_card.entry(resolve_owned(head)).or_default().push(format!("unanchored: {fix}"));
+    }
+    for l in &report.leads {
+        let fix = s(&l["fix"]);
+        if fix.is_empty() {
+            continue;
+        }
+        let b_id = s(&l["block"]);
+        let head = block_head.get(&b_id).map(String::as_str).unwrap_or("");
+        by_card.entry(resolve_owned(head)).or_default().push(format!("lead: {fix}"));
+    }
+    for p in &report.parts {
+        let fix = s(&p["fix"]);
+        let addr = s(&p["address"]);
+        if !fix.is_empty() {
+            by_card.entry(resolve_owned(&addr)).or_default().push(format!("parts: {fix}"));
+        }
+    }
+    const LAYER1_KINDS: [&str; 7] = [
+        "formal_shape",
+        "setting_dependency",
+        "criterion_unbound",
+        "result_unbound",
+        "proof_unbound",
+        "experiment_unbound",
+        "symbol_uncovered",
+    ];
+    for f in &report.formal {
+        let kind = s(&f["kind"]);
+        if skip_layer1_formal && LAYER1_KINDS.contains(&kind.as_str()) {
+            continue;
+        }
+        let fix = s(&f["fix"]);
+        let card = s(&f["card"]);
+        if !fix.is_empty() {
+            by_card.entry(resolve_owned(&card)).or_default().push(format!("{kind}: {fix}"));
+        }
+    }
+    // Fail-closed: if `report.ok == false` even when detailed items were filtered/empty, route a blocking note to head.
+    if by_card.is_empty() && !report.ok {
+        by_card
+            .entry(model.to_string())
+            .or_default()
+            .push("network_blocking: --network 检查未通过（请检查模型主干依赖与导语）。".to_string());
+    }
+    let keep = "不要增删其余内容，不要移动卡片。改完照常运行 CHECK。";
+    by_card
+        .into_iter()
+        .map(|(at, lines)| {
+            (
+                at.clone(),
+                format!(
+                    "## 修正：[[{at}]]\n\n构建检查（--network 主干与直觉导语，模型 [[{model}]]）：\n{}\n{keep}\n",
+                    lines.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+                ),
+            )
+        })
+        .collect()
 }
 
 /// Returns `true` when `path` begins with a UTF-8 BOM (`EF BB BF`).
@@ -2096,6 +2818,22 @@ impl Compiler {
         for m in list(&plan["merge"]) {
             if truthy(&m["from"]) {
                 listed.insert(s(&m["from"]));
+            }
+        }
+        // An interrupted build that already wrote `plan_hash` and allocated own new part(s)
+        // in `self.m(model)["ids"]` must accept those checkpointed allocations on retry of the exact same plan.
+        let own_plan_path = ps::join(&self.dir(model), "plan.json");
+        if ps::exists(&own_plan_path)
+            && let Ok(cur_bytes) = std::fs::read(&own_plan_path)
+            && crate::canon::sha256_hex(&cur_bytes) == s(&self.m(model)["plan_hash"])
+            && let Some(ids_obj) = self.m(model)["ids"].as_object()
+        {
+            let own_prefix = format!("{}|", model.to_lowercase());
+            for v in ids_obj.values() {
+                let addr = s(v);
+                if addr.to_lowercase().starts_with(&own_prefix) {
+                    listed.insert(addr);
+                }
             }
         }
         for p in pipe(&structure["parts"]).into_iter().filter(|p| !ps::is_false(&p["filed"])) {
@@ -2959,9 +3697,16 @@ impl Compiler {
                 json!({ "level": st["level"], "status": "brief", "ids": {}, "titles": {}, "derive": [], "main": [], "split": 0, "steps": {} });
             let context = ps::join(&dir, "context.md");
             let staging = self.p.staging.clone();
-            let summary = match context::build(self.zt()?, &staging, &model, &context) {
+            let mut zt_opt = self.zt.take();
+            if zt_opt.is_none() {
+                zt_opt = Some(crate::zt::start()?);
+            }
+            let zt_ref = zt_opt.as_mut().expect("started");
+            let build_res = context::build_with_cache(zt_ref, &staging, &model, &context, self.brief_cache.as_mut());
+            self.zt = zt_opt;
+            let summary = match build_res {
                 Ok(summary) => summary,
-                Err(_) => bail!("model-context.ps1 failed for {model}"),
+                Err(err) => bail!("model-context.ps1 failed for {model}: {err:#}"),
             };
             // An empirical model reads the source's tables by script (docs/empirical-models-proposal.md
             // §8.2 step 1): every table of its group's section files, with its file and line.
@@ -2983,15 +3728,25 @@ impl Compiler {
                 names.extend(rest);
                 let mut found = Vec::new();
                 for name in &names {
-                    let path = ps::join(&staging, &format!("sections\\{name}"));
-                    if let Ok(text) = std::fs::read_to_string(&path) {
+                    let rel = format!("sections\\{name}");
+                    let raw_opt = if let Some(cache) = self.brief_cache.as_mut() {
+                        cache.read_raw_file(&staging, &rel).ok().flatten()
+                    } else {
+                        std::fs::read_to_string(ps::join(&staging, &rel)).ok()
+                    };
+                    if let Some(text) = raw_opt {
                         found.extend(super::tables::extract(&text, &format!("sections/{name}")));
                     }
                 }
                 // Last, the tables the digest did not stage (a working paper sets them after its
                 // reference list, autor2004will); a label a section already has keeps the section's.
                 let back = crate::prepare::BACK_MATTER;
-                if let Ok(text) = std::fs::read_to_string(ps::join(&staging, back)) {
+                let back_opt = if let Some(cache) = self.brief_cache.as_mut() {
+                    cache.read_raw_file(&staging, back).ok().flatten()
+                } else {
+                    std::fs::read_to_string(ps::join(&staging, back)).ok()
+                };
+                if let Some(text) = back_opt {
                     let known: Vec<String> = found.iter().map(|t| s(&t["label"])).collect();
                     found.extend(super::tables::extract(&text, back).into_iter().filter(|t| !known.contains(&s(&t["label"]))));
                 }
@@ -3008,17 +3763,31 @@ impl Compiler {
                 names.extend(rest);
                 let mut sec_texts: Vec<(String, String)> = Vec::new();
                 for name in &names {
-                    let path = ps::join(&staging, &format!("sections\\{name}"));
-                    if let Ok(text) = std::fs::read_to_string(&path) {
+                    let rel = format!("sections\\{name}");
+                    let raw_opt = if let Some(cache) = self.brief_cache.as_mut() {
+                        cache.read_raw_file(&staging, &rel).ok().flatten()
+                    } else {
+                        std::fs::read_to_string(ps::join(&staging, &rel)).ok()
+                    };
+                    if let Some(text) = raw_opt {
                         sec_texts.push((format!("sections/{name}"), text));
                     }
                 }
                 let back = crate::prepare::BACK_MATTER;
-                if let Ok(text) = std::fs::read_to_string(ps::join(&staging, back)) {
+                let back_opt = if let Some(cache) = self.brief_cache.as_mut() {
+                    cache.read_raw_file(&staging, back).ok().flatten()
+                } else {
+                    std::fs::read_to_string(ps::join(&staging, back)).ok()
+                };
+                if let Some(text) = back_opt {
                     sec_texts.push((back.to_string(), text));
                 }
                 if !sec_texts.is_empty() {
-                    let manifest = util::read_json(&ps::join(&staging, "manifest.json")).ok();
+                    let manifest = if let Some(cache) = self.brief_cache.as_mut() {
+                        cache.manifest(&staging).ok().flatten()
+                    } else {
+                        util::read_json(&ps::join(&staging, "manifest.json")).ok()
+                    };
                     let work_id = manifest.as_ref().and_then(|m| m.get("work_id"));
                     let file_id = manifest.as_ref().and_then(|m| m.get("file_id"));
                     let src_sha = manifest.as_ref().and_then(|m| m["source_sha256"].as_str());
@@ -3166,14 +3935,69 @@ impl Compiler {
     }
 
     fn step_apply(&mut self) -> Result<()> {
+        self.step_apply_only(None, None)
+    }
+
+    fn step_apply_only(
+        &mut self,
+        filter: Option<&[String]>,
+        expected_hashes: Option<&HashMap<String, String>>,
+    ) -> Result<()> {
         let mut jobs = Vec::new();
         let mut models = Vec::new();
         for model in self.order() {
-            let status = s(&self.m(&model)["status"]);
-            if !ps::exists(&ps::join(&self.dir(&model), "plan.json")) || !ps::is_in(&status, &["brief", "planned"]) {
+            if let Some(allowed) = filter
+                && !allowed.iter().any(|wanted| ps::eq(wanted, &model))
+            {
                 continue;
             }
-            let res = self.build_model(&model);
+            let plan_path = ps::join(&self.dir(&model), "plan.json");
+            let status = s(&self.m(&model)["status"]);
+            let exp_hash = expected_hashes
+                .and_then(|map| map.get(&model.to_ascii_lowercase()))
+                .map(String::as_str);
+            if filter.is_some() && ps::eq(&status, "built") {
+                if !ps::exists(&plan_path) {
+                    let m = self.m_mut(&model);
+                    m["status"] = json!("failed");
+                    m["error"] = json!("built model missing plan.json on batch retry");
+                    models.push(json!({ "model": model, "status": "failed", "error": m["error"] }));
+                    self.save_state()?;
+                    continue;
+                }
+                let plan_bytes = std::fs::read(&plan_path)?;
+                let cur_hash = crate::canon::sha256_hex(&plan_bytes);
+                if exp_hash.is_some_and(|exp| !exp.is_empty() && cur_hash != exp)
+                    || cur_hash != s(&self.m(&model)["plan_hash"])
+                {
+                    let m = self.m_mut(&model);
+                    m["status"] = json!("failed");
+                    m["error"] = json!("plan changed after build");
+                    models.push(json!({ "model": model, "status": "failed", "error": m["error"] }));
+                    self.save_state()?;
+                    continue;
+                }
+                let Some(saved) = self.m(&model)["fill_jobs"].as_array().filter(|arr| !arr.is_empty()) else {
+                    let m = self.m_mut(&model);
+                    m["status"] = json!("failed");
+                    m["error"] = json!("built model lacks saved fill_jobs for batch replay");
+                    models.push(json!({ "model": model, "status": "failed", "error": m["error"] }));
+                    self.save_state()?;
+                    continue;
+                };
+                jobs.extend(saved.iter().cloned());
+                models.push(json!({ "model": model, "status": "built", "error": Value::Null }));
+                continue;
+            }
+            let eligible_status = if filter.is_some() {
+                ps::is_in(&status, &["brief", "planned", "failed"])
+            } else {
+                ps::is_in(&status, &["brief", "planned"])
+            };
+            if !ps::exists(&plan_path) || !eligible_status {
+                continue;
+            }
+            let res = self.build_model(&model, exp_hash);
             jobs.extend(self.handle_apply_result(&model, res)?);
             let m = self.m(&model);
             models.push(json!({ "model": model, "status": m["status"], "error": m["error"] }));
@@ -3185,16 +4009,28 @@ impl Compiler {
 
     /// `Build-Model`: validates the plan, builds the skeleton, writes setting.md,
     /// and returns the round-1 fill jobs.
-    fn build_model(&mut self, model: &str) -> Result<Vec<Value>> {
+    fn build_model(&mut self, model: &str, expected_plan_hash: Option<&str>) -> Result<Vec<Value>> {
         let dir = self.dir(model);
         let plan_path = ps::join(&dir, "plan.json");
-        if has_utf8_bom(&plan_path) {
+        let plan_bytes = std::fs::read(&plan_path)?;
+        if plan_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
             let m = self.m_mut(model);
             m["status"] = json!("failed");
             m["error"] = json!("plan faults: plan.json has a UTF-8 BOM; write UTF-8 without BOM");
             return Ok(Vec::new());
         }
-        let plan = util::read_json(&plan_path)?;
+        let plan_hash = crate::canon::sha256_hex(&plan_bytes);
+        if let Some(exp) = expected_plan_hash
+            && !exp.is_empty()
+            && plan_hash != exp
+        {
+            let m = self.m_mut(model);
+            m["status"] = json!("failed");
+            m["error"] = json!("plan changed between plan-status and apply");
+            return Ok(Vec::new());
+        }
+        let plan: Value = serde_json::from_slice(&plan_bytes)
+            .with_context(|| format!("{plan_path} is not valid JSON"))?;
         let st = self.model_of(&json!(model))?;
         let faults = self.test_plan(&plan, &st, model)?;
         if !faults.is_empty() {
@@ -3229,7 +4065,7 @@ impl Compiler {
             return Ok(Vec::new());
         }
         // The accepted plan's identity: a later completion verifier binds its own evidence to it.
-        let plan_hash = Self::file_hash(&plan_path)?;
+        self.m_mut(model)["plan_hash"] = json!(plan_hash);
         self.m_mut(model)["plan_hash"] = json!(plan_hash);
         self.m_mut(model)["plan"] = json!({"path":plan_path,"sha256":plan_hash});
         self.record_step(model, "plan", json!({"plan":plan_path,"plan_hash":plan_hash,"faults":0,"level":plan["level"]}));
@@ -3676,6 +4512,7 @@ impl Compiler {
             .collect();
         let head_job = self.fill_job(model, &plan, &todo)?;
         let jobs = vec![head_job];
+        self.m_mut(model)["fill_jobs"] = Value::Array(jobs.clone());
         let fill_addresses = todo.iter().filter_map(|p| self.m(model)["ids"].get(s(&p["id"])).map(s)).collect::<Vec<_>>();
         self.record_step(
             model,
@@ -4749,11 +5586,14 @@ impl Compiler {
             let path = ps::join(&self.dir(&model), "plan.json");
             let status = s(&self.m(&model)["status"]);
             if ps::exists(&path) {
-                let plan = util::read_json(&path).with_context(|| format!("{model}: plan.json is not JSON"))?;
+                let plan_bytes = std::fs::read(&path)?;
+                let has_bom = plan_bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+                let clean = plan_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&plan_bytes);
+                let plan: Value = serde_json::from_slice(clean).with_context(|| format!("{model}: plan.json is not JSON"))?;
                 let parts = list(&plan["parts"]);
                 let derivations = parts.iter().filter(|p| super::formal::is_deriving_part(p)).count();
                 // A plan the batch must not build: a skip is the architect's own decision, a fault is not.
-                let mut faults = if has_utf8_bom(&path) {
+                let mut faults = if has_bom {
                     vec!["plan.json has a UTF-8 BOM; write UTF-8 without BOM".to_string()]
                 } else {
                     Vec::new()
@@ -4785,10 +5625,12 @@ impl Compiler {
                     }
                 }
                 let status = if faults.is_empty() { "planned" } else { "failed" };
+                let plan_hash = if faults.is_empty() { crate::canon::sha256_hex(&plan_bytes) } else { String::new() };
                 let needs_review = empirical_model || formal_model || derivations > 0;
                 plans.push(json!({
                     "model": model, "status": status, "level": plan["level"], "math_unit": is_math_unit,
                     "parts": parts.len(), "derivations": derivations, "review": needs_review,
+                    "plan_hash": plan_hash,
                     "faults": faults.len(), "fault": faults.first().cloned().unwrap_or_default(),
                 }));
             } else {
@@ -4832,23 +5674,36 @@ impl Compiler {
             let st = self.model_of(&json!(model))?;
             let mut entries = close_entries(&model, &st["build"]);
             entries.extend(marker_entries(&st));
-            // Give model-head R2 (>40 char) faults an owner before finish: return the exact
-            // offending head sentences to the writer during `close` instead of leaving them unfixed.
-            if !ps::eq(&s(&self.m(&model)["status"]), "failed") {
-                entries.extend(self.head_r2_entries(&model)?);
-            }
+            let is_failed = ps::eq(&s(&self.m(&model)["status"]), "failed");
+            let is_empirical = ps::eq(&s(&st["build"]["level"]), "empirical");
+            let is_math_unit = is_math_unit_structure(&st);
+            let is_formal_econ = ps::eq(&s(&st["build"]["level"]), "formal") && !is_math_unit;
+            let own_addrs: BTreeSet<String> = self.m(&model)["ids"]
+                .as_object()
+                .map(|m| m.values().map(s).filter(|a| !a.is_empty() && !a.contains('#')).collect())
+                .unwrap_or_default();
             // Level 3: the role faults of the build report and the evidence check.
-            if ps::eq(&s(&st["build"]["level"]), "empirical") {
+            let mut ran_evidence = false;
+            if is_empirical {
                 entries.extend(super::empirical::role_entries(&model, &st["build"]));
                 if ps::exists(&ps::join(&self.dir(&model), "plan.json")) {
                     entries.extend(self.evidence_check(&model, &st)?);
+                    ran_evidence = true;
                 }
             }
             // Level 2 formal economic model: Layer 1 role/graph faults + FM1–FM6 + inventory fidelity.
-            let is_math_unit = is_math_unit_structure(&st);
-            if ps::eq(&s(&st["build"]["level"]), "formal") && !is_math_unit {
+            if is_formal_econ {
                 entries.extend(super::formal::role_entries(&model, &st["build"]));
                 entries.extend(self.formal_check(&model, &st)?);
+            }
+            // S7: Enforce head R2 + --skip-shared (R22, FM1–FM6, EM1–EM5), --settings, and --network
+            // inside models-close so new formal-v2 and empirical models retire separate Stages 2–3.
+            if !is_failed {
+                entries.extend(self.skip_shared_entries(&model, &own_addrs, is_formal_econ, ran_evidence)?);
+                if is_formal_econ || is_empirical {
+                    entries.extend(self.settings_gate_entries(&model, &own_addrs, &st)?);
+                    entries.extend(self.network_gate_entries(&model, &own_addrs, &st, is_formal_econ));
+                }
             }
             let plan_path = ps::join(&self.dir(&model), "plan.json");
             if ps::exists(&plan_path)
@@ -5110,8 +5965,14 @@ impl Compiler {
         found
     }
 
-    /// Blocking R2 (>40 char) faults on the Model Card head itself, returned as a `close` 修正 note.
-    fn head_r2_entries(&mut self, model: &str) -> Result<Vec<(String, String)>> {
+    /// Blocking head R2 + `--skip-shared` (`R22`, `FM1`–`FM6`, `EM1`–`EM5`) faults returned as `close` 修正 notes (S7).
+    fn skip_shared_entries(
+        &mut self,
+        model: &str,
+        own_addrs: &BTreeSet<String>,
+        skip_fm: bool,
+        skip_em: bool,
+    ) -> Result<Vec<(String, String)>> {
         let check = Check {
             model: model.to_string(),
             skip_shared: true,
@@ -5123,7 +5984,48 @@ impl Compiler {
             ..Check::default()
         };
         let lines = check.run(self.zt()?)?;
-        Ok(head_r2_note(model, &lines).into_iter().map(|note| (model.to_string(), note)).collect())
+        Ok(skip_shared_close_entries(model, own_addrs, &lines, skip_fm, skip_em))
+    }
+
+    /// In-process `zt-check --model <head> --settings` gate inside `step_close` (S7).
+    fn settings_gate_entries(
+        &mut self,
+        model: &str,
+        own_addrs: &BTreeSet<String>,
+        st: &Value,
+    ) -> Result<Vec<(String, String)>> {
+        if !st["build"]["order"].is_array() {
+            return Ok(vec![(
+                model.to_string(),
+                format!(
+                    "## 修正：[[{model}]]\n\n构建检查（--settings 设定与记号，模型 [[{model}]]）：\n- settings_payload_missing: get_model 缺少 build.order，无法完成设定门禁检查。\n"
+                ),
+            )]);
+        }
+        let (lines, _exit, _count) = zt_check::post_digest::settings::run_live(self.zt()?, model, false, true)?;
+        let raw = lines.join("\n");
+        let report: Value = serde_json::from_str(&raw)?;
+        Ok(settings_close_entries(model, own_addrs, &report))
+    }
+
+    /// In-process `zt-check --model <head> --network` gate inside `step_close` (S7).
+    fn network_gate_entries(
+        &self,
+        model: &str,
+        own_addrs: &BTreeSet<String>,
+        st: &Value,
+        skip_layer1_formal: bool,
+    ) -> Vec<(String, String)> {
+        if !st["blocks"].is_array() || !st["block_edges"].is_array() {
+            return vec![(
+                model.to_string(),
+                format!(
+                    "## 修正：[[{model}]]\n\n构建检查（--network 主干与直觉导语，模型 [[{model}]]）：\n- network_payload_missing: get_model 缺少 blocks 或 block_edges，无法完成主干门禁检查。\n"
+                ),
+            )];
+        }
+        let report = zt_check::post_digest::network::analyse(st);
+        network_close_entries(model, own_addrs, st, &report, skip_layer1_formal)
     }
 
     /// The follow-up jobs of a split or close round (#194): every follow-up continues the model's
@@ -6827,6 +7729,66 @@ mod tests {
         assert!(!note.contains("分卡长句"), "{note}");
         assert!(!note.contains("R20"), "{note}");
         assert!(super::head_r2_note("klette2004innovating/3|a", &["faults: 0".to_string()]).is_none());
+    }
+
+    #[test]
+    fn s7_close_entries_surface_skip_shared_settings_and_network_blocking_faults() {
+        let model = "K/3|a";
+        let own = std::collections::BTreeSet::from([
+            "K/3|a|a".to_string(),
+            "K/3|a|a|a".to_string(),
+            "K/3|a|a|1".to_string(),
+        ]);
+
+        // 1. --skip-shared catches head R2 + owned R22/FM/EM (and respects skip_fm/skip_em + advisory)
+        let lines = vec![
+            "K/3|a R2 (52 characters > 40) 长句…".to_string(),
+            "K/3|a|a R22 bare LaTeX \\alpha outside math".to_string(),
+            "K/3|a|a|1 FM3 missing **陈述**".to_string(),
+            "K/3|a|a|1 EM5 (advisory) causal verb".to_string(),
+            "Other/9|a R22 borrowed card bare LaTeX".to_string(),
+        ];
+        let ss = super::skip_shared_close_entries(model, &own, &lines, false, false);
+        assert!(ss.iter().any(|(a, t)| a == "K/3|a" && t.contains("模型头卡短句 R2")), "{ss:?}");
+        assert!(ss.iter().any(|(a, t)| a == "K/3|a|a" && t.contains("R22 bare LaTeX")), "{ss:?}");
+        assert!(ss.iter().any(|(a, t)| a == "K/3|a|a|1" && t.contains("FM3")), "{ss:?}");
+        assert!(!ss.iter().any(|(a, _)| a == "Other/9|a"), "must ignore non-owned borrowed cards");
+        assert!(!ss.iter().any(|(_, t)| t.contains("EM5")), "must ignore advisory lines");
+        let ss_dedup = super::skip_shared_close_entries(model, &own, &lines, true, true);
+        assert!(!ss_dedup.iter().any(|(_, t)| t.contains("FM3")), "skip_fm avoids double-reporting formal_check");
+        assert!(ss_dedup.iter().any(|(a, t)| a == "K/3|a|a" && t.contains("R22")), "R22 still emitted");
+
+        // 2. --settings routes blocking faults (notation/first/start/inside) to owned cards and ignores ok=true
+        let clean_settings = json!({"ok": true, "setting": "K/3|a|a", "notation_card": "K/3|a|a|a"});
+        assert!(super::settings_close_entries(model, &own, &clean_settings).is_empty());
+        let bad_settings = json!({
+            "ok": false,
+            "setting": "K/3|a|a",
+            "notation_card": "K/3|a|a|a",
+            "first": [{"symbol": "\\beta", "fix": "the notation row for $\\beta$ lacks a 首次出现 Link"}],
+            "inside": [{"card": "K/3|a|a|1", "fix": "校准 card is filed inside the setting tree"}],
+            "balance": [{"card": "K/3|a|a", "fix": "advisory heavy card"}]
+        });
+        let se = super::settings_close_entries(model, &own, &bad_settings);
+        assert!(se.iter().any(|(a, t)| a == "K/3|a|a|a" && t.contains("first:")), "{se:?}");
+        assert!(se.iter().any(|(a, t)| a == "K/3|a|a|1" && t.contains("inside:")), "{se:?}");
+        assert!(!se.iter().any(|(_, t)| t.contains("advisory heavy")), "balance is advice, not blocking");
+
+        // 3. --network routes missing lead & forward faults to their owned cards
+        let st = json!({
+            "level": "empirical",
+            "blocks": [
+                {"id": "b1", "kind": "chapter", "head": "K/3|a|a", "facet": "数据", "title": "数据", "lead": "", "members": 2, "children": []},
+                {"id": "b2", "kind": "chapter", "head": "K/3|a|a|1", "facet": "设计", "title": "设计", "lead": "短", "members": 1, "children": []}
+            ],
+            "block_edges": [],
+            "build": {"order": [], "parts": []}
+        });
+        let net_rep = zt_check::post_digest::network::analyse(&st);
+        assert!(!net_rep.ok);
+        let ne = super::network_close_entries(model, &own, &st, &net_rep, false);
+        assert!(ne.iter().any(|(a, t)| a == "K/3|a|a" && t.contains("lead:")), "{ne:?}");
+        assert!(ne.iter().any(|(a, t)| a == "K/3|a|a|1" && t.contains("unanchored:") && t.contains("lead:")), "{ne:?}");
     }
 
     fn test_params(step: &str, work: &str, staging: &str) -> super::Params {

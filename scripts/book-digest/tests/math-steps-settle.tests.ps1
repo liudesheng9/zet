@@ -163,6 +163,9 @@ try {
     $status = '{"counts":{"per_layer":{"boundary":{"total":13,"done":12,"noop":0,"superseded":0,"failed":0,"ready":1,"open":0}}}}'
     $r = Invoke-Step 'layer-state' @{} @{ LAYER = 'boundary'; STATUS = $status }
     Assert ($r.json.ok -eq $true -and $r.json.total -eq 13 -and $r.json.done -eq 12 -and $r.json.open -eq 1 -and $r.json.evidence -eq $true) 'layer-state: the boundary obligations and their evidence'
+    $mixedStatus = '{"counts":{"per_layer":{"boundary":{"total":5,"done":2,"noop":1,"superseded":1,"failed":1,"blocked":0,"registered":1,"ready":0,"claimed":0,"retry":0,"refused":1,"open":0}}}}'
+    $rMixed = Invoke-Step 'layer-state' @{} @{ LAYER = 'boundary'; STATUS = $mixedStatus }
+    Assert ($rMixed.json.ok -eq $true -and $rMixed.json.open -eq 1 -and $rMixed.json.failed -eq 1 -and $rMixed.json.done -eq 2) 'layer-state: open/failed/done do not double-count noop or refused'
     $r = Invoke-Step 'layer-state' @{} @{ LAYER = 'proof'; STATUS = $status; NO_EVIDENCE = 'math\proof\applied.json' }
     Assert ($r.json.ok -eq $true -and -not $r.json.total -and -not $r.json.evidence) 'layer-state: a layer the ledger does not hold is 0 with no evidence (the compact line drops 0 and false)'
     # The settle alone completes the open obligations with the layer's own evidence, and runs no compiler step.

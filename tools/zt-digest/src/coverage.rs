@@ -797,30 +797,88 @@ pub fn staging_groups(staging: &Path) -> Result<Vec<Group>> {
     Ok(groups)
 }
 
+/// Batch cache shared across `group_finish` units for immutable run artifacts (`manifest.json`,
+/// `math/index.json` ownership, `audit-cards.json`, and staged `sections/*.md` texts). Per-group
+/// sources, skips, and drafts remain freshly read and overlaid per group.
+#[derive(Default)]
+pub struct GroupFinishCache {
+    base: Option<CachedBase>,
+    sections: std::collections::HashMap<String, String>,
+}
+
+struct CachedBase {
+    book: String,
+    groups: Vec<Group>,
+    notes_only: bool,
+    owners: Vec<Owned>,
+}
+
+impl GroupFinishCache {
+    fn base(&mut self, staging: &Path) -> Result<&CachedBase> {
+        if self.base.is_none() {
+            let manifest_path = staging.join("manifest.json");
+            if !manifest_path.is_file() {
+                bail!("{} holds no manifest.json: coverage reads a prepared staging folder", staging.display());
+            }
+            let manifest = util::read_json(&manifest_path)?;
+            let book = ps::s(manifest.get("citation_key").unwrap_or(&Value::Null));
+            let groups = read_groups(&manifest)?;
+            if groups.is_empty() {
+                bail!("manifest.json names no group");
+            }
+            let notes_only = manifest["run_contract"]["variant"] == "history";
+            let owners = read_owners(staging)?;
+            self.base = Some(CachedBase { book, groups, notes_only, owners });
+        }
+        Ok(self.base.as_ref().expect("cached base initialized"))
+    }
+
+    fn sections_for(&mut self, staging: &Path, groups: &[Group], group: Option<i64>) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for g in groups.iter().filter(|g| group.is_none_or(|wanted| g.n == wanted)) {
+            for name in &g.sections {
+                if out.iter().any(|(seen, _): &(String, String)| seen == name) {
+                    continue;
+                }
+                if !self.sections.contains_key(name) {
+                    let path = staging.join("sections").join(name);
+                    let text = util::read_text(&path).with_context(|| format!("missing staged section {}", path.display()))?;
+                    self.sections.insert(name.clone(), text);
+                }
+                out.push((name.clone(), self.sections[name].clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_run(&mut self, staging: &Path, group: Option<i64>) -> Result<Run> {
+        let (book, groups, notes_only, owners) = {
+            let base = self.base(staging)?;
+            (
+                base.book.clone(),
+                base.groups.clone(),
+                base.notes_only,
+                base.owners.clone(),
+            )
+        };
+        let sections = self.sections_for(staging, &groups, group)?;
+        let sources = read_sources(staging, &groups, group, &book)?;
+        let skips = read_skips(staging, &groups, group)?;
+        let snapshot = read_snapshot(staging)?;
+        let snapshot_path = snapshot.path;
+        let snapshot_cards = snapshot.cards.len();
+        Ok(Run {
+            book,
+            input: Input { groups, sections, sources, skips, cards: snapshot.cards, group, notes_only, owners },
+            snapshot_path,
+            snapshot_cards,
+        })
+    }
+}
+
 /// The staged sections, source logs, recorded skips and Cards of one prepared run.
 pub fn read_run(staging: &Path, group: Option<i64>) -> Result<Run> {
-    let manifest_path = staging.join("manifest.json");
-    if !manifest_path.is_file() {
-        bail!("{} holds no manifest.json: coverage reads a prepared staging folder", staging.display());
-    }
-    let manifest = util::read_json(&manifest_path)?;
-    let book = ps::s(manifest.get("citation_key").unwrap_or(&Value::Null));
-    let groups = read_groups(&manifest)?;
-    if groups.is_empty() {
-        bail!("manifest.json names no group");
-    }
-    let notes_only = manifest["run_contract"]["variant"] == "history";
-    let sections = read_sections(staging, &groups, group)?;
-    let sources = read_sources(staging, &groups, group, &book)?;
-    let skips = read_skips(staging, &groups, group)?;
-    let snapshot = read_snapshot(staging)?;
-    let snapshot_cards = snapshot.cards.len();
-    Ok(Run {
-        book,
-        input: Input { groups, sections, sources, skips, cards: snapshot.cards, group, notes_only, owners: read_owners(staging)? },
-        snapshot_path: snapshot.path,
-        snapshot_cards,
-    })
+    GroupFinishCache::default().read_run(staging, group)
 }
 
 /// The source ownership a mathematics run's settled index records (P1a): every leaf that owes a
@@ -872,9 +930,21 @@ pub fn cli(argv: &[String]) -> Result<i32> {
 /// The blocking coverage lines of one card job's draft over the job's groups: the job's single
 /// SELF-CHECK reads these beside its Card check. C3 is advice the job already has in its task file.
 pub fn draft_faults(staging: &Path, groups: &[i64], path: &str, draft: &Value) -> Result<Vec<String>> {
+    draft_faults_with_cache(staging, groups, path, draft, &mut GroupFinishCache::default())
+}
+
+/// Same as [`draft_faults`], reusing immutable staging artifacts cached across groups in one batch
+/// while rebuilding fresh per-group sources, skips, `Input`, and draft overlays.
+pub fn draft_faults_with_cache(
+    staging: &Path,
+    groups: &[i64],
+    path: &str,
+    draft: &Value,
+    cache: &mut GroupFinishCache,
+) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for &group in groups {
-        let mut run = read_run(staging, Some(group))?;
+        let mut run = cache.read_run(staging, Some(group))?;
         take_draft(&mut run.input, read_draft(path, draft)?);
         lines.extend(report(&run.input).faults.iter().filter(|fault| !fault.advisory).map(Fault::line));
     }
@@ -965,22 +1035,6 @@ fn read_groups(manifest: &Value) -> Result<Vec<Group>> {
         let n = ps::int(&group["n"])?;
         let sections: Vec<String> = ps::list(&group["sections"]).into_iter().map(ps::s).collect();
         out.push(Group { n, id: ps::field(&group, "id"), sections, anchor: ps::field(&group, "anchor") });
-    }
-    Ok(out)
-}
-
-/// The staged section files of the groups in scope, in manifest order.
-fn read_sections(staging: &Path, groups: &[Group], group: Option<i64>) -> Result<Vec<(String, String)>> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for g in groups.iter().filter(|g| group.is_none_or(|wanted| g.n == wanted)) {
-        for name in &g.sections {
-            if out.iter().any(|(seen, _)| seen == name) {
-                continue;
-            }
-            let path = staging.join("sections").join(name);
-            let text = util::read_text(&path).with_context(|| format!("missing staged section {}", path.display()))?;
-            out.push((name.clone(), text));
-        }
     }
     Ok(out)
 }
@@ -1695,5 +1749,97 @@ mod tests {
         assert!(!report(&input).faults.iter().any(|f| f.code == "C6"), "the shared line is the writer's to cite");
         input.sources = vec![source("draft#1", "sections/s01.md:1-3")];
         assert_eq!(report(&input).faults.iter().filter(|f| f.code == "C6").count(), 1, "a whole unit-owned line still is");
+    }
+
+    #[test]
+    fn draft_faults_with_cache_matches_uncached_and_isolates_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path();
+        std::fs::create_dir_all(staging.join("sections")).unwrap();
+        std::fs::create_dir_all(staging.join("math")).unwrap();
+        std::fs::write(staging.join("sections/s01.md"), "定理 1.1\n证明如下。\n正文段落。\n").unwrap();
+        std::fs::write(staging.join("sections/s02.md"), "第二章段落。\n另一段落。\n").unwrap();
+        std::fs::write(staging.join("manifest.json"), serde_json::json!({
+            "citation_key": "CacheBook",
+            "run_contract": {"variant": "math"},
+            "groups": [
+                {"n": 1, "id": "g01", "sections": ["s01.md"], "anchor": "CacheBook/1"},
+                {"n": 2, "id": "g02", "sections": ["s02.md"], "anchor": "CacheBook/2"}
+            ]
+        }).to_string()).unwrap();
+        std::fs::write(staging.join("math/index.json"), serde_json::json!({
+            "projection": {
+                "leaves": [
+                    {"id": "s01.md:1-2", "section": "s01.md", "line": 1, "end": 2, "obligation": "write", "destination": "unit:ch1:thm:1"}
+                ]
+            }
+        }).to_string()).unwrap();
+        // Per-group skip on g02 only: must not bleed into g01
+        std::fs::write(staging.join("coverage-skips-g02.json"), serde_json::json!([
+            {"section": "s02.md", "line": 1, "end": 2, "reason": "transition", "names": ["导言"]}
+        ]).to_string()).unwrap();
+        let draft1 = serde_json::json!({
+            "calls": [{"tool": "create_successor", "arguments": {"type": "idea", "body": "复述证明。", "src": "sections/s01.md:1-3"}}]
+        });
+        let draft2 = serde_json::json!({
+            "calls": [{"tool": "create_successor", "arguments": {"type": "idea", "body": "补充第二章。", "src": "sections/s02.md:1-1"}}]
+        });
+        let mut cache = GroupFinishCache::default();
+        let cached1 = draft_faults_with_cache(staging, &[1], "draft1.json", &draft1, &mut cache).unwrap();
+        let uncached1 = draft_faults(staging, &[1], "draft1.json", &draft1).unwrap();
+        assert_eq!(cached1, uncached1);
+        assert!(cached1.iter().any(|l| l.contains("C6")));
+
+        let cached2 = draft_faults_with_cache(staging, &[2], "draft2.json", &draft2, &mut cache).unwrap();
+        let uncached2 = draft_faults(staging, &[2], "draft2.json", &draft2).unwrap();
+        assert_eq!(cached2, uncached2);
+
+        // Removing sections/s01.md and math/index.json proves subsequent g01 read uses cached base+sections!
+        std::fs::remove_file(staging.join("sections/s01.md")).unwrap();
+        std::fs::remove_file(staging.join("math/index.json")).unwrap();
+        let rechecked1 = draft_faults_with_cache(staging, &[1], "draft1.json", &draft1, &mut cache).unwrap();
+        assert_eq!(rechecked1, uncached1);
+    }
+
+    #[test]
+    fn group_finish_cache_rereads_audit_snapshot_on_every_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path();
+        std::fs::create_dir_all(staging.join("sections")).unwrap();
+        std::fs::write(
+            staging.join("manifest.json"),
+            serde_json::json!({
+                "citation_key": "SnapBook",
+                "groups": [{"n": 1, "id": "g01", "anchor": "SnapBook/1", "sections": ["s01.md"]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(staging.join("sections/s01.md"), "第一段作者给出核心结论，长度足够。\n").unwrap();
+        std::fs::write(staging.join("src-g01.txt"), "SnapBook/1|a\tsections/s01.md:1\n").unwrap();
+        std::fs::write(
+            staging.join("audit-cards.json"),
+            serde_json::json!([{"address": "SnapBook/1|a", "category": "idea", "body": "初版无数字正文。"}]).to_string(),
+        )
+        .unwrap();
+        let mut cache = GroupFinishCache::default();
+        let run1 = cache.read_run(staging, Some(1)).unwrap();
+        assert!(
+            report(&run1.input).faults.iter().all(|f| f.code != "C3"),
+            "initial snapshot has no C3 number: {:?}",
+            report(&run1.input).faults
+        );
+
+        std::fs::write(
+            staging.join("audit-cards.json"),
+            serde_json::json!([{"address": "SnapBook/1|a", "category": "idea", "body": "外部更新给出 63 倍的结果。"}]).to_string(),
+        )
+        .unwrap();
+        let run2 = cache.read_run(staging, Some(1)).unwrap();
+        let f2: Vec<String> = report(&run2.input).faults.iter().map(Fault::line).collect();
+        assert!(
+            f2.iter().any(|l| l.contains("C3") && l.contains("63")),
+            "GroupFinishCache must re-read updated audit-cards.json snapshot rather than serving stale C3 state: {f2:?}"
+        );
     }
 }

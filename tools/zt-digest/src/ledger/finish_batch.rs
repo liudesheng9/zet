@@ -98,9 +98,15 @@ fn group_of(unit: &str) -> Result<u64> {
 }
 
 /// The unit's own checked finish, the same call its single command makes.
-fn finish_one(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Value> {
+fn finish_one(
+    p: &Prepared,
+    zt: &mut Zt,
+    unit: &str,
+    token: i64,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+) -> Result<Value> {
     match unit.split('/').next().unwrap_or_default() {
-        "cards" => cards_finish(p, zt, group_of(unit)?, token, false),
+        "cards" => cards_finish_with_cache(p, zt, group_of(unit)?, token, false, cache),
         "events" => empirical_finish(p, zt, &EVENTS, group_of(unit)?, token, false),
         "findings" => empirical_finish(p, zt, &FINDINGS, group_of(unit)?, token, false),
         "models" => model_finish(p, zt, unit, token, false),
@@ -141,8 +147,9 @@ fn settle_one(
     zt: &mut Zt,
     unit: &str,
     token: i64,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
 ) -> (Value, Value, Option<Value>, bool, bool) {
-    let finished = finish_one(p, zt, unit, token);
+    let finished = finish_one(p, zt, unit, token, cache);
     let transport_dead = finished.as_ref().err().is_some_and(batch::is_transport_fault);
     let archive_mismatch = finished.as_ref().err().is_some_and(batch::is_archive_identity_fault);
     let cause = match &finished {
@@ -429,6 +436,7 @@ pub(super) fn finish_batch(
     targets: &[(String, i64)],
     claim_meta: Option<&Value>,
     started: Instant,
+    mut cache: Option<&mut zt_check::check::ArchiveCheckCache>,
 ) -> Result<(Value, i32)> {
     let budget = budget_seconds(p);
     let mut entries = Vec::with_capacity(targets.len());
@@ -463,7 +471,7 @@ pub(super) fn finish_batch(
             continue;
         }
         let (entry, record, refusal, transport_dead, archive_mismatch) =
-            settle_one(p, zt, unit, *token);
+            settle_one(p, zt, unit, *token, cache.as_deref_mut());
         let mut explain_lock: Option<Value> = None;
         let mut explain_transport_dead = false;
         let mut explain_archive_mismatch = false;
@@ -636,6 +644,7 @@ fn drain_layer(
     wait: i64,
     lease: i64,
     started: Instant,
+    mut cache: Option<&mut zt_check::check::ArchiveCheckCache>,
 ) -> Result<(Value, i32)> {
     let budget = budget_seconds(p);
     let mut all_targets: Vec<(String, i64)> = Vec::new();
@@ -711,7 +720,7 @@ fn drain_layer(
                 continue;
             }
             let (entry, record, refusal, transport_dead, archive_mismatch) =
-                settle_one(p, zt, &unit, token);
+                settle_one(p, zt, &unit, token, cache.as_deref_mut());
             let mut explain_lock: Option<Value> = None;
             let mut explain_transport_dead = false;
             let mut explain_archive_mismatch = false;
@@ -905,15 +914,16 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     };
     let mut zt = crate::zt::start()?;
     let p = Prepared::read(&out, &mut zt)?;
+    let mut check_cache = zt_check::check::ArchiveCheckCache::default();
     let (line, exit) = match mode {
-        Mode::Units(targets) => finish_batch(&p, &mut zt, &targets, None, started)?,
+        Mode::Units(targets) => finish_batch(&p, &mut zt, &targets, None, started, Some(&mut check_cache))?,
         Mode::Claim {
             layer,
             take: None,
             owner,
             wait,
             lease,
-        } => drain_layer(&p, &mut zt, &layer, &owner, wait, lease, started)?,
+        } => drain_layer(&p, &mut zt, &layer, &owner, wait, lease, started, Some(&mut check_cache))?,
         Mode::Claim {
             layer,
             take: Some(take),
@@ -937,7 +947,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             } else {
                 let brief = json!({"layer": claim["layer"], "owner": owner, "units": targets.iter().map(|(u, t)| json!({"id": u, "token": t})).collect::<Vec<_>>()});
                 let (mut line, exit) =
-                    finish_batch(&p, &mut zt, &targets, Some(&brief), started)?;
+                    finish_batch(&p, &mut zt, &targets, Some(&brief), started, Some(&mut check_cache))?;
                 let post_status = status(&p.out, &layer, None)?;
                 for key in ["layer", "settled", "complete", "counts"] {
                     line[key] = post_status[key].clone();
@@ -958,9 +968,18 @@ pub fn model_deps_batch(
     zt: &mut Zt,
     targets: &[(String, i64)],
 ) -> Result<Value> {
+    model_deps_batch_excluding(p, zt, targets, &std::collections::HashSet::new())
+}
+
+pub fn model_deps_batch_excluding(
+    p: &Prepared,
+    zt: &mut Zt,
+    targets: &[(String, i64)],
+    blocked_in_batch: &std::collections::HashSet<String>,
+) -> Result<Value> {
     let mut results = Vec::with_capacity(targets.len());
     for (unit, token) in targets {
-        results.push(match model_deps(p, zt, unit, *token) {
+        results.push(match super::model_deps_excluding(p, zt, unit, *token, blocked_in_batch) {
             Ok(v) => json!({
                 "unit": unit,
                 "ok": v["ok"],

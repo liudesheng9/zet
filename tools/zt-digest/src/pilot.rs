@@ -443,8 +443,9 @@ fn live_claim(facts: &Facts, now: u64) -> Option<String> {
 
 /// The ledger's own Link prerequisite (S26-AC02, #92). Every registered `link/gNNN@1` unit must
 /// depend on its group's digest unit with `success`, so no Link job exists before that group's
-/// work is done. `link-check` must cover every prepared group, and its own prerequisite rows are
-/// reported so the launch record names the actual path.
+/// work is done. The immediate post-Link barrier (`theory/book@1` when enabled, otherwise
+/// `organize/book@1`) must cover every prepared `digest/gNNN@1` group, and its prerequisite rows
+/// are reported so the launch record names the actual path.
 fn link_prerequisite(facts: &Facts) -> Value {
     let mut link_units = Vec::new();
     for unit in &facts.units {
@@ -468,15 +469,25 @@ fn link_prerequisite(facts: &Facts) -> Value {
             .collect();
         link_units.push(json!({"unit": id, "group": number, "needs": needs}));
     }
-    let check_deps: Vec<Value> = facts
+    let barrier = if facts.units.iter().any(|u| ps::eq(&at(u, "id"), "theory/book@1")) {
+        "theory/book@1"
+    } else {
+        "organize/book@1"
+    };
+    let barrier_deps: Vec<Value> = facts
         .deps
         .iter()
-        .filter(|dep| ps::eq(&at(dep, "unit"), "link-check/book@1"))
+        .filter(|dep| {
+            ps::eq(&at(dep, "unit"), barrier)
+                && at(dep, "needs").starts_with("digest/g")
+                && at(dep, "condition") == "settled"
+        })
         .cloned()
         .collect();
     json!({
+        "barrier": barrier,
         "link_units": link_units,
-        "link_check_needs": check_deps,
+        "barrier_needs": barrier_deps,
         "link_units_total": link_units.len(),
     })
 }
@@ -1125,11 +1136,25 @@ fn preflight(prepared: &Prepared, zt: &mut Zt, p: &Params) -> Result<Value> {
             broken.join(", ")
         )
     });
+    let barrier = at(&link, "barrier");
+    let barrier_groups: BTreeSet<String> = link["barrier_needs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|dep| at(dep, "needs"))
+        .collect();
+    let missing_groups: Vec<String> = prepared.contract["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["n"].as_u64())
+        .map(|n| format!("digest/g{n:03}@1"))
+        .filter(|id| !barrier_groups.contains(id))
+        .collect();
     checks.require_that(
-        "link.check_covers_groups",
-        link["link_check_needs"].as_array().map(Vec::len).unwrap_or(0)
-            >= prepared.contract["groups"].as_array().map(Vec::len).unwrap_or(0),
-        || "`link-check/book@1` does not cover every prepared group".to_string(),
+        "link.barrier_covers_groups",
+        missing_groups.is_empty(),
+        || format!("`{barrier}` does not cover every prepared group: missing {}", missing_groups.join(", ")),
     );
 
     // The rollback point and the installed release, verified again at launch time.
@@ -1981,21 +2006,45 @@ mod tests {
 
     #[test]
     fn a_link_unit_without_its_group_prerequisite_is_reported() {
-        let facts = Facts {
+        let econ_facts = Facts {
             run_id: "r".into(),
             invocation: 1,
             resume_count: 0,
             created_at: String::new(),
             units: vec![
                 json!({"id":"link/g001@1","state":"registered","lease_until":0,"owner":""}),
-                json!({"id":"link-check/book@1","state":"registered","lease_until":0,"owner":""}),
+                json!({"id":"organize/book@1","state":"registered","lease_until":0,"owner":""}),
             ],
-            deps: vec![json!({"unit":"link/g001@1","needs":"digest/g001@1","condition":"success"})],
+            deps: vec![
+                json!({"unit":"link/g001@1","needs":"digest/g001@1","condition":"success"}),
+                json!({"unit":"organize/book@1","needs":"digest/g001@1","condition":"settled"}),
+            ],
             events: Vec::new(),
         };
-        let link = link_prerequisite(&facts);
+        let link = link_prerequisite(&econ_facts);
         assert_eq!(link["link_units_total"], json!(1));
         assert_eq!(link["link_units"][0]["needs"][0]["condition"], json!("success"));
+        assert_eq!(link["barrier"], json!("organize/book@1"));
+        assert_eq!(link["barrier_needs"].as_array().unwrap().len(), 1);
+
+        let math_facts = Facts {
+            run_id: "r".into(),
+            invocation: 1,
+            resume_count: 0,
+            created_at: String::new(),
+            units: vec![
+                json!({"id":"theory/book@1","state":"registered","lease_until":0,"owner":""}),
+                json!({"id":"organize/book@1","state":"registered","lease_until":0,"owner":""}),
+            ],
+            deps: vec![
+                json!({"unit":"theory/book@1","needs":"digest/g001@1","condition":"settled"}),
+                json!({"unit":"organize/book@1","needs":"theory/book@1","condition":"settled"}),
+            ],
+            events: Vec::new(),
+        };
+        let math_link = link_prerequisite(&math_facts);
+        assert_eq!(math_link["barrier"], json!("theory/book@1"));
+        assert_eq!(math_link["barrier_needs"].as_array().unwrap().len(), 1);
     }
 
     #[test]

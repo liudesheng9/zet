@@ -601,7 +601,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         "DshRunCap",
         "Extend",
     ];
-    let a = Args::parse(&util::bind_positional(argv, &params)?, &params, &["NoEventCandidates", "NoFigures", "Apply", "Brief", "Validate", "Sections", "NewList"])?;
+    let a = Args::parse(&util::bind_positional(argv, &params)?, &params, &["NoEventCandidates", "NoFigures", "Apply", "Brief", "Validate", "Sections", "NewList", "ModelMap"])?;
     // S1 (docs/workflow-simplicity-proposal.md): -Brief ends with one short line a relay carries whole (the group
     // count and the key) instead of the whole manifest, which a Haiku agent had to count.
     let brief = a.flag("Brief");
@@ -1080,6 +1080,9 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             let mut options = options;
             if by_chapter {
                 options["group_by"] = json!("chapter");
+            }
+            if a.flag("ModelMap") {
+                options["model_map"] = json!(true);
             }
             let mut contract = run_contract(&manifest, &variant, &source_hash, options, archive)?;
             contract["settings"] = settings.clone();

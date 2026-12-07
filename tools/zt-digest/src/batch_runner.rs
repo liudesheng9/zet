@@ -130,6 +130,8 @@ pub(crate) fn validate_allowed_tool(tool: &str, args: &[String]) -> Result<()> {
             | "coverage"
             | "model"
             | "model-context"
+            | "model-explain"
+            | "model-map"
             | "list-models"
             | "bridge"
             | "math"
@@ -212,6 +214,7 @@ fn collect_request_path_args(bound_args: &[String], cwd: Option<&Path>) -> Vec<S
         "-Review",
         "-Draft",
         "-RenewUnits",
+        "-Map",
     ];
     let non_path_value_flags = [
         "-Step",

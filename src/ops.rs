@@ -522,9 +522,10 @@ pub(crate) fn edit_tx(
         .with_term(term_name.as_deref()),
     )?;
     if final_text != card.text {
+        let (card_title, is_restatement) = crate::card_title_meta(&final_text)?;
         conn.execute(
-            "UPDATE cards SET text=?1 WHERE row_id=?2",
-            rusqlite::params![final_text, card.row_id],
+            "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3 WHERE row_id=?4",
+            rusqlite::params![final_text, card_title, is_restatement, card.row_id],
         )?;
     }
     // A name that is being cleared goes first, so a type change in the same edit never leaves a

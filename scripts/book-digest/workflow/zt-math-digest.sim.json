@@ -435,14 +435,7 @@
       "label": "^finalize scope$",
       "answer": {
         "ok": true,
-        "output": "{\"ok\":true,\"step\":\"scope\",\"graph_revision\":8,\"cards\":1,\"trees\":1,\"changes\":\"D:\\\\x\\\\Key\\\\finalize\\\\changes.json\",\"cycle_report\":\"D:\\\\x\\\\Key\\\\finalize\\\\fix\\\\report.json\",\"term_applicable\":true,\"term_scope\":\"cards\",\"term_round\":1,\"term_cards\":1,\"refresh\":\"link-check\"}"
-      }
-    },
-    {
-      "label": "^finalize refresh link-check$",
-      "answer": {
-        "ok": true,
-        "output": "{\"ok\":true,\"layer\":\"link-check\",\"unit\":\"link-check/book@2\",\"revision\":2,\"state\":\"done\",\"complete\":true,\"changed_cards\":1}"
+        "output": "{\"ok\":true,\"step\":\"scope\",\"graph_revision\":8,\"cards\":1,\"trees\":1,\"changes\":\"D:\\\\x\\\\Key\\\\finalize\\\\changes.json\",\"cycle_report\":\"D:\\\\x\\\\Key\\\\finalize\\\\fix\\\\report.json\",\"term_applicable\":true,\"term_scope\":\"cards\",\"term_round\":1,\"term_cards\":1,\"refresh\":\"\"}"
       }
     },
     {
@@ -552,30 +545,6 @@
       "label": "^cards-book fault$",
       "answer": {
         "answer": "{\"ok\":true,\"unit\":\"cards-book/book@1\",\"state\":\"retry\"}"
-      }
-    },
-    {
-      "label": "^link check: plan$",
-      "answer": {
-        "answer": "{\"ok\":true,\"picked\":9,\"with_faults\":2,\"faults\":2,\"review\":0,\"orphans\":0,\"jobs\":1,\"file\":\"D:\\\\x\\\\Key\\\\cards\\\\out\\\\jobs.json\"}"
-      }
-    },
-    {
-      "label": "^link check: check 1$",
-      "answer": {
-        "answer": "{\"ok\":true,\"applied\":1,\"faults\":0,\"orphans\":0,\"jobs\":0,\"file\":\"D:\\\\x\\\\Key\\\\cards\\\\out\\\\jobs.json\"}"
-      }
-    },
-    {
-      "label": "^link check: report$",
-      "answer": {
-        "answer": "{\"ok\":true,\"applied\":1,\"cards\":9,\"picked\":9,\"faults_before\":2,\"faults_after\":0,\"splits\":0,\"merges\":0,\"refused\":0,\"orphan_links\":0,\"orphans_after\":0,\"quality_complete\":true}"
-      }
-    },
-    {
-      "label": "^link-check: publish$",
-      "answer": {
-        "answer": "{\"ok\":true,\"layer\":\"link-check\",\"unit\":\"link-check/book@2\",\"revision\":2,\"state\":\"done\",\"complete\":true,\"disposition\":\"published\"}"
       }
     },
     {

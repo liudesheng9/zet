@@ -593,9 +593,10 @@ fn owned_paragraph(
                 card.form,
             ),
         )?;
+        let (card_title, is_restatement) = crate::card_title_meta(&written)?;
         conn.execute(
-            "UPDATE cards SET text=?1 WHERE row_id=?2",
-            rusqlite::params![written, card.row_id],
+            "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3 WHERE row_id=?4",
+            rusqlite::params![written, card_title, is_restatement, card.row_id],
         )?;
     }
     let mut result = json!({"address":address,"owned_paragraph":{"address":address,"text":text,"replaces_receipt":replaces,"adopted":adopted}});

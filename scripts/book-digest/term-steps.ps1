@@ -267,7 +267,7 @@ switch ($Step) {
         foreach ($j in @($rp.json.jobs | Where-Object { $_.delete_after_collect -eq $true -and $_.answer })) {
             if (Test-Path -LiteralPath $j.answer) { continue }
             $stem = [IO.Path]::GetFileNameWithoutExtension("$($j.answer)")
-            $prefix = $stem -replace '^(.+-r\d{3}-).*$', '$1'
+            $prefix = $stem -replace '^(.+-r\d+-).*$', '$1'
             $old = @(Get-ChildItem -LiteralPath $answersDir -Filter "$prefix*.json" -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -ne $stem } | Sort-Object LastWriteTime -Descending) | Select-Object -First 1
             if (-not $old -or -not $round -or $old.LastWriteTime -lt $round.LastWriteTime) { continue }
             $verdict = $null

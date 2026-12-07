@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 # Run: pwsh -NoProfile -File scripts\book-digest\tests\pilot.tests.ps1 [-Zt <zt.exe>] [-Digest <zt-digest.exe>]
 <#
 .SYNOPSIS
@@ -160,7 +160,7 @@ try {
     # --- preflight: the launch still equals the plan ---
     $pre = Preflight
     Assert ($pre.exit -eq 0 -and $pre.json.ok -eq $true) "preflight passes on a run that has not started ($($pre.text))"
-    Assert (@($pre.json.link.link_check_needs).Count -eq 3) 'preflight reports the Link prerequisite of every prepared group (S26-AC02)'
+    Assert ($pre.json.link.barrier -eq 'organize/book@1' -and @($pre.json.link.barrier_needs).Count -eq 3) 'preflight reports the post-Link barrier prerequisite of every prepared group (S26-AC02)'
     Assert ($pre.json.archive.revision -eq (Revision)) 'preflight binds the archive revision it verified'
 
     # --- a moved archive is refused, and so is a changed protected Card ---

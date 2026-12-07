@@ -821,17 +821,19 @@ pub(crate) fn titles(
 ) -> Result<Value> {
     let mut conn = crate::open_db(root)?;
     let tx = conn.transaction()?;
-    let mut statement=tx.prepare("SELECT COALESCE(location,citation_key),text,workspace,card_type,model_facet,row_id FROM cards WHERE (?1 IS NULL OR workspace=?1) AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '~*' THEN 'connection' WHEN is_lit=1 OR citation_key IS NOT NULL OR location GLOB '[A-Za-z]*' THEN 'literature' ELSE 'topic' END=?2)")?;
+    let mut statement=tx.prepare("SELECT COALESCE(location,citation_key),card_title,is_restatement,CASE WHEN card_title IS NULL OR is_restatement IS NULL THEN text ELSE '' END,workspace,card_type,model_facet,row_id FROM cards WHERE (?1 IS NULL OR workspace=?1) AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '~*' THEN 'connection' WHEN is_lit=1 OR citation_key IS NOT NULL OR location GLOB '[A-Za-z]*' THEN 'literature' ELSE 'topic' END=?2)")?;
     let rows = statement.query_map(
         rusqlite::params![workspace.map(crate::Workspace::id), zone],
         |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         },
     )?;
@@ -839,15 +841,21 @@ pub(crate) fn titles(
     let mut title_rows = Vec::new();
     let coordinates_installed = crate::coord::installed(&tx);
     for row in rows {
-        let (at, text, workspace, card_type, facet, row_id) = row?;
-        let parsed = crate::parse_card_text(&text).with_context(|| format!("Card `{at}`"))?;
+        let (at, cached_title, cached_restatement, text, workspace, card_type, facet, row_id) = row?;
+        let (title, restatement) = match (cached_title, cached_restatement) {
+            (Some(title), Some(restatement)) => (title, restatement != 0),
+            _ => {
+                let parsed = crate::parse_card_text(&text).with_context(|| format!("Card `{at}`"))?;
+                (parsed.title, crate::entry::is_restatement_entry(&parsed.body))
+            }
+        };
         let filed = if coordinates_installed && at.starts_with('~') {
             filing_tree_key(&tx, row_id)?
         } else {
             None
         };
         let tree = filed.as_deref().unwrap_or_else(|| crate::tree_id(&at));
-        titles.push(json!({"address":at,"tree":tree,"workspace":workspace,"type":card_type,"facet":facet,"title":parsed.title,"restatement":crate::entry::is_restatement_entry(&parsed.body)}));
+        titles.push(json!({"address":at,"tree":tree,"workspace":workspace,"type":card_type,"facet":facet,"title":title,"restatement":restatement}));
         title_rows.push(row_id);
     }
     drop(statement);
@@ -1447,5 +1455,214 @@ pub(crate) fn ask(root: &Path, args: &crate::entry::AskArgs) -> Result<Value> {
     let value = crate::entry::gather(&snapshot, args, crate::link_index::revision(&tx)?, &identity);
     tx.commit()?;
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_titles_populates_and_migrates_pre_parsed_title_and_restatement_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+
+        let conn = crate::open_db(root).unwrap();
+        let has_title: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'card_title')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_restate: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'is_restatement')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_title && has_restate, "cards table must have card_title and is_restatement");
+
+        // Create cards through ops and check stored metadata + export_titles parity.
+        let (root_addr, _) = crate::ops::create_topic(
+            root,
+            crate::Access::Agent,
+            crate::Workspace::Agent,
+            "# 主题卡\n\n内容。\n",
+        )
+        .unwrap();
+        let restatement_body = format!(
+            "# 同述卡\n\n## 同述入口\n- [[{root_addr}]]\n"
+        );
+        let (child_addr, _) = crate::ops::create_successor(
+            root,
+            crate::Access::Agent,
+            crate::ops::Successor::Direct,
+            &root_addr,
+            crate::CardType::Idea,
+            None,
+            &restatement_body,
+        )
+        .unwrap();
+
+        let (stored_title, stored_restate): (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT card_title, is_restatement FROM cards WHERE location = ?1",
+                [&child_addr],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_title.as_deref(), Some("同述卡"));
+        assert_eq!(stored_restate, Some(1));
+
+        // Edit the card and verify card_title / is_restatement update too.
+        crate::ops::edit(
+            root,
+            crate::Access::Agent,
+            &child_addr,
+            Some("# 更新标题\n\n不再同述。\n"),
+            crate::ops::TypeChange::default(),
+            None,
+        )
+        .unwrap();
+        let (edited_title, edited_restate): (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT card_title, is_restatement FROM cards WHERE location = ?1",
+                [&child_addr],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(edited_title.as_deref(), Some("更新标题"));
+        assert_eq!(edited_restate, Some(0));
+
+        // Fallback check: nulling the cached columns still yields exact export_titles output.
+        conn.execute(
+            "UPDATE cards SET card_title = NULL, is_restatement = NULL WHERE location = ?1",
+            [&child_addr],
+        )
+        .unwrap();
+        drop(conn);
+
+        let view = titles(root, None, None).unwrap();
+        let list = view["titles"].as_array().unwrap();
+        let row = list.iter().find(|r| r["address"] == child_addr).unwrap();
+        assert_eq!(row["title"], "更新标题");
+        assert_eq!(row["restatement"], false);
+    }
+
+    #[test]
+    fn legacy_archive_with_locked_tree_migrates_title_metadata_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        let (lit_addr, _) = crate::ops::create_literature(
+            root,
+            crate::Access::Agent,
+            crate::Workspace::Agent,
+            "@book{legacy2020, title={Legacy}, author={A}, year={2020}}",
+            "# 文献树\n\n导言。\n",
+        )
+        .unwrap();
+        let (restate_addr, _) = crate::ops::create_successor(
+            root,
+            crate::Access::Agent,
+            crate::ops::Successor::Direct,
+            &lit_addr,
+            crate::CardType::Idea,
+            None,
+            &format!("# 同述入口卡\n\n## 同述入口\n- [[{lit_addr}]]\n"),
+        )
+        .unwrap();
+
+        let conn = crate::open_db(root).unwrap();
+        let lock_plan = crate::tree_lock::plan(&conn, &lit_addr, Some("test lock")).unwrap();
+        crate::tree_lock::lock_tx(&conn, &lock_plan).unwrap();
+        // Drop the new columns while the tree lock is active to simulate a pre-migration DB.
+        conn.execute_batch(
+            "ALTER TABLE cards DROP COLUMN card_title;
+             ALTER TABLE cards DROP COLUMN is_restatement;",
+        )
+        .unwrap();
+        drop(conn);
+
+        crate::initialize_database(root).unwrap();
+
+        let conn = crate::open_db(root).unwrap();
+        let integrity = crate::tree_lock::check(&conn).unwrap();
+        assert!(integrity.ok(), "lock integrity must remain clean: {:?}", integrity.faults);
+        let (title, restate): (Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT card_title, is_restatement FROM cards WHERE location = ?1",
+                [&restate_addr],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title.as_deref(), Some("同述入口卡"));
+        assert_eq!(restate, Some(1));
+        drop(conn);
+
+        let view = titles(root, None, None).unwrap();
+        let row = view["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == restate_addr)
+            .unwrap();
+        assert_eq!(row["title"], "同述入口卡");
+        assert_eq!(row["restatement"], true);
+
+        // Simulate an interrupted 1-column migration (`card_title` present, `is_restatement` absent,
+        // and stale/NULL values) and ensure `initialize_database` resumes and completes cleanly.
+        let conn = crate::open_db(root).unwrap();
+        conn.execute_batch("ALTER TABLE cards DROP COLUMN is_restatement;").unwrap();
+        conn.execute("UPDATE cards SET card_title = NULL WHERE location = ?1", [&restate_addr])
+            .unwrap();
+        drop(conn);
+        crate::initialize_database(root).unwrap();
+        let reopened = titles(root, None, None).unwrap();
+        let row2 = reopened["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == restate_addr)
+            .unwrap();
+        assert_eq!(row2["title"], "同述入口卡");
+        assert_eq!(row2["restatement"], true);
+    }
+
+    #[test]
+    fn edit_literature_metadata_updates_export_titles_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        let (lit_addr, _) = crate::ops::create_literature(
+            root,
+            crate::Access::Agent,
+            crate::Workspace::Agent,
+            "@book{meta2024, title={Old Book Title}, author={Smith}, year={2024}}",
+            "# Old Book Title\n\nBody.\n",
+        )
+        .unwrap();
+        crate::ops::edit_metadata(
+            root,
+            crate::Access::Agent,
+            &lit_addr,
+            "@book{meta2024, title={Updated Book Title}, author={Smith}, year={2024}}",
+            None,
+            None,
+        )
+        .unwrap();
+        // Re-initialize / reopen DB and verify export_titles returns the updated BibTeX title
+        crate::initialize_database(root).unwrap();
+        let view = titles(root, None, None).unwrap();
+        let row = view["titles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == lit_addr)
+            .unwrap();
+        assert_eq!(row["title"], "Updated Book Title");
+    }
 }
 

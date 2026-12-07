@@ -15,10 +15,12 @@ paths:
   - "scripts/book-digest/tests/math-steps.tests.ps1"
   - "docs/workflow-module-structure-proposal.md"
 synced: f1a113d96258
-updated: 2026-11-09
+updated: 2026-12-01
 ---
 
 # Workflow module structure
+
+Owner: Xingtong Chen
 
 ## Purpose
 
@@ -31,7 +33,7 @@ The basic structure every module of the digest workflows (`zt-econ-digest`, `zt-
 
 | | |
 |---|---|
-| Entry points | `pwsh -NoProfile -File scripts/book-digest/term-steps.ps1 -Step start\|review\|fix\|finish\|link -Out <staging>`; `pwsh -NoProfile -File scripts/book-digest/layer-steps.ps1 -Step start\|apply\|finish -Out <staging> -Layer <digest\|link\|cards\|events\|findings\|explain\|terms> -Owner <label>`; `pwsh -NoProfile -File scripts/book-digest/book-steps.ps1 -Step <step> -Out <staging> [-Json '<options>']`; `pwsh -NoProfile -File scripts/book-digest/model-steps.ps1 -Step start\|brief\|fill\|derive\|review\|split\|close\|report\|finish -Out <staging> [-Work <batch>] [-Models <a,b>] [-Units <unit:token,...>]`; `pwsh -NoProfile -File scripts/book-digest/math-steps.ps1 -Step skeleton\|notation\|notation-apply\|boundary\|boundary-apply\|boundary-settle\|proof\|proof-apply\|theory\|theory-apply\|check -Out <staging> [-UnitsPerJob 4] [-Supply examples] [-MainResults 7]`; `pwsh -NoProfile -File scripts/idea-grow/grow-steps.ps1 -Step next -Work <work> -Options '<json>' [-After <token>] [-ZtConfig <dir>] [-Tool zt-digest]` |
+| Entry points | `pwsh -NoProfile -File scripts/book-digest/term-steps.ps1 -Step start\|review\|fix\|finish\|link -Out <staging>`; `pwsh -NoProfile -File scripts/book-digest/layer-steps.ps1 -Step start\|apply\|finish -Out <staging> -Layer <digest\|link\|cards\|events\|findings\|explain\|terms> -Owner <label>`; `pwsh -NoProfile -File scripts/book-digest/book-steps.ps1 -Step <step> -Out <staging> [-Json '<options>']`; `pwsh -NoProfile -File scripts/book-digest/model-steps.ps1 -Step start\|brief\|fill\|derive\|review\|split\|close\|report\|finish -Out <staging> [-Work <batch>] [-Models <a,b>] [-Units <unit:token,...>]`; `pwsh -NoProfile -File scripts/book-digest/math-steps.ps1 -Step index\|skeleton\|notation\|notation-apply\|boundary\|boundary-apply\|boundary-settle\|proof\|proof-apply\|proof-repair\|theory\|theory-apply\|check\|layer-state\|settle -Out <staging> [-Layer boundary\|proof] [-IndexChars 30000] [-UnitsPerJob 4] [-Supply examples] [-MainResults 7]`; `pwsh -NoProfile -File scripts/idea-grow/grow-steps.ps1 -Step next -Work <work> -Options '<json>' [-After <token>] [-ZtConfig <dir>] [-Tool zt-digest]` |
 | Key files | `scripts/book-digest/term-steps.ps1`; `scripts/book-digest/layer-steps.ps1` (#175); `scripts/book-digest/book-steps.ps1` (#176); `scripts/book-digest/model-steps.ps1` (#177); `scripts/book-digest/math-steps.ps1` (#178); `scripts/idea-grow/grow-steps.ps1` (#179); `scripts/book-digest/step-line.ps1` — the one writer of a step's compact line (`Send-StepLine`); `scripts/workflow-shared/modules/zt-workflow-lib.js` v5 — `ztDrive`, the one drive helper (it records the conversation in the run ledger, or records nothing for a workflow that keeps none) and `ztDriveAnswer`, the strict reader (only the last non-empty line, one JSON object with a boolean top-level `ok`, copied verbatim); `zt-term-cards.js` v6, `zt-term-link.js` v5; `zt-digest-lib.js` v42 (`layerRun`, `driveStep`, `runJobs`, `bookStep`, `cardCycle`; `zdMake` reads the book's Citation key from the stage's `key` param only, #181); `zt-model-lib.js` v12 (`zmlMake` → `start`, `elaborate`, `finish`), `zt-model-layer.js` v8; `zt-math-lib.js` v5 (`zmMake` → `step`, `must`, `jobs`) and the five `zt-math-*` stage modules v3; `zt-grow-cycle.js` v14 (#180: the grow stage runs one `grow-steps.ps1 -Step next` drive job per round and one manager per eight entries of the job file it wrote); `zt-term-link-lib.js` v4; the #176 stage modules; `docs/workflow-module-structure-proposal.md` — the proposal |
 | Depends on | [zt-digest](zt-digest.md) (`group-start`/`group-finish`, `link-start`/`link-finish`, `finish-batch`, `ledger`, `card`, `finalize`, `cleanup-run`/`cleanup-finish`, `prepare`, `prepare-link`, `organize-survey`/`organize-apply`, `skeleton`, `figures`, `bridge`, `audit`, `book-cards-finish`, `math`), the DSMP block inlined by the workflow framework |
 | Used by | [Digest workflows](digest-workflows.md) (every stage of the base and both variants); every module change of the digest workflow |
@@ -145,21 +147,29 @@ One call runs one block of one book-level stage (#176). `zt-digest-lib`'s `bookS
 
 ### `math-steps.ps1`
 
-One call runs one chain of a mathematics stage (#178). `zt-math-lib`'s `step` runs it as a DeepSeek drive job, `must` stops the stage with a failed step's reason, and `jobs` runs the step's content jobs in Haiku managers through `runJobs`. Every step prints one compact JSON line and answers `{ok:false, step, error}` for a failed command. Each plan step saves its job list under `<staging>\math\drive`, which is what its content manager reads.
+One call to `scripts/book-digest/math-steps.ps1` runs one mathematics stage step. Claude Code's `zt-math-lib` runs it as a DeepSeek drive job and dispatches the jobs through Haiku managers. The target `/zt-math-digest-swarm` calls it from `_shared/zt_digest_swarm_core.py` via the PowerShell step interface (`-Out`). Native Rust math calls use `-Staging`. Every step prints one compact JSON line. Plan steps save their job lists in `<staging>\math\drive`. [Math swarm restart map](../agents/zt-math-digest-swarm-job-map.md)
+
+`Planning-Stop` reads typed `card_locked` or `scope_refused` from a native math reply's `code` or `error`. `Fail-PlanningStop` exits via `Send-StepFail` before the wrapper can save jobs or continue to `ledger math`. The compact failure carries the code, layer, message, tree, and available Lock ID, with the full refusal in the detail file. An untyped native exit 2 follows the ordinary failure path (A4).
+
+`layer-state -Layer boundary|proof` reads `ledger status`. It reports `open` from the sum of registered, ready, claimed, and retry units, using a positive ledger `open` count when those buckets sum to zero. `failed` is failed plus blocked. `noop` and `refused` describe completed units and are excluded from that arithmetic. The step also reports whether the layer's evidence file is present. The coordinator inspects the gate and evidence before reusing a settled layer (A16).
 
 | Step | Does | Prints |
 |---|---|---|
-| `skeleton` | `math -Step index`, `-Step docs` and `-Step skeleton -Apply`, in ONE process | `{ok, index, docs, skeleton}` (each command's own line) |
+| `index` | Plan statement-finder jobs or join their answers and plan one repair wave | `{ok, sections, chars, repair, jobs, file}` |
+| `skeleton` | Apply the index, write docs and allocate the skeleton, settle those layers, then register Models | Compact allocation and settlement counts with native replies in the detail file |
 | `notation` | `math -Step notation`: the symbol-candidate job | `{ok, candidates, jobs, file}` |
-| `notation-apply` | `math -Step notation-apply -Apply`: the Book notation table | `{ok, symbols, card}` or `{ok:false, error}` (the digest goes on without it) |
+| `notation-apply` | Apply the Book notation table and settle the enabled notation unit | Status, symbols, Card when present, disposition, and settlement counts. Empty notation records `no_symbols`. |
 | `boundary` | `math -Step boundary -UnitsPerJob -Supply` | `{ok, units, jobs, file}` |
 | `boundary-apply` | `math -Step boundary-apply -Supply`: the parts, and one review job per supplied batch | `{ok, created, skipped_supplied, jobs, file}` |
 | `boundary-settle` | `math -Step boundary-settle`: delete each supplied part a review judged wrong | `{ok, kept, deleted, unreviewed}` |
 | `proof` | `math -Step proof -UnitsPerJob` | `{ok, units, jobs, file}` |
-| `proof-apply` | `math -Step proof-apply`: each fix that keeps every Link; the tool's counted `ok` stays nested | `{ok, applied: {ok, fixed, refused, parts}}` |
+| `proof-repair` | Apply valid proof fixes and plan one dropped-Link repair round | Status, fixed and refused counts, and repair job manifest |
+| `proof-apply` | Apply valid fixes and settle reviewed Proof units | Boolean status, `steps_ok`, fixed, refused, part, and settlement counts |
 | `theory` | `math -Step theory -MainResults` | `{ok, theories, jobs, file}` |
 | `theory-apply` | `math -Step theory-apply -MainResults` | `{ok, theories, answered}` |
-| `check` | `math -Step check -Staging -Out`: the read-only M1–M18 report | the check line (`units`, `theories`, `faults`, `by_rule`, `report`) |
+| `check` | Run the read-only native math audit, reopen an earlier settled check when needed, and settle it against current audit evidence | Unit, Theory, and fault counts, rule names, report path, and settlement counts |
+| `layer-state` | Read Boundary or Proof counts and evidence presence | Status, total, done, open, failed, and evidence presence |
+| `settle` | Complete ready units from existing Boundary or Proof evidence | Status, layer, and settlement counts |
 
 ### `grow-steps.ps1`
 
@@ -245,6 +255,9 @@ A module change follows the review checklist:
   Claude agents instead of one per relayed command.
 
 ## Change history
+
+- `2026-12-02` — `term-steps.ps1 -Step finish`: widened the self-review verdict prefix regex from `^(.+-r\d{3}-).*$` to `^(.+-r\d+-).*$` so 4-digit Term row verdicts (`r1000+`, e.g., `mascolell1995microeconomic` with 1,266 terms) rebind cleanly without colliding with neighboring rows (`term-steps.tests.ps1` 83).
+- `2026-12-01` — Documented typed math planning stops (A4), explicit state-bucket counting on resume (A16), and the shared wrapper contract for the target math swarm.
 
 - `2026-11-25` — **P0/P1 batch acceleration and audit hardening (`layer-steps.ps1`, `model-steps.ps1`, `term-steps.ps1`, `cited-steps.ps1`, `step-line.ps1`)**: wired single-process batch commands (`ledger reclaim -Layer -All -Release`, `ledger next -All/-Prefix/-IdsFile`, `group-start`/`link-start`/`group-finish`/`link-finish -UnitsFile`, `finish-batch -Layer cards -All` and `-UnitsFile`, `ledger done -UnitsFile`); fixed `model-steps.ps1` `Run()` latent `$LASTEXITCODE` capture ordering; added immediate `card_locked`/`scope_refused` planning-stop propagation across every write-capable step before `report`, aggregation, continuation, or recovery (never misclassifying untyped exit 2); protected typed `code` in `step-line.ps1` `Step-FitLine` without overwriting the full detail file; added shrinking `remaining` budget continuation (resuming claimed Cards tails via `-UnitsFile` before claiming fresh `-All` chunks) and fail-fast on `transport`/`archive_identity` stops with `not_run > 0`; carried exact `(id, token)` pairs through quiet-window release retries and checked `Held-Units` immediately after ambiguous `next` calls; added strict `Validate-DoneBatch` kind + `(unit, token)` validation with ledger reconciliation (`after_commit` `ledger_state == "done"` recognized), owner+token-fenced voluntary surrender (`-Owner`) and blocked-claim preservation in `term-steps.ps1 -Retry`, and `reclaimed`-only ID filtering in Term/Cited late recovery. Tests: `layer-steps.tests.ps1` (127), `model-steps.tests.ps1` (39), `term-steps.tests.ps1` (78), `cited-steps.tests.ps1` (56), `batch-acceleration.tests.ps1` (20).
 - `2026-11-08` — `model-steps.ps1` (docs/empirical-models-proposal.md §8.5): `-PerEmpirical` (default 4) batches empirical models for their own architect, apart from the formal batches; the fill line carries `review`, true when a model of the batch is empirical, so the evidence review runs even without a derivation. Test: the MS_EMPIRICAL case in `tests/model-steps.tests.ps1`.

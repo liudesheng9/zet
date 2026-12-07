@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 # Run: pwsh -NoProfile -File scripts\book-digest\tests\finalize.tests.ps1 [-Zt <zt.exe>] [-Digest <zt-digest.exe>]
 # The finite finalization branch (#86, R299/R300) at its real command boundary: a scratch archive, real
 # `prepare -Variant econ -Apply` runs, the real `zt-digest audit`, the real `zt-digest card` correction cycle
@@ -199,21 +199,14 @@ try {
     Assert (@($changes.touched_trees) -contains $key) 'scope: the touched tree is the book'
     $manifest = Read-Json (Join-Path $out 'finalize\changes.json')
     Assert ($manifest.change_hash -match '^[0-9a-f]{64}$' -and $manifest.graph_revision -ge $scheduledRevision) 'scope: the manifest carries its own hash and the graph revision after the fix'
-    Assert (@($changes.refresh | Where-Object { $_.layer -eq 'link-check' -and $_.applicable -eq $true }).Count -eq 1) 'scope: the changed manifest makes the Link check refresh applicable'
+    Assert (@($changes.refresh | Where-Object { $_.layer -ne 'audit' -and $_.applicable -eq $true }).Count -eq 0 -and @($changes.refresh | Where-Object { $_.layer -eq 'link-check' }).Count -eq 0) 'scope: link-check is removed and zero non-audit refreshes are derived by this branch'
     $second = Try-Digest @('finalize', '-Step', 'scope', '-Out', $out, '-FixWork', $fixWork)
     Assert ($second.code -eq 1 -and $second.text -match 'already recorded') "scope: the plan's one cycle cannot be spent twice ($($second.code))"
 
-    # --- refresh: affected downstream publications get new revisions --------------------------------------
+    # --- refresh: stage-owned and removed layers are refused with explicit reasons ------------------------
     $report = Join-Path $fixWork 'report.json'
-    $linkCheck = Finalize 'refresh' $out @('-Layer', 'link-check', '-Report', $report)
-    $linkCheckUnit = $linkCheck.unit
-    $linkCheckRevision = $linkCheck.revision
-    Assert ($linkCheckUnit -match '^link-check/book@\d+$' -and $linkCheck.state -ceq 'done' -and $linkCheck.changed_cards -eq 1) "refresh: the Link check revision completes on the changed-Card manifest ($linkCheckUnit)"
-    $linkCheckStatus = Run-Digest @('ledger', 'status', '-Out', $out, '-Layer', 'link-check')
-    $linkCheckInputs = @($linkCheckStatus.units | Where-Object { $_.id -ceq $linkCheckUnit })[0].inputs
-    Assert ($linkCheckInputs.scope.kind -ceq 'finalize_refresh' -and @($linkCheckInputs.scope.changed_cards).Count -eq 1) 'refresh: the revision scope is the changed-Card manifest, so the same changes reuse one revision'
-    $again = Finalize 'refresh' $out @('-Layer', 'link-check', '-Report', $report)
-    Assert ($again.revision -eq $linkCheckRevision -and $again.reused -eq $true -and @($again.superseded).Count -eq 0) 'refresh: the identical manifest reuses the registered revision instead of looping'
+    $removedLinkCheck = Try-Digest @('finalize', '-Step', 'refresh', '-Out', $out, '-Layer', 'link-check', '-Report', $report)
+    Assert ($removedLinkCheck.code -eq 1 -and $removedLinkCheck.text -match 'not one of the declared refresh layers') "refresh: removed link-check layer is refused ($($removedLinkCheck.code))"
     # The layers whose own stage generates their content are named as stage-owned, never
     # republished from an artifact this branch did not re-derive.
     $organize = Try-Digest @('finalize', '-Step', 'refresh', '-Out', $out, '-Layer', 'organize', '-Decisions', (Join-Path $fixWork 'decisions.json'), '-Applied', $report)
@@ -231,11 +224,10 @@ try {
     $residual = @($final.faults.list)
     Assert (@($residual | Where-Object { $_.address -ceq $model -and $_.rule -ceq 'R3' -and $_.class -ceq 'hard' }).Count -eq 1) 'final: the residual Model fault is named as a hard fault'
     Assert ($final.faults.by_class.hard -ge 1 -and $final.faults.residual -eq $residual.Count) 'final: every residual fault is counted by class'
-    Assert (@($final.refresh | Where-Object { $_.layer -eq 'link-check' -and $_.refreshed -eq $true -and $_.revision -eq $linkCheckRevision }).Count -eq 1) 'final: the refreshed Link check revision is reported as current'
+    Assert (@($final.refresh | Where-Object { $_.layer -eq 'link-check' }).Count -eq 0) 'final: link-check is absent from refresh facts'
     Assert (@($final.refresh | Where-Object { $_.layer -eq 'audit' -and $_.unit -ceq $final.audit.final.unit }).Count -eq 1) 'final: the final audit revision is part of the refresh facts'
     $organizeFact = @($final.refresh | Where-Object { $_.layer -eq 'organize' })[0]
     Assert ($organizeFact.applicable -eq $false -and $organizeFact.stage_owned -eq $true -and $organizeFact.reason -match 'its own stage generates') 'final: a stage-owned publication names its owner instead of claiming a refresh'
-    Assert (@($final.refresh | Where-Object { $_.layer -eq 'link-check' -and $_.applicable -eq $true }).Count -eq 1) 'final: the refreshed Link check is reported as applicable at the change manifest'
     Assert ((Test-Path (Join-Path $out 'finalize\final-report.json')) -and (Test-Path (Join-Path $out 'finalize\final-report.md'))) 'final: the final report is written'
     $finalReport = Read-Json (Join-Path $out 'finalize\final-report.json')
     Assert ($finalReport.audit.scheduled.unit -ceq $scheduledUnit -and $finalReport.audit.final.unit -ceq $final.audit.final.unit) 'final: the report keeps the scheduling audit and the final audit distinct'
@@ -297,15 +289,13 @@ try {
     # book@1 stayed ready and no run could be content-complete.
     $stageKey = 'FinalizeStage'
     $stageOut = New-Prepared $stageKey
-    Complete-Upstream $stageOut 'link-check,organize,skeleton'
+    Complete-Upstream $stageOut 'organize,skeleton'
     $stageWork = Join-Path $stageOut 'stage-artifacts'
     Save-Json (Join-Path $stageWork 'decisions.json') @{ thesis = '所有权决定剩余控制权'; merges = @(); moves = @(); notes = @() }
     Save-Json (Join-Path $stageWork 'applied.json') @{ merges = 0; moves = 0; refused = 0 }
     Save-Json (Join-Path $stageWork 'skeleton.json') @{ thesis = '所有权决定剩余控制权' }
-    # acemoglu2025nobel trial 1: the final correction changed no Card, so no refresh published link-check/book@1
-    # and the run stayed content-incomplete; the Link check stage publishes its own first revision.
-    $stageLinkCheck = Finalize 'stage' $stageOut @('-Layer', 'link-check', '-Report', (Join-Path $stageWork 'applied.json'))
-    Assert ($stageLinkCheck.unit -match '^link-check/book@\d+$' -and $stageLinkCheck.state -ceq 'done') "stage: the Link check publishes its own revision ($($stageLinkCheck.unit) $($stageLinkCheck.state))"
+    $stageRemoved = Try-Digest @('finalize', '-Step', 'stage', '-Out', $stageOut, '-Layer', 'link-check', '-Report', (Join-Path $stageWork 'applied.json'))
+    Assert ($stageRemoved.code -eq 1 -and $stageRemoved.text -match 'not a stage-owned publication') "stage: removed link-check layer is refused ($($stageRemoved.code))"
     $stageOrganize = Finalize 'stage' $stageOut @('-Layer', 'organize', '-Decisions', (Join-Path $stageWork 'decisions.json'), '-Applied', (Join-Path $stageWork 'applied.json'))
     Assert ($stageOrganize.unit -match '^organize/book@\d+$' -and $stageOrganize.state -ceq 'done') "stage: Organize publishes its own revision ($($stageOrganize.unit) $($stageOrganize.state))"
     $stageSkeleton = Finalize 'stage' $stageOut @('-Layer', 'skeleton', '-Skeleton', (Join-Path $stageWork 'skeleton.json'))
@@ -377,9 +367,7 @@ try {
     Assert ($roundPass.apply.complete -eq $true -and $roundPass.done.state -ceq 'done') "terms: the round's unit completes from its apply report ($($roundPass.done.state))"
     $relinked = (Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $termFaulty } }))[0]
     Assert ($relinked.body.Contains("[[均衡@$termHead]]")) 'terms: the final text again carries the Term link the correction dropped'
-    # The branch's own refresh of the publication it re-derives, as the module runs it before final.
-    $termRefresh = Finalize 'refresh' $termOut @('-Layer', 'link-check', '-Report', (Join-Path $termFix 'report.json'))
-    Assert ($termRefresh.state -ceq 'done' -and $termRefresh.changed_cards -eq 1) 'terms: the Link check revision follows the changed-Card manifest'
+    # Zero non-audit refreshes are derived by this branch; proceed directly to the final audit.
     $termFinal = Finalize 'final' $termOut
     Assert ($termFinal.term_link.status -ceq 'complete' -and $termFinal.term_link.unit -ceq "termlink/final@$round" -and $termFinal.term_link.scope -ceq 'cards') "terms: the final report names the completed round before the final audit ($($termFinal.term_link.status))"
     Assert ($termFinal.terms.status -ceq 'complete' -and $termFinal.terms.rows -eq 1 -and $termFinal.terms.uses -eq 1) "terms: the final audit reads the restored Term use ($($termFinal.terms.uses))"
@@ -440,7 +428,6 @@ try {
     Assert ($mapLinked.body.Contains("[[弹性@$mapHead2]]")) 'terms: the Card outside the correction cycle receives its new Term link'
     $mapInputs = @((Run-Digest @('ledger', 'status', '-Out', $mapOut, '-Layer', 'termlink')).units | Where-Object { $_.id -ceq "termlink/final@$mapRound" })[0].inputs
     Assert (@($mapInputs.cards).Count -eq 0 -and $mapInputs.round -eq $mapRound -and $mapInputs.pass -ceq 'final') 'terms: the whole-book round unit records the round and the empty Card subset'
-    $null = Finalize 'refresh' $mapOut @('-Layer', 'link-check', '-Report', (Join-Path $mapFix 'report.json'))
     $mapFinal = Finalize 'final' $mapOut
     Assert ($mapFinal.term_link.status -ceq 'complete' -and $mapFinal.term_link.scope -ceq 'book' -and $mapFinal.terms.rows -eq 2 -and $mapFinal.terms.uses -eq 2) "terms: the final audit reads both restored/added Term uses ($($mapFinal.terms.uses))"
     Assert ($mapFinal.status -ceq 'done') "terms: the whole-book round leaves a clean final audit (status $($mapFinal.status), $($mapFinal.faults.residual) residual, infrastructure $($mapFinal.infrastructure | ConvertTo-Json -Compress))"

@@ -69,16 +69,15 @@ const NOTE_RULE: &str = "N1";
 
 /// The refresh layers in their declared dependency order (R299). A changed Card affects a
 /// layer only through the change kinds it consumes: structure for Organize, the skeleton and
-/// the hubs, links for the Link check, Bridge and the mathematics theory, figure references
-/// for Figures, and every change for the final audit.
+/// the hubs, links for Bridge and the mathematics theory, figure references for Figures, and
+/// every change for the final audit.
 /// `(layer, change kinds it consumes, artifacts, coverage, variant, derived by this branch)`.
-/// The last flag is the honest scope of the finite branch: the Link check re-derives from the
-/// one correction cycle, and the final audit re-reads the archive. Every other affected layer
-/// generates its own content (Organize's Opus decisions, the skeleton's job, the hub plan, the
-/// Bridge judges, the theory summary), so its own stage owns that refresh; the changed-Card
-/// manifest stays named as that stage's input and the plan says so.
+/// The last flag is the honest scope of the finite branch: only the final audit re-reads the
+/// archive. Every other affected layer generates its own content (Organize's Opus decisions,
+/// the skeleton's job, the hub plan, the Bridge judges, the theory summary), so its own stage
+/// owns that refresh; the changed-Card manifest stays named as that stage's input and the plan
+/// says so.
 const REFRESH: &[(&str, &[&str], &[&str], &str, &str, bool)] = &[
-    ("link-check", &["any"], &["report"], "none", "", true),
     ("theory", &["links"], &["applied"], "derived", "math", false),
     ("organize", &["structure"], &["decisions", "applied"], "derived", "", false),
     ("skeleton", &["structure"], &["skeleton"], "derived", "", false),
@@ -1093,13 +1092,24 @@ fn derived_coverage(p: &Prepared, zt: &mut Zt, layer: &str, applied: &str) -> Re
                 let (state, result) = row.with_context(|| {
                     format!("the skeleton's group producer `{producer}` is not registered")
                 })?;
-                let disposition = result
+                let parsed = result
                     .map(|raw| serde_json::from_str::<Value>(&raw))
-                    .transpose()?
+                    .transpose()?;
+                let disposition = parsed
+                    .as_ref()
                     .map(|result| ps::s(&result["disposition"]))
                     .unwrap_or_default();
+                let owned_elsewhere = parsed
+                    .as_ref()
+                    .is_some_and(|result| ps::s(&result["no_cards"]["reason"]) == "owned_elsewhere");
                 if state == "done" && disposition != "no_cards" {
                     out.push(json!({"ref": anchor, "outcome": "indexed", "reason": ""}));
+                } else if state == "done" && owned_elsewhere {
+                    out.push(json!({
+                        "ref": anchor,
+                        "outcome": "owned_elsewhere",
+                        "reason": "every write passage of this group belongs to model units",
+                    }));
                 } else {
                     out.push(json!({
                         "ref": anchor,
@@ -1418,20 +1428,18 @@ fn stage_scope(layer: &str, coverage: &[Value]) -> Value {
     json!({"stage": layer, "coverage_sha256": crate::canon::sha256_hex(crate::canon::canonical_json(&json!(coverage)).as_bytes())})
 }
 
-/// `-Step stage`: a stage-owned publication (Organize, the skeleton, Figures, Bridge) completed by its own
-/// stage, through the same verified boundary as a refresh: its declared artifacts are bound by hash and
-/// its coverage is derived from what the run recorded. Before this step nothing completed these
-/// revisions: finalize leaves them to their stages, and no stage published, so every run kept
+/// `-Step stage`: a stage-owned publication (Organize, the skeleton, Figures, Bridge, Theory) completed
+/// by its own stage, through the same verified boundary as a refresh: its declared artifacts are bound
+/// by hash and its coverage is derived from what the run recorded. Before this step nothing completed
+/// these revisions: finalize leaves them to their stages, and no stage published, so every run kept
 /// `organize/book@1`, `skeleton/book@1`, `figures/book@1` and `bridge/book@1` ready and could never be
-/// content-complete (grossman2002integration trial 8). The Link check publishes its first revision
-/// here too: the finalization refreshes it only when its one correction cycle changed a Card, so a run
-/// whose final audit found nothing to correct kept `link-check/book@1` ready (acemoglu2025nobel trial 1).
+/// content-complete (grossman2002integration trial 8).
 fn run_stage(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     let layer = a.layer.trim().to_string();
     // The math variant's Theory pass publishes its own revision too (thompson1914calculus, 2026-11-22): no
     // step wrote `theory/book@1`, so the Organize revision that needs it settled could never publish.
-    if !["link-check", "organize", "skeleton", "figures", "bridge", "theory"].contains(&layer.as_str()) {
-        bail!("`{layer}` is not a stage-owned publication (link-check, organize, skeleton, figures, bridge, theory)");
+    if !["organize", "skeleton", "figures", "bridge", "theory"].contains(&layer.as_str()) {
+        bail!("`{layer}` is not a stage-owned publication (organize, skeleton, figures, bridge, theory)");
     }
     if !prepared_layers(p)?.contains(&layer) {
         return Ok(json!({"layer": layer, "state": "excluded", "reason": "the prepared run excluded this layer"}));
@@ -2156,7 +2164,7 @@ mod tests {
 
     #[test]
     fn the_refresh_set_follows_the_changed_card_kinds() {
-        let enabled: BTreeSet<String> = ["link-check", "organize", "skeleton", "figures", "hubs", "bridge", "audit"]
+        let enabled: BTreeSet<String> = ["organize", "skeleton", "figures", "hubs", "bridge", "audit"]
             .iter()
             .map(|name| name.to_string())
             .collect();
@@ -2168,11 +2176,17 @@ mod tests {
                 .collect()
         };
         let structure = json!({"kinds": ["structure"], "changed": [{"address": "Key/1|a"}]});
-        // Only the publications this finite branch re-derives are refreshed; the rest name their
-        // own stage as the owner of that content.
-        assert_eq!(layers(&structure, &enabled, "econ"), vec!["link-check"]);
+        // Every non-audit publication generates its own content, so this finite branch derives
+        // zero non-audit refreshes and names each affected layer's own stage as owner.
+        assert_eq!(layers(&structure, &enabled, "econ"), Vec::<String>::new());
         let links = json!({"kinds": ["links"], "changed": [{"address": "Key/1|a"}]});
-        assert_eq!(layers(&links, &enabled, "econ"), vec!["link-check"]);
+        assert_eq!(layers(&links, &enabled, "econ"), Vec::<String>::new());
+        assert!(
+            !refresh_plan(&links, &enabled, "econ")
+                .iter()
+                .any(|entry| entry["layer"] == json!("link-check")),
+            "link-check is removed from REFRESH"
+        );
         let owned = refresh_plan(&structure, &enabled, "econ")
             .into_iter()
             .find(|entry| entry["layer"] == json!("hubs"))
@@ -2203,7 +2217,7 @@ mod tests {
 
     #[test]
     fn no_change_refreshes_nothing_but_the_final_audit() {
-        let enabled: BTreeSet<String> = ["link-check", "audit"].iter().map(|name| name.to_string()).collect();
+        let enabled: BTreeSet<String> = ["audit"].iter().map(|name| name.to_string()).collect();
         let plan = refresh_plan(&json!({"kinds": [], "changed": []}), &enabled, "econ");
         let applicable: Vec<String> = plan
             .iter()

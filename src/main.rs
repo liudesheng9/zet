@@ -1521,7 +1521,9 @@ fn initialize_database(root: &Path) -> Result<()> {
         let before_hubs = [&before_level[..], &["model_level"]].concat();
         let before_math = [&before_hubs[..], &["hub_level"]].concat();
         let before_terms = [&before_math[..], &["math_form"]].concat();
-        let current = [&before_terms[..], &["term_name"]].concat();
+        let before_title_meta = [&before_terms[..], &["term_name"]].concat();
+        let mid_title_meta = [&before_title_meta[..], &["card_title"]].concat();
+        let current = [&before_title_meta[..], &["card_title", "is_restatement"]].concat();
         if columns != before_workspaces
             && columns != before_card_types
             && columns != before_facets
@@ -1530,6 +1532,8 @@ fn initialize_database(root: &Path) -> Result<()> {
             && columns != before_hubs
             && columns != before_math
             && columns != before_terms
+            && columns != before_title_meta
+            && columns != mid_title_meta
             && columns != current
         {
             bail!("unsupported cards schema; database was not modified");
@@ -1586,6 +1590,7 @@ fn initialize_database(root: &Path) -> Result<()> {
     // inspects the protection catalog BEFORE repairing it, so an accidentally missing or altered
     // trigger is recorded and latched rather than silently restored (R290, R296–R298).
     let conn = open_db(root)?;
+    ensure_title_metadata_columns(&conn, root)?;
     literature::ensure_type_table(&conn)?;
     {
         let _lock = acquire_edit_lock(root, "startup integrity check")?;
@@ -1665,6 +1670,8 @@ fn cards_table(name: &str) -> String {
             hub_level TEXT CHECK(hub_level IS NULL OR hub_level IN ('line', 'topic', 'field', 'register')),
             math_form TEXT CHECK(math_form IS NULL OR math_form IN ({})),
             term_name TEXT CHECK(term_name IS NULL OR length(term_name) BETWEEN 1 AND {}),
+            card_title TEXT,
+            is_restatement INTEGER CHECK(is_restatement IS NULL OR is_restatement IN (0, 1)),
             CHECK(
                 (is_lit = 0 AND location IS NOT NULL AND citation_key IS NULL AND bibtex IS NULL)
                 OR
@@ -2188,6 +2195,98 @@ fn ensure_term_cards(conn: &Connection, root: &Path) -> Result<()> {
     )
     .ok();
     Ok(())
+}
+
+/// Pre-parsed `(title, is_restatement)` metadata stored beside each Card for fast `export_titles`.
+pub(crate) fn card_title_meta(text: &str) -> Result<(String, i64)> {
+    let parsed = parse_card_text(text)?;
+    let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
+    Ok((parsed.title, restatement))
+}
+
+/// Archives written before `card_title` and `is_restatement` columns existed: acquire the edit
+/// lock and run both `ALTER TABLE` statements plus bounded backfill inside one `BEGIN IMMEDIATE`
+/// transaction so an interrupted run or concurrent write cannot strand or overwrite newer text.
+fn ensure_title_metadata_columns(conn: &Connection, root: &Path) -> Result<()> {
+    let cols_ready = |conn: &Connection| -> Result<(bool, bool)> {
+        let has_title: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'card_title')",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_restatement: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'is_restatement')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((has_title, has_restatement))
+    };
+    let (has_title, has_restatement) = cols_ready(conn)?;
+    if has_title && has_restatement {
+        let any_null: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE card_title IS NULL OR is_restatement IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !any_null {
+            return Ok(());
+        }
+    }
+    let _lock = acquire_edit_lock(root, "title metadata migration")?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let res = (|| -> Result<usize> {
+        let (has_title, has_restatement) = cols_ready(conn)?;
+        if !has_title {
+            conn.execute_batch("ALTER TABLE cards ADD COLUMN card_title TEXT;")
+                .context("failed to add card_title column to the archive")?;
+        }
+        if !has_restatement {
+            conn.execute_batch(
+                "ALTER TABLE cards ADD COLUMN is_restatement INTEGER
+                     CHECK(is_restatement IS NULL OR is_restatement IN (0, 1));",
+            )
+            .context("failed to add is_restatement column to the archive")?;
+        }
+        let mut updated = 0usize;
+        let mut cursor: i64 = 0;
+        let mut sel = conn.prepare(
+            "SELECT row_id, text FROM cards
+             WHERE row_id > ?1 AND (card_title IS NULL OR is_restatement IS NULL)
+             ORDER BY row_id LIMIT 1024",
+        )?;
+        let mut upd = conn.prepare(
+            "UPDATE cards SET card_title = ?1, is_restatement = ?2 WHERE row_id = ?3",
+        )?;
+        loop {
+            let chunk: Vec<(i64, String)> = sel
+                .query_map([cursor], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if chunk.is_empty() {
+                break;
+            }
+            for (row_id, text) in chunk {
+                cursor = row_id;
+                if let Ok((title, restatement)) = card_title_meta(&text) {
+                    upd.execute(params![title, restatement, row_id])?;
+                    updated += 1;
+                }
+            }
+        }
+        Ok(updated)
+    })();
+    match res {
+        Ok(updated) => {
+            conn.execute_batch("COMMIT;")?;
+            if updated > 0 {
+                log_event(root, &format!("backfilled title metadata for {updated} card(s)")).ok();
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }
 
 const CARD_FORMAT: &str = "markdown";
@@ -3283,16 +3382,19 @@ fn insert_literature_card_tx(
         ),
     )?;
     let parsed = parse_card_text(text)?;
+    let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
     let text = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
     conn.execute(
-        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type)
-         VALUES(NULL, ?1, 0, 1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, card_title, is_restatement)
+         VALUES(NULL, ?1, 0, 1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             citation_key,
             bibtex,
             text,
             workspace.id(),
-            CardType::Idea.id()
+            CardType::Idea.id(),
+            parsed.title,
+            restatement
         ],
     )?;
     coord::register_root_card_tx(
@@ -3868,9 +3970,10 @@ fn update_literature_text(
         ),
     )?;
     let tx = conn.transaction()?;
+    let (card_title, is_restatement) = card_title_meta(&text)?;
     tx.execute(
-        "UPDATE cards SET text = ?1 WHERE row_id = ?2",
-        params![text, card.row_id],
+        "UPDATE cards SET text = ?1, card_title = ?2, is_restatement = ?3 WHERE row_id = ?4",
+        params![text, card_title, is_restatement, card.row_id],
     )?;
     link_index::source_changed(&tx, &card.address)?;
     tx.commit()?;
@@ -3994,6 +4097,7 @@ fn update_literature_metadata(
         candidate.address = citation_key.to_string();
         gate::check_proposed(conn, &candidate)?
     };
+    let (card_title, is_restatement) = card_title_meta(&text)?;
     let tx = conn.transaction()?;
     let mapping = if citation_key != card.address {
         citation_rename_mapping(&tx, &card.address, citation_key)?
@@ -4002,8 +4106,8 @@ fn update_literature_metadata(
     };
     tree_lock::ensure_unlocked(&tx, tree_lock::Change::Mapping(&mapping))?;
     tx.execute(
-        "UPDATE cards SET citation_key = ?1, bibtex = ?2, text = ?3 WHERE row_id = ?4",
-        params![citation_key, bibtex, text, card.row_id],
+        "UPDATE cards SET citation_key = ?1, bibtex = ?2, text = ?3, card_title = ?4, is_restatement = ?5 WHERE row_id = ?6",
+        params![citation_key, bibtex, text, card_title, is_restatement, card.row_id],
     )?;
     if mapping.is_empty() {
         link_index::source_changed(&tx, citation_key)?;
@@ -4126,10 +4230,11 @@ pub(crate) fn insert_card_tx_with_term(
             .with_term(term_name),
     )?;
     let parsed = parse_card_text(text)?;
+    let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
     let text = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
     conn.execute(
-        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, term_name)
-         VALUES(?1, NULL, ?2, 0, NULL, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, term_name, card_title, is_restatement)
+         VALUES(?1, NULL, ?2, 0, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             location,
             if is_topic { 1 } else { 0 },
@@ -4138,7 +4243,9 @@ pub(crate) fn insert_card_tx_with_term(
             card_type.id(),
             facet.map(model::Facet::id),
             emphasis.map(model::Emphasis::id),
-            term_name
+            term_name,
+            parsed.title,
+            restatement
         ],
     )?;
     if is_topic {
@@ -4189,11 +4296,12 @@ fn update_card_text(
             card.form,
         ),
     )?;
+    let restatement = i64::from(entry::is_restatement_entry(&after.body));
     let text = compose_card_text(&after.title, &after.body, &after.reverse);
     let tx = conn.transaction()?;
     tx.execute(
-        "UPDATE cards SET text = ?1 WHERE row_id = ?2",
-        params![text, card.row_id],
+        "UPDATE cards SET text = ?1, card_title = ?2, is_restatement = ?3 WHERE row_id = ?4",
+        params![text, after.title, restatement, card.row_id],
     )?;
     link_index::source_changed(&tx, &card.address)?;
     tx.commit()?;

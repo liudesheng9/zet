@@ -70,8 +70,38 @@ function Count-Of($Value) {
     if ($null -eq $Value) { return 0 }
     return @($Value).Count
 }
+# Recognize ONLY a typed planning-stop refusal (`card_locked` or `scope_refused`); never treat an untyped exit 2 as a Lock.
+function Planning-Stop($RunResult) {
+    if ($RunResult -and $RunResult.json) {
+        $code = ''
+        if ("$($RunResult.json.code)" -in @('card_locked', 'scope_refused')) { $code = "$($RunResult.json.code)" }
+        elseif ("$($RunResult.json.error)" -in @('card_locked', 'scope_refused')) { $code = "$($RunResult.json.error)" }
+        if ($code) {
+            $ref = if ($RunResult.json.refusal) { $RunResult.json.refusal } else { $RunResult.json }
+            return @{
+                code = $code
+                message = if ($ref.message) { "$($ref.message)" } elseif ($RunResult.json.message) { "$($RunResult.json.message)" } else { "$($RunResult.tail)" }
+                tree = "$($ref.tree)"
+                lock_id = $ref.lock_id
+                refusal = $ref
+            }
+        }
+    }
+    return $null
+}
+function Fail-PlanningStop([string]$Where, $StopObj) {
+    $code = if ($StopObj.code) { "$($StopObj.code)" } else { 'card_locked' }
+    Send-StepFail -Step $Where -Reason "${code}: $($StopObj.message)" -Name $LineName -Out $Work -Detail @{ refusal = $StopObj.refusal } -Extra @{ code = $code; layer = 'math'; message = "$($StopObj.message)"; tree = "$($StopObj.tree)"; lock_id = $StopObj.lock_id }
+}
 # One math compiler step of this staging folder.
-function Math([string]$StepName, [string[]]$Extra = @()) { Run (@('math', '-Step', $StepName, '-Staging', $Out) + $Extra) }
+function Math([string]$StepName, [string[]]$Extra = @()) {
+    $res = Run (@('math', '-Step', $StepName, '-Staging', $Out) + $Extra)
+    $stop = Planning-Stop $res
+    if ($stop) {
+        Fail-PlanningStop $StepName $stop
+    }
+    return $res
+}
 # Bug D (docs/math-digest-redesign-proposal.md): each math step settles its own ledger units, so the run
 # report and the stage outputs tell the same story. Every ready unit of the layer is claimed and completed with
 # the layer's evidence file, page by page (the CLI claims at most 64 at once); a unit the ledger refuses (a changed
@@ -156,14 +186,15 @@ switch ($Step) {
         if ($r.code -ne 0 -or -not $r.json) { Fail 'layer-state' $r }
         $c = $r.json.counts.per_layer.$Layer
         $n = { param($v) [int]$(if ($null -eq $v) { 0 } else { $v }) }
-        # The ledger's per-layer `open` leaves ready units out (pilot: 2|e ready, open 0, and the stage read itself as
-        # reused): open is every obligation neither done nor failed.
+        # Honest per-layer counts: `noop` and `refused` are attributes of `done` units, not disjoint states.
         $total = & $n $c.total
-        $done = (& $n $c.done) + (& $n $c.noop) + (& $n $c.superseded)
-        $failedCount = (& $n $c.failed) + (& $n $c.refused)
+        $done = & $n $c.done
+        $failedCount = (& $n $c.failed) + (& $n $c.blocked)
+        $open = (& $n $c.registered) + (& $n $c.ready) + (& $n $c.claimed) + (& $n $c.retry)
+        if ($open -eq 0 -and (& $n $c.open) -gt 0) { $open = & $n $c.open }
         Reply ([ordered]@{
             ok = $true; layer = $Layer
-            total = $total; done = $done; open = [Math]::Max(0, $total - $done - $failedCount); failed = $failedCount
+            total = $total; done = $done; open = $open; failed = $failedCount
             evidence = (Test-Path -LiteralPath $Evidence[$Layer])
         }) $r.json.counts
     }
@@ -216,22 +247,21 @@ switch ($Step) {
     }
     'notation' {
         $r = Math 'notation'
-        if (-not $r.json) { Fail 'notation' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'notation' $r }
         $saved = Save-Jobs 'notation-jobs.json' $r
         Reply @{ ok = $true; candidates = [int]$r.json.candidates; jobs = $saved.count; file = $saved.file } $r.json
     }
     'notation-apply' {
-        # A refused table (no answer file) keeps the tool's ok:false and reason, so the caller can go on without it.
+        # A refused table (no answer file or malformed rows) keeps the tool's ok:false and reason, so the caller can go on without it.
         $r = Math 'notation-apply' @('-Apply')
-        if (-not $r.json) { Fail 'notation-apply' $r }
-        # A refused table (no answer file) keeps the tool's ok:false and reason, so the caller can go on without it.
+        if (-not $r.json -or ($r.code -ne 0 -and $r.json.ok -ne $false)) { Fail 'notation-apply' $r }
         $line = [ordered]@{ ok = ($r.json.ok -eq $true); symbols = [int]$r.json.symbols; card = "$($r.json.card)"; error = "$($r.json.error)"; disposition = "$($r.json.disposition)" }
         if ($r.json.ok -ne $true) { Reply $line $r.json }
         Reply-Settled $line (Settle 'notation' (Join-Path $Work 'notation\applied.json')) $r.json
     }
     'boundary' {
         $r = Math 'boundary' @('-UnitsPerJob', "$UnitsPerJob", '-Supply', $Supply)
-        if (-not $r.json) { Fail 'boundary' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'boundary' $r }
         $saved = Save-Jobs 'boundary-jobs.json' $r
         # The plan's units become ledger obligations (R237) before any job runs.
         $reg = Run @('ledger', 'math', '-Out', $Out, '-Layer', 'boundary')
@@ -240,18 +270,18 @@ switch ($Step) {
     }
     'boundary-apply' {
         $r = Math 'boundary-apply' @('-Supply', $Supply)
-        if (-not $r.json) { Fail 'boundary-apply' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'boundary-apply' $r }
         $saved = Save-Jobs 'boundary-review-jobs.json' $r
         Reply @{ ok = $true; created = [int]$r.json.created; skipped_supplied = [int]$r.json.skipped_supplied; jobs = $saved.count; file = $saved.file } $r.json
     }
     'boundary-settle' {
         $r = Math 'boundary-settle'
-        if (-not $r.json) { Fail 'boundary-settle' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'boundary-settle' $r }
         Reply-Settled ([ordered]@{ ok = $true; kept = [int]$r.json.kept; deleted = [int]$r.json.deleted; unreviewed = [int]$r.json.unreviewed }) (Settle 'boundary' (Join-Path $Work 'boundary\settled.json')) $r.json
     }
     'proof' {
         $r = Math 'proof' @('-UnitsPerJob', "$UnitsPerJob")
-        if (-not $r.json) { Fail 'proof' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'proof' $r }
         $saved = Save-Jobs 'proof-jobs.json' $r
         # Reviewed and unmet proofs become ledger obligations (R240, Bug C) before any job runs.
         $reg = Run @('ledger', 'math', '-Out', $Out, '-Layer', 'proof')
@@ -262,7 +292,7 @@ switch ($Step) {
         # The tool counts its clean steps in `ok`, so its line is the nested answer, not this step's envelope.
         # The tool counts its clean steps in `ok`; this step's own ok stays a boolean, and its counts are flat.
         $r = Math 'proof-apply'
-        if (-not $r.json) { Fail 'proof-apply' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'proof-apply' $r }
         # The reviewed proofs settle; an unmet one waits on its unit's build and stays a gap of the run (Bug C).
         Reply-Settled ([ordered]@{ ok = $true; steps_ok = [int]$r.json.ok; fixed = [int]$r.json.fixed; refused = [int]$r.json.refused; parts = (Count-Of $r.json.parts) }) (Settle 'proof' (Join-Path $Work 'proof\applied.json')) $r.json
     }
@@ -270,26 +300,26 @@ switch ($Step) {
         # The proof repair round (Rudin pilot 2026-11-23): the apply writes every fix that keeps its Links, then a
         # fix refused for dropped Links goes back to its reviewer once. proof-apply runs again after the jobs and settles.
         $a = Math 'proof-apply'
-        if (-not $a.json) { Fail 'proof-apply' $a }
+        if ($a.code -ne 0 -or -not $a.json) { Fail 'proof-apply' $a }
         $r = Math 'proof-repair'
-        if (-not $r.json -or $r.json.ok -ne $true) { Fail 'proof-repair' $r }
+        if ($r.code -ne 0 -or -not $r.json -or $r.json.ok -ne $true) { Fail 'proof-repair' $r }
         $saved = Save-Jobs 'proof-repair-jobs.json' $r
         Reply @{ ok = $true; fixed = [int]$a.json.fixed; refused = [int]$a.json.refused; repair = [int]$r.json.repair; jobs = $saved.count; file = $saved.file } @{ apply = $a.json; repair = $r.json }
     }
     'theory' {
         $r = Math 'theory' @('-MainResults', "$MainResults")
-        if (-not $r.json) { Fail 'theory' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'theory' $r }
         $saved = Save-Jobs 'theory-jobs.json' $r
         Reply @{ ok = $true; theories = [int]$r.json.theories; jobs = $saved.count; file = $saved.file } $r.json
     }
     'theory-apply' {
         $r = Math 'theory-apply' @('-MainResults', "$MainResults")
-        if (-not $r.json) { Fail 'theory-apply' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'theory-apply' $r }
         Reply @{ ok = ($r.json.ok -ne $false); theories = [int]$r.json.theories; answered = [int]$r.json.answered } $r.json
     }
     'check' {
         $r = Math 'check' @('-Out', $Out)
-        if (-not $r.json) { Fail 'check' $r }
+        if ($r.code -ne 0 -or -not $r.json) { Fail 'check' $r }
         # The check measures the archive now: a math-check unit a former check settled is reopened, so its recorded
         # result (the blocking count the run report reads) is this check's (thompson pilot, mode math).
         $state = Run @('ledger', 'status', '-Out', $Out, '-Layer', 'math-check')

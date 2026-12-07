@@ -119,9 +119,23 @@ impl Check {
     /// (2026-11-11): a second digest wrote beside the group-finish and card checks, each attempt met a
     /// changing read view at once, and two units spent their three attempts with nothing checked.
     pub fn run(&self, zt: &mut Zt) -> Result<Vec<String>> {
+        self.run_with_cache(zt, None)
+    }
+
+    pub(crate) fn run_with_cache(
+        &self,
+        zt: &mut Zt,
+        mut cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+    ) -> Result<Vec<String>> {
         let args = self.args();
         let lines = match run_lines_rereading(&util::CHANGING_VIEW_WAITS, |s| std::thread::sleep(std::time::Duration::from_secs(s)), || {
-            zt_check::check::run_lines(&args, Some(&mut *zt))
+            let res = zt_check::check::run_lines_with_cache(&args, Some(&mut *zt), cache.as_deref_mut());
+            if res.is_err()
+                && let Some(c) = cache.as_deref_mut()
+            {
+                c.invalidate();
+            }
+            res
         }) {
             Ok(lines) => lines,
             Err(error) => bail!("zt-check did not run: {error:#}"),

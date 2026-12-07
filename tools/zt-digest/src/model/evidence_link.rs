@@ -40,11 +40,14 @@ fn parent(at: &str) -> Option<String> {
     at.rsplit_once('|').map(|(up, _)| up.to_string())
 }
 
-/// One estimate part of an empirical model: its address, its group and its value.
+/// One estimate part of an empirical model: its address, its group, its owning head, and its value.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Estimate {
     pub(crate) address: String,
     pub(crate) group: String,
+    pub(crate) head: String,
+    /// Additional group numbers spanned by this estimate's canonical model (S1 `model-map`).
+    pub(crate) allowed_groups: std::collections::BTreeSet<String>,
     /// The value, when the 值 line is one plain number; a prose value line gives magnitudes instead.
     pub(crate) value: Option<String>,
     /// The magnitudes the estimate reads in its title and **量级** (`3.5 个百分点`), without a small integer.
@@ -58,16 +61,24 @@ fn telling(number: &str) -> bool {
 
 /// The estimate parts of the book's empirical models, from the tree's cards (each with address,
 /// type, facet, level and body).
+#[cfg(test)]
 pub(crate) fn estimates(cards: &[Value]) -> Vec<Estimate> {
+    estimates_with_spans(cards, &BTreeMap::new())
+}
+
+pub(crate) fn estimates_with_spans(
+    cards: &[Value],
+    model_groups: &BTreeMap<String, std::collections::BTreeSet<String>>,
+) -> Vec<Estimate> {
     let by_address: BTreeMap<String, &Value> = cards.iter().map(|c| (s(&c["address"]), c)).collect();
-    let head_level = |at: &str| -> Option<String> {
+    let head_info = |at: &str| -> Option<(String, String)> {
         let mut up = parent(at);
         while let Some(above) = up {
             if let Some(card) = by_address.get(&above)
                 && s(&card["type"]) == "model"
                 && !truthy(&card["facet"])
             {
-                return Some(s(&card["level"]));
+                return Some((above, s(&card["level"])));
             }
             up = parent(&above);
         }
@@ -81,7 +92,10 @@ pub(crate) fn estimates(cards: &[Value]) -> Vec<Estimate> {
         if s(&card["type"]) != "model" || !numbered {
             continue;
         }
-        if head_level(&at).as_deref() != Some("empirical") {
+        let Some((head_addr, lvl)) = head_info(&at) else {
+            continue;
+        };
+        if lvl != "empirical" {
             continue;
         }
         let body = s(&card["body"]);
@@ -99,7 +113,9 @@ pub(crate) fn estimates(cards: &[Value]) -> Vec<Estimate> {
         if let Some(group) = group(&at)
             && (value.is_some() || !magnitudes.is_empty())
         {
-            out.push(Estimate { address: at, group, value, magnitudes });
+            let mut allowed_groups = model_groups.get(&head_addr).cloned().unwrap_or_default();
+            allowed_groups.insert(group.clone());
+            out.push(Estimate { address: at, group, head: head_addr, allowed_groups, value, magnitudes });
         }
     }
     out
@@ -128,9 +144,10 @@ pub(crate) fn matches<'a>(finding: &Value, estimates: &'a [Estimate]) -> Vec<&'a
         .captures_iter(&body)
         .flat_map(|c| tables::numbers(&UNCERTAIN.replace_all(&c[1], " ")))
         .collect();
+    let same_scope = |e: &Estimate| e.group == g || e.allowed_groups.contains(&g);
     let by_value: Vec<&Estimate> = estimates
         .iter()
-        .filter(|e| e.group == g && e.value.as_ref().is_some_and(|v| numbers.iter().any(|n| n == v || rounds_to(v, n))))
+        .filter(|e| same_scope(e) && e.value.as_ref().is_some_and(|v| numbers.iter().any(|n| n == v || rounds_to(v, n))))
         .collect();
     if !by_value.is_empty() {
         return by_value;
@@ -139,8 +156,8 @@ pub(crate) fn matches<'a>(finding: &Value, estimates: &'a [Estimate]) -> Vec<&'a
     // that states several numbers needs two of them, so one shared count (99 countries) tells nothing.
     let score = |e: &Estimate| e.magnitudes.iter().filter(|m| numbers.contains(m)).count();
     let need = |e: &Estimate| if e.magnitudes.len() >= 2 { 2 } else { 1 };
-    let best = estimates.iter().filter(|e| e.group == g && score(e) >= need(e)).map(score).max().unwrap_or(0);
-    estimates.iter().filter(|e| e.group == g && best > 0 && score(e) >= need(e) && score(e) == best).collect()
+    let best = estimates.iter().filter(|e| same_scope(e) && score(e) >= need(e)).map(score).max().unwrap_or(0);
+    estimates.iter().filter(|e| same_scope(e) && best > 0 && score(e) >= need(e) && score(e) == best).collect()
 }
 
 /// The Finding's new body: its Link to the estimate, before its source line.
@@ -180,7 +197,7 @@ pub(crate) fn estimate_body(body: &str, finding: &str) -> Option<String> {
 }
 
 pub fn cli(argv: &[String]) -> Result<i32> {
-    let a = Args::parse(argv, &["CitationKey", "Out"], &["DryRun"])?;
+    let a = Args::parse(argv, &["CitationKey", "Out", "Staging"], &["DryRun"])?;
     let key = a.required("CitationKey")?;
     let mut zt = crate::zt::start()?;
     if !a.flag("DryRun")
@@ -190,7 +207,12 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     }
     let tree = super::read_one(&mut zt, "get_tree", json!({ "tree": key, "bodies": true }))?;
     let cards: Vec<Value> = ps::pipe(&tree["cards"]).into_iter().cloned().collect();
-    let found = estimates(&cards);
+    let staging_dir = {
+        let s_arg = a.str("Staging");
+        if !s_arg.is_empty() { s_arg } else { a.str("Out") }
+    };
+    let model_groups = crate::model_map::allocated_groups_by_model(&staging_dir);
+    let found = estimates_with_spans(&cards, &model_groups);
     let mut linked = Vec::new();
     let mut unmatched = Vec::new();
     let mut ambiguous = Vec::new();
@@ -361,5 +383,27 @@ mod tests {
         let twice = estimate_body(&with, "K/5|c|z").unwrap();
         assert!(twice.contains("对应 [[K/5|c|a]]：本书对这个结果的陈述。\n对应 [[K/5|c|z]]"), "{twice}");
         assert!(estimate_body(&twice, "K/5|c|a").is_none());
+    }
+
+    #[test]
+    fn s1_canonical_model_spans_match_findings_across_groups() {
+        let cards = cards();
+        let mut model_groups = BTreeMap::new();
+        model_groups.insert(
+            "K/5|b".to_string(),
+            std::collections::BTreeSet::from(["5".to_string(), "7".to_string()]),
+        );
+        let found = estimates_with_spans(&cards, &model_groups);
+        let hit = |at: &str| {
+            matches(cards.iter().find(|c| c["address"] == at).unwrap(), &found)
+                .iter()
+                .map(|e| e.address.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hit("K/7|c|a"),
+            ["K/5|b|a|1|1|a"],
+            "a Finding in spanned group 7 matches canonical empirical model anchored in group 5"
+        );
     }
 }

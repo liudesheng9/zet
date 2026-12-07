@@ -1,3 +1,5 @@
+Owner: Xingtong Chen
+
 ## Agent skills
 
 ### Issue tracker
@@ -19,6 +21,10 @@ The developer wiki is `docs/wiki/`: one doc per functional block, listed in `doc
 ## Workflows
 
 **★ RESTART POINT: read `docs/agents/digest-job-map.md` first. ★** It is the job map of the digest and idea-grow workflows: every DeepSeek job, what one subagent covers, how many messages it gets, and which rows have a proposed change waiting. Keep it true in the same commit as any job change.
+
+**★ SWARM RESTART POINT: read `docs/agents/zt-econ-digest-swarm-job-map.md` first for `/zt-econ-digest-swarm`. ★** It is the job map of the Antigravity swarm economics digest workflow (`C:\Users\chenx\.gemini\config\skills\zt-econ-digest-swarm\`): every stage (Steps 0–7d), model & effort assignment (`gemini-4-hydrogen-high` default workers; `gemini-4-neon-medium` for Step 2.5 `model-map`), fixed job unit sizes, wave patterns, and commit gates. Keep it true alongside `C:\Users\chenx\.gemini\config\skills\zt-econ-digest-swarm\references\job-map.md`.
+
+**★ MATH SWARM RESTART POINT: read `docs/agents/zt-math-digest-swarm-job-map.md` first for `/zt-math-digest-swarm`. ★**
 
 Before you change or run a digest or idea-grow workflow, read `docs/agents/workflow-principles.md`: the user's working rules, the failure classes met on live runs, and the release discipline.
 

@@ -382,7 +382,33 @@ pub(crate) fn skeleton(
     tables: Option<&Value>,
 ) -> Result<String> {
     let lead = links.join("\n");
+    let parts: Vec<Value> = list(&plan["parts"]).into_iter().cloned().collect();
+    let find_role_addr = |want: EmpiricalRole| -> Option<String> {
+        parts
+            .iter()
+            .find(|p| role(p) == Some(want))
+            .and_then(|p| resolve(&s(&p["id"])).ok())
+            .filter(|a| !a.is_empty())
+    };
     let body = match role(part) {
+        Some(EmpiricalRole::Data) => {
+            let start = if links.is_empty() {
+                "- 原始设定：不依赖其他设定。".to_string()
+            } else {
+                links.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+            };
+            format!("待写\n\n**起点**\n{start}\n\n**直觉**\n待写\n\n**内容**\n待写")
+        }
+        Some(EmpiricalRole::Sample | EmpiricalRole::Measure | EmpiricalRole::Descriptive) => {
+            let start = if !links.is_empty() {
+                links.iter().map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n")
+            } else if let Some(data_addr) = find_role_addr(EmpiricalRole::Data) {
+                format!("- 依赖 [[{data_addr}]]：基于本模型数据。")
+            } else {
+                "- 待写".to_string()
+            };
+            format!("待写\n\n**起点**\n{start}\n\n待写")
+        }
         Some(EmpiricalRole::Variables) => {
             let mut rows = vec![
                 "本表列出本模型各规格用到的每个变量和符号。".to_string(),
@@ -390,7 +416,6 @@ pub(crate) fn skeleton(
                 "| 变量 | 含义 | 度量 | 来源 | 首次出现 |".into(),
                 "| --- | --- | --- | --- | --- |".into(),
             ];
-            let parts: Vec<Value> = list(&plan["parts"]).into_iter().cloned().collect();
             for row in list(&plan["variables"]) {
                 let cells = pipe(row).into_iter().map(s).collect::<Vec<_>>();
                 let first = cells.get(4).and_then(|id| id_of(&parts, id)).map(|p| s(&p["facet"])).unwrap_or_default();
@@ -406,7 +431,7 @@ pub(crate) fn skeleton(
                 .map(|p| Ok(format!("- [[{}]] {}", resolve(&s(&p["id"]))?, s(&p["title"]))))
                 .collect::<Result<Vec<_>>>()?;
             let assumptions = if assumptions.is_empty() { "待写".to_string() } else { assumptions.join("\n") };
-            format!("{lead}\n\n待写\n\n**变异来源**\n待写\n\n**比较**\n待写\n\n**识别假设**\n{assumptions}\n\n**威胁**\n待写")
+            format!("{lead}\n\n**直觉**\n待写\n\n**变异来源**\n待写\n\n**比较**\n待写\n\n**识别假设**\n{assumptions}\n\n**威胁**\n待写")
         }
         Some(EmpiricalRole::Spec) => {
             let equation = s(&part["equation"]);
@@ -415,12 +440,14 @@ pub(crate) fn skeleton(
             } else {
                 format!("本规格的估计式是\n$$ {} $$", equation.trim())
             };
+            let is_baseline = line_of(part) == "main" && !truthy(&part["change"]);
+            let opening = if is_baseline { "**直觉**\n待写" } else { "待写" };
             let change = if truthy(&part["change"]) {
                 format!("\n\n**相对基准的改动**\n{}", s(&part["change"]["text"]))
             } else {
                 String::new()
             };
-            format!("{lead}\n\n待写\n\n**估计式**\n{equation}\n\n**各项**\n{}{change}", terms_lines(&part["terms"]))
+            format!("{lead}\n\n{opening}\n\n**估计式**\n{equation}\n\n**各项**\n{}{change}", terms_lines(&part["terms"]))
         }
         Some(EmpiricalRole::Estimate | EmpiricalRole::Parameter) => {
             let spec = resolve(&s(&part["specification"]))?;
@@ -442,12 +469,15 @@ pub(crate) fn skeleton(
         }
         Some(EmpiricalRole::Test) => format!("待写\n\n**检验什么**\n{lead}\n\n**做法**\n待写\n\n**结果**\n待写\n\n**结论**\n待写"),
         Some(EmpiricalRole::Hypothesis) => {
-            let mut lines = vec![lead];
+            let mut lines = Vec::new();
+            if !lead.is_empty() {
+                lines.push(lead);
+            }
             for at in pipe(&part["tests"]).into_iter().map(s).filter(|a| !a.is_empty()) {
                 lines.push(format!("参照 [[{at}]]：本假说来自它的预测。"));
             }
             lines.push(String::new());
-            lines.push("待写".into());
+            lines.push("**直觉**\n待写".into());
             lines.join("\n")
         }
         Some(EmpiricalRole::Table) => {
@@ -459,6 +489,24 @@ pub(crate) fn skeleton(
             }
             let heads = if heads.is_empty() { String::new() } else { format!("\n\n**各列**\n{}", heads.join("\n")) };
             format!("{lead}\n\n待写{heads}")
+        }
+        Some(EmpiricalRole::Limits) => {
+            let plain_anchor = if let Some(design_addr) = find_role_addr(EmpiricalRole::Design) {
+                Some((design_addr.clone(), format!("见设计 [[{design_addr}]]：本局限针对该实证设计。")))
+            } else if let Some(data_addr) = find_role_addr(EmpiricalRole::Data) {
+                Some((data_addr.clone(), format!("见数据 [[{data_addr}]]：本局限针对本模型数据。")))
+            } else {
+                None
+            };
+            let anchor = match (lead.is_empty(), plain_anchor) {
+                (true, Some((_, line))) => line,
+                (true, None) => String::new(),
+                (false, Some((target, line))) if !lead.contains(&format!("[[{target}]]")) => {
+                    format!("{lead}\n{line}")
+                }
+                (false, _) => lead,
+            };
+            format!("{anchor}\n\n待写")
         }
         _ => format!("{lead}\n\n待写"),
     };

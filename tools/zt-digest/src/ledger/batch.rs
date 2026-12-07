@@ -17,6 +17,15 @@ pub(super) struct TreeCache {
     pub(super) revision: u64,
     pub(super) trees: Vec<Value>,
     pub(super) own_snapshot: String,
+    pub(super) earlier_cache: crate::earlier::CatalogCache,
+}
+
+/// Command-local cache shared across `group-finish` units in one batch.
+#[derive(Default)]
+pub(super) struct FinishBatchCache {
+    pub(super) check: zt_check::check::ArchiveCheckCache,
+    pub(super) coverage: crate::coverage::GroupFinishCache,
+    pub(super) math_units: Option<std::collections::HashSet<String>>,
 }
 
 fn short(text: &str, n: usize) -> String {
@@ -522,6 +531,7 @@ pub(super) fn group_or_link_finish_batch(
         "digest_finish_batch"
     };
     let budget = finish_batch::budget_seconds(p);
+    let mut finish_cache = (!is_link).then(FinishBatchCache::default);
     let mut entries = Vec::with_capacity(targets.len());
     let mut records = Vec::with_capacity(targets.len());
     let mut remaining = Vec::new();
@@ -561,7 +571,7 @@ pub(super) fn group_or_link_finish_batch(
         let outcome = if is_link {
             link_finish(p, zt, *number, *token, None, false)
         } else {
-            group_finish(p, zt, *number, *token, None, false)
+            group_finish_with_cache(p, zt, *number, *token, None, false, finish_cache.as_mut())
                 .and_then(|opt| opt.context("group completion returned no result"))
         };
         let (entry, record, refusal, transport_dead, archive_mismatch) =

@@ -289,7 +289,10 @@ pub fn check_drafts(
         if d_body.contains("本模型") || d_body.contains("该模型") {
             f.push("says 本模型/该模型".to_string());
         }
-        let max_title = if is_chapter { 80 } else { 40 };
+        let is_model = !effective_facet.trim().is_empty()
+            || d.get("type").and_then(Value::as_str) == Some("model")
+            || o.get("type").and_then(Value::as_str) == Some("model");
+        let max_title = if is_chapter || is_model { 80 } else { 40 };
         let title_len = d_title.chars().count();
         if title_len > max_title {
             f.push(format!("title {title_len} characters (max {max_title})"));

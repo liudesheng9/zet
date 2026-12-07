@@ -437,6 +437,10 @@ fn text_between(sections: &[Section], a: Pos, b: Pos) -> String {
 /// inside the span's own text (from `col` to `end_col`); a span whose text is shorter than a quote
 /// is quoted whole.
 fn parse_span(v: &Value, scope: &Scope) -> Result<Span, String> {
+    parse_span_for(v, scope, "")
+}
+
+fn parse_span_for(v: &Value, scope: &Scope, role: &str) -> Result<Span, String> {
     let sections = scope.all;
     let file = field(v, "section");
     let si = scope.find(&file).ok_or_else(|| format!("section `{file}` is not a file of this job"))?;
@@ -456,7 +460,14 @@ fn parse_span(v: &Value, scope: &Scope) -> Result<Span, String> {
         return Err(format!("columns {c0}-{c1} do not mark text on lines {line}-{end} of {file}"));
     }
     let span = Span { section: sections[si].file.clone(), start: (si, line, c0), end: (si, end, c1), col, end_col };
-    let body = squeeze(&text_between(sections, span.start, span.end));
+    let raw_text = text_between(sections, span.start, span.end);
+    let trimmed = raw_text.trim_start();
+    let starts_delim = trimmed.starts_with(['。', '；', ';', '，', ','])
+        || (trimmed.starts_with('.') && !trimmed[1..].chars().next().is_some_and(|c| c.is_ascii_digit()));
+    if role == "hint" && col.is_some() && starts_delim {
+        return Err(format!("inline hint span {} starts with a sentence delimiter; set `col` after it", span.name()));
+    }
+    let body = squeeze(&raw_text);
     let quote = squeeze(&field(v, "quote"));
     if body.chars().count() < MIN_QUOTE {
         if quote != body {
@@ -471,11 +482,18 @@ fn parse_span(v: &Value, scope: &Scope) -> Result<Span, String> {
 }
 
 fn parse_spans(v: &Value, scope: &Scope) -> Result<Vec<Span>, String> {
+    parse_spans_for(v, scope, "")
+}
+
+fn parse_spans_for(v: &Value, scope: &Scope, role: &str) -> Result<Vec<Span>, String> {
     let list = ps::list(v);
     if list.is_empty() {
         return Err("no spans".into());
     }
-    list.into_iter().map(|x| parse_span(x, scope)).collect()
+    list.into_iter()
+        .enumerate()
+        .map(|(i, x)| parse_span_for(x, scope, if i == 0 { role } else { "" }))
+        .collect()
 }
 
 /// The printed label of a key: the number in it (`Theorem 1.19` → `1.19`), else the text as given.
@@ -694,7 +712,7 @@ fn parse_fragment(e: &Value, scope: &Scope) -> Result<Frag, String> {
                 }
                 (steps, Vec::new())
             } else {
-                (Vec::new(), parse_spans(&e["spans"], scope)?)
+                (Vec::new(), parse_spans_for(&e["spans"], scope, role)?)
             };
             Ok(Frag::Dependent(DepFrag {
                 role: role.to_string(),
@@ -2520,5 +2538,36 @@ mod tests {
         assert_eq!(t, [("ch1".to_string(), "第1章".to_string(), "实数系与复数系".to_string()), ("ch2".to_string(), "第 2 章 基本拓扑".to_string(), String::new())]);
         assert_eq!(chapter_name(&chapters(&b)[0]), "第1章 实数系与复数系");
         assert_eq!(chapter_name(&chapters(&b)[1]), "第 2 章 基本拓扑");
+    }
+
+    #[test]
+    fn inline_hint_span_must_start_after_sentence_delimiter() {
+        let b = book();
+        let l4 = line_of(&b, "s03.md", 4);
+        let k_before_period = l4.split("。提示").next().unwrap().chars().count();
+        let n = l4.chars().count();
+        let bad = json!({"schema": 2, "fragments": [
+            {"role": "object", "kind": "exercise", "label": "1", "name": "有理加无理", "spans": [sp("s03.md", 3, 3, "1. 若 r")]},
+            {"role": "object", "kind": "exercise", "label": "2", "name": "根号十二", "spans": [{"section": "s03.md", "line": 4, "end": 4, "end_col": k_before_period, "quote": "2. 证明不存在"}]},
+            {"role": "hint", "target": {"namespace": "exercise", "label": "2"}, "evidence": {"section": "s03.md", "line": 4, "quote": "2. 证明不存在"}, "spans": [{"section": "s03.md", "line": 4, "end": 4, "col": k_before_period, "end_col": n, "quote": "。提示：仿照"}]},
+            {"role": "object", "kind": "exercise", "label": "19", "name": "阿波罗尼斯球", "spans": [sp("s03.md", 5, 5, "19. 设 a")]}
+        ]});
+        let faults = check_answer(&bad, &b, &["s03.md"]);
+        assert!(faults.iter().any(|f| f.contains("delimiter") || f.contains("col")), "expected inline hint starting on delimiter to be rejected, got: {faults:?}");
+
+        // A continuation span or a decimal literal `.5` at hint start must be accepted cleanly.
+        let dec = vec![sec("s04.md", "# ch1\n\n2. 设 $\\varepsilon > 0$。提示：.5 与此无关。\n后续句子。")];
+        let ld3 = line_of(&dec, "s04.md", 3);
+        let ld4 = line_of(&dec, "s04.md", 4);
+        let hint_start = ld3.split("：").next().unwrap().chars().count() + 1;
+        let ok_dec = json!({"schema": 2, "fragments": [
+            {"role": "object", "kind": "exercise", "label": "2", "name": "小数提示", "spans": [{"section": "s04.md", "line": 3, "end": 3, "end_col": hint_start, "quote": "2. 设 $\\varepsilon > 0$。提示："}]},
+            {"role": "hint", "target": {"namespace": "exercise", "label": "2"}, "evidence": {"section": "s04.md", "line": 3, "quote": "2. 设 $\\varepsilon > 0$。提示："}, "spans": [
+                {"section": "s04.md", "line": 3, "end": 3, "col": hint_start, "end_col": ld3.chars().count(), "quote": ".5 与此无关。"},
+                {"section": "s04.md", "line": 4, "end": 4, "col": 0, "end_col": ld4.chars().count(), "quote": "后续句子。"}
+            ]}
+        ]});
+        let ok_faults = check_answer(&ok_dec, &dec, &["s04.md"]);
+        assert!(ok_faults.is_empty(), "expected decimal `.5` and continuation span to pass, got: {ok_faults:?}");
     }
 }

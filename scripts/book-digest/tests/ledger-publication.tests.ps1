@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 param([string]$Zt = '', [string]$Digest = $env:ZT_DIGEST)
 $ErrorActionPreference = 'Stop'; $utf8 = [Text.UTF8Encoding]::new($false)
 $scratch = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) "ledger-publication-test-$PID"))
@@ -236,11 +236,28 @@ try {
     $n03 = Run-Digest @('ledger','done','-Out',$hubOut,'-Unit','notes/n03@1','-Token',"$(@($noteClaim.units | Where-Object { $_.id -eq 'notes/n03@1' })[0].token)",'-Outputs',(Note-Plan 'n03' 'refused' '来源不支持该关系'))
     Assert ($n02.outcome -eq 'already_present' -and $n02.present -eq $true -and $n02.fingerprint -eq $n02.suggestion.fingerprint -and $n03.outcome -eq 'refused' -and $n03.reason -eq '来源不支持该关系' -and $n03.present -eq $false) 'every suggestion retains its own already-present or reasoned refusal outcome'
 
-    # R224/R225: Organize consumes every completed suggestion and disposes it with the
-    # outcome the suggestion's own unit retained; a restatement is refused.
+    # L3: Organize is the direct post-Link barrier, so it stays unready while link/g001@1 is open.
+    $orgBlocked = @((Run-Digest @('ledger','next','-Out',$hubOut,'-Layer','organize','-Take','1','-Owner','organize-manager')).units)
+    Assert ($orgBlocked.Count -eq 0) 'Organize waits for link/g001@1 to settle before becoming ready'
+    $hubCardsClaim = (Run-Digest @('ledger','next','-Out',$hubOut,'-Layer','cards','-Take','1','-Owner','cards-manager')).units[0]
+    $null = Run-Digest @('cards-finish','-Out',$hubOut,'-Group','1','-Token',"$($hubCardsClaim.token)")
+    $hubLinkClaim = (Run-Digest @('ledger','next','-Out',$hubOut,'-Layer','link','-Take','1','-Owner','link-manager')).units[0]
+    $hubLinkDraft = Join-Path $hubOut 'link-g001-draft.json'
+    [IO.File]::WriteAllText($hubLinkDraft,(@{
+        schema_version = 1; unit = 'link/g001@1'; token = $hubLinkClaim.token; input_hash = $hubLinkClaim.input_hash
+        calls = @()
+        dispositions = @(
+            @{ at = 'HubTree/1'; outcome = 'no_link'; reason = '测试固件无跨组目标。' },
+            @{ at = 'HubTree/1|a'; outcome = 'no_link'; reason = '测试固件无跨组目标。' }
+        )
+    } | ConvertTo-Json -Depth 8),$utf8)
+    $null = Run-Digest @('link-finish','-Out',$hubOut,'-Group','1','-Token',"$($hubLinkClaim.token)",'-Draft',$hubLinkDraft)
+
+    # R224/R225: Organize consumes every completed suggestion and Link unit and disposes them with
+    # the outcome each unit retained; a restatement is refused.
     $organizeHub = Run-Digest @('ledger','publish','-Out',$hubOut,'-Layer','organize')
     $organizeClaim = (Run-Digest @('ledger','next','-Out',$hubOut,'-Layer','organize','-Take','1','-Owner','organize-manager')).units[0]
-    Assert ($organizeHub.unit -ceq 'organize/book@2' -and $organizeClaim.id -ceq 'organize/book@2' -and @($organizeHub.contributions | Where-Object { $_.unit -like 'notes/*' }).Count -eq 3) 'Organize consumes every completed suggestion as its own contribution'
+    Assert ($organizeHub.unit -ceq 'organize/book@2' -and $organizeClaim.id -ceq 'organize/book@2' -and @($organizeHub.contributions | Where-Object { $_.unit -like 'notes/*' }).Count -eq 3 -and @($organizeHub.contributions | Where-Object { $_.unit -ceq 'link/g001@1' }).Count -eq 1) 'Organize consumes every completed suggestion and Link unit as its own contribution'
     foreach ($name in @('decisions','applied')) {
         [IO.File]::WriteAllText((Join-Path $hubOut "$name.json"),(@{ name = $name; fixture = $true } | ConvertTo-Json),$utf8)
     }
@@ -453,8 +470,9 @@ try {
     # The skeleton stands where the hub revision stood: a digest builds no hubs (docs/literature-only-digest-design.md).
     $modelsSkeleton = Run-Digest @('ledger','publish','-Out',$modelsOut,'-Layer','skeleton')
     Assert ($modelsSkeleton.unit -ceq 'skeleton/book@2' -and -not $modelsSkeleton.reused -and @($modelsSkeleton.contributions | Where-Object { $_.unit -ceq 'digest/g001@1' }).Count -eq 1 -and @($modelsSkeleton.dispositions | Where-Object { $_.unit -ceq $modelChild[0] -and $_.disposition -eq 'pending' }).Count -eq 1) 'the skeleton revision derives from the completed producer and the registered Model work'
-    $modelsLinks = Run-Digest @('ledger','publish','-Out',$modelsOut,'-Layer','link-check')
-    Assert ($modelsLinks.unit -ceq 'link-check/book@2' -and @($modelsLinks.dispositions | Where-Object { $_.unit -ceq 'link/g001@1' }).Count -eq 1 -and @($modelsLinks.dispositions | Where-Object { $_.unit -ceq $modelChild[0] -and $_.disposition -eq 'pending' }).Count -eq 1) 'the Link pass revision consumes the registered Link work and the Model candidate of the completed producer'
+    Assert (@($modelsNext.dispositions | Where-Object { $_.unit -ceq 'link/g001@1' -and $_.disposition -eq 'pending' }).Count -eq 1) 'Organize directly consumes the registered Link work alongside the Model candidate'
+    $removedLc = @(& $Digest ledger publish -Out $modelsOut -Layer link-check 2>&1)
+    Assert ($LASTEXITCODE -ne 0) 'link-check is removed and cannot be published'
 } finally {
     zt down 2>&1 | Out-Null
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue

@@ -1,7 +1,7 @@
 {
   "protocol": "workflow-framework-protocol/1",
   "name": "zt-history-digest",
-  "version": "1.1.13",
+  "version": "1.2.1",
   "description": "Digest a Chinese-translated history book into ZET Cards: the ZT digest base alone, with the history prompt supplement: reading notes, Links, the Term layer, the Cited layer, Organize, Figures and the Bridge, and no Model, Event or Finding layer; it builds only the Literature tree (Topic trees, hubs and the register are zt-idea-grow's)",
   "whenToUse": "Turn a Scholar Archive history book or history-related academic work (Chinese bilingual Markdown, digested as Chinese only) into an agent Literature tree of reading notes joined by Links, with Term Cards and Cited Cards. It writes no Model, Event or Finding Card: use zt-econ-digest for a book with models or empirical results. It writes no Topic tree, no Hub Card and no register: zt-idea-grow grows those from the Literature trees afterwards. Modes link, cards, figures, audit, bridge, term-cards, term-link, cited-cards, terms, finalize, complete and resume re-run stages on an existing digest. Before launch, the agent runs the source check itself, without asking (owner rule, 2026-11-18): dry-run `zt-digest prepare` into D:/zt-digest/_dry/<key>, then clear every flag it raises by hand. Fix the material in the source file (backup in D:/zt/backups/source-normalize-<date>, relink with a normalization note, mirror SHA checked), or dismiss a coverage flag whose pair is the original text in %APPDATA%/zt/coverage-judged/<source sha256>.json. Dry-run again until 0 source faults. Never change the flagging process (zt-digest prepare rules) for a book. Procedure: docs/agents/workflow-principles.md, \"Source check before launch\".",
   "preflight": {
@@ -9,7 +9,7 @@
     "P2": "Inputs: the base args. A true models, events or findings switch is refused at preparation, never ignored.",
     "P3": "Units of work: the base units (section groups, the Term table and Term Cards, the Cited list and Cited Cards, the Link gaps).",
     "P4": "Roles: as the base (manager Haiku low, organizer Opus). The architect role is declared by the base and no stage of this variant uses it.",
-    "P5": "Stage graph: the base graph with every slot empty: args → source → prepare → terms → cited → digest → cards → cards-book → (link-prepare → link → link-check | term-cards | cited-cards) → organize → figures → bridge → term-link → audit → finalize → cleanup → report.",
+    "P5": "Stage graph: the base graph with every slot empty: args → source → prepare → terms → cited → digest → cards → cards-book → (link-prepare → link | term-cards | cited-cards) → organize → figures → bridge → term-link → audit → finalize → cleanup → report.",
     "P6": "Modules: only the base stage modules. The profile sends dsh-digest-base.zh.md plus dsh-history-cards.zh.md and bridgeProfile book; it names variant history, which the run ledger binds.",
     "P7": "Checks: as the base. The group coverage SELF-CHECK reports a drafted Model, Event or Finding Card as C5, and the group finish refuses one (notes_only_fault).",
     "P8": "Failure policy: as the base. Mode resume accepts only out and spends the one supported resume.",
@@ -279,7 +279,7 @@
     },
     "cardChecks": {
       "type": "boolean",
-      "description": "modes full and link: false skips the card layer cycle"
+      "description": "mode full: false skips the whole-book cards-book cycle"
     },
     "termCards": {
       "type": "boolean",
@@ -1031,39 +1031,13 @@
       }
     },
     {
-      "id": "link-check",
-      "title": "Cards",
-      "detail": "the card layer cycle on the new Links and the orphans",
-      "after": [
-        "link",
-        "term-cards",
-        "cited-cards"
-      ],
-      "module": "zt-link-check",
-      "when": [
-        {
-          "path": "args.cardChecks",
-          "op": "!=",
-          "value": false
-        }
-      ],
-      "params": {
-        "args": "{{args}}",
-        "mode": "{{mode}}",
-        "model": {
-          "$ref": "stages.source.output.model"
-        },
-        "key": {
-          "$ref": "stages.prepare.output.citation_key"
-        }
-      }
-    },
-    {
       "id": "organize",
       "title": "Organize",
       "detail": "survey → Opus thesis and notes (decisions.json) → apply (no merge, no move) → notes card cycle → skeleton (the Literature index and the structure Card)",
       "after": [
-        "link-check"
+        "link",
+        "term-cards",
+        "cited-cards"
       ],
       "module": "zt-organize",
       "onFail": "continue",
@@ -1364,9 +1338,6 @@
           "$ref": "stages.link.output.blocked",
           "default": []
         },
-        "linkCheck": {
-          "$ref": "stages.link-check.output"
-        },
         "cleanup": {
           "$ref": "stages.cleanup.output"
         },
@@ -1418,7 +1389,6 @@
       "prepare",
       "link-prepare",
       "link",
-      "link-check",
       "organize",
       "figures",
       "term-link",
@@ -1522,7 +1492,6 @@
       "cards-book",
       "link-prepare",
       "link",
-      "link-check",
       "organize",
       "figures",
       "bridge",
@@ -1541,6 +1510,6 @@
   },
   "composedFrom": {
     "base": "zt-digest-base",
-    "version": "5.12.12"
+    "version": "5.13.1"
   }
 }

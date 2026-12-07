@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 <#
 .SYNOPSIS
   The book-level digest stages' deterministic steps (book-steps.ps1, #176): one script call runs a whole chain
@@ -100,8 +100,8 @@ switch -Regex ($cmd) {
         if ($flat -match '-Step plan') { Out @{ step = 'plan'; branch = 'fix'; audit = @{ unit = 'audit/book@1'; graph_revision = 7 }; faults = @{ total = 1 }; counts = @{ fix = 1 }; fix_cycle = @{ rules = @('R3'); cards = @('Key/1|a'); card_list = 'D:\x\fix-cards.txt' } } }
         if ($flat -match '-Step changes' -and $env:BS_NO_MANIFEST) { Out @{ step = 'changes'; recorded = $false; finalized = $false } }
         elseif ($flat -match '-Step changes') { Out @{ step = 'changes'; recorded = $true; finalized = $false; term_link = @{ applicable = $true; round = 1; scope = 'cards'; cards = @('Key/1|a') }; changes = 'D:\x\fix\state.json'; cycle = @{ report = 'D:\x\fix\report.json' }; refresh = @() } }
-        if ($flat -match '-Step scope') { Out @{ step = 'scope'; term_link = @{ applicable = $true; round = 1; scope = 'cards'; cards = @('Key/1|a') }; cycle = @{ report = 'D:\x\fix\report.json' }; refresh = @(@{ layer = 'link-check'; applicable = $true }) } }
-        if ($flat -match '-Step refresh') { Out @{ layer = 'link-check'; unit = 'link-check/book@2'; state = 'done'; changed_cards = 1 } }
+        if ($flat -match '-Step scope') { Out @{ step = 'scope'; term_link = @{ applicable = $true; round = 1; scope = 'cards'; cards = @('Key/1|a') }; cycle = @{ report = 'D:\x\fix\report.json' }; refresh = @() } }
+        if ($flat -match '-Step refresh') { Out @{ layer = 'organize'; unit = 'organize/book@2'; state = 'done'; changed_cards = 1 } }
         # The live final report of 2026-10-27 (becker2025division): its line was 429 characters and failed the step.
         if ($flat -match '-Step final' -and $env:BS_FINAL_LIVE) { Out @{ step = 'final'; status = 'partial'; branch = 'unresolved'; graph_revision = 10282; audit = @{ final = @{ unit = 'audit/book@3'; revision = 3 }; scheduled = @{ unit = 'audit/book@2'; revision = 2 } }; faults = @{ residual = 7 }; infrastructure = @('a'); changes = @{ cards = 12; trees = 3 }; term_link = @{ applicable = $true; status = 'skipped'; round = 2 }; terms = @{ status = 'complete'; published = 57; rows = 57; heads = 57; uses = 2285 } } }
         if ($flat -match '-Step final') { Out @{ step = 'final'; status = 'done'; graph_revision = 8; audit = @{ final = @{ unit = 'audit/book@2'; revision = 2 } }; faults = @{ residual = 0 }; infrastructure = @(); terms = @{ status = 'complete' } } }
@@ -420,8 +420,8 @@ Remove-Item Env:BS_NO_MANIFEST
 Assert ($fNone.json -and $fNone.json.ok -eq $true -and -not $fNone.json.recorded -and -not $fNone.json.term_round) "finalize changes: no recorded cycle is a no-op line ($($fNone.text))"
 $fScope = Step 'finalize-scope' @{ FixWork = 'D:\x\fix' }
 Assert ($fScope.json -and $fScope.json.ok -eq $true -and $fScope.json.step -eq 'scope' -and (Has $fScope.calls 'finalize -Step scope -Out .* -FixWork D:\\x\\fix')) "finalize scope: the changed-Card manifest is the step's answer ($($fScope.text))"
-$fRefresh = Step 'finalize-refresh' @{ Layer = 'link-check'; Report = 'D:\x\fix\report.json' }
-Assert ($fRefresh.json -and $fRefresh.json.ok -eq $true -and $fRefresh.json.layer -eq 'link-check' -and (Has $fRefresh.calls 'finalize -Step refresh -Out .* -Layer link-check -Report D:\\x\\fix\\report.json')) "finalize refresh: the refreshed publication is the step's answer ($($fRefresh.text))"
+$fRefresh = Step 'finalize-refresh' @{ Layer = 'organize'; Report = 'D:\x\fix\report.json' }
+Assert ($fRefresh.json -and $fRefresh.json.ok -eq $true -and $fRefresh.json.layer -eq 'organize' -and (Has $fRefresh.calls 'finalize -Step refresh -Out .* -Layer organize -Report D:\\x\\fix\\report.json')) "finalize refresh: the refreshed publication is the step's answer ($($fRefresh.text))"
 $fFinal = Step 'finalize-final'
 Assert ($fFinal.json -and $fFinal.json.ok -eq $true -and $fFinal.json.graph_revision -eq 8 -and $fFinal.json.status -eq 'done' -and (Has $fFinal.calls 'finalize -Step final -Out ')) "finalize final: the final audit is the step's answer ($($fFinal.text))"
 $env:BS_FINAL_LIVE = '1'

@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 # Run: pwsh -NoProfile -File scripts\book-digest\tests\ledger-math.tests.ps1 [-Zt <zt.exe>]
 # The mathematics variant's ledger adapter: a real `prepare -Variant math -Apply` on a scratch
 # archive and a two-chapter fixture book, the real `zt-digest math` steps standing in for DeepSeek's
@@ -301,7 +301,7 @@ const db=new DatabaseSync(p);db.prepare("insert into units(id,layer,logical_key,
     $reviewed = @((Read-Model $th).build.order | Where-Object { $_.line -eq 'main' -and $_.facet -notmatch '^前提' })
     Assert ($proofDone.state -eq 'done' -and $proofDone.steps -eq $reviewed.Count -and $proofDone.fixed -eq 1) 'the completed proof unit accounts for every reviewed step'
 
-    # --- the theory revision follows link-check and rebuilds every Theory Card summary ---------------
+    # --- the theory revision follows the per-group Link units and rebuilds every Theory Card summary ---
     $tplan = Math 'theory'
     Assert ($tplan.theories -eq 2 -and @($tplan.jobs).Count -eq 1) 'the theory plan names both Theory Cards'
     Save-Json (Join-Path $out 'math\theory\out\t-01.json') @{ theories = @(
@@ -317,9 +317,8 @@ const db=new DatabaseSync(p);db.prepare("insert into units(id,layer,logical_key,
     $expectedMembers = @($model2.math.order).Count
     # zt 0.64.0 (P0): the model's order reads the **结构** members only; tools are not members.
     Assert (@($record2['members']).Count -eq $expectedMembers) 'the applied theory record accounts for the units its model holds'
-    # The digest groups are done fixtures (#70 owns their verifier). The Link pass then
-    # completes through the ledger's own publication boundary, so the theory revision
-    # consumes a real link-check publication rather than a hand-marked database row.
+    # The digest groups are done fixtures (#70 owns their verifier). The theory revision
+    # directly consumes the completed digest groups, model units, and per-group Link units.
     $upstream = @'
 const {DatabaseSync}=require('node:sqlite');const path=require('node:path');const os=require('node:os');
 const p=path.resolve(process.argv[1]);
@@ -331,17 +330,10 @@ db.exec('commit');db.close();
 '@
     & node --no-warnings -e $upstream (Join-Path $out 'ledger.sqlite3')
     if ($LASTEXITCODE) { throw 'isolated digest-group fixture failed' }
-    $links1 = Run-Digest @('ledger','publish','-Out',$out,'-Layer','link-check')
-    Assert ($links1.unit -ceq 'link-check/book@2' -and 'link-check/book@1' -in $links1.superseded -and @($links1.dispositions).Count -eq 0 -and @($links1.contributions | Where-Object { $_.unit -ceq 'digest/g001@1' }).Count -eq 1) 'the Link pass revision registers over the completed digest groups'
-    $linksClaim1 = @((Run-Digest @('ledger','next','-Out',$out,'-Layer','link-check','-Take','2','-Owner','math-link')).units)[0]
-    $linksReport1 = Join-Path $out 'link-check-report-2.json'
-    Save-Json $linksReport1 ([ordered]@{ schema_version = 1; kind = 'link_check_report'; layer = 'link-check'; unresolved = @() })
-    $linksDone1 = Complete-Publication $linksClaim1 ([ordered]@{ report = $linksReport1 })
-    Assert ($linksDone1.state -eq 'done' -and $linksDone1.disposition -eq 'published' -and $linksDone1.unit -ceq 'link-check/book@2') 'the Link pass completes through its verified publication boundary'
     $published = Run-Digest @('ledger','publish','-Out',$out,'-Layer','theory')
     Assert ($published.unit -ceq 'theory/book@2' -and $published.reused -eq $false -and 'theory/book@1' -in $published.superseded) 'a changed input set derives the next theory revision and supersedes the registered one'
     $theoryContribution = @($published.contributions | ForEach-Object { $_.unit })
-    Assert (($theoryContribution -contains 'link-check/book@2') -and ($theoryContribution -contains 'models/g003-m0001@1')) 'the theory revision consumes the completed link-check revision and the changed units'
+    Assert (($theoryContribution -contains 'digest/g001@1') -and ($theoryContribution -contains 'models/g003-m0001@1')) 'the theory revision consumes the completed digest groups and the changed units'
     $organize = Run-Digest @('ledger','status','-Out',$out,'-Layer','organize')
     Assert (@($organize.dependencies | Where-Object { $_.unit -eq 'organize/book@1' -and $_.needs -eq 'theory/book@1' -and $_.condition -eq 'settled' }).Count -eq 1) 'Organize is the tail publication that follows the theory revision'
     $theoryReady = Claim 'theory'
@@ -382,27 +374,29 @@ const db=new DatabaseSync(p);db.prepare("insert into units(id,layer,logical_key,
     $theoryPublication = @($theoryStatus.publications | Where-Object { $_.layer -eq 'theory' })[0]
     Assert ($republished.revision -eq 3 -and $republished.unit -ceq 'theory/book@3' -and @($theoryPublication.superseded | Where-Object { $_.unit -eq 'theory/book@2' -and $_.state -eq 'done' }).Count -eq 1) 'a changed unit derives the next theory revision and names the completed one as its superseded history'
     Assert (@($theoryStatus.units | Where-Object { $_.id -eq 'theory/book@2' -and $_.state -eq 'done' }).Count -eq 1) 'the superseded theory revision keeps its verified completion as history'
-    # A changed cited-premise Link pass is a changed theory input: the theory revision
-    # consumes the completed revision that replaced the one it was derived from (R241).
-    $links2 = Run-Digest @('ledger','publish','-Out',$out,'-Layer','link-check')
-    Assert ($links2.unit -ceq 'link-check/book@3' -and @($links2.dispositions).Count -eq 0) 'a changed Model candidate derives the next Link pass revision'
+    # A completed per-group Link unit is a direct theory input: adding one makes theory/book@3
+    # stale and derives theory/book@4 consuming link/g001@1 directly (no link-check layer).
+    $linkUnitFixture = @'
+const {DatabaseSync}=require('node:sqlite');const path=require('node:path');const os=require('node:os');const crypto=require('node:crypto');
+const p=path.resolve(process.argv[1]);
+if(!p.startsWith(path.resolve(os.tmpdir())+path.sep)||!path.basename(path.dirname(path.dirname(p))).startsWith('ledger-math-test-'))throw new Error('not the isolated ledger');
+const input=JSON.stringify({group:1});
+const db=new DatabaseSync(p);db.prepare("insert into units(id,layer,logical_key,revision,state,inputs_json,input_hash,created_by,created_at,completed_at,result_json) values('link/g001@1','link','g001',1,'done',?,?,'digest/g001@1',?,?,'{\"disposition\":\"linked\"}')").run(input,crypto.createHash('sha256').update(input).digest('hex'),new Date().toISOString(),new Date().toISOString());db.close();
+'@
+    & node --no-warnings -e $linkUnitFixture (Join-Path $out 'ledger.sqlite3')
+    if ($LASTEXITCODE) { throw 'isolated Link unit fixture failed' }
     $theoryStale = Run-Digest @('ledger','status','-Out',$out,'-Layer','theory')
-    Assert (@($theoryStale.publications | Where-Object { $_.layer -eq 'theory' -and $_.current -eq $false }).Count -eq 1) 'the theory revision is no longer current once the Link pass it consumed has advanced'
-    $linksClaim2 = @((Run-Digest @('ledger','next','-Out',$out,'-Layer','link-check','-Take','2','-Owner','math-link')).units)[0]
-    $linksReport2 = Join-Path $out 'link-check-report-3.json'
-    Save-Json $linksReport2 ([ordered]@{ schema_version = 1; kind = 'link_check_report'; layer = 'link-check'; unresolved = @() })
-    $linksDone2 = Complete-Publication $linksClaim2 ([ordered]@{ report = $linksReport2 })
-    Assert ($linksDone2.state -eq 'done' -and $linksDone2.unit -ceq 'link-check/book@3') 'the changed Link pass revision completes through the same boundary'
+    Assert (@($theoryStale.publications | Where-Object { $_.layer -eq 'theory' -and $_.current -eq $false }).Count -eq 1) 'the theory revision is no longer current once a new Link unit completes'
     $theory4 = Run-Digest @('ledger','publish','-Out',$out,'-Layer','theory')
     $theory4Contribution = @($theory4.contributions | ForEach-Object { $_.unit })
-    Assert ($theory4.unit -ceq 'theory/book@4' -and ($theory4Contribution -contains 'link-check/book@3') -and ('theory/book@3' -in $theory4.superseded)) 'a completed Link pass revision derives the next theory revision that consumes it'
+    Assert ($theory4.unit -ceq 'theory/book@4' -and ($theory4Contribution -contains 'link/g001@1') -and ('theory/book@3' -in $theory4.superseded)) 'a completed per-group Link unit derives the next theory revision that consumes it'
     $theory4Claim = @((Run-Digest @('ledger','next','-Out',$out,'-Layer','theory','-Take','2','-Owner','math-theory')).units)[0]
     $theory4Coverage = @(@{ ref = $theory1; outcome = 'rebuilt'; reason = '' }, @{ ref = $theory2; outcome = 'rebuilt'; reason = '' })
     $theory4Done = Complete-Publication $theory4Claim ([ordered]@{ applied = $theoryApplied }) $theory4Coverage
-    Assert ($theory4Done.state -eq 'done' -and $theory4Done.unit -ceq 'theory/book@4') 'the theory revision consuming the changed Link pass completes'
+    Assert ($theory4Done.state -eq 'done' -and $theory4Done.unit -ceq 'theory/book@4') 'the theory revision consuming the completed Link unit completes'
     $organized = Run-Digest @('ledger','publish','-Out',$out,'-Layer','organize')
     $organizedContribution = @($organized.contributions | ForEach-Object { $_.unit })
-    Assert ($organized.unit -ceq 'organize/book@2' -and ($organizedContribution -contains 'theory/book@4') -and ('organize/book@1' -in $organized.superseded)) 'the final publication follows the completed theory revision it consumes'
+    Assert ($organized.unit -ceq 'organize/book@2' -and ($organizedContribution -contains 'theory/book@4') -and ($organizedContribution -contains 'link/g001@1') -and ('organize/book@1' -in $organized.superseded)) 'the final publication follows the completed theory revision and Link units it consumes'
 
     # --- the M1-M18 check describes the final audit revision ---------------------------------------
     $null = Math 'check' @('-Out',$out)

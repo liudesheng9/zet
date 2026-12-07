@@ -308,6 +308,9 @@ pub fn writes_cards(tool: &str, argv: &[String]) -> bool {
     if tool.eq_ignore_ascii_case("model-explain") {
         return matches!(step.as_str(), "apply" | "finish");
     }
+    if tool.eq_ignore_ascii_case("model-map") {
+        return step == "allocate" && apply;
+    }
     if tool.eq_ignore_ascii_case("skeleton") && step == "apply" && !apply {
         // `skeleton -Step apply` without -Apply is the read-only draft precheck.
         return false;
@@ -333,7 +336,7 @@ pub fn writes_cards(tool: &str, argv: &[String]) -> bool {
 /// The waits (seconds) before each rerun of a read-only step whose read set saw the archive
 /// revision change. The revision is global: a write to any tree (another digest on the same box,
 /// a hand edit) changes it under a whole-book read (live run hansen2021demand 2026-10-29: the
-/// link-check plan, the Organize survey and the Term-link plan all refused while a second digest
+/// the Organize survey and the Term-link plan all refused while a second digest
 /// wrote). The design rule is to retry the read set, then report the changing view.
 pub const CHANGING_VIEW_WAITS: [u64; 5] = [5, 10, 20, 40, 60];
 
@@ -376,6 +379,7 @@ pub fn positional_params(tool: &str) -> Option<&'static [&'static str]> {
             "MaxSymbols", "Job", "IndexChars",
         ]),
         "model-explain" => Some(&["Step", "Model", "Work"]),
+        "model-map" => Some(&["Step", "Staging", "Map", "Out"]),
         "organize-apply" => Some(&["Work"]),
         "organize-survey" => Some(&["Staging", "Work", "Notes", "Similar", "CrossLinks", "Small", "Topics"]),
         "pilot" => Some(&["Step", "Staging", "Work", "File", "Project", "RunReport", "Audit", "Cards", "Sample"]),

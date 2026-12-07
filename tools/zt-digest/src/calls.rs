@@ -431,6 +431,55 @@ pub(crate) fn preview_identified(
     Ok(draft)
 }
 
+/// Apply an immutable accepted call list cleanly across `<= 64`-item / `<= 1 MiB` `apply_batch`
+/// chunks with caller-supplied stable 5-segment `op_key`s (`run/unit/rev/step/item`).
+pub(crate) fn invoke_identified_keys(
+    zt: &mut Zt,
+    items: &[(String, Value)],
+) -> Result<Vec<Value>> {
+    invoke_identified_keys_with_chunk_cb(zt, items, |_, _| Ok(()))
+}
+
+pub(crate) fn invoke_identified_keys_with_chunk_cb<F>(
+    zt: &mut Zt,
+    items: &[(String, Value)],
+    mut on_chunk: F,
+) -> Result<Vec<Value>>
+where
+    F: FnMut(usize, &[Value]) -> Result<()>,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys = Vec::with_capacity(items.len());
+    let mut calls = Vec::with_capacity(items.len());
+    for (key, call) in items {
+        let segments: Vec<_> = key.split('/').collect();
+        if segments.len() != 5
+            || segments.iter().any(|s| s.is_empty())
+            || segments[2].parse::<u64>().ok().filter(|n| *n > 0).is_none()
+        {
+            bail!(
+                "identified item key `{key}` must be run/unit/positive-plan-revision/step/stable-item"
+            );
+        }
+        keys.push(key.clone());
+        calls.push(call.clone());
+    }
+    Ok(execute_identified_with_keys(
+        zt,
+        &calls,
+        "",
+        Some(&keys),
+        false,
+        false,
+        None,
+        true,
+        Some(&mut on_chunk),
+    )?
+    .0)
+}
+
 fn execute_identified(
     zt: &mut Zt,
     calls: &[Value],
@@ -440,15 +489,42 @@ fn execute_identified(
     concept: Option<&Value>,
     verify: bool,
 ) -> Result<(Vec<Value>, Option<Value>)> {
-    let segments: Vec<_> = prefix.split('/').collect();
-    if segments.len() != 4
-        || segments.iter().any(|s| s.is_empty())
-        || segments[2].parse::<u64>().ok().filter(|n| *n > 0).is_none()
-    {
-        bail!(
-            "OperationPrefix must be run/unit/positive-plan-revision/step, without an attempt component"
-        );
+    execute_identified_with_keys(zt, calls, prefix, None, preview, lean, concept, verify, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_identified_with_keys(
+    zt: &mut Zt,
+    calls: &[Value],
+    prefix: &str,
+    custom_keys: Option<&[String]>,
+    preview: bool,
+    lean: bool,
+    concept: Option<&Value>,
+    verify: bool,
+    mut on_chunk: Option<&mut dyn FnMut(usize, &[Value]) -> Result<()>>,
+) -> Result<(Vec<Value>, Option<Value>)> {
+    if let Some(keys) = custom_keys {
+        if keys.len() != calls.len() {
+            bail!("identified custom_keys length ({}) != calls length ({})", keys.len(), calls.len());
+        }
+    } else {
+        let segments: Vec<_> = prefix.split('/').collect();
+        if segments.len() != 4
+            || segments.iter().any(|s| s.is_empty())
+            || segments[2].parse::<u64>().ok().filter(|n| *n > 0).is_none()
+        {
+            bail!(
+                "OperationPrefix must be run/unit/positive-plan-revision/step, without an attempt component"
+            );
+        }
     }
+    let key_for = |index: usize| -> String {
+        match custom_keys {
+            Some(keys) => keys[index].clone(),
+            None => format!("{prefix}/item-{index:06}"),
+        }
+    };
     fn arguments(value: &Value, resolved: &[String], index: usize, start: usize) -> Result<Value> {
         Ok(match value {
             Value::String(text) => {
@@ -571,7 +647,7 @@ fn execute_identified(
                     .and_then(|at| at.strip_prefix("@@"))
                     .and_then(|n| n.parse::<usize>().ok())
                     .context("identified edit missing an earlier base reference")?;
-                args["base_receipt"] = json!(format!("{prefix}/item-{n:06}"));
+                args["base_receipt"] = json!(key_for(n));
             }
             let size = authored_bytes(&args);
             if !preview && bytes + size > 1024 * 1024 {
@@ -581,7 +657,7 @@ fn execute_identified(
                 break;
             }
             bytes += size;
-            items.push(json!({"op_key":format!("{prefix}/item-{index:06}"),"client_ref":index.to_string(),"tool":calls[index]["tool"],"arguments":args}));
+            items.push(json!({"op_key":key_for(index),"client_ref":index.to_string(),"tool":calls[index]["tool"],"arguments":args}));
         }
         let count = items.len();
         // S07 (#100): a Topic creation in this chunk needs the concept gate. A committed operation
@@ -665,18 +741,18 @@ fn execute_identified(
         let reply: Value = serde_json::from_str(&reply_text(&raw))
             .context("incomplete identified batch: the answer is not JSON")?;
         // A preview collects a refused item instead of failing (D5): a planning stop it reports ends
-        // the run here, with the archive's own JSON, before any chunk is written.
-        if let Some(refusal) = reply["refusals"].as_array().and_then(|r| r.first()).map(|r| r["refusal"].clone())
-            && crate::lockcheck::is_planning_stop(&refusal)
-        {
-            return Err(anyhow::Error::new(crate::lockcheck::Stopped(refusal)));
-        }
-        // A preview collects a refused item instead of failing (D5): a planning stop it reports ends
-        // the run here, with the archive's own JSON, before any chunk is written.
-        if let Some(refusal) = reply["refusals"].as_array().and_then(|r| r.first()).map(|r| r["refusal"].clone())
-            && crate::lockcheck::is_planning_stop(&refusal)
-        {
-            return Err(anyhow::Error::new(crate::lockcheck::Stopped(refusal)));
+        // the run here, with the archive's own JSON, before any chunk is written; any other refusal
+        // (such as a `card_check` gate refusal like R22) surfaces its diagnostic JSON directly
+        // instead of falling through to an opaque "0 of N results" count.
+        if let Some(refusals) = reply["refusals"].as_array().filter(|r| !r.is_empty()) {
+            if let Some(stop) = refusals
+                .iter()
+                .map(|r| r["refusal"].clone())
+                .find(|r| crate::lockcheck::is_planning_stop(r))
+            {
+                return Err(anyhow::Error::new(crate::lockcheck::Stopped(stop)));
+            }
+            bail!("zt: preview refused {}", util::compact(&json!(refusals)));
         }
         let results = reply["results"]
             .as_array()
@@ -690,7 +766,7 @@ fn execute_identified(
         for (offset, result) in results.iter().enumerate() {
             let index = start + offset;
             if result["client_ref"].as_str() != Some(index.to_string().as_str())
-                || result["op_key"].as_str() != Some(format!("{prefix}/item-{index:06}").as_str())
+                || result["op_key"].as_str() != Some(key_for(index).as_str())
                 || !result["replayed"].is_boolean()
             {
                 bail!(
@@ -703,6 +779,9 @@ fn execute_identified(
                 .context("incomplete identified batch: no allocated address")?;
             resolved.push(address.to_string());
             done.push(result.clone());
+        }
+        if !preview && let Some(cb) = on_chunk.as_deref_mut() {
+            cb(start, results)?;
         }
         if preview {
             draft = Some(reply);

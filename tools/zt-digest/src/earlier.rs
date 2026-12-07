@@ -13,7 +13,7 @@
 
 use zt_check::mcp::scope::is_topic_address;
 use crate::canon;
-use crate::card::relatedness::Relatedness;
+use crate::card::relatedness::{Relatedness, TokenizedDoc, pretokenize};
 use crate::ps::s;
 use crate::zt::Zt;
 use anyhow::{Result, bail};
@@ -89,11 +89,23 @@ pub(crate) struct Register {
     pub(crate) targets: BTreeMap<String, Vec<String>>,
 }
 
-/// `get_register` for the agent Workspace: the register is an ordinary read, so a missing,
-/// duplicated or unreadable register is reported rather than substituted (D089).
-fn read_register(zt: &mut Zt, text: &str) -> Register {
+fn read_register_cached(
+    zt: &mut Zt,
+    cached: Option<&mut Option<Value>>,
+    text: &str,
+) -> Register {
+    if let Some(slot) = &cached
+        && let Some(answer) = slot.as_ref()
+    {
+        return match_register(answer, text);
+    }
     let answer = match zt.call("get_register", json!({"workspace":"agent"})) {
-        Ok(answer) => answer,
+        Ok(answer) => {
+            if let Some(slot) = cached {
+                *slot = Some(answer.clone());
+            }
+            answer
+        }
         Err(error) => {
             return Register {
                 facts: json!({"status":"failed","fault":{"code":"register_read_failed","detail":format!("{error:#}")}}),
@@ -101,6 +113,10 @@ fn read_register(zt: &mut Zt, text: &str) -> Register {
             };
         }
     };
+    match_register(&answer, text)
+}
+
+fn match_register(answer: &Value, text: &str) -> Register {
     if answer["register_missing"] == json!(true) {
         return Register {
             facts: json!({"status":"absent","fault":"register_missing"}),
@@ -153,6 +169,30 @@ fn read_register(zt: &mut Zt, text: &str) -> Register {
             "targets": accepted,
         }),
         targets,
+    }
+}
+
+/// Steady-revision batch cache for `earlier::build_with_cache`: holds the Literature title
+/// catalog rows, their pre-tokenized title documents, and the raw agent `get_register` response.
+pub(crate) struct CatalogCache {
+    pub(crate) catalog: Vec<Value>,
+    pub(crate) pretokenized: Vec<TokenizedDoc>,
+    pub(crate) raw_register: Option<Value>,
+}
+
+impl CatalogCache {
+    pub(crate) fn from_trees(trees: &[Value]) -> Self {
+        let catalog: Vec<Value> = rows(trees)
+            .into_iter()
+            .filter(|row| !is_topic_address(&s(&row["address"])))
+            .collect();
+        let docs = catalog_documents(&catalog, &BTreeSet::new());
+        let pretokenized = pretokenize(&docs);
+        Self {
+            catalog,
+            pretokenized,
+            raw_register: None,
+        }
     }
 }
 
@@ -217,26 +257,44 @@ impl Pack {
     }
 }
 
-/// Build the pack from the group's already-read title catalogue and one bounded body read.
-///
-/// `trees` is the startup snapshot's own `export_titles` result, so the pack reuses that read
-/// instead of scanning titles a second time (D096). Every read must report the snapshot's archive
-/// revision: a read set that crosses revisions is retried once and then reported as
-/// `read_view_changed`, never mixed (AC04).
-pub(crate) fn build(
+/// Build the pack from the group's already-read title catalogue and one bounded body read,
+/// optionally reusing a steady-revision [`CatalogCache`] across groups in one `group-start` batch
+/// so pre-tokenized catalog titles and the raw agent register read are shared.
+pub(crate) fn build_with_cache(
     zt: &mut Zt,
     trees: &[Value],
+    mut cache: Option<&mut CatalogCache>,
     revision: u64,
     identity: &Value,
     request: &Request,
 ) -> Result<Pack> {
     // docs/literature-only-digest-design.md: a digest group reads Literature trees only, so the
     // pack offers no Topic-tree Card, and a register term that points into a Topic tree is skipped.
-    let catalog: Vec<Value> = rows(trees).into_iter().filter(|row| !is_topic_address(&s(&row["address"]))).collect();
     let text = request.query.text();
-    let mut register = read_register(zt, &text);
+    let mut register = read_register_cached(
+        zt,
+        cache.as_mut().map(|c| &mut c.raw_register),
+        &text,
+    );
     register.targets.retain(|address, _| !is_topic_address(address));
-    let ranked = rank_titles(&catalog, &text, &request.exclude, &register.targets);
+    let owned_catalog;
+    let (catalog, pretokenized) = match cache.as_deref() {
+        Some(cached) => (cached.catalog.as_slice(), Some(cached.pretokenized.as_slice())),
+        None => {
+            owned_catalog = rows(trees)
+                .into_iter()
+                .filter(|row| !is_topic_address(&s(&row["address"])))
+                .collect::<Vec<Value>>();
+            (owned_catalog.as_slice(), None)
+        }
+    };
+    let ranked = rank_titles_with_cache(
+        catalog,
+        pretokenized,
+        &text,
+        &request.exclude,
+        &register.targets,
+    );
     let mut attempt = 0;
     let cards = loop {
         attempt += 1;
@@ -293,17 +351,34 @@ struct Ranked {
     ranking: &'static str,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn rank_titles(
     catalog: &[Value],
     query: &str,
     exclude: &BTreeSet<String>,
     register: &BTreeMap<String, Vec<String>>,
 ) -> Ranked {
-    let documents = catalog_documents(catalog, exclude);
-    let model = Relatedness::new(&documents, KEEP);
+    rank_titles_with_cache(catalog, None, query, exclude, register)
+}
+
+fn rank_titles_with_cache(
+    catalog: &[Value],
+    pretokenized: Option<&[TokenizedDoc]>,
+    query: &str,
+    exclude: &BTreeSet<String>,
+    register: &BTreeMap<String, Vec<String>>,
+) -> Ranked {
+    let (model, corpus) = match pretokenized {
+        Some(docs) => Relatedness::from_pretokenized(docs, KEEP, |id| !exclude.contains(id)),
+        None => {
+            let documents = catalog_documents(catalog, exclude);
+            let len = documents.len();
+            (Relatedness::new(&documents, KEEP), len)
+        }
+    };
     let mut found = model.rank_text(query, MATCH_CAP, |id| exclude.contains(id));
     let mut ranking = "tfidf";
-    if found.is_empty() && !documents.is_empty() {
+    if found.is_empty() && corpus > 0 {
         // Every shared term was universal: a term that every document uses carries no weight and is
         // dropped, so a small or homogeneous archive answers by raw term overlap instead.
         found = model.overlap(query, MATCH_CAP, |id| exclude.contains(id));
@@ -335,7 +410,7 @@ fn rank_titles(
         capped,
         below_pool: matches.saturating_sub(POOL),
         register_unread,
-        corpus: documents.len(),
+        corpus,
         ranking,
     }
 }
@@ -1043,5 +1118,50 @@ mod tests {
         std::fs::write(&file, "原文，没有单元列表。\n").unwrap();
         assert!(group_claims(&file.to_string_lossy(), "## 本组的数学单元").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_title_ranking_and_register_matching_match_uncached() {
+        let tree = json!({
+            "tree": "Earlier2024",
+            "archive_revision": 42,
+            "cards": [
+                {"address": "Earlier2024", "kind": "literature", "title": "Root", "type": "idea", "workspace": "agent"},
+                row("Earlier2024/1", "剩余控制权决定谈判地位", "agent", "idea", "regular"),
+                row("Earlier2024/2", "剩余控制权与专有投资", "agent", "model", "formal"),
+                row("Earlier2024/3", "债务契约与清算权", "agent", "idea", "regular"),
+            ]
+        });
+        let trees = vec![tree];
+        let cache = CatalogCache::from_trees(&trees);
+        let raw_reg = json!({
+            "register": "索引/0",
+            "title": "概念注册表",
+            "archive_revision": 42,
+            "entry_total": 1,
+            "entries": [
+                {"term": "剩余控制权", "complete": true, "targets": [{"address": "Earlier2024/2", "exists": true}]},
+            ]
+        });
+        let reg = match_register(&raw_reg, "剩余控制权决定投资激励");
+        assert_eq!(reg.targets.get("Earlier2024/2"), Some(&vec!["剩余控制权".to_string()]));
+        for exclude_addr in [None, Some("Earlier2024/1"), Some("Earlier2024/3")] {
+            let mut exclude = BTreeSet::new();
+            if let Some(a) = exclude_addr {
+                exclude.insert(a.to_string());
+            }
+            let uncached = rank_titles(&cache.catalog, "剩余控制权", &exclude, &reg.targets);
+            let cached = rank_titles_with_cache(
+                &cache.catalog,
+                Some(&cache.pretokenized),
+                "剩余控制权",
+                &exclude,
+                &reg.targets,
+            );
+            assert_eq!(cached.read, uncached.read);
+            assert_eq!(cached.matches, uncached.matches);
+            assert_eq!(cached.corpus, uncached.corpus);
+            assert_eq!(cached.ranking, uncached.ranking);
+        }
     }
 }

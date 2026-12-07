@@ -1,13 +1,13 @@
 {
   "protocol": "workflow-framework-protocol/1",
   "name": "zt-math-digest",
-  "version": "5.14.3",
+  "version": "5.15.1",
   "scope": "project",
   "script": ".claude/workflows/zt-math-digest.js",
   "scriptRel": "workflows/zt-math-digest.js",
-  "sha256": "3ed81ffc169db186064e0edd57d75fff7fc2d39c1f5f57c9304266f13367fd38",
-  "fingerprint": "d364db7c6d707d6b",
-  "blueprintSha256": "24965a53e0a5128a5c10970ce39ff645c1fd2023a00c2e682a9aa24e6ea44532",
+  "sha256": "d56b0b314e81dad4153f8b538ba6d4bc8154c98c32a5d14f84a4e77251712f56",
+  "fingerprint": "f45fa6082d10fb07",
+  "blueprintSha256": "498f3fe1a9a5850691c14009d59f506dcb9ea6d77b7e29673363eeb17d1318c3",
   "modules": {
     "gate": "1",
     "zt-workflow-lib": "20",
@@ -19,7 +19,7 @@
     "zt-cards-layer": "8",
     "zt-cited-cards": "9",
     "zt-digest-prepare": "24",
-    "zt-digest-report": "25",
+    "zt-digest-report": "26",
     "zt-dsh-cleanup": "13",
     "zt-dsh-source": "5",
     "zt-model-lib": "19",
@@ -27,9 +27,8 @@
     "zt-figure-explain": "2",
     "zt-figures": "11",
     "zt-term-link-lib": "4",
-    "zt-finalize": "7",
+    "zt-finalize": "8",
     "zt-group-cycle": "11",
-    "zt-link-check": "5",
     "zt-link-pass": "12",
     "zt-link-prepare": "9",
     "zt-math-lib": "6",
@@ -86,7 +85,7 @@
     },
     "zt-digest-report": {
       "file": "scripts/book-digest/workflow/modules/zt-digest-report.js",
-      "sha256": "2240c8418f47b638c168bb404e92108ee69feea243266cd492119156a3e31c2e"
+      "sha256": "b4a4e43aae03ed703f32372a40abeb1ce9db851c17713a8657da9eb02dd00b30"
     },
     "zt-dsh-cleanup": {
       "file": "scripts/book-digest/workflow/modules/zt-dsh-cleanup.js",
@@ -98,7 +97,7 @@
     },
     "zt-model-lib": {
       "file": "scripts/book-digest/workflow/modules/zt-model-lib.js",
-      "sha256": "390f3a9a13a79f6b83ec05ac313c59795f6d7ba596bc21a49d5f31f435206c04"
+      "sha256": "7a97d46ef8aee4ce60115c93ef964f636a81b467ca2b1344f31b9b08ab4d5509"
     },
     "zt-explain": {
       "file": "scripts/book-digest/workflow/modules/zt-explain.js",
@@ -118,15 +117,11 @@
     },
     "zt-finalize": {
       "file": "scripts/book-digest/workflow/modules/zt-finalize.js",
-      "sha256": "969472aab0c7271ebfd44f866ab0d71a1a40e162a2e89301382cd148ade71ffc"
+      "sha256": "31bc0da0e18de6d10e721700a8a2c578f13d0bf249ebdff960aab519724642f0"
     },
     "zt-group-cycle": {
       "file": "scripts/book-digest/workflow/modules/zt-group-cycle.js",
       "sha256": "36248ec17bdaa0a9ee0474851b507547d3ff3c8ffe4d8214d4e4352adbf5717a"
-    },
-    "zt-link-check": {
-      "file": "scripts/book-digest/workflow/modules/zt-link-check.js",
-      "sha256": "29623fbcc598142db04a9c0db81ae798ac8b678c666008de0df6207a692b8def"
     },
     "zt-link-pass": {
       "file": "scripts/book-digest/workflow/modules/zt-link-pass.js",
@@ -180,17 +175,17 @@
   "sources": [
     {
       "file": "scripts/book-digest/workflow/zt-math-digest.blueprint.json",
-      "sha256": "36d6cb7cffac50927e135b9f7157e77e50ca13b1bbe06f19172a68354ce321e2"
+      "sha256": "66d47cd27667805c0fac295538530b5348ba320bd3e274f135ed60107190321e"
     },
     {
       "file": "scripts/book-digest/workflow/zt-digest-base.blueprint.json",
-      "sha256": "95fbb3346122272dc8de50748b07e266504df7cbc269df4b8ebeb670b2d4d07f"
+      "sha256": "28ec754a626e6b36a19582342150369a341994998e792e4359032f47ec649b72"
     }
   ],
   "base": "./zt-digest-base.blueprint.json",
-  "installedAt": "2026-11-24T00:27:47.927Z",
+  "installedAt": "2026-11-28T17:52:58.513Z",
   "dryRun": {
-    "agents": 91,
+    "agents": 85,
     "order": [
       "args",
       "source",
@@ -210,7 +205,6 @@
       "link",
       "term-cards",
       "cited-cards",
-      "link-check",
       "math-theory",
       "organize",
       "figures",

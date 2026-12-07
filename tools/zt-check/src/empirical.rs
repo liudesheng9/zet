@@ -159,6 +159,18 @@ const FUNCTIONS: [&str; 12] = [
     "log", "ln", "exp", "max", "min", "lim", "sup", "inf", "cov", "var", "corr", "Var",
 ];
 
+/// English prose keywords written inside `\text{...}` in piecewise equations, never variables.
+const TEXT_KEYWORDS: [&str; 10] = [
+    "if", "for", "and", "or", "otherwise", "where", "with", "when", "else", "not",
+];
+
+fn skip_spaces(chars: &[char], mut at: usize) -> usize {
+    while at < chars.len() && chars[at] == ' ' {
+        at += 1;
+    }
+    at
+}
+
 /// The group that starts at `chars[at]` (`{…}`, balanced), or the one token
 /// there (a letter, a digit, a command): its end index and its text.
 fn group(chars: &[char], at: usize) -> (usize, String) {
@@ -222,9 +234,33 @@ pub fn symbols(tex: &str) -> Vec<String> {
             if GREEK.contains(&name.as_str()) {
                 push(format!("\\{name}"));
                 i = end;
+            } else if name == "begin" || name == "end" {
+                let (mut next, env) = group(&chars, skip_spaces(&chars, end));
+                if name == "begin" && matches!(env.trim(), "array" | "tabular") {
+                    let after = skip_spaces(&chars, next);
+                    if chars.get(after) == Some(&'[') {
+                        let mut k = after + 1;
+                        while k < chars.len() && chars[k] != ']' {
+                            k += 1;
+                        }
+                        next = (k + 1).min(chars.len());
+                    }
+                    let col_at = skip_spaces(&chars, next);
+                    if chars.get(col_at) == Some(&'{') {
+                        next = group(&chars, col_at).0;
+                    }
+                }
+                i = next;
             } else if NAMING.contains(&name.as_str()) {
-                let (next, inner) = group(&chars, end);
+                let (next, inner) = group(&chars, skip_spaces(&chars, end));
                 let inner = inner.trim().to_string();
+                let lower = inner.to_ascii_lowercase();
+                if matches!(name.as_str(), "text" | "textrm" | "textit" | "mathrm")
+                    && TEXT_KEYWORDS.contains(&lower.as_str())
+                {
+                    i = next;
+                    continue;
+                }
                 if inner.chars().all(|c| c.is_ascii_alphanumeric()) {
                     push(inner);
                 } else {
@@ -234,7 +270,7 @@ pub fn symbols(tex: &str) -> Vec<String> {
                 }
                 i = next;
             } else if SKIPPED_GROUP.contains(&name.as_str()) {
-                i = group(&chars, end).0;
+                i = group(&chars, skip_spaces(&chars, end)).0;
             } else {
                 i = end;
             }
@@ -579,6 +615,14 @@ mod tests {
             ["Social", r"\alpha", r"\beta", "X", r"\psi", r"\varepsilon"]
         );
         assert_eq!(symbols("p q + r"), ["p", "q", "r"]);
+    }
+
+    #[test]
+    fn tex_environments_and_spaced_groups_are_not_symbols() {
+        let eq1 = r"\mathbb {S} \left\{ \begin{array}{c c c c} = & 1 & \text {if} & V _ {0} > w / r \\ = & 0 & \text {if} & V _ {0} < w / r \end{array} \right. \tag {8}";
+        assert_eq!(symbols(eq1), ["V", "w", "r"]);
+        let eq2 = r"r V _ {t} (n) = \max _ {z _ {i} \geq 0} \left\{ \begin{array}{c} n \pi_ {t} - w _ {t} \zeta n z _ {i} ^ {\eta} \end{array} \right\}. \tag{1.20}";
+        assert_eq!(symbols(eq2), ["r", "V", "n", r"\pi", "w", r"\zeta", "z"]);
     }
 
     #[test]

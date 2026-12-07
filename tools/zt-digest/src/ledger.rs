@@ -58,7 +58,6 @@ const COMMON: &[&str] = &[
     "models",
     "explain",
     "link",
-    "link-check",
     "notes",
     "organize",
     "skeleton",
@@ -81,7 +80,6 @@ const MATH: &[&str] = &[
 ];
 const BOOK: &[&str] = &[
     "cards-book",
-    "link-check",
     "organize",
     "skeleton",
     "figures",
@@ -158,10 +156,9 @@ const PUBLICATION_CONTRACT: i64 = 1;
 /// sorted input manifest changes; per-sentence or per-group aggregates stay out.
 /// The mathematics `theory` layer is one of them: a Theory Card's checked
 /// membership/dependency summary is rebuilt after its units or cited-premise
-/// Links change, and it is published after link-check and before Organize (R241).
+/// Links change, and it is published after Link and before Organize (R241).
 const PUBLICATION: &[&str] = &[
     "cards-book",
-    "link-check",
     "organize",
     "skeleton",
     "figures",
@@ -174,19 +171,19 @@ const PUBLICATION: &[&str] = &[
 /// The publisher layers whose recorded work forms one aggregate publication input.
 /// Every publication also reads the Model candidates its groups registered, so a
 /// repaired or newly built model changes the input set of every downstream
-/// revision. The whole-book Card and Link cycles additionally enumerate their own
-/// child layer, and Organize also reads the registered note suggestions it must
-/// dispose. A producer that later emits nothing still changes the manifest.
+/// revision. The whole-book Card cycle additionally enumerates its own child
+/// layer; Theory and Organize directly consume the settled per-group Link units,
+/// and Organize also reads the registered note suggestions it must dispose. A
+/// producer that later emits nothing still changes the manifest.
 /// Checked explanation work edits model Card bodies, so every aggregate published
 /// after it consumes those fingerprints too (R219, R301).
 fn publication_sources(layer: &str) -> Option<&'static [&'static str]> {
     match layer {
         "cards-book" => Some(&["digest", "models", "cards"]),
-        "link-check" => Some(&["digest", "models", "link", "explain"]),
-        "organize" => Some(&["digest", "models", "notes", "explain"]),
+        "organize" => Some(&["digest", "models", "link", "notes", "explain"]),
         // A Theory Card's summary depends on the units (their Models) and on the
-        // cited-premise Link pass, which the prerequisite revision names.
-        "theory" => Some(&["digest", "models", "explain"]),
+        // per-group Link pass.
+        "theory" => Some(&["digest", "models", "link", "explain"]),
         "skeleton" | "figures" | "bridge" | "audit" | "hubs" => {
             Some(&["digest", "models", "explain"])
         }
@@ -194,10 +191,24 @@ fn publication_sources(layer: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Read-only publication source view: historical <= 5.12.x ledgers recorded `link-check`
+/// as the post-Link publication and excluded `link` from `organize`/`theory` manifests.
+/// Active writes/resumes/publications always require base >= 5.13.0 via `Prepared::read_mode`.
+fn publication_sources_for(legacy_link_check: bool, layer: &str) -> Option<&'static [&'static str]> {
+    if legacy_link_check {
+        return match layer {
+            "link-check" => Some(&["digest", "models", "link", "explain"]),
+            "organize" => Some(&["digest", "models", "notes", "explain"]),
+            "theory" => Some(&["digest", "models", "explain"]),
+            _ => publication_sources(layer),
+        };
+    }
+    publication_sources(layer)
+}
+
 /// The aggregate publications that consume a checked explanation revision, recorded
 /// in its own evidence so the emitted work names its downstream inputs.
 const EXPLANATION_CONSUMERS: &[&str] = &[
-    "link-check",
     "organize",
     "skeleton",
     "figures",
@@ -207,12 +218,14 @@ const EXPLANATION_CONSUMERS: &[&str] = &[
     "theory",
 ];
 
-/// The publication whose checked revision this layer consumes: the mathematics theory
-/// revision follows link-check, and Organize follows theory, so a changed revision of
-/// the earlier layer is a changed input of the later one (R241).
+/// The publication whose checked revision this layer consumes: Organize follows
+/// the mathematics theory revision, so a changed revision of theory is a changed
+/// input of Organize (R241). For read-only inspection of historical <= 5.12.x
+/// ledgers, `theory` followed `link-check`.
 fn publication_prerequisite(conn: &Connection, layer: &str) -> Result<Option<String>> {
+    let legacy = conn_is_legacy_link_check(conn);
     let Some(previous) = (match layer {
-        "theory" => Some("link-check"),
+        "theory" if legacy => Some("link-check"),
         "organize" => Some("theory"),
         _ => None,
     }) else {
@@ -321,6 +334,14 @@ pub(crate) fn target_of(contract: &Value) -> Result<Value> {
 
 fn target(contract: &Value) -> Result<Value> {
     let mut enabled = COMMON.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Historical <= 5.12.x stagings recorded `link-check` in meta("target"). Keep read-only
+    // `ledger status` readable on those directories while `Prepared::read_mode` still refuses
+    // active writes/resumes across the minor boundary.
+    if is_legacy_link_check(contract) {
+        if let Some(pos) = enabled.iter().position(|s| s == "link") {
+            enabled.insert(pos + 1, "link-check".to_string());
+        }
+    }
     let mut excluded = Vec::new();
     if contract["options"]["no_figures"] == true {
         enabled.retain(|s| s != "figures");
@@ -713,13 +734,39 @@ impl Prepared {
 /// a run froze, so a run prepared under 6.1.1 is resumed and repaired by the fixed 6.1.2 tools
 /// (ebrill2001modern: every fix landed as a patch, and the exact match left the run readable only by the
 /// binary that had the bugs). A newer run is never read by an older tool.
+fn parse_semver(value: &Value) -> Option<(u64, u64, u64)> {
+    let mut numbers = value.as_str()?.split('.').map(|part| part.parse::<u64>().ok());
+    let version = (numbers.next()??, numbers.next()??, numbers.next()??);
+    numbers.next().is_none().then_some(version)
+}
+
+/// Read-only compatibility helper (L4): historical <= 5.12.x stagings recorded
+/// `link-check` as a book publication and excluded `link` from `organize`/`theory`
+/// manifests. Active writes/resumes/publications always require base >= 5.13.0 via
+/// `Prepared::read_mode`; this predicate only keeps read-only `ledger status` truthful.
+fn is_legacy_link_check(contract: &Value) -> bool {
+    parse_semver(&contract["contracts"]["base_version"])
+        .is_some_and(|(major, minor, _)| (major, minor) < (5, 13))
+}
+
+fn conn_is_legacy_link_check(conn: &Connection) -> bool {
+    meta(conn, "preparation")
+        .map(|contract| is_legacy_link_check(&contract))
+        .unwrap_or(false)
+}
+
+/// The immediate post-Link book barrier for a prepared run: `theory` when enabled
+/// (math with `theory: true`), otherwise `organize`.
+fn link_barrier_layer(contract: &Value) -> Result<&'static str> {
+    let t = target(contract)?;
+    let has_theory = t["enabled"]
+        .as_array()
+        .is_some_and(|layers| layers.iter().any(|l| l == "theory"));
+    Ok(if has_theory { "theory" } else { "organize" })
+}
+
 fn patch_compatible(run: &Value, tool: &Value) -> bool {
-    let parts = |value: &Value| -> Option<(u64, u64, u64)> {
-        let mut numbers = value.as_str()?.split('.').map(|part| part.parse::<u64>().ok());
-        let version = (numbers.next()??, numbers.next()??, numbers.next()??);
-        numbers.next().is_none().then_some(version)
-    };
-    match (parts(run), parts(tool)) {
+    match (parse_semver(run), parse_semver(tool)) {
         (Some((major, minor, patch)), Some((tool_major, tool_minor, tool_patch))) => {
             major == tool_major && minor == tool_minor && patch <= tool_patch
         }
@@ -1055,7 +1102,7 @@ fn is_superseded(unit: &Value) -> bool {
 /// units with their verified output fingerprints, the disposition of every
 /// relevant unresolved unit, and the publication contract version (R159).
 fn publication_manifest(conn: &Connection, layer: &str, key: &str, scope: &Value) -> Result<Value> {
-    let sources = publication_sources(layer)
+    let sources = publication_sources_for(conn_is_legacy_link_check(conn), layer)
         .with_context(|| format!("`{layer}` is not an aggregate publication layer"))?;
     let mut contributions = Vec::new();
     let mut dispositions = Vec::new();
@@ -1473,23 +1520,55 @@ fn math_register(p: &Prepared, zt: &mut Zt, layer: Option<&str>) -> Result<Value
     let mut conn = writer(p)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_binding(&tx, p)?;
+    let (reused, units) = math_register_in_tx(&tx, &builds, &plans, &layers, notation, enabled("models"))?;
+    let run = meta(&tx, "run_id")?;
+    tx.commit()?;
+    Ok(json!({
+        "schema_version":1,
+        "run_id":run,
+        "reused":reused,
+        "layers":plans.iter().map(|(layer,_)| *layer).collect::<Vec<_>>(),
+        "units":units
+    }))
+}
+
+fn math_register_in_tx(
+    tx: &Transaction,
+    builds: &[(String, Value)],
+    plans: &[(&str, Value)],
+    layers: &[&str],
+    notation: bool,
+    models_enabled: bool,
+) -> Result<(bool, Vec<Value>)> {
     let mut units = Vec::new();
     let mut reused = true;
     let mut build_of: BTreeMap<String, String> = BTreeMap::new();
-    for (id, inputs) in &builds {
+    for (id, inputs) in builds {
         let header = field(inputs, "header")?.to_string();
         let exists: Option<String> = tx.query_row("SELECT id FROM units WHERE id=?1", [id], |r| r.get(0)).optional()?;
         if exists.is_none() {
             reused = false;
             let key = id.trim_start_matches("models/").trim_end_matches("@1");
-            register(&tx, "models", key, 1, inputs, Some("math-skeleton/book@1"), false)?;
-            dependency(&tx, id, "math-skeleton/book@1", "success")?;
-            event(&tx, id, None, None, "registered", &json!({"layer":"models","header":header}))?;
+            register(tx, "models", key, 1, inputs, Some("math-skeleton/book@1"), false)?;
+            dependency(tx, id, "math-skeleton/book@1", "success")?;
+            event(tx, id, None, None, "registered", &json!({"layer":"models","header":header}))?;
         }
         units.push(json!({"unit":id,"layer":"models","key":header}));
         build_of.insert(header, id.clone());
     }
-    for (layer, plan) in &plans {
+    if models_enabled {
+        let mut stmt = tx.prepare("SELECT id, inputs_json FROM units WHERE layer='models' ORDER BY revision DESC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, raw_inputs) = row?;
+            if let Ok(inputs) = serde_json::from_str::<Value>(&raw_inputs)
+                && let Some(header) = inputs["header"].as_str().filter(|h| !h.is_empty())
+            {
+                build_of.entry(header.to_string()).or_insert(id);
+            }
+        }
+    }
+    for (layer, plan) in plans {
         for entry in plan.as_array().context("invalid math plan")? {
             let key = field(entry, "unit")?;
             let inputs = json!({"schema_version":1,"layer":layer,"key":key,"plan":entry});
@@ -1510,7 +1589,7 @@ fn math_register(p: &Prepared, zt: &mut Zt, layer: Option<&str>) -> Result<Value
                             .query_row("SELECT 1 FROM deps WHERE unit_id=?1 AND needs_id=?2", params![unit, build], |r| r.get(0))
                             .optional()?;
                         if has.is_none() {
-                            dependency(&tx, &unit, build, "success")?;
+                            dependency(tx, &unit, build, "success")?;
                             reused = false;
                         }
                     }
@@ -1532,20 +1611,20 @@ fn math_register(p: &Prepared, zt: &mut Zt, layer: Option<&str>) -> Result<Value
                 }
                 None => {
                     reused = false;
-                    register(&tx, layer, key, 1, &inputs, None, false)?;
-                    dependency(&tx, &unit, "math-skeleton/book@1", "success")?;
+                    register(tx, layer, key, 1, &inputs, None, false)?;
+                    dependency(tx, &unit, "math-skeleton/book@1", "success")?;
                     if notation {
                         // Notation must be applied and available before the proof and
                         // model work that requires it (R238).
-                        dependency(&tx, &unit, "notation/book@1", "success")?;
+                        dependency(tx, &unit, "notation/book@1", "success")?;
                     }
                     // A unit's boundary and proof wait on the unit's own build (Bug C): an unmet proof
                     // is not claimed while its unit is unbuilt, and stays a gap if the build fails.
                     if let Some(build) = build_of.get(key) {
-                        dependency(&tx, &unit, build, "success")?;
+                        dependency(tx, &unit, build, "success")?;
                     }
                     event(
-                        &tx,
+                        tx,
                         &unit,
                         None,
                         None,
@@ -1559,18 +1638,10 @@ fn math_register(p: &Prepared, zt: &mut Zt, layer: Option<&str>) -> Result<Value
     }
     // A boundary or proof plan enumerates every obligation of its layer at once, so its registration closes the
     // enumeration (Rudin pilot 2026-11-23: with no seal the run never settled, every unit done).
-    for &l in &layers {
-        seal(&tx, l)?;
+    for &l in layers {
+        seal(tx, l)?;
     }
-    let run = meta(&tx, "run_id")?;
-    tx.commit()?;
-    Ok(json!({
-        "schema_version":1,
-        "run_id":run,
-        "reused":reused,
-        "layers":plans.iter().map(|(layer,_)| *layer).collect::<Vec<_>>(),
-        "units":units
-    }))
+    Ok((reused, units))
 }
 
 /// The Term-card compiler's per-job obligations (S18, #159; design 12.1, 14.2). A `term-cards`
@@ -2059,13 +2130,12 @@ impl TermLinkPass {
 /// The layer whose units are Card writers the whole-book Term-link pass waits for: their
 /// completed work is the final body the deterministic pass links. Publications are separate.
 const TERM_LINK_WRITERS: &[&str] = &[
-    "digest", "events", "findings", "models", "explain", "boundary", "proof", "notes",
+    "digest", "events", "findings", "models", "explain", "boundary", "proof", "link", "notes",
 ];
 
 /// The whole-book publications a Term-link pass waits for, when the run registered them.
 const TERM_LINK_PUBLICATIONS: &[&str] = &[
     "cards-book",
-    "link-check",
     "organize",
     "skeleton",
     "figures",
@@ -3920,7 +3990,7 @@ pub(crate) fn publication_artifacts(layer: &str) -> Option<&'static [&'static st
         "organize" => &["decisions", "applied"],
         "skeleton" => &["skeleton"],
         "theory" => &["applied"],
-        "figures" | "bridge" | "hubs" | "audit" | "cards-book" | "link-check" => &["report"],
+        "figures" | "bridge" | "hubs" | "audit" | "cards-book" => &["report"],
         _ => return None,
     })
 }
@@ -4205,10 +4275,15 @@ fn verify_coverage(
         let contributing = contributions
             .iter()
             .any(|c| c["unit"] == json!(producer));
-        let substantive = if contributing {
-            unit_result(p, &producer)?["disposition"] != "no_cards"
+        let (substantive, owned_elsewhere) = if contributing {
+            let result = unit_result(p, &producer)?;
+            (
+                result["disposition"] != "no_cards",
+                result["disposition"] == "no_cards"
+                    && result["no_cards"]["reason"] == "owned_elsewhere",
+            )
         } else {
-            false
+            (false, false)
         };
         let outcome = field(entry, "outcome")?;
         let reason = entry["reason"].as_str().unwrap_or_default().trim().to_string();
@@ -4220,6 +4295,10 @@ fn verify_coverage(
                 bail!("publication coverage must mark `{reference}` as a gap: its producer has no substantive Cards")
             }
             ("skeleton", "indexed") => {}
+            ("skeleton", "owned_elsewhere") if !owned_elsewhere => {
+                bail!("publication coverage cannot report `{reference}` as owned_elsewhere: its producer is not a math-owned no_cards completion")
+            }
+            ("skeleton", "owned_elsewhere") => {}
             ("skeleton", "gap" | "unresolved") => {
                 if reason.is_empty() {
                     bail!("publication coverage must give a reason for `{reference}`");
@@ -5560,7 +5639,11 @@ pub(crate) fn required_publication(conn: &Connection, layer: &str) -> Result<Opt
 /// logical key and the earlier revisions it superseded, so a report can never
 /// present a stale publication as current (R158).
 fn publications(conn: &Connection, root_hash: &str) -> Result<Vec<Value>> {
-    let list = PUBLICATION
+    let mut layers: Vec<&str> = PUBLICATION.to_vec();
+    if conn_is_legacy_link_check(conn) {
+        layers.push("link-check");
+    }
+    let list = layers
         .iter()
         .map(|layer| format!("'{layer}'"))
         .collect::<Vec<_>>()
@@ -5643,7 +5726,7 @@ fn gap_kind(layer: &str) -> &'static str {
         "models" => "model_build",
         "explain" => "explanation",
         "events" | "findings" => "empirical_layer",
-        "link" | "link-check" => "link_fault",
+        "link" => "link_fault",
         "notes" => "note",
         "organize" => "organize",
         "skeleton" => "skeleton_gap",
@@ -6637,6 +6720,17 @@ fn close_enumerations(tx: &Transaction) -> Result<()> {
             )?;
             continue;
         }
+        if *layer == "models"
+            && meta(tx, "preparation")
+                .ok()
+                .is_some_and(|prep| prep["options"]["model_map"] == json!(true))
+            && meta(tx, "barrier/model-map")
+                .ok()
+                .is_none_or(|b| b["sealed"] != json!(true))
+        {
+            // S1 model-map: keep `models` enumeration open until `model-map allocate` registers canonical heads.
+            continue;
+        }
         let Some((producer, after)) = enumeration_closure(layer) else {
             continue;
         };
@@ -7114,7 +7208,6 @@ fn reconcile(tx: &Transaction, now: i64) -> Result<()> {
             let aggregate = matches!(
                 layer.as_str(),
                 "cards-book"
-                    | "link-check"
                     | "organize"
                     | "skeleton"
                     | "figures"
@@ -8106,14 +8199,19 @@ fn check_claim(p: &Prepared, unit: &str, token: i64) -> Result<HeartbeatGuard> {
     Ok(start_heartbeat(p, unit, token))
 }
 
-fn renew_in_tx(tx: &rusqlite::Transaction<'_>, unit: &str, token: i64) -> Result<Value> {
+fn renew_in_tx_with_lease(
+    tx: &rusqlite::Transaction<'_>,
+    unit: &str,
+    token: i64,
+    lease_secs: i64,
+) -> Result<Value> {
     let claim = claim(tx, unit, token)?;
     let current: Option<i64> = tx.query_row(
         "SELECT lease_until FROM units WHERE id=?1",
         [unit],
         |r| r.get(0),
     )?;
-    let until = (now_seconds() + lease_seconds()).max(current.unwrap_or(0));
+    let until = (now_seconds() + lease_secs).max(current.unwrap_or(0));
     tx.execute(
         "UPDATE units SET lease_until=?2 WHERE id=?1",
         params![unit, until],
@@ -8129,6 +8227,10 @@ fn renew_in_tx(tx: &rusqlite::Transaction<'_>, unit: &str, token: i64) -> Result
     Ok(json!({"unit":unit,"token":token,"lease_until":until}))
 }
 
+fn renew_in_tx(tx: &rusqlite::Transaction<'_>, unit: &str, token: i64) -> Result<Value> {
+    renew_in_tx_with_lease(tx, unit, token, lease_seconds())
+}
+
 fn renew(p: &Prepared, unit: &str, token: i64) -> Result<Value> {
     let mut conn = writer(p)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -8139,15 +8241,19 @@ fn renew(p: &Prepared, unit: &str, token: i64) -> Result<Value> {
 }
 
 /// Zero-sleep batch renewal in ONE SQLite transaction (`ledger renew -Units|-UnitsFile`, and
-/// in-process pre-step renewal for multi-batch `zt-digest model`).
-pub(crate) fn renew_batch(p: &Prepared, targets: &[(String, i64)]) -> Result<Value> {
+/// in-process pre-step renewal for multi-batch `zt-digest model`), using `lease_secs` floor.
+pub(crate) fn renew_batch_with_lease(
+    p: &Prepared,
+    targets: &[(String, i64)],
+    lease_secs: i64,
+) -> Result<Value> {
     let mut conn = writer(p)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_binding(&tx, p)?;
     let mut renewed = Vec::new();
     let mut released = Vec::new();
     for (unit, token) in targets {
-        match renew_in_tx(&tx, unit, *token) {
+        match renew_in_tx_with_lease(&tx, unit, *token, lease_secs) {
             Ok(v) => renewed.push(v),
             Err(error) => {
                 let text = error.to_string();
@@ -8167,6 +8273,10 @@ pub(crate) fn renew_batch(p: &Prepared, targets: &[(String, i64)]) -> Result<Val
         "released": released,
         "renewals": renewed.len(),
     }))
+}
+
+pub(crate) fn renew_batch(p: &Prepared, targets: &[(String, i64)]) -> Result<Value> {
+    renew_batch_with_lease(p, targets, lease_seconds())
 }
 
 /// The claims a `ledger hold` keeps current: `id:token` pairs, comma separated.
@@ -8568,10 +8678,12 @@ fn group_start_with_cache(
                 .cloned()
                 .collect();
             let (snapshot, _) = crate::snapshot::render(&own, 40);
+            let earlier_cache = crate::earlier::CatalogCache::from_trees(&trees);
             *cache = Some(batch::TreeCache {
                 revision,
                 trees: trees.clone(),
                 own_snapshot: snapshot.clone(),
+                earlier_cache,
             });
             (trees, revision, snapshot)
         }
@@ -8689,7 +8801,14 @@ fn group_start_with_cache(
             },
             exclude,
         };
-        let pack = crate::earlier::build(zt, &trees, revision, &p.contract["archive_identity"], &request)?;
+        let pack = crate::earlier::build_with_cache(
+            zt,
+            &trees,
+            cache.as_mut().map(|c| &mut c.earlier_cache),
+            revision,
+            &p.contract["archive_identity"],
+            &request,
+        )?;
         let record = publish(
             &directory.join("earlier-context.json"),
             &serde_json::to_string_pretty(&pack.json)?,
@@ -8705,14 +8824,16 @@ fn group_start_with_cache(
         )?;
         (record, text, pack, placed, beside)
     };
-    let inputs = json!({"schema_version":1,"prompt_contract":1,"draft_schema":1,"mode":"draft_only","run_id":run,"unit":unit,"token":token,"preparation_hash":p.hash,"unit_input_hash":claimed.input_hash,"group":group,"anchor":{"address":anchor["address"],"fingerprint":crate::calls::authored_fingerprint(anchor)},"prefix":prefix,"snapshot":snapshot_record,"terms":terms,"earlier_context":earlier.0,"place_beside":earlier.3,"contracts":p.contract["contracts"]});
+    let use_model_map = p.contract["options"]["model_map"] == json!(true);
+    let draft_schema = if use_model_map { 2 } else { 1 };
+    let inputs = json!({"schema_version":1,"prompt_contract":1,"draft_schema":draft_schema,"mode":"draft_only","run_id":run,"unit":unit,"token":token,"preparation_hash":p.hash,"unit_input_hash":claimed.input_hash,"group":group,"anchor":{"address":anchor["address"],"fingerprint":crate::calls::authored_fingerprint(anchor)},"prefix":prefix,"snapshot":snapshot_record,"terms":terms,"earlier_context":earlier.0,"place_beside":earlier.3,"contracts":p.contract["contracts"]});
     let input_hash = canon::hash_value(&inputs);
     // R280 (#87): a previous attempt's accepted plan whose every call already committed is the
     // group's checked result. Rebound to this claim's token it starts no DeepSeek job: the group
     // finishes from the archive receipts without rebuilding a Card.
     let recovery = recover_group(p, zt, number, &unit, &run, &claimed.input_hash)?;
     let recovered = recovery["status"] == json!("recovered");
-    let (disposition, calls) = if recovered {
+    let (disposition, calls, recovered_frags, recovered_bindings) = if recovered {
         // The accepted plan keeps each call's `src` apart in `source_notes`; the rebound draft puts
         // it back, so `group-finish` rebuilds the very plan it accepted.
         let mut calls = recovery["plan"]["calls"].clone();
@@ -8729,11 +8850,26 @@ fn group_start_with_cache(
         (
             field(&recovery["plan"], "disposition")?.to_string(),
             calls,
+            recovery["plan"].get("model_fragments").cloned(),
+            recovery["plan"].get("note_bindings").cloned(),
         )
     } else {
-        ("cards".to_string(), json!([]))
+        ("cards".to_string(), json!([]), None, None)
     };
-    let draft = json!({"schema_version":1,"unit":unit,"token":token,"input_hash":input_hash,"disposition":disposition,"calls":calls});
+    let mut draft = json!({"schema_version":draft_schema,"unit":unit,"token":token,"input_hash":input_hash,"disposition":disposition,"calls":calls});
+    if let Some(frags) = recovered_frags {
+        draft["model_fragments"] = frags;
+    } else if use_model_map {
+        draft["model_fragments"] = json!([]);
+    }
+    if let Some(binds) = recovered_bindings {
+        draft["note_bindings"] = binds;
+    } else if use_model_map {
+        draft["note_bindings"] = json!([]);
+    }
+    if draft.get("model_fragments").is_some() || draft.get("note_bindings").is_some() {
+        draft["schema_version"] = json!(2);
+    }
     let draft_record = if recovered {
         // The rebound draft keeps the retained calls and carries this attempt's own binding.
         Some(publish(&draft_path, &serde_json::to_string_pretty(&draft)?)?)
@@ -8774,6 +8910,13 @@ fn group_start_with_cache(
         field(anchor, "body")?,
         if by_messages { &source_units[0] } else { &source }
     );
+    let prompt = if use_model_map {
+        format!(
+            "{prompt}\n\n## S1 规范模型预编译契约（model_map）\n\n本轮启用了预编译 `model-map`：请不要在 `calls` 里发出 `create_successor(type=\"model\")` 或 `retype_card(type=\"model\")`；改将本组出现的模型片段记录到 `model_fragments`，并在 `note_bindings` 中记录需要事后回链到规范模型的读书笔记。"
+        )
+    } else {
+        prompt
+    };
     // Bug A (docs/math-digest-redesign-proposal.md): the writer of a mathematics group sees the
     // units the skeleton allocated, links them and writes no Model Card (group-finish refuses one).
     let prompt = if p.contract["variant"] == "math" {
@@ -9730,18 +9873,23 @@ fn setup_calls(p: &Prepared) -> Result<Vec<Value>> {
 }
 
 /// The prerequisites a book unit may hold beyond its frozen ones: the child units a digest group's
-/// completion registered for it (#69/#70: cards-book waits on cards/gNNN, link-check on link/gNNN).
+/// completion registered for it (#69/#70: cards-book waits on cards/gNNN, and the post-Link barrier
+/// `theory/book@1` or `organize/book@1` waits on link/gNNN).
 /// `children` holds (unit id, layer) of every unit a digest unit created.
 fn registration_deps_ok(
     id: &str,
     needs: &std::collections::BTreeSet<(String, String)>,
     actual: &std::collections::BTreeSet<(String, String)>,
     children: &std::collections::BTreeSet<(String, String)>,
+    link_barrier: &str,
 ) -> bool {
-    let child_layer = match id {
-        "cards-book/book@1" => Some("cards"),
-        "link-check/book@1" => Some("link"),
-        _ => None,
+    let link_barrier_id = format!("{link_barrier}/book@1");
+    let child_layer = if id == "cards-book/book@1" {
+        Some("cards")
+    } else if id == link_barrier_id {
+        Some("link")
+    } else {
+        None
     };
     // A frozen need on a book publication (`audit/book@1`) is met by its later revision with the same
     // condition (`audit/book@2`): a republication repoints its dependents (thompson1914calculus).
@@ -9863,9 +10011,15 @@ fn preparation_registration(conn: &Connection, contract: &Value, hash: &str) -> 
         .collect::<Vec<_>>();
     // An aggregate publication keeps only its binding here: its contributing
     // manifest gains immutable revisions, which are verified where they register.
-    // The mathematics theory revision is published after link-check, and Organize
-    // is the tail publication after it, so both name that prerequisite here (R241).
-    for layer in BOOK.iter().copied().filter(|l| enabled(l)) {
+    // Organize is the tail publication after the mathematics theory revision, so
+    // it names that prerequisite here when theory is enabled (R241).
+    let legacy_lc = is_legacy_link_check(contract);
+    for layer in BOOK
+        .iter()
+        .copied()
+        .chain(legacy_lc.then_some("link-check"))
+        .filter(|l| enabled(l))
+    {
         let mut needs = groups
             .iter()
             .map(|id| (id.clone(), "settled".into()))
@@ -9882,7 +10036,7 @@ fn preparation_registration(conn: &Connection, contract: &Value, hash: &str) -> 
                     .iter()
                     .map(|id| (id.clone(), "settled".into()))
                     .collect::<Vec<_>>();
-                if enabled("link-check") {
+                if legacy_lc && enabled("link-check") {
                     needs.push(("link-check/book@1".into(), "settled".into()));
                 }
                 units.insert(format!("{layer}/book@1"), (None, needs));
@@ -9943,7 +10097,14 @@ fn preparation_registration(conn: &Connection, contract: &Value, hash: &str) -> 
             })?
             .collect::<rusqlite::Result<BTreeSet<_>>>()?;
         let frozen: BTreeSet<(String, String)> = needs.iter().cloned().collect();
-        if !registration_deps_ok(id, &frozen, &actual, &digest_children) {
+        let link_barrier = if legacy_lc {
+            "link-check"
+        } else if enabled("theory") {
+            "theory"
+        } else {
+            "organize"
+        };
+        if !registration_deps_ok(id, &frozen, &actual, &digest_children, link_barrier) {
             bail!("preparation registration: changed prerequisites for {id}");
         }
     }
@@ -10354,7 +10515,37 @@ fn verify_done_group(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Resul
     if canon::hash_value(&accepted) != result["plan_hash"] {
         bail!("completed group plan hash changed");
     }
-    let receipt_addresses = verify_archive_receipts(zt, &accepted, &result["receipt_keys"])?;
+    let authorized_bindings = crate::model_map::load_authorized_bindings(&p.out)?;
+    let receipt_addresses = match verify_archive_receipts(zt, &accepted, &result["receipt_keys"]) {
+        Ok(addrs) => addrs,
+        Err(err) => {
+            // S1 authorized binding replay: if a deferred note binding edited one of this group's
+            // cards after completion, `preview_identified` sees the post-binding fingerprint. Allow
+            // fallback to recorded owned addresses ONLY when `authorized_bindings` contains at least
+            // one owned card of this group; the strict per-card fingerprint transition check below
+            // still verifies every single card against `(from_fingerprint -> to_fingerprint)`.
+            let err_msg = format!("{err:#}");
+            let is_fingerprint_drift = (err_msg.contains("fingerprint")
+                || err_msg.contains("conflict")
+                || err_msg.contains("base_fingerprint"))
+                && !err_msg.contains("read_view_changed")
+                && !err_msg.contains("missing retained archive receipt")
+                && !err_msg.contains("incomplete archive receipt")
+                && !err_msg.contains("accepted receipt prefix changed");
+            let owned_set: std::collections::BTreeSet<String> = result["owned"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str().map(str::to_string))
+                .collect();
+            let has_authorized_owned = owned_set.iter().any(|a| authorized_bindings.contains_key(a));
+            if has_authorized_owned && is_fingerprint_drift {
+                owned_set
+            } else {
+                return Err(err);
+            }
+        }
+    };
     if result["disposition"] != "no_cards"
         && receipt_addresses
             != result["owned"]
@@ -10392,9 +10583,13 @@ fn verify_done_group(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Resul
     }
     let read = zt.cards(&cards.keys().cloned().collect::<Vec<_>>(), "text")?;
     for card in &read.cards {
-        if card["workspace"] != "agent"
-            || cards.get(field(card, "address")?) != Some(&crate::calls::authored_fingerprint(card))
-        {
+        let addr = field(card, "address")?;
+        let live_fp = crate::calls::authored_fingerprint(card);
+        let expected_fp = cards.get(addr);
+        let binding_ok = authorized_bindings
+            .get(addr)
+            .is_some_and(|(from_fp, to_fp)| expected_fp == Some(from_fp) && live_fp == *to_fp);
+        if card["workspace"] != "agent" || (expected_fp != Some(&live_fp) && !binding_ok) {
             bail!("completed group output changed: {}", card["address"]);
         }
     }
@@ -10526,6 +10721,18 @@ fn group_finish(
     draft_path: Option<&str>,
     check_only: bool,
 ) -> Result<Option<Value>> {
+    group_finish_with_cache(p, zt, number, token, draft_path, check_only, None)
+}
+
+fn group_finish_with_cache(
+    p: &Prepared,
+    zt: &mut Zt,
+    number: u64,
+    token: i64,
+    draft_path: Option<&str>,
+    check_only: bool,
+    mut cache: Option<&mut batch::FinishBatchCache>,
+) -> Result<Option<Value>> {
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     let unit = format!("digest/g{number:03}@1");
     finish_claim_checked(p, &unit, token)?;
@@ -10551,7 +10758,7 @@ fn group_finish(
         bail!("group draft exceeds 16 MiB encoded input");
     }
     let (draft, draft_record) = json_artifact(&path)?;
-    if draft["schema_version"] != 1
+    if (draft["schema_version"] != 1 && draft["schema_version"] != 2)
         || draft["unit"] != unit
         || draft["token"] != token
         || draft["input_hash"] != job["input_hash"]
@@ -10570,6 +10777,8 @@ fn group_finish(
                 "input_hash",
                 "disposition",
                 "calls",
+                "model_fragments",
+                "note_bindings",
             ]
             .contains(&k.as_str())
         })
@@ -10584,6 +10793,12 @@ fn group_finish(
         .as_array()
         .context("group draft calls must be an array")?
         .clone();
+    let contract_model_map = p.contract["options"]["model_map"].as_bool() == Some(true)
+        || p.contract["model_map"].as_bool() == Some(true);
+    if contract_model_map && draft["schema_version"] != 2 {
+        bail!("group draft must use schema_version 2 when options.model_map is enabled");
+    }
+    let model_map_mode = crate::model_map::validate_group_draft_fragments(&draft, &calls, contract_model_map)?;
     let anchor = field(group, "anchor")?;
     // S06 (#103, D100/D104): a Card this group read in full may be continued only as a Side
     // successor. A Direct successor would extend the earlier line of thought, so the rule the
@@ -10605,14 +10820,22 @@ fn group_finish(
     let mut source_notes = BTreeMap::new();
     // The allocated unit heads of a mathematics book: no note is filed beneath one.
     let math_units: std::collections::HashSet<String> = if p.contract["variant"] == "math" {
-        let allocation = util::read_json(p.out.join("math").join("units.json"))
-            .context("the mathematics allocation math/units.json is not readable")?;
-        allocation["units"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|u| u["address"].as_str().filter(|a| !a.is_empty()).map(str::to_string))
-            .collect()
+        if let Some(cached) = cache.as_deref().and_then(|c| c.math_units.as_ref()) {
+            cached.clone()
+        } else {
+            let allocation = util::read_json(p.out.join("math").join("units.json"))
+                .context("the mathematics allocation math/units.json is not readable")?;
+            let set: std::collections::HashSet<String> = allocation["units"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u["address"].as_str().filter(|a| !a.is_empty()).map(str::to_string))
+                .collect();
+            if let Some(c) = cache.as_deref_mut() {
+                c.math_units = Some(set.clone());
+            }
+            set
+        }
     } else {
         std::collections::HashSet::new()
     };
@@ -10633,6 +10856,13 @@ fn group_finish(
         // every Model Card; the chapter writer writes reading notes and links the units.
         if p.contract["variant"] == "math" {
             if let Some(why) = math_group_violation(tool, &call["arguments"], &math_units) {
+                bail!("group call {i}: {why}");
+            }
+        }
+        // S1 / O1 Option A: in econ model-map mode, group writers emit draft `model_fragments` and
+        // `note_bindings` rather than creating or retyping archive Model Cards.
+        if model_map_mode && p.contract["variant"] != "math" {
+            if let Some(why) = crate::model_map::econ_model_map_violation(tool, &call["arguments"]) {
                 bail!("group call {i}: {why}");
             }
         }
@@ -10709,7 +10939,13 @@ fn group_finish(
             "group coverage requires substantive owned Cards; an empty answer is not a completion"
         );
     }
-    let plan = json!({"schema_version":1,"run_id":run,"unit":unit,"unit_input_hash":claimed.input_hash,"plan_revision":1,"disposition":disposition,"calls":calls,"source_notes":source_notes,"no_cards":no_cards});
+    let mut plan = json!({"schema_version":1,"run_id":run,"unit":unit,"unit_input_hash":claimed.input_hash,"plan_revision":1,"disposition":disposition,"calls":calls,"source_notes":source_notes,"no_cards":no_cards});
+    if let Some(frags) = draft.get("model_fragments") {
+        plan["model_fragments"] = frags.clone();
+    }
+    if let Some(binds) = draft.get("note_bindings") {
+        plan["note_bindings"] = binds.clone();
+    }
     let accepted_path = p.out.join(format!("accepted-g{number:03}.json"));
     if accepted_path.exists() && canon::read_json(&accepted_path.to_string_lossy())? != plan {
         bail!("accepted_plan_changed: group calls differ from the immutable accepted plan");
@@ -10792,7 +11028,22 @@ fn group_finish(
     // draft before any write: a restated proof once published cannot be unpublished by a review
     // (rudin1976principles group 17, Astra round 19).
     let c6: Vec<String> = if p.out.join("math").join("index.json").is_file() {
-        crate::coverage::draft_faults(&p.out, &[number as i64], &path.to_string_lossy(), &draft)?
+        let faults = match cache.as_deref_mut() {
+            Some(c) => crate::coverage::draft_faults_with_cache(
+                &p.out,
+                &[number as i64],
+                &path.to_string_lossy(),
+                &draft,
+                &mut c.coverage,
+            )?,
+            None => crate::coverage::draft_faults(
+                &p.out,
+                &[number as i64],
+                &path.to_string_lossy(),
+                &draft,
+            )?,
+        };
+        faults
             .into_iter()
             .filter(|line| line.split_whitespace().nth(1) == Some("C6"))
             .collect()
@@ -10876,7 +11127,9 @@ fn group_finish(
         book: field(&p.contract, "citation_key")?.to_string(),
         ..Default::default()
     };
-    let self_check = checked_lines(check.run(zt)?)?;
+    let self_check = checked_lines(
+        check.run_with_cache(zt, cache.as_deref_mut().map(|c| &mut c.check))?,
+    )?;
     verify_group_consumers(p, &read.cards, &self_check)?;
     if zt.archive_view()?["archive_revision"].as_u64() != Some(read.archive_revision) {
         bail!("read_view_changed: persisted group check");
@@ -10959,10 +11212,11 @@ fn group_finish(
             )
         })
         .collect::<Vec<_>>();
+    let link_barrier = link_barrier_layer(&p.contract)?;
     let emitted=children.iter().zip(&child_ids).map(|(child,id)|{
         let mut dependencies=vec![json!({"unit":id,"needs":unit,"condition":"success"})];
         if child["layer"]=="link" {dependencies.push(json!({"unit":id,"needs":format!("cards/g{number:03}@1"),"condition":"success"}));}
-        let book=match child["layer"].as_str(){Some("cards")=>Some("cards-book"),Some("link")=>Some("link-check"),_=>None};
+        let book=match child["layer"].as_str(){Some("cards")=>Some("cards-book"),Some("link")=>Some(link_barrier),_=>None};
         if let Some(layer)=book {dependencies.push(json!({"unit":format!("{layer}/book@1"),"needs":id,"condition":"settled"}));}
         json!({"id":id,"input_hash":canon::hash_value(&child["inputs"]),"dependencies":dependencies})
     }).collect::<Vec<_>>();
@@ -10990,7 +11244,29 @@ fn group_finish(
         .iter()
         .map(|r| field(r, "op_key").map(str::to_string))
         .collect::<Result<Vec<_>>>()?;
-    let result = json!({"schema_version":1,"kind":"digest_completion","unit":unit,"token":token,"state":"done","complete":true,"applied":!calls.is_empty(),"reused":false,"input_hash":job["input_hash"],"unit_input_hash":claimed.input_hash,"plan_hash":canon::hash_value(&plan),"draft":draft_record,"disposition":if disposition=="no_cards"{"no_cards"}else if deferrals.is_empty(){"verified"}else{"deferred"},"no_cards":no_cards,"accepted":accepted,"owned":owned,"substantive":substantive,"trees":trees,"self_check":self_check,"deferred":deferrals,"children":child_ids,"emitted":emitted,"card_fingerprints":card_fingerprints,"receipt_keys":receipt_keys,"files":{"owned":owned_record,"source":source_record,"self_check":check_record}});
+    let mut result = json!({"schema_version":1,"kind":"digest_completion","unit":unit,"token":token,"state":"done","complete":true,"applied":!calls.is_empty(),"reused":false,"input_hash":job["input_hash"],"unit_input_hash":claimed.input_hash,"plan_hash":canon::hash_value(&plan),"draft":draft_record,"disposition":if disposition=="no_cards"{"no_cards"}else if deferrals.is_empty(){"verified"}else{"deferred"},"no_cards":no_cards,"accepted":accepted,"owned":owned,"substantive":substantive,"trees":trees,"self_check":self_check,"deferred":deferrals,"children":child_ids,"emitted":emitted,"card_fingerprints":card_fingerprints,"receipt_keys":receipt_keys,"files":{"owned":owned_record,"source":source_record,"self_check":check_record}});
+    if let Some(frags) = draft.get("model_fragments") {
+        result["model_fragments"] = frags.clone();
+    }
+    if let Some(binds) = draft.get("note_bindings").and_then(Value::as_array) {
+        let mut resolved = Vec::with_capacity(binds.len());
+        for b in binds {
+            let mut item = b.clone();
+            if let Some(idx) = b["note_op"].as_u64().map(|v| v as usize)
+                && let Some(r) = receipts.get(idx)
+                && let Some(obj) = item.as_object_mut()
+            {
+                if let Some(addr) = r["result"]["address"].as_str() {
+                    obj.insert("address".to_string(), json!(addr));
+                }
+                if let Some(fp) = r["result"]["after_fingerprint"].as_str() {
+                    obj.insert("before_fingerprint".to_string(), json!(fp));
+                }
+            }
+            resolved.push(item);
+        }
+        result["note_bindings"] = json!(resolved);
+    }
     let result_record = publish(
         &p.out.join(format!("completion-g{number:03}.json")),
         &serde_json::to_string_pretty(&result)?,
@@ -11074,7 +11350,7 @@ fn group_finish(
         }
         let book = match field(child, "layer")? {
             "cards" => Some("cards-book"),
-            "link" => Some("link-check"),
+            "link" => Some(link_barrier),
             _ => None,
         };
         if let Some(layer) = book {
@@ -11111,6 +11387,113 @@ fn group_finish(
     tx.commit()?;
     completion_fault(p, "after_commit")?;
     Ok(Some(result))
+}
+
+/// Inner transactional helper for registering canonical `models/<canon-id>@1` units (S1).
+pub(crate) fn register_canonical_models_in_tx(
+    tx: &Transaction,
+    models: &[Value],
+    map_hash: &str,
+) -> Result<Vec<String>> {
+    let mut registered = Vec::new();
+    for m in models {
+        let cid = m["canonical_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("allocated canonical model lacks `canonical_id`")?;
+        let header = m["address"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("allocated canonical model lacks `address`")?;
+        let inputs = json!({
+            "source": "model-map",
+            "map_hash": map_hash,
+            "canonical_id": cid,
+            "header": header,
+            "level": m["level"],
+            "spans": m["spans"],
+            "groups": m["groups"],
+            "fingerprint": m["fingerprint"],
+        });
+        let id = format!("models/{cid}@1");
+        let existing: Option<String> = tx
+            .query_row("SELECT input_hash FROM units WHERE id=?1", [&id], |r| r.get(0))
+            .optional()?;
+        let wanted_hash = canon::hash_value(&inputs);
+        if let Some(stored) = existing {
+            if stored != wanted_hash {
+                bail!("canonical model unit `{id}` already exists with different input_hash");
+            }
+            registered.push(id);
+            continue;
+        }
+        register(tx, "models", cid, 1, &inputs, None, false)?;
+        event(
+            tx,
+            &id,
+            None,
+            None,
+            "registered",
+            &json!({"layer": "models", "header": header, "canonical_id": cid, "source": "model-map"}),
+        )?;
+        registered.push(id);
+    }
+    // Seal the S1 model-map barrier and models enumeration once all canonical models are registered.
+    seal(tx, "model-map")?;
+    seal(tx, "models")?;
+    reconcile(tx, now_seconds())?;
+    Ok(registered)
+}
+
+/// Read-only precheck run by `model-map allocate -Apply` BEFORE creating any archive head (Astra #6):
+/// verifies the ledger binding and ensures no existing `models/<cid>@1` unit belongs to a different `map_hash`.
+pub(crate) fn precheck_canonical_models(
+    staging: &Path,
+    zt: &mut Zt,
+    plan_items: &[Value],
+    map_hash: &str,
+) -> Result<()> {
+    let p = Prepared::read_mode(&staging.to_string_lossy(), zt, false)?;
+    let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
+    verify_binding(&conn, &p)?;
+    for item in plan_items {
+        let cid = item["canonical_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("planned canonical model lacks `canonical_id`")?;
+        let id = format!("models/{cid}@1");
+        let existing: Option<String> = conn
+            .query_row("SELECT inputs_json FROM units WHERE id=?1", [&id], |r| r.get(0))
+            .optional()?;
+        if let Some(raw) = existing {
+            let stored: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if stored["map_hash"].as_str() != Some(map_hash) {
+                bail!(
+                    "canonical model unit `{id}` already exists for map_hash {:?}, refusing changed map_hash {:?}",
+                    stored["map_hash"].as_str(),
+                    map_hash
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Registers canonical `models/<canon-id>@1` ledger units in one immediate SQLite transaction
+/// after `zt-digest model-map -Step allocate -Apply` creates canonical Model Card heads (S1).
+pub(crate) fn register_canonical_models(
+    staging: &Path,
+    zt: &mut Zt,
+    models: &[Value],
+    map_hash: &str,
+) -> Result<Vec<String>> {
+    let p = Prepared::read_mode(&staging.to_string_lossy(), zt, false)?;
+    let mut conn = writer(&p)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    verify_binding(&tx, &p)?;
+    let registered = register_canonical_models_in_tx(&tx, models, map_hash)?;
+    tx.commit()?;
+    Ok(registered)
 }
 
 pub fn group_finish_cli(argv: &[String]) -> Result<i32> {
@@ -12632,14 +13015,19 @@ fn cards_number(unit: &str) -> Option<u64> {
 /// The offline SELF-CHECK: the existing checker over the exact owned set, through
 /// the same `zt mcp` the completion already holds, with the rules the whole-book
 /// Card cycle applies to that scope.
-fn cards_self_check(owned: &[String], book: &str, zt: &mut Zt) -> Result<Value> {
+fn cards_self_check_with_cache(
+    owned: &[String],
+    book: &str,
+    zt: &mut Zt,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+) -> Result<Value> {
     let check = crate::check::Check {
         cards: owned.join(","),
         book: book.to_string(),
         rules: crate::card::DEFAULT_CARD_RULES.to_string(),
         ..Default::default()
     };
-    let lines = check.run(zt)?;
+    let lines = check.run_with_cache(zt, cache)?;
     let reported = lines
         .last()
         .and_then(|line| line.strip_prefix("faults: "))
@@ -12801,7 +13189,8 @@ fn cards_output_keys(result: &Value) -> Result<std::collections::BTreeSet<String
 
 /// The complete checked outcome of the frozen owned set: the offline SELF-CHECK, its
 /// hard faults and each fault's registered consumer.
-fn cards_result(
+#[allow(clippy::too_many_arguments)]
+fn cards_result_with_cache(
     p: &Prepared,
     zt: &mut Zt,
     number: u64,
@@ -12810,6 +13199,8 @@ fn cards_result(
     inputs: &Value,
     owned: &[String],
     read: &zt_check::mcp::CardRead,
+    read_identity: Option<&Value>,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
 ) -> Result<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     let book = field(&p.contract, "citation_key")?;
@@ -12829,8 +13220,13 @@ fn cards_result(
             bail!("the owned Card `{at}` does not exist");
         }
     }
-    let self_check = cards_self_check(owned, book, zt)?;
-    if zt.cards(&[], "text")?.archive_revision != read.archive_revision {
+    let self_check = cards_self_check_with_cache(owned, book, zt, cache)?;
+    let check_view = zt.archive_view()?;
+    if check_view["archive_revision"].as_u64() != Some(read.archive_revision)
+        || check_view["archive_identity"] != p.contract["archive_identity"]
+        || (!p.contract["archive_identity"].is_null()
+            && read_identity != Some(&p.contract["archive_identity"]))
+    {
         bail!("read_view_changed: Cards SELF-CHECK");
     }
     let mut deferred = Vec::new();
@@ -12883,7 +13279,14 @@ fn cards_result(
 
 /// Repeated completion re-reads the Cards it checked and re-runs their SELF-CHECK; a
 /// changed Card or a lost consumer makes the retained completion stale.
-fn cards_done(p: &Prepared, zt: &mut Zt, number: u64, unit: &str, token: i64) -> Result<Value> {
+fn cards_done_with_cache(
+    p: &Prepared,
+    zt: &mut Zt,
+    number: u64,
+    unit: &str,
+    token: i64,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+) -> Result<Value> {
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let tx = conn.unchecked_transaction()?;
     verify_binding(&tx, p)?;
@@ -12942,8 +13345,8 @@ fn cards_done(p: &Prepared, zt: &mut Zt, number: u64, unit: &str, token: i64) ->
     if json!(owned) != result["owned"] {
         bail!("completed Cards unit owned enumeration changed");
     }
-    let read = zt.cards(&owned, "text")?;
-    let current = cards_result(
+    let (read, read_identity) = zt.cards_with_identity(&owned, "text")?;
+    let current = cards_result_with_cache(
         p,
         zt,
         number,
@@ -12952,6 +13355,8 @@ fn cards_done(p: &Prepared, zt: &mut Zt, number: u64, unit: &str, token: i64) ->
         &inputs,
         &owned,
         &read,
+        read_identity.as_ref(),
+        cache,
     )?;
     if current["card_fingerprints"] != result["card_fingerprints"] {
         bail!("completed Cards unit owned Cards changed; keep the checked result and re-run from a new claim");
@@ -12966,6 +13371,17 @@ fn cards_done(p: &Prepared, zt: &mut Zt, number: u64, unit: &str, token: i64) ->
 }
 
 fn cards_finish(p: &Prepared, zt: &mut Zt, number: u64, token: i64, check_only: bool) -> Result<Value> {
+    cards_finish_with_cache(p, zt, number, token, check_only, None)
+}
+
+fn cards_finish_with_cache(
+    p: &Prepared,
+    zt: &mut Zt,
+    number: u64,
+    token: i64,
+    check_only: bool,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+) -> Result<Value> {
     let unit = cards_unit(number);
     finish_claim_checked(p, &unit, token)?;
     let _guard = unit_guard(p, &unit)?;
@@ -12977,15 +13393,26 @@ fn cards_finish(p: &Prepared, zt: &mut Zt, number: u64, token: i64, check_only: 
     cards_producer(p, &inputs, number)?;
     let owned = frozen_owned(p, &inputs, "Cards unit")?;
     if done {
-        let mut result = cards_done(p, zt, number, &unit, token)?;
+        let mut result = cards_done_with_cache(p, zt, number, &unit, token, cache)?;
         if check_only {
             result["check_only"] = json!(true);
             result["applied"] = json!(false);
         }
         return Ok(result);
     }
-    let read = zt.cards(&owned, "text")?;
-    let result = cards_result(p, zt, number, token, &claimed.input_hash, &inputs, &owned, &read)?;
+    let (read, read_identity) = zt.cards_with_identity(&owned, "text")?;
+    let result = cards_result_with_cache(
+        p,
+        zt,
+        number,
+        token,
+        &claimed.input_hash,
+        &inputs,
+        &owned,
+        &read,
+        read_identity.as_ref(),
+        cache,
+    )?;
     if check_only {
         let mut result = result;
         result["check_only"] = json!(true);
@@ -14329,23 +14756,44 @@ fn validate_pending_reviews(compiler: &Value, header: &str, require_files: bool)
 fn model_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Value, strict_review: bool) -> Result<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     let header = model_header(inputs)?;
-    let base = &inputs["producer"];
-    let producer = field(base, "producer")?;
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT state,input_hash FROM units WHERE id=?1",
-            [producer],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (state, hash) = row.with_context(|| format!("Model unit producer {producer} is not registered"))?;
-    if state != "done" {
-        bail!("Model unit producer {producer} is {state}, not a checked completion");
-    }
-    if base["producer_input_hash"] != json!(hash) {
-        bail!("Model unit producer input hash changed");
-    }
+    let (producer, producer_input_hash): (&str, &str) = if inputs["source"] == json!("model-map") {
+        // S1 canonical models are produced by `zt-digest model-map -Step allocate` after all digest groups finish.
+        let expected_map_hash = field(inputs, "map_hash")?;
+        let alloc_path = p.out.join("model-map").join("allocated.json");
+        let alloc = util::read_json(&alloc_path)
+            .with_context(|| format!("missing canonical allocation record {}", alloc_path.display()))?;
+        if alloc["map_hash"].as_str() != Some(expected_map_hash) {
+            bail!("canonical model `map_hash` no longer matches model-map/allocated.json");
+        }
+        let open_digest: i64 = conn.query_row(
+            "SELECT count(*) FROM units WHERE layer='digest' AND state<>'done'",
+            [],
+            |row| row.get(0),
+        )?;
+        if open_digest > 0 {
+            bail!("canonical Model unit cannot finish while {open_digest} digest group(s) are not done");
+        }
+        ("model-map", expected_map_hash)
+    } else {
+        let base = &inputs["producer"];
+        let producer = field(base, "producer")?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT state,input_hash FROM units WHERE id=?1",
+                [producer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (state, hash) = row.with_context(|| format!("Model unit producer {producer} is not registered"))?;
+        if state != "done" {
+            bail!("Model unit producer {producer} is {state}, not a checked completion");
+        }
+        if base["producer_input_hash"] != json!(hash) {
+            bail!("Model unit producer input hash changed");
+        }
+        (producer, field(base, "producer_input_hash")?)
+    };
     let (_dir, plan_hash, plan, compiler) = model_plan_state(p, header)?;
     if !ps::eq(&s(&plan["model"]), header) {
         bail!("the accepted plan describes `{}`, not `{header}`", s(&plan["model"]));
@@ -14807,7 +15255,7 @@ fn model_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Va
         "source_verified": source_verified,
         "source_review": {"path": review_path.to_string_lossy(), "complete": true, "parts": review["parts"].as_array().map(Vec::len).unwrap_or(0), "outcomes": review["outcomes"], "supplied": supplied},
         "producer": producer,
-        "producer_input_hash": field(base, "producer_input_hash")?,
+        "producer_input_hash": producer_input_hash,
         "plan_parts": plan_parts.len(),
         "parts": part_map,
         "part_order": part_order,
@@ -15068,7 +15516,7 @@ pub fn model_finish_cli(argv: &[String]) -> Result<i32> {
 
 /// Every `X#A` reference the accepted plan makes: a part of another model, or a shared
 /// part taken in from it. The producer of `A` must be registered before dependent fill.
-fn plan_cross_refs(plan: &Value) -> Result<Vec<String>> {
+pub(crate) fn plan_cross_refs(plan: &Value) -> Result<Vec<String>> {
     let mut refs = BTreeSet::new();
     let Some(parts) = plan["parts"].as_array() else {
         return Ok(Vec::new());
@@ -15100,9 +15548,16 @@ fn plan_cross_refs(plan: &Value) -> Result<Vec<String>> {
 /// the batch folder, other than the dependent model itself. The plan file, not a plan hash: the compiler
 /// records the hash only at the fill, after `model-deps` has run (grossman2002integration trial 10: every
 /// model of the first batch showed an empty plan hash, so `3|a`, `4|a` and `7|a` still waited for `2|a`).
-fn planned_in_batch(compiler: &Value, batch: &Path, other: &str, header: &str) -> bool {
+fn planned_in_batch(
+    compiler: &Value,
+    batch: &Path,
+    other: &str,
+    header: &str,
+    blocked_in_batch: &std::collections::HashSet<String>,
+) -> bool {
     let slug: String = other.chars().map(|c| if matches!(c, '/' | '|' | '\\') { '_' } else { c }).collect();
     !ps::eq(other, header)
+        && !blocked_in_batch.contains(&other.to_ascii_lowercase())
         && list(&compiler["order"]).iter().any(|model| ps::eq(&s(model), other))
         && batch.join(slug).join("plan.json").is_file()
 }
@@ -15111,6 +15566,16 @@ fn planned_in_batch(compiler: &Value, batch: &Path, other: &str, header: &str) -
 /// any dependent fill/apply. A producer that is not done makes the dependent wait without
 /// spending an attempt; a completed producer without the named part is a content fault.
 fn model_deps(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Value> {
+    model_deps_excluding(p, zt, unit, token, &std::collections::HashSet::new())
+}
+
+pub(crate) fn model_deps_excluding(
+    p: &Prepared,
+    zt: &mut Zt,
+    unit: &str,
+    token: i64,
+    blocked_in_batch: &std::collections::HashSet<String>,
+) -> Result<Value> {
     let (claimed, _progress, _run, done, _hb) = finish_claim(p, unit, token)?;
     if done {
         bail!("Model unit {unit} is already complete; its dependencies need no registration");
@@ -15132,7 +15597,7 @@ fn model_deps(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Value
         .into_iter()
         .partition(|reference| {
             reference.split_once('#').is_some_and(|(other, _)| {
-                dir.parent().is_some_and(|batch| planned_in_batch(&compiler, batch, other, &header))
+                dir.parent().is_some_and(|batch| planned_in_batch(&compiler, batch, other, &header, blocked_in_batch))
             })
         });
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
@@ -18252,7 +18717,12 @@ fn required_layers(conn: &Connection) -> Result<Vec<&'static str>> {
     if enabled("terms") {
         required.push("terms");
     }
-    required.extend(BOOK.iter().copied().filter(|layer| enabled(layer)));
+    required.extend(
+        BOOK.iter()
+            .copied()
+            .chain(conn_is_legacy_link_check(conn).then_some("link-check"))
+            .filter(|layer| enabled(layer)),
+    );
     if meta(conn, "preparation")?["variant"] == "math" {
         required.extend(MATH_BOOK.iter().copied().filter(|layer| enabled(layer)));
     }
@@ -19993,10 +20463,10 @@ mod tests {
         let set = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<std::collections::BTreeSet<_>>();
         let none = std::collections::BTreeSet::new();
         let frozen = set(&[("prepare/book@1", "success"), ("audit/book@1", "success")]);
-        assert!(registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success"), ("audit/book@2", "success")]), &none));
-        assert!(!registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success"), ("audit/book@2", "settled")]), &none), "the condition stays");
-        assert!(!registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success"), ("organize/book@2", "success")]), &none), "another layer is no revision");
-        assert!(!registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success")]), &none), "a missing need");
+        assert!(registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success"), ("audit/book@2", "success")]), &none, "theory"));
+        assert!(!registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success"), ("audit/book@2", "settled")]), &none, "theory"), "the condition stays");
+        assert!(!registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success"), ("organize/book@2", "success")]), &none, "theory"), "another layer is no revision");
+        assert!(!registration_deps_ok("math-check/book@1", &frozen, &set(&[("prepare/book@1", "success")]), &none, "theory"), "a missing need");
     }
 
     #[test]
@@ -20349,23 +20819,28 @@ mod tests {
     }
 
     // A group's completion registers its child units and makes the book units wait on them (#69/#70:
-    // cards-book on cards/gNNN, link-check on link/gNNN). The preparation registration check accepts exactly
-    // those child prerequisites on top of the frozen ones; any other change is still a mismatch.    #[test]
+    // cards-book on cards/gNNN, and the post-Link barrier theory/book@1 or organize/book@1 on link/gNNN).
+    // The preparation registration check accepts exactly those child prerequisites on top of the frozen
+    // ones; any other change is still a mismatch.
+    #[test]
     fn the_registration_check_accepts_the_child_prerequisites_of_book_units() {
         use std::collections::BTreeSet;
         let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         let needs: BTreeSet<_> = [pair("digest/g001@1", "settled")].into();
         let children: BTreeSet<_> = [pair("cards/g001@1", "cards"), pair("link/g001@1", "link")].into();
         let with_cards: BTreeSet<_> = [pair("digest/g001@1", "settled"), pair("cards/g001@1", "settled")].into();
-        assert!(registration_deps_ok("cards-book/book@1", &needs, &with_cards, &children));
-        assert!(registration_deps_ok("cards-book/book@1", &needs, &needs, &children));
+        assert!(registration_deps_ok("cards-book/book@1", &needs, &with_cards, &children, "organize"));
+        assert!(registration_deps_ok("cards-book/book@1", &needs, &needs, &children, "organize"));
         let with_link: BTreeSet<_> = [pair("digest/g001@1", "settled"), pair("link/g001@1", "settled")].into();
-        assert!(!registration_deps_ok("cards-book/book@1", &needs, &with_link, &children), "a Link child is not a cards-book prerequisite");
-        assert!(registration_deps_ok("link-check/book@1", &needs, &with_link, &children));
+        assert!(!registration_deps_ok("cards-book/book@1", &needs, &with_link, &children, "organize"), "a Link child is not a cards-book prerequisite");
+        assert!(registration_deps_ok("organize/book@1", &needs, &with_link, &children, "organize"), "organize accepts link children when theory is disabled");
+        assert!(registration_deps_ok("theory/book@1", &needs, &with_link, &children, "theory"), "theory accepts link children when theory is enabled");
+        assert!(!registration_deps_ok("organize/book@1", &needs, &with_link, &children, "theory"), "organize rejects link children when theory is the barrier");
+        assert!(!registration_deps_ok("link-check/book@1", &needs, &with_link, &children, "organize"), "link-check is removed");
         let missing: BTreeSet<_> = [pair("cards/g001@1", "settled")].into();
-        assert!(!registration_deps_ok("cards-book/book@1", &needs, &missing, &children), "a frozen prerequisite may not disappear");
+        assert!(!registration_deps_ok("cards-book/book@1", &needs, &missing, &children, "organize"), "a frozen prerequisite may not disappear");
         let foreign: BTreeSet<_> = [pair("digest/g001@1", "settled"), pair("audit/book@1", "settled")].into();
-        assert!(!registration_deps_ok("organize/book@1", &needs, &foreign, &children));
+        assert!(!registration_deps_ok("organize/book@1", &needs, &foreign, &children, "organize"));
     }
 
     // A brief gate lists the coverage faults of its own layer; `complete` keeps its run-wide meaning (the
@@ -20524,10 +20999,14 @@ mod tests {
             std::fs::write(batch.join(model).join("plan.json"), "{}").unwrap();
         }
         let compiler = json!({"order":["K/2|a","K/3|a"],"models":{"K/2|a":{"status":"brief"},"K/3|a":{"status":"brief"},"K/4|a":{"status":"deferred"}}});
-        assert!(planned_in_batch(&compiler, &batch, "K/2|a", "K/3|a"));
-        assert!(!planned_in_batch(&compiler, &batch, "K/3|a", "K/3|a"));
-        assert!(!planned_in_batch(&compiler, &batch, "K/4|a", "K/3|a"));
-        assert!(!planned_in_batch(&compiler, &batch, "K/7|a", "K/3|a"));
+        let empty = std::collections::HashSet::new();
+        assert!(planned_in_batch(&compiler, &batch, "K/2|a", "K/3|a", &empty));
+        assert!(!planned_in_batch(&compiler, &batch, "K/3|a", "K/3|a", &empty));
+        assert!(!planned_in_batch(&compiler, &batch, "K/4|a", "K/3|a", &empty));
+        assert!(!planned_in_batch(&compiler, &batch, "K/7|a", "K/3|a", &empty));
+        let mut blocked = std::collections::HashSet::new();
+        blocked.insert("k/2|a".to_string());
+        assert!(!planned_in_batch(&compiler, &batch, "K/2|a", "K/3|a", &blocked));
         std::fs::remove_dir_all(&batch).unwrap();
     }
 
@@ -20820,6 +21299,28 @@ mod tests {
         let gaps = gaps_of(&[figures(2, "shown"), figures(3, "unmatched")], &[], &placeholders);
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0]["unit"], json!("figures/book@3"));
+    }
+
+    #[test]
+    fn owned_elsewhere_skeleton_and_open_bridge_leave_no_content_gap() {
+        let skel = json!({
+            "id": "skeleton/book@3", "layer": "skeleton", "logical_key": "book", "revision": 3, "state": "done",
+            "fault": Value::Null, "progress": {},
+            "result": {"coverage": [
+                {"ref": "K/1", "outcome": "indexed", "reason": ""},
+                {"ref": "K/2", "outcome": "owned_elsewhere", "reason": "every write passage of this group belongs to model units"}
+            ]}
+        });
+        let bridge = json!({
+            "id": "bridge/book@2", "layer": "bridge", "logical_key": "book", "revision": 2, "state": "done",
+            "fault": Value::Null, "progress": {},
+            "result": {"coverage": [{"ref": "b002", "outcome": "open", "reason": ""}]}
+        });
+        let placeholders = json!({"status": "verified", "count": 0, "models": []});
+        let gaps = gaps_of(&[skel, bridge], &[], &placeholders);
+        assert_eq!(gaps.len(), 1, "owned_elsewhere skeleton entry is not a gap: {gaps:?}");
+        assert_eq!(gaps[0]["layer"], json!("bridge"));
+        assert_eq!(gaps[0]["code"], json!("open"));
     }
 
     #[test]
@@ -21847,9 +22348,10 @@ mod term_link_ledger_tests {
             assert!(!enabled.contains(&json!(layer)), "{layer} stays out");
             assert!(excluded.contains(&json!(layer)), "{layer} is declared excluded");
         }
-        for layer in ["digest", "cards", "cards-book", "link", "link-check", "organize", "figures", "bridge", "audit"] {
+        for layer in ["digest", "cards", "cards-book", "link", "organize", "figures", "bridge", "audit"] {
             assert!(enabled.contains(&json!(layer)), "{layer} stays in");
         }
+        assert!(!enabled.contains(&json!("link-check")), "link-check is removed from new targets");
         // A false switch agrees with the variant; a true one is refused, never ignored.
         assert!(run_options("history", false, Some(&json!({"models": false}))).is_ok());
         for name in ["models", "events", "findings", "theory"] {
@@ -21893,6 +22395,209 @@ mod term_link_ledger_tests {
         assert!(run_options("econ", false, Some(&json!({"termCards": false, "termLink": false})))
             .unwrap()["termLink"]
             == json!(false));
+    }
+
+    #[test]
+    fn link_check_is_removed_from_new_targets_and_wired_directly_to_barriers_and_term_link() {
+        for variant in ["econ", "history", "math"] {
+            let current = json!({
+                "variant": variant,
+                "citation_key": "K",
+                "groups": [],
+                "contracts": {"base_version": "5.13.0", "artifact_schema": 1},
+                "options": {},
+            });
+            let enabled = target(&current).unwrap()["enabled"].as_array().unwrap().clone();
+            assert!(!enabled.contains(&json!("link-check")), "{variant} 5.13.0 omits link-check");
+
+            let legacy = json!({
+                "variant": variant,
+                "citation_key": "K",
+                "groups": [],
+                "contracts": {"base_version": "5.12.12", "artifact_schema": 1},
+                "options": {},
+            });
+            let legacy_enabled = target(&legacy).unwrap()["enabled"].as_array().unwrap().clone();
+            let link_pos = legacy_enabled.iter().position(|v| v == "link").unwrap();
+            assert_eq!(
+                legacy_enabled.get(link_pos + 1),
+                Some(&json!("link-check")),
+                "{variant} 5.12.12 keeps link-check right after link for read-only status"
+            );
+        }
+
+        assert!(!COMMON.contains(&"link-check"));
+        assert!(!BOOK.contains(&"link-check"));
+        assert!(!PUBLICATION.contains(&"link-check"));
+        assert!(!EXPLANATION_CONSUMERS.contains(&"link-check"));
+        assert!(!TERM_LINK_PUBLICATIONS.contains(&"link-check"));
+        assert!(TERM_LINK_WRITERS.contains(&"link"));
+        assert!(publication_artifacts("link-check").is_none());
+        assert!(publication_sources("link-check").is_none());
+        assert_eq!(publication_sources("theory"), Some(&["digest", "models", "link", "explain"][..]));
+        assert_eq!(publication_sources("organize"), Some(&["digest", "models", "link", "notes", "explain"][..]));
+        for layer in ["audit", "skeleton", "figures", "bridge", "hubs"] {
+            let sources = publication_sources(layer).unwrap();
+            assert!(!sources.contains(&"link"), "{layer} must not depend on link");
+        }
+    }
+
+    #[test]
+    fn link_barrier_and_preparation_registration_and_legacy_status_work_without_link_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_contract = |variant: &str, base_version: &str, extra_opts: Value| {
+            let run_opts = run_options(
+                variant,
+                false,
+                if extra_opts.is_null() { None } else { Some(&extra_opts) },
+            )
+            .unwrap();
+            json!({
+                "schema_version": 1,
+                "variant": variant,
+                "citation_key": "K",
+                "contracts": {"base_version": base_version, "artifact_schema": 1},
+                "groups": [{"n": 1, "sections": ["1"]}],
+                "options": {"no_figures": false, "run_options": run_opts},
+                "source": {"path": "s"},
+            })
+        };
+
+        let cases = [
+            ("econ", Value::Null, "organize"),
+            ("history", Value::Null, "organize"),
+            ("math", json!({"theory": true}), "theory"),
+            ("math", json!({"theory": false}), "organize"),
+        ];
+        for (idx, (variant, opts, expected_barrier)) in cases.iter().enumerate() {
+            let contract = make_contract(variant, "5.13.0", opts.clone());
+            assert_eq!(link_barrier_layer(&contract).unwrap(), *expected_barrier, "{variant}");
+            let out = dir.path().join(format!("case-{idx}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let hash = canon::hash_value(&contract);
+            let p = Prepared {
+                out: std::fs::canonicalize(&out).unwrap(),
+                contract: contract.clone(),
+                hash: hash.clone(),
+            };
+            let _ = init(&p).unwrap();
+            let conn = connect(&p.out.join("ledger.sqlite3"), false).unwrap();
+            // No link-check unit exists in any 5.13.0 ledger.
+            let lc_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM units WHERE layer='link-check'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(lc_count, 0, "{variant} registers zero link-check units");
+            // preparation_registration passes cleanly with no link-check.
+            preparation_registration(&conn, &contract, &hash).unwrap();
+            // Simulate digest/g001@1 emitting link/g001@1 wired to expected_barrier/book@1.
+            let mut wconn = connect(&p.out.join("ledger.sqlite3"), true).unwrap();
+            let tx = wconn.transaction().unwrap();
+            let link_id = register(
+                &tx,
+                "link",
+                "g001",
+                1,
+                &json!({"group": 1}),
+                Some("digest/g001@1"),
+                false,
+            )
+            .unwrap();
+            dependency(&tx, &link_id, "digest/g001@1", "success").unwrap();
+            dependency(&tx, &format!("{expected_barrier}/book@1"), &link_id, "settled").unwrap();
+            tx.commit().unwrap();
+            // preparation_registration accepts the link child on the active barrier.
+            preparation_registration(&wconn, &contract, &hash).unwrap();
+            // And register_term_link waits on link/g001@1 (via TERM_LINK_WRITERS), never link-check.
+            let tx2 = wconn.transaction().unwrap();
+            let tc_id = register(&tx2, "termcards", "book", 1, &json!({}), None, false).unwrap();
+            let _ = tc_id;
+            let plan = json!({
+                "schema_version": 2,
+                "kind": "term_link_plan",
+                "plan_hash": "0".repeat(64),
+                "book": {"citation_key": "K"},
+                "list": {"address": "K/0|a"},
+                "options": {"occurrences": "first"},
+            });
+            let _ = register_term_link(&tx2, &plan, &TermLinkPass::book()).unwrap();
+            let tl_needs: Vec<(String, String)> = tx2
+                .prepare("SELECT needs_id, condition FROM deps WHERE unit_id='termlink/book@1'")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                tl_needs.contains(&("link/g001@1".to_string(), "success".to_string())),
+                "{variant} term-link waits on link/g001@1 with condition=success"
+            );
+            assert!(
+                !tl_needs.iter().any(|(n, _)| n.starts_with("link-check/")),
+                "{variant} term-link never waits on link-check"
+            );
+            tx2.commit().unwrap();
+        }
+
+        // Read-only `ledger status` compatibility (L4) on a historical 5.12.12 SQLite ledger.
+        let legacy_out = dir.path().join("legacy-5-12");
+        std::fs::create_dir_all(&legacy_out).unwrap();
+        let legacy_out = std::fs::canonicalize(&legacy_out).unwrap();
+        let legacy_contract = make_contract("econ", "5.12.12", Value::Null);
+        let legacy_hash = canon::hash_value(&legacy_contract);
+        let legacy_target = target(&legacy_contract).unwrap();
+        assert!(legacy_target["enabled"].as_array().unwrap().contains(&json!("link-check")));
+        let conn = connect(&legacy_out.join("ledger.sqlite3"), true).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        for (key, value) in [
+            ("schema_version", json!(1)),
+            ("run_id", json!("legacy-run")),
+            ("invocation", json!(1)),
+            ("resume_count", json!(0)),
+            ("created_at", json!("2026-11-01T00:00:00Z")),
+            ("preparation", legacy_contract.clone()),
+            ("preparation_hash", json!(legacy_hash)),
+            ("target", legacy_target.clone()),
+            ("archive_identity", json!({"archive_id": "test"})),
+        ] {
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2)",
+                params![key, canon::canonical_json(&value)],
+            )
+            .unwrap();
+        }
+        for layer in legacy_target["enabled"].as_array().unwrap() {
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2)",
+                params![
+                    format!("barrier/{}", layer.as_str().unwrap()),
+                    canon::canonical_json(&json!({"sealed": true}))
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        // Verify read-only publication manifest for legacy 5.12.12 keeps link-check and excludes link from organize.
+        let legacy_conn = connect(&legacy_out.join("ledger.sqlite3"), false).unwrap();
+        assert!(conn_is_legacy_link_check(&legacy_conn));
+        assert_eq!(
+            publication_sources_for(true, "link-check"),
+            Some(&["digest", "models", "link", "explain"][..])
+        );
+        assert_eq!(
+            publication_sources_for(true, "organize"),
+            Some(&["digest", "models", "notes", "explain"][..])
+        );
+        assert_eq!(
+            publication_sources_for(true, "theory"),
+            Some(&["digest", "models", "explain"][..])
+        );
+        assert!(required_layers(&legacy_conn).unwrap().contains(&"link-check"));
+        drop(legacy_conn);
+
+        let read = status(&legacy_out, "", None).unwrap();
+        assert_eq!(read["run_id"], json!("legacy-run"));
+        assert_eq!(read["variant"], json!("econ"));
     }
 }
 
@@ -22708,5 +23413,92 @@ mod p1_p2_acceleration_tests {
         ok_bytes.extend_from_slice(br#"[{"address":"K/1|a|a|1","verdict":"ok"},{"address":"K/1|a|a|2","verdict":"ok"}]"#);
         std::fs::write(&rev, ok_bytes).unwrap();
         assert!(validate_pending_reviews(&compiler, "K/1|a", true).is_ok());
+    }
+
+    #[test]
+    fn register_canonical_models_in_tx_registers_ready_units_idempotently_and_rejects_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ledger.sqlite3");
+        let mut conn = connect(&db, true).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            put_meta(&tx, "schema_version", &json!(1)).unwrap();
+            put_meta(&tx, "invocation", &json!(1)).unwrap();
+            put_meta(&tx, "target", &json!({"enabled": ["digest", "models"], "excluded": []})).unwrap();
+            put_meta(&tx, "barrier/digest", &json!({"sealed": true})).unwrap();
+            put_meta(&tx, "barrier/models", &json!({"sealed": false})).unwrap();
+            tx.commit().unwrap();
+        }
+        let models = vec![json!({
+            "canonical_id": "core-theory",
+            "address": "K/2|a",
+            "level": "formal",
+            "spans": ["sections/s02.md:1-50"],
+            "groups": [2],
+            "fingerprint": "fp-1"
+        })];
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let ids = register_canonical_models_in_tx(&tx, &models, "maphash-1").unwrap();
+            tx.commit().unwrap();
+            assert_eq!(ids, vec!["models/core-theory@1"]);
+        }
+        let state: String = conn
+            .query_row("SELECT state FROM units WHERE id='models/core-theory@1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "ready", "canonical model unit must be ready for Step 3c claim, never pre-done");
+
+        // Re-running with identical inputs is idempotent
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let ids = register_canonical_models_in_tx(&tx, &models, "maphash-1").unwrap();
+            tx.commit().unwrap();
+            assert_eq!(ids, vec!["models/core-theory@1"]);
+        }
+
+        // Re-running with drifted map_hash fails cleanly
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let err = register_canonical_models_in_tx(&tx, &models, "maphash-CHANGED").unwrap_err();
+            assert!(err.to_string().contains("different input_hash"), "{err}");
+        }
+    }
+
+    #[test]
+    fn math_register_in_tx_links_boundary_and_proof_to_existing_models_when_with_builds_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ledger.sqlite3");
+        let mut conn = connect(&db, true).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            put_meta(&tx, "schema_version", &json!(1)).unwrap();
+            put_meta(&tx, "invocation", &json!(1)).unwrap();
+            register(&tx, "math-skeleton", "book", 1, &json!({}), None, false).unwrap();
+            tx.execute("UPDATE units SET state='done' WHERE id='math-skeleton/book@1'", []).unwrap();
+            put_meta(&tx, "barrier/boundary", &json!({"sealed": false})).unwrap();
+            put_meta(&tx, "barrier/proof", &json!({"sealed": false})).unwrap();
+            let builds = vec![(
+                "models/g001-u0001@1".to_string(),
+                json!({"header": "K/1|a", "id": "定理 1"}),
+            )];
+            math_register_in_tx(&tx, &builds, &[], &[], false, true).unwrap();
+            tx.commit().unwrap();
+        }
+        {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let bplan = vec![("boundary", json!([{"unit": "K/1|a", "need": ["example"]}]))];
+            math_register_in_tx(&tx, &[], &bplan, &["boundary"], false, true).unwrap();
+            tx.commit().unwrap();
+        }
+        let dep_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deps WHERE unit_id='boundary/K/1|a@1' AND needs_id='models/g001-u0001@1' AND condition='success'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dep_count, 1, "boundary unit must depend on existing models build even when with_builds=false");
     }
 }

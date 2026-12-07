@@ -15,13 +15,180 @@ use super::read_calls;
 use crate::args::Args;
 use crate::util;
 use crate::zt::Zt;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static GROUP_OF_ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^/]+/(\d+)(\||$)").unwrap());
 static SOURCE_SECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"§\s*([0-9]+(?:\.[0-9]+)*)").unwrap());
+static OWNED_G_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)^owned-g").unwrap());
+
+/// Batch-scoped cache for `step_brief` / `context::build_with_cache`: lazily caches disk staging
+/// files on the first fresh brief and caches archive-wide `get_tree(key)`, `anchor_card`, and
+/// `list_trees({}) + export_titles({})` projections across steady `(archive_identity, archive_revision)`.
+#[derive(Default)]
+pub(crate) struct BriefBatchCache {
+    staging: String,
+    manifest: Option<Option<Value>>,
+    math_loaded: bool,
+    math_units_by_address: HashMap<String, String>,
+    math_objects_by_id: HashMap<String, Value>,
+    math_examples_by_unit: HashMap<String, Vec<Value>>,
+    owned_groups: Option<Vec<(String, Vec<String>)>>,
+    raw_bytes: HashMap<String, Option<Vec<u8>>>,
+    archive_revision: Option<u64>,
+    archive_identity: Option<Value>,
+    own_tree_by_key: HashMap<String, Value>,
+    anchor_cards: HashMap<String, Option<Value>>,
+    other_catalogue_trees: Option<Vec<(String, Vec<Value>)>>,
+    catalogue_lines_by_key: HashMap<String, Vec<String>>,
+}
+
+impl BriefBatchCache {
+    fn ensure_staging(&mut self, staging: &str) {
+        if self.staging != staging {
+            self.staging = staging.to_string();
+            self.manifest = None;
+            self.math_loaded = false;
+            self.math_units_by_address.clear();
+            self.math_objects_by_id.clear();
+            self.math_examples_by_unit.clear();
+            self.owned_groups = None;
+            self.raw_bytes.clear();
+        }
+    }
+
+    pub(crate) fn sync_archive_view(&mut self, revision: u64, identity: &Value) {
+        if self.archive_revision != Some(revision) || self.archive_identity.as_ref() != Some(identity) {
+            self.invalidate_archive();
+            self.archive_revision = Some(revision);
+            self.archive_identity = Some(identity.clone());
+        }
+    }
+
+    pub(crate) fn invalidate_archive(&mut self) {
+        self.archive_revision = None;
+        self.archive_identity = None;
+        self.own_tree_by_key.clear();
+        self.anchor_cards.clear();
+        self.other_catalogue_trees = None;
+        self.catalogue_lines_by_key.clear();
+    }
+
+    fn load_raw_bytes(&mut self, staging: &str, rel_path: &str) -> Result<Option<&[u8]>> {
+        self.ensure_staging(staging);
+        if !self.raw_bytes.contains_key(rel_path) {
+            let path = ps::join(staging, rel_path);
+            let loaded = if ps::exists(&path) {
+                Some(std::fs::read(&path)?)
+            } else {
+                None
+            };
+            self.raw_bytes.insert(rel_path.to_string(), loaded);
+        }
+        Ok(self.raw_bytes.get(rel_path).and_then(|o| o.as_deref()))
+    }
+
+    pub(crate) fn read_raw_file(&mut self, staging: &str, rel_path: &str) -> Result<Option<String>> {
+        match self.load_raw_bytes(staging, rel_path)? {
+            Some(bytes) => {
+                let text = std::str::from_utf8(bytes)
+                    .with_context(|| format!("file `{rel_path}` is not valid UTF-8"))?;
+                Ok(Some(text.to_string()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn read_lines(&mut self, staging: &str, rel_path: &str) -> Result<Vec<String>> {
+        match self.load_raw_bytes(staging, rel_path)? {
+            Some(bytes) => {
+                let text = String::from_utf8_lossy(bytes);
+                let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+                Ok(ps::split_lines(text))
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn manifest(&mut self, staging: &str) -> Result<Option<Value>> {
+        self.ensure_staging(staging);
+        if self.manifest.is_none() {
+            let manifest_file = ps::join(staging, "manifest.json");
+            let loaded = if ps::exists(&manifest_file) {
+                Some(util::read_json(&manifest_file)?)
+            } else {
+                None
+            };
+            self.manifest = Some(loaded);
+        }
+        Ok(self.manifest.as_ref().and_then(|m| m.clone()))
+    }
+
+    fn owned_group_of(&mut self, staging: &str, model: &str) -> Result<Option<i64>> {
+        self.ensure_staging(staging);
+        if self.owned_groups.is_none() {
+            let mut groups = Vec::new();
+            for name in ps::child_files(staging, "owned-g", ".txt") {
+                let path = ps::join(staging, &name);
+                let owned: Vec<String> = ps::read_lines(&path)?
+                    .iter()
+                    .map(|l| l.trim().to_string())
+                    .collect();
+                groups.push((name, owned));
+            }
+            self.owned_groups = Some(groups);
+        }
+        for (name, owned) in self.owned_groups.as_deref().unwrap_or(&[]) {
+            if ps::is_in(model, owned) {
+                let stem = &name[..name.len() - 4];
+                return Ok(Some(ps::int(&Value::String(
+                    OWNED_G_PREFIX.replace(stem, "").into_owned(),
+                ))?));
+            }
+        }
+        Ok(None)
+    }
+
+    fn ensure_math_loaded(&mut self, staging: &str) -> Result<()> {
+        self.ensure_staging(staging);
+        if self.math_loaded {
+            return Ok(());
+        }
+        let units_file = ps::join(staging, "math\\units.json");
+        let index_file = ps::join(staging, "math\\index.json");
+        if ps::exists(&units_file) && ps::exists(&index_file) {
+            let units = util::read_json(&units_file)?;
+            for u in pipe(&units["units"]) {
+                let addr = s(&u["address"]).to_ascii_lowercase();
+                let oid = s(&u["object_id"]);
+                if !addr.is_empty() && !oid.is_empty() {
+                    self.math_units_by_address.entry(addr).or_insert(oid);
+                }
+            }
+            let index = util::read_json(&index_file)?;
+            for obj in each(&index["projection"]["objects"]) {
+                let id = s(&obj["id"]);
+                let dest = s(&obj["destination"]);
+                if !id.is_empty() {
+                    self.math_objects_by_id.entry(id.clone()).or_insert_with(|| obj.clone());
+                }
+                if let Some(unit_id) = dest.strip_prefix("unit:")
+                    && unit_id != id
+                {
+                    self.math_examples_by_unit
+                        .entry(unit_id.to_string())
+                        .or_default()
+                        .push(obj.clone());
+                }
+            }
+        }
+        self.math_loaded = true;
+        Ok(())
+    }
+}
 
 /// The group the Model Card's source line names: the first `§x.y` it cites that a group's heading opens
 /// with (`6.1 估计模型的实施`). A reorganized Literature tree renumbers the Cards, so neither the address
@@ -72,27 +239,63 @@ fn same_number(v: &Value, n: i64) -> bool {
 /// its proof steps in the book's order (across sections, an Appendix included), and the examples the
 /// settled projection gives to it, each with numbered lines. Empty for a Card that is no unit.
 pub(crate) fn owned_passages(staging: &str, address: &str) -> Result<Vec<String>> {
-    let units_file = ps::join(staging, "math\\units.json");
-    let index_file = ps::join(staging, "math\\index.json");
-    if !ps::exists(&units_file) || !ps::exists(&index_file) {
-        return Ok(Vec::new());
-    }
-    let units = util::read_json(&units_file)?;
-    let Some(object_id) = pipe(&units["units"]).into_iter().find(|u| ps::eq(&s(&u["address"]), address)).map(|u| s(&u["object_id"])).filter(|o| !o.is_empty()) else {
-        return Ok(Vec::new());
+    owned_passages_with_cache(staging, address, None)
+}
+
+fn owned_passages_with_cache(
+    staging: &str,
+    address: &str,
+    mut cache: Option<&mut BriefBatchCache>,
+) -> Result<Vec<String>> {
+    let (unit, examples) = if let Some(c) = cache.as_deref_mut() {
+        c.ensure_math_loaded(staging)?;
+        let Some(object_id) = c.math_units_by_address.get(&address.to_ascii_lowercase()).cloned() else {
+            return Ok(Vec::new());
+        };
+        let Some(unit) = c.math_objects_by_id.get(&object_id).cloned() else {
+            return Ok(Vec::new());
+        };
+        let examples = c.math_examples_by_unit.get(&object_id).cloned().unwrap_or_default();
+        (unit, examples)
+    } else {
+        let units_file = ps::join(staging, "math\\units.json");
+        let index_file = ps::join(staging, "math\\index.json");
+        if !ps::exists(&units_file) || !ps::exists(&index_file) {
+            return Ok(Vec::new());
+        }
+        let units = util::read_json(&units_file)?;
+        let Some(object_id) = pipe(&units["units"])
+            .into_iter()
+            .find(|u| ps::eq(&s(&u["address"]), address))
+            .map(|u| s(&u["object_id"]))
+            .filter(|o| !o.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let index = util::read_json(&index_file)?;
+        let objects: Vec<Value> = each(&index["projection"]["objects"]).into_iter().cloned().collect();
+        let Some(unit) = objects.iter().find(|o| s(&o["id"]) == object_id).cloned() else {
+            return Ok(Vec::new());
+        };
+        let examples = objects
+            .into_iter()
+            .filter(|o| s(&o["destination"]) == format!("unit:{object_id}") && s(&o["id"]) != object_id)
+            .collect();
+        (unit, examples)
     };
-    let index = util::read_json(&index_file)?;
-    let objects: Vec<Value> = each(&index["projection"]["objects"]).into_iter().cloned().collect();
-    let Some(unit) = objects.iter().find(|o| s(&o["id"]) == object_id) else { return Ok(Vec::new()) };
     let section_no = |file: &str| file.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().unwrap_or(0);
-    let mut cache: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let mut local_lines: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     let mut text_of = |span: &Value| -> Result<Vec<String>> {
         let file = s(&span["section"]);
-        if !cache.contains_key(&file) {
-            let path = ps::join(staging, &format!("sections\\{file}"));
-            cache.insert(file.clone(), if ps::exists(&path) { ps::read_lines(&path)? } else { Vec::new() });
-        }
-        let lines = &cache[&file];
+        let lines: Vec<String> = if let Some(c) = cache.as_deref_mut() {
+            c.read_lines(staging, &format!("sections\\{file}"))?
+        } else {
+            if !local_lines.contains_key(&file) {
+                let path = ps::join(staging, &format!("sections\\{file}"));
+                local_lines.insert(file.clone(), if ps::exists(&path) { ps::read_lines(&path)? } else { Vec::new() });
+            }
+            local_lines[&file].clone()
+        };
         let (a, b) = (span["line"].as_u64().unwrap_or(0) as usize, span["end"].as_u64().unwrap_or(0) as usize);
         // A line shared with another destination shows only this unit's columns (P1a, Astra round 19).
         let (c0, c1) = (span["col"].as_u64().map(|c| c as usize), span["end_col"].as_u64().map(|c| c as usize));
@@ -123,7 +326,7 @@ pub(crate) fn owned_passages(staging: &str, address: &str) -> Result<Vec<String>
             out.push(String::new());
         }
     }
-    for ex in objects.iter().filter(|o| s(&o["destination"]) == format!("unit:{object_id}") && s(&o["id"]) != object_id) {
+    for ex in &examples {
         for span in each(&ex["statement"]) {
             out.push(format!("### 属于本单元的例 {} {}", s(&ex["id"]), locator(span)));
             out.extend(text_of(span)?);
@@ -134,6 +337,16 @@ pub(crate) fn owned_passages(staging: &str, address: &str) -> Result<Vec<String>
 }
 
 pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value> {
+    build_with_cache(zt, staging, model, out, None)
+}
+
+pub(crate) fn build_with_cache(
+    zt: &mut Zt,
+    staging: &str,
+    model: &str,
+    out: &str,
+    mut cache: Option<&mut BriefBatchCache>,
+) -> Result<Value> {
     // Mandatory parameters refuse an empty string, as PowerShell's binder does.
     for (name, value) in [("Staging", staging), ("Model", model), ("Out", out)] {
         if value.is_empty() {
@@ -141,33 +354,70 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
         }
     }
     let key = model.split('/').next().unwrap_or_default().to_string();
-    let answers = read_calls(
-        zt,
-        &[
-            ("get_card", json!({ "at": model })),
-            ("get_model", json!({ "at": model })),
-            // The book's own tree, not search_cards: a search stops at 200 results.
-            ("get_tree", json!({ "tree": key })),
-        ],
-    )?;
-    let card = answers.first().cloned().unwrap_or(Value::Null);
-    let structure = answers.get(1).cloned().unwrap_or(Value::Null);
-    let found = answers.get(2).cloned().unwrap_or(Value::Null);
+    let cached_found = if let Some(c) = cache.as_deref_mut() {
+        c.ensure_staging(staging);
+        c.own_tree_by_key.get(&key).cloned()
+    } else {
+        None
+    };
+    let (card, structure, found) = if let Some(found) = cached_found {
+        let answers = read_calls(
+            zt,
+            &[
+                ("get_card", json!({ "at": model })),
+                ("get_model", json!({ "at": model })),
+            ],
+        )?;
+        (
+            answers.first().cloned().unwrap_or(Value::Null),
+            answers.get(1).cloned().unwrap_or(Value::Null),
+            found,
+        )
+    } else {
+        let answers = read_calls(
+            zt,
+            &[
+                ("get_card", json!({ "at": model })),
+                ("get_model", json!({ "at": model })),
+                // The book's own tree, not search_cards: a search stops at 200 results.
+                ("get_tree", json!({ "tree": key })),
+            ],
+        )?;
+        let found = answers.get(2).cloned().unwrap_or(Value::Null);
+        if let Some(c) = cache.as_deref_mut() {
+            c.own_tree_by_key.insert(key.clone(), found.clone());
+        }
+        (
+            answers.first().cloned().unwrap_or(Value::Null),
+            answers.get(1).cloned().unwrap_or(Value::Null),
+            found,
+        )
+    };
 
     // Which group wrote the Model Card: the one its source line names first (a reorganized tree renumbers the
     // Cards, so an owned log may name an old address), then the owned log, then the address.
-    let manifest_file = ps::join(staging, "manifest.json");
-    let manifest = if ps::exists(&manifest_file) { Some(util::read_json(&manifest_file)?) } else { None };
+    let manifest = if let Some(c) = cache.as_deref_mut() {
+        c.manifest(staging)?
+    } else {
+        let manifest_file = ps::join(staging, "manifest.json");
+        if ps::exists(&manifest_file) { Some(util::read_json(&manifest_file)?) } else { None }
+    };
     let mut group: Option<i64> = manifest
         .as_ref()
         .and_then(|m| group_from_source(&s(&card["body"]), &pipe(&m["groups"]).into_iter().cloned().collect::<Vec<_>>()));
-    for name in ps::child_files(staging, "owned-g", ".txt").into_iter().filter(|_| group.is_none()) {
-        let path = ps::join(staging, &name);
-        let owned: Vec<String> = ps::read_lines(&path)?.iter().map(|l| l.trim().to_string()).collect();
-        if ps::is_in(model, &owned) {
-            let stem = &name[..name.len() - 4];
-            group = Some(ps::int(&Value::String(Regex::new("(?i)^owned-g").unwrap().replace(stem, "").into_owned()))?);
-            break;
+    if group.is_none() {
+        if let Some(c) = cache.as_deref_mut() {
+            group = c.owned_group_of(staging, model)?;
+        } else {
+            for name in ps::child_files(staging, "owned-g", ".txt") {
+                let path = ps::join(staging, &name);
+                let owned: Vec<String> = ps::read_lines(&path)?.iter().map(|l| l.trim().to_string()).collect();
+                if ps::is_in(model, &owned) {
+                    let stem = &name[..name.len() - 4];
+                    group = Some(ps::int(&Value::String(OWNED_G_PREFIX.replace(stem, "").into_owned()))?);
+                    break;
+                }
+            }
         }
     }
     if group.unwrap_or(0) == 0
@@ -177,12 +427,25 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
     }
     let anchor = group.filter(|g| *g != 0).map(|g| format!("{key}/{g}"));
 
-    let entry = match (&manifest, group.filter(|g| *g != 0)) {
-        (Some(m), Some(g)) => pipe(&m["groups"]).into_iter().find(|e| same_number(&e["n"], g)).cloned(),
-        _ => None,
-    };
     let anchor_card = match &anchor {
-        Some(anchor) => read_calls(zt, &[("get_card", json!({ "at": anchor }))]).ok().and_then(|v| v.into_iter().next()),
+        Some(anchor) => {
+            if let Some(c) = cache.as_deref_mut() {
+                if let Some(cached) = c.anchor_cards.get(anchor).cloned() {
+                    cached
+                } else {
+                    match read_calls(zt, &[("get_card", json!({ "at": anchor }))]) {
+                        Ok(v) => {
+                            let loaded = v.into_iter().next();
+                            c.anchor_cards.insert(anchor.clone(), loaded.clone());
+                            loaded
+                        }
+                        Err(_) => None,
+                    }
+                }
+            } else {
+                read_calls(zt, &[("get_card", json!({ "at": anchor }))]).ok().and_then(|v| v.into_iter().next())
+            }
+        }
         None => None,
     };
 
@@ -275,8 +538,37 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
         line("");
     }
 
+    // S1 pre-compile model-map: expose all ordered source spans and spanned groups for canonical models.
+    if let Some((canon_id, spans, groups)) = crate::model_map::allocated_model_info(staging, model) {
+        line(&format!("## 规范模型跨组原文范围（model-map：`{canon_id}`）"));
+        line("");
+        if !groups.is_empty() {
+            let g_list = groups.iter().map(|g| format!("第 {g} 组")).collect::<Vec<_>>().join("、");
+            line(&format!("本规范模型跨越以下分组：{g_list}。"));
+            line("");
+            if let Some(m) = &manifest {
+                for &g_num in &groups {
+                    if let Some(ge) = pipe(&m["groups"]).into_iter().find(|e| same_number(&e["n"], g_num as i64)) {
+                        for name in pipe(&ge["sections"]) {
+                            let path = ps::join(staging, &format!("sections\\{}", s(name)));
+                            line(&format!("- 第 {g_num} 组小节：`{path}`"));
+                        }
+                    }
+                }
+                line("");
+            }
+        }
+        for sp in &spans {
+            line(&format!("- 原文范围：`{sp}`"));
+        }
+        line("");
+    }
+    let entry = match (&manifest, group.filter(|g| *g != 0)) {
+        (Some(m), Some(g)) => pipe(&m["groups"]).into_iter().find(|e| same_number(&e["n"], g)).cloned(),
+        _ => None,
+    };
     // A mathematics unit reads its own passages first (P1a M2.5); its group's sections stay a lookup.
-    let owned = owned_passages(staging, model)?;
+    let owned = owned_passages_with_cache(staging, model, cache.as_deref_mut())?;
     for text in &owned {
         line(text);
     }
@@ -301,13 +593,19 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
         }
         line("");
         for name in pipe(&entry["sections"]) {
-            let path = ps::join(staging, &format!("sections\\{}", s(name)));
+            let rel = format!("sections\\{}", s(name));
+            let path = ps::join(staging, &rel);
             line(&format!("- `{path}`"));
-            if ps::exists(&path) {
-                for (n, text) in ps::read_lines(&path)?.iter().enumerate() {
-                    if HEADING.is_match(text) {
-                        line(&format!("  - {}: {}", n + 1, text.trim()));
-                    }
+            let lines = if let Some(c) = cache.as_deref_mut() {
+                c.read_lines(staging, &rel)?
+            } else if ps::exists(&path) {
+                ps::read_lines(&path)?
+            } else {
+                Vec::new()
+            };
+            for (n, text) in lines.iter().enumerate() {
+                if HEADING.is_match(text) {
+                    line(&format!("  - {}: {}", n + 1, text.trim()));
                 }
             }
         }
@@ -381,27 +679,42 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
     }
     // The building blocks of other books' models (#212, owner decision 4): a plan imports one with a
     // take (its address; `"block": true` for a 整块 block) instead of restating it.
-    // Each other tree that holds a model, read whole (a type listing of search_cards stops at 200 rows).
-    let trees = read_calls(zt, &[("list_trees", json!({}))])
-        .ok()
-        .and_then(|v| v.into_iter().next())
-        .map(|found| pipe(&found["trees"]).into_iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let calls = trees
-        .iter()
-        .filter(|t| ps::int(&t["models"]).unwrap_or(0) > 0 && !ps::eq(&s(&t["tree"]), &key))
-        .map(|t| ("get_tree", json!({ "tree": s(&t["tree"]) })))
-        .collect::<Vec<_>>();
-    let rows = if calls.is_empty() {
-        Vec::new()
+    // Read once per steady archive_revision via 1 x list_trees({}) + 1 x export_titles({}) so
+    // Connection (`~n`) trees stay excluded and Topic+Lit `models > 0` roots preserve exact
+    // address_order without 70+ get_tree calls.
+    let catalogue = if let Some(lines) = cache
+        .as_deref()
+        .and_then(|c| c.catalogue_lines_by_key.get(&key.to_ascii_lowercase()).cloned())
+    {
+        lines
     } else {
-        read_calls(zt, &calls)
-            .unwrap_or_default()
+        let mut owned_trees: Option<Vec<(String, Vec<Value>)>> = None;
+        let trees_ref: &[(String, Vec<Value>)] = if let Some(c) = cache.as_deref()
+            && let Some(trees) = c.other_catalogue_trees.as_ref()
+        {
+            trees.as_slice()
+        } else {
+            let expected_rev = cache.as_deref().and_then(|c| c.archive_revision);
+            let trees = fetch_other_catalogue_trees(zt, expected_rev)?;
+            if let Some(c) = cache.as_deref_mut() {
+                c.other_catalogue_trees = Some(trees);
+                c.other_catalogue_trees.as_deref().unwrap()
+            } else {
+                owned_trees.insert(trees).as_slice()
+            }
+        };
+        let rows: Vec<Value> = trees_ref
             .iter()
-            .flat_map(|found| pipe(&found["cards"]).into_iter().cloned().collect::<Vec<_>>())
-            .collect::<Vec<_>>()
+            .filter(|(tree, _)| !ps::eq(tree, &key))
+            .flat_map(|(_, cards)| cards.iter().cloned())
+            .collect();
+        let lines = block_catalogue(&rows, &key, 40);
+        if let Some(c) = cache.as_deref_mut() {
+            c.catalogue_lines_by_key
+                .insert(key.to_ascii_lowercase(), lines.clone());
+        }
+        lines
     };
-    let catalogue = block_catalogue(&rows, &key, 40);
     if !catalogue.is_empty() {
         line("## 其他书的构件（可引入：plan 的 take 写它的地址，整块的加 \"block\": true；不要写复本）");
         line("");
@@ -412,10 +725,24 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
     }
 
     util::write_text(out, &md)?;
-    let sections = match &entry {
-        Some(e) => pipe(&e["sections"]).into_iter().cloned().collect::<Vec<_>>(),
+    let mut sections: Vec<Value> = match &entry {
+        Some(e) => pipe(&e["sections"]).into_iter().cloned().collect(),
         None => Vec::new(),
     };
+    // S1 cross-group canonical models: include all spanned groups' sections in machine-readable
+    // `sections` (anchor group first, then remaining spanned groups) so empirical table extraction
+    // searches the model's own spanned groups before unrelated book groups (Astra #8).
+    if let (Some(m), Some((_, _, spanned_groups))) = (&manifest, crate::model_map::allocated_model_info(staging, model)) {
+        for g_num in spanned_groups {
+            if let Some(ge) = pipe(&m["groups"]).into_iter().find(|e| same_number(&e["n"], g_num as i64)) {
+                for name in pipe(&ge["sections"]) {
+                    if !sections.contains(name) {
+                        sections.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
     Ok(json!({
         "model": model,
         "group": group,
@@ -424,6 +751,42 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
         "parts": pipe(&structure["parts"]).len(),
         "context": out,
     }))
+}
+
+fn fetch_other_catalogue_trees(zt: &mut Zt, expected_revision: Option<u64>) -> Result<Vec<(String, Vec<Value>)>> {
+    let answers = read_calls(zt, &[("list_trees", json!({})), ("export_titles", json!({}))])?;
+    let trees_reply = answers.first().context("list_trees returned no answer")?;
+    let titles_reply = answers.get(1).context("export_titles returned no answer")?;
+    let titles = titles_reply["titles"]
+        .as_array()
+        .context("incomplete block_catalogue title export")?;
+    if titles_reply["complete"] != true || titles_reply["count"].as_u64() != Some(titles.len() as u64) {
+        bail!("incomplete block_catalogue title export");
+    }
+    if let Some(expected) = expected_revision
+        && titles_reply["archive_revision"].as_u64() != Some(expected)
+    {
+        bail!("read_view_changed: block_catalogue archive revision changed");
+    }
+    let mut by_tree: HashMap<String, Vec<Value>> = HashMap::new();
+    for row in titles {
+        let tree = s(&row["tree"]);
+        if !tree.is_empty() {
+            by_tree.entry(tree).or_default().push(row.clone());
+        }
+    }
+    let tree_list = trees_reply["trees"]
+        .as_array()
+        .context("incomplete list_trees response: missing trees array")?;
+    let mut out = Vec::new();
+    for t in tree_list {
+        if ps::int(&t["models"]).unwrap_or(0) > 0 {
+            let tree = s(&t["tree"]);
+            let cards = by_tree.remove(&tree).unwrap_or_default();
+            out.push((tree, cards));
+        }
+    }
+    Ok(out)
 }
 
 /// The building blocks other books' models offer (#212): for each Model Card outside the book `key`,

@@ -1564,13 +1564,15 @@ fn read_existing(path: &str, kind: &str) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
-/// The notation-table cards of one tree: titles starting `符号表`, except a named Term Card that
-/// happens to define the word 符号表.
+/// The book-level notation-table cards of one tree: titles starting `符号表`, excluding named Term
+/// Cards and Model parts (a Level 2 formal model's `<head>|a|a` `符号表与读法` part is read per
+/// model in `read_settings`).
 fn notation_candidates(cards: &[Value]) -> Vec<&Value> {
     cards
         .iter()
         .filter(|card| {
             NOTATION_TITLE.is_match(&pstr(card, "title"))
+                && pstr(card, "type") != "model"
                 && !(pstr(card, "type") == "term" && card["term"].is_string())
         })
         .collect()
@@ -1644,7 +1646,11 @@ fn read_settings(
 ) -> Result<Vec<SettingSymbols>> {
     let addresses: Vec<String> = cards
         .iter()
-        .filter(|card| pstr(card, "type") == "model" && is_setting_facet(&pstr(card, "facet")))
+        .filter(|card| {
+            let facet = pstr(card, "facet");
+            pstr(card, "type") == "model"
+                && (is_setting_facet(&facet) || facet.contains("符号表"))
+        })
         .map(|card| pstr(card, "address"))
         .collect();
     if addresses.len() > MAX_SETTING_CARDS {
@@ -4847,6 +4853,8 @@ mod tests {
         let cards = vec![
             card("K/1|a", "idea", None, "符号表：《书》的 3 个符号"),
             card("K/2|a", "term", Some("符号表"), "符号表"),
+            card("K/3|b|a|a", "model", None, "符号表与读法"),
+            card("K/4|b|a|a", "model", None, "符号表与读法"),
             card("K/1|b", "idea", None, "术语表：《书》的 2 个术语"),
         ];
         let found = notation_candidates(&cards);

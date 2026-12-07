@@ -106,6 +106,13 @@ switch -Regex ($flat) {
     }
     '^term-cards -Step review-plan' {
         $answers = Join-Path $env:TS_OUT 'term-cards\review\answers'
+        if ($env:TS_REBIND -eq 'four_digit') {
+            Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $true; jobs = @(
+                        @{ id = 't1000-r100-review'; row = 100; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r100-cccc0000-dddd0000.json'); writes = $answers },
+                        @{ id = 't1000-r999-review'; row = 999; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r999-cccc0000-dddd0000.json'); writes = $answers },
+                        @{ id = 't1000-r1000-review'; row = 1000; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r1000-cccc0000-dddd0000.json'); writes = $answers }); counts = @{ rows = 3; needs_review = 3 } })
+            exit 0
+        }
         $stem = if ($env:TS_REBIND) { 't001-r001-cccc0000-dddd0000' } else { 't001-r001-aaaa0000-bbbb0000' }
         Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $true; jobs = @(
                     @{ id = 't001-r001-review'; row = 1; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers "$stem.json"); writes = $answers },
@@ -300,6 +307,33 @@ Remove-Item -LiteralPath $newAnswer
 $null = Step (@('-Step', 'finish') + $common)
 $env:TS_REBIND = ''
 Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: a verdict from before this review round is never carried over'
+
+# 2c. B3: 4-digit Term row numbers (r1000+, e.g. mascolell1995microeconomic 1,266 terms) bind cleanly with job-prefixed `-self.json` filenames and two-way r100/r1000 isolation.
+$r999Self = Join-Path $answersDir 't1000-r999-self.json'
+$r999New = Join-Path $answersDir 't1000-r999-cccc0000-dddd0000.json'
+$r100Self = Join-Path $answersDir 't1000-r100-self.json'
+$r100New = Join-Path $answersDir 't1000-r100-cccc0000-dddd0000.json'
+$r1000Self = Join-Path $answersDir 't1000-r1000-self.json'
+$r1000New = Join-Path $answersDir 't1000-r1000-cccc0000-dddd0000.json'
+Set-Content -LiteralPath $r999Self -Value '{"ok":true,"row":999}' -Encoding utf8
+Set-Content -LiteralPath $r100Self -Value '{"ok":true,"row":100}' -Encoding utf8
+Set-Content -LiteralPath $r1000Self -Value '{"ok":true,"row":1000}' -Encoding utf8
+(Get-Item $reviewsFile).LastWriteTime = (Get-Date).AddMinutes(-10)
+(Get-Item $r999Self).LastWriteTime = (Get-Date).AddMinutes(-5)
+(Get-Item $r100Self).LastWriteTime = (Get-Date).AddMinutes(-4)
+(Get-Item $r1000Self).LastWriteTime = (Get-Date).AddMinutes(-20)
+$env:TS_REBIND = 'four_digit'
+$null = Step (@('-Step', 'finish') + $common)
+Assert ((Test-Path -LiteralPath $r999New) -and ((Get-Content -Raw $r999New | ConvertFrom-Json).row -eq 999)) 'finish B3: 3-digit t1000-r999-self.json binds to t1000-r999 target'
+Assert ((Test-Path -LiteralPath $r100New) -and ((Get-Content -Raw $r100New | ConvertFrom-Json).row -eq 100)) 'finish B3: 3-digit t1000-r100-self.json binds to t1000-r100 target'
+Assert (-not (Test-Path -LiteralPath $r1000New)) 'finish B3: stale t1000-r1000-self.json before drive\jobs.json is not carried over and neighboring r100/r999 do not bleed into r1000'
+Remove-Item -LiteralPath $r100Self, $r100New -ErrorAction SilentlyContinue
+(Get-Item $r1000Self).LastWriteTime = (Get-Date).AddMinutes(-3)
+$null = Step (@('-Step', 'finish') + $common)
+$env:TS_REBIND = ''
+Assert ((Test-Path -LiteralPath $r1000New) -and ((Get-Content -Raw $r1000New | ConvertFrom-Json).row -eq 1000)) 'finish B3: fresh 4-digit t1000-r1000-self.json binds cleanly to t1000-r1000 target'
+Assert (-not (Test-Path -LiteralPath $r100New)) 'finish B3: fresh 4-digit t1000-r1000-self.json does not bleed into t1000-r100 target'
+Remove-Item -LiteralPath $r999Self, $r999New, $r100Self, $r100New, $r1000Self, $r1000New -ErrorAction SilentlyContinue
 
 # 3. finish: each claimed job completes from the readiness result and the book publishes; the line answers counts.
 $finish = Step (@('-Step', 'finish') + $common)

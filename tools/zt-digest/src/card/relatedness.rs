@@ -38,6 +38,25 @@ fn terms(text: &str) -> Vec<(String, u32)> {
     out
 }
 
+/// Pre-tokenized document ready for fast subset weighting when dynamic excludes vary per query.
+#[derive(Clone, Debug)]
+pub struct TokenizedDoc {
+    pub id: String,
+    pub terms: Vec<(String, u32)>,
+}
+
+/// Tokenize `(id, text)` pairs once so repeated `Relatedness` builds can exclude IDs dynamically
+/// without re-running `terms(text)`.
+pub fn pretokenize(documents: &[(String, String)]) -> Vec<TokenizedDoc> {
+    documents
+        .iter()
+        .map(|(id, text)| TokenizedDoc {
+            id: id.clone(),
+            terms: terms(text),
+        })
+        .collect()
+}
+
 pub struct Relatedness {
     ids: Vec<String>,
     vectors: HashMap<String, Vec<(String, f64)>>,
@@ -56,19 +75,54 @@ pub struct Relatedness {
 impl Relatedness {
     /// `New-Relatedness`: weighted vectors for documents (id, text), the `keep` heaviest terms each.
     pub fn new(documents: &[(String, String)], keep: usize) -> Self {
+        let tokenized: Vec<(String, Vec<(String, u32)>)> = documents
+            .iter()
+            .map(|(id, text)| (id.clone(), terms(text)))
+            .collect();
+        let (model, _) = Self::build_from_terms(
+            tokenized.iter().map(|(id, t)| (id.as_str(), t.as_slice())),
+            keep,
+        );
+        model
+    }
+
+    /// Build `Relatedness` from pre-tokenized documents matching `include(&doc.id)`, returning
+    /// `(model, included_document_count)` with bit-for-bit identical DF/TF-IDF weights to `new`.
+    pub fn from_pretokenized(
+        documents: &[TokenizedDoc],
+        keep: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> (Self, usize) {
+        Self::build_from_terms(
+            documents
+                .iter()
+                .filter(|doc| include(&doc.id))
+                .map(|doc| (doc.id.as_str(), doc.terms.as_slice())),
+            keep,
+        )
+    }
+
+    fn build_from_terms<'a>(
+        documents: impl IntoIterator<Item = (&'a str, &'a [(String, u32)])>,
+        keep: usize,
+    ) -> (Self, usize) {
         let mut df: HashMap<String, usize> = HashMap::new();
         let mut raw: Vec<(String, Vec<(String, u32)>)> = Vec::new();
-        for (id, text) in documents {
-            let t = terms(text);
-            for (term, _) in &t {
+        let mut pos_by_id: HashMap<String, usize> = HashMap::new();
+        let mut total = 0usize;
+        for (id, t) in documents {
+            total += 1;
+            for (term, _) in t {
                 *df.entry(term.clone()).or_default() += 1;
             }
-            match raw.iter_mut().find(|(k, _)| k == id) {
-                Some(entry) => entry.1 = t,
-                None => raw.push((id.clone(), t)),
+            if let Some(&idx) = pos_by_id.get(id) {
+                raw[idx].1 = t.to_vec();
+            } else {
+                pos_by_id.insert(id.to_string(), raw.len());
+                raw.push((id.to_string(), t.to_vec()));
             }
         }
-        let count = documents.len().max(1) as f64;
+        let count = total.max(1) as f64;
         let mut model = Self {
             ids: Vec::new(),
             vectors: HashMap::new(),
@@ -103,7 +157,7 @@ impl Relatedness {
             model.termsets.insert(id.clone(), t.into_iter().map(|(term, _)| term).collect());
             model.ids.push(id);
         }
-        model
+        (model, total)
     }
 
     /// Every other id that shares a term with `id`, most similar first.
@@ -261,5 +315,37 @@ mod tests {
         assert!(model.rank_text("无关的词", 5, |_| false).is_empty());
         // The exclude rule is the caller's: an address already offered is never repeated.
         assert_eq!(model.rank_text("剩余控制权", 5, |id| id == "a"), vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn pretokenized_matches_new_bit_for_bit_under_dynamic_excludes() {
+        let docs: Vec<(String, String)> = [
+            ("1/1", "所有权决定剩余控制权 ownership"),
+            ("1/2", "剩余控制权给所有者谈判地位"),
+            ("1/3", "剩余控制权与债务契约"),
+            ("1/4", "通用汽车收购费雪车身公司"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let tokenized = pretokenize(&docs);
+        for excluded in ["", "1/1", "1/4", "1/2"] {
+            let filtered: Vec<(String, String)> = docs
+                .iter()
+                .filter(|(id, _)| id != excluded)
+                .cloned()
+                .collect();
+            let direct = Relatedness::new(&filtered, 80);
+            let (pre, count) = Relatedness::from_pretokenized(&tokenized, 80, |id| id != excluded);
+            assert_eq!(count, filtered.len());
+            assert_eq!(
+                pre.rank_text("剩余控制权 ownership", 10, |_| false),
+                direct.rank_text("剩余控制权 ownership", 10, |_| false)
+            );
+            assert_eq!(
+                pre.overlap("剩余控制权 ownership", 10, |_| false),
+                direct.overlap("剩余控制权 ownership", 10, |_| false)
+            );
+        }
     }
 }

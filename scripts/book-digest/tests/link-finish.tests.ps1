@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 param([string]$Zt = '', [string]$Digest = $env:ZT_DIGEST)
 $ErrorActionPreference='Stop'; $utf8=[Text.UTF8Encoding]::new($false)
 $scratch=[IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) "ledger-link-test-$PID"))
@@ -143,11 +143,11 @@ try {
     [IO.File]::WriteAllBytes($ownedPath,$ownedBytes)
     Assert ((Run-Digest $finishArgs).reused) 'the restored owned enumeration recovers the same completion'
 
-    # Work emitted: a changed publication input manifest derives the Link-check
-    # revision that consumes this unit's checked result.
-    $published=Run-Digest @('ledger','publish','-Out',$out,'-Layer','link-check')
-    Assert (@($published.contributions | Where-Object {$_.unit -eq 'link/g001@1'}).Count -eq 1 -and $published.revision -eq 2) 'the Link-check revision consumes the completed Link unit'
-    Assert (@($published.superseded | Where-Object {$_ -eq 'link-check/book@1'}).Count -eq 1) 'the older Link-check revision is superseded rather than silently reused'
+    # Work emitted: a changed publication input manifest derives the Organize
+    # revision that directly consumes this Link unit's checked result.
+    $published=Run-Digest @('ledger','publish','-Out',$out,'-Layer','organize')
+    Assert (@($published.contributions | Where-Object {$_.unit -eq 'link/g001@1'}).Count -eq 1 -and $published.revision -eq 2) 'the Organize revision consumes the completed Link unit directly'
+    Assert (@($published.superseded | Where-Object {$_ -eq 'organize/book@1'}).Count -eq 1) 'the older Organize revision is superseded rather than silently reused'
     Invoke-Zt @(@{tool='edit_card';arguments=@{at=$created;body=$body}}) | Out-Null
     Refused $finishArgs 'archive receipt verification failed' 'a later edit of a changed Link Card makes the completion stale'
     Assert ((Run-Digest @('ledger','status','-Out',$out,'-Layer','link')).units[0].state -eq 'done') 'the stale evidence does not rewrite the recorded unit state'

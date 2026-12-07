@@ -1,13 +1,13 @@
 {
   "protocol": "workflow-framework-protocol/1",
   "name": "zt-history-digest",
-  "version": "1.1.13",
+  "version": "1.2.1",
   "scope": "project",
   "script": ".claude/workflows/zt-history-digest.js",
   "scriptRel": "workflows/zt-history-digest.js",
-  "sha256": "7f4181b7cc7c332fdcf788bd632247d2dcaf804f41e6dd2f901fa8b576dc4917",
-  "fingerprint": "422da5ad3120e658",
-  "blueprintSha256": "1fa51daf609213c1cb999c35f766498fbe063158d087d4cf3b56eda889007a7f",
+  "sha256": "83b2c0b9a96acf9ac067228b7d3bdfccb01f394fcb58ed441967d58934fc2d35",
+  "fingerprint": "eda67df1dc44bac6",
+  "blueprintSha256": "ec23e784c4c90638773fa3227df8346faba42606442c719f1a13bf5771ef4d9e",
   "modules": {
     "gate": "1",
     "zt-workflow-lib": "20",
@@ -19,15 +19,14 @@
     "zt-cards-layer": "8",
     "zt-cited-cards": "9",
     "zt-digest-prepare": "24",
-    "zt-digest-report": "25",
+    "zt-digest-report": "26",
     "zt-dsh-cleanup": "13",
     "zt-dsh-source": "5",
     "zt-figure-explain": "2",
     "zt-figures": "11",
     "zt-term-link-lib": "4",
-    "zt-finalize": "7",
+    "zt-finalize": "8",
     "zt-group-cycle": "11",
-    "zt-link-check": "5",
     "zt-link-pass": "12",
     "zt-link-prepare": "9",
     "zt-organize": "9",
@@ -77,7 +76,7 @@
     },
     "zt-digest-report": {
       "file": "scripts/book-digest/workflow/modules/zt-digest-report.js",
-      "sha256": "2240c8418f47b638c168bb404e92108ee69feea243266cd492119156a3e31c2e"
+      "sha256": "b4a4e43aae03ed703f32372a40abeb1ce9db851c17713a8657da9eb02dd00b30"
     },
     "zt-dsh-cleanup": {
       "file": "scripts/book-digest/workflow/modules/zt-dsh-cleanup.js",
@@ -101,15 +100,11 @@
     },
     "zt-finalize": {
       "file": "scripts/book-digest/workflow/modules/zt-finalize.js",
-      "sha256": "969472aab0c7271ebfd44f866ab0d71a1a40e162a2e89301382cd148ade71ffc"
+      "sha256": "31bc0da0e18de6d10e721700a8a2c578f13d0bf249ebdff960aab519724642f0"
     },
     "zt-group-cycle": {
       "file": "scripts/book-digest/workflow/modules/zt-group-cycle.js",
       "sha256": "36248ec17bdaa0a9ee0474851b507547d3ff3c8ffe4d8214d4e4352adbf5717a"
-    },
-    "zt-link-check": {
-      "file": "scripts/book-digest/workflow/modules/zt-link-check.js",
-      "sha256": "29623fbcc598142db04a9c0db81ae798ac8b678c666008de0df6207a692b8def"
     },
     "zt-link-pass": {
       "file": "scripts/book-digest/workflow/modules/zt-link-pass.js",
@@ -135,17 +130,17 @@
   "sources": [
     {
       "file": "scripts/book-digest/workflow/zt-history-digest.blueprint.json",
-      "sha256": "ad50bfb31556b28fc127955c546c3dd47433fcce4300f3e0fc784c717e6b7455"
+      "sha256": "ae3886c81ef83bff8e77eb48051fb69b8b43536a99eac6c9dba3a447774867d0"
     },
     {
       "file": "scripts/book-digest/workflow/zt-digest-base.blueprint.json",
-      "sha256": "95fbb3346122272dc8de50748b07e266504df7cbc269df4b8ebeb670b2d4d07f"
+      "sha256": "28ec754a626e6b36a19582342150369a341994998e792e4359032f47ec649b72"
     }
   ],
   "base": "./zt-digest-base.blueprint.json",
-  "installedAt": "2026-11-24T00:27:59.134Z",
+  "installedAt": "2026-11-28T17:52:53.648Z",
   "dryRun": {
-    "agents": 58,
+    "agents": 52,
     "order": [
       "args",
       "source",
@@ -160,7 +155,6 @@
       "link",
       "term-cards",
       "cited-cards",
-      "link-check",
       "organize",
       "figures",
       "bridge",

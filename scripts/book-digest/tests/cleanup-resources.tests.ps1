@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 param([string]$Zt = '', [string]$Digest = $env:ZT_DIGEST)
 # R231/R322–R330 (#83): owned DeepSeek resources are recorded at creation, settled from the exact
 # ledger evidence, and reported as content_complete apart from cleanup_complete.
@@ -239,7 +239,7 @@ try {
     Assert (-not $before.sealed -and -not $before.settled) 'the cleanup layer stays open while another layer can still register a resource'
     $secondDone = Run-Digest @('cleanup-finish','-Out',$out,'-Unit',$secondUnit.id,'-Token',"$($secondUnit.token)")
     Assert ($secondDone.cleanup_complete -eq $true -and $secondDone.unit -eq $secondUnit.id) 'the second owned resource settles on its own unit after the shared workspace is removed'
-    foreach ($layer in @('cards','link','cards-book','link-check','organize','skeleton','audit')) { Settle-Layer $layer }
+    foreach ($layer in @('cards','link','cards-book','organize','skeleton','audit')) { Settle-Layer $layer }
     $after = Run-Digest @('ledger','gate','-Out',$out,'-Layer','cleanup')
     Assert ($after.sealed -and $after.settled -and $after.counts.done -eq 3) 'the cleanup layer settles on its three completed units once every other unit is terminal'
     Assert ($after.cleanup.content_complete -eq $false -and $after.cleanup.cleanup_complete -eq $true -and $after.cleanup.run_complete -eq $false) 'the run reports content_complete and cleanup_complete as separate facts'

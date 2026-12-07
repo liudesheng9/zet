@@ -529,8 +529,19 @@ impl Zt {
     /// Bounded reads through this command's existing MCP process. A missing
     /// required Card is incomplete input, never an empty successful dataset.
     pub fn cards(&mut self, addresses: &[String], view: &str) -> Result<CardRead> {
+        let (read, _) = self.cards_with_identity(addresses, view)?;
+        Ok(read)
+    }
+
+    /// Bounded Card read that also verifies and returns coherent `archive_identity` across every chunk.
+    pub fn cards_with_identity(
+        &mut self,
+        addresses: &[String],
+        view: &str,
+    ) -> Result<(CardRead, Option<Value>)> {
         let mut cards = Vec::new();
-        let mut revision = None;
+        let mut revision: Option<u64> = None;
+        let mut identity: Option<Value> = None;
         let mut offset = 0;
         let mut width = 200;
         let mut first = true;
@@ -585,14 +596,23 @@ impl Zt {
             if revision.is_some_and(|old| old != current) {
                 bail!("incomplete Card read: changing view across archive revisions");
             }
+            if let Some(chunk_id) = value.get("archive_identity").filter(|v| !v.is_null()) {
+                if identity.as_ref().is_some_and(|old| old != chunk_id) {
+                    bail!("incomplete Card read: changing read view (archive identity changed across chunks)");
+                }
+                identity = Some(chunk_id.clone());
+            }
             revision = Some(current);
             cards.extend(rows.iter().cloned());
             offset += chunk.len();
         }
-        Ok(CardRead {
-            cards,
-            archive_revision: revision.context("incomplete Card read: no revision")?,
-        })
+        Ok((
+            CardRead {
+                cards,
+                archive_revision: revision.context("incomplete Card read: no revision")?,
+            },
+            identity,
+        ))
     }
 
     /// Reads optional addresses in bounded chunks without failing on missing targets.

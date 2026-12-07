@@ -1,4 +1,5 @@
-// ==== module zt-digest-report v25 ====
+// ==== module zt-digest-report v26 ====
+// 26 (2026-11-28): link-check stage removed (docs/remove-link-check-proposal.md); cardsReport drops link.
 // 25 (2026-11-07): the Cited list is read by DeepSeek: its summary carries parts and repeated works, no unparsed or refused rows.
 // 24 (2026-11-01): mode terms (the Term list rebuilt by explorers and a merge) returns its prepare and terms reports.
 // The run's result, in the shape zt-book-digest.js returned for each mode: a stage-only mode returns that
@@ -42,7 +43,7 @@
 // rows, parts, repeated works, its Card) and `cited_cards` (jobs, publication, reason), and the schedule names both
 // statuses, so a book whose reference list did not publish in full reports that debt.
 defineModule({
-  id: 'zt-digest-report', version: '25', requires: ['zt-digest-lib'],
+  id: 'zt-digest-report', version: '26', requires: ['zt-digest-lib'],
   summary: 'ZT digest: assemble the run\'s result from the stage outputs, per mode, with the settings, the schedule summary and the verified ledger run report.',
   params: {
     key: { type: 'any', description: "the run's Citation key from the prepared run (stages.prepare.output.citation_key): in mode full args.citationKey, in mode resume the ledger's retained key (#87)" },
@@ -62,7 +63,6 @@ defineModule({
     cardsBook: { type: 'any', description: 'the whole-book card cycle (mode cards)' },
     explain: { type: 'any', description: 'the explain stage output (mode explain)' },
     link: { type: 'any', description: 'the link pass output' },
-    linkCheck: { type: 'any', description: 'the link check card cycle' },
     linkBlocked: { type: 'number', default: 0, description: 'how many groups the Link pass left blocked because their digest unit is not done (#92)' },
     cleanup: { type: 'any', description: 'the cleanup stage output, with the verified run report' },
     organize: { type: 'any', description: 'the Organize stage output' },
@@ -183,8 +183,8 @@ defineModule({
     const coverageField = coverage ? { coverage } : { coverage: null, coverage_error: coverageError }
     if (MODE === 'bridge') return { mode: MODE, citation_key: KEY, bridge: or(p.bridge, { status: 'failed', error: 'Bridge stage produced no summary' }), ...coverageField }
     if (MODE === 'cards') return { mode: MODE, dsh_model: dshModel, citation_key: KEY, cards: or(p.cardsBook, null), schedule, run_report: runReport, ...coverageField }
-    // One whole-book card cycle (R296): book is that cycle's report, link the link check's, groups the per-group checks.
-    const cardsReport = { book: or(p.cardsBook, null), link: or(p.linkCheck, null), groups: layerSummary(p.cards) }
+    // One whole-book card cycle (R296): book is that cycle's report, groups the per-group checks.
+    const cardsReport = { book: or(p.cardsBook, null), groups: layerSummary(p.cards) }
     if (MODE === 'explain') return { mode: MODE, dsh_model: dshModel, citation_key: KEY, explain: or(p.explain, null), schedule, run_report: runReport, ...coverageField }
     if (MODE === 'figures') return { mode: MODE, citation_key: KEY, figures: or(p.figures, null), run_report: runReport, ...coverageField }
     if (MODE === 'audit') return { mode: MODE, citation_key: KEY || null, audit: or(p.audit, null), run_report: runReport, ...coverageField }

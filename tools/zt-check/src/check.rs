@@ -743,6 +743,42 @@ pub(crate) struct Checked {
 pub(crate) struct Served {
     pub(crate) contract: crate::contract::Contract,
     pub(crate) revision: u64,
+    pub(crate) identity: Value,
+}
+
+/// Command-lifetime cache of archive-wide read-only facts (`export_titles` projections,
+/// `declared_register_parts`, and raw `get_terms` replies) keyed on `(archive_identity, archive_revision)`.
+#[derive(Default)]
+pub struct ArchiveCheckCache {
+    identity: Value,
+    revision: u64,
+    valid: bool,
+    title_context: TitleContext,
+    literature: HashSet<String>,
+    anchors: HashMap<String, usize>,
+    register_parts: Option<HashSet<String>>,
+    terms_by_list: HashMap<String, (Vec<String>, Vec<(String, String)>)>,
+}
+
+impl ArchiveCheckCache {
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.identity = Value::Null;
+        self.revision = 0;
+        self.title_context = TitleContext::default();
+        self.literature.clear();
+        self.anchors.clear();
+        self.register_parts = None;
+        self.terms_by_list.clear();
+    }
+
+    fn matches(&mut self, identity: &Value, revision: u64) -> bool {
+        if self.valid && !identity.is_null() && self.identity == *identity && self.revision == revision {
+            return true;
+        }
+        self.invalidate();
+        false
+    }
 }
 
 /// Read the running service's contract from the one verified empty `get_cards` view,
@@ -788,7 +824,12 @@ pub(crate) fn served(zt: &mut Zt) -> Result<Served> {
     let revision = view["archive_revision"]
         .as_u64()
         .context("incomplete check contract: the archive view names no revision")?;
-    Ok(Served { contract, revision })
+    let identity = view.get("archive_identity").cloned().unwrap_or(Value::Null);
+    Ok(Served {
+        contract,
+        revision,
+        identity,
+    })
 }
 
 /// A live check may not reclassify a stored Card: the flag must agree with every
@@ -897,13 +938,28 @@ fn check_model(
 /// The Cards a Workspace's register declares under `词条分册`, in both Workspaces (§8.5, D188). A
 /// Card whose address one root declares is a register part: a navigation Card that carries term
 /// rows. A scope that reads no register (`get_register` refuses an unknown Workspace) reports none.
-pub(crate) fn declared_register_parts(zt: &mut Zt) -> Result<HashSet<String>> {
+pub(crate) fn declared_register_parts_checked(
+    zt: &mut Zt,
+    expected_view: Option<(u64, &Value)>,
+) -> Result<HashSet<String>> {
     let mut parts = HashSet::new();
     for workspace in ["agent", "human"] {
         let view = zt.call(
             "get_register",
             json!({ "workspace": workspace, "entry_offset": 0, "entry_limit": 1 }),
         )?;
+        if let Some((exp_rev, exp_id)) = expected_view {
+            if let Some(rev) = view.get("archive_revision").and_then(Value::as_u64)
+                && rev != exp_rev
+            {
+                bail!("incomplete checker inputs: changing read view (register)");
+            }
+            if !exp_id.is_null()
+                && view.get("archive_identity").filter(|v| !v.is_null()) != Some(exp_id)
+            {
+                bail!("incomplete checker inputs: changing read view (register archive identity)");
+            }
+        }
         if view["register_missing"] == true {
             continue;
         }
@@ -935,7 +991,14 @@ struct TermContext {
 
 /// One list read through `get_terms` (complete: rows, heads, parts and faults in one answer),
 /// plus one batch read for a part's head and for the Term-link targets outside the checked set.
-fn term_context(zt: &mut Zt, cards: &[Value], revision: u64) -> Result<TermContext> {
+fn term_context_with_cache(
+    zt: &mut Zt,
+    cards: &[Value],
+    revision: u64,
+    identity: &Value,
+    cached_terms: Option<&HashMap<String, (Vec<String>, Vec<(String, String)>)>>,
+    fetched_terms: &mut HashMap<String, (Vec<String>, Vec<(String, String)>)>,
+) -> Result<TermContext> {
     let mut context = TermContext::default();
     let mut by_address: HashMap<String, Value> = cards
         .iter()
@@ -955,18 +1018,40 @@ fn term_context(zt: &mut Zt, cards: &[Value], revision: u64) -> Result<TermConte
         }
     }
     for list in &lists {
-        let terms = zt.call("get_terms", json!({ "at": list }))?;
-        let rows = terms["rows"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| row["term"].as_str().map(str::to_string))
-            .collect::<Vec<_>>();
-        context.rows.insert(list.clone(), rows);
-        for part in terms["parts"].as_array().into_iter().flatten() {
-            if let (Some(address), Some(head)) = (part["address"].as_str(), part["head"].as_str()) {
-                context.head.insert(address.to_string(), head.to_string());
+        let (rows, part_heads) = if let Some(entry) = cached_terms.as_ref().and_then(|m| m.get(list)) {
+            entry.clone()
+        } else if let Some(entry) = fetched_terms.get(list) {
+            entry.clone()
+        } else {
+            let terms = zt.call("get_terms", json!({ "at": list }))?;
+            if let Some(rev) = terms.get("archive_revision").and_then(Value::as_u64)
+                && rev != revision
+            {
+                bail!("incomplete checker inputs: changing read view (terms)");
             }
+            if !identity.is_null()
+                && terms.get("archive_identity").filter(|v| !v.is_null()) != Some(identity)
+            {
+                bail!("incomplete checker inputs: changing read view (terms archive identity)");
+            }
+            let rows = terms["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| row["term"].as_str().map(str::to_string))
+                .collect::<Vec<_>>();
+            let part_heads = terms["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| Some((part["address"].as_str()?.to_string(), part["head"].as_str()?.to_string())))
+                .collect::<Vec<_>>();
+            fetched_terms.insert(list.clone(), (rows.clone(), part_heads.clone()));
+            (rows, part_heads)
+        };
+        context.rows.insert(list.clone(), rows);
+        for (address, head) in part_heads {
+            context.head.insert(address, head);
         }
     }
     // A part's head category is the head Card's authored `类别：` line. Read the heads that this
@@ -1117,55 +1202,90 @@ fn check_cards(
     addresses: &[String],
     options: &Options,
     served: &Served,
+    mut cache: Option<&mut ArchiveCheckCache>,
 ) -> Result<Checked> {
     let revision = served.revision;
+    let identity = &served.identity;
     let book = options.book.as_deref().unwrap_or_default();
     let limits = &options.limits;
-    let batch = zt.cards(addresses, "text")?;
-    if batch.archive_revision != revision {
+    let (batch, batch_identity) = zt.cards_with_identity(addresses, "text")?;
+    if batch.archive_revision != revision
+        || (!identity.is_null() && batch_identity.as_ref() != Some(identity))
+    {
+        if let Some(c) = cache.as_deref_mut() {
+            c.invalidate();
+        }
         bail!("incomplete checker inputs: changing read view");
     }
-    let catalogue = zt.call("export_titles", json!({}))?;
-    let titles = catalogue["titles"]
-        .as_array()
-        .context("incomplete checker classification catalogue")?;
-    if catalogue["complete"] != true
-        || catalogue["count"].as_u64() != Some(titles.len() as u64)
-        || catalogue["archive_revision"].as_u64() != Some(batch.archive_revision)
-    {
-        bail!("incomplete checker classification: changing or partial title view");
-    }
-    // The same complete title projection is I6's Workspace context: one bulk read.
-    let context = TitleContext::from_titles(titles);
-    let literature: HashSet<String> = titles
-        .iter()
-        .filter_map(|card| card["tree"].as_str())
-        .filter(|tree| BOOK_CARD.is_match(tree))
-        .map(str::to_string)
-        .collect();
-    let mut anchors: HashMap<String, usize> = HashMap::new();
-    for title in titles {
-        let address = title["address"]
-            .as_str()
-            .context("incomplete checker classification address")?;
-        if BOOK_ANCHOR.is_match(address) {
-            *anchors
-                .entry(
-                    title["tree"]
-                        .as_str()
-                        .context("incomplete checker classification tree")?
-                        .to_string(),
-                )
-                .or_default() += 1;
+    let cache_hit = cache
+        .as_deref_mut()
+        .is_some_and(|c| c.matches(identity, revision));
+    let (context, literature, anchors) = if cache_hit {
+        let c = cache.as_deref().expect("cache hit");
+        (c.title_context.clone(), c.literature.clone(), c.anchors.clone())
+    } else {
+        let catalogue = zt.call("export_titles", json!({}))?;
+        let titles = catalogue["titles"]
+            .as_array()
+            .context("incomplete checker classification catalogue")?;
+        if catalogue["complete"] != true
+            || catalogue["count"].as_u64() != Some(titles.len() as u64)
+            || catalogue["archive_revision"].as_u64() != Some(batch.archive_revision)
+            || (!identity.is_null()
+                && catalogue
+                    .get("archive_identity")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|id| id != identity))
+        {
+            bail!("incomplete checker classification: changing or partial title view");
         }
-    }
+        // The same complete title projection is I6's Workspace context: one bulk read.
+        let context = TitleContext::from_titles(titles);
+        let literature: HashSet<String> = titles
+            .iter()
+            .filter_map(|card| card["tree"].as_str())
+            .filter(|tree| BOOK_CARD.is_match(tree))
+            .map(str::to_string)
+            .collect();
+        let mut anchors: HashMap<String, usize> = HashMap::new();
+        for title in titles {
+            let address = title["address"]
+                .as_str()
+                .context("incomplete checker classification address")?;
+            if BOOK_ANCHOR.is_match(address) {
+                *anchors
+                    .entry(
+                        title["tree"]
+                            .as_str()
+                            .context("incomplete checker classification tree")?
+                            .to_string(),
+                    )
+                    .or_default() += 1;
+            }
+        }
+        (context, literature, anchors)
+    };
     let mut cards = batch.cards;
     // The parts a register declares under 词条分册 are navigation Cards, not substantive Ideas
     // (§8.5, D188): the root declaration is the one source of that category.
-    let register_parts = declared_register_parts(zt)?;
+    let register_parts = if cache_hit
+        && let Some(parts) = cache.as_deref().and_then(|c| c.register_parts.as_ref())
+    {
+        parts.clone()
+    } else {
+        declared_register_parts_checked(zt, Some((revision, identity)))?
+    };
     // The Term context (S09, #152): each distinct list's rows, the head of every checked part,
     // the head's category, and the exact name or wrong role of every Term-link target.
-    let term = term_context(zt, &cards, revision)?;
+    let mut fetched_terms = HashMap::new();
+    let term = {
+        let cached_terms = if cache_hit {
+            cache.as_deref().map(|c| &c.terms_by_list)
+        } else {
+            None
+        };
+        term_context_with_cache(zt, &cards, revision, identity, cached_terms, &mut fetched_terms)?
+    };
     let mut owners: HashMap<String, Option<String>> = HashMap::new();
     let mut models: HashMap<String, Value> = HashMap::new();
     for card in &mut cards {
@@ -1301,13 +1421,37 @@ fn check_cards(
     if !plain.is_empty() {
         diagnostics.extend(
             Check::new(limits.clone(), false, "")
-                .with_context(context)
+                .with_context(context.clone())
                 .with_policies(served.contract.policy.clone())
                 .report(&plain),
         );
     }
-    if zt.cards(&[], "text")?.archive_revision != revision {
+    let (end, end_identity) = zt.cards_with_identity(&[], "text")?;
+    if end.archive_revision != revision
+        || (!identity.is_null() && end_identity.as_ref() != Some(identity))
+    {
+        if let Some(c) = cache.as_deref_mut() {
+            c.invalidate();
+        }
         bail!("incomplete checker inputs: changing read view");
+    }
+    if let Some(c) = cache.as_deref_mut()
+        && !identity.is_null()
+    {
+        if !cache_hit {
+            c.identity = identity.clone();
+            c.revision = revision;
+            c.valid = true;
+            c.title_context = context;
+            c.literature = literature;
+            c.anchors = anchors;
+            c.register_parts = Some(register_parts);
+            c.terms_by_list = fetched_terms;
+        } else {
+            for (list, entry) in fetched_terms {
+                c.terms_by_list.insert(list, entry);
+            }
+        }
     }
     let mut checked = Checked {
         diagnostics,
@@ -1992,6 +2136,14 @@ fn write_status(path: &str, status: &Status) -> Result<()> {
 /// and the status that explains them. With `zt`, the reads go to that `zt mcp`;
 /// without it, a new one starts when the mode reads the archive.
 pub fn run(args: &[String], zt: Option<&mut Zt>) -> Result<Run> {
+    run_with_cache(args, zt, None)
+}
+
+pub fn run_with_cache(
+    args: &[String],
+    zt: Option<&mut Zt>,
+    cache: Option<&mut ArchiveCheckCache>,
+) -> Result<Run> {
     fn server<'a>(shared: Option<&'a mut Zt>, own: &'a mut Option<Zt>) -> Result<&'a mut Zt> {
         match shared {
             Some(zt) => Ok(zt),
@@ -2184,7 +2336,7 @@ pub fn run(args: &[String], zt: Option<&mut Zt>) -> Result<Run> {
     } else if let Some(at) = &options.model {
         check_model(zt, at, &options, &served)?
     } else {
-        let checked = check_cards(zt, &cards_list, &options, &served)?;
+        let checked = check_cards(zt, &cards_list, &options, &served, cache)?;
         let rules = options.rules.as_deref().unwrap_or(DEFAULT_RULES);
         Checked {
             diagnostics: select_rules(checked.diagnostics, rules),
@@ -2200,6 +2352,14 @@ pub fn run(args: &[String], zt: Option<&mut Zt>) -> Result<Run> {
 /// the reads go to that `zt mcp`; without it, a new one starts when needed.
 pub fn run_lines(args: &[String], zt: Option<&mut Zt>) -> Result<Vec<String>> {
     Ok(run(args, zt)?.lines)
+}
+
+pub fn run_lines_with_cache(
+    args: &[String],
+    zt: Option<&mut Zt>,
+    cache: Option<&mut ArchiveCheckCache>,
+) -> Result<Vec<String>> {
+    Ok(run_with_cache(args, zt, cache)?.lines)
 }
 
 /// One line each, UTF-8 whatever the console code page, with the line ends
@@ -3230,5 +3390,32 @@ mod tests {
         assert!(write_status(std::env::temp_dir().to_str().unwrap(), &res.status).is_err());
         let _ = std::fs::remove_file(&inp);
         let _ = std::fs::remove_file(&report_out);
+    }
+
+    #[test]
+    fn archive_check_cache_keys_on_identity_and_revision() {
+        let mut cache = ArchiveCheckCache::default();
+        let id_a = json!({"id": "aaa", "path": "D:/a"});
+        let id_b = json!({"id": "bbb", "path": "D:/a"});
+        assert!(!cache.matches(&id_a, 42));
+
+        cache.identity = id_a.clone();
+        cache.revision = 42;
+        cache.valid = true;
+        assert!(cache.matches(&id_a, 42));
+        // Null identity never hits
+        assert!(!cache.matches(&Value::Null, 42));
+        // Re-seed and verify different identity at same revision misses and invalidates
+        cache.identity = id_a.clone();
+        cache.revision = 42;
+        cache.valid = true;
+        assert!(!cache.matches(&id_b, 42));
+        assert!(!cache.valid, "identity mismatch must invalidate cache");
+        // Different revision at same identity misses and invalidates
+        cache.identity = id_a.clone();
+        cache.revision = 42;
+        cache.valid = true;
+        assert!(!cache.matches(&id_a, 43));
+        assert!(!cache.valid, "revision mismatch must invalidate cache");
     }
 }

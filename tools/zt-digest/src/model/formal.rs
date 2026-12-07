@@ -1077,6 +1077,24 @@ pub(crate) fn skeleton(
                 "数值实验：待写（明确标示为数值结果）。\n\n**实验设定**\n{setup}\n\n**数值结果**\n待写\n\n**边界**\n本结果为特定校准参数下的数值结论。"
             )
         }
+        Some(FormalRole::Limits) => {
+            let setting_anchor = parts
+                .iter()
+                .find(|p| ps::eq(&line_of(p), "main") && role(p) == Some(FormalRole::Setting))
+                .or_else(|| parts.iter().find(|p| role(p) == Some(FormalRole::Setting)))
+                .and_then(|p| resolve(&s(&p["id"])).ok())
+                .filter(|addr| !addr.is_empty())
+                .map(|addr| (addr.clone(), format!("见设定 [[{addr}]]：本局限针对整模型设定。")));
+            let anchor = match (lead.is_empty(), setting_anchor) {
+                (true, Some((_, line))) => line,
+                (true, None) => String::new(),
+                (false, Some((target, line))) if !lead.contains(&format!("[[{target}]]")) => {
+                    format!("{lead}\n{line}")
+                }
+                (false, _) => lead,
+            };
+            format!("{anchor}\n\n待写")
+        }
         _ => format!("{lead}\n\n待写"),
     };
     Ok(body.trim().to_string())

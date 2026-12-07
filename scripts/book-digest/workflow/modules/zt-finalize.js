@@ -1,4 +1,5 @@
-// ==== module zt-finalize v7 ====
+// ==== module zt-finalize v8 ====
+// 8 (2026-11-28): link-check stage removed (docs/remove-link-check-proposal.md); resume settles on ['audit'] only.
 // 7 (live run 2026-10-29, hansen2021demand): on resume, `finalize changes` answered ok:false when the run had recorded
 // no correction cycle. The step now answers a no-op line (no `recorded`), and the module continues a cycle only when
 // the line says `recorded`, since a step line drops every false and a false `term_applicable` read as absent.
@@ -25,7 +26,7 @@
 // steps, the scope, the refreshes and the final audit are book-steps.ps1 steps run by DeepSeek drive jobs, and the
 // Term-link round is zt-term-link-lib's one drive job. No Claude agent runs a command.
 defineModule({
-  id: 'zt-finalize', version: '7', requires: ['zt-digest-lib', 'zt-term-link-lib'],
+  id: 'zt-finalize', version: '8', requires: ['zt-digest-lib', 'zt-term-link-lib'],
   summary: 'ZT digest: the finite finalization (audit plan, one scoped correction cycle, the changed-Card manifest, the round\'s Term-link pass, dependency-scoped publication refresh, final read-only audit).',
   params: {
     key: { type: 'any', description: "the run's Citation key from the prepared run (stages.prepare.output.citation_key): in mode full args.citationKey, in mode resume the ledger's retained key (#87)" },
@@ -39,7 +40,7 @@ defineModule({
     let cycle = null
     let scope = null
     let recovered = false
-    if (await Z.settledOnResume('finalize', ['audit', 'link-check'])) {
+    if (await Z.settledOnResume('finalize', ['audit'])) {
       // A resume after the scheduling audit: the branch either already published its final audit (reuse it) or
       // stopped before the correction cycle/final audit (continue from the recorded manifest). Re-entering the cycle
       // would either be refused as spent or redo finished writes.

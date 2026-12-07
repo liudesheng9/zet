@@ -52,6 +52,7 @@ mod lockcheck;
 mod math;
 mod model;
 mod model_explain;
+mod model_map;
 mod organize;
 mod pilot;
 mod prepare;
@@ -192,6 +193,7 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
         "coverage" => coverage::cli(&rest),
         "model" => model::cli(&rest),
         "model-explain" => model_explain::cli(&rest),
+        "model-map" => model_map::cli(&rest),
         "model-context" => model::context_cli(&rest),
         "list-models" => model::list_cli(&rest),
         "evidence-link" => model::evidence_link_cli(&rest),
@@ -265,7 +267,7 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
             Ok(0)
         }
         _ => {
-            util::emit_err("usage: zt-digest <tool> [-Name value ...]\ntools: call, grow, service-wait, audit, backup, card, coverage, model, model-context, model-explain, list-models, hub, register, join, topic-home, bridge, math, event, finding, gate,\n       terms, term-cards, term-link, term-pilot, skeleton, organize-survey, organize-apply, figures, prepare, prepare-link, source-faults, snapshot-topics, ledger, finalize, concepts, pilot, publish, resolve, group-start, group-finish, link-finish, cards-finish, book-cards-finish, events-finish, findings-finish, model-finish, explain-finish, cleanup-finish, cleanup-run, model-deps, finish-batch, batch");
+            util::emit_err("usage: zt-digest <tool> [-Name value ...]\ntools: call, grow, service-wait, audit, backup, card, coverage, model, model-context, model-explain, model-map, list-models, hub, register, join, topic-home, bridge, math, event, finding, gate,\n       terms, term-cards, term-link, term-pilot, skeleton, organize-survey, organize-apply, figures, prepare, prepare-link, source-faults, snapshot-topics, ledger, finalize, concepts, pilot, publish, resolve, group-start, group-finish, link-finish, cards-finish, book-cards-finish, events-finish, findings-finish, model-finish, explain-finish, cleanup-finish, cleanup-run, model-deps, finish-batch, batch");
             Ok(2)
         }
     };

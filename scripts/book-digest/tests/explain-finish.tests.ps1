@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 # Run: pwsh -NoProfile -File scripts\book-digest\tests\explain-finish.tests.ps1
 # R219/R301/R302: a formal model with Derivation parts emits required explanation work, and the
 # Explain/model unit completes only from the checked model: every in-scope Derivation part/chain
@@ -298,7 +298,7 @@ try {
     $explainDone = Run-Digest $finish
     Assert ($explainDone.schema_version -eq 1 -and $explainDone.kind -eq 'explain_completion' -and $explainDone.unit -eq $unit -and $explainDone.state -eq 'done' -and $explainDone.complete -and -not $explainDone.reused) 'the real explanation completion records typed evidence'
     Assert ($explainDone.explanation.status -eq 'explained' -and $explainDone.explanation.derivations -eq 3 -and @($explainDone.explanation.needs).Count -eq 0) 'the completion records every checked Derivation part'
-    Assert (@($explainDone.publication_inputs.layers) -contains 'link-check' -and $explainDone.publication_inputs.fingerprints[$cap] -and $explainDone.publication_inputs.fingerprints[$net]) 'the completion emits the changed fingerprints and the downstream publication inputs'
+    Assert (@($explainDone.publication_inputs.layers) -contains 'organize' -and -not (@($explainDone.publication_inputs.layers) -contains 'link-check') -and $explainDone.publication_inputs.fingerprints[$cap] -and $explainDone.publication_inputs.fingerprints[$net]) 'the completion emits the changed fingerprints and the downstream publication inputs'
     $explainGate = Gate 'explain' '"layer":"explain"' 0
     Assert ($explainGate.sealed -and $explainGate.settled -and -not $explainGate.complete -and $explainGate.counts.done -eq 1) 'the Explain layer settles on its checked completion without claiming the run complete'
 
