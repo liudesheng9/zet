@@ -11,7 +11,7 @@
 //! uses one policy (design 6.1, S03-AC05).
 
 use crate::link_index;
-use crate::model::{Emphasis, Facet, Level};
+use crate::model::{Emphasis, Facet, FilingNode, Level};
 use crate::{Card, CardType, Workspace};
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension};
@@ -400,6 +400,30 @@ impl Candidate {
         }
     }
 
+    /// A proposed create with the full metadata the writer will store.
+    pub(crate) fn create_with_meta(
+        address: &str,
+        kind: Kind,
+        workspace: Workspace,
+        text: &str,
+        meta: &crate::CreateMeta,
+    ) -> Self {
+        Self {
+            address: address.to_string(),
+            kind,
+            workspace,
+            text: text.to_string(),
+            card_type: meta.card_type,
+            facet: meta.part.as_ref().map(|part| part.facet.clone()),
+            emphasis: meta.part.as_ref().and_then(|part| part.emphasis),
+            level: meta.level,
+            hub_level: meta.hub_level,
+            form: meta.form,
+            term: meta.term.clone(),
+            before: None,
+        }
+    }
+
     /// Give the proposed Card a Term Card's exact name. The name is part of the checked input, so
     /// the checker sees the Card that will be stored.
     pub(crate) fn with_term(mut self, term: Option<&str>) -> Self {
@@ -717,23 +741,85 @@ pub(crate) fn validate_authored_links(conn: &Connection, body: &str, old_body: O
     crate::link_index::validate(conn, body, old_body)
 }
 
+pub(crate) fn validate_level_and_form(
+    level: Option<Level>,
+    form: Option<crate::math::MathForm>,
+) -> Result<()> {
+    if level == Some(Level::Empirical) && form.is_some() {
+        bail!("an empirical Model Card cannot have a Math form");
+    }
+    Ok(())
+}
+
+/// The old Card's diagnostics and rule applicability in its original tree.
+pub(crate) struct BeforeSnapshot {
+    old_report: Vec<Diagnostic>,
+    old_applicability: Applicability,
+    remapped_text: Option<String>,
+}
+
+impl BeforeSnapshot {
+    /// Preserve retained Link identity for structural validation in the staged tree.
+    pub(crate) fn remap_links(
+        &mut self,
+        card: &Card,
+        mapping: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.remapped_text = Some(crate::replace_link_locations(&card.text, mapping)?);
+        Ok(())
+    }
+}
+
+pub(crate) fn capture_before(conn: &Connection, card: &Card) -> Result<BeforeSnapshot> {
+    let policies = policies_for(conn, &card.address)?;
+    let (old_report, old_applicability) = check_before(conn, card, &policies)?;
+    Ok(BeforeSnapshot {
+        old_report,
+        old_applicability,
+        remapped_text: None,
+    })
+}
+
+fn check_before(
+    conn: &Connection,
+    card: &Card,
+    policies: &PolicySet,
+) -> Result<(Vec<Diagnostic>, Applicability)> {
+    let stored = Candidate::stored(card);
+    let parsed = crate::parse_card_text(&card.text)?;
+    let facts = gather(conn, &stored, &parsed)?;
+    let entry = entry(&stored, &parsed, &facts);
+    Ok((
+        check_with(&facts, &entry, policies)?,
+        Applicability::of(&entry),
+    ))
+}
+
+fn policies_for(conn: &Connection, address: &str) -> Result<PolicySet> {
+    load(conn).map_err(|error| {
+        anyhow::Error::new(Incomplete {
+            address: address.to_string(),
+            reason: "policy",
+            detail: format!("the archive's Card-check policy is unavailable: {error:#}"),
+        })
+    })
+}
+
 pub(crate) fn check_proposed(conn: &Connection, candidate: &Candidate) -> Result<Accepted> {
-    let parsed = crate::validate_card_text(
-        conn,
-        &candidate.address,
-        &candidate.text,
-        candidate.before.as_ref().map(|card| card.text.as_str()),
-    )?;
-    let policies = match load(conn) {
-        Ok(policies) => policies,
-        Err(error) => {
-            return Err(anyhow::Error::new(Incomplete {
-                address: candidate.address.clone(),
-                reason: "policy",
-                detail: format!("the archive's Card-check policy is unavailable: {error:#}"),
-            }));
-        }
-    };
+    check_proposed_with_before(conn, candidate, None)
+}
+
+pub(crate) fn check_proposed_with_before(
+    conn: &Connection,
+    candidate: &Candidate,
+    snapshot: Option<&BeforeSnapshot>,
+) -> Result<Accepted> {
+    validate_level_and_form(candidate.level, candidate.form)?;
+    let old_text = snapshot
+        .and_then(|before| before.remapped_text.as_deref())
+        .or_else(|| candidate.before.as_ref().map(|card| card.text.as_str()));
+    let parsed = crate::validate_card_text(conn, &candidate.address, &candidate.text, old_text)?;
+    let policies = policies_for(conn, &candidate.address)?;
     let stage = match current_stage(conn) {
         Ok(stage) => stage,
         Err(error) => {
@@ -747,21 +833,23 @@ pub(crate) fn check_proposed(conn: &Connection, candidate: &Candidate) -> Result
     let facts = gather(conn, candidate, &parsed)?;
     let proposed = entry(candidate, &parsed, &facts);
     let proposed_report = check_with(&facts, &proposed, &policies)?;
-    let mut report = match &candidate.before {
+    let before = match (snapshot, &candidate.before) {
+        (Some(snapshot), _) => Some((
+            snapshot.old_report.clone(),
+            snapshot.old_applicability.clone(),
+        )),
+        (None, Some(card)) => Some(check_before(conn, card, &policies)?),
+        (None, None) => None,
+    };
+    let mut report = match before {
         None => CheckReport::of(proposed_report),
-        Some(before) => {
-            let stored = Candidate::stored(before);
-            let old_parsed = crate::parse_card_text(&before.text)?;
-            let old_facts = gather(conn, &stored, &old_parsed)?;
-            let old_entry = entry(&stored, &old_parsed, &old_facts);
-            let mut old_report = check_with(&old_facts, &old_entry, &policies)?;
+        Some((mut old_report, old_applicability)) => {
             // A `before` entry is this Card's own old version even when the proposal names a new
             // address: pair the old diagnostics with the proposed address, so a pure remap does
             // not make an unchanged fault new (design 6.3, R0149).
             for diagnostic in &mut old_report {
                 diagnostic.address = candidate.address.clone();
             }
-            let old_applicability = Applicability::of(&old_entry);
             let proposed_applicability = Applicability::of(&proposed);
             policy::ratchet(&old_report, proposed_report, |diagnostic| {
                 old_applicability.comparable(&proposed_applicability, &diagnostic.rule)
@@ -938,63 +1026,28 @@ fn gather(
         facts.book = source_book(conn, &parsed.body)?;
     }
     let head = head_model(conn, candidate)?;
-    facts.level = match (&candidate.facet, &head) {
-        (Some(_), Some(head)) => crate::load_card(conn, head)
-            .map(|card| card.level.map(Level::id).unwrap_or_default().to_string())
-            .unwrap_or_default(),
-        (Some(_), None) => String::new(),
-        (None, _) => candidate.level.map(Level::id).unwrap_or_default().to_string(),
+    let filed_head = match head.as_deref() {
+        Some(at) if at != candidate.address => load_optional(conn, at)?,
+        _ => None,
     };
+    let level = if candidate.facet.is_some() {
+        filed_head.as_ref().and_then(|card| card.level)
+    } else {
+        candidate.level
+    };
+    facts.level = level.map(Level::id).unwrap_or_default().to_string();
     // EM5 reads the design types from the empirical Model Card's **设计** section.
-    if facts.level == "empirical"
-        && candidate.facet.is_some()
-        && let Some(head) = &head
-        && let Ok(card) = crate::load_card(conn, head)
-    {
+    if level == Some(Level::Empirical) && let Some(card) = &filed_head {
         let body = crate::parse_card_text(&card.text).map(|parsed| parsed.body).unwrap_or_default();
         facts.design = zt_check::empirical::design_of(&body).join(",");
     }
     // Propagate the owning model head's MathForm onto parts so FM1–FM6 distinguish Level 2
     // formal economic models from mathematical units (whose parts carry `form: None`).
-    facts.math_form = if let Some(form) = candidate.form {
-        Some(form.id().to_string())
-    } else if let Some(head) = &head
-        && candidate.address != *head
-        && let Ok(card) = crate::load_card(conn, head)
-    {
-        card.form.map(|f| f.id().to_string())
-    } else {
-        None
-    };
+    facts.math_form = candidate.form.or_else(|| filed_head.as_ref().and_then(|card| card.form))
+        .map(|form| form.id().to_string());
     let is_formal_model = facts.level == "formal" && facts.math_form.is_none();
-    if is_formal_model && candidate.card_type == CardType::Model && candidate.facet.is_none() {
-        // Count only parts whose nearest filed head is `candidate.address`, excluding any
-        // descendants filed under a nested Model Card below `candidate.address` (H5).
-        let prefix = format!("{}|", candidate.address);
-        let mut stmt = conn.prepare(
-            "SELECT location, card_type, model_facet FROM cards WHERE substr(location, 1, length(?1)) = ?1",
-        )?;
-        let rows: HashMap<String, (CardType, bool)> = stmt
-            .query_map([&prefix], |row| {
-                let loc: String = row.get(0)?;
-                let ct: String = row.get(1)?;
-                let has_facet: bool = row.get::<_, Option<String>>(2)?.is_some();
-                Ok((loc, (CardType::from_stored(&ct), has_facet)))
-            })?
-            .collect::<std::result::Result<HashMap<_, _>, _>>()?;
-        facts.has_parts = rows.iter().any(|(loc, (ct, has_facet))| {
-            if *ct != CardType::Model || !*has_facet {
-                return false;
-            }
-            let found = crate::model::find_head(crate::parent_location(loc), |addr| {
-                if addr == candidate.address {
-                    Some((CardType::Model, false))
-                } else {
-                    rows.get(addr).copied()
-                }
-            });
-            found.as_deref() == Some(candidate.address.as_str())
-        });
+    if is_formal_model && head.as_deref() == Some(candidate.address.as_str()) {
+        facts.has_parts = has_filed_parts(conn, candidate)?;
     }
     facts.terms = term_table(conn, candidate, parsed, head.as_deref(), is_formal_model, facts.book.as_deref())?;
     facts.term = term_facts(conn, candidate, parsed)?;
@@ -1111,35 +1164,61 @@ fn term_facts(
     Ok(facts)
 }
 
-/// The Model Card a proposed part belongs to: itself for a head, else the nearest Model Card with
-/// no facet that is a segment-boundary prefix of its address. One indexed query replaces the
-/// parent-chain walk: a legitimate long Direct-successor chain (a Topic with hundreds of Cards)
-/// must not be mistaken for unbounded context.
+/// Read the candidate's metadata at its proposed location and its predecessors from the current
+/// transaction. A compaction supplies the staged locations through that same connection.
 fn head_model(conn: &Connection, candidate: &Candidate) -> Result<Option<String>> {
-    if candidate.card_type == CardType::Model && candidate.facet.is_none() {
-        return Ok(Some(candidate.address.clone()));
-    }
-    if candidate.facet.is_none() {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            "SELECT COALESCE(location, citation_key) FROM cards
-             WHERE card_type = 'model' AND model_facet IS NULL
-               AND (COALESCE(location, citation_key) = ?1
-                    OR ?1 GLOB (COALESCE(location, citation_key) || '/*')
-                    OR ?1 GLOB (COALESCE(location, citation_key) || '|*'))
-             ORDER BY length(COALESCE(location, citation_key)) DESC
-             LIMIT 1",
-            [candidate.address.as_str()],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?)
+    crate::model::filed_head(Some(candidate.address.clone()), |address| {
+        filing_node(conn, candidate, address)
+    })
 }
 
-/// The current body of a Card, or `None` when no Card is at that address.
+fn filing_node(conn: &Connection, candidate: &Candidate, address: &str) -> Result<Option<FilingNode>> {
+    if address == candidate.address {
+        return Ok(Some(FilingNode::at(address, candidate.card_type, candidate.facet.is_some())));
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT card_type, model_facet IS NOT NULL FROM cards WHERE location = ?1 OR citation_key = ?1",
+    )?;
+    statement.query_row([address], |row| {
+        let kind: String = row.get(0)?;
+        Ok(FilingNode::at(address, CardType::from_stored(&kind), row.get(1)?))
+    }).optional().map_err(Into::into)
+}
+
+fn has_filed_parts(conn: &Connection, candidate: &Candidate) -> Result<bool> {
+    let head = &candidate.address;
+    let mut statement = conn.prepare_cached(
+        "SELECT location FROM cards WHERE location >= ?1 AND location < ?2
+         AND card_type = 'model' AND model_facet IS NOT NULL",
+    )?;
+    let rows = statement.query_map([format!("{head}|"), format!("{head}}}")], |row| row.get::<_, String>(0))?;
+    // Any deeper filed part must first pass through an immediate Model part. A numbered Direct
+    // successor can lie outside the Side-successor range.
+    if let Ok(direct) = crate::direct_successor(head)
+        && filing_node(conn, candidate, &direct)?.is_some_and(|node| node.card_type == CardType::Model && node.has_facet)
+    {
+        return Ok(true);
+    }
+    for row in rows {
+        if crate::parent_location(&row?).as_deref() == Some(head.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The Card at an address or the current Card named by a permanent Handle.
 fn load_optional(conn: &Connection, address: &str) -> Result<Option<Card>> {
-    use rusqlite::OptionalExtension;
+    let canonical;
+    let address = if crate::coord::is_handle(address) {
+        let Some(target) = crate::coord::canonical(conn, address)? else {
+            return Ok(None);
+        };
+        canonical = target;
+        canonical.as_str()
+    } else {
+        address
+    };
     conn.query_row(
         "SELECT row_id, COALESCE(location, citation_key), citation_key,
                 is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name
@@ -1152,9 +1231,9 @@ fn load_optional(conn: &Connection, address: &str) -> Result<Option<Card>> {
 }
 
 /// The applicable term table (`P2b-1`): for a Level 2 formal model, reads ONLY its notation Card
-/// `<head>|a|a` (`符号表与读法`, following one `沿用 [[…]]` binding when present; no legacy
-/// `<head>|a` fallback). For a mathematical unit or non-formal model, checks `<head>|a|a` notation
-/// card first then `<head>|a` (`前提`). For a non-model Card in a Literature tree, reads the Book's
+/// `<head>|a|a` (`符号表与读法`), the Cards it names through one `沿用` hop, and then the head's
+/// directly declared notation imports in authored order. A mathematical unit or non-formal model
+/// reads `<head>|a` (`前提`). A non-model Card in a Literature tree reads the Book's
 /// `术语表` Card (a Side successor of `<key>/1`).
 fn term_table(
     conn: &Connection,
@@ -1164,37 +1243,29 @@ fn term_table(
     is_formal_model: bool,
     book: Option<&str>,
 ) -> Result<Option<String>> {
-    let body_at = |address: &str| -> Result<Option<String>> {
+    let card_at = |address: &str| -> Result<Option<(crate::ParsedCard, Option<Facet>)>> {
         if address == candidate.address {
-            return Ok(Some(parsed.body.clone()));
+            return Ok(Some((parsed.clone(), candidate.facet.clone())));
         }
         let Some(card) = load_optional(conn, address)? else {
             return Ok(None);
         };
-        Ok(Some(crate::parse_card_text(&card.text)?.body))
+        if card.address == candidate.address {
+            return Ok(Some((parsed.clone(), candidate.facet.clone())));
+        }
+        Ok(Some((crate::parse_card_text(&card.text)?, card.facet)))
+    };
+    let body_at = |address: &str| -> Result<Option<String>> {
+        Ok(card_at(address)?.map(|(parsed, _)| parsed.body))
     };
     if let Some(head) = head {
         if is_formal_model {
             let notation = format!("{head}|a|a");
             let is_notation_at = |address: &str| -> Result<Option<String>> {
-                if address == candidate.address {
-                    let is_not = candidate
-                        .facet
-                        .as_ref()
-                        .is_some_and(|f| f.id().starts_with("符号"))
-                        || parsed.title.trim_start().starts_with("符号")
-                        || parsed.body.contains("统一用语")
-                        || parsed.body.contains("术语表");
-                    return Ok(is_not.then(|| parsed.body.clone()));
-                }
-                let Some(card) = load_optional(conn, address)? else {
+                let Some((parsed_card, facet)) = card_at(address)? else {
                     return Ok(None);
                 };
-                let parsed_card = crate::parse_card_text(&card.text)?;
-                let is_not = card
-                    .facet
-                    .as_ref()
-                    .is_some_and(|f| f.id().starts_with("符号"))
+                let is_not = facet.is_some_and(|f| f.id().starts_with("符号"))
                     || parsed_card.title.trim_start().starts_with("符号")
                     || parsed_card.body.contains("统一用语")
                     || parsed_card.body.contains("术语表");
@@ -1213,12 +1284,10 @@ fn term_table(
                 }
             }
             // Also follow directly imported notation cards from the head's **引入** section (H6).
-            if let Some(head_body) = body_at(head)?
-                && let Some(imports_sec) = zt_check::formal::section(&head_body, "引入")
-            {
-                for occ in zt_check::text::link_occurrences(&imports_sec) {
-                    if occ.form == zt_check::text::LinkForm::Ordinary
-                        && let Some(imp_body) = is_notation_at(occ.target)?
+            if let Some(head_body) = body_at(head)? {
+                for import in crate::model::import_lines(&head_body) {
+                    if let Some(target) = import.link_target()
+                        && let Some(imp_body) = is_notation_at(target)?
                         && !zt_check::text::term_table(&imp_body).is_empty()
                     {
                         return Ok(Some(imp_body));
@@ -1229,17 +1298,15 @@ fn term_table(
         }
         return body_at(&format!("{head}|a"));
     }
-    let mut addresses = Vec::new();
-    if let Some(book) = book {
-        let pattern = format!("{book}/1|%");
-        let mut statement =
-            conn.prepare("SELECT COALESCE(location, citation_key) FROM cards WHERE location LIKE ?1 ORDER BY location")?;
-        let rows = statement.query_map([pattern], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            addresses.push(row?);
-        }
-    }
+    let Some(book) = book else { return Ok(None) };
+    let lower = format!("{book}/1|");
+    let upper = format!("{book}/1}}");
+    let mut statement = conn.prepare_cached(
+        "SELECT location FROM cards WHERE location >= ?1 AND location < ?2 ORDER BY location",
+    )?;
+    let addresses = statement.query_map([&lower, &upper], |row| row.get::<_, String>(0))?;
     for address in addresses {
+        let address = address?;
         if address == candidate.address {
             if parsed.title.trim_start().starts_with("术语表") {
                 return Ok(Some(parsed.body.clone()));
@@ -1269,16 +1336,19 @@ fn category(
     let mut anchors = HashMap::new();
     if let Some(book) = &facts.book {
         literature.insert(book.clone());
-        let pattern = format!("{book}/%");
-        let mut statement =
-            conn.prepare("SELECT COALESCE(location, citation_key) FROM cards WHERE location LIKE ?1")?;
-        let rows = statement.query_map([pattern], |row| row.get::<_, String>(0))?;
         let own = format!("{book}/");
+        let upper = format!("{book}0");
+        let mut statement = conn.prepare_cached(
+            "SELECT location FROM cards WHERE location >= ?1 AND location < ?2 AND instr(location, '|') = 0",
+        )?;
+        let rows = statement.query_map([&own, &upper], |row| row.get::<_, String>(0))?;
+        let is_anchor = |address: &str| address.strip_prefix(&own).is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+        });
         let mut count = 0usize;
         for row in rows {
             let address = row?;
-            let rest = address.strip_prefix(&own).unwrap_or_default();
-            if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
+            if is_anchor(&address) {
                 count += 1;
             }
         }
@@ -1938,6 +2008,122 @@ mod write_gate_tests {
         );
         let refusal = refusal(check_proposed(&conn, &uses).expect_err("R6 blocks"));
         assert!(has_rule(&refusal, "R6"), "{refusal:?}");
+    }
+
+    #[test]
+    fn gathering_uses_the_proposed_card_and_the_immediate_filing_chain() {
+        let (_temp, conn) = archive();
+        let workspace = Workspace::Agent;
+        for at in ["0/1", "0/1|a", "0/1|b", "0/2"] {
+            legacy(&conn, at, workspace, "# 标题\n\n内容。");
+        }
+        conn.execute(
+            "UPDATE cards SET card_type = 'model', model_level = 'formal' WHERE location IN ('0/1', '0/1|b')",
+            [],
+        ).unwrap();
+        let part = crate::model::Part { facet: Facet::parse("设定").unwrap(), emphasis: None };
+        let text = "# 设定\n\n内容。";
+        let proposed = |at| Candidate::create(at, Kind::Regular, workspace, text, CardType::Model, Some(&part));
+        let parsed = crate::parse_card_text(text).unwrap();
+        assert_eq!(gather(&conn, &proposed("0/1|a|a"), &parsed).unwrap().level, "");
+        assert_eq!(head_model(&conn, &proposed("0/1|b|a")).unwrap().as_deref(), Some("0/1|b"));
+        assert_eq!(head_model(&conn, &proposed("0/2")).unwrap().as_deref(), Some("0/1"));
+        assert_eq!(head_model(&conn, &proposed("~2#1")).unwrap(), None);
+
+        let head = Candidate::stored(&crate::load_card(&conn, "0/1").unwrap());
+        assert!(!gather(&conn, &head, &parsed).unwrap().has_parts);
+        conn.execute(
+            "UPDATE cards SET card_type = 'model', model_facet = '设定' WHERE location = '0/2'",
+            [],
+        ).unwrap();
+        assert!(gather(&conn, &head, &parsed).unwrap().has_parts);
+    }
+
+    #[test]
+    fn formal_notation_uses_local_then_one_hop_then_the_first_declared_import() {
+        let (_temp, conn) = archive();
+        let head = "0/1";
+        let notation = "0/1|a|a";
+        let body = "**引入**：- 单卡 [[0/6]]。参见 [[0/7]]。\n- 单卡 [[0/9]]\n- 单卡 [[0/8]]";
+        let text = format!("# 模型\n\n{body}");
+        let candidate = Candidate::create(head, Kind::Regular, Workspace::Agent, &text, CardType::Model, None);
+        let parsed = crate::parse_card_text(&text).unwrap();
+        let table = |name| format!("**统一用语**\n\n| 术语 | 不用 |\n|---|---|\n| {name} | 旧称 |");
+        for (at, name) in [("0/7", "旁引"), ("0/8", "后入"), ("0/9", "先入"), ("0/10", "转借"), ("0/11", "借用")] {
+            legacy(&conn, at, Workspace::Agent, &format!("# 符号表\n\n{}", table(name)));
+        }
+        for (at, title, content) in [
+            ("0/6", "说明", "没有术语表。"),
+            ("0/12", "符号表", "沿用 [[0/10]] 的全部符号。"),
+        ] {
+            legacy(&conn, at, Workspace::Agent, &format!("# {title}\n\n{content}"));
+        }
+        let borrowed = "沿用 [[0/12]] 的全部符号。沿用 [[0/11]] 的全部符号。";
+        legacy(&conn, notation, Workspace::Agent, &format!("# 符号表\n\n{borrowed}\n\n{}", table("本地")));
+        let selected = || term_table(&conn, &candidate, &parsed, Some(head), true, None).unwrap().unwrap();
+        let update_notation = |content| conn.execute(
+            "UPDATE cards SET text = ?1 WHERE location = ?2",
+            params![format!("# 符号表\n\n{content}"), notation],
+        ).unwrap();
+        assert!(selected().contains("| 本地 |"));
+        update_notation(borrowed);
+        assert!(selected().contains("| 借用 |"));
+        update_notation("沿用 [[0/12]] 的全部符号。");
+        assert!(selected().contains("| 先入 |"));
+    }
+
+    #[test]
+    fn imported_notation_resolves_a_promoted_handle() {
+        let (_temp, mut conn) = archive();
+        let workspace = Workspace::Agent;
+        crate::create_topic(&mut conn, workspace, "# 主题\n\n说明。").unwrap();
+        crate::insert_card(
+            &mut conn, "0/1", false, workspace, CardType::Model, None, "# 模型\n\n内容。",
+        ).unwrap();
+        let part = crate::model::Part { facet: Facet::parse("符号表").unwrap(), emphasis: None };
+        let table = "**统一用语**\n\n| 术语 | 不用 |\n|---|---|\n| 均衡 | 平衡 |";
+        let notation = format!("# 符号表\n\n{table}");
+        crate::insert_card(
+            &mut conn, "0/1|a", false, workspace, CardType::Model, Some(&part), &notation,
+        ).unwrap();
+        let card_id = crate::coord::card_id_of(&conn, "0/1|a").unwrap();
+        conn.execute(
+            "INSERT INTO card_handles(handle, card_id, origin_tree_id, local_seq)
+             VALUES('~7#4', ?1, 'former-connection-tree', 4)",
+            [&card_id],
+        ).unwrap();
+
+        let imports = "# 借用模型\n\n**引入**\n- 单卡 [[~7#4]]";
+        let proposed = Candidate::create("0/2", Kind::Regular, workspace, imports, CardType::Model, None);
+        let parsed = crate::parse_card_text(imports).unwrap();
+        assert_eq!(load_optional(&conn, "~7#4").unwrap().unwrap().address, "0/1|a");
+        assert!(load_optional(&conn, "~7#5").unwrap().is_none());
+        assert_eq!(
+            term_table(&conn, &proposed, &parsed, Some("0/2"), true, None).unwrap().as_deref(),
+            Some(table),
+        );
+
+        legacy(&conn, "0/2", workspace, imports);
+        let revised = notation.replace("平衡", "稳定");
+        let proposed = Candidate::create("0/1|a", Kind::Regular, workspace, &revised, CardType::Model, Some(&part));
+        let parsed = crate::parse_card_text(&revised).unwrap();
+        assert_eq!(
+            term_table(&conn, &proposed, &parsed, Some("0/2"), true, None).unwrap().as_deref(),
+            Some(parsed.body.as_str()),
+        );
+    }
+
+    #[test]
+    fn a_book_term_table_range_treats_a_citation_key_underscore_literally() {
+        let (_temp, conn) = archive();
+        legacy(&conn, "Book0A/1|a", Workspace::Agent, "# 术语表\n\n相邻文献。");
+        legacy(&conn, "Book_A/1|b", Workspace::Agent, "# 术语表\n\n本书。");
+        let candidate = regular("Book_A/2", Workspace::Agent, "# 标题\n\n内容。");
+        let parsed = crate::parse_card_text(&candidate.text).unwrap();
+        assert_eq!(
+            term_table(&conn, &candidate, &parsed, None, false, Some("Book_A")).unwrap().as_deref(),
+            Some("本书。"),
+        );
     }
 
     /// S04-AC03/S04-AC08: a Literature title is checked, while a pure Citation-key remap keeps

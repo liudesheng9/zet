@@ -292,18 +292,18 @@
   }
 
   /**
-   * A Card summary's Links, split for a graph view (S16, #158; design 15.2). A Term use is a
-   * vocabulary reference, not a reasoning Link: `A -> B` is a Term edge iff `A.term_use_targets`
-   * names `B`. `links` keeps every ordinary edge: a target the Card names only through Term uses
-   * is left out, while one it also names with an announced relation (`kinds`) stays, its Term use
-   * then being one more edge. `terms` lists the Term edges, and only when `showTerms` is on, so a
-   * default view draws none. Nodes are never touched: this decides only which edges are drawn.
+   * A Card summary's Links, split for a graph view (S16, #158; design 15.2).
+   * `term_use_targets` names Term edges. `ordinary_and_term` keeps the ordinary edge for a target
+   * used in both forms, including plain references. An entry in `kinds` also keeps the ordinary
+   * edge for older summaries. The Term edges appear only when `showTerms` is on.
    */
   function edgeSplit(node, showTerms = false) {
     const all = (node && node.links) || [];
     const used = new Set((node && node.term_use_targets) || []);
+    const mixed = new Set((node && node.ordinary_and_term) || []);
     const kinds = (node && node.kinds) || {};
-    const links = all.filter((target) => !used.has(target) || Object.prototype.hasOwnProperty.call(kinds, target));
+    const links = all.filter((target) =>
+      !used.has(target) || mixed.has(target) || Object.prototype.hasOwnProperty.call(kinds, target));
     const terms = showTerms ? all.filter((target, i) => used.has(target) && all.indexOf(target) === i) : [];
     return { links, terms };
   }

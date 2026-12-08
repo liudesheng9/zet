@@ -9,8 +9,8 @@
   start   release the Model claims a stopped run left, list the Model Cards of the book, claim a block of
           up to -Take ready Model units (lease 7200 s), plan the block's architect batches, and name them
   brief   the brief jobs of one batch's models                                  -> drive\jobs.json
-  fill    plan-status, the batch's model-deps references, the defer of the models they release, and the
-          fill jobs                                                             -> drive\jobs.json
+  fill    admit the batch's planned models through their renewed claims and write fill jobs
+                                                                                -> drive\jobs.json
   derive  the Derivation jobs of the batch                                      -> drive\jobs.json
   review  one review job per model: it continues the model's conversation (the math variant, with
           -IndependentReview, starts the reviewer's own `<slug>:review` conversation)  -> drive\jobs.json
@@ -132,12 +132,6 @@ function Held() {
     }
     return $heldUnits
 }
-# The held units of the named models (a batch's models), as the tool's unit list.
-function Held-Of([string]$Addresses) {
-    $wanted = @("$Addresses".Split(',') | Where-Object { $_ })
-    $held = @(Load 'units.json' | Where-Object { $_ -and $_.id -and $_.token })
-    return @($held | Where-Object { $wanted -contains (Address $_) })
-}
 # A step of a batch renews the block's claims first: the compiler's chains outlive a claim's lease.
 function Renew() {
     if ($SkipRenew) { return }
@@ -210,6 +204,11 @@ function Short([string]$Address) {
 }
 function Status-List($Rows) {
     return (@(@($Rows) | Where-Object { $_ -and $_.model } | ForEach-Object { $st = if ($_.status) { "$($_.status)" } else { 'done' }; "$(Short "$($_.model)"):$st" }) -join ';')
+}
+
+if (($PSBoundParameters.ContainsKey('Models') -or $Step -in @('brief', 'fill', 'explain')) -and
+    -not @($Models.Split(',') | Where-Object { $_.Trim() }).Count) {
+    Send-StepFail -Step $Step -Reason "$Step requires a non-empty -Models selection" -Name $LineName -Out $ModelWork
 }
 
 switch ($Step) {
@@ -289,85 +288,50 @@ switch ($Step) {
         Reply @{ ok = $true; step = 'brief'; jobs = @($r.json.jobs).Count; file = $file; skipped = (@($r.json.skipped | Where-Object { $_ } | ForEach-Object { Short "$(if ($_.model) { $_.model } else { $_ })" }) -join ','); resumed = (@($r.json.resumed | Where-Object { $_ } | ForEach-Object { Short "$(if ($_.model) { $_.model } else { $_ })" }) -join ',') } $r.json
     }
     'fill' {
-        Renew
-        $status = Compiler 'plan-status'
-        if (-not $status.json -or -not ($status.json.plans -is [Array])) { Fail 'plan-status' $status; break }
-        $plans = @($status.json.plans)
-        Save (Batch-File 'plan-status.json') $plans
-        # R233/R234: the batch's planned models register their references before the fill: one command for
-        # the block, then each unit the command does not answer on its own, as the ledger decides it.
-        $held = if ($Models) { @(Held-Of $Models) } else { @(Held) }
-        $deferred = @()
-        if ($held.Count) {
-            $planned = @($held | Where-Object { $at = Address $_; $plans | Where-Object { $_.model -eq $at -and $_.status -eq 'planned' } })
-            if ($planned.Count) {
-                $deps = Run @('model-deps', '-Out', $Out, '-Units', (($planned | ForEach-Object { "$($_.id):$($_.token)" }) -join ','))
-                $rows = @()
-                if ($deps.json -and $deps.json.kind -eq 'model_deps_batch' -and ($deps.json.results -is [Array])) { $rows = @($deps.json.results) }
-                else {
-                    # A batch line that did not come back whole is never read as "resolved": the ledger says
-                    # which units model-deps already released, and only a unit still claimed runs it alone.
-                    Write-Host 'model-deps: no readable batch line; the ledger decides each model.'
-                }
-                if (-not $rows.Count) {
-                    $states = @()
-                    $read = Run @('ledger', 'status', '-Out', $Out, '-Units', (($planned | ForEach-Object { "$($_.id)" }) -join ','))
-                    if ($read.json -and ($read.json.units -is [Array])) { $states = @($read.json.units) }
-                    foreach ($u in $planned) {
-                        $at = Address $u
-                        $heldRow = @($states | Where-Object { $_ -and $_.id -eq $u.id }) | Select-Object -First 1
-                        if ($heldRow -and $heldRow.state -eq 'registered') { $deferred += [pscustomobject]@{ model = $at; why = 'waiting' }; continue }
-                        if ($heldRow -and ($heldRow.state -ne 'claimed' -or [int]$heldRow.token -ne [int]$u.token)) { $deferred += [pscustomobject]@{ model = $at; why = 'refused' }; continue }
-                        $one = Run @('model-deps', '-Out', $Out, '-Model', "$at", '-Token', "$($u.token)")
-                        $rows += [pscustomobject]@{ unit = $u.id; ok = $(if ($one.json) { $one.json.ok } else { $null }); waiting = $(if ($one.json) { $one.json.waiting } else { $null }) }
-                    }
-                }
-                foreach ($u in $planned) {
-                    $at = Address $u
-                    $row = @($rows | Where-Object { $_ -and $_.unit -eq $u.id }) | Select-Object -First 1
-                    if (-not $row) { continue }
-                    if ($row.ok -eq $true -and $row.waiting -eq $true) { if (-not ($deferred | Where-Object { $_.model -eq $at })) { $deferred += [pscustomobject]@{ model = $at; why = 'waiting' } } }
-                    elseif ($row.ok -eq $false) { if (-not ($deferred | Where-Object { $_.model -eq $at })) { $deferred += [pscustomobject]@{ model = $at; why = 'refused' } } }
-                }
-            }
-        }
-        $still = @($plans | Where-Object { $_.status -eq 'planned' })
-        $go = @($still | Where-Object { $deferred.model -notcontains $_.model })
-        $derive = @($go | Where-Object { [int]$_.derivations -gt 0 }).Count -gt 0
-        # Empirical models and Level 2 formal models (even with 0 algebraic derivations, e.g. Spence 1973)
-        # are always reviewed against their source/clauses.
-        $review = @($go | Where-Object { $_.review -eq $true -or "$($_.level)" -eq 'empirical' -or ("$($_.level)" -eq 'formal' -and $_.math_unit -ne $true) }).Count -gt 0
-        if ($deferred.Count) {
-            $d = Compiler 'defer' @('-Models', (($deferred | ForEach-Object { $_.model } | Select-Object -Unique) -join ','))
-            if (-not $d.json -or $d.json.ok -ne $true) { Fail 'defer' $d; break }
-        }
-        $line = @{
-            ok = $true; step = 'fill'; plans = $plans.Count; derive = [bool]$derive; review = [bool]$review
-            deferred = (@($deferred | ForEach-Object { "$(Short "$($_.model)"):$($_.why)" }) -join ';')
-            statuses = (Status-List $plans)
-        }
-        if (-not $go.Count) {
-            Save (Batch-File 'jobs.json') @()
-            $line.jobs = 0
-            $line.file = (Join-Path $Drive (Batch-File 'jobs.json'))
-            Reply $line @{ plans = $plans; deferred = $deferred }
+        if (-not $Work.Trim()) {
+            Send-StepFail -Step 'fill' -Reason 'fill requires -Work' -Name $LineName -Out $ModelWork
             break
         }
-        $a = Compiler 'apply' $Limits.Split(' ')
-        if (-not $a.json) { Fail 'apply' $a; break }
-        $failedApply = @($a.json.models | Where-Object { $_ -and "$($_.status)" -eq 'failed' })
-        if ($failedApply.Count -and -not @($a.json.jobs).Count) {
-            $why = ($failedApply | ForEach-Object { "$(Short "$($_.model)"): $($_.error)" }) -join '; '
-            Send-StepFail -Step 'apply' -Reason "apply failed: $why" -Name $LineName -Out $ModelWork -Detail @{ plans = $plans; deferred = $deferred; apply = $a.json }
+        $selection = @($Models.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $held = @(Held | Where-Object { $selection -contains (Address $_) })
+        if (-not $held.Count) {
+            Send-StepFail -Step 'fill' -Reason 'fill has no held claims for -Models' -Name $LineName -Out $ModelWork
             break
         }
-        $file = Jobs 'jobs.json' $a
-        $line.jobs = @($a.json.jobs).Count
-        $line.file = $file
-        if ($failedApply.Count) {
-            $line.failed = (@($failedApply | ForEach-Object { Short "$($_.model)" }) -join ',')
+        $batchName = Batch-File 'fill-batches.json'
+        $renewName = Batch-File 'fill-units.json'
+        Save $batchName @(@{ work = $Work; models = $selection; jobs_file = (Join-Path $Drive (Batch-File 'jobs.json')) })
+        Save $renewName $held
+        $argv = @(
+            'model', '-Step', 'fill', '-Staging', $Out,
+            '-BatchesFile', (Join-Path $Drive $batchName),
+            '-RenewUnits', (Join-Path $Drive $renewName)
+        )
+        $r = Run ($argv + $Docs + $Limits.Split(' '))
+        $stop = Planning-Stop $r
+        if ($stop) { Fail-PlanningStop 'fill' $stop $r.json }
+        $rows = @($r.json.batches | Where-Object { $_ })
+        $result = if ($rows.Count -eq 1) { $rows[0].result } else { $null }
+        if ($null -eq $result -or $result.jobs -isnot [Array] -or
+            (@($result.jobs).Count -eq 0 -and ($r.code -ne 0 -or $r.json.ok -ne $true -or $result.ok -ne $true))) {
+            $why = if ($r.json.error) { $r.json.error }
+                elseif ($rows.Count -eq 1 -and $rows[0].error) { $rows[0].error }
+                elseif ($result.failed) { "fill failed for $($result.failed)" }
+                else { $r.tail }
+            Send-StepFail -Step 'fill' -Reason "$why" -Name $LineName -Out $ModelWork -Detail $r.json
+            break
         }
-        Reply $line @{ plans = $plans; deferred = $deferred; apply = $a.json }
+        $file = Jobs 'jobs.json' @{ json = $result }
+        $pack = {
+            param([string]$Pairs)
+            (@($Pairs.Split(';') | Where-Object { $_ } | ForEach-Object { Short $_ }) -join ';')
+        }
+        Reply @{
+            ok = $true; partial = ($result.ok -ne $true); failed = "$($result.failed)"
+            step = 'fill'; plans = [int]$result.plans; derive = [bool]$result.derive
+            review = [bool]$result.review; jobs = (Count-Of $result.jobs); file = $file
+            deferred = (& $pack "$($result.deferred)"); statuses = (& $pack "$($result.statuses)")
+        } $r.json
     }
     'derive' {
         Renew

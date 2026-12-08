@@ -72,8 +72,35 @@ try {
     $allow = Join-Path $scratch 'allow.txt'; [IO.File]::WriteAllText($allow, '', $utf8)
     $beside = Join-Path $scratch 'place-beside.txt'; [IO.File]::WriteAllText($beside, "$earlier`n", $utf8)
     $log = Join-Path $scratch 'owned.txt'
-    $placed = @(& $Digest open-call - -Allow $allow -Beneath $beside -Log $log 2>&1) ; $code = $LASTEXITCODE
-    Assert ($code -ne 0) 'an empty call file is an error, not a silent no-op'
+    $emptyCalls = Join-Path $scratch 'empty-calls.json'
+    [IO.File]::WriteAllBytes($emptyCalls, @())
+    $emptyFile = Try-Digest @('open-call', $emptyCalls, '-Allow', $allow, '-Beneath', $beside, '-Log', $log)
+    Assert ($emptyFile.code -ne 0) 'an empty call file is an error, not a silent no-op'
+
+    $start = [Diagnostics.ProcessStartInfo]::new($Digest)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardInputEncoding = $utf8
+    foreach ($argument in @('open-call', '-', '-Allow', $allow, '-Beneath', $beside, '-Log', $log)) {
+        $start.ArgumentList.Add($argument)
+    }
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        $proc.StandardInput.Close()
+        $proc.BeginOutputReadLine()
+        $proc.BeginErrorReadLine()
+        $exited = $proc.WaitForExit(10000)
+        if (-not $exited -and -not $proc.HasExited) {
+            try { $proc.Kill($true) } catch { if (-not $proc.HasExited) { throw } }
+            $null = $proc.WaitForExit(1000)
+        }
+        Assert $exited 'open-call exits within 10 seconds when stdin closes'
+        Assert ($proc.ExitCode -ne 0) 'open-call rejects empty stdin'
+    } finally {
+        $proc.Dispose()
+    }
     $callsFile = Join-Path $scratch 'calls.json'
     $claim = '本文的学习外部性放宽 [[{0}]] 的固定技术假设：把技术水平写成可积累的。' -f $earlier
     $calls = @(@{ tool='create_successor'; arguments=@{ at=$earlier; kind='side'; title='学习外部性让技术可以积累'; body=$claim } })

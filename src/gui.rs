@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use crate::connection::optional_plan_hash;
 use crate::link::{BrokenReason, ClassifiedLink, LinkBody, LinkForm, LinkStatus};
 use crate::model::{Emphasis, Facet};
 use crate::ops::{self, Snapshot, TypeChange};
@@ -186,11 +187,22 @@ struct PendingWrite {
     body: Value,
 }
 
-/// The writer lane (#252): every GUI POST is answered here, one at a time and in arrival order,
-/// so two writes from the page never interleave. A request thread only reads a POST's body and
-/// hands it over, so writes that wait for the archive's edit lock while another client writes
-/// never hold the threads that answer reads.
+/// The writer lane (#252): GUI writes run one at a time and in arrival order. Request threads
+/// read the bodies before handing them over, so a writer waiting for the archive's edit lock
+/// does not occupy a request thread.
 type Writes = std::sync::mpsc::Sender<PendingWrite>;
+
+fn writes_on_post(path: &str, body: &Value) -> bool {
+    match path {
+        "/api/connection" => body["tool"].as_str().is_some_and(crate::connection::is_write_tool),
+        // Batch and structural previews can acquire the edit lock or simulate writes.
+        "/api/create" | "/api/literature" | "/api/literature/type" | "/api/edit"
+        | "/api/metadata" | "/api/delete" | "/api/move" | "/api/batch" | "/api/export"
+        | "/api/insert" | "/api/reply" | "/api/lock" | "/api/unlock" | "/api/lock/note"
+        | "/api/scholar/artifact" | "/api/spreads" => true,
+        _ => false,
+    }
+}
 
 /// The request threads and the writer thread of one GUI server.
 struct Pool {
@@ -217,37 +229,46 @@ fn serve(server: &Arc<Server>, app: Arc<App>) -> Result<Pool> {
             })
             .context("failed to start the GUI writer thread")?
     };
-    let mut workers = Vec::with_capacity(REQUEST_THREADS);
-    for _ in 0..REQUEST_THREADS {
-        let server = Arc::clone(server);
-        let app = Arc::clone(&app);
-        let stopping = Arc::clone(&stopping);
-        let writes = writes.clone();
-        workers.push(
-            thread::Builder::new()
-                .name("zt-gui".to_string())
-                .spawn(move || {
-                    loop {
-                        match server.recv() {
-                            // A fault in one request must not take the GUI down with it.
-                            Ok(request) => {
-                                let _ = panic::catch_unwind(AssertUnwindSafe(|| app.handle(request, &writes)));
-                            }
-                            // An unblock ends the thread when the pool stops; a failed accept does not.
-                            Err(_) if stopping.load(std::sync::atomic::Ordering::SeqCst) => break,
-                            Err(_) => {}
-                        }
-                    }
-                })
-                .context("failed to start a GUI thread")?,
-        );
-    }
-    Ok(Pool {
+    let mut pool = Pool {
         server: Arc::clone(server),
-        workers,
+        workers: Vec::with_capacity(REQUEST_THREADS),
         writer,
         stopping,
-    })
+    };
+    for _ in 0..REQUEST_THREADS {
+        let server = Arc::clone(&pool.server);
+        let app = Arc::clone(&app);
+        let stopping = Arc::clone(&pool.stopping);
+        let worker_writes = writes.clone();
+        let worker = thread::Builder::new()
+            .name("zt-gui".to_string())
+            .spawn(move || {
+                loop {
+                    match server.recv() {
+                        // A fault in one request must not take the GUI down with it.
+                        Ok(request) => {
+                            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                                app.handle(request, &worker_writes)
+                            }));
+                        }
+                        // An unblock ends the thread when the pool stops; a failed accept does not.
+                        Err(_) if stopping.load(std::sync::atomic::Ordering::SeqCst) => break,
+                        Err(_) => {}
+                    }
+                }
+            })
+            .context("failed to start a GUI thread");
+        match worker {
+            Ok(worker) => pool.workers.push(worker),
+            Err(error) => {
+                // Release our sender so the writer exits after the workers drop theirs.
+                drop(writes);
+                pool.stop();
+                return Err(error);
+            }
+        }
+    }
+    Ok(pool)
 }
 
 impl Pool {
@@ -753,10 +774,45 @@ struct CacheState {
 
 struct Cached {
     version: i64,
-    snapshot: Arc<Snapshot>,
+    snapshot: Arc<GuiSnapshot>,
     /// The overview of this Snapshot, which the page asks for every few seconds to notice
     /// changes; made on the first ask.
     overview: Option<Value>,
+}
+
+struct GuiSnapshot {
+    snapshot: Snapshot,
+    card_ids: BTreeMap<i64, String>,
+}
+
+impl GuiSnapshot {
+    fn read(root: &Path) -> Result<Self> {
+        let conn = crate::open_existing_db(root)?;
+        let read = conn.unchecked_transaction()?;
+        let snapshot = Snapshot::load(&read)?;
+        // SQLite can reuse a deleted Card row. Read identities with the Card text and revision.
+        let card_ids = read
+            .prepare("SELECT card_row, card_id FROM card_identity WHERE status = 'live'")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        read.commit()?;
+        Ok(Self { snapshot, card_ids })
+    }
+
+    fn card_id(&self, row: i64) -> Result<&str> {
+        self.card_ids
+            .get(&row)
+            .map(String::as_str)
+            .with_context(|| format!("Card row {row} has no live identity"))
+    }
+}
+
+impl std::ops::Deref for GuiSnapshot {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        &self.snapshot
+    }
 }
 
 /// Ends a build however it ends, so a failed or panicking build never leaves the readers waiting.
@@ -781,12 +837,12 @@ impl Snapshots {
     }
 
     /// The current Snapshot, or the previous one while another reader builds the current one.
-    fn get(&self) -> Result<Arc<Snapshot>> {
+    fn get(&self) -> Result<Arc<GuiSnapshot>> {
         Ok(self.read(false)?.0)
     }
 
     /// The Snapshot of the box as it is now, waiting for a build that is running.
-    fn fresh(&self) -> Result<Arc<Snapshot>> {
+    fn fresh(&self) -> Result<Arc<GuiSnapshot>> {
         Ok(self.read(true)?.0)
     }
 
@@ -797,7 +853,7 @@ impl Snapshots {
 
     /// A Snapshot and whether it is the current one (`false`: the previous one, answered while
     /// another reader builds the current one).
-    fn read(&self, fresh: bool) -> Result<(Arc<Snapshot>, bool)> {
+    fn read(&self, fresh: bool) -> Result<(Arc<GuiSnapshot>, bool)> {
         let mut state = self.lock();
         loop {
             let version = self.version(&mut state)?;
@@ -826,7 +882,7 @@ impl Snapshots {
             drop(self.build_gate.lock().unwrap_or_else(|poison| poison.into_inner()));
             // The version was asked before the read: a commit in between makes the next request
             // read again rather than keep a stale Snapshot.
-            let snapshot = Arc::new(Snapshot::read(&self.root)?);
+            let snapshot = Arc::new(GuiSnapshot::read(&self.root)?);
             let mut state = self.lock();
             state.current = Some(Cached {
                 version,
@@ -847,7 +903,7 @@ impl Snapshots {
         {
             return Ok(version);
         }
-        let probe = crate::open_db(&self.root)?;
+        let probe = crate::open_existing_db(&self.root)?;
         let version = data_version(&probe)?;
         state.probe = Some(probe);
         state.current = None;
@@ -883,7 +939,7 @@ impl Snapshots {
         Ok(overview)
     }
 
-    fn kept_overview(&self, snapshot: &Arc<Snapshot>) -> Option<Value> {
+    fn kept_overview(&self, snapshot: &Arc<GuiSnapshot>) -> Option<Value> {
         let state = self.lock();
         let cached = state.current.as_ref()?;
         Arc::ptr_eq(&cached.snapshot, snapshot)
@@ -942,6 +998,15 @@ fn chart_id(page: &str) -> String {
         .collect()
 }
 
+/// The live frame's `data-chart` value is also the path copied by the enlarged sheet. The
+/// optional suffix lets either frame recover a stored chart with the same GET after eviction.
+fn chart_path(id: &str, card_id: Option<&str>, ordinal: usize) -> String {
+    match card_id.filter(|id| crate::coord::is_uuid(id)) {
+        Some(card_id) => format!("{id}/{card_id}/{ordinal}"),
+        None => id.to_string(),
+    }
+}
+
 /// One failed GUI request. A Tree Lock refusal keeps its structured facts, so the page can name the
 /// Locked tree, the Lock and the pinned sources instead of printing one opaque line; a Card-check
 /// refusal keeps its typed contract the same way, so the desk can show the fault lines and keep
@@ -950,6 +1015,7 @@ struct ApiError {
     message: String,
     refusal: Option<Value>,
     check: Option<Value>,
+    spread_current: Option<Value>,
 }
 
 impl ApiError {
@@ -958,6 +1024,7 @@ impl ApiError {
             message: message.into(),
             refusal: None,
             check: None,
+            spread_current: None,
         }
     }
 }
@@ -969,6 +1036,7 @@ impl From<anyhow::Error> for ApiError {
                 message: refusal.to_string(),
                 refusal: Some(refusal.value()),
                 check: None,
+                spread_current: None,
             };
         }
         if let Some(refusal) = error.downcast_ref::<crate::tree_lock::IndexRefusal>() {
@@ -976,6 +1044,7 @@ impl From<anyhow::Error> for ApiError {
                 message: refusal.to_string(),
                 refusal: Some(refusal.value()),
                 check: None,
+                spread_current: None,
             };
         }
         if let Some(refusal) = error.downcast_ref::<crate::gate::Refusal>() {
@@ -983,6 +1052,7 @@ impl From<anyhow::Error> for ApiError {
                 message: refusal.to_string(),
                 refusal: None,
                 check: Some(refusal.value()),
+                spread_current: None,
             };
         }
         if let Some(incomplete) = error.downcast_ref::<crate::gate::Incomplete>() {
@@ -990,6 +1060,7 @@ impl From<anyhow::Error> for ApiError {
                 message: incomplete.to_string(),
                 refusal: None,
                 check: Some(incomplete.value()),
+                spread_current: None,
             };
         }
         Self::new(format!("{error:#}"))
@@ -1147,8 +1218,7 @@ impl App {
                 return;
             }
             (Method::Get, path) if path.starts_with("/chart/") => {
-                let id = &path["/chart/".len()..];
-                match self.charts.get(id) {
+                match self.chart(&path["/chart/".len()..], &query) {
                     Some(page) => {
                         let theme = match query.get("theme").map(String::as_str) {
                             Some("dark") => "dark",
@@ -1160,7 +1230,7 @@ impl App {
                         request,
                         404,
                         "text/plain",
-                        "chart expired; reopen the Card".to_string(),
+                        "chart not found".to_string(),
                     ),
                 }
                 return;
@@ -1232,7 +1302,7 @@ impl App {
             }
             return;
         }
-        if method == Method::Post {
+        if method == Method::Post && writes_on_post(&path, &body) {
             // The body has arrived: the write waits on the writer lane, not on this thread (#252).
             let write = PendingWrite { request, path, query, body };
             if let Err(std::sync::mpsc::SendError(write)) = writes.send(write) {
@@ -1357,8 +1427,39 @@ impl App {
         }
     }
 
-    fn snapshot(&self) -> Result<Arc<Snapshot>> {
+    fn snapshot(&self) -> Result<Arc<GuiSnapshot>> {
         self.snapshots.get()
+    }
+
+    fn chart(&self, path: &str, query: &BTreeMap<String, String>) -> Option<String> {
+        let (id, locator) = path
+            .split_once('/')
+            .map_or((path, None), |(id, locator)| (id, Some(locator)));
+        if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        if let Some(page) = self.charts.get(id) {
+            return Some(page);
+        }
+        let (card_id, ordinal) = match locator {
+            Some(locator) => locator.split_once('/')?,
+            None => (query.get("card_id")?.as_str(), query.get("ordinal")?.as_str()),
+        };
+        if !crate::coord::is_uuid(card_id) {
+            return None;
+        }
+        let ordinal = ordinal.parse().ok()?;
+        let snapshot = self.snapshots.fresh().ok()?;
+        let card = snapshot.cards.iter().find(|card| {
+            snapshot.card_ids.get(&card.row_id).is_some_and(|stored| stored == card_id)
+        })?;
+        let source = chart_source_at(&snapshot.parsed.get(&card.address)?.body, ordinal)?;
+        let page = chart_page(&source, &snapshot, None);
+        if chart_id(&page) != id {
+            return None;
+        }
+        self.charts.add(page.clone());
+        Some(page)
     }
 
     fn overview(&self) -> ApiResult {
@@ -1406,7 +1507,7 @@ impl App {
         serde_json::from_str(&raw).map_err(|error| ApiError::new(error.to_string()))
     }
 
-    /// One tree's answer as JSON text, assembled from the Snapshot's cached summaries (#243).
+    /// One tree's answer as JSON text, with the summaries of its filing members (#243).
     fn tree_raw(&self, tree: &str) -> std::result::Result<String, ApiError> {
         let mut snapshot = self.snapshot()?;
         // The coordinates (the stamps and the projection) are read at the request, in one read
@@ -1415,7 +1516,7 @@ impl App {
         // reads makes the answer use the fresh Snapshot.
         let mut coordinates = None;
         for attempt in 0..3 {
-            let conn = crate::open_db(&self.root)?;
+            let conn = crate::open_existing_db(&self.root)?;
             let read = conn.unchecked_transaction()?;
             if crate::link_index::revision(&read)? == snapshot.revision() {
                 let id = crate::tree_id(&crate::tree_root_address(tree)).to_string();
@@ -1430,21 +1531,22 @@ impl App {
                 snapshot = self.snapshots.fresh()?;
             }
         }
-        let ((coordinates, coordinate_cards, connections), elsewhere, crossings) = coordinates
+        let ((role, coordinates, coordinate_cards, connections), elsewhere, crossings) = coordinates
             .ok_or_else(|| ApiError::new("the archive kept changing while the tree was read; read it again".to_string()))?;
         let root = crate::tree_root_address(tree);
         let Some(root_card) = snapshot.by_address.get(&root) else {
             return Err(ApiError::new(format!("tree `{tree}` does not exist")));
         };
         let cards = snapshot
-            .summaries()
-            .tree_cards(snapshot.filing_tree(root_card))
+            .tree_cards_raw(snapshot.filing_tree(root_card))
             .unwrap_or_else(|| "[]".to_string());
+        let role = role.unwrap_or(if root_card.is_lit { "literature" } else { "topic" });
         let head = json!({
             "tree": tree,
             "root": root,
             "workspace": root_card.workspace.id(),
-            "kind": if root_card.is_lit { "literature" } else { "topic" },
+            "kind": role,
+            "role": role,
             "title": snapshot.title(&root),
             "archive_revision": snapshot.revision(),
         })
@@ -1464,9 +1566,9 @@ impl App {
         conn: &rusqlite::Connection,
         snapshot: &Snapshot,
         tree: &str,
-    ) -> Result<(Value, Value, Value)> {
+    ) -> Result<(Option<&'static str>, Value, Value, Value)> {
         if !crate::coord::installed(conn) {
-            return Ok((json!([]), json!({}), json!([])));
+            return Ok((None, json!([]), json!({}), json!([])));
         }
         let tree = crate::coord::resolve_any_tree(conn, tree)?;
         let shape = crate::coord::load_tree_shape(conn, &tree)?;
@@ -1523,7 +1625,7 @@ impl App {
             .iter()
             .map(|edge| crate::connection::edge_value(conn, &shape, edge))
             .collect::<Result<Vec<_>>>()?;
-        Ok((json!(coordinates), Value::Object(cards), json!(connections)))
+        Ok((Some(tree.role.id()), json!(coordinates), Value::Object(cards), json!(connections)))
     }
 
     fn graph(&self) -> ApiResult {
@@ -1638,7 +1740,9 @@ impl App {
             args.reports = projection.candidates.clone();
             status = projection.json(selected);
         }
-        let mut value = crate::entry::distant(&snapshot, &args)?;
+        let mut value = crate::entry::distant(&snapshot, &args, |row| {
+            snapshot.card_id(row).map(str::to_owned)
+        })?;
         if !status.is_null() {
             value["report"] = status;
         }
@@ -1663,6 +1767,7 @@ impl App {
             .get(target)
             .ok_or_else(|| ApiError::new(format!("card `{target}` does not exist")))?;
         let parsed = &snapshot.parsed[&card.address];
+        let card_id = snapshot.card_id(card.row_id)?;
         let context = if crate::is_tree_root(card) {
             "tree-root"
         } else {
@@ -1693,6 +1798,8 @@ impl App {
         };
         let mut value = json!({
             "address": card.address,
+            "card_id": card_id,
+            "archive_revision": snapshot.revision(),
             "tree": tree,
             "workspace": card.workspace.id(),
             "kind": ops::kind(card),
@@ -1716,7 +1823,7 @@ impl App {
             // fingerprint (§4.5, D086-D087): both computed from the authored text, stored nowhere.
             "restatement": crate::entry::is_restatement_entry(&parsed.body),
             "statement_fingerprint": crate::card::statement_fingerprint(&parsed.body),
-            "html": render_markdown(&parsed.body, &snapshot, &self.charts),
+            "html": self.render_body(&parsed.body, &snapshot, Some(card_id)),
             "bibtex": card.bibtex,
             "citation_key": card.citation_key,
             "parent": snapshot.nav(crate::parent_location(&card.address)),
@@ -1918,6 +2025,14 @@ impl App {
         Ok(json!({ "broken": snapshot.broken(None)? }))
     }
 
+    fn render_body(&self, body: &str, snapshot: &Snapshot, card_id: Option<&str>) -> String {
+        render_card(body, snapshot, Target::Gui {
+            charts: &self.charts,
+            root: Some(&self.root),
+            card_id,
+        })
+    }
+
     fn render(&self, body: &Value) -> ApiResult {
         let text = str_field(body, "text")?;
         let literature = body
@@ -1937,13 +2052,13 @@ impl App {
                     .map(|error| error.to_string());
                 json!({
                     "title": parsed.title,
-                    "html": render_markdown(&parsed.body, &snapshot, &self.charts),
+                    "html": self.render_body(&parsed.body, &snapshot, None),
                     "error": issue,
                 })
             }
             Err(error) => json!({
                 "title": "",
-                "html": render_markdown(&text, &snapshot, &self.charts),
+                "html": self.render_body(&text, &snapshot, None),
                 "error": error.to_string(),
             }),
         })
@@ -1952,6 +2067,7 @@ impl App {
     fn create(&self, body: &Value) -> ApiResult {
         let kind = str_field(body, "kind")?;
         let text = str_field(body, "text")?;
+        crate::artifact::require_present(&self.root, &text)?;
         let part = crate::model::Part::from_args(
             facet_field(body)?.flatten(),
             emphasis_field(body)?.flatten(),
@@ -1977,55 +2093,41 @@ impl App {
         if form.is_some() && (card_type != CardType::Model || part.is_some()) {
             return Err(ApiError::new(crate::math::FORM_NEEDS_MODEL_CARD.to_string()));
         }
+        crate::gate::validate_level_and_form(level, form)?;
         let term = term_for_type(body, card_type)?;
-        let (location, mut accepted) = match kind.as_str() {
+        let meta = crate::CreateMeta {
+            card_type,
+            part,
+            level,
+            hub_level,
+            form,
+            term,
+        };
+        let (location, accepted) = match kind.as_str() {
             "topic" if card_type != CardType::Idea => {
                 return Err(ApiError::new(
                     "only Regular Cards can be Event, Finding, Model, Hub, Term, or Cited Cards".to_string(),
                 ));
             }
             "topic" => ops::create_topic(&self.root, ACCESS, workspace_field(body)?, &text)?,
-            "direct" => ops::create_successor_with_term(
-                &self.root,
-                ACCESS,
-                ops::Successor::Direct,
-                &str_field(body, "at")?,
-                card_type,
-                part.clone(),
-                term.as_deref(),
-                &text,
-            )?,
-            "side" => ops::create_successor_with_term(
-                &self.root,
-                ACCESS,
-                ops::Successor::Side,
-                &str_field(body, "at")?,
-                card_type,
-                part,
-                term.as_deref(),
-                &text,
-            )?,
+            "direct" | "side" => {
+                let successor = if kind == "direct" {
+                    ops::Successor::Direct
+                } else {
+                    ops::Successor::Side
+                };
+                let at = str_field(body, "at")?;
+                ops::create_successor_with_meta(&self.root, ACCESS, successor, &at, &meta, &text)?
+            }
             other => return Err(ApiError::new(format!("unknown card kind `{other}`"))),
         };
-        if level.is_some() || hub_level.is_some() || form.is_some() {
-            let change = TypeChange {
-                level: level.map(Some),
-                hub_level: hub_level.map(Some),
-                form: form.map(Some),
-                ..TypeChange::default()
-            };
-            let (_, checked) = ops::edit(&self.root, ACCESS, &location, None, change, None)?;
-            if !checked.is_empty() {
-                accepted = checked;
-            }
-        }
         Ok(accepted.value(&location))
     }
 
     fn literature_check(&self, body: &Value) -> ApiResult {
         let bibtex = str_field(body, "bibtex")?;
         let metadata = crate::literature::parse_metadata(&bibtex)?;
-        let conn = crate::open_db(&self.root)?;
+        let conn = crate::open_existing_db(&self.root)?;
         let exists = crate::citation_key_exists_case_insensitive(&conn, &metadata.citation_key)?;
         Ok(json!({
             "citation_key": metadata.citation_key,
@@ -2035,12 +2137,13 @@ impl App {
     }
 
     fn create_literature(&self, body: &Value) -> ApiResult {
+        let text = str_field(body, "text")?;
         let (address, accepted) = ops::create_literature(
             &self.root,
             ACCESS,
             workspace_field(body)?,
             &str_field(body, "bibtex")?,
-            &str_field(body, "text")?,
+            &text,
         )?;
         Ok(accepted.value(&address))
     }
@@ -2072,6 +2175,9 @@ impl App {
         } else {
             body.get("text").and_then(Value::as_str).map(str::to_string)
         };
+        if let Some(text) = &text {
+            crate::artifact::require_present(&self.root, text)?;
+        }
         let (address, accepted) = ops::edit(
             &self.root,
             ACCESS,
@@ -2104,21 +2210,34 @@ impl App {
             &str_field(body, "at")?,
             body.get("into").and_then(Value::as_str),
             confirm_field(body),
-            body.get("plan_hash").and_then(Value::as_str),
+            optional_plan_hash(body)?,
         )?
         .into_value())
     }
 
     /// The Spreads kept for the Table.
     fn spreads(&self) -> ApiResult {
-        let conn = crate::open_db(&self.root)?;
+        let conn = crate::open_existing_db(&self.root)?;
         Ok(crate::spread::load(&conn)?)
     }
 
     /// Replace the Spreads kept for the Table; they change no Card.
     fn save_spreads(&self, body: &Value) -> ApiResult {
-        let conn = crate::open_db(&self.root)?;
-        Ok(crate::spread::save(&conn, body)?)
+        use crate::spread::{SaveOutcome, SaveSpreads};
+        let field = |key: &str| {
+            body.get(key)
+                .cloned()
+                .ok_or_else(|| ApiError::new(format!("missing `{key}` field")))
+        };
+        let save = SaveSpreads { base: field("base")?, doc: field("doc")? };
+        let mut conn = crate::open_db(&self.root)?;
+        match crate::spread::compare_and_save(&mut conn, save)? {
+            SaveOutcome::Saved(doc) => Ok(doc),
+            SaveOutcome::Conflict(current) => Err(ApiError {
+                spread_current: Some(current),
+                ..ApiError::new("spreads changed concurrently; reload or merge against current")
+            }),
+        }
     }
 
     /// Reply to an agent Card with one human Card (S18, #99). Owner-only, like every GUI write, and
@@ -2129,6 +2248,7 @@ impl App {
             &self.root,
             &crate::reply::Request {
                 target: &str_field(body, "at")?,
+                target_card_id: &str_field(body, "card_id")?,
                 base: &str_field(body, "base")?,
                 text: &str_field(body, "text")?,
                 topic: body.get("topic").and_then(Value::as_str),
@@ -2142,7 +2262,7 @@ impl App {
     /// reads the 3 MB of Locks only when they changed, not after every Card write.
     fn locks_fingerprint(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
-        let conn = crate::open_db(&self.root)?;
+        let conn = crate::open_existing_db(&self.root)?;
         let integrity = crate::tree_lock::check(&conn)?;
         let export = crate::tree_lock::export_with(&conn, &integrity)?;
         Ok(Sha256::digest(export.to_string().as_bytes())
@@ -2347,13 +2467,14 @@ impl App {
             _ => return Err(ApiError::new("give either `to` or `before`".to_string())),
         };
         let alone = body.get("alone").and_then(Value::as_bool).unwrap_or(false);
-        Ok(ops::move_card(
+        Ok(ops::move_card_reviewed(
             &self.root,
             ACCESS,
             &str_field(body, "at")?,
             &target,
             alone,
             confirm_field(body),
+            optional_plan_hash(body)?,
         )?
         .into_value())
     }
@@ -2413,16 +2534,36 @@ impl App {
             (_, Some(_)) => CardType::Model,
             (card_type, None) => card_type.unwrap_or_default(),
         };
+        let (level, hub_level) = ops::parse_level_arg(body.get("level"))?;
+        let level = level.flatten();
+        let explicit_hub_level = ops::optional_string(body, "hub_level")?;
+        let hub_level = if explicit_hub_level.is_empty() {
+            hub_level.flatten()
+        } else {
+            Some(crate::hub::HubLevel::parse(&explicit_hub_level)?)
+        };
+        let form = form_field(body)?.flatten();
+        crate::gate::validate_level_and_form(level, form)?;
         let term = term_for_type(body, card_type)?;
-        Ok(ops::insert_card_with_term(
+        let text = str_field(body, "text")?;
+        crate::artifact::require_present(&self.root, &text)?;
+        let meta = crate::CreateMeta {
+            card_type,
+            part,
+            level,
+            hub_level,
+            form,
+            term,
+        };
+        Ok(ops::insert_card_scoped(
             &self.root,
             ACCESS,
             &str_field(body, "before")?,
-            card_type,
-            part,
-            term.as_deref(),
-            &str_field(body, "text")?,
+            &meta,
+            &text,
             confirm_field(body),
+            optional_plan_hash(body)?,
+            None,
         )?
         .into_value())
     }
@@ -2438,8 +2579,9 @@ impl App {
 ///   chart: a sandboxed frame served from `/chart/<id>`.
 /// - Other raw HTML is shown as text, except a few plain inline tags
 ///   (`<sub>`, `<sup>`, `<br>`, `<kbd>`, `<mark>`, …).
+#[cfg(test)]
 fn render_markdown(body: &str, snapshot: &Snapshot, charts: &Charts) -> String {
-    render_card(body, snapshot, Target::Gui(charts))
+    render_card(body, snapshot, Target::Gui { charts, root: None, card_id: None })
 }
 
 /// Who reads a rendered Card. The GUI answers routes on the service; a portable export has no
@@ -2447,14 +2589,14 @@ fn render_markdown(body: &str, snapshot: &Snapshot, charts: &Charts) -> String {
 /// Document links and the charts, and nowhere else.
 #[derive(Clone, Copy)]
 enum Target<'a> {
-    Gui(&'a Charts),
+    Gui { charts: &'a Charts, root: Option<&'a Path>, card_id: Option<&'a str> },
     Portable(&'a Portable),
 }
 
 impl<'a> Target<'a> {
-    fn keep_chart(self, page: String) -> String {
+    fn keep_chart(self, page: String, ordinal: usize) -> String {
         match self {
-            Target::Gui(charts) => charts.add(page),
+            Target::Gui { charts, card_id, .. } => chart_path(&charts.add(page), card_id, ordinal),
             Target::Portable(portable) => {
                 let id = chart_id(&page);
                 portable.charts.borrow_mut().insert(id.clone(), page);
@@ -2559,20 +2701,96 @@ pub(crate) fn portable_viewer() -> String {
     page.replacen("</head>", &head, 1).replacen("</body>", &scripts, 1)
 }
 
-fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
-    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
+fn card_markdown_source(body: &str) -> String {
+    fence_html_charts(&protect_table_pipes(&normalize_math_delimiters(body)))
+}
+
+fn card_markdown(source: &str) -> pulldown_cmark::OffsetIter<'_> {
+    use pulldown_cmark::{Options, Parser};
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH;
-    let source = fence_html_charts(&protect_table_pipes(&normalize_math_delimiters(body)));
+    Parser::new_ext(source, options).into_offset_iter()
+}
+
+fn chart_text(events: &mut pulldown_cmark::OffsetIter<'_>) -> String {
+    use pulldown_cmark::{Event, TagEnd};
+    let mut source = String::new();
+    for (event, _) in events {
+        match event {
+            Event::Text(text) => source.push_str(&text),
+            Event::End(TagEnd::CodeBlock) => break,
+            _ => {}
+        }
+    }
+    source
+}
+
+fn chart_source_at(body: &str, ordinal: usize) -> Option<String> {
+    use pulldown_cmark::{CodeBlockKind, Event, Tag};
+    let source = card_markdown_source(body);
+    let mut parser = card_markdown(&source);
+    let mut index = 0;
+    while let Some((event, _)) = parser.next() {
+        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = event
+            && is_chart_info(&info)
+        {
+            let text = chart_text(&mut parser);
+            if index == ordinal {
+                return Some(text);
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Station bookmarks and navigation paths use the station route. Only parsed link
+/// destinations reach this function, including those supplied by reference definitions.
+fn place_href(destination: &str, target: Target<'_>) -> Option<String> {
+    let place = destination.strip_prefix("place:");
+    let path = place.unwrap_or(destination);
+    if place.is_some() && !path.is_empty() && path.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+    }) {
+        return Some(format!("#/place/{}", percent_encode(path)));
+    }
+    let Target::Gui { root: Some(root), .. } = target else {
+        return None;
+    };
+    let path = percent_decode(path);
+    if !path.contains('/') || (place.is_none()
+        && !crate::coord::is_coordinate(&path)
+        && !crate::is_valid_location(&path))
+    {
+        return None;
+    }
+    let conn = crate::open_existing_db(root).ok()?;
+    let coord = crate::coord::resolve_coordinate_path(&conn, &path).ok()?;
+    Some(format!("#/place/{}", percent_encode(&coord.coord_id)))
+}
+
+fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
+    use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd, html};
+    let source = card_markdown_source(body);
+    let mut parser = card_markdown(&source);
+    let reference_places: BTreeMap<_, _> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, definition)| {
+            let destination = definition.dest.to_string();
+            let href = place_href(&destination, target);
+            (destination, href)
+        })
+        .collect();
     let mut events: Vec<Event> = Vec::new();
     let mut pending = String::new();
     let mut in_code_block = false;
-    let mut chart: Option<String> = None;
+    let mut chart_ordinal = 0;
     let mut figure: Option<(String, String)> = None;
-    let mut in_document = false;
+    let mut custom_link_close = None;
     let flush = |pending: &mut String, events: &mut Vec<Event>, in_code_block: bool| {
         if pending.is_empty() {
             return;
@@ -2584,7 +2802,7 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
             events.extend(link_events(&text, snapshot, target));
         }
     };
-    for event in Parser::new_ext(&source, options) {
+    while let Some((event, span)) = parser.next() {
         if let Some((_, caption)) = figure.as_mut() {
             match event {
                 Event::Text(text)
@@ -2599,31 +2817,23 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
             }
             continue;
         }
-        if let Some(chart_source) = chart.as_mut() {
-            match event {
-                Event::Text(text) => chart_source.push_str(&text),
-                Event::End(TagEnd::CodeBlock) => {
-                    let page = chart_page(chart_source, snapshot, match target {
-                        Target::Portable(portable) => Some(portable),
-                        Target::Gui(_) => None,
-                    });
-                    let id = target.keep_chart(page);
-                    events.push(Event::Html(
-                        format!(
-                            "<figure class=\"zt-chart\"><iframe class=\"zt-chart-frame\" data-chart=\"{id}\" loading=\"lazy\" title=\"Chart\"></iframe></figure>\n"
-                        )
-                        .into(),
-                    ));
-                    chart = None;
-                }
-                _ => {}
-            }
-            continue;
-        }
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if is_chart_info(&info) => {
                 flush(&mut pending, &mut events, in_code_block);
-                chart = Some(String::new());
+                let chart_source = chart_text(&mut parser);
+                let portable = match target {
+                    Target::Portable(portable) => Some(portable),
+                    Target::Gui { .. } => None,
+                };
+                let page = chart_page(&chart_source, snapshot, portable);
+                let path = target.keep_chart(page, chart_ordinal);
+                chart_ordinal += 1;
+                events.push(Event::Html(
+                    format!(
+                        "<figure class=\"zt-chart\"><iframe class=\"zt-chart-frame\" data-chart=\"{path}\" loading=\"lazy\" title=\"Chart\"></iframe></figure>\n"
+                    )
+                    .into(),
+                ));
             }
             Event::Start(Tag::Image { dest_url, .. })
                 if dest_url.starts_with(crate::artifact::SCHEME) =>
@@ -2634,24 +2844,51 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
                     String::new(),
                 ));
             }
-            Event::Start(Tag::Link { dest_url, .. })
-                if dest_url.starts_with(crate::scholar::DOCUMENT_SCHEME) =>
-            {
+            Event::Start(Tag::Link { ref dest_url, ref title, .. }) => {
                 flush(&mut pending, &mut events, in_code_block);
-                in_document = true;
-                events.push(Event::InlineHtml(document_open(&dest_url, target).into()));
+                if dest_url.starts_with(crate::scholar::DOCUMENT_SCHEME) {
+                    custom_link_close = Some(document_close(target));
+                    events.push(Event::InlineHtml(document_open(dest_url, target).into()));
+                } else {
+                    let href = reference_places.get(dest_url.as_ref()).cloned()
+                        .unwrap_or_else(|| place_href(dest_url, target));
+                    if let Some(href) = href {
+                        let hint = if title.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" title=\"{}\"", escape_html(title))
+                        };
+                        let authored = escape_html(dest_url);
+                        custom_link_close = Some("</a>");
+                        events.push(Event::InlineHtml(
+                            format!("<a href=\"{href}\" data-target=\"{authored}\"{hint}>").into(),
+                        ));
+                    } else {
+                        events.push(event);
+                    }
+                }
             }
-            Event::End(TagEnd::Link) if in_document => {
+            Event::End(TagEnd::Link) => {
                 flush(&mut pending, &mut events, in_code_block);
-                in_document = false;
-                events.push(Event::InlineHtml(document_close(target).into()));
+                if let Some(close) = custom_link_close.take() {
+                    events.push(Event::InlineHtml(close.into()));
+                } else {
+                    events.push(event);
+                }
             }
             Event::Text(text) => pending.push_str(&text),
             Event::InlineHtml(raw) if is_plain_inline_tag(&raw) => {
                 flush(&mut pending, &mut events, in_code_block);
                 events.push(Event::InlineHtml(raw.to_ascii_lowercase().into()));
             }
-            // An HTML comment is a note to editors, not text.
+            // Block comments can arrive as several HTML events.
+            Event::Start(Tag::HtmlBlock) if source[span].trim_start().starts_with("<!--") => {
+                for (event, _) in parser.by_ref() {
+                    if matches!(event, Event::End(TagEnd::HtmlBlock)) {
+                        break;
+                    }
+                }
+            }
             Event::Html(raw) | Event::InlineHtml(raw) if is_html_comment(&raw) => {}
             Event::Html(raw) | Event::InlineHtml(raw) => pending.push_str(&raw),
             other => {
@@ -2668,9 +2905,7 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
     flush(&mut pending, &mut events, in_code_block);
     let mut output = String::new();
     html::push_html(&mut output, events.into_iter());
-    // A station bookmark `[label](place:<id>)` opens the station view (proposal §5): its route is
-    // the placement ID, never a coordinate.
-    output.replace("href=\"place:", "href=\"#/place/")
+    output
 }
 
 /// An artifact shown in a Card: the image, framed like a print clipped to the
@@ -2685,7 +2920,7 @@ fn figure_html(digest: &str, caption: &str, target: Target<'_>) -> String {
         ""
     };
     let source = match target {
-        Target::Gui(_) => format!(" src=\"/artifact/{digest}\""),
+        Target::Gui { .. } => format!(" src=\"/artifact/{digest}\""),
         Target::Portable(portable) => {
             if !digest.is_empty() {
                 portable.figures.borrow_mut().insert(digest.to_string());
@@ -2726,14 +2961,14 @@ fn document_link_open(dest: &str) -> String {
 /// export, so there it is its label alone.
 fn document_open(dest: &str, target: Target<'_>) -> String {
     match target {
-        Target::Gui(_) => document_link_open(dest),
+        Target::Gui { .. } => document_link_open(dest),
         Target::Portable(_) => "<span class=\"zt-doc-label\">".to_string(),
     }
 }
 
 fn document_close(target: Target<'_>) -> &'static str {
     match target {
-        Target::Gui(_) => "</a>",
+        Target::Gui { .. } => "</a>",
         Target::Portable(_) => "</span>",
     }
 }
@@ -3088,12 +3323,13 @@ fn chart_tag(line: &str) -> Option<&'static str> {
     }
     let rest = line.trim_start().strip_prefix('<')?;
     CHART_TAGS.into_iter().find(|tag| {
-        rest.len() >= tag.len()
-            && rest[..tag.len()].eq_ignore_ascii_case(tag)
-            && rest[tag.len()..]
-                .chars()
-                .next()
-                .is_none_or(|ch| ch.is_whitespace() || ch == '>' || ch == '/')
+        rest.split_at_checked(tag.len()).is_some_and(|(name, suffix)| {
+            name.eq_ignore_ascii_case(tag)
+                && suffix
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| ch.is_whitespace() || ch == '>' || ch == '/')
+        })
     })
 }
 
@@ -3286,11 +3522,12 @@ fn link_html(link: &ClassifiedLink, snapshot: &Snapshot, reader: Target<'_>) -> 
         return portable_link_html(link, snapshot, portable);
     }
     let target = escape_html(link.target);
-    let route = percent_encode(link.target);
+    let canonical = snapshot.canonical(link.target);
+    let route = percent_encode(canonical);
     if link.form == LinkForm::Term {
         let label = escape_html(term_label(link));
         let Some(reason) = link.reason else {
-            let meaning = snapshot.term_meaning(link.target).unwrap_or_default();
+            let meaning = snapshot.term_meaning(canonical).unwrap_or_default();
             let title = if meaning.is_empty() {
                 link.target.to_string()
             } else {
@@ -3314,7 +3551,7 @@ fn link_html(link: &ClassifiedLink, snapshot: &Snapshot, reader: Target<'_>) -> 
         // The Card is read at its address today: a promoted handle keeps its authored spelling and
         // shows the Card's live title (Astra round 1). An untitled Connection root (titled with its
         // own handle) shows its address alone, never "~7 ~7".
-        LinkStatus::Valid => match snapshot.by_address.get(snapshot.canonical(link.target)).and_then(|card| card.facet.as_ref()) {
+        LinkStatus::Valid => match snapshot.by_address.get(canonical).and_then(|card| card.facet.as_ref()) {
             Some(facet) => format!(
                 "<a class=\"zt-link\" href=\"#/card/{route}\" data-target=\"{target}\" title=\"{target}\"><span class=\"zt-link-addr zt-link-facet\">{}</span><span class=\"zt-link-title\">{}</span></a>",
                 escape_html(facet.id()),
@@ -3346,9 +3583,8 @@ fn link_title(snapshot: &Snapshot, target: &str) -> String {
     if untitled_root { String::new() } else { title }
 }
 
-/// A live Link in a portable export (#258). Inside the tree it is the route alone: Links are the
-/// largest part of an export, so it repeats nothing the reader does not use. Outside the tree it
-/// keeps what the sentence needs and goes nowhere, because that Card is not in the export.
+/// A live Link in a portable export (#258). Links inside the export carry the authored target
+/// and a route to the local Card. Outside Links retain their labels.
 fn portable_link_html(link: &ClassifiedLink, snapshot: &Snapshot, portable: &Portable) -> String {
     const OUTSIDE: &str = "not in this portable export";
     // A handle Link routes to the Card's address today; the citation keeps the authored spelling.
@@ -3366,7 +3602,8 @@ fn portable_link_html(link: &ClassifiedLink, snapshot: &Snapshot, portable: &Por
         };
         let hint = escape_html(&hint);
         return if inside {
-            format!("<a class=\"zt-link zt-term\" href=\"#/card/{route}\" title=\"{hint}\">{label}</a>")
+            let meaning = escape_html(meaning);
+            format!("<a class=\"zt-link zt-term\" href=\"#/card/{route}\" data-target=\"{address}\" data-meaning=\"{meaning}\" title=\"{hint}\">{label}</a>")
         } else {
             format!("<span class=\"zt-link zt-term outside\" title=\"{hint} · {OUTSIDE}\">{label}</span>")
         };
@@ -3384,9 +3621,9 @@ fn portable_link_html(link: &ClassifiedLink, snapshot: &Snapshot, portable: &Por
     let body = if title.is_empty() { head } else { format!("{head}<span class=\"zt-link-title\">{title}</span>") };
     match (inside, facet.is_some()) {
         (true, true) => {
-            format!("<a class=\"zt-link\" href=\"#/card/{route}\" title=\"{address}\">{body}</a>")
+            format!("<a class=\"zt-link\" href=\"#/card/{route}\" data-target=\"{address}\" title=\"{address}\">{body}</a>")
         }
-        (true, false) => format!("<a class=\"zt-link\" href=\"#/card/{route}\">{body}</a>"),
+        (true, false) => format!("<a class=\"zt-link\" href=\"#/card/{route}\" data-target=\"{address}\">{body}</a>"),
         (false, _) => format!(
             "<span class=\"zt-link outside\" title=\"{address} · {OUTSIDE}\">{body}</span>"
         ),
@@ -3665,25 +3902,30 @@ fn tree_prints(snapshot: &Snapshot) -> Vec<Value> {
         .collect()
 }
 
-/// An API answer: 200 with the value, 409 with a refusal, else 400 with the error and any check.
 fn respond_result(request: Request, result: ApiResult) {
+    let (status, value) = api_response(result);
+    respond_json(request, status, &value);
+}
+
+/// An API answer with its HTTP status, including the current Spread document after a conflict.
+fn api_response(result: ApiResult) -> (u16, Value) {
     match result {
-        Ok(value) => respond_json(request, 200, &value),
+        Ok(value) => (200, value),
         Err(error) => {
             let mut value = json!({ "error": error.message });
-            let status = match error.refusal {
-                Some(refusal) => {
-                    value["refusal"] = refusal;
-                    409
-                }
-                None => {
-                    if let Some(check) = error.check {
-                        value["check"] = check;
-                    }
-                    400
-                }
-            };
-            respond_json(request, status, &value);
+            if let Some(current) = error.spread_current {
+                value["code"] = json!("spread_conflict");
+                value["current"] = current;
+                return (409, value);
+            }
+            if let Some(refusal) = error.refusal {
+                value["refusal"] = refusal;
+                return (409, value);
+            }
+            if let Some(check) = error.check {
+                value["check"] = check;
+            }
+            (400, value)
         }
     }
 }
@@ -4752,7 +4994,7 @@ mod tests {
         assert!(refresh.contains("state.locks = locks;"));
         assert!(refresh.contains("paintLocks();"));
         let watch = app_function("watchForChanges");
-        assert!(watch.contains("if (overview.fingerprint !== state.fingerprint) await refresh();"));
+        assert!(watch.contains("if (overview.fingerprint !== state.fingerprint || overview.revision !== state.revision\n        || overview.locks !== state.locksPrint) await refresh(overview);"));
         assert!(!watch.contains("api('locks')"), "the 4 s poll itself reads only the overview");
         assert_eq!(APP_JS.matches("setInterval(").count(), 2, "no new polling loop");
         assert!(APP_JS.contains("setInterval(watchForChanges, 4000);"));
@@ -5303,13 +5545,22 @@ mod tests {
 
     #[test]
     fn a_portable_table_is_kept_as_the_reader_lays_it() {
-        let Some(answers) = portable_js("[ask('spreads').body, ask('spreads', 'POST', { current: 'a', spreads: [{ name: 'a', cards: [] }] }).status, ask('spreads').body]") else {
+        let Some(answers) = portable_js("(() => {
+          const base = ask('spreads').body;
+          const doc = { current: 'a', spreads: [{ id: 'a', name: 'a', cards: [] }] };
+          const saved = ask('spreads', 'POST', { base, doc });
+          const stale = { current: 'b', spreads: [{ id: 'b', name: 'b', cards: [] }] };
+          return [base, saved, ask('spreads', 'POST', { base, doc: stale }), ask('spreads').body];
+        })()") else {
             eprintln!("node is not installed; the portable rules were not run");
             return;
         };
         assert_eq!(answers[0], json!({ "current": null, "spreads": [] }));
-        assert_eq!(answers[1], 200);
-        assert_eq!(answers[2]["current"], "a");
+        assert_eq!(answers[1]["status"], 200);
+        assert_eq!(answers[2]["status"], 409);
+        assert_eq!(answers[2]["body"]["code"], "spread_conflict");
+        assert_eq!(answers[2]["body"]["current"], answers[1]["body"]);
+        assert_eq!(answers[3]["current"], "a");
     }
 
     #[test]
@@ -5700,6 +5951,7 @@ mod tests {
         assert!(APP_JS.contains("store.get('zt-reply-topic')"), "a stale destination is resolved, not followed");
         assert!(APP_JS.contains("new Topic ${reply.fallback}"), "an empty archive offers the default Topic");
         assert!(APP_JS.contains("target.fingerprint = result.target.authored_fingerprint;"), "a changed target refreshes the captured fingerprint");
+        assert!(APP_JS.contains("target.card_id = result.target.card_id;"), "a changed target refreshes the captured Card ID");
         assert!(APP_JS.contains("'agent-card'"), "the command bar offers reply only for an agent Card");
         // The desk's draft rules live in the DOM-free module the page loads, so the title stays
         // first and the relation selector changes only the supplied prefix.
@@ -5735,6 +5987,7 @@ mod tests {
             .expect("replyTo")..];
         let save = reply_to.find("save: async (text) =>").expect("the reply save");
         assert!(reply_to[save..].contains("api('reply'"), "the save posts the reply");
+        assert!(reply_to[save..].contains("card_id: target.card_id"), "the save binds the reply to the captured Card ID");
         assert!(!reply_to[..save].contains("api('reply'"), "opening or cancelling the desk posts nothing");
         assert!(reply_to.contains("if (!address) return;"), "a cancelled desk saves nothing");
         let saved = reply_to.find("if (result.saved)").expect("the saved branch");
@@ -5870,7 +6123,7 @@ mod tests {
         assert!(shown.contains("classList.add('copied')") && shown.contains("addr-impression") && shown.contains("toast("), "{shown}");
 
         let keys = js_function("function installKeys()");
-        assert!(keys.contains("case 'c': return card ? run(() => copyAddress(card.address)) : undefined;"), "{keys}");
+        assert!(keys.contains("case 'c': return subject.kind === 'coordinate' ? run(() => copyAddress(occurrence.coord)) : card ? run(() => copyAddress(card.address)) : undefined;"), "{keys}");
         assert!(keys.contains("event.key.toLowerCase() === 'c'") && keys.contains("selection.isCollapsed") && keys.contains("isTyping(event.target)"), "{keys}");
         assert!(keys.contains("copyAddress(reading)"), "Ctrl+C with nothing selected copies the coordinate being read: {keys}");
 
@@ -5928,15 +6181,16 @@ mod tests {
         // loses its meaning to the Workspace title.
         let wire = js_function("function wireMarkdown(root)");
         assert!(
-            wire.contains("if (anchor.classList.contains('zt-term')) wireTermLink(anchor, cross);")
+            wire.contains("if (anchor.classList.contains('zt-term')) wireTermLink(anchor, cross, target, meaning);")
                 && wire.contains("else if (cross) anchor.title = anchor.title ? `${wsLabel(cross)} workspace · ${anchor.title}` : `${wsLabel(cross)} workspace`;"),
             "{wire}"
         );
         assert!(
-            wire.contains("anchor.addEventListener('click', (event) => { event.preventDefault(); go(anchor.dataset.target); });"),
-            "the ordinary encoded Card route stays the click: {wire}"
+            wire.contains("anchor.addEventListener('click', follow);")
+                && wire.contains("else location.hash = href;"),
+            "a click follows the anchor route: {wire}"
         );
-        let link = js_function("function wireTermLink(anchor, cross)");
+        let link = js_function("function wireTermLink(anchor, cross, target, meaning)");
         assert!(link.contains("class: 'zt-term-tip', id, 'aria-hidden': 'true'"), "{link}");
         assert!(link.contains("anchor.setAttribute('aria-describedby', id);"), "{link}");
         assert!(link.contains("anchor.removeAttribute('title');"), "{link}");
@@ -5948,8 +6202,8 @@ mod tests {
             "the slip is narrowed to the card and slid back onto it near the right edge: {link}"
         );
         assert!(
-            link.contains("event.key !== ' '") && link.contains("go(anchor.dataset.target);"),
-            "Space follows the link as Enter does: {link}"
+            wire.contains("event.key !== ' '") && wire.contains("follow(event);"),
+            "Space uses the same route as a click: {wire}"
         );
         assert!(
             !link.contains("innerHTML") && !link.contains("html:"),
@@ -6972,7 +7226,7 @@ mod tests {
     fn the_map_names_the_parts_of_a_model_and_leaves_out_its_table_of_contents() {
         let map = APP_JS;
         assert!(map.contains("const ownParts = card.model && card.model.head && card.model.head.address === card.address ? new Set((card.model.parts || []).map((p) => p.address)) : null;"));
-        assert!(map.contains(".filter((at) => !(ownParts && ownParts.has(at)));"));
+        assert!(map.contains("card.outbound.filter((link) => !link.broken && !ownParts?.has(link.address))"));
         assert!(map.contains("if (partStarts.has(n.address)) el.dataset.part = partStarts.get(n.address);"));
         let label = css_rule(".node[data-part]::before");
         assert!(label.contains("content: attr(data-part)") && label.contains("position: absolute"), "{label}");
@@ -7640,13 +7894,11 @@ mod tests {
         assert!(APP_JS.contains("api('ask', { question: checked.question })"));
         assert_eq!(
             APP_JS.matches("api('spreads', body)").count(),
-            2,
-            "Keep sends the one Spread document to the one existing save route"
+            1,
+            "Keep and Table edits share one save route"
         );
-        assert!(
-            APP_JS.contains("const sent = saving.catch(() => {}).then(() => api('spreads', body));"),
-            "Keep confirms the save instead of the debounced Table save"
-        );
+        assert!(APP_JS.contains("const body = { base: sentBase, doc: sent };"));
+        assert!(APP_JS.contains("return self.flush();"), "Keep saves immediately");
         assert!(
             !APP_JS.contains("api('spreads/") && !APP_JS.contains("api('spread'"),
             "no second write route was added for keeping"
@@ -7984,6 +8236,250 @@ mod render_tests {
         .unwrap();
         let snapshot = Snapshot::read(root).expect("snapshot");
         (temp, snapshot)
+    }
+
+    fn app_at(root: &Path) -> App {
+        App {
+            root: root.to_path_buf(),
+            token: "t".to_string(),
+            port: 0,
+            charts: Charts::default(),
+            snapshots: Snapshots::new(root),
+            projections: Projections::installed(),
+        }
+    }
+
+    #[test]
+    fn literature_create_rejects_an_invalid_artifact_in_the_bibtex_title() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let app = app_at(root);
+        let (status, result) = api_response(app.route(
+            &Method::Post,
+            "/api/literature",
+            &BTreeMap::new(),
+            &json!({
+                "bibtex": "@book{Book2026, title={![figure](artifact:short)}}",
+                "text": "# Draft title\n\nPlain body.\n",
+            }),
+        ));
+        assert_eq!(status, 400, "{result}");
+        assert_eq!(
+            result["error"],
+            "the Card shows artifact:short, which must use exactly 64 lowercase ASCII hex digits",
+        );
+        assert!(!crate::db_path(root).exists());
+    }
+
+    #[test]
+    fn literature_check_and_spreads_require_an_existing_archive() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let app = app_at(root);
+        for (method, path, body) in [
+            (
+                Method::Post,
+                "/api/literature/check",
+                json!({"bibtex": "@book{Book2026, title={A book}}"}),
+            ),
+            (Method::Get, "/api/spreads", Value::Null),
+        ] {
+            let (status, result) = api_response(app.route(&method, path, &BTreeMap::new(), &body));
+            assert_eq!(status, 400, "{path}: {result}");
+            assert!(result["error"].as_str().unwrap().contains("failed to open"), "{path}: {result}");
+            assert!(!crate::db_path(root).exists(), "{path} created the database");
+        }
+    }
+
+    #[test]
+    fn spread_post_rejects_a_stale_base_with_the_current_document() {
+        let (temp, _) = snapshot();
+        let app = app_at(temp.path());
+        let query = BTreeMap::new();
+        let post = |body: &Value| api_response(app.route(&Method::Post, "/api/spreads", &query, body));
+        let get = || api_response(app.route(&Method::Get, "/api/spreads", &query, &Value::Null));
+        let (_, base) = get();
+        let doc = json!({ "current": "one", "spreads": [{ "id": "one", "name": "One", "cards": [] }] });
+        let stale = json!({ "current": "two", "spreads": [{ "id": "two", "name": "Two", "cards": [] }] });
+        let save = json!({ "base": base, "doc": doc });
+        assert_eq!(post(&doc).0, 400);
+        assert_eq!(post(&save), (200, doc.clone()));
+        assert_eq!(post(&save), (200, doc.clone()));
+        assert_eq!(
+            post(&json!({ "base": base, "doc": stale })),
+            (409, json!({
+                "code": "spread_conflict",
+                "error": "spreads changed concurrently; reload or merge against current",
+                "current": doc,
+            }))
+        );
+        assert_eq!(get(), (200, doc));
+    }
+
+    #[test]
+    fn read_only_posts_bypass_the_writer_lane() {
+        for path in ["/api/ask", "/api/hub/draft", "/api/hub/check", "/api/render",
+                     "/api/literature/check", "/api/scholar/preview"] {
+            assert!(!writes_on_post(path, &Value::Null), "{path}");
+        }
+        for tool in crate::connection::READ_TOOLS {
+            assert!(!writes_on_post("/api/connection", &json!({ "tool": tool })), "{tool}");
+        }
+        for tool in crate::connection::WRITE_TOOLS {
+            assert!(writes_on_post("/api/connection", &json!({ "tool": tool })), "{tool}");
+        }
+        assert!(writes_on_post("/api/batch", &json!({ "preview": true })));
+        assert!(writes_on_post("/api/spreads", &Value::Null));
+    }
+
+    #[test]
+    fn tree_reads_return_the_registered_role_and_each_connection_edge() {
+        let (temp, _) = snapshot();
+        let connection = |tool, args| crate::connection::run(temp.path(), Access::Owner, tool, &args).unwrap();
+        let tree = connection("create_connection_tree", json!({ "title": "Station map" }));
+        let handle = tree["tree"].as_str().unwrap();
+        let station = connection("add_coordinate", json!({
+            "tree": handle, "parent_coord_id": tree["root_coord_id"], "edge": "direct", "target_at": "0/1",
+        }));
+        let edge = connection("connect_placements", json!({
+            "tree": handle, "from_placement_id": tree["root_coord_id"], "to_placement_id": station["coord_id"],
+            "direction": "directed", "relation_label": "includes",
+        }));
+        let app = app_at(temp.path());
+        let get = |id: &str| api_response(app.route(
+            &Method::Get, "/api/tree", &BTreeMap::from([("id".to_string(), id.to_string())]), &Value::Null,
+        ));
+        let (status, result) = get(handle);
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["role"], "connection");
+        assert_eq!(result["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(result["connections"][0]["connection_id"], edge["connection_id"]);
+        assert_eq!(result["connections"][0]["to_coord_id"], station["coord_id"]);
+        assert_eq!(get("0").1["role"], "topic");
+    }
+
+    #[test]
+    fn outbound_keeps_the_first_form_and_label_for_each_target() {
+        let (temp, _, head) = term_snapshot();
+        let text = format!(
+            "# Links\n\n[[first@{head}]] and [[second@{head}]] alongside [[{head}]]. \
+             [[0/1]] comes before [[description@0/1]].\n"
+        );
+        // Seed a Term use of a non-head too, so both first-occurrence orders are covered.
+        let conn = crate::open_existing_db(temp.path()).unwrap();
+        conn.execute("UPDATE cards SET text = ?1 WHERE location = '0/0'", [&text]).unwrap();
+        let app = app_at(temp.path());
+        let (status, card) = api_response(app.route(
+            &Method::Get, "/api/card", &BTreeMap::from([("at".to_string(), "0/0".to_string())]), &Value::Null,
+        ));
+        assert_eq!(status, 200, "{card}");
+        let links = card["outbound"].as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0]["address"], head.as_str());
+        assert_eq!(links[0]["form"], "term");
+        assert_eq!(links[0]["label"], "first");
+        assert_eq!(links[0]["ordinary_and_term"], true);
+        assert_eq!(links[1]["form"], "ordinary");
+        assert!(links[1].get("label").is_none());
+        assert_eq!(links[1]["ordinary_and_term"], true);
+    }
+
+    #[test]
+    fn markdown_remaps_only_parsed_place_links_including_reference_definitions() {
+        let (temp, snapshot) = snapshot();
+        let conn = crate::open_existing_db(temp.path()).unwrap();
+        let station = crate::coord::resolve_coordinate_path(&conn, "0/1").unwrap().coord_id;
+        let body = format!(
+            "[inline](place:{station}) and [**reference**][station] and [coord](place:0/1).\n\n\
+             [station]: <place:{station}> \"Station title\"\n\n\
+             `[inline code](place:{station})`\n\n\
+             ```markdown\n[station]: place:{station}\n```\n\n\
+             <!-- editor note\n[ghost]: place:{station}\n-->\n\n\
+             [ghost] and ordinary prose place:{station}.\n"
+        );
+        let app = app_at(temp.path());
+        let html = app.render_body(&body, &snapshot, None);
+        assert_eq!(html.matches(&format!("href=\"#/place/{station}\"")).count(), 3, "{html}");
+        assert!(
+            html.contains(&format!("data-target=\"place:{station}\" title=\"Station title\"><strong>reference</strong></a>")),
+            "{html}",
+        );
+        assert!(html.contains("data-target=\"place:0/1\">coord</a>"), "{html}");
+        assert!(html.contains(&format!("<code>[inline code](place:{station})</code>")), "{html}");
+        assert!(html.contains(&format!("[station]: place:{station}\n</code>")), "{html}");
+        assert!(html.contains(&format!("[ghost] and ordinary prose place:{station}.")), "{html}");
+        assert!(!html.contains("editor note") && !html.contains("[ghost]:"), "{html}");
+    }
+
+    #[test]
+    fn chart_tags_and_captions_accept_multibyte_text() {
+        assert_eq!(chart_tag("<图表>"), None);
+        assert_eq!(chart_tag("<div图>"), None);
+        assert_eq!(chart_tag("  <FIGURE title=\"产量\">"), Some("figure"));
+        let (_temp, snapshot) = snapshot();
+        let charts = Charts::default();
+        let html = render_markdown("<figure><figcaption>产量与价格</figcaption></figure>\n", &snapshot, &charts);
+        let id = html.split("data-chart=\"").nth(1).unwrap().split('"').next().unwrap();
+        assert!(charts.get(id).unwrap().contains("<figcaption>产量与价格</figcaption>"));
+    }
+
+    #[test]
+    fn one_chart_get_recovers_an_evicted_page_only_at_its_original_content_id() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let (temp, _) = snapshot();
+        let root = temp.path();
+        let chart = "# Figures\n\n```chart\n<p>First caption</p>\n```\n\n<figure>Second caption</figure>\n";
+        ops::edit(root, Access::Owner, "0/1", Some(chart), TypeChange::default(), None).unwrap();
+        let server = Server::http("127.0.0.1:0").expect("bind");
+        let port = server.server_addr().to_ip().expect("IP address").port();
+        let mut app = app_at(root);
+        app.port = port;
+        let (writes, _pending) = std::sync::mpsc::channel();
+        let get = |path: &str| thread::scope(|scope| {
+            scope.spawn(|| {
+                let request = server.recv_timeout(Duration::from_secs(5)).unwrap().expect("chart request");
+                app.handle(request, &writes);
+            });
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(client, "GET /chart/{path}?theme=dark HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        });
+        let (status, card) = api_response(app.route(
+            &Method::Get, "/api/card", &BTreeMap::from([("at".to_string(), "0/1".to_string())]), &Value::Null,
+        ));
+        assert_eq!(status, 200, "{card}");
+        let path = card["html"].as_str().unwrap().split("data-chart=\"").nth(2).unwrap()
+            .split('"').next().unwrap();
+        let id = path.split('/').next().unwrap();
+        let card_id = card["card_id"].as_str().unwrap();
+        assert_eq!(path, chart_path(id, Some(card_id), 1));
+        let original = app.charts.get(id).unwrap();
+        let evict = |cycle| {
+            for index in 0..CHART_CAPACITY {
+                app.charts.add(format!("evict {cycle}/{index}"));
+            }
+            assert!(app.charts.get(id).is_none());
+        };
+        evict(0);
+        assert!(get(&chart_path(id, Some(card_id), 0)).starts_with("HTTP/1.1 404"));
+        assert!(app.charts.get(id).is_none());
+        let recovered = get(path);
+        assert!(recovered.starts_with("HTTP/1.1 200"), "{recovered}");
+        assert!(recovered.contains("<figure>Second caption</figure>"), "{recovered}");
+        assert!(recovered.contains("data-theme=\"dark\""), "{recovered}");
+        assert_eq!(app.charts.get(id), Some(original));
+        evict(1);
+        let revised = chart.replace("Second caption", "Changed caption");
+        ops::edit(root, Access::Owner, "0/1", Some(&revised), TypeChange::default(), None).unwrap();
+        assert!(get(path).starts_with("HTTP/1.1 404"));
+        assert!(app.charts.get(id).is_none());
+        assert!(APP_JS.contains("dataset: { chart: print.dataset.chart"));
+        assert!(!APP_JS.contains("chart-expired") && !CHART_JS.contains("chart-expired"));
     }
 
     /// A book with one Term list and its published head `均衡`, whose list row carries the short

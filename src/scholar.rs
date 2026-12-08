@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -101,7 +102,7 @@ fn credential_path() -> Result<PathBuf> {
         .join(CREDENTIAL_FILE))
 }
 
-fn cache_dir() -> Result<PathBuf> {
+fn export_cache_dir() -> Result<PathBuf> {
     Ok(credential_path()?
         .parent()
         .context("the config file has no folder")?
@@ -215,18 +216,41 @@ pub(crate) fn pair(rotate: bool) -> Result<Value> {
 
 /// Forget ZET's credential and ask Scholar Archive to revoke it.
 pub(crate) fn unpair() -> Result<Value> {
-    let path = credential_path()?;
-    let removed_here = match fs::remove_file(&path) {
+    unpair_with(&credential_path()?, || {
+        run_archive_command(&["bridge", "revoke", "--client", CLIENT])
+    })
+}
+
+fn unpair_with(path: &Path, revoke: impl FnOnce() -> Result<String>) -> Result<Value> {
+    let removed_here = match fs::remove_file(path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             return Err(error).with_context(|| format!("failed to remove {}", path.display()));
         }
     };
-    let revoked = run_archive_command(&["bridge", "revoke", "--client", CLIENT])
-        .map(|stdout| stdout.contains("\"revoked\": true"))
-        .unwrap_or(false);
-    Ok(json!({ "removed_credential": removed_here, "revoked_by_archive": revoked }))
+    let revocation = revoke().and_then(|stdout| {
+        let reply = serde_json::from_str::<Value>(&stdout)
+            .context("Scholar Archive revoke returned invalid JSON")?;
+        let revoked = reply.get("revoked").and_then(Value::as_bool);
+        if revoked != Some(true)
+            && let Some(reason) = ["detail", "reason", "error"]
+                .into_iter()
+                .find_map(|key| reply.get(key).filter(|value| !value.is_null()))
+        {
+            let reason = reason.as_str().map_or_else(|| reason.to_string(), str::to_owned);
+            bail!("{reason}");
+        }
+        revoked.context("Scholar Archive revoke response has no boolean `revoked` field")
+    });
+    Ok(match revocation {
+        Ok(revoked) => json!({ "removed_credential": removed_here, "revoked_by_archive": revoked }),
+        Err(error) => json!({
+            "removed_credential": removed_here,
+            "revoked_by_archive": false,
+            "remote_error": format!("{error:#}"),
+        }),
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -251,11 +275,8 @@ fn canonical_request(
     )
 }
 
-fn canonical_response(nonce: &str, status: u16, body: &[u8]) -> String {
-    format!(
-        "{PROTOCOL} RESPONSE\n{nonce}\n{status}\n{}",
-        sha256_hex(body)
-    )
+fn canonical_response(nonce: &str, status: u16, digest: &str) -> String {
+    format!("{PROTOCOL} RESPONSE\n{nonce}\n{status}\n{digest}")
 }
 
 fn sign(secret: &str, message: &str) -> Result<String> {
@@ -293,6 +314,26 @@ pub(crate) struct Answer {
 }
 
 impl Answer {
+    fn read(response: ureq::Response) -> Result<Self> {
+        let headers = response
+            .headers_names()
+            .into_iter()
+            .filter_map(|name| {
+                let value = response.header(&name)?.to_string();
+                Some((name, value))
+            })
+            .collect();
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_ANSWER_BYTES + 1)
+            .read_to_end(&mut body)?;
+        if body.len() as u64 > MAX_ANSWER_BYTES {
+            bail!("the Scholar Archive response is too large");
+        }
+        Ok(Self { body, headers })
+    }
+
     pub(crate) fn json(&self) -> Result<Value> {
         serde_json::from_slice(&self.body).context("the archive answered with invalid JSON")
     }
@@ -311,6 +352,32 @@ enum Failure {
     /// The archive does not recognize ZET's credential.
     NotPaired(String),
     Other(anyhow::Error),
+}
+
+fn probe_addresses(address: &str) -> std::io::Result<Vec<SocketAddr>> {
+    // Bridge URLs are loopback-only. Resolve localhost without a blocking DNS lookup.
+    if let Some(port) = address
+        .strip_prefix("localhost:")
+        .and_then(|port| port.parse().ok())
+    {
+        return Ok(vec![
+            (Ipv4Addr::LOCALHOST, port).into(),
+            (Ipv6Addr::LOCALHOST, port).into(),
+        ]);
+    }
+    address
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|address| address.ip().is_loopback())
+        .map(|address| vec![address])
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected a loopback address")
+        })
+}
+
+enum FileDestination<'a> {
+    Cache(&'a Path),
+    Output(&'a Path),
 }
 
 pub(crate) struct Bridge {
@@ -351,12 +418,21 @@ impl Bridge {
 
     /// Send one read request, recovering from a stopped server or a lost pairing once each.
     pub(crate) fn request(&mut self, action: &str, payload: &Value) -> Result<Answer> {
+        self.request_with(action, payload, Self::read_signed_answer)
+    }
+
+    fn request_with<T>(
+        &mut self,
+        action: &str,
+        payload: &Value,
+        receive: impl FnOnce(&Self, ureq::Response, &str) -> Result<T>,
+    ) -> Result<T> {
         let body = serde_json::to_vec(payload)?;
         let mut started = false;
         let mut repaired = false;
         loop {
             match self.send(action, &body) {
-                Ok(answer) => return Ok(answer),
+                Ok((response, nonce)) => return receive(self, response, &nonce),
                 Err(Failure::Offline(reason))
                     if !started && env::var_os("ZT_SCHOLAR_NO_START").is_none() =>
                 {
@@ -366,7 +442,7 @@ impl Bridge {
                             "Scholar Archive is not running ({reason}) and could not be started"
                         )
                     })?;
-                    self.wait_until_up();
+                    self.wait_until_up(Duration::from_secs(30));
                 }
                 Err(Failure::NotPaired(_)) if !repaired => {
                     repaired = true;
@@ -384,22 +460,39 @@ impl Bridge {
         }
     }
 
-    fn wait_until_up(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while Instant::now() < deadline {
-            if self
-                .agent
-                .get(&format!("{}/api/status", self.credential.url))
+    fn wait_until_up(&self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        let url = format!("{}/api/status", self.url());
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let timeout = remaining.min(Duration::from_secs(1));
+            // ureq's connect timeout takes precedence over its request timeout.
+            let probe = ureq::AgentBuilder::new()
+                .timeout_connect(timeout)
+                .redirects(0)
+                .resolver(probe_addresses)
+                .build();
+            if probe
+                .get(&url)
+                .timeout(timeout)
                 .call()
-                .is_ok()
+                .is_ok_and(|response| response.status() < 300)
             {
                 return;
             }
-            thread::sleep(Duration::from_millis(500));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(500)));
         }
     }
 
-    fn send(&self, action: &str, body: &[u8]) -> std::result::Result<Answer, Failure> {
+    fn send(
+        &self,
+        action: &str,
+        body: &[u8],
+    ) -> std::result::Result<(ureq::Response, String), Failure> {
         let target = format!("/bridge/v1/{action}");
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -426,60 +519,60 @@ impl Bridge {
             }
         };
         let status = response.status();
-        let headers = response
-            .headers_names()
-            .into_iter()
-            .filter_map(|name| {
-                let value = response.header(&name)?.to_string();
-                Some((name, value))
-            })
-            .collect::<Vec<_>>();
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(MAX_ANSWER_BYTES)
-            .read_to_end(&mut bytes)
-            .map_err(|error| Failure::Other(error.into()))?;
-        let answer = Answer {
-            body: bytes,
-            headers,
-        };
+        if (200..300).contains(&status) {
+            return Ok((response, nonce));
+        }
         if status == 401 {
-            let detail = answer
+            let detail = Answer::read(response)
+                .map_err(Failure::Other)?
                 .json()
                 .ok()
                 .and_then(|value| value["detail"].as_str().map(str::to_string))
                 .unwrap_or_else(|| "unauthorized".into());
             return Err(Failure::NotPaired(detail));
         }
-        let signed = answer.header("X-Zet-Bridge-Signature").unwrap_or_default();
+        let answer = self
+            .read_signed_answer(response, &nonce)
+            .map_err(Failure::Other)?;
+        let detail = answer
+            .json()
+            .ok()
+            .map(|value| {
+                format!(
+                    "{}: {}",
+                    value["error"].as_str().unwrap_or("error"),
+                    value["detail"].as_str().unwrap_or("")
+                )
+            })
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        Err(Failure::Other(anyhow::anyhow!("Scholar Archive: {detail}")))
+    }
+
+    fn read_signed_answer(&self, response: ureq::Response, nonce: &str) -> Result<Answer> {
+        let status = response.status();
+        let answer = Answer::read(response)?;
+        self.verify_response(
+            nonce,
+            status,
+            &sha256_hex(&answer.body),
+            answer.header("X-Zet-Bridge-Signature").unwrap_or_default(),
+        )?;
+        Ok(answer)
+    }
+
+    fn verify_response(&self, nonce: &str, status: u16, digest: &str, signature: &str) -> Result<()> {
         let verified = verify(
             &self.credential.secret,
-            &canonical_response(&nonce, status, &answer.body),
-            signed,
-        )
-        .map_err(Failure::Other)?;
+            &canonical_response(nonce, status, digest),
+            signature,
+        )?;
         if !verified {
-            return Err(Failure::Other(anyhow::anyhow!(
+            bail!(
                 "the answer from {} is not signed by the paired Scholar Archive; refusing it",
                 self.credential.url
-            )));
+            );
         }
-        if !(200..300).contains(&status) {
-            let detail = answer
-                .json()
-                .ok()
-                .map(|value| {
-                    format!(
-                        "{}: {}",
-                        value["error"].as_str().unwrap_or("error"),
-                        value["detail"].as_str().unwrap_or("")
-                    )
-                })
-                .unwrap_or_else(|| format!("HTTP {status}"));
-            return Err(Failure::Other(anyhow::anyhow!("Scholar Archive: {detail}")));
-        }
-        Ok(answer)
+        Ok(())
     }
 
     pub(crate) fn url(&self) -> &str {
@@ -517,41 +610,101 @@ impl Bridge {
 
     /// Fetch a document's bytes and keep a verified copy at `out` (default: ZET's cache).
     pub(crate) fn file(&mut self, file_id: u64, out: Option<&Path>) -> Result<FileCopy> {
-        let answer = self.request("file", &json!({ "file_id": file_id }))?;
-        let digest = sha256_hex(&answer.body);
-        if answer.header("X-Zet-Bridge-File-Sha256") != Some(digest.as_str()) {
-            bail!("document {file_id} arrived damaged: its SHA-256 does not match");
+        match out {
+            Some(path) => self.download_file(file_id, FileDestination::Output(path), true),
+            None => self.download_file(
+                file_id,
+                FileDestination::Cache(&crate::require_archive_root()?),
+                true,
+            ),
         }
-        let decode = |name: &str| -> Option<String> {
-            let value = answer.header(name)?;
-            String::from_utf8(base64_url_decode(value)?).ok()
-        };
-        let relative_path = decode("X-Zet-Bridge-File-Path").unwrap_or_default();
-        let name = decode("X-Zet-Bridge-File-Name")
-            .filter(|name| {
-                !name.is_empty() && !name.contains(['/', '\\']) && name != ".." && name != "."
+    }
+
+    fn download_file(
+        &mut self,
+        file_id: u64,
+        destination: FileDestination<'_>,
+        retain_bytes: bool,
+    ) -> Result<FileCopy> {
+        self.request_with("file", &json!({ "file_id": file_id }), |bridge, response, nonce| {
+            let status = response.status();
+            let expected_digest = response
+                .header("X-Zet-Bridge-File-Sha256")
+                .unwrap_or_default()
+                .to_owned();
+            let signature = response
+                .header("X-Zet-Bridge-Signature")
+                .unwrap_or_default()
+                .to_owned();
+            let decode = |name: &str| -> Option<String> {
+                String::from_utf8(base64_url_decode(response.header(name)?)?).ok()
+            };
+            let relative_path = decode("X-Zet-Bridge-File-Path").unwrap_or_default();
+            let name = decode("X-Zet-Bridge-File-Name")
+                .filter(|name| {
+                    !name.is_empty() && !name.contains(['/', '\\']) && name != ".." && name != "."
+                })
+                .unwrap_or_else(|| format!("file-{file_id}"));
+            let folder = match destination {
+                FileDestination::Cache(root) => root
+                    .join("scholar-cache")
+                    .join(sha256_hex(bridge.url().as_bytes()))
+                    .join("files")
+                    .join(file_id.to_string()),
+                FileDestination::Output(path) => path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf(),
+            };
+            fs::create_dir_all(&folder)
+                .with_context(|| format!("failed to create {}", folder.display()))?;
+            let mut temporary = tempfile::NamedTempFile::new_in(&folder).with_context(|| {
+                format!("failed to stage document {file_id} in {}", folder.display())
+            })?;
+            let mut reader = response.into_reader().take(MAX_ANSWER_BYTES + 1);
+            let mut sha256 = Sha256::new();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                let count = reader
+                    .read(&mut buffer)
+                    .with_context(|| format!("failed to read document {file_id} from Scholar Archive"))?;
+                if count == 0 {
+                    break;
+                }
+                if reader.limit() == 0 {
+                    bail!("document {file_id} exceeds the Scholar Archive response size limit");
+                }
+                let chunk = &buffer[..count];
+                temporary
+                    .write_all(chunk)
+                    .with_context(|| format!("failed to stage document {file_id}"))?;
+                sha256.update(chunk);
+                if retain_bytes {
+                    bytes.extend_from_slice(chunk);
+                }
+            }
+            let digest = hex(&sha256.finalize());
+            if expected_digest != digest {
+                bail!("document {file_id} arrived damaged: its SHA-256 does not match");
+            }
+            bridge.verify_response(nonce, status, &digest, &signature)?;
+            let path = match destination {
+                FileDestination::Cache(_) => folder.join(&digest),
+                FileDestination::Output(path) => path.to_path_buf(),
+            };
+            temporary
+                .persist(&path)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            Ok(FileCopy {
+                file_id,
+                name,
+                relative_path,
+                path,
+                sha256: digest,
+                bytes,
             })
-            .unwrap_or_else(|| format!("file-{file_id}"));
-        let path = match out {
-            Some(path) => path.to_path_buf(),
-            None => cache_dir()?
-                .join("files")
-                .join(file_id.to_string())
-                .join(&name),
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-        fs::write(&path, &answer.body)
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        Ok(FileCopy {
-            file_id,
-            name,
-            relative_path,
-            path,
-            sha256: digest,
-            bytes: answer.body,
         })
     }
 
@@ -651,6 +804,7 @@ fn figure_markdown(caption: &str, digest: &str) -> String {
 /// Take every figure a Markdown document shows into this archive's artifact store, in reading
 /// order, so a book digest can hand its writers the `artifact:` Markdown of each one. Images
 /// smaller than `min_bytes` (rules, marks, OCR crumbs) and images the archive lacks are skipped.
+/// The summary includes every success and reports any skips or failures as incomplete.
 pub(crate) fn keep_figures(
     bridge: &mut Bridge,
     root: &Path,
@@ -658,16 +812,19 @@ pub(crate) fn keep_figures(
     min_bytes: u64,
 ) -> Result<Value> {
     let listing = bridge.call("list_work_artifacts", &json!({ "file_id": file_id }))?;
+    let items = listing["artifacts"]
+        .as_array()
+        .context("Scholar Archive returned no artifact list")?;
     let mut figures = Vec::new();
     let mut skipped = 0;
-    for item in listing["artifacts"].as_array().into_iter().flatten() {
+    let mut failed = Vec::new();
+    for item in items {
         let path = item["path"].as_str().unwrap_or_default();
         let present = item["availability"] == "present";
         if path.is_empty() || !present || item["size_bytes"].as_u64().unwrap_or(0) < min_bytes {
             skipped += 1;
             continue;
         }
-        let (bytes, digest) = bridge.artifact(file_id, path)?;
         let source = json!({
             "scholar_archive": bridge.url(),
             "work_id": listing["work_id"],
@@ -675,7 +832,17 @@ pub(crate) fn keep_figures(
             "path": path,
             "caption": item["caption"],
         });
-        crate::artifact::store(root, &bytes, &source)?;
+        let stored = bridge.artifact(file_id, path).and_then(|(bytes, digest)| {
+            crate::artifact::store(root, &bytes, &source)?;
+            Ok((bytes.len(), digest))
+        });
+        let (size, digest) = match stored {
+            Ok(stored) => stored,
+            Err(error) => {
+                failed.push(json!({ "path": path, "error": format!("{error:#}") }));
+                continue;
+            }
+        };
         let caption = item["caption"].as_str().unwrap_or_default();
         figures.push(json!({
             "number": item["number"],
@@ -685,16 +852,18 @@ pub(crate) fn keep_figures(
             "captions": item["captions"],
             "sha256": digest,
             "markdown": figure_markdown(caption, &digest),
-            "bytes": bytes.len(),
+            "bytes": size,
             "stored": crate::artifact::path(root, &digest).map(|path| path.display().to_string()),
             "explanation": item["explanation"],
         }));
     }
     Ok(json!({
+        "complete": skipped == 0 && failed.is_empty(),
         "work_id": listing["work_id"],
         "file_id": file_id,
         "figures": figures,
         "skipped": skipped,
+        "failed": failed,
     }))
 }
 
@@ -743,11 +912,10 @@ pub(crate) struct Document {
 }
 
 impl Bridge {
-    /// A document the archive manages, read from ZET's cache while the cached copy still has the
-    /// size the archive records, and fetched (and verified) again otherwise.
+    /// A document the archive manages, downloaded to its verified content address.
     pub(crate) fn document(&mut self, file_id: u64) -> Result<Document> {
         let answer = self.sql(
-            "SELECT relative_path, kind, size_bytes, availability FROM work_files WHERE id = ?1",
+            "SELECT relative_path, kind, availability FROM work_files WHERE id = ?1",
             &json!([file_id]),
             1,
             "archive",
@@ -757,7 +925,7 @@ impl Bridge {
         };
         let relative_path = row[0].as_str().unwrap_or_default().to_string();
         let kind = row[1].as_str().unwrap_or_default().to_string();
-        if row[3].as_str() != Some("present") {
+        if row[2].as_str() != Some("present") {
             bail!("Scholar Archive's document {file_id} ({relative_path}) is not present");
         }
         let name = relative_path
@@ -766,19 +934,12 @@ impl Bridge {
             .filter(|name| !name.is_empty() && *name != ".." && *name != ".")
             .unwrap_or_default()
             .to_string();
-        let cached = cache_dir()?
-            .join("files")
-            .join(file_id.to_string())
-            .join(&name);
-        let fresh = !name.is_empty()
-            && fs::metadata(&cached)
-                .map(|meta| meta.is_file() && Some(meta.len()) == row[2].as_u64())
-                .unwrap_or(false);
-        let path = if fresh {
-            cached
-        } else {
-            self.file(file_id, None)?.path
-        };
+        // The archive's file listing has no content digest. The signed download identifies
+        // the current bytes, including replacements that have the same size.
+        let root = crate::require_archive_root()?;
+        let path = self
+            .download_file(file_id, FileDestination::Cache(&root), false)?
+            .path;
         Ok(Document {
             file_id,
             kind,
@@ -791,7 +952,7 @@ impl Bridge {
 
 /// Where an export is kept in ZET's cache.
 pub(crate) fn export_path(scholar_id: Option<u64>, format: &str) -> Result<PathBuf> {
-    let folder = cache_dir()?.join("exports");
+    let folder = export_cache_dir()?.join("exports");
     fs::create_dir_all(&folder)
         .with_context(|| format!("failed to create {}", folder.display()))?;
     let scope = scholar_id.map_or_else(|| "all".to_string(), |id| format!("scholar-{id}"));
@@ -982,9 +1143,10 @@ pub(crate) fn run_cli(args: &[String]) -> Result<()> {
                     fs::write(&path, serde_json::to_string_pretty(&kept)?)
                         .with_context(|| format!("failed to write {}", path.display()))?;
                     println!(
-                        "{} figures kept ({} skipped) -> {}",
+                        "{} figures kept ({} skipped, {} failed) -> {}",
                         kept["figures"].as_array().map_or(0, Vec::len),
                         kept["skipped"],
+                        kept["failed"].as_array().map_or(0, Vec::len),
                         path.display()
                     );
                 }
@@ -1064,6 +1226,289 @@ fn status_cli() -> Result<()> {
 mod tests {
     use super::*;
 
+    const SECRET: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfigure";
+    const LAST_PNG: &[u8] = b"\x89PNG\r\n\x1a\nlast figure";
+
+    #[test]
+    fn unpair_reads_compact_revocation_json() {
+        let folder = tempfile::tempdir().unwrap();
+        let credential = folder.path().join(CREDENTIAL_FILE);
+        fs::write(&credential, b"credential fixture").unwrap();
+
+        let result = unpair_with(&credential, || Ok("{\"revoked\":true}\n".into())).unwrap();
+
+        assert_eq!(
+            result,
+            json!({ "removed_credential": true, "revoked_by_archive": true })
+        );
+        assert!(!credential.exists());
+    }
+
+    #[test]
+    fn unpair_reports_command_failure_after_removing_the_local_credential() {
+        let folder = tempfile::tempdir().unwrap();
+        let credential = folder.path().join(CREDENTIAL_FILE);
+        fs::write(&credential, b"credential fixture").unwrap();
+
+        let result = unpair_with(&credential, || {
+            assert!(!credential.exists());
+            bail!("could not write the remote registry");
+        })
+        .unwrap();
+
+        assert_eq!(
+            result,
+            json!({
+                "removed_credential": true,
+                "revoked_by_archive": false,
+                "remote_error": "could not write the remote registry",
+            })
+        );
+    }
+
+    #[test]
+    fn unpair_distinguishes_invalid_responses_from_an_already_absent_remote_credential() {
+        let folder = tempfile::tempdir().unwrap();
+        let credential = folder.path().join(CREDENTIAL_FILE);
+
+        for (stdout, reason) in [
+            ("not JSON", "returned invalid JSON"),
+            (r#"{"revoked":"true"}"#, "no boolean `revoked` field"),
+            (r#"{"error":"registry unavailable"}"#, "registry unavailable"),
+            (r#"{"revoked":false,"reason":"access denied"}"#, "access denied"),
+        ] {
+            fs::write(&credential, b"credential fixture").unwrap();
+            let result = unpair_with(&credential, || Ok(stdout.into())).unwrap();
+            assert_eq!(result["removed_credential"], true);
+            assert_eq!(result["revoked_by_archive"], false);
+            assert!(
+                result["remote_error"].as_str().unwrap().contains(reason),
+                "{result}"
+            );
+            assert!(!credential.exists());
+        }
+
+        let result = unpair_with(&credential, || Ok(r#"{"revoked":false}"#.into())).unwrap();
+        assert_eq!(
+            result,
+            json!({ "removed_credential": false, "revoked_by_archive": false })
+        );
+    }
+
+    fn test_archive(
+        requests: usize,
+        mut serve: impl FnMut(tiny_http::Request) + Send + 'static,
+    ) -> (Bridge, thread::JoinHandle<()>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let handle = thread::spawn(move || {
+            for _ in 0..requests {
+                serve(server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap());
+            }
+        });
+        (Bridge::with(&url, "ab", SECRET), handle)
+    }
+
+    fn response_header(name: &str, value: &str) -> tiny_http::Header {
+        tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
+    }
+
+    fn response_signature(request: &tiny_http::Request, status: u16, body: &[u8]) -> tiny_http::Header {
+        let nonce = request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv("X-Zet-Bridge-Nonce"))
+            .unwrap()
+            .value
+            .as_str();
+        let message = canonical_response(nonce, status, &sha256_hex(body));
+        response_header("X-Zet-Bridge-Signature", &sign(SECRET, &message).unwrap())
+    }
+
+    #[test]
+    fn file_cache_is_archive_scoped_and_requires_both_verified_headers() {
+        let mut request_number = 0;
+        let (mut bridge, server) = test_archive(6, move |request| {
+            assert_eq!(request.url(), "/bridge/v1/file");
+            request_number += 1;
+            let bytes = vec![b'x'; 70_000];
+            let digest = if request_number == 3 {
+                "0".repeat(64)
+            } else {
+                sha256_hex(&bytes)
+            };
+            let signature = response_signature(
+                &request,
+                200,
+                if request_number >= 5 { b"different" } else { &bytes },
+            );
+            let mut response = tiny_http::Response::from_data(bytes)
+                .with_header(response_header("X-Zet-Bridge-File-Sha256", &digest))
+                .with_header(response_header("X-Zet-Bridge-File-Name", "cGFwZXIubWQ="));
+            if request_number != 4 {
+                response = response.with_header(signature);
+            }
+            request.respond(response).unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let other_root = tempfile::tempdir().unwrap();
+        let bytes = vec![b'x'; 70_000];
+        let digest = sha256_hex(&bytes);
+        let relative = PathBuf::from("scholar-cache")
+            .join(sha256_hex(bridge.url().as_bytes()))
+            .join("files")
+            .join("3")
+            .join(&digest);
+        for root in [root.path(), other_root.path()] {
+            let copy = bridge
+                .download_file(3, FileDestination::Cache(root), true)
+                .unwrap();
+            assert_eq!(copy.path, root.join(&relative));
+            assert_eq!(copy.name, "paper.md");
+            assert_eq!(copy.sha256, digest);
+            assert_eq!(copy.bytes, bytes);
+            assert_eq!(fs::read(&copy.path).unwrap(), bytes);
+        }
+        for expected in ["SHA-256 does not match", "not signed", "not signed"] {
+            let error = bridge
+                .download_file(3, FileDestination::Cache(root.path()), true)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        let target = root.path().join(&relative);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        let out = root.path().join("output.md");
+        fs::write(&out, b"previous output").unwrap();
+        assert!(bridge.file(3, Some(&out)).is_err());
+        assert_eq!(fs::read(out).unwrap(), b"previous output");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn wait_until_up_bounds_a_stalled_probe_by_the_remaining_budget() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let (done, result) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let bridge = Bridge::with(&url, "ab", SECRET);
+            bridge.wait_until_up(Duration::from_millis(250));
+            done.send(()).unwrap();
+        });
+        let pending = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(pending.url(), "/api/status");
+        result.recv_timeout(Duration::from_millis(750)).unwrap();
+        drop(pending);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn wait_until_up_retries_after_one_second_when_a_probe_stalls() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let handle = thread::spawn(move || {
+            Bridge::with(&url, "ab", SECRET).wait_until_up(Duration::from_secs(5));
+        });
+        let pending = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        let retry = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(retry.url(), "/api/status");
+        retry.respond(tiny_http::Response::empty(200)).unwrap();
+        handle.join().unwrap();
+        drop(pending);
+    }
+
+    #[test]
+    fn keep_figures_reports_partial_results_independently_of_unpair() {
+        let (mut bridge, server) = test_archive(8, |mut request| {
+            let mut bytes = Vec::new();
+            request.as_reader().read_to_end(&mut bytes).unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            let (status, body) = match request.url() {
+                "/bridge/v1/call" => {
+                    assert_eq!(payload["tool"], "list_work_artifacts");
+                    let present = |path: &str| {
+                        json!({ "path": path, "availability": "present", "size_bytes": PNG.len() })
+                    };
+                    let missing = json!({ "path": "missing.png", "availability": "missing" });
+                    let items = match payload["arguments"]["file_id"].as_u64().unwrap() {
+                        2 => vec![present("first.png")],
+                        3 => vec![
+                            present("first.png"),
+                            missing,
+                            present("gone.png"),
+                            present("broken.png"),
+                            present("last.png"),
+                        ],
+                        4 => vec![missing],
+                        id => panic!("unexpected file id: {id}"),
+                    };
+                    let listing = json!({ "result": { "work_id": 42, "artifacts": items } });
+                    (200, serde_json::to_vec(&listing).unwrap())
+                }
+                "/bridge/v1/artifact" if payload["path"] == "gone.png" => {
+                    (404, br#"{"error":"missing_file"}"#.to_vec())
+                }
+                "/bridge/v1/artifact" if payload["path"] == "broken.png" => {
+                    (200, b"not an image".to_vec())
+                }
+                "/bridge/v1/artifact" if payload["path"] == "last.png" => (200, LAST_PNG.to_vec()),
+                "/bridge/v1/artifact" => (200, PNG.to_vec()),
+                path => panic!("unexpected request: {path}"),
+            };
+            let signature = response_signature(&request, status, &body);
+            let digest = response_header("X-Zet-Bridge-File-Sha256", &sha256_hex(&body));
+            request
+                .respond(
+                    tiny_http::Response::from_data(body)
+                        .with_status_code(status)
+                        .with_header(signature)
+                        .with_header(digest),
+                )
+                .unwrap();
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let credential = root.path().join(CREDENTIAL_FILE);
+        fs::write(&credential, b"credential fixture").unwrap();
+        let complete = keep_figures(&mut bridge, root.path(), 2, 0).unwrap();
+        assert_eq!(complete["complete"], true);
+        assert_eq!(complete["skipped"], 0);
+        assert_eq!(complete["failed"], json!([]));
+
+        let partial = keep_figures(&mut bridge, root.path(), 3, 0).unwrap();
+        assert_eq!(fs::read(&credential).unwrap(), b"credential fixture");
+        let unpaired = unpair_with(&credential, || Ok(r#"{"revoked": true}"#.into())).unwrap();
+        assert_eq!(
+            unpaired,
+            json!({ "removed_credential": true, "revoked_by_archive": true })
+        );
+        assert!(!credential.exists());
+        assert_eq!(partial["complete"], false);
+        assert_eq!(partial["skipped"], 1);
+        let failed = partial["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0]["path"], "gone.png");
+        assert!(failed[0]["error"].as_str().unwrap().contains("missing_file"));
+        assert_eq!(failed[1]["path"], "broken.png");
+        assert!(failed[1]["error"].as_str().unwrap().contains("must be a PNG"));
+        let figures = partial["figures"].as_array().unwrap();
+        assert_eq!(figures.len(), 2);
+        assert_eq!(figures[0]["path"], "first.png");
+        assert_eq!(figures[1]["path"], "last.png");
+        assert!(partial.get("removed_credential").is_none());
+        for (figure, bytes) in figures.iter().zip([PNG, LAST_PNG]) {
+            assert_eq!(fs::read(figure["stored"].as_str().unwrap()).unwrap(), bytes);
+        }
+        let skipped_only = keep_figures(&mut bridge, root.path(), 4, 0).unwrap();
+        assert_eq!(skipped_only["complete"], false);
+        assert_eq!(skipped_only["skipped"], 1);
+        assert_eq!(skipped_only["failed"], json!([]));
+        server.join().unwrap();
+    }
+
     #[test]
     fn an_explanation_counts_only_for_the_bytes_it_was_written_from() {
         let held = json!({ "image_sha256": "aa", "explanation": "一张折线图。" });
@@ -1087,7 +1532,7 @@ mod tests {
             sign(&"11".repeat(32), &request).unwrap(),
             "4147ee46b4159b1d8bd2a96f910160fb098c7487ee6d878934a72cf144445127"
         );
-        let response = canonical_response(&"0".repeat(32), 200, b"{}");
+        let response = canonical_response(&"0".repeat(32), 200, &sha256_hex(b"{}"));
         assert_eq!(
             sign(&"11".repeat(32), &response).unwrap(),
             "f05b90ff23107ea6fc9268deea3ae357429be2f93b455e0671de3e03739e92dc"

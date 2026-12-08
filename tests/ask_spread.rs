@@ -6,7 +6,7 @@
 //! explained Cards that hold the best entry Card (§9.3-§9.5, D211-D231). The MCP server's
 //! `ask_box` and the GUI's authenticated `POST /api/ask` return that one proposal for the same
 //! archive and question, and neither writes a Card, a Link, or a Spread. S16 (#116) adds the
-//! reader's Keep: the page posts the ordinary `/api/spreads` document, whose new Spread carries the
+//! reader's Keep: the page posts `{ base, doc }` to `/api/spreads`, and the new Spread carries the
 //! whole optional question (D233) while its display name stays within 80 characters. The archive is
 //! a scratch one (`ZT_CONFIG_DIR`, `ZT_GUI_PORT=0`).
 
@@ -334,8 +334,8 @@ fn state(gui: &Gui) -> Value {
     })
 }
 
-/// The Spread document the page's Keep posts to `/api/spreads` (`ZtAsk.askKeep`): every Spread the
-/// page holds, then this question's own, as current. The reasons and fingerprints stay in the page.
+/// The proposed document in a Keep save (`ZtAsk.askKeep`): every Spread the page holds, then this
+/// question's own, as current. The reasons and fingerprints stay in the page.
 fn keep_document(spreads: &Value, proposal: &Value, id: &str) -> Value {
     let mut doc = spreads.clone();
     doc["spreads"]
@@ -486,8 +486,8 @@ fn a_question_refuses_a_blank_or_oversize_input_on_both_transports() {
     );
 }
 
-/// S16 (#116, D232, D233; S16-AC01, S16-AC02, S16-AC06): Keep posts the ordinary Spread document
-/// through the one `/api/spreads` path. The kept Spread carries the whole question while only its
+/// S16 (#116, D232, D233; S16-AC01, S16-AC02, S16-AC06): Keep posts the base and proposed Spread
+/// documents to `/api/spreads`. The kept Spread carries the whole question while only its
 /// display name is cut to 80 characters, survives a restart, and asking again (MCP or GUI) still
 /// writes nothing — a failed question leaves the saved Set exactly as it was.
 #[test]
@@ -496,10 +496,8 @@ fn a_kept_question_survives_a_restart_and_a_failed_question_leaves_it_alone() {
     let (gui, _cards) = two_books(&home);
     let question = "为什么学习可能造成多重均衡？".repeat(9);
     assert!(question.chars().count() > 80 && question.chars().count() <= 512);
-    assert_eq!(
-        gui.get("/api/spreads"),
-        json!({ "current": Value::Null, "spreads": [] })
-    );
+    let base = gui.get("/api/spreads");
+    assert_eq!(base, json!({ "current": Value::Null, "spreads": [] }));
 
     let proposal = gui.ask(&json!({ "question": question }));
     assert_eq!(proposal["spread"]["question"], json!(question));
@@ -516,8 +514,9 @@ fn a_kept_question_survives_a_restart_and_a_failed_question_leaves_it_alone() {
         .collect();
     assert_eq!(cards, ["bookA/1", "bookB/1"]);
 
-    // Keep: the page's own document, through the existing save route.
-    let kept = gui.post("/api/spreads", &keep_document(&gui.get("/api/spreads"), &proposal, "kept-1"));
+    let doc = keep_document(&base, &proposal, "kept-1");
+    let save = json!({ "base": base, "doc": doc });
+    let kept = gui.post("/api/spreads", &save);
     assert_eq!(kept["current"], json!("kept-1"));
     assert_eq!(kept["spreads"].as_array().expect("spreads").len(), 1);
     let spread = kept_spread(&kept, "kept-1");
@@ -531,6 +530,15 @@ fn a_kept_question_survives_a_restart_and_a_failed_question_leaves_it_alone() {
         assert_eq!(kept_card["x"].as_f64(), proposed_card["x"].as_f64(), "its places are kept");
         assert_eq!(kept_card["y"].as_f64(), proposed_card["y"].as_f64());
     }
+    let (status, retried) = gui.post_with("/api/spreads", &gui.token, &save);
+    assert_eq!(status, 200, "{retried}");
+    assert_eq!(retried, kept);
+
+    let stale = json!({ "base": base, "doc": keep_document(&base, &proposal, "kept-2") });
+    let (status, conflict) = gui.post_with("/api/spreads", &gui.token, &stale);
+    assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["code"], json!("spread_conflict"));
+    assert_eq!(conflict["current"], kept);
     assert_eq!(gui.get("/api/spreads"), kept);
 
     // Asking again writes nothing, from either transport, and answers the same proposal.
@@ -620,7 +628,8 @@ fn legacy_spreads_load_beside_a_kept_question_and_follow_a_move_and_a_delete() {
         "id": "old", "name": "Work",
         "cards": [{ "at": "bookA/1", "x": 0.0, "y": 0.0 }, { "at": "bookB/1", "x": 236.0, "y": 0.0 }],
     }] });
-    let saved = gui.post("/api/spreads", &legacy);
+    let base = gui.get("/api/spreads");
+    let saved = gui.post("/api/spreads", &json!({ "base": base, "doc": legacy }));
     assert_eq!(saved, legacy, "a legacy document loads and saves unchanged");
     assert_eq!(gui.get("/api/spreads"), legacy);
 
@@ -638,7 +647,7 @@ fn legacy_spreads_load_beside_a_kept_question_and_follow_a_move_and_a_delete() {
             },
         ],
     });
-    let saved = gui.post("/api/spreads", &consulted);
+    let saved = gui.post("/api/spreads", &json!({ "base": saved, "doc": consulted }));
     assert_eq!(saved, consulted);
     assert!(
         kept_spread(&saved, "old").get("question").is_none(),

@@ -2209,10 +2209,26 @@ pub(crate) fn notation_rows(body: &str) -> Vec<NotationRow> {
             in_table = false;
             continue;
         }
-        let cells: Vec<String> = trimmed
-            .trim_matches('|')
-            .split('|')
-            .map(|cell| cell.trim().to_string())
+        // The shared splitter handles Links and escaped pipes. Mask literal pipes in math and
+        // code with a byte of the same width, then take the resulting cells from the original row.
+        let mut masked = trimmed.as_bytes().to_vec();
+        for range in zt_check::text::math_ranges(trimmed)
+            .into_iter()
+            .chain(zt_check::text::code_ranges(trimmed))
+        {
+            for byte in &mut masked[range] {
+                if *byte == b'|' {
+                    *byte = 0;
+                }
+            }
+        }
+        let masked = String::from_utf8(masked).expect("only ASCII pipes were masked");
+        let cells: Vec<&str> = zt_check::formal::split_table_cells(&masked)
+            .into_iter()
+            .map(|cell| {
+                let start = cell.as_ptr() as usize - masked.as_ptr() as usize;
+                &trimmed[start..start + cell.len()]
+            })
             .collect();
         if !in_table {
             in_table = cells
@@ -2230,9 +2246,9 @@ pub(crate) fn notation_rows(body: &str) -> Vec<NotationRow> {
             continue;
         }
         let row = NotationRow {
-            symbol: cells[0].clone(),
-            meaning: cells[1].clone(),
-            defined: cells.get(2).cloned().unwrap_or_default(),
+            symbol: cells[0].to_string(),
+            meaning: cells[1].to_string(),
+            defined: cells.get(2).copied().unwrap_or_default().to_string(),
         };
         if !rows.contains(&row) {
             rows.push(row);
@@ -4337,6 +4353,17 @@ mod tests {
         assert!(notation_rows(TABLE).is_empty());
         // A headerless table of formulas is ignored too.
         assert!(notation_rows("| $x$ | something |\n| --- | --- |\n| $y$ | other |\n").is_empty());
+    }
+
+    #[test]
+    fn notation_tables_keep_pipes_inside_math_and_code() {
+        let rows = notation_rows(
+            "| 符号 | 含义 |\n| --- | --- |\n| $|x_i|$ | absolute value `a|b` |\n",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].symbol, "$|x_i|$");
+        assert_eq!(rows[0].meaning, "absolute value `a|b`");
+        assert!(rows[0].defined.is_empty());
     }
 
     #[test]

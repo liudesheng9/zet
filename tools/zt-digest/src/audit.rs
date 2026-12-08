@@ -12,7 +12,6 @@ mod terms;
 
 
 use crate::args::Args;
-use crate::check::Check;
 use crate::util;
 use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
@@ -20,8 +19,9 @@ use crate::ps::{self, key as ci, culture_cmp, group_by, ps_array, ps_count, eq, 
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
+use zt_check::{core::Limits, text::TitleContext};
 
 pub struct Params {
     pub citation_key: String,
@@ -436,36 +436,30 @@ pub fn run(zt: &mut Zt, p: &Params, host: &mut dyn FnMut(&str)) -> Result<Outcom
     }
     host(&format!("read {} bodies, {} models ({} s)", bodies.len(), structures.len(), secs(&sw)));
 
-    // --- Card language: zt-check --json ---
-    let tmp = ps::join_path(&out_dir, "audit-tmp");
-    std::fs::create_dir_all(&tmp)?;
+    // --- Card language: the in-process zt-check JSON evaluator ---
     // I6's Workspace title context: the same complete title projection the audit already
     // read, so a comparison never becomes an edit target and no second read is needed.
-    let title_context = json!({
-        "complete": true,
-        "titles": all_trees.iter().flat_map(|tree| ps_items(&tree["cards"]))
+    let title_context = {
+        let title_rows = all_trees.iter().flat_map(|tree| ps_items(&tree["cards"]))
             .map(|card| json!({"address": field(&card,"address"), "title": field(&card,"title"), "workspace": field(&card,"workspace"), "restatement": card["restatement"] == true}))
-            .collect::<Vec<_>>()
-    });
+            .collect::<Vec<_>>();
+        Arc::new(TitleContext::from_titles(&title_rows))
+    };
+    let limits = Limits {
+        max_sentences: p.max_sentences,
+        max_chars: p.max_chars,
+        max_steps: p.max_steps,
+        ..Limits::default()
+    };
     let mut fault_lines: Vec<String> = Vec::new();
     let mut fault_seen: HashSet<String> = HashSet::new();
-    let mut invoke_check = |zt: &mut Zt, entries: &[Value], setting: &str, level: &str| -> Result<()> {
+    let mut invoke_check = |entries: Vec<Value>, setting: &str, level: &str| -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
-        let file = ps::join_path(&tmp, "cards.json");
-        let bundle = json!({ "cards": entries, "context": title_context });
-        util::write_text(&file, &ps::json_pretty(&bundle))?;
-        let check = Check {
-            json: file,
-            setting: setting.to_string(),
-            level: level.to_string(),
-            max_sentences: p.max_sentences,
-            max_chars: p.max_chars,
-            max_steps: p.max_steps,
-            ..Check::default()
-        };
-        for line in check.run(zt)? {
+        let lines = zt_check::check::run_json_entries(entries, Arc::clone(&title_context), setting, level, limits.clone())
+            .map_err(|error| anyhow::anyhow!("zt-check did not run: {error:#}"))?;
+        for line in lines {
             if FAULT_LINE.is_match(&line) && fault_seen.insert(line.clone()) {
                 fault_lines.push(line);
             }
@@ -485,7 +479,7 @@ pub fn run(zt: &mut Zt, p: &Params, host: &mut dyn FnMut(&str)) -> Result<Outcom
         for entry in &entries {
             in_model.insert(ci(&field(entry, "address")));
         }
-        invoke_check(zt, &entries, &field(&m["build"], "setting"), &field(m, "level"))?;
+        invoke_check(entries, &field(&m["build"], "setting"), &field(m, "level"))?;
     }
     // The link graph of the Workspace: who links each Card, and how many Idea Cards link it with a kind word.
     let mut inbound_from: HashMap<String, Vec<String>> = HashMap::new();
@@ -525,12 +519,14 @@ pub fn run(zt: &mut Zt, p: &Params, host: &mut dyn FnMut(&str)) -> Result<Outcom
         for at in text.lines().map(str::trim).filter(|at| !at.is_empty()) {
             targets.insert(at.to_string());
         }
+        let mut graph_by_address = HashMap::with_capacity(graph_cards.len());
+        for card in &graph_cards {
+            graph_by_address.entry(field(card, "address")).or_insert(card);
+        }
         targets
             .into_iter()
             .map(|at| {
-                let card = graph_cards
-                    .iter()
-                    .find(|c| field(c, "address") == at)
+                let card = graph_by_address.get(&at).copied()
                     .with_context(|| format!("incomplete orphan target `{at}`"))?;
                 if field(card, "workspace") != "agent" {
                     bail!("orphan target `{at}` must be an agent Card");
@@ -611,9 +607,8 @@ pub fn run(zt: &mut Zt, p: &Params, host: &mut dyn FnMut(&str)) -> Result<Outcom
     // One call per book, with the book's term table (R6) when it has one.
     for (name, group) in group_by(&rest, |e| field(e, "book")) {
         let setting = if !name.is_empty() { term_card.get(&ci(&name)).cloned().unwrap_or_default() } else { String::new() };
-        invoke_check(zt, &group, &setting, "")?;
+        invoke_check(group, &setting, "")?;
     }
-    let _ = std::fs::remove_dir_all(&tmp);
     let faults: Vec<Fault> = fault_lines
         .iter()
         .map(|line| {
@@ -1057,14 +1052,18 @@ fn read_inputs(p: &Params, graph_cards: &[Value], identity: &Value, revision: u6
             bail!("the baseline report `{}` is at revision {before}, later than this read's {revision}", report_path.display());
         }
         let beside = report_path.parent().unwrap_or(std::path::Path::new(".")).join("audit-addresses.txt");
-        let addresses = if beside.is_file() {
-            let text = util::read_text(&beside)?;
-            Some(text.lines().map(|line| line.trim().to_string()).filter(|line| !line.is_empty()).collect())
+        let (addresses, addresses_sha256) = if beside.is_file() {
+            let bytes = std::fs::read(&beside).with_context(|| format!("failed to read {}", beside.display()))?;
+            let hash = crate::canon::sha256_hex(&bytes);
+            let text = std::str::from_utf8(&bytes).with_context(|| format!("invalid UTF-8 in {}", beside.display()))?;
+            let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+            let known = text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect();
+            (Some(known), Some(hash))
         } else {
-            None
+            (None, None)
         };
         let sources = report["baseline"]["sources"].as_object().map(|_| report["baseline"]["sources"].clone());
-        Some(measures::Baseline { path: report_path.display().to_string(), report, addresses, sources })
+        Some(measures::Baseline { path: report_path.display().to_string(), report, addresses, addresses_sha256, sources })
     };
     let concept = if p.concept_report.trim().is_empty() {
         None

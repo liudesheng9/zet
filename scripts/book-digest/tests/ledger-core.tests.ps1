@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 param([string]$Zt = '', [string]$Digest = $env:ZT_DIGEST)
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
@@ -54,7 +54,7 @@ try {
     Assert ($LASTEXITCODE -eq 1 -and ($repeatPrepare -join ' ').Contains('already initialized')) 'preparation refuses to regenerate an initialized output directory'
     Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes($manifest.groups[0].file)) -ceq [Convert]::ToBase64String($protectedGroup) -and (Evidence) -ceq $evidence) 'the early preparation guard preserves frozen files and ledger rows'
     $db = $evidence | ConvertFrom-Json -AsHashtable
-    Assert (($db.tables -join ',') -ceq 'deps,events,meta,outputs,units' -and $db.journal -eq 'wal') 'one WAL database has exactly the five contracted tables'
+    Assert (($db.tables -join ',') -ceq 'deps,events,manifest_baselines,meta,outputs,pending_relocations,relocation_addresses,relocation_ops,units' -and $db.journal -eq 'wal') 'one WAL database has exactly the nine contracted tables'
     Assert (@($db.deps | Where-Object condition -EQ success).Count -gt 0 -and @($db.deps | Where-Object condition -EQ settled).Count -ge $groups.Count) 'root dependencies retain distinct success and settled semantics'
     $again = Run-Digest @('ledger','init','-Out',$out)
     Assert ($again.run_id -ceq $init.run_id -and -not $again.initialized -and (Evidence) -ceq $evidence) 'repeated init verifies the existing run without duplicating units or events'

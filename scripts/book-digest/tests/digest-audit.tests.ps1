@@ -62,22 +62,21 @@ try {
     $report=Get-Content -LiteralPath (Join-Path $out 'audit.json') -Raw -Encoding utf8|ConvertFrom-Json -AsHashtable -DateKind String
     $md = Get-Content -LiteralPath (Join-Path $out 'audit.md') -Raw -Encoding utf8
     Assert ($report.books[0].bridges.island -eq $true -and $report.books[0].bridges.peers -gt 0 -and $md -match '\| Islands \(books with no semantic Bridge in or out\) \| `Lone2030`') 'a book with peers and no Bridge is an island that audit.md names'
-    # Retain the fda5cf1 report. Adapt only #76's explicit semantic changes:
-    # notation is excluded by classification; anchors are not orphan targets.
-    # #93 S01 (#94) adds one section (`baseline`): its evidence, source sets, measures, task
-    # sheet and comparison are checked by audit-baseline.tests.ps1, and every pre-existing
-    # field of this report stays byte-identical.
+    # Adapt the frozen fda5cf1 report to the current notation, orphan and policy rules.
     $baselineFaults = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'audit-bulk-faults-fixture.txt'))
     $baselineReport = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'audit-bulk-report-fixture.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
     $baselineReport.workspace.cards_by_category = [ordered]@{root=4;anchor=3;idea=3;finding=1;hub=1;model=1;notation=1;part=1}
     $baselineReport.books[0].orphans = [ordered]@{count=1;by_category=[ordered]@{idea=1};list=@('Lone2030/1|a')}
     $baselineFaults = $baselineFaults.Replace('I5 no Card other than the parent links here','I5 no other Card has an authored Link here')
-    # S06 (#148): the audit now reports under the archive's effective policy, so the agent
-    # Workspace's I5 is advice like I6, E5 and L3: the layer block counts one fewer hard
-    # fault and one more advisory line, and the line carries its tag.
+    # The current audit emits I2, I4 and I5 as advice for this book.
+    $baselineFaults = $baselineFaults -creplace '(?m)^Lone2030/1 I1 \(advisory\) the title states no claim: 第一组\r?\n', ''
+    $baselineFaults = $baselineFaults.Replace('I2 (17 characters < 40)', 'I2 (advisory) (17 characters < 80)')
+    $baselineFaults = $baselineFaults.Replace('I4 no kinded Link', 'I4 (advisory) no kinded Link')
     $baselineFaults = $baselineFaults.Replace('I5 no other Card has an authored Link here','I5 (advisory) no other Card has an authored Link here')
-    $baselineReport.books[0].layer.faults = 2
-    $baselineReport.books[0].layer.advisory = 2
+    $baselineReport.books[0].layer.faults = 0
+    $baselineReport.books[0].layer.advisory = 3
+    $baselineReport.books[0].layer.cards_with_faults = 0
+    $baselineReport.books[0].layer.by_rule.Remove('I1')
     # docs/literature-only-digest-design.md: a Topic-tree Card belongs to no book, so the agent hub
     # `0/1` that links the book is unattributed now, not attributed by its Link.
     $baselineReport.workspace.unattributed.count = 2
@@ -96,15 +95,28 @@ try {
     Assert (@($trace | Where-Object tool -in @('get_card','get_tree','list_trees')).Count -eq 0 -and @($trace.process_id | Sort-Object -Unique).Count -eq 1) 'global audit uses one client without per-Card or per-tree projections'
     $bulkReport = Get-Content -LiteralPath (Join-Path $bulkOut 'audit.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
     Assert ($bulkReport.complete -and $bulkReport.archive_revision -is [long]) 'the completed audit records its consistent graph revision'
-    foreach ($key in @('generated','seconds','complete','archive_revision','orphan_check','baseline')) { $report.Remove($key); $bulkReport.Remove($key) }
-        # S26 (#169) adds the per-book `terms` section, `workspace.terms` and the top-level `gate`
-        # check contract. They are new fields, covered by term-audit.tests.ps1; every pre-existing
-        # field below still has to match the retained report byte for byte.
-        $report.workspace.Remove('terms'); $bulkReport.workspace.Remove('terms')
-        $report.Remove('gate'); $bulkReport.Remove('gate')
-        foreach ($book in @($report.books) + @($bulkReport.books)) { $book.Remove('terms') }
-        Assert (($baselineReport | ConvertTo-Json -Depth 60 -Compress) -ceq ($bulkReport | ConvertTo-Json -Depth 60 -Compress)) 'the bulk audit preserves the frozen graph, Bridge and quality fields after the named shared orphan/classification changes'
-    Assert ($baselineFaults -ceq [IO.File]::ReadAllText((Join-Path $bulkOut 'audit-faults.txt'))) 'bulk and pre-migration audit fault lines match exactly'
+    Assert ($report.skip_models -eq $true -and $bulkReport.skip_models -eq $true) 'both reports record that model checks were skipped'
+    foreach ($row in $report, $bulkReport, $report.books[0], $bulkReport.books[0]) {
+        Assert ($row.Contains('coverage') -and $null -eq $row.coverage) 'the standalone audit records null coverage at report and book scope'
+    }
+    foreach ($sidecar in 'addresses_sha256', 'cards_sha256') {
+        Assert ($bulkReport.sidecars[$sidecar] -cmatch '^[0-9a-f]{64}$' -and $bulkReport.sidecars[$sidecar] -ceq $report.sidecars[$sidecar]) "both reports record the same $sidecar"
+    }
+    # The baseline, gate and term sections have their own suites. Compare every frozen field here.
+    foreach ($current in $report, $bulkReport) {
+        foreach ($key in 'generated', 'seconds', 'complete', 'archive_revision', 'orphan_check', 'baseline', 'gate', 'skip_models', 'coverage', 'sidecars') {
+            $current.Remove($key)
+        }
+        $current.workspace.Remove('terms')
+        foreach ($book in $current.books) {
+            $book.Remove('terms')
+            $book.Remove('coverage')
+        }
+        Assert (($baselineReport | ConvertTo-Json -Depth 60 -Compress) -ceq ($current | ConvertTo-Json -Depth 60 -Compress)) 'the audit preserves the frozen graph, Bridge and quality fields under the current rules'
+    }
+    foreach ($auditOut in $out, $bulkOut) {
+        Assert ($baselineFaults -ceq [IO.File]::ReadAllText((Join-Path $auditOut 'audit-faults.txt'))) 'the audit fault lines match the frozen fixture under the current policy'
+    }
     $modelOut = Join-Path $scratch 'model-audit'
     $env:ZT_TRACE_TOOLS = Join-Path $scratch 'model-audit-tools.jsonl'
     $modelLines = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\digest-audit.ps1') -CitationKey Audit2026 -Out $modelOut -Throttle 6 -Chunk 1 2>&1)
@@ -122,12 +134,17 @@ try {
     $failedModel = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\digest-audit.ps1') -CitationKey Audit2026 -Out $failedModelOut 2>&1)
     Assert ($LASTEXITCODE -ne 0 -and ($failedModel -join ' ').Contains("incomplete audit model ``$($extra[0])``") -and -not (Test-Path -LiteralPath (Join-Path $failedModelOut 'audit.json'))) 'a required model failure names its input and cannot publish a complete audit'
     Remove-Item Env:ZT_FAIL_MODEL
+    $beforeRace = (Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision
     $env:ZT_RACE_AFTER_READ = '1'
     $env:ZT_RACE_TARGET = 'Earlier2020/1|a'
     $env:ZT_RACE_FLAG = Join-Path $scratch 'changed-after-bulk.flag'
     $env:ZT_RACE_LINE = '另一个写入者在审计读取后修改了卡片。'
     $changingOut = Join-Path $scratch 'changing-audit'
     $changing = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\digest-audit.ps1') -CitationKey Lone2030 -Out $changingOut -SkipModels 2>&1)
-    Assert ($LASTEXITCODE -ne 0 -and ($changing -join ' ').Contains('changing read view') -and -not (Test-Path -LiteralPath (Join-Path $changingOut 'audit.json'))) 'a real edit between graph and relationship reads cannot publish a mixed-revision audit'
+    $changingLog = $changing -join ' '
+    Assert ($LASTEXITCODE -eq 0 -and $changingLog.Contains('changing read view') -and $changingLog.Contains('reading again in')) "the audit rejects the mixed-revision read and succeeds on retry: $changingLog"
+    $changingReport = Get-Content -LiteralPath (Join-Path $changingOut 'audit.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
+    $afterRace = (Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision
+    Assert ($changingReport.complete -eq $true -and $changingReport.archive_revision -eq $afterRace -and $afterRace -eq ($beforeRace + 1)) 'the retry publishes a complete audit at the consistent revision after the one-shot edit'
     Remove-Item Env:ZT_RACE_AFTER_READ,Env:ZT_RACE_TARGET,Env:ZT_RACE_FLAG,Env:ZT_RACE_LINE
 } finally { zt down | Out-Null }

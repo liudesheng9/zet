@@ -8,7 +8,7 @@
 //! report policy in `policy`; this module owns only the inputs, the output, and
 //! the archive client. It is compiled only with the `cli` feature.
 
-use crate::core::{Check, Diagnostic, Limits};
+use crate::core::{Check, Diagnostic, Limits, Scope, Severity};
 use crate::mcp::Zt;
 use crate::policy::{Applicability, CheckReport, DEFAULT_RULES, LIST_SPLIT, ratchet, select_rules};
 use crate::text::{
@@ -20,6 +20,8 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
 
 // The public library surface the digest and reports already call. The items now
 // live in `core` and `text`; these re-exports keep every existing caller working.
@@ -88,7 +90,7 @@ pub(crate) enum InputKind {
 /// declares complete, and the rule/policy binding it pins (design 8.2).
 pub(crate) struct Bundle {
     pub(crate) cards: Vec<Value>,
-    pub(crate) context: TitleContext,
+    pub(crate) context: Arc<TitleContext>,
     pub(crate) supplied_context: bool,
     pub(crate) context_complete: bool,
     pub(crate) workspace: Option<String>,
@@ -148,7 +150,7 @@ pub(crate) fn read_bundle(raw: &str, kind: InputKind) -> Result<Bundle> {
     };
     Ok(Bundle {
         cards,
-        context,
+        context: Arc::new(context),
         supplied_context,
         context_complete,
         workspace: text("workspace").map(|workspace| workspace.to_lowercase()),
@@ -280,23 +282,21 @@ fn draft_entry(card: &Value, index: usize) -> Result<Value> {
     Ok(Value::Object(entry))
 }
 
-/// The title and body of one exact Card text: the first line is `# <title>`, the rest
-/// is the authored body. This is the envelope fact a draft check can verify offline.
+/// A draft must open on its first line with `# <title>`.
 fn split_card_text(text: &str) -> Result<(String, String)> {
+    use crate::text::{EnvelopeError, TitleMode};
+
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines = text.split('\n');
-    let heading = lines.next().unwrap_or_default();
-    let title = heading
-        .strip_prefix("# ")
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_string();
-    if title.is_empty() {
+    if !text.starts_with("# ") {
         bail!("the text must open with `# <title>`");
     }
-    let rest = lines.collect::<Vec<_>>().join("\n");
-    let body = rest.strip_prefix('\n').unwrap_or(&rest).to_string();
-    Ok((title, body))
+    match crate::text::split_card_text(&text, TitleMode::RequireNonEmpty) {
+        Ok(card) => Ok((card.title, card.body)),
+        Err(EnvelopeError::MissingHeading | EnvelopeError::EmptyTitle) => {
+            bail!("the text must open with `# <title>`")
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The layer role a draft's type names. A Term Card takes no Idea layer rule; its T rules run
@@ -327,7 +327,10 @@ pub(crate) struct DraftOutcome {
 /// families the answer covers (design 8.2, US021). An unknown family, a stale rule
 /// binding, or two different Workspaces is an invalid invocation, never a pass.
 fn check_draft(raw: &str, kind: InputKind, options: &Options) -> Result<DraftOutcome> {
-    let mut bundle = read_bundle(raw, kind)?;
+    check_bundle(read_bundle(raw, kind)?, kind, options)
+}
+
+fn check_bundle(mut bundle: Bundle, kind: InputKind, options: &Options) -> Result<DraftOutcome> {
     let workspace = match (bundle.workspace.clone(), options.workspace.clone()) {
         (Some(bundle), Some(flag)) if !ps_eq(&bundle, &flag) => bail!(
             "the draft names workspace {bundle} and --workspace names {flag}; name one Workspace"
@@ -396,62 +399,12 @@ fn check_draft(raw: &str, kind: InputKind, options: &Options) -> Result<DraftOut
             card["workspace"] = json!(workspace);
         }
     }
-    let setting = utf16_form(options.setting.as_deref().unwrap_or_default());
-    let find_body = |addr: &str| -> Option<String> {
-        bundle
-            .cards
-            .iter()
-            .find(|card| ps_eq(&text(prop(card, "address")), addr))
-            .map(|card| ps_string(prop(card, "body")))
-    };
-    let is_notation_card = |addr: &str| -> bool {
-        bundle
-            .cards
-            .iter()
-            .find(|card| ps_eq(&text(prop(card, "address")), addr))
-            .is_some_and(|card| {
-                let f = ps_string(prop(card, "facet"));
-                let t = ps_string(prop(card, "title"));
-                let b = ps_string(prop(card, "body"));
-                f.starts_with("符号") || t.starts_with("符号") || b.contains("统一用语") || b.contains("术语表")
-            })
-    };
-    let resolve_offline_terms = |is_formal_model: bool| -> Option<String> {
-        if setting.is_empty() {
-            return None;
-        }
-        if is_formal_model {
-            let notation_addr = format!("{setting}|a");
-            if is_notation_card(&notation_addr)
-                && let Some(body) = find_body(&notation_addr)
-            {
-                if !crate::text::term_table(&body).is_empty() {
-                    return Some(body);
-                }
-                for target in crate::formal::borrowed_notation_targets(&body) {
-                    if let Some(t_body) = find_body(&target)
-                        && !crate::text::term_table(&t_body).is_empty()
-                    {
-                        return Some(t_body);
-                    }
-                }
-            }
-            // Also check any imported/shared notation card present in the bundle (matching Layer 1).
-            for card in &bundle.cards {
-                if ps_eq(&text(prop(card, "line")), "shared")
-                    && crate::formal::role_of(&ps_string(prop(card, "facet")))
-                        == Some(crate::formal::FormalRole::Notation)
-                {
-                    let b = ps_string(prop(card, "body"));
-                    if !crate::text::term_table(&b).is_empty() {
-                        return Some(b);
-                    }
-                }
-            }
-            return None;
-        }
-        find_body(&setting)
-    };
+    let setting_body = options
+        .setting
+        .as_deref()
+        .filter(|at| !at.is_empty())
+        .and_then(|at| card_at(&bundle.cards, at))
+        .map(|card| ps_string(prop(card, "body")));
     let card_is_formal_econ = |card: &Value| -> bool {
         let lvl = {
             let c = text(prop(card, "level"));
@@ -461,67 +414,33 @@ fn check_draft(raw: &str, kind: InputKind, options: &Options) -> Result<DraftOut
     };
     let all_formal = !bundle.cards.is_empty() && bundle.cards.iter().all(card_is_formal_econ);
     let any_formal = bundle.cards.iter().any(card_is_formal_econ);
-    let setting_body = if all_formal {
-        resolve_offline_terms(true)
-    } else if !any_formal {
-        resolve_offline_terms(false)
-    } else {
-        // Mixed bundle: pick per-card resolution below; fall back to formal if setting has no non-formal cards.
-        resolve_offline_terms(false)
-    };
-    let formal_setting_body = if any_formal && !all_formal {
-        resolve_offline_terms(true)
-    } else {
-        None
-    };
     let shared: Vec<String> = bundle
         .cards
         .iter()
         .filter(|card| ps_eq(&text_of(card, "line"), "shared"))
         .map(|card| ps_string(prop(card, "address")))
         .collect();
+    let check = Check::new(
+        options.limits.clone(),
+        options.require_explain,
+        &options.level,
+    )
+    .with_terms(setting_body.as_deref())
+    .with_shared(shared)
+    .with_shared_context(bundle.context)
+    .with_policies(contract.policy.clone());
     let report = if any_formal && !all_formal {
-        // Mixed bundle (e.g. a Level 2 formal economic card alongside a math unit): evaluate each
-        // partition with its own R6 term table so a math unit never re-enables `<head>|a` fallback
-        // for a formal economic card (H6).
         let (formal_cards, other_cards): (Vec<Value>, Vec<Value>) = bundle
             .cards
             .iter()
             .cloned()
             .partition(|c| card_is_formal_econ(c));
-        let formal_check = Check::new(
-            options.limits.clone(),
-            options.require_explain,
-            &options.level,
-        )
-        .with_terms(formal_setting_body.as_deref())
-        .with_shared(shared.clone())
-        .with_context(bundle.context.clone())
-        .with_policies(contract.policy.clone());
-        let other_check = Check::new(
-            options.limits.clone(),
-            options.require_explain,
-            &options.level,
-        )
-        .with_terms(setting_body.as_deref())
-        .with_shared(shared)
-        .with_context(bundle.context)
-        .with_policies(contract.policy.clone());
-        let mut combined = check_report(&formal_check, &formal_cards)?;
-        let other_rep = check_report(&other_check, &other_cards)?;
+        let mut combined = check_report(&check, &formal_cards)?;
+        let other_rep = check_report(&check, &other_cards)?;
         combined.diagnostics.extend(other_rep.diagnostics);
         combined.blockers += other_rep.blockers;
         combined
     } else {
-        let check = Check::new(
-            options.limits.clone(),
-            options.require_explain,
-            &options.level,
-        )
-        .with_terms(setting_body.as_deref())
-        .with_shared(shared)
-        .with_context(bundle.context)
-        .with_policies(contract.policy.clone());
         check_report(&check, &bundle.cards)?
     };
     Ok(DraftOutcome {
@@ -635,93 +554,94 @@ fn card_entry(card: &Value) -> Value {
     entry
 }
 
-/// Optional body lookup for a candidate Card address: checks the already-loaded `cards` first,
-/// then performs a non-failing `get_cards` lookup (returns `None` if the Card does not exist).
-fn optional_card_body(zt: &mut Zt, cards: &[Value], address: &str) -> Result<Option<String>> {
-    if address.is_empty() {
-        return Ok(None);
-    }
+fn card_at<'a>(cards: &'a [Value], address: &str) -> Option<&'a Value> {
     let wanted = utf16_form(address);
-    if let Some(card) = cards
+    cards
         .iter()
         .find(|card| ps_eq(&text(prop(card, "address")), &wanted))
-    {
-        return Ok(Some(ps_string(prop(card, "body"))));
-    }
-    let view = zt.call(
-        "get_cards",
-        json!({ "addresses": [address], "view": "text" }),
-    )?;
-    Ok(view["cards"]
-        .as_array()
-        .and_then(|list| list.first())
-        .map(|card| ps_string(card.get("body"))))
 }
 
-/// The body of the applicable term-table Card (`P2b-1`): checks the model's notation Card
-/// `<setting>|a` (`<head>|a|a`, `符号表与读法`) first — only when it is a notation card, following
-/// 1-hop `沿用 [[…]]` bindings when present. For Level 2 formal models (`is_formal_model == true`),
-/// reads ONLY `<setting>|a` (no legacy fallback to `<head>|a`); mathematical units and other models
-/// fall back to `setting` (`<head>|a`).
-fn setting_body(
-    zt: &mut Zt,
-    cards: &[Value],
-    setting: &str,
-    is_formal_model: bool,
+/// Read a formal model's terminology from its notation Card, its one-hop lenders, then the
+/// notation Cards directly named in the head's 引入 section. Each list follows authored order.
+fn select_formal_notation(
+    head: &str,
+    mut lookup: impl FnMut(&str) -> Result<Option<Value>>,
 ) -> Result<Option<String>> {
-    if setting.is_empty() {
-        return Ok(None);
-    }
-    if is_formal_model {
-        let notation = format!("{setting}|a");
-        let notation_card = if let Some(c) = cards
-            .iter()
-            .find(|card| ps_eq(&text(prop(card, "address")), &utf16_form(&notation)))
-        {
-            Some(c.clone())
-        } else {
-            let view = zt.call("get_cards", json!({ "addresses": [&notation], "view": "text" }))?;
-            view["cards"].as_array().and_then(|list| list.first()).cloned()
-        };
-        if let Some(nc) = notation_card {
-            let facet = ps_string(nc.get("facet"));
-            let title = ps_string(nc.get("title"));
-            let nb = ps_string(nc.get("body"));
-            let is_notation = facet.starts_with("符号")
-                || title.starts_with("符号")
-                || nb.contains("统一用语")
-                || nb.contains("术语表");
-            if is_notation {
-                if !crate::text::term_table(&nb).is_empty() {
-                    return Ok(Some(nb));
-                }
-                for borrowed in crate::formal::borrowed_notation_targets(&nb) {
-                    if let Some(bb) = optional_card_body(zt, cards, &borrowed)?
-                        && !crate::text::term_table(&bb).is_empty()
-                    {
-                        return Ok(Some(bb));
+    use crate::formal::{borrowed_notation_targets, direct_notation_import_targets};
+
+    let body = |card: &Value| ps_string(prop(card, "body"));
+    let is_notation = |card: &Value, body: &str| {
+        ps_string(prop(card, "facet")).starts_with("符号")
+            || ps_string(prop(card, "title")).trim_start().starts_with("符号")
+            || body.contains("统一用语")
+            || body.contains("术语表")
+    };
+    let has_terms = |body: &str| !crate::text::term_table(body).is_empty();
+
+    if let Some(card) = lookup(&format!("{head}|a|a"))? {
+        let local = body(&card);
+        if is_notation(&card, &local) {
+            if has_terms(&local) {
+                return Ok(Some(local));
+            }
+            for address in borrowed_notation_targets(&local) {
+                if let Some(card) = lookup(&address)? {
+                    let borrowed = body(&card);
+                    if has_terms(&borrowed) {
+                        return Ok(Some(borrowed));
                     }
                 }
             }
         }
-        // Also support directly imported notation cards (matching Layer 1 has_imported_notation).
-        for c in cards {
-            if crate::formal::role_of(&ps_string(prop(c, "facet")))
-                == Some(crate::formal::FormalRole::Notation)
-            {
-                let nb = ps_string(prop(c, "body"));
-                if !crate::text::term_table(&nb).is_empty() {
-                    return Ok(Some(nb));
+    }
+    if let Some(card) = lookup(head)? {
+        for address in direct_notation_import_targets(&body(&card)) {
+            if let Some(card) = lookup(address)? {
+                let imported = body(&card);
+                if is_notation(&card, &imported) && has_terms(&imported) {
+                    return Ok(Some(imported));
                 }
             }
         }
+    }
+    Ok(None)
+}
+
+/// The applicable term-table body. An explicit setting takes precedence over model defaults.
+fn setting_body(
+    zt: &mut Zt,
+    cards: &[Value],
+    default_setting: &str,
+    formal_head: Option<&str>,
+    explicit_setting: Option<&str>,
+) -> Result<Option<String>> {
+    setting_body_with_lookup(zt, |at| card_at(cards, at), default_setting, formal_head, explicit_setting)
+}
+
+fn setting_body_with_lookup<'a>(
+    zt: &mut Zt,
+    card_at: impl Fn(&str) -> Option<&'a Value>,
+    default_setting: &str,
+    formal_head: Option<&str>,
+    explicit_setting: Option<&str>,
+) -> Result<Option<String>> {
+    let explicit_setting = explicit_setting.filter(|at| !at.is_empty());
+    if explicit_setting.is_none()
+        && let Some(head) = formal_head
+        && let Some(notation) = select_formal_notation(head, |address| {
+            if let Some(card) = card_at(address) {
+                return Ok(Some(card.clone()));
+            }
+            zt.optional_card(address, "text")
+        })?
+    {
+        return Ok(Some(notation));
+    }
+    let setting = explicit_setting.unwrap_or(default_setting);
+    if setting.is_empty() {
         return Ok(None);
     }
-    let wanted = utf16_form(setting);
-    if let Some(card) = cards
-        .iter()
-        .find(|card| ps_eq(&text(prop(card, "address")), &wanted))
-    {
+    if let Some(card) = card_at(setting) {
         return Ok(Some(ps_string(prop(card, "body"))));
     }
     let read = zt.cards(&[setting.to_string()], "text")?;
@@ -867,7 +787,7 @@ fn check_model(
 ) -> Result<Checked> {
     let revision = served.revision;
     let structure = zt.call("get_model", json!({ "at": at }))?;
-    structure["head"]["address"]
+    let head = structure["head"]["address"]
         .as_str()
         .with_context(|| format!("`{at}` belongs to no model"))?;
     let mut head_entry = card_entry(&structure["head"]);
@@ -884,11 +804,7 @@ fn check_model(
         cards.push(card_entry(part));
     }
     let math_form = structure.get("form").filter(|v| !v.is_null()).cloned();
-    let setting = if options.setting.as_deref().unwrap_or_default().is_empty() {
-        ps_string(structure["build"].get("setting"))
-    } else {
-        options.setting.clone().unwrap_or_default()
-    };
+    let setting = ps_string(structure["build"].get("setting"));
     let level = if options.level.is_empty() {
         ps_string(structure.get("level"))
     } else {
@@ -913,7 +829,13 @@ fn check_model(
     }
     let is_formal_model = ps_eq(&level, "formal") && math_form.is_none();
     // Resolve R6 terms BEFORE `--skip-shared` drops borrowed notation cards from `cards`.
-    let body = setting_body(zt, &cards, &setting, is_formal_model)?;
+    let body = setting_body(
+        zt,
+        &cards,
+        &setting,
+        is_formal_model.then_some(head),
+        options.setting.as_deref(),
+    )?;
     if options.skip_shared {
         cards.retain(|card| !ps_in(&ps_string(prop(card, "address")), &shared));
     }
@@ -935,9 +857,8 @@ fn check_model(
     Ok(checked)
 }
 
-/// The Cards a Workspace's register declares under `词条分册`, in both Workspaces (§8.5, D188). A
-/// Card whose address one root declares is a register part: a navigation Card that carries term
-/// rows. A scope that reads no register (`get_register` refuses an unknown Workspace) reports none.
+/// The Idea Cards each Workspace's Register declares under `词条分册` and files as immediate
+/// Side successors (§8.5, D188). The server validates both facts before setting `place: "ok"`.
 pub(crate) fn declared_register_parts_checked(
     zt: &mut Zt,
     expected_view: Option<(u64, &Value)>,
@@ -963,16 +884,12 @@ pub(crate) fn declared_register_parts_checked(
         if view["register_missing"] == true {
             continue;
         }
-        for part in view["parts"].as_array().into_iter().flatten() {
-            if part["place"] != "ok" {
-                continue;
-            }
-            if let Some(address) = part["address"].as_str()
-                && !address.is_empty()
-            {
-                parts.insert(address.to_string());
-            }
-        }
+        parts.extend(
+            view["parts"].as_array().into_iter().flatten()
+                .filter(|part| part["place"] == "ok")
+                .filter_map(|part| part["address"].as_str().filter(|at| !at.is_empty()))
+                .map(str::to_owned),
+        );
     }
     Ok(parts)
 }
@@ -1394,7 +1311,7 @@ fn check_cards(
     let mut diagnostics = Vec::new();
     // Model parts and Model Cards: per model, with its setting (term table) and
     // level, as card-style-check.ps1 -Addresses reads them from the first Card.
-    for (_, members) in &by_model {
+    for (head, members) in &by_model {
         let model = &members[0]["model"];
         let setting = ps_string(model["build"].get("setting"));
         let level = ps_string(model.get("level"));
@@ -1412,7 +1329,13 @@ fn check_cards(
             }
         }
         let is_formal_model = ps_eq(&level, "formal") && math_form.is_none();
-        let body = setting_body(zt, &checked, &setting, is_formal_model)?;
+        let body = setting_body(
+            zt,
+            &checked,
+            &setting,
+            is_formal_model.then_some(head.as_str()),
+            None,
+        )?;
         let check = Check::new(limits.clone(), true, &level)
             .with_terms(body.as_deref())
             .with_policies(served.contract.policy.clone());
@@ -1502,6 +1425,13 @@ struct Options {
 }
 
 impl Options {
+    fn parse_level(level: &str) -> Result<String> {
+        if !ps_in(level, &["", "concept", "formal", "empirical"]) {
+            bail!("--level is concept, formal or empirical, not `{level}`");
+        }
+        Ok(level.to_lowercase())
+    }
+
     fn parse(args: &[String]) -> Result<Self> {
         let mut options = Options::default();
         let mut limit_flag_set = false;
@@ -1563,13 +1493,7 @@ impl Options {
                     }
                     options.workspace = Some(workspace);
                 }
-                "--level" => {
-                    let level = value()?;
-                    if !ps_in(&level, &["", "concept", "formal", "empirical"]) {
-                        bail!("--level is concept, formal or empirical, not `{level}`");
-                    }
-                    options.level = level.to_lowercase();
-                }
+                "--level" => options.level = Self::parse_level(&value()?)?,
                 "--require-explain" => options.require_explain = true,
                 "--skip-shared" => options.skip_shared = true,
                 "--max-sentences" => {
@@ -1729,9 +1653,7 @@ impl Options {
     }
 }
 
-/// `--addresses`: card-style-check.ps1 -Addresses. The Cards from lean batches;
-/// the term table from --setting or the first Card's model setting; the level
-/// from --level or the first Card's model.
+/// `--addresses`: lean Card batches grouped by model, with the terminology and level of each group.
 fn check_addresses(
     zt: &mut Zt,
     addresses: &[String],
@@ -1744,26 +1666,38 @@ fn check_addresses(
         bail!("incomplete checker inputs: changing read view");
     }
     let read = batch.cards;
-    // Group Cards by owning model (when --setting/--level are not forced) so a mixed batch of
-    // Cards from different models never leaks one model's level, math_form, or term table onto another.
-    let explicit_setting = options.setting.as_deref().unwrap_or_default();
+    // Group Cards by owning model so a mixed batch uses each model's own terminology and math form.
+    let explicit_setting = options.setting.as_deref();
     let explicit_level = options.level.as_str();
     let mut cards = read.iter().map(card_entry).collect::<Vec<_>>();
-    let mut model_cache: HashMap<String, Value> = HashMap::new();
     let mut group_order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, (String, String, bool, Vec<Value>)> = HashMap::new();
+    let mut groups: HashMap<String, (String, String, Option<String>, Vec<Value>)> = HashMap::new();
+    let mut models_by_address: HashMap<String, Rc<Value>> = HashMap::new();
     for (raw, card) in read.iter().zip(cards.iter_mut()) {
         let addr = ps_string(raw.get("address"));
-        let (group_key, setting, level, is_formal_model) = if raw["type"] == "model" {
-            let st = zt.call("get_model", json!({"at": addr}))?;
+        let (group_key, setting, level, formal_head) = if raw["type"] == "model" {
+            let address_key = key(&addr);
+            let st = if let Some(model) = models_by_address.get(&address_key) {
+                Rc::clone(model)
+            } else {
+                let model = Rc::new(zt.call("get_model", json!({"at": addr}))?);
+                models_by_address.insert(address_key, Rc::clone(&model));
+                if let Some(head) = model["head"]["address"].as_str().filter(|at| !at.is_empty()) {
+                    models_by_address.entry(key(head)).or_insert_with(|| Rc::clone(&model));
+                    for part in model["build"]["order"].as_array().into_iter().flatten() {
+                        // A shared part can have a different primary model when queried directly.
+                        if part["line"] != "shared"
+                            && let Some(at) = part["address"].as_str().filter(|at| !at.is_empty())
+                        {
+                            models_by_address.entry(key(at)).or_insert_with(|| Rc::clone(&model));
+                        }
+                    }
+                }
+                model
+            };
             let head_addr = ps_string(st["head"].get("address"));
             let cache_key = if head_addr.is_empty() { addr.clone() } else { head_addr.clone() };
-            model_cache.entry(cache_key.clone()).or_insert_with(|| st.clone());
-            let setting = if explicit_setting.is_empty() {
-                ps_string(st["build"].get("setting"))
-            } else {
-                explicit_setting.to_string()
-            };
+            let setting = ps_string(st["build"].get("setting"));
             let level = if explicit_level.is_empty() {
                 ps_string(st.get("level"))
             } else {
@@ -1783,27 +1717,48 @@ fn check_addresses(
                 card["has_parts"] = json!(true);
             }
             let is_formal_model = ps_eq(&level, "formal") && math_form.is_none();
-            (format!("model:{cache_key}"), setting, level, is_formal_model)
+            (
+                format!("model:{cache_key}"),
+                setting,
+                level,
+                is_formal_model.then_some(cache_key),
+            )
         } else {
             (
                 "non-model".to_string(),
-                explicit_setting.to_string(),
+                String::new(),
                 explicit_level.to_string(),
-                false,
+                None,
             )
         };
         if !groups.contains_key(&group_key) {
             group_order.push(group_key.clone());
-            groups.insert(group_key.clone(), (setting, level, is_formal_model, Vec::new()));
+            groups.insert(group_key.clone(), (setting, level, formal_head, Vec::new()));
         }
         groups.get_mut(&group_key).unwrap().3.push(card.clone());
     }
+    // Match card_at's case-insensitive culture comparison and first-match behavior.
+    let address_key = |at: &str| key(&culture(at));
+    let mut card_index = HashMap::with_capacity(cards.len());
+    for (index, card) in cards.iter().enumerate() {
+        card_index.entry(address_key(&text(prop(card, "address")))).or_insert(index);
+    }
+    let lookup = |at: &str| card_index.get(&address_key(&utf16_form(at))).map(|&index| &cards[index]);
+    let explicit_body = if !group_order.is_empty() && explicit_setting.is_some_and(|at| !at.is_empty()) {
+        setting_body_with_lookup(zt, lookup, "", None, explicit_setting)?
+    } else {
+        None
+    };
     let mut diagnostics = Vec::new();
     for group_key in group_order {
-        let (setting, level, is_formal_model, group_cards) = groups.remove(&group_key).unwrap();
-        let body = setting_body(zt, &cards, &setting, is_formal_model)?;
+        let (setting, level, formal_head, group_cards) = groups.remove(&group_key).unwrap();
+        let default_body = if explicit_body.is_none() {
+            setting_body_with_lookup(zt, lookup, &setting, formal_head.as_deref(), None)?
+        } else {
+            None
+        };
         let diags = Check::new(options.limits.clone(), options.require_explain, &level)
-            .with_terms(body.as_deref())
+            .with_terms(explicit_body.as_deref().or(default_body.as_deref()))
             .with_policies(served.contract.policy.clone())
             .report(&group_cards);
         diagnostics.extend(diags);
@@ -1895,14 +1850,40 @@ impl Status {
     }
 }
 
-/// One run's lines and status. The lines are the ordinary fault lines and
-/// `faults: N`; the status carries what they cannot.
+/// One run's display lines, typed diagnostics, and evaluation status.
 pub struct Run {
     pub lines: Vec<String>,
+    pub diagnostics: Vec<Diagnostic>,
     pub status: Status,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequiredEvaluation {
+    Complete { blocking: usize, advisory: usize },
+    Incomplete { missing: Vec<String>, reasons: Vec<String> },
+    LocalDraft { blocking: usize, advisory: usize },
+}
+
 impl Run {
+    /// Whether the requested checks were evaluated, with draft-local results identified separately.
+    pub fn evaluate_required(&self) -> RequiredEvaluation {
+        let status = &self.status;
+        let complete = status.complete();
+        let (blocking, advisory) = (status.blocking, status.advisory);
+        if matches!(status.mode, "draft" | "draft_bundle")
+            && (!complete || status.policy_source == crate::contract::POLICY_SOURCE_BUILT_IN)
+        {
+            RequiredEvaluation::LocalDraft { blocking, advisory }
+        } else if complete {
+            RequiredEvaluation::Complete { blocking, advisory }
+        } else {
+            RequiredEvaluation::Incomplete {
+                missing: status.missing.clone(),
+                reasons: status.reasons.clone(),
+            }
+        }
+    }
+
     /// The process exit code this run answers (design 8.1, R0188–R0191).
     pub fn exit_code(&self) -> u8 {
         self.status.exit_code()
@@ -1950,6 +1931,96 @@ fn diagnostics_json(report: &CheckReport) -> Vec<Value> {
         .collect()
 }
 
+const SETTINGS_FAULTS: &[&str] = &[
+    "missing", "place", "outside", "inside", "stated", "notation", "uncovered", "unused",
+    "first", "start", "misfiled", "order", "format", "repeat", "cite", "variant_change",
+    "spec_in_chapter", "equation", "assumption", "roles",
+];
+const NETWORK_FAULTS: &[&str] = &["forward", "unanchored", "parts", "leads", "formal"];
+
+/// Project the existing post-digest reports into the common diagnostic contract while keeping
+/// their CLI output intact. Network text groups forward edges by the Cards that need to move.
+fn post_digest_diagnostics(
+    mode: &str,
+    at: &str,
+    lines: &[String],
+    json_output: bool,
+    blocking: usize,
+) -> Result<Vec<Diagnostic>> {
+    let diagnostic = |address: &str, fault: &str, key: String, message: String| Diagnostic {
+        address: address.to_owned(),
+        rule: mode.to_owned(),
+        fault: fault.to_owned(),
+        key,
+        message,
+        severity: Severity::Block,
+        legacy: false,
+        subcase: false,
+        scope: Scope::Graph,
+    };
+    if blocking == 0 {
+        return Ok(Vec::new());
+    }
+    if json_output {
+        let report: Value = serde_json::from_str(&lines.join("\n"))
+            .with_context(|| format!("invalid {mode} report"))?;
+        let fields: &[&str] = match mode {
+            "stage" => &["blocking"],
+            "premises" => &["hits"],
+            "settings" => SETTINGS_FAULTS,
+            "network" => NETWORK_FAULTS,
+            "charts" | "charts_json" => &["faults", "missing", "no_intuition"],
+            "draft_diff" => &["count_mismatch", "findings"],
+            "tree" => &["faults"],
+            _ => &[],
+        };
+        let mut diagnostics = Vec::new();
+        for &field in fields {
+            let rows = match &report[field] {
+                Value::Array(rows) => rows.as_slice(),
+                value @ Value::String(_) => std::slice::from_ref(value),
+                _ => continue,
+            };
+            for row in rows {
+                let address = ["card", "address", "from"]
+                    .iter()
+                    .find_map(|&key| row[key].as_str())
+                    .or(report["head"].as_str())
+                    .or(report["key"].as_str())
+                    .unwrap_or(at);
+                let fault = row["rule"].as_str().or(row["kind"].as_str()).unwrap_or(field);
+                let key = row["key"].as_str().map_or_else(|| row.to_string(), str::to_owned);
+                let message = row.as_str().or(row["fix"].as_str()).or(row["text"].as_str())
+                    .map_or_else(|| row.to_string(), str::to_owned);
+                diagnostics.push(diagnostic(address, fault, key, message));
+            }
+        }
+        return Ok(diagnostics);
+    }
+
+    let mut diagnostics: Vec<_> = lines.iter().enumerate().filter_map(|(i, line)| {
+        let (prefix, detail) = line.split_once(": ").unwrap_or(("", line));
+        let (address, fault, message) = match mode {
+            "stage" if line.starts_with("[blocking] ") => (at, "blocking", line.as_str()),
+            "premises" | "draft_diff" if i < blocking => (at, "finding", line.as_str()),
+            "tree" if i >= lines.len().saturating_sub(blocking) => (at, "fault", line.as_str()),
+            "settings" if SETTINGS_FAULTS.contains(&prefix) => (at, prefix, detail),
+            "network" if prefix == "lead" || NETWORK_FAULTS.contains(&prefix) => (at, prefix, detail),
+            "charts" | "charts_json" if prefix.starts_with("lint ") => {
+                let (card, message) = detail.split_once(": ").unwrap_or((at, detail));
+                (card, &prefix["lint ".len()..], message)
+            }
+            "charts" if matches!(prefix, "missing" | "intuition") => (at, prefix, detail),
+            _ => return None,
+        };
+        Some(diagnostic(address, fault, message.to_owned(), message.to_owned()))
+    }).collect();
+    if diagnostics.is_empty() {
+        diagnostics.push(diagnostic(at, "audit", mode.to_owned(), lines.join("\n")));
+    }
+    Ok(diagnostics)
+}
+
 /// A live run's answer under the running service's contract.
 fn live_run(served: &Served, checked: Checked, options: &Options) -> Run {
     let report = CheckReport::of(checked.diagnostics);
@@ -1972,6 +2043,7 @@ fn live_run(served: &Served, checked: Checked, options: &Options) -> Run {
     };
     Run {
         lines: report_lines(&report),
+        diagnostics: report.diagnostics,
         status,
     }
 }
@@ -1996,6 +2068,7 @@ fn draft_run(mode: &'static str, outcome: DraftOutcome) -> Run {
     };
     Run {
         lines: report_lines(&report),
+        diagnostics: report.diagnostics,
         status,
     }
 }
@@ -2026,6 +2099,7 @@ fn unverified(options: &Options, reason: &str) -> Run {
             format!("check: incomplete: {reason}"),
             "faults: 0".to_string(),
         ],
+        diagnostics: Vec::new(),
         status,
     }
 }
@@ -2139,6 +2213,12 @@ pub fn run(args: &[String], zt: Option<&mut Zt>) -> Result<Run> {
     run_with_cache(args, zt, None)
 }
 
+fn dedup_card_addresses(addresses: &mut Vec<String>) {
+    // Select-Object -Unique: case counts, ignorable characters do not.
+    let mut seen: HashSet<String> = HashSet::with_capacity(addresses.len());
+    addresses.retain(|at| seen.insert(culture(at).into_owned()));
+}
+
 pub fn run_with_cache(
     args: &[String],
     zt: Option<&mut Zt>,
@@ -2245,21 +2325,29 @@ pub fn run_with_cache(
             1 => "block",
             _ => "incomplete",
         };
+        let (missing, reasons) = if verdict == "incomplete" {
+            (vec![mode_name.to_string()], vec![format!("the {mode_name} check did not complete")])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let at = options.model.as_deref().or(options.tree.as_deref()).unwrap_or_default();
+        let diagnostics = post_digest_diagnostics(mode_name, at, &lines, options.format_json, fault_count)?;
         return Ok(Run {
             lines,
             status: Status {
                 mode: mode_name,
                 verdict,
-                missing: Vec::new(),
-                reasons: Vec::new(),
+                missing,
+                reasons,
                 blocking: fault_count,
                 advisory: 0,
                 workspace: "each stored Card's own".to_string(),
                 policy_source: crate::contract::POLICY_SOURCE_BUILT_IN,
                 contract: crate::contract::Contract::built_in(&options.limits).publish(),
                 gate: Value::Null,
-                diagnostics: Vec::new(),
+                diagnostics: diagnostics.iter().map(Diagnostic::to_json).collect(),
             },
+            diagnostics,
         });
     }
     // The `--cards` list is read before any archive call, so an empty list still
@@ -2282,20 +2370,15 @@ pub fn run_with_cache(
                     .map(str::to_string),
             );
         }
-        // Select-Object -Unique: case counts, ignorable characters do not.
-        let mut unique: Vec<String> = Vec::new();
-        for at in list {
-            if !unique.iter().any(|seen| culture(seen) == culture(&at)) {
-                unique.push(at);
-            }
-        }
-        unique
+        dedup_card_addresses(&mut list);
+        list
     } else {
         Vec::new()
     };
     if cards_mode && cards_list.is_empty() {
         return Ok(Run {
             lines: vec!["no Cards to check".to_string(), "faults: 0".to_string()],
+            diagnostics: Vec::new(),
             status: Status {
                 mode: "live",
                 verdict: "pass",
@@ -2354,6 +2437,34 @@ pub fn run_lines(args: &[String], zt: Option<&mut Zt>) -> Result<Vec<String>> {
     Ok(run(args, zt)?.lines)
 }
 
+/// Check in-memory `--json` entries with a title context shared across batches.
+pub fn run_json_entries(
+    cards: Vec<Value>,
+    context: Arc<TitleContext>,
+    setting: &str,
+    level: &str,
+    limits: Limits,
+) -> Result<Vec<String>> {
+    let options = Options {
+        setting: (!setting.is_empty()).then(|| setting.to_string()),
+        level: Options::parse_level(level)?,
+        limits,
+        ..Options::default()
+    };
+    let bundle = Bundle {
+        cards,
+        supplied_context: context.supplied,
+        context_complete: context.complete,
+        context,
+        workspace: None,
+        declared: None,
+        rule_version: None,
+        policy_hash: None,
+    };
+    let outcome = check_bundle(bundle, InputKind::Json, &options)?;
+    Ok(report_lines(&outcome.report))
+}
+
 pub fn run_lines_with_cache(
     args: &[String],
     zt: Option<&mut Zt>,
@@ -2382,6 +2493,182 @@ fn write_lines(lines: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn draft_envelope_keeps_its_first_line_requirement_and_error() {
+        for text in ["\n# Title\nBody", "## Title\nBody", "# \nBody"] {
+            assert_eq!(
+                split_card_text(text).unwrap_err().to_string(),
+                "the text must open with `# <title>`"
+            );
+        }
+        let text = "# Title\r\n\r\nBody\r\n\r\n<!-- zt:reverse-links -->\r\nGenerated";
+        assert_eq!(split_card_text(text).unwrap(), ("Title".into(), "Body".into()));
+    }
+
+    #[test]
+    fn addresses_reads_one_model_and_one_setting_for_three_filed_parts() {
+        use std::sync::{Arc, Mutex};
+
+        let addresses = ["K/2|b", "K/2|c", "K/2|d"];
+        let args = ["--addresses".to_owned(), addresses.join(",")];
+        let options = Options::parse(&args).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let trace = Arc::clone(&calls);
+        let mut zt = crate::mcp::stub_tool(move |params| {
+            let tool = params["name"].as_str().unwrap();
+            let args = &params["arguments"];
+            match tool {
+                "get_model" => {
+                    trace.lock().unwrap().push((tool.to_owned(), args["at"].clone()));
+                    let order: Vec<_> = ["K/2|a", "k/2|b", "k/2|c", "k/2|d"]
+                        .into_iter()
+                        .map(|at| json!({"address": at, "line": "main"}))
+                        .collect();
+                    json!({"head": {"address": "K/2"}, "level": "concept",
+                           "build": {"setting": "K/2|a", "order": order}})
+                }
+                "get_cards" => {
+                    let requested = args["addresses"].as_array().unwrap();
+                    if args["addresses"] == json!(["K/2|a"]) {
+                        trace.lock().unwrap().push((tool.to_owned(), args["addresses"].clone()));
+                    }
+                    let cards: Vec<_> = requested.iter().map(|at| {
+                        let body = if at == "K/2|a" {
+                            "术语表\n\n| 术语 | 不用 |\n| --- | --- |\n| 清算 | 卖资产 |"
+                        } else {
+                            "双方卖资产。"
+                        };
+                        json!({"address": at, "card_id": at, "title": "双方清算", "body": body,
+                               "type": "model", "facet": "结果", "workspace": "agent"})
+                    }).collect();
+                    json!({"cards": cards, "missing": [], "complete": true, "archive_revision": 7,
+                           "archive_identity": {"id": "archive"}})
+                }
+                _ => panic!("unexpected tool {tool}"),
+            }
+        });
+        let served = Served {
+            contract: crate::contract::Contract::built_in(&options.limits),
+            revision: 7,
+            identity: json!({"id": "archive"}),
+        };
+        let input = addresses.map(str::to_owned);
+        let checked = check_addresses(&mut zt, &input, &options, &served).unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), [
+            ("get_model".to_owned(), json!("K/2|b")),
+            ("get_cards".to_owned(), json!(["K/2|a"])),
+        ]);
+        assert!(checked.missing.is_empty());
+        let term_faults: Vec<_> = checked.diagnostics.iter()
+            .filter(|fault| fault.rule == "R6")
+            .map(|fault| fault.address.as_str())
+            .collect();
+        assert_eq!(term_faults, addresses);
+    }
+
+    #[test]
+    fn explicit_setting_overrides_the_formal_model_notation() {
+        let override_body = "术语表\n| 外部用语 | 旧称 |";
+        let formal_body = "统一用语\n| 模型用语 | 旧称 |";
+        let cards = [json!({"address": "K/2|a|a", "facet": "符号表与读法", "body": formal_body})];
+        let mut zt = crate::mcp::stub_tool(move |params| {
+            assert_eq!(params["name"], "get_cards");
+            assert_eq!(params["arguments"]["addresses"], json!(["External/1"]));
+            json!({
+                "cards": [{"address": "External/1", "card_id": "external", "body": override_body}],
+                "missing": [], "complete": true, "archive_revision": 7,
+                "archive_identity": {"id": "archive"}
+            })
+        });
+        for mode in ["--model", "--addresses"] {
+            let args = [mode, "K/2", "--setting", "External/1"].map(str::to_owned);
+            let options = Options::parse(&args).unwrap();
+            let body = setting_body(
+                &mut zt,
+                &cards,
+                "K/2|a",
+                Some("K/2"),
+                options.setting.as_deref(),
+            );
+            assert_eq!(body.unwrap().as_deref(), Some(override_body));
+        }
+        let default = setting_body(&mut zt, &cards, "K/2|a", Some("K/2"), None).unwrap();
+        assert_eq!(default.as_deref(), Some(formal_body));
+    }
+
+    #[test]
+    fn formal_notation_takes_precedence_over_the_default_setting_when_present() {
+        let setting_body_text = "术语表\n| 术语 | 不用 |\n| --- | --- |\n| 设定用语 | 旧称 |";
+        let notation_body = "**统一用语**\n| 术语 | 不用 |\n| --- | --- |\n| 模型用语 | 旧称 |";
+        let mut cards = vec![
+            json!({"address": "K/2", "body": "模型。"}),
+            json!({"address": "K/2|a", "body": setting_body_text}),
+        ];
+        let mut zt = crate::mcp::stub_tool(|params| {
+            assert_eq!(params["name"], "get_cards");
+            assert_eq!(params["arguments"]["addresses"], json!(["K/2|a|a"]));
+            json!({
+                "cards": [], "missing": ["K/2|a|a"], "complete": false,
+                "archive_revision": 7, "archive_identity": {"id": "archive"},
+            })
+        });
+
+        let body = setting_body(&mut zt, &cards, "K/2|a", Some("K/2"), None).unwrap();
+        assert_eq!(body.as_deref(), Some(setting_body_text));
+
+        cards.push(json!({"address": "K/2|a|a", "facet": "符号表与读法", "body": notation_body}));
+        let body = setting_body(&mut zt, &cards, "K/2|a", Some("K/2"), None).unwrap();
+        assert_eq!(body.as_deref(), Some(notation_body));
+    }
+
+    #[test]
+    fn formal_notation_follows_local_then_one_hop_then_authored_import_order() {
+        let head = "K/2";
+        let local = "K/2|a|a";
+        let lender = "K/3|a|a";
+        let second_hop = "K/4|a|a";
+        let first_import = "K/8|a|a";
+        let later_import = "K/5|a|a";
+        let unrelated = "K/1|a|a";
+        let card = |body: &str| json!({"facet": "符号表与读法", "body": body});
+        let table = |term| format!("**统一用语**\n| 术语 | 不用 |\n| --- | --- |\n| {term} | 旧称 |");
+        let local_terms = table("本地");
+        let lender_terms = table("沿用");
+        let import_terms = table("先引入");
+        let mut cards = HashMap::from([
+            (head, json!({"body": format!(
+                "## 引入\n```\n- 单卡 [[{unrelated}]]\n```\n- 单卡 [[{first_import}]]，对照 [[{unrelated}]]\n- 单卡 [[{later_import}]]\n## 问题\n[[{unrelated}]]"
+            )})),
+            (unrelated, card(&table("未引入"))),
+            (later_import, card(&table("后引入"))),
+            (first_import, card(&import_terms)),
+            (second_hop, card(&table("两跳"))),
+            (lender, card(&lender_terms)),
+            (local, card(&local_terms)),
+        ]);
+        let select = |cards: &HashMap<&str, Value>| {
+            select_formal_notation(head, |at| Ok(cards.get(at).cloned())).unwrap()
+        };
+        assert_eq!(select(&cards).as_deref(), Some(local_terms.as_str()));
+
+        cards.insert(
+            local,
+            card(&format!(
+                "```\n沿用 [[{unrelated}]] 的全部符号。\n```\n沿用 [[{lender}]] 的全部符号。"
+            )),
+        );
+        assert_eq!(select(&cards).as_deref(), Some(lender_terms.as_str()));
+
+        cards.insert(lender, card(&format!("沿用 [[{second_hop}]] 的全部符号。")));
+        assert_eq!(select(&cards).as_deref(), Some(import_terms.as_str()));
+
+        cards.remove(first_import);
+        assert_eq!(select(&cards), Some(table("后引入")));
+        cards.remove(later_import);
+        assert_eq!(select(&cards), None);
+    }
 
     const CARD_STYLE_EXPECTED: &str = include_str!("../tests/fixtures/card-style-expected.txt");
     const CARD_LAYER_FIXTURE: &str =
@@ -2477,6 +2764,23 @@ mod tests {
             ["S/3 R6 (advisory) uses `卖资产` for `清算`: 双方卖资产。", "faults: 0"]
         );
         assert_eq!(json_lines(ENVELOPE_SHARED, "S/9", limits, false, ""), ["faults: 0"]);
+    }
+
+    #[test]
+    fn explicit_offline_setting_gives_the_same_r6_at_concept_and_formal_levels() {
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/envelope/shared-part.json");
+        let check = |level| {
+            let args = ["--json", fixture, "--setting", "S/1", "--level", level].map(str::to_owned);
+            run_lines(&args, None).unwrap()
+        };
+        let concept = check("concept");
+        let formal = check("formal");
+        let concept_r6 = of_rule(&concept, "R6");
+        assert_eq!(
+            concept_r6,
+            ["S/3 R6 (advisory) uses `卖资产` for `清算`: 双方卖资产。"]
+        );
+        assert_eq!(of_rule(&formal, "R6"), concept_r6);
     }
 
     /// A file that is not JSON and a file that cannot be read keep their messages.
@@ -3243,28 +3547,7 @@ mod tests {
         let raw = json!({
             "cards": [{ "address": "K/1", "text": "# 税负落在买方\n\n甲；乙。" }]
         });
-        let run = draft(&raw, &Options::default());
-        let status = Run {
-            lines: printed(run.report.lines(), run.report.blockers),
-            status: Status {
-                mode: "draft_bundle",
-                verdict: verdict(&run.missing, run.report.blockers),
-                missing: run.missing,
-                reasons: run.reasons,
-                blocking: run.report.blockers,
-                advisory: run.report.diagnostics.len() - run.report.blockers,
-                workspace: run.workspace,
-                policy_source: crate::contract::POLICY_SOURCE_BUILT_IN,
-                contract: run.contract.publish(),
-                gate: Value::Null,
-                diagnostics: run
-                    .report
-                    .diagnostics
-                    .iter()
-                    .map(Diagnostic::to_json)
-                    .collect(),
-            },
-        };
+        let status = draft_run("draft_bundle", draft(&raw, &Options::default()));
         let document = status.status.to_json();
         assert_eq!(document["mode"], json!("draft_bundle"));
         assert_eq!(document["verdict"], json!("incomplete"));
@@ -3282,6 +3565,49 @@ mod tests {
         assert_eq!(document["diagnostics"][0]["rule"], json!("R3"));
         assert_eq!(status.status.exit_code(), 2);
         assert_eq!(status.lines.last().map(String::as_str), Some("faults: 1"));
+        assert_eq!(status.diagnostics.len(), 1);
+        assert_eq!(status.diagnostics[0].to_json(), document["diagnostics"][0]);
+        assert_eq!(
+            status.evaluate_required(),
+            RequiredEvaluation::LocalDraft { blocking: 1, advisory: 0 },
+        );
+    }
+
+    #[test]
+    fn required_evaluation_distinguishes_coverage_from_blocking_faults() {
+        let options = Options::default();
+        let raw = json!({
+            "cards": [{ "address": "K/1", "text": "# 税负落在买方\n\n甲；乙。" }]
+        });
+        let mut local = draft_run("draft", draft(&raw, &options));
+        local.status.missing.clear();
+        assert!(local.status.complete());
+        assert_eq!(
+            local.evaluate_required(),
+            RequiredEvaluation::LocalDraft { blocking: 1, advisory: 0 },
+        );
+
+        let served = Served {
+            contract: crate::contract::Contract::built_in(&options.limits),
+            revision: 0,
+            identity: Value::Null,
+        };
+        let live = live_run(&served, Checked { diagnostics: local.diagnostics, ..Checked::default() }, &options);
+        assert_eq!(live.diagnostics[0].rule, "R3");
+        assert_eq!(
+            live.evaluate_required(),
+            RequiredEvaluation::Complete { blocking: 1, advisory: 0 },
+        );
+
+        let incomplete = unverified(&options, "archive policy unavailable");
+        assert!(incomplete.diagnostics.is_empty());
+        assert_eq!(
+            incomplete.evaluate_required(),
+            RequiredEvaluation::Incomplete {
+                missing: vec!["contract".to_string()],
+                reasons: vec!["archive policy unavailable".to_string()],
+            },
+        );
     }
 
     /// S06-AC07: the exit contract is the verdict's: 0 pass, 1 block, 2 incomplete.
@@ -3324,6 +3650,18 @@ mod tests {
     }
 
     #[test]
+    fn cards_dedup_keeps_first_spelling_case_and_input_order() {
+        let first = ["K/20", "K/1\u{00ad}|a", "k/1|a", "K/3"];
+        let mut addresses = [first.as_slice(), &["K/1|a", "K/20", "K/3", "K/4"]]
+            .concat()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        dedup_card_addresses(&mut addresses);
+        assert_eq!(addresses, [first.as_slice(), &["K/4"]].concat());
+    }
+
+    #[test]
     fn post_digest_cli_options_and_offline_charts_json_seam() {
         let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(Options::parse(&s(&["--model", "K/1|a", "--stage", "fold", "--premises"])).is_err());
@@ -3361,13 +3699,23 @@ mod tests {
             None,
         )
         .unwrap();
+        let text_res = run(&s(&["--charts-json", tmp.to_str().unwrap()]), None).unwrap();
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(res.exit_code(), 1);
         let payload: Value = serde_json::from_str(&res.lines.join("\n")).unwrap();
         assert_eq!(payload["ok"], false);
         let fault_count = payload["faults"].as_array().unwrap().len();
         assert!(fault_count >= 3);
-        assert_eq!(res.status.blocking, fault_count);
+        for result in [&res, &text_res] {
+            assert_eq!(result.status.blocking, fault_count);
+            assert_eq!(result.diagnostics.len(), fault_count);
+            assert_eq!(result.status.diagnostics.len(), fault_count);
+            for (diagnostic, row) in result.diagnostics.iter().zip(payload["faults"].as_array().unwrap()) {
+                assert_eq!(diagnostic.severity, Severity::Block);
+                assert_eq!(diagnostic.address, row["card"].as_str().unwrap());
+                assert_eq!(diagnostic.fault, row["rule"].as_str().unwrap());
+            }
+        }
 
         // P0-6: unused legacy flags rejected on post-digest modes.
         assert!(Options::parse(&s(&["--model", "K/1|a", "--stage", "fold", "--require-explain"])).is_err());

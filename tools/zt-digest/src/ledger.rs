@@ -13,13 +13,13 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, 
-    collections::BTreeSet,
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
 
-const SCHEMA: &str = r#"
+const SCHEMA_V1: &str = r#"
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE units(
  id TEXT PRIMARY KEY, layer TEXT NOT NULL, logical_key TEXT NOT NULL,
@@ -46,7 +46,20 @@ CREATE INDEX units_ready ON units(layer,state,retry_after);
 CREATE INDEX deps_needs ON deps(needs_id);
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT,'events are append-only'); END;
 CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'events are append-only'); END;
-PRAGMA user_version=1;
+"#;
+
+const SCHEMA_V2_ADDITIONS: &str = r#"
+CREATE TABLE relocation_ops(op_id TEXT PRIMARY KEY, payload_sha256 TEXT NOT NULL, event_seq INTEGER NOT NULL);
+CREATE TABLE relocation_addresses(address TEXT NOT NULL, archive_revision INTEGER, event_seq INTEGER NOT NULL);
+CREATE INDEX relocation_addresses_addr ON relocation_addresses(address);
+CREATE TABLE manifest_baselines(manifest_path TEXT NOT NULL, original_frozen_sha256 TEXT NOT NULL,
+ prefix_len INTEGER NOT NULL, prefix_sha256 TEXT NOT NULL, PRIMARY KEY (manifest_path, original_frozen_sha256));
+CREATE TABLE pending_relocations(manifest_path TEXT PRIMARY KEY, event_seq INTEGER NOT NULL,
+ before_sha256 TEXT NOT NULL, after_sha256 TEXT NOT NULL, after_bytes BLOB NOT NULL);
+CREATE TRIGGER deps_epoch_insert AFTER INSERT ON deps BEGIN INSERT INTO meta(key,value) VALUES('deps_epoch','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1; END;
+CREATE TRIGGER deps_epoch_update AFTER UPDATE ON deps BEGIN INSERT INTO meta(key,value) VALUES('deps_epoch','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1; END;
+CREATE TRIGGER deps_epoch_delete AFTER DELETE ON deps BEGIN INSERT INTO meta(key,value) VALUES('deps_epoch','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1; END;
+PRAGMA user_version=2;
 "#;
 
 const COMMON: &[&str] = &[
@@ -498,6 +511,20 @@ impl Prepared {
     }
 
     pub(crate) fn read_mode(out: &str, zt: &mut Zt, require_cards: bool) -> Result<Self> {
+        let prepared = Self::read_local(out)?;
+        prepared.verify_archive(zt, require_cards)?;
+        Ok(prepared)
+    }
+
+    /// Validate the staging before starting a client that may wait for the service.
+    fn open(out: &str, require_cards: bool) -> Result<(Self, Zt)> {
+        let prepared = Self::read_local(out)?;
+        let mut zt = crate::zt::start()?;
+        prepared.verify_archive(&mut zt, require_cards)?;
+        Ok((prepared, zt))
+    }
+
+    fn read_local(out: &str) -> Result<Self> {
         let out = std::fs::canonicalize(out).context("prepared output directory does not exist")?;
         let manifest = util::read_json(out.join("manifest.json"))?;
         let contract = manifest["run_contract"].clone();
@@ -633,6 +660,13 @@ impl Prepared {
             }
             check_file(setup, "setup")?;
         }
+        let hash = canon::hash_value(&contract);
+        Ok(Self { out, contract, hash })
+    }
+
+    fn verify_archive(&self, zt: &mut Zt, require_cards: bool) -> Result<()> {
+        let contract = &self.contract;
+        let groups = contract["groups"].as_array().context("incomplete prepared groups")?;
         // Concurrent lanes write Cards while this read runs, so a moved revision is re-read (each
         // attempt is a pure read) instead of failing the command: a refused `ledger next` ended a whole
         // layer on ebrill2001modern trial 1.
@@ -650,14 +684,9 @@ impl Prepared {
                 bail!("archive identity mismatch; use the original archive or a new output directory");
             }
             if !require_cards {
-                let hash = canon::hash_value(&contract);
-                return Ok(Self {
-                    out,
-                    contract,
-                    hash,
-                });
+                return Ok(());
             }
-            let mut addresses = vec![field(&contract, "citation_key")?.to_string()];
+            let mut addresses = vec![field(contract, "citation_key")?.to_string()];
             // A group a settled adoption closed (`ledger adopt -Settled`) keeps no anchor to check: it moved
             // with the reorganized Literature tree, and the group never runs again.
             addresses.extend(
@@ -720,12 +749,7 @@ impl Prepared {
             }
             break;
         }
-        let hash = canon::hash_value(&contract);
-        Ok(Self {
-            out,
-            contract,
-            hash,
-        })
+        Ok(())
     }
 }
 
@@ -802,28 +826,51 @@ pub(crate) fn connect(path: &Path, writable: bool) -> Result<Connection> {
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
+    let conn = open_db(path, flags)?;
+    if writable {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        configure_writer(&conn, path)?;
+    }
+    Ok(conn)
+}
+
+fn open_db(path: &Path, flags: OpenFlags) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, flags)
         .with_context(|| format!("open ledger {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(10))?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    if writable {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        // #245: a checkpoint that resets the WAL also shrinks its file to this size, and a WAL
-        // that has grown past it (readers kept it from resetting) is folded back now if no reader
-        // is in it. That attempt never waits: a busy reader leaves it to the next writer. Every
-        // read-only open replays the whole WAL, so its size is every watcher's cost.
-        conn.pragma_update(None, "journal_size_limit", WAL_LIMIT)?;
-        let wal = path.with_file_name(format!(
-            "{}-wal",
-            path.file_name().and_then(|name| name.to_str()).unwrap_or("ledger.sqlite3")
-        ));
-        if std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > WAL_LIMIT as u64) {
-            conn.busy_timeout(Duration::ZERO)?;
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-            conn.busy_timeout(Duration::from_secs(10))?;
-        }
-    }
     Ok(conn)
+}
+
+fn open_existing_db(path: &Path) -> Result<Connection> {
+    open_db(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn open_existing_writer(path: &Path, prepared: Option<&Prepared>) -> Result<Connection> {
+    let mut conn = open_db(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    migrate_existing_schema(&mut conn, prepared)?;
+    configure_writer(&conn, path)?;
+    Ok(conn)
+}
+
+fn configure_writer(conn: &Connection, path: &Path) -> Result<()> {
+    // #245: keep read-only WAL replay bounded. A busy reader leaves the
+    // checkpoint to the next writer.
+    conn.pragma_update(None, "journal_size_limit", WAL_LIMIT)?;
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    if std::fs::metadata(wal).is_ok_and(|meta| meta.len() > WAL_LIMIT as u64) {
+        conn.busy_timeout(Duration::ZERO)?;
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        conn.busy_timeout(Duration::from_secs(10))?;
+    }
+    Ok(())
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_V1)?;
+    conn.execute_batch(SCHEMA_V2_ADDITIONS)?;
+    Ok(())
 }
 
 /// The size a ledger's WAL is cut back to after a checkpoint (#245): 64 MiB.
@@ -858,20 +905,97 @@ fn seal(tx: &Transaction, layer: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify_schema(conn: &Connection) -> Result<()> {
+fn schema_version(conn: &Connection) -> Result<i64> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != 1 || meta(conn, "schema_version")? != 1 {
+    if !matches!(version, 1 | 2)
+        || meta(conn, "schema_version").context("incompatible ledger schema")? != version
+    {
         bail!("incompatible ledger schema");
     }
+    Ok(version)
+}
+
+fn verify_schema(conn: &Connection) -> Result<()> {
+    verify_schema_version(conn, schema_version(conn)?).map(|_| ())
+}
+
+fn migrate_existing_schema(conn: &mut Connection, prepared: Option<&Prepared>) -> Result<()> {
+    // Verify one read snapshot. If an upgrade is needed, recheck under the
+    // write lock because another writer may have upgraded it in the meantime.
+    let read = conn.unchecked_transaction()?;
+    if schema_version(&read)? == 2 && verify_schema_version(&read, 2)? == (true, true) {
+        if let Some(p) = prepared {
+            verify_preparation_binding(&read, p)?;
+        }
+        read.commit()?;
+        return Ok(());
+    }
+    read.commit()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    upgrade_existing_schema(&tx, prepared)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn upgrade_existing_schema(tx: &Transaction, prepared: Option<&Prepared>) -> Result<()> {
+    let version = schema_version(tx)?;
+    let (has_deps_triggers, has_relocation_addresses) = verify_schema_version(tx, version)?;
+    if let Some(p) = prepared {
+        verify_preparation_binding(tx, p)?;
+    }
+    if version == 1 {
+        let mut check = tx.prepare("PRAGMA quick_check")?;
+        let diagnostics = check.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if diagnostics != ["ok"] {
+            bail!("ledger quick_check failed: {}", diagnostics.join("; "));
+        }
+        tx.execute_batch(SCHEMA_V2_ADDITIONS)?;
+        tx.execute("UPDATE meta SET value='2' WHERE key='schema_version'", [])?;
+    } else {
+        for sql in SCHEMA_V2_ADDITIONS.split(";\n").map(str::trim) {
+            if (!has_deps_triggers && sql.starts_with("CREATE TRIGGER deps_epoch_"))
+                || (!has_relocation_addresses && (sql.starts_with("CREATE TABLE relocation_addresses(")
+                    || sql.starts_with("CREATE INDEX relocation_addresses_addr ")))
+            {
+                tx.execute_batch(sql)?;
+            }
+        }
+        if !has_relocation_addresses {
+            backfill_relocation_addresses(tx)?;
+        }
+    }
+    if !has_deps_triggers {
+        // Old ledgers could cache a pass before SQL writes started advancing the epoch.
+        tx.execute("DELETE FROM meta WHERE key='deps_checked_epoch'", [])?;
+    }
+    Ok(())
+}
+
+/// Verify the schema and report which v2 additions are installed (dependency triggers, relocation addresses).
+fn verify_schema_version(conn: &Connection, version: i64) -> Result<(bool, bool)> {
     let journal: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     if journal != "wal" {
         bail!("ledger journal mode mismatch: expected wal, observed {journal}");
     }
-    let mut tables=conn.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?;
+    let mut tables = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE (type='table' AND name NOT GLOB 'sqlite_*') OR type='view' ORDER BY name",
+    )?;
     let tables = tables
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if tables != ["deps", "events", "meta", "outputs", "units"] {
+    let has_relocation_addresses = version == 2 && tables.iter().any(|name| name == "relocation_addresses");
+    let expected_tables: &[&str] = match (version, has_relocation_addresses) {
+        (1, _) => &["deps", "events", "meta", "outputs", "units"],
+        (_, false) => &[
+            "deps", "events", "manifest_baselines", "meta", "outputs", "pending_relocations", "relocation_ops", "units",
+        ],
+        (_, true) => &[
+            "deps", "events", "manifest_baselines", "meta", "outputs", "pending_relocations", "relocation_addresses",
+            "relocation_ops", "units",
+        ],
+    };
+    if !tables.iter().map(String::as_str).eq(expected_tables.iter().copied()) {
         bail!("ledger table mismatch: {tables:?}");
     }
     for (table, columns) in [
@@ -899,44 +1023,13 @@ fn verify_schema(conn: &Connection) -> Result<()> {
     let indexes = indexes
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if indexes != ["deps_needs", "units_ready"] {
-        bail!("ledger index mismatch: {indexes:?}");
-    }
-    for (name, expected) in [
-        ("deps_needs", &["needs_id"][..]),
-        ("units_ready", &["layer", "state", "retry_after"][..]),
-    ] {
-        let mut columns = conn.prepare(&format!("PRAGMA index_info({name})"))?;
-        let columns = columns
-            .query_map([], |r| r.get::<_, String>(2))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if columns != expected {
-            bail!("ledger index mismatch: {name} has {columns:?}");
-        }
-    }
-    let compact = |sql: &str| {
-        sql.chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .map(|c| c.to_ascii_lowercase())
-            .collect::<String>()
-            .trim_end_matches(';')
-            .to_string()
+    let expected_indexes: &[&str] = if has_relocation_addresses {
+        &["deps_needs", "relocation_addresses_addr", "units_ready"]
+    } else {
+        &["deps_needs", "units_ready"]
     };
-    for expected in SCHEMA
-        .lines()
-        .filter(|line| line.starts_with("CREATE TRIGGER "))
-    {
-        let name = expected.split_whitespace().nth(2).unwrap();
-        let actual: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
-                [name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if actual.as_deref().map(compact) != Some(compact(expected)) {
-            bail!("ledger event protection mismatch: {name}");
-        }
+    if !indexes.iter().map(String::as_str).eq(expected_indexes.iter().copied()) {
+        bail!("ledger index mismatch: {indexes:?}");
     }
     for (table, columns) in [
         ("units", &["created_by"][..]),
@@ -972,11 +1065,72 @@ fn verify_schema(conn: &Connection) -> Result<()> {
     if let Some(violation) = violation {
         bail!("ledger foreign key violation: {violation:?}");
     }
-    Ok(())
+    let (events_triggers, deps_triggers, total_triggers): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*) FILTER (WHERE tbl_name='events'),
+                COUNT(*) FILTER (WHERE tbl_name='deps'), COUNT(*)
+         FROM sqlite_master WHERE type='trigger'",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if events_triggers != 2 {
+        bail!("ledger event protection mismatch: expected two triggers, observed {events_triggers}");
+    }
+    if total_triggers != events_triggers + deps_triggers
+        || !(deps_triggers == 0 || (version == 2 && deps_triggers == 3))
+    {
+        bail!("ledger dependency protection mismatch: observed {deps_triggers} triggers on deps");
+    }
+    // A v2 ledger predating either addition remains readable until opened for writing.
+    let has_deps_triggers = deps_triggers == 3;
+    let additions = if version == 2 { SCHEMA_V2_ADDITIONS } else { "" };
+    let mut definition = conn.prepare(
+        "SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2",
+    )?;
+    for sql in SCHEMA_V1.split(";\n").chain(additions.split(";\n")).map(str::trim) {
+        let Some((kind, rest)) = sql.strip_prefix("CREATE ").and_then(|s| s.split_once(' ')) else {
+            continue;
+        };
+        let name = rest.split([' ', '(']).next().unwrap();
+        let deps_trigger = kind == "TRIGGER" && name.starts_with("deps_epoch_");
+        if (deps_trigger && !has_deps_triggers)
+            || (!has_relocation_addresses && matches!(name, "relocation_addresses" | "relocation_addresses_addr"))
+        {
+            continue;
+        }
+        let actual: Option<String> = definition
+            .query_row(params![kind.to_ascii_lowercase(), name], |r| r.get(0))
+            .optional()?;
+        if actual.as_deref().map(schema_sql) != Some(schema_sql(sql)) {
+            match kind {
+                "INDEX" => bail!("ledger index mismatch: {name}"),
+                "TRIGGER" if deps_trigger => bail!("ledger dependency protection mismatch: {name}"),
+                "TRIGGER" => bail!("ledger event protection mismatch: {name}"),
+                _ => bail!("ledger table mismatch: {name} definition"),
+            }
+        }
+    }
+    Ok((has_deps_triggers, has_relocation_addresses))
+}
+
+fn schema_sql(sql: &str) -> String {
+    let mut quoted = false;
+    let mut normalized = String::new();
+    for ch in sql.trim_end_matches(';').chars() {
+        if ch == '\'' {
+            quoted = !quoted;
+        }
+        if quoted || !ch.is_ascii_whitespace() {
+            normalized.push(if quoted { ch } else { ch.to_ascii_lowercase() });
+        }
+    }
+    normalized
 }
 
 fn verify_binding(conn: &Connection, p: &Prepared) -> Result<()> {
     verify_schema(conn)?;
+    verify_preparation_binding(conn, p)
+}
+
+fn verify_preparation_binding(conn: &Connection, p: &Prepared) -> Result<()> {
     if meta(conn, "preparation_hash")? != p.hash || meta(conn, "preparation")? != p.contract {
         bail!("immutable preparation mismatch; use a new output directory");
     }
@@ -1015,6 +1169,9 @@ fn explain_reregistered(tx: &Transaction, id: &str, producer: &str, inputs: &Val
     }
     let wanted = canon::hash_value(inputs);
     if hash != wanted {
+        if matches!(state.as_str(), "claimed" | "done" | "failed") {
+            reopen_dependency_vertex(tx, id)?;
+        }
         tx.execute("DELETE FROM outputs WHERE unit_id=?1", [id])?;
         tx.execute(
             "UPDATE units SET state='registered',inputs_json=?2,input_hash=?3,attempts=0,owner=NULL,lease_until=NULL,retry_after=NULL,fault_class=NULL,fault_json=NULL,result_json=NULL,completed_at=NULL WHERE id=?1",
@@ -1029,6 +1186,29 @@ fn dependency(tx: &Transaction, id: &str, needs: &str, condition: &str) -> Resul
         "INSERT INTO deps(unit_id,needs_id,condition) VALUES(?1,?2,?3)",
         params![id, needs, condition],
     )?;
+    Ok(())
+}
+
+fn invalidate_dependency_cycles(tx: &Transaction) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES('deps_epoch','1')
+         ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Pending-cycle checks omit claimed and terminal units. A returning unit can
+/// complete a cycle without any change to its dependencies.
+fn reopen_dependency_vertex(tx: &Transaction, unit: &str) -> Result<()> {
+    let can_close_cycle: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM deps WHERE unit_id=?1)
+            AND EXISTS(SELECT 1 FROM deps WHERE needs_id=?1)",
+        [unit], |r| r.get(0),
+    )?;
+    if can_close_cycle {
+        invalidate_dependency_cycles(tx)?;
+    }
     Ok(())
 }
 
@@ -1428,24 +1608,63 @@ fn may_rebind_math_unit(stored_inputs: &Value, state: &str) -> bool {
 /// siblings, and the archive rewrites the Links that named them; such a rewrite is no edit of the part.
 fn fingerprint_before_renames(card: &Value, back: &BTreeMap<String, String>) -> String {
     let body = card["body"].as_str().unwrap_or_default();
-    let link = regex::Regex::new(r"\[\[([^\]]+)\]\]").expect("link pattern");
-    let restored = link.replace_all(body, |c: &regex::Captures| {
-        let inner = &c[1];
-        let (label, target) = match inner.rsplit_once('@') {
-            Some((label, target)) => (Some(label), target),
-            None => (None, inner),
-        };
-        match back.get(target) {
-            Some(old) => match label {
-                Some(label) => format!("[[{label}@{old}]]"),
-                None => format!("[[{old}]]"),
-            },
-            None => c[0].to_string(),
+    let mut restored = body.to_string();
+    for link in zt_check::text::link_occurrences(body).into_iter().rev() {
+        if let Some(old) = back.get(link.target) {
+            restored.replace_range(link.target_range, old);
         }
-    });
+    }
     let mut original = card.clone();
-    original["body"] = json!(restored);
+    original["body"] = json!(restore_chart_targets(&restored, back));
     crate::calls::authored_fingerprint(&original)
+}
+
+fn restore_chart_targets(body: &str, back: &BTreeMap<String, String>) -> String {
+    if back.is_empty() {
+        return body.to_owned();
+    }
+    static CHART_LINK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\[\[([^\[\]\r\n]+)\]\]").unwrap()
+    });
+    let charts: Vec<_> = zt_check::text::fenced_code_ranges(body).into_iter().filter(|range| {
+        let opening = body[range.clone()].lines().next().unwrap_or_default().trim_start();
+        let info = opening.trim_start_matches(['`', '~']);
+        let mut words = info.split_whitespace();
+        match words.next() {
+            Some("chart") => true,
+            Some("html") => words.any(|word| word == "chart"),
+            _ => false,
+        }
+    }).collect();
+    let code = zt_check::text::code_ranges(body);
+    let mut replacements = BTreeMap::new();
+    for target in zt_check::text::chart_attribute_target_ranges(body) {
+        if code.iter().any(|range| range.contains(&target.start))
+            && !charts.iter().any(|range| range.contains(&target.start))
+        {
+            continue;
+        }
+        if let Some(old) = back.get(&body[target.clone()]) {
+            replacements.insert(target.start, (target.end, old));
+        }
+    }
+    for chart in charts {
+        for link in CHART_LINK.captures_iter(&body[chart.clone()]) {
+            let target = link.get(1).unwrap();
+            if let Some(old) = back.get(target.as_str()) {
+                replacements.insert(chart.start + target.start(), (chart.start + target.end(), old));
+            }
+        }
+    }
+    let mut restored = body.to_string();
+    let mut next_start = body.len();
+    for (start, (end, old)) in replacements.into_iter().rev() {
+        if end <= next_start {
+            restored.replace_range(start..end, old);
+            next_start = start;
+        }
+    }
+    restored
 }
 
 /// A kept boundary part is the part the settle recorded: its text with renamed Links read back, either as it
@@ -3441,24 +3660,26 @@ fn proof_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Path) 
     if current != planned {
         bail!("the proof of `{at}` changed since it was planned; re-run the proof review");
     }
-    let reviewed = applied["reviewed"]
+    let mut reviewed = BTreeMap::<String, &Value>::new();
+    for row in applied["reviewed"]
         .as_array()
         .context("the applied proof record holds no review")?
         .iter()
-        .filter(|r| r["unit"] == json!(at))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut seen = std::collections::BTreeSet::new();
+        .filter(|row| row["unit"] == at)
+    {
+        let addr = field(row, "address")?.to_owned();
+        match reviewed.entry(addr) {
+            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(row); }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                bail!("the proof step `{}` is reviewed twice", entry.key());
+            }
+        }
+    }
     let mut fixed = 0;
     let mut untouched = Vec::new();
     for step in &current {
-        let entry = reviewed
-            .iter()
-            .find(|r| field(r, "address").is_ok_and(|a| a == step))
+        let entry = reviewed.get(step).copied()
             .with_context(|| format!("the selected proof step `{step}` was not reviewed"))?;
-        if !seen.insert(step.clone()) {
-            bail!("the proof step `{step}` is reviewed twice");
-        }
         let verdict = field(entry, "verdict")?;
         match verdict {
             "ok" => untouched.push(step.clone()),
@@ -3477,7 +3698,7 @@ fn proof_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Path) 
     }
     // P1a M2.6 (M20): the statement was checked against the book, clause by clause: a verdict on
     // the unit's head, `ok` or an accepted fix that changed it. A refused statement fix stays open.
-    let head_entry = reviewed.iter().find(|r| r["address"].as_str() == Some(at.as_str()));
+    let head_entry = reviewed.get(at.as_str()).copied();
     match head_entry.map(|r| r["verdict"].as_str().unwrap_or_default()) {
         Some("ok") => {}
         Some("fix") => fixed += 1,
@@ -3499,10 +3720,7 @@ fn proof_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Path) 
         bail!("a reviewed proof step of `{at}` is gone from the archive");
     }
     for (address, card) in addresses.iter().zip(&cards) {
-        let entry = reviewed
-            .iter()
-            .find(|r| field(r, "address").is_ok_and(|a| a == address))
-            .context("missing proof review entry")?;
+        let entry = reviewed.get(address).copied().context("missing proof review entry")?;
         let fingerprint = crate::calls::authored_fingerprint(card);
         let body = card["body"].as_str().unwrap_or_default();
         match field(entry, "verdict")? {
@@ -3594,6 +3812,7 @@ fn math_check_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &P
         || fresh["forms"] != retained["forms"]
         || fresh["by_rule"] != retained["by_rule"]
         || fresh["blocking"] != retained["blocking"]
+        || fresh["faults"] != retained["faults"]
         || fresh["list"] != retained["list"]
     {
         bail!("the retained math audit is not the M1–M18 report of the current revision");
@@ -3746,241 +3965,1152 @@ fn note_disposition(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, path: &Pa
 
 /// Existing addresses among `wanted`, read in bounded chunks. A missing address is
 /// explicit input, never an empty successful read.
-fn existing_cards(zt: &mut Zt, wanted: &[String]) -> Result<std::collections::BTreeSet<String>> {
-    let mut present = std::collections::BTreeSet::new();
-    for chunk in wanted.chunks(200) {
-        let reply = zt.call("get_cards", json!({"addresses":chunk,"view":"text"}))?;
-        for card in reply["cards"].as_array().into_iter().flatten() {
-            if let Some(at) = card["address"].as_str() {
-                present.insert(at.to_string());
-            }
-        }
+fn existing_cards(zt: &mut Zt, wanted: &[String]) -> Result<BTreeSet<String>> {
+    if wanted.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    Ok(present)
+    Ok(zt.cards_optional(wanted, "text")?.cards.iter()
+        .filter_map(|card| card["address"].as_str().map(str::to_owned))
+        .collect())
 }
 
-/// A recorded structural mapping: either one JSON object of old-to-new addresses
-/// or the helper's `-Moves` log of `{"i":n,"moved":{...}}` records. Chained moves
-/// compose, so an address that moved twice ends at its final place.
-fn recorded_moves(path: &str) -> Result<std::collections::BTreeMap<String, String>> {
+/// Compose successive archive replies. Each reply names one simultaneous move.
+pub(crate) fn compose_moves(
+    accumulated: &mut BTreeMap<String, String>,
+    mapping: &BTreeMap<String, String>,
+) {
+    let previous_targets: BTreeSet<_> = accumulated.values().cloned().collect();
+    for at in accumulated.values_mut() {
+        if let Some(next) = mapping.get(at) {
+            at.clone_from(next);
+        }
+    }
+    for (old, new) in mapping {
+        if !previous_targets.contains(old) {
+            accumulated.entry(old.clone()).or_insert_with(|| new.clone());
+        }
+    }
+}
+
+fn normalize_moves(mapping: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    if mapping.len() > 2000 {
+        bail!("a recorded move map names more than 2000 moves");
+    }
+    if mapping.iter().any(|(old, new)| [old, new].into_iter().any(|at| {
+        at.is_empty() || at.trim() != at || at.chars().any(char::is_control)
+    })) {
+        bail!("a recorded move must name two readable Card addresses");
+    }
+    Ok(mapping.iter().filter(|(old, new)| old != new)
+        .map(|(old, new)| (old.clone(), new.clone())).collect())
+}
+
+/// Read a single mapping or a JSONL log of successive simultaneous archive replies.
+fn recorded_moves(path: &str) -> Result<BTreeMap<String, String>> {
     let text = util::read_text(path).context("invalid recorded move map")?;
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut collect = |moved: &serde_json::Map<String, Value>| -> Result<()> {
-        for (old, new) in moved {
-            if old.trim().is_empty() {
-                bail!("a recorded move must name the address it replaces");
-            }
-            let new = new
-                .as_str()
-                .filter(|new| !new.trim().is_empty())
-                .with_context(|| format!("recorded move `{old}` must name its new address"))?;
-            pairs.push((old.clone(), new.to_string()));
-        }
-        Ok(())
+    let parse = |moved: &serde_json::Map<String, Value>| -> Result<BTreeMap<String, String>> {
+        moved.iter().map(|(old, new)| {
+            let new = new.as_str().with_context(|| format!("recorded move `{old}` must name its new address"))?;
+            Ok((old.clone(), new.to_owned()))
+        }).collect()
     };
-    let mut handled = false;
-    if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(text.trim()) {
+    if let Ok(Value::Object(object)) = canon::parse_json(text.trim()) {
         if let Some(moved) = object.get("moved").and_then(Value::as_object) {
-            collect(moved)?;
-            handled = true;
-        } else if object.values().all(Value::is_string) {
-            collect(&object)?;
-            handled = true;
+            return normalize_moves(&parse(moved)?);
+        }
+        if object.values().all(Value::is_string) {
+            return normalize_moves(&parse(&object)?);
         }
     }
-    if !handled {
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let record: Value = serde_json::from_str(line).context("invalid recorded move line")?;
-            if let Some(moved) = record["moved"].as_object() {
-                collect(moved)?;
-            }
+    let mut mapping = BTreeMap::new();
+    let mut pairs = 0;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let record = canon::parse_json(line).context("invalid recorded move line")?;
+        let moved = record["moved"].as_object().context("recorded move line needs a moved object")?;
+        pairs += moved.len();
+        if pairs > 2000 {
+            bail!("a recorded move log names more than 2000 moves");
         }
+        compose_moves(&mut mapping, &normalize_moves(&parse(moved)?)?);
     }
-    if pairs.len() > 512 {
-        bail!("a recorded move map names more than 512 moves");
-    }
-    let direct = pairs.iter().cloned().collect::<std::collections::BTreeMap<_, _>>();
-    let mut composed = std::collections::BTreeMap::new();
-    for (old, _) in &pairs {
-        let mut at = old.clone();
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(next) = direct.get(&at) {
-            if !seen.insert(at.clone()) {
-                break;
-            }
-            at = next.clone();
-        }
-        if at != *old {
-            composed.insert(old.clone(), at);
-        }
-    }
-    Ok(composed)
+    normalize_moves(&mapping)
 }
 
-/// The moves file a writer leaves in the staging folder for `relocate`: `{"moved":{old:new}}`, named for its first
-/// move so two writers never share one.
-pub(crate) fn moves_file(out: &str, moves: &std::collections::BTreeMap<String, String>) -> Option<(String, String)> {
-    let (first, _) = moves.iter().next()?;
-    let name = format!("moves-{}.json", canon::sha256_hex(first.as_bytes()).chars().take(12).collect::<String>());
-    Some((ps::join(out, &name), serde_json::to_string(&json!({ "moved": moves })).ok()?))
+/// Leave a replayable move map in the staging folder, with a name derived from the whole map.
+pub(crate) fn moves_file(out: &str, moves: &BTreeMap<String, String>) -> Option<(String, String)> {
+    if moves.is_empty() {
+        return None;
+    }
+    let body = json!({"moved":moves});
+    let name = format!("moves-{}.json", canon::hash_value(&body));
+    Some((ps::join(out, &name), serde_json::to_string(&body).ok()?))
 }
 
-/// Record moves a writer made inside a prepared run, as `ledger relocate` does (becker2025division-appendix,
-/// 2026-11-10: a model build merged the digest Card `24|a|18` into its part `24|a|b`, nothing recorded it, and the
-/// Card plan and the Link preparation both stopped at the missing Card). A staging without a ledger records nothing.
-pub(crate) fn record_moves(out: &str, zt: &mut Zt, moves: &std::collections::BTreeMap<String, String>) -> Result<Option<Value>> {
-    if !Path::new(&ps::join(out, "ledger.sqlite3")).exists() {
+pub(crate) fn record_moves_with_op_revision(
+    out: &str,
+    zt: &mut Zt,
+    moves: &BTreeMap<String, String>,
+    op_id: Option<&str>,
+    commit_revision: Option<u64>,
+) -> Result<Option<Value>> {
+    let step = CommitRelocation { moves: moves.clone(), archive_revision: commit_revision };
+    record_commit_moves_with_op_revisions(out, zt, moves, &[step], op_id)
+}
+
+pub(crate) struct CommitRelocation {
+    pub moves: BTreeMap<String, String>,
+    pub archive_revision: Option<u64>,
+}
+
+impl CommitRelocation {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"moves": self.moves, "archive_revision": self.archive_revision})
+    }
+
+    pub(crate) fn from_json(value: &Value) -> Result<Self> {
+        let moves = serde_json::from_value(value["moves"].clone())
+            .context("invalid committed relocation move map")?;
+        let archive_revision = match &value["archive_revision"] {
+            Value::Null => None,
+            revision => Some(revision.as_u64()
+                .context("committed relocation archive_revision must be an unsigned integer or null")?),
+        };
+        Ok(Self { moves, archive_revision })
+    }
+}
+
+pub(crate) fn record_commit_moves_with_op_revisions(
+    out: &str,
+    zt: &mut Zt,
+    composed_moves: &BTreeMap<String, String>,
+    commit_steps: &[CommitRelocation],
+    op_id: Option<&str>,
+) -> Result<Option<Value>> {
+    if !Path::new(&ps::join(out, "ledger.sqlite3")).try_exists()?
+        || (composed_moves.is_empty() && commit_steps.iter().all(|step| step.moves.is_empty()))
+    {
         return Ok(None);
     }
-    let Some((path, text)) = moves_file(out, moves) else { return Ok(None) };
-    util::write_text(&path, &text)?;
+    if commit_steps.is_empty() {
+        bail!("relocation has a composed move map but no committed steps");
+    }
+    let mapping = normalize_moves(composed_moves)?;
+    if let Some((path, text)) = moves_file(out, composed_moves) {
+        util::write_atomic(&path, &text)?;
+    }
     let p = Prepared::read(out, zt)?;
-    Ok(Some(relocate(&p, zt, &path)?))
+    Ok(Some(relocate_mapping(&p, &mapping, commit_steps, op_id, |wanted| existing_cards(zt, wanted))?))
 }
 
-/// Apply a recorded structural mapping to every Card address this run published.
-/// A published address the archive no longer has, with no recorded mapping that
-/// explains it, is a precise conflict rather than a silent locator (T21).
-fn relocate(p: &Prepared, zt: &mut Zt, path: &str) -> Result<Value> {
-    let mapping = recorded_moves(path)?;
-    if !mapping.is_empty() {
-        let targets = mapping.values().cloned().collect::<Vec<_>>();
-        let present = existing_cards(zt, &targets)?;
-        if let Some(missing) = targets.iter().find(|at| !present.contains(at.as_str())) {
+fn relocate(p: &Prepared, zt: &mut Zt, path: &str, op_id: Option<&str>) -> Result<Value> {
+    let step = CommitRelocation { moves: recorded_moves(path)?, archive_revision: None };
+    relocate_mapping(p, &step.moves, std::slice::from_ref(&step), op_id, |wanted| existing_cards(zt, wanted))
+}
+
+fn relocation_revision(op_id: Option<&str>, commit_revision: Option<u64>) -> Result<Option<u64>> {
+    if let Some(id) = op_id
+        && (id.trim().is_empty() || id.len() > 200 || id.chars().any(char::is_control))
+    {
+        bail!("-OpId must be a nonempty identifier of at most 200 bytes");
+    }
+    Ok(commit_revision)
+}
+
+fn manifest_event(tx: &Transaction, name: &str, facts: &Value) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO events(unit_id,invocation,utc,event,facts_json) VALUES(NULL,?1,?2,?3,?4)",
+        params![meta(tx, "invocation")?.as_i64().context("invalid invocation number")?,
+            canon::utc_now_o(), name, canon::canonical_json(facts)],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+fn relocation_op_replayed(conn: &Connection, op_id: &str, payload_sha256: &str) -> Result<bool> {
+    let stored: Option<String> = conn.query_row(
+        "SELECT payload_sha256 FROM relocation_ops WHERE op_id=?1", [op_id], |row| row.get(0),
+    ).optional()?;
+    match stored.as_deref() {
+        None => Ok(false),
+        Some(stored) if stored == payload_sha256 => Ok(true),
+        Some(_) => bail!("relocation op_id `{op_id}` reused with different payload"),
+    }
+}
+
+fn relocation_addresses(mapping: &BTreeMap<String, String>) -> Vec<&str> {
+    let mut addresses: Vec<_> = mapping.keys().chain(mapping.values()).map(String::as_str).collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
+fn insert_relocation_addresses(
+    tx: &Transaction, seq: i64, revision: Option<i64>, addresses: &[&str],
+) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO relocation_addresses(address,archive_revision,event_seq) VALUES(?1,?2,?3)",
+    )?;
+    for address in addresses {
+        insert.execute(params![address, revision, seq])?;
+    }
+    Ok(())
+}
+
+fn backfill_relocation_addresses(tx: &Transaction) -> Result<()> {
+    let mut history = tx.prepare(
+        "SELECT e.seq, e.facts_json FROM events e JOIN relocation_ops ops ON ops.event_seq=e.seq
+         WHERE e.event='relocation'",
+    )?;
+    for row in history.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))? {
+        let (seq, facts) = row?;
+        let mut facts = canon::parse_json(&facts)?;
+        let revision = facts["archive_revision"].as_u64().map(i64::try_from).transpose()?;
+        let moves = serde_json::from_value(
+            facts.get_mut("moves").map(Value::take).context("recorded relocation has no move map")?,
+        ).context("invalid recorded relocation move map")?;
+        insert_relocation_addresses(tx, seq, revision, &relocation_addresses(&moves))?;
+    }
+    Ok(())
+}
+
+/// Return the event sequence for new work, or None for an exact replay.
+fn begin_relocation(
+    tx: &Transaction,
+    op_id: &str,
+    payload_sha256: &str,
+    mapping: &BTreeMap<String, String>,
+    archive_revision: Option<u64>,
+) -> Result<Option<i64>> {
+    if relocation_op_replayed(tx, op_id, payload_sha256)? {
+        return Ok(None);
+    }
+
+    // Disjoint move maps commute. Overlapping maps must follow the archive's order.
+    let revision = archive_revision.map(i64::try_from).transpose()?;
+    let addresses = relocation_addresses(mapping);
+    for chunk in addresses.chunks(400) {
+        let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+        let mut query = tx.prepare_cached(&format!(
+            "SELECT archive_revision FROM relocation_addresses
+             WHERE (?1 IS NULL OR archive_revision IS NULL OR archive_revision > ?1)
+               AND address IN ({placeholders})
+             ORDER BY archive_revision DESC NULLS FIRST LIMIT 1",
+        ))?;
+        let args = std::iter::once(&revision as &dyn rusqlite::ToSql)
+            .chain(chunk.iter().map(|address| address as &dyn rusqlite::ToSql));
+        let conflict: Option<Option<i64>> = query.query_row(rusqlite::params_from_iter(args), |row| row.get(0)).optional()?;
+        if let Some(previous) = conflict {
+            let label = |revision: Option<i64>| revision.map_or_else(|| "unknown".to_owned(), |rev| rev.to_string());
+            bail!(
+                "relocation_order_conflict: relocation at archive revision {} overlaps already-recorded relocation from archive revision {}",
+                label(revision), label(previous)
+            );
+        }
+    }
+    let facts = json!({"op_id":op_id,"payload_sha256":payload_sha256,"moves":mapping,"archive_revision":archive_revision});
+    let seq = manifest_event(tx, "relocation", &facts)?;
+    tx.execute("INSERT INTO relocation_ops VALUES(?1,?2,?3)", params![op_id, payload_sha256, seq])?;
+    insert_relocation_addresses(tx, seq, revision, &addresses)?;
+    Ok(Some(seq))
+}
+
+fn begin_commit_relocation(
+    tx: &Transaction,
+    op_id: &str,
+    payload_sha256: &str,
+    mapping: &BTreeMap<String, String>,
+    commit_steps: &[CommitRelocation],
+) -> Result<Option<i64>> {
+    if let [step] = commit_steps {
+        return begin_relocation(tx, op_id, payload_sha256, mapping, step.archive_revision);
+    }
+    if relocation_op_replayed(tx, op_id, payload_sha256)? {
+        return Ok(None);
+    }
+
+    for (idx, step) in commit_steps.iter().enumerate().filter(|(_, step)| !step.moves.is_empty()) {
+        let step_id = format!("step-{}", canon::hash_value(&json!([op_id, idx])));
+        let step_payload = canon::hash_value(&json!(step.moves));
+        if begin_relocation(tx, &step_id, &step_payload, &step.moves, step.archive_revision)?.is_none() {
+            bail!("relocation step `{step_id}` is already recorded without its batch `{op_id}`");
+        }
+    }
+
+    let facts = json!({"op_id":op_id,"payload_sha256":payload_sha256,"moves":mapping});
+    let seq = manifest_event(tx, "relocation_batch", &facts)?;
+    tx.execute("INSERT INTO relocation_ops VALUES(?1,?2,?3)", params![op_id, payload_sha256, seq])?;
+    Ok(Some(seq))
+}
+
+/// Older automatic receipts included the event sequence in their IDs. A
+/// matching archive revision and map still identify those automatic relocations.
+fn relocation_replay_id(
+    conn: &Connection, op_id: &str, payload_sha256: &str, archive_revision: Option<u64>,
+    explicit_op_id: bool,
+) -> Result<Option<String>> {
+    let existing = conn.query_row(
+        "SELECT op_id FROM relocation_ops WHERE op_id=?1", [op_id], |r| r.get(0),
+    ).optional()?;
+    if explicit_op_id || existing.is_some() {
+        return Ok(existing);
+    }
+    let Some(revision) = archive_revision else { return Ok(None) };
+    Ok(conn.query_row(
+        "SELECT ops.op_id FROM relocation_ops ops JOIN events e ON e.seq=ops.event_seq
+         WHERE ops.payload_sha256=?1 AND (e.facts_json -> '$.archive_revision')=?2
+         ORDER BY ops.event_seq DESC LIMIT 1",
+        params![payload_sha256, revision.to_string()], |r| r.get(0),
+    ).optional()?)
+}
+
+fn relocate_mapping(
+    p: &Prepared,
+    mapping: &BTreeMap<String, String>,
+    commit_steps: &[CommitRelocation],
+    op_id: Option<&str>,
+    mut read_existing: impl FnMut(&[String]) -> Result<BTreeSet<String>>,
+) -> Result<Value> {
+    let archive_revision = relocation_revision(op_id, match commit_steps {
+        [step] => step.archive_revision,
+        _ => None,
+    })?;
+    let payload_sha256 = canon::hash_value(&json!(mapping));
+    let explicit_op_id = op_id.is_some();
+    let (run, op_id, checked_locators) = {
+        let conn = open_existing_db(&p.out.join("ledger.sqlite3"))?;
+        let read = conn.unchecked_transaction()?;
+        verify_preparation_binding(&read, p)?;
+        let run = meta(&read, "run_id")?;
+        let op_id = op_id.map(str::to_owned).unwrap_or_else(|| {
+            canon::hash_value(&json!([run, p.hash, archive_revision, payload_sha256]))
+        });
+        let replay = schema_version(&read)? == 2
+            && relocation_replay_id(&read, &op_id, &payload_sha256, archive_revision, explicit_op_id)?.is_some();
+        let locators = if replay { None } else { Some(output_card_locators(&read)?) };
+        (run, op_id, locators)
+    };
+    // Archive reads may take time. Hold neither a SQLite transaction nor the
+    // manifest lock while checking which addresses exist.
+    let mut missing_target = None;
+    let mut present = BTreeSet::new();
+    if let Some(locators) = &checked_locators {
+        let targets: Vec<_> = mapping.values().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+        let found = read_existing(&targets)?;
+        missing_target = targets.into_iter().find(|at| !found.contains(at));
+        let addresses: Vec<_> = locators.iter().filter(|at| !mapping.contains_key(*at)).cloned().collect();
+        present = read_existing(&addresses)?;
+    }
+
+    with_manifest_transaction(&p.out, |out, tx| {
+        let tx = tx.context("relocation requires a prepared ledger")?;
+        verify_preparation_binding(tx, p)?;
+        if meta(tx, "run_id")? != run {
+            bail!("the ledger run changed during relocation; retry with the current run");
+        }
+        let op_id = relocation_replay_id(tx, &op_id, &payload_sha256, archive_revision, explicit_op_id)?
+            .unwrap_or(op_id);
+        let Some(seq) = begin_commit_relocation(tx, &op_id, &payload_sha256, mapping, commit_steps)? else {
+            return Ok(json!({"schema_version":1,"run_id":run,"op_id":op_id,"reused":true,
+                "applied":0,"moves":mapping,"units":[],"manifests":[]}));
+        };
+
+        if let Some(missing) = missing_target {
             bail!("a recorded move must name a Card that exists, not `{missing}`");
         }
-    }
-    let mut conn = writer(p)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_binding(&tx, p)?;
-    let rows = {
-        let mut statement = tx.prepare(
-            "SELECT unit_id,output_key,locator FROM outputs WHERE kind='card' ORDER BY unit_id,output_key",
-        )?;
-        statement
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let unexplained = rows
-        .iter()
-        .filter(|(_, _, at)| !mapping.contains_key(at))
-        .map(|(_, _, at)| at.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let present = existing_cards(zt, &unexplained)?;
-    let vanished = unexplained
-        .iter()
-        .filter(|at| !present.contains(at.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !vanished.is_empty() {
-        bail!(
-            "unreconciled_move: addresses this run published have moved without a recorded mapping: {}",
-            vanished.join(", ")
-        );
-    }
-    let mut applied = 0;
-    let mut units = std::collections::BTreeSet::new();
-    for (unit, key, at) in &rows {
-        let Some(new) = mapping.get(at) else {
-            continue;
-        };
-        let taken: i64 = tx.query_row(
-            "SELECT count(*) FROM outputs WHERE unit_id=?1 AND output_key=?2",
-            params![unit, format!("card/{new}")],
-            |r| r.get(0),
-        )?;
-        if taken != 0 {
-            bail!("a recorded move would duplicate the recorded locator card/{new} of {unit}");
+        let checked = checked_locators.context("the recorded relocation disappeared during replay")?;
+        let current = output_card_locators(tx)?;
+        if !current.is_subset(&checked) {
+            bail!("ledger output addresses changed during relocation; retry with the current outputs");
         }
-        tx.execute(
-            "UPDATE outputs SET output_key=?2,locator=?3 WHERE unit_id=?1 AND output_key=?4",
-            params![unit, format!("card/{new}"), new, key],
-        )?;
-        event(
-            &tx,
-            unit,
-            None,
-            None,
-            "relocated",
-            &json!({"from":at,"to":new}),
-        )?;
-        units.insert(unit.clone());
-        applied += 1;
-    }
-    let run = meta(&tx, "run_id")?;
-    tx.commit()?;
-    let manifests = relocate_manifests(&p.out, &mapping)?;
-    Ok(json!({
-        "schema_version":1,
-        "run_id":run,
-        "reused":applied == 0 && manifests.is_empty(),
-        "applied":applied,
-        "moves":mapping,
-        "units":units.into_iter().collect::<Vec<_>>(),
-        "manifests":manifests
-    }))
+        let vanished: Vec<_> = current.into_iter()
+            .filter(|at| !mapping.contains_key(at) && !present.contains(at))
+            .collect();
+        if !vanished.is_empty() {
+            bail!("unreconciled_move: addresses this run published have moved without a recorded mapping: {}", vanished.join(", "));
+        }
+
+        let (applied, units) = swap_outputs(tx, seq, mapping)?;
+        let manifests = stage_manifest_relocations(tx, out, seq, mapping)?;
+        Ok(json!({"schema_version":1,"run_id":run,"op_id":op_id,"reused":false,
+            "applied":applied,"moves":mapping,"units":units,"manifests":manifests}))
+    })
 }
 
-/// The staging manifests that name owned Card addresses follow the same recorded moves: each line of an
-/// `owned-gNN.txt` that is a moved address, and the address before the tab of each `src-gNN.txt` line. On
-/// grossman2002integration trial 11 Organize moved `374/1|b` to `374/1|a|a`, `owned-g01.txt` kept the old
-/// address, and every later card cycle stopped at "incomplete Card read: … missing [\"374/1|b\"]". Returns the
-/// files it rewrote.
-pub(crate) fn relocate_manifests(out: &Path, mapping: &std::collections::BTreeMap<String, String>) -> Result<Vec<String>> {
-    let mut rewritten = Vec::new();
-    if mapping.is_empty() {
-        return Ok(rewritten);
+fn output_card_locators(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut locators = conn.prepare("SELECT DISTINCT locator FROM outputs WHERE kind IN ('card','part')")?;
+    let rows = locators.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Stage every changed output key before checking the final key space, then swap
+/// through keys in a namespace absent from the existing and final outputs.
+fn swap_outputs(
+    tx: &Transaction,
+    seq: i64,
+    mapping: &BTreeMap<String, String>,
+) -> Result<(usize, BTreeSet<String>)> {
+    let rows = tx.prepare("SELECT unit_id,output_key,kind,locator FROM outputs ORDER BY unit_id,output_key")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut final_keys = BTreeSet::new();
+    let mut occupied: BTreeSet<_> = rows.iter().map(|(unit, key, _, _)| (unit.clone(), key.clone())).collect();
+    let mut changed = Vec::new();
+    for (unit, key, kind, at) in rows {
+        let target = if matches!(kind.as_str(), "card" | "part") { mapping.get(&at) } else { None };
+        let new_key = match target {
+            Some(new) if key == format!("card/{at}") => format!("card/{new}"),
+            _ => key.clone(),
+        };
+        if !final_keys.insert((unit.clone(), new_key.clone())) {
+            bail!("a recorded move would duplicate the recorded locator {new_key} of {unit}");
+        }
+        if let Some(new) = target {
+            changed.push((unit, key, at, new_key, new));
+        }
     }
-    for entry in std::fs::read_dir(out).with_context(|| format!("read the staging folder {}", out.display()))? {
+    if changed.is_empty() {
+        return Ok((0, BTreeSet::new()));
+    }
+    occupied.extend(final_keys);
+    tx.execute_batch("CREATE TEMP TABLE stage(unit_id TEXT NOT NULL, old_key TEXT NOT NULL, tmp_key TEXT NOT NULL, new_key TEXT NOT NULL, new_at TEXT NOT NULL);")?;
+    let mut units = BTreeSet::new();
+    {
+        let mut insert = tx.prepare("INSERT INTO stage VALUES(?1,?2,?3,?4,?5)")?;
+        for (i, (unit, key, old, new_key, new)) in changed.iter().enumerate() {
+            let mut tmp_key = format!("relocation/{seq}/{i}");
+            while !occupied.insert((unit.clone(), tmp_key.clone())) {
+                tmp_key.push('_');
+            }
+            insert.execute(params![unit, key, tmp_key, new_key, new])?;
+            event(tx, unit, None, None, "relocated", &json!({"from":old,"to":new,"old_key":key,"new_key":new_key,"relocation_seq":seq}))?;
+            units.insert(unit.clone());
+        }
+    }
+    tx.execute_batch(
+        "UPDATE outputs SET output_key=stage.tmp_key FROM stage
+         WHERE outputs.unit_id=stage.unit_id AND outputs.output_key=stage.old_key;
+         UPDATE outputs SET output_key=stage.new_key, locator=stage.new_at FROM stage
+         WHERE outputs.unit_id=stage.unit_id AND outputs.output_key=stage.tmp_key;
+         DROP TABLE stage;",
+    )?;
+    Ok((changed.len(), units))
+}
+
+/// The lock spans both SQLite commits and the filesystem writes between them.
+fn manifest_lock(out: &Path) -> Result<std::fs::File> {
+    let path = out.join("manifests.lock");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(&path).with_context(|| format!("open manifest lock {}", path.display()))?;
+    file.lock().with_context(|| format!("lock manifests in {}", out.display()))?;
+    Ok(file)
+}
+
+fn with_manifests<T>(
+    out: &Path,
+    action: impl FnOnce(&Path, Option<&mut Connection>) -> Result<T>,
+) -> Result<T> {
+    let out = std::fs::canonicalize(out)?;
+    let _lock = manifest_lock(&out)?;
+    let db = out.join("ledger.sqlite3");
+    if !db.try_exists()? {
+        return action(&out, None);
+    }
+    let mut conn = open_existing_writer(&db, None)?;
+    drain_pending_relocations(&mut conn, &out)?;
+    action(&out, Some(&mut conn))
+}
+
+fn with_manifest_transaction<T>(
+    out: &Path,
+    action: impl FnOnce(&Path, Option<&Transaction>) -> Result<T>,
+) -> Result<T> {
+    with_manifests(out, |out, conn| {
+        let Some(conn) = conn else {
+            return action(out, None);
+        };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = action(out, Some(&tx))?;
+        tx.commit()?;
+        drain_pending_relocations(conn, out)?;
+        Ok(value)
+    })
+}
+
+fn manifest_parent(path: &Path) -> &Path {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+fn manifest_path(out: &Path, path: &Path) -> Result<PathBuf> {
+    if manifest_parent(path) != out && std::fs::canonicalize(manifest_parent(path))? != out {
+        bail!("manifest {} escaped the staging directory", path.display());
+    }
+    let path = out.join(path.file_name().context("manifest path has no filename")?);
+    match std::fs::symlink_metadata(&path) {
+        Ok(info) if info.file_type().is_file() => {
+            let canonical = std::fs::canonicalize(&path)?;
+            if canonical.parent() == Some(out) {
+                return Ok(canonical);
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(err) => return Err(err.into()),
+    }
+    bail!("manifest {} is not a canonical staging file", path.display());
+}
+
+fn manifest_bytes(path: &Path) -> Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err).with_context(|| format!("read manifest {}", path.display())),
+    }
+}
+
+fn has_pending_relocations(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM pending_relocations LIMIT 1)", [], |r| r.get(0))?)
+}
+
+pub(crate) fn drain_pending_if_any(out: &Path) -> Result<()> {
+    let db = out.join("ledger.sqlite3");
+    if !db.try_exists()? {
+        return Ok(());
+    }
+    let conn = open_existing_db(&db)?;
+    let read = conn.unchecked_transaction()?;
+    let pending = if schema_version(&read)? == 1 {
+        verify_schema_version(&read, 1)?;
+        false
+    } else {
+        has_pending_relocations(&read)?
+    };
+    read.commit()?;
+    drop(conn);
+    if pending {
+        with_manifests(out, |_, _| Ok(()))?;
+    }
+    Ok(())
+}
+
+fn drain_pending_relocations(conn: &mut Connection, out: &Path) -> Result<()> {
+    if !has_pending_relocations(conn)? {
+        return Ok(());
+    }
+    let pending = conn.prepare(
+        "SELECT manifest_path,before_sha256,after_sha256,after_bytes FROM pending_relocations ORDER BY event_seq,manifest_path",
+    )?.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Vec<u8>>(3)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (path, before, after, bytes) in &pending {
+        let file = manifest_path(out, Path::new(path))?;
+        if canon::sha256_hex(bytes) != *after {
+            bail!("manifest recovery payload is corrupt for {}", file.display());
+        }
+        check_manifest_head(&file, after, manifest_head(conn, &file)?.as_deref())?;
+        let current = canon::sha256_hex(&manifest_bytes(&file)?);
+        if current != *after || (bytes.is_empty() && !file.try_exists()?) {
+            if current != *before && current != *after {
+                bail!("manifest recovery refused for {}: unexpected hash {current} (external edit or corruption)", file.display());
+            }
+            util::write_atomic(&file, std::str::from_utf8(bytes).context("pending manifest must be UTF-8")?)?;
+        }
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut delete = tx.prepare("DELETE FROM pending_relocations WHERE manifest_path=?1")?;
+        for (path, _, after, _) in pending {
+            // A pending write from an older version still proves its entire after-image.
+            store_manifest_head(&tx, Path::new(&path), &after)?;
+            delete.execute([path])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn baseline_prefix<'a>(
+    path: &Path, bytes: &'a [u8], len: usize, expected: &str,
+) -> Result<&'a [u8]> {
+    let prefix = bytes.get(..len).filter(|prefix| canon::sha256_hex(prefix) == expected)
+        .with_context(|| format!("frozen manifest prefix changed: {}", path.display()))?;
+    Ok(prefix)
+}
+
+fn manifest_baseline(conn: &Connection, path: &Path, frozen: &str) -> Result<Option<(usize, String)>> {
+    Ok(conn.query_row(
+        "SELECT prefix_len,prefix_sha256 FROM manifest_baselines WHERE manifest_path=?1 AND original_frozen_sha256=?2",
+        params![path.to_string_lossy(), frozen],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?)
+}
+
+fn manifest_head_key(path: &Path) -> String {
+    format!("manifest_head:{}", path.to_string_lossy())
+}
+
+fn manifest_head(conn: &Connection, path: &Path) -> Result<Option<String>> {
+    let value: Option<String> = conn.query_row(
+        "SELECT value FROM meta WHERE key=?1",
+        [manifest_head_key(path)],
+        |r| r.get(0),
+    ).optional()?;
+    value.map(|raw| serde_json::from_str(&raw).context("invalid manifest head hash")).transpose()
+}
+
+fn store_manifest_head(tx: &Transaction, path: &Path, sha256: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value<>excluded.value",
+        params![manifest_head_key(path), serde_json::to_string(sha256)?],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ManifestHeadMismatch(PathBuf);
+
+impl std::fmt::Display for ManifestHeadMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "frozen manifest hash mismatch: {}", self.0.display())
+    }
+}
+
+impl std::error::Error for ManifestHeadMismatch {}
+
+fn check_manifest_head(path: &Path, observed: &str, expected: Option<&str>) -> Result<()> {
+    if expected.is_some_and(|hash| hash != observed) {
+        return Err(ManifestHeadMismatch(path.to_owned()).into());
+    }
+    Ok(())
+}
+
+fn seed_manifest_baseline(tx: &Transaction, path: &Path, bytes: &[u8], frozen: &str) -> Result<()> {
+    let (len, sha256) = if let Some((len, sha256)) = manifest_baseline(tx, path, frozen)? {
+        baseline_prefix(path, bytes, len, &sha256)?;
+        (len, sha256)
+    } else {
+        let len = frozen_prefix_len(bytes, frozen)
+            .with_context(|| format!("frozen manifest prefix changed: {}", path.display()))?;
+        tx.execute(
+            "INSERT INTO manifest_baselines VALUES(?1,?2,?3,?2)",
+            params![path.to_string_lossy(), frozen, len],
+        )?;
+        (len, frozen.to_owned())
+    };
+    // An old prefix proves the whole file only when there is no suffix.
+    if len == bytes.len() && manifest_head(tx, path)?.is_none() {
+        store_manifest_head(tx, path, &sha256)?;
+    }
+    Ok(())
+}
+
+fn ensure_manifest_baselines(tx: &Transaction, path: &Path, before: &[u8]) -> Result<()> {
+    let hashes = tx.prepare(
+        "SELECT DISTINCT fingerprint FROM outputs WHERE kind='file' AND output_key IN ('owned','source')
+         AND locator=?1 AND fingerprint NOT IN (
+             SELECT original_frozen_sha256 FROM manifest_baselines WHERE manifest_path=?1
+         )",
+    )?.query_map([path.to_string_lossy()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for sha256 in hashes {
+        seed_manifest_baseline(tx, path, before, &sha256)?;
+    }
+    Ok(())
+}
+
+fn queue_manifest_write(
+    tx: &Transaction, path: &Path, seq: i64, before_sha256: &str, after: &[u8],
+) -> Result<()> {
+    let after_sha256 = canon::sha256_hex(after);
+    tx.execute(
+        "INSERT INTO pending_relocations VALUES(?1,?2,?3,?4,?5)",
+        params![path.to_string_lossy(), seq, before_sha256, after_sha256, after],
+    )?;
+    store_manifest_head(tx, path, &after_sha256)
+}
+
+/// A rewrite returns the whole file or the transformed frozen prefix. Appends
+/// belong to the whole file only, and a correction keeps the rewritten prefix
+/// ahead of any later additions.
+fn edit_manifest(
+    tx: Option<&Transaction>,
+    path: &Path,
+    seq: Option<i64>,
+    before: &[u8],
+    rewrite: impl Fn(&str, bool) -> String,
+) -> Result<bool> {
+    let text = std::str::from_utf8(before).with_context(|| format!("manifest {} must be UTF-8", path.display()))?;
+    let after = rewrite(text, false);
+    let changed = after != text;
+    if let Some(tx) = tx {
+        stage_manifest_edit(tx, path, seq, before, &after, changed, |prefix| {
+            let updated = rewrite(prefix, true);
+            if !after.starts_with(&updated) {
+                bail!("manifest rewrite would move frozen records behind appended ones: {}", path.display());
+            }
+            Ok(updated.len())
+        })?;
+    } else if changed {
+        util::write_atomic(path, &after)?;
+    }
+    Ok(changed)
+}
+
+fn stage_manifest_edit(
+    tx: &Transaction,
+    path: &Path,
+    seq: Option<i64>,
+    before: &[u8],
+    after: &str,
+    changed: bool,
+    prefix_len: impl Fn(&str) -> Result<usize>,
+) -> Result<()> {
+    ensure_manifest_baselines(tx, path, before)?;
+    let mut statement = tx.prepare(
+        "SELECT original_frozen_sha256,prefix_len,prefix_sha256 FROM manifest_baselines WHERE manifest_path=?1",
+    )?;
+    let rows = statement.query_map([path.to_string_lossy()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?, r.get::<_, String>(2)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut prefixes = BTreeMap::new();
+    for (frozen, len, sha256) in rows {
+        let (new_len, new_hash, prefix_changed) = match prefixes.entry((len, sha256)) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let prefix = baseline_prefix(path, before, len, &entry.key().1)?;
+                let new_len = prefix_len(std::str::from_utf8(prefix)?)?;
+                let updated = after.get(..new_len).context("invalid rewritten manifest prefix length")?;
+                let prefix_changed = updated.as_bytes() != prefix;
+                let new_hash = if prefix_changed {
+                    canon::sha256_hex(updated.as_bytes())
+                } else {
+                    entry.key().1.clone()
+                };
+                entry.insert((new_len, new_hash, prefix_changed))
+            }
+        };
+        if *prefix_changed {
+            tx.execute(
+                "UPDATE manifest_baselines SET prefix_len=?3,prefix_sha256=?4 WHERE manifest_path=?1 AND original_frozen_sha256=?2",
+                params![path.to_string_lossy(), frozen, *new_len, &*new_hash],
+            )?;
+        }
+    }
+    let head = manifest_head(tx, path)?;
+    if !changed && head.is_none() {
+        return Ok(());
+    }
+    let before_sha256 = canon::sha256_hex(before);
+    check_manifest_head(path, &before_sha256, head.as_deref())?;
+    if changed {
+        let seq = match seq {
+            Some(seq) => seq,
+            None => manifest_event(tx, "manifest_updated", &json!({"manifest":path.to_string_lossy()}))?,
+        };
+        queue_manifest_write(tx, path, seq, &before_sha256, after.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn manifest_files(out: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(out)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        let owned = name.starts_with("owned-g") && name.ends_with(".txt");
-        let source = name.starts_with("src-g") && name.ends_with(".txt");
-        if !(owned || source) || !entry.file_type()?.is_file() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.starts_with(prefix) && name.ends_with(".txt") {
+            files.push(manifest_path(out, &entry.path())?);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Stage relocation of both kinds of manifest with byte-preserving line endings and BOMs.
+fn rewrite_manifest_addresses(text: &str, source: bool, mapping: &BTreeMap<String, String>) -> String {
+    let mut updated = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let boundary = if source { line.find('\t').unwrap_or(line.len()) } else { line.len() };
+        let address = &line[..boundary];
+        let rest = address.trim_start().trim_start_matches('\u{FEFF}').trim_start();
+        let at = rest.trim_end();
+        if let Some(next) = mapping.get(at) {
+            let start = address.len() - rest.len();
+            updated.push_str(&line[..start]);
+            updated.push_str(next);
+            updated.push_str(&line[start + at.len()..]);
+        } else {
+            updated.push_str(line);
+        }
+    }
+    updated
+}
+
+fn rewrite_manifest_files(
+    tx: Option<&Transaction>, out: &Path, seq: Option<i64>, mapping: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let mut rewritten = Vec::new();
+    if !mapping.is_empty() {
+        for prefix in ["owned-g", "src-g"] {
+            for path in manifest_files(out, prefix)? {
+                let bytes = manifest_bytes(&path)?;
+                if edit_manifest(tx, &path, seq, &bytes, |text, _| {
+                    rewrite_manifest_addresses(text, prefix == "src-g", mapping)
+                })? {
+                    rewritten.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    Ok(rewritten)
+}
+
+fn stage_manifest_relocations(
+    tx: &Transaction, out: &Path, seq: i64, mapping: &BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    rewrite_manifest_files(Some(tx), out, Some(seq), mapping)
+}
+
+/// Organize can also run without a prepared ledger (for example over Topics).
+pub(crate) fn relocate_manifests(out: &Path, mapping: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    with_manifest_transaction(out, |out, tx| {
+        if tx.is_some() {
+            bail!("a prepared staging requires ledger relocation of its outputs and manifests together");
+        }
+        rewrite_manifest_files(None, out, None, mapping)
+    })
+}
+
+fn appended_manifest_line(text: &str, line: &str) -> String {
+    let mut after = text.to_owned();
+    append_manifest_lines(&mut after, &[line]);
+    after
+}
+
+fn append_manifest_lines(text: &mut String, lines: &[&str]) {
+    for line in lines {
+        if !text.is_empty() && !text.ends_with('\n') && text != "\u{FEFF}" {
+            text.push('\n');
+        }
+        text.push_str(line.trim_end_matches(['\r', '\n']));
+        text.push('\n');
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ManifestEdit {
+    AppendLines { path: String, lines: Vec<String> },
+    #[allow(dead_code, reason = "explicit full replacement for ledger manifest edits")]
+    ReplaceFile { path: String, content: String },
+}
+
+#[derive(Default)]
+struct ManifestChanges<'a> {
+    path: PathBuf,
+    replacement: Option<&'a str>,
+    lines: Vec<&'a str>,
+}
+
+/// Apply edits in input order for each file and commit prepared files once per run.
+pub(crate) fn edit_manifests(edits: &[ManifestEdit]) -> Result<()> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let mut directories = BTreeMap::<PathBuf, BTreeMap<_, ManifestChanges<'_>>>::new();
+    for edit in edits {
+        let path = match edit {
+            ManifestEdit::AppendLines { lines, .. } if lines.is_empty() => continue,
+            ManifestEdit::AppendLines { path, .. } | ManifestEdit::ReplaceFile { path, .. } => Path::new(path),
+        };
+        let out = std::fs::canonicalize(manifest_parent(path))?;
+        let path = manifest_path(&out, path)?;
+        let name = path.file_name().context("manifest path has no filename")?;
+        // Existing files have their filesystem spelling. New Windows files
+        // have no canonical spelling yet, so fold their ASCII case aliases.
+        let fold_case = cfg!(windows) && !path.try_exists()?;
+        let name = if fold_case { name.to_ascii_lowercase() } else { name.to_os_string() };
+        let changes = directories.entry(out).or_default().entry((fold_case, name))
+            .or_insert_with(|| ManifestChanges { path, ..Default::default() });
+        match edit {
+            ManifestEdit::AppendLines { lines, .. } => {
+                changes.lines.extend(lines.iter().map(String::as_str));
+            }
+            ManifestEdit::ReplaceFile { content, .. } => {
+                changes.replacement = Some(content);
+                changes.lines.clear();
+            }
+        }
+    }
+
+    for (out, files) in directories {
+        if !out.join("ledger.sqlite3").try_exists()? {
+            for changes in files.into_values() {
+                if let Some(content) = changes.replacement {
+                    let mut after = content.to_owned();
+                    append_manifest_lines(&mut after, &changes.lines);
+                    util::write_atomic(&changes.path, &after)?;
+                } else {
+                    append_plain_manifest(&changes.path, &changes.lines)?;
+                }
+            }
             continue;
         }
-        let path = entry.path();
-        let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let mut changed = false;
-        let lines: Vec<String> = text
-            .lines()
-            .map(|line| {
-                let (at, rest) = match line.split_once('\t') {
-                    Some((at, rest)) if source => (at, Some(rest)),
-                    _ => (line, None),
-                };
-                match mapping.get(at.trim()) {
-                    Some(new) => {
-                        changed = true;
-                        match rest {
-                            Some(rest) => format!("{new}\t{rest}"),
-                            None => new.clone(),
-                        }
-                    }
-                    None => line.to_string(),
-                }
-            })
-            .collect();
-        if changed {
-            let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-            let mut body = lines.join(ending);
-            if text.ends_with('\n') {
-                body.push_str(ending);
+        with_manifest_transaction(&out, |out, tx| {
+            let tx = tx.context("manifest edits require the existing ledger")?;
+            for changes in files.into_values() {
+                let path = manifest_path(out, &changes.path)?;
+                let bytes = manifest_bytes(&path)?;
+                let before = std::str::from_utf8(&bytes)
+                    .with_context(|| format!("manifest {} must be UTF-8", path.display()))?;
+                let mut after = changes.replacement.unwrap_or(before).to_owned();
+                append_manifest_lines(&mut after, &changes.lines);
+                let changed = after != before
+                    || (changes.replacement.is_some() && before.is_empty() && !path.try_exists()?);
+                stage_manifest_edit(tx, &path, None, &bytes, &after, changed, |prefix| {
+                    Ok(changes.replacement.map_or(prefix.len(), |content| {
+                        replacement_prefix_len(before, prefix, content)
+                    }))
+                })?;
             }
-            util::write_text(&path, &body)?;
-            rewritten.push(entry.file_name().to_string_lossy().into_owned());
-        }
+            Ok(())
+        })?;
     }
-    rewritten.sort();
-    Ok(rewritten)
+    Ok(())
+}
+
+fn replacement_prefix_len(before: &str, prefix: &str, replacement: &str) -> usize {
+    if replacement.starts_with(prefix) {
+        return prefix.len();
+    }
+    if let Some(rewritten) = replacement.strip_suffix(&before[prefix.len()..]) {
+        return rewritten.len();
+    }
+    // A full replacement can change both sections. Keep the frozen boundary
+    // at the same line when neither section survives byte-for-byte.
+    prefix.split_inclusive('\n').zip(replacement.split_inclusive('\n'))
+        .map(|(old, new)| {
+            if old.ends_with('\n') {
+                new.len()
+            } else {
+                new.strip_suffix('\n').map_or(new.len(), |line| {
+                    line.strip_suffix('\r').unwrap_or(line).len()
+                })
+            }
+        })
+        .sum()
+}
+
+fn append_plain_manifest(path: &Path, lines: &[&str]) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file = std::fs::OpenOptions::new().read(true).append(true).create(true)
+        .open(path).with_context(|| format!("open manifest {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let tail_len = len.min(3) as usize;
+    let mut tail = [0; 3];
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    file.read_exact(&mut tail[..tail_len])?;
+    let mut suffix = String::new();
+    if tail_len != 0 && tail[tail_len - 1] != b'\n' && !(len == 3 && tail == [0xef, 0xbb, 0xbf]) {
+        suffix.push('\n');
+    }
+    append_manifest_lines(&mut suffix, lines);
+    file.write_all(suffix.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn append_manifest_line(path: &Path, line: &str) -> Result<()> {
+    edit_manifests(&[ManifestEdit::AppendLines {
+        path: path.to_string_lossy().into_owned(),
+        lines: vec![line.to_string()],
+    }])
+}
+
+/// Transform the recovered contents of staging files under one manifest lock.
+/// Repeated edits to a file see the preceding transformation in this batch.
+pub(crate) fn edit_manifests_locked<'a>(
+    updates: Vec<(&'a str, Box<dyn FnOnce(&str) -> Result<Option<String>> + 'a>)>,
+) -> Result<()> {
+    let Some(first) = updates.first().map(|(path, _)| *path) else { return Ok(()) };
+    with_manifest_transaction(manifest_parent(Path::new(first)), |out, tx| {
+        let mut files = BTreeMap::<_, (PathBuf, Vec<u8>, Option<String>)>::new();
+        for (path, update) in updates {
+            let path = manifest_path(out, Path::new(path))?;
+            let mut name = path.file_name().context("manifest path has no filename")?.to_os_string();
+            if cfg!(windows) && !path.try_exists()? {
+                name = name.to_ascii_lowercase();
+            }
+            let (_, before, after) = match files.entry(name) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let bytes = manifest_bytes(&path)?;
+                    entry.insert((path.clone(), bytes, None))
+                }
+            };
+            let text = match after.as_deref() {
+                Some(text) => text,
+                None => std::str::from_utf8(before)
+                    .with_context(|| format!("manifest {} must be UTF-8", path.display()))?,
+            };
+            if let Some(updated) = update(text)? {
+                *after = Some(updated);
+            }
+        }
+        for (path, bytes, after) in files.into_values() {
+            let Some(after) = after else { continue };
+            let before = std::str::from_utf8(&bytes)?;
+            let changed = after != before || !path.try_exists()?;
+            if let Some(tx) = tx {
+                stage_manifest_edit(tx, &path, None, &bytes, &after, changed, |prefix| {
+                    Ok(replacement_prefix_len(before, prefix, &after))
+                })?;
+            } else if changed {
+                util::write_atomic(&path, &after)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn add_manifest_owned(out: &Path, from: &str, new: &str) -> Result<()> {
+    with_manifest_transaction(out, |out, tx| {
+        for path in manifest_files(out, "owned-g")? {
+            let bytes = manifest_bytes(&path)?;
+            // Verify each candidate before using its ownership to select the destination.
+            edit_manifest(tx, &path, None, &bytes, |text, prefix| {
+                let contains = |at| text.trim_start_matches('\u{FEFF}').lines().any(|line| ps::eq(line.trim(), at));
+                if !prefix && contains(from) && !contains(new) {
+                    appended_manifest_line(text, new)
+                } else {
+                    text.to_owned()
+                }
+            })?;
+            let text = std::str::from_utf8(&bytes)?;
+            if text.trim_start_matches('\u{FEFF}').lines().any(|line| ps::eq(line.trim(), from)) {
+                break;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn set_manifest_source(path: &str, address: &str, span: &str) -> Result<()> {
+    let path = Path::new(path);
+    let out = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    with_manifest_transaction(out, |out, tx| {
+        let path = manifest_path(out, path)?;
+        let bytes = manifest_bytes(&path)?;
+        let entry = format!("{address}\t{span}");
+        edit_manifest(tx, &path, None, &bytes, |text, prefix| {
+            let mut updated = String::with_capacity(text.len());
+            let mut found = false;
+            let unmarked = text.trim_start_matches('\u{FEFF}');
+            updated.push_str(&text[..text.len() - unmarked.len()]);
+            for line in unmarked.split_inclusive('\n') {
+                if line.split_once('\t').is_some_and(|(at, _)| ps::eq(at.trim(), address)) {
+                    if !found {
+                        updated.push_str(&entry);
+                        let without_ending = line.trim_end_matches(['\r', '\n']);
+                        updated.push_str(&line[without_ending.len()..]);
+                        found = true;
+                    }
+                } else {
+                    updated.push_str(line);
+                }
+            }
+            if !found && !prefix { appended_manifest_line(&updated, &entry) } else { updated }
+        })?;
+        Ok(())
+    })
+}
+
+fn publish_group_manifests(p: &Prepared, group: &str, owned: &str, source: &str) -> Result<(Value, Value)> {
+    with_manifest_transaction(&p.out, |out, tx| {
+        let tx = tx.context("group manifests require a prepared ledger")?;
+        verify_preparation_binding(tx, p)?;
+        let publish = |prefix: &str, text: &str| -> Result<Value> {
+            let path = manifest_path(out, &out.join(format!("{prefix}-{group}.txt")))?;
+            let before = manifest_bytes(&path)?;
+            let changed = edit_manifest(Some(tx), &path, None, &before, |old, prefix| {
+                if prefix || old.starts_with(text) { old.to_owned() } else { text.to_owned() }
+            })?;
+            let sha256 = canon::sha256_hex(text.as_bytes());
+            let published = if changed { text.as_bytes() } else { before.as_slice() };
+            seed_manifest_baseline(tx, &path, published, &sha256)?;
+            if manifest_head(tx, &path)?.is_none() {
+                // Publication can retain already-appended records. Bind the
+                // accepted whole file even when this replay needed no write.
+                store_manifest_head(tx, &path, &canon::sha256_hex(published))?;
+            }
+            Ok(json!({"path":path.to_string_lossy(),"sha256":sha256}))
+        };
+        Ok((publish("owned", owned)?, publish("src", source)?))
+    })
+}
+
+pub(crate) fn recover_manifests(out: &Path) -> Result<()> {
+    drain_pending_if_any(out)
+}
+
+pub(crate) fn list_manifest_files(out: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
+    drain_pending_if_any(out)?;
+    manifest_files(&std::fs::canonicalize(out)?, prefix)
+}
+
+pub(crate) fn read_manifest_text(path: &str) -> Result<String> {
+    let path = Path::new(path);
+    let out = std::fs::canonicalize(manifest_parent(path))?;
+    let db = out.join("ledger.sqlite3");
+    let read_bytes = |path: &Path| {
+        std::fs::read(path).with_context(|| format!("read manifest {}", path.display()))
+    };
+    let decode = |bytes| -> Result<String> {
+        Ok(String::from_utf8(bytes)?.trim_start_matches('\u{FEFF}').to_owned())
+    };
+    if !db.try_exists()? {
+        return decode(read_bytes(&manifest_path(&out, path)?)?);
+    }
+
+    let conn = open_existing_db(&db)?;
+    let mut retries = 2;
+    loop {
+        let version: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        let read = conn.unchecked_transaction()?;
+        if schema_version(&read)? == 1 || has_pending_relocations(&read)? {
+            break;
+        }
+        let path = manifest_path(&out, path)?;
+        let head = manifest_head(&read, &path)?;
+        let has_output: bool = read.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outputs WHERE kind='file' AND output_key IN ('owned','source') AND locator=?1)",
+            [path.to_string_lossy()],
+            |r| r.get(0),
+        )?;
+        let prefixes = read.prepare(
+            "SELECT DISTINCT prefix_len,prefix_sha256 FROM manifest_baselines WHERE manifest_path=?1",
+        )?.query_map([path.to_string_lossy()], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let bytes = read_bytes(&path)?;
+        let valid = (head.is_some() || !has_output)
+            && prefixes.iter().all(|(len, hash)| baseline_prefix(&path, &bytes, *len, hash).is_ok())
+            && head.is_none_or(|hash| canon::sha256_hex(&bytes) == hash);
+        read.commit()?;
+        if valid {
+            return decode(bytes);
+        }
+        // The file may already reflect a commit outside this read snapshot.
+        if retries == 0 || conn.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))? == version {
+            break;
+        }
+        retries -= 1;
+    }
+    drop(conn);
+    with_manifest_transaction(&out, |out, tx| {
+        let path = manifest_path(out, path)?;
+        let bytes = read_bytes(&path)?;
+        // Confirm the bytes against the recovered ledger while holding the lock.
+        edit_manifest(tx, &path, None, &bytes, |text, _| text.to_owned())?;
+        decode(bytes)
+    })
 }
 
 /// The compiler artifacts that carry one publication layer's checked result. The
@@ -4764,21 +5894,13 @@ fn same_but_foreign_targets(then: Option<&Value>, now: &Value, reviewed: &str, o
 /// a Link into another book is marked as such, and any change of the text, or a Link added or removed, still counts.
 /// The Bridge and Term-link normalizations apply too.
 fn foreign_targets_masked(card: &Value, own_book: &str) -> Result<String> {
-    let target = regex::Regex::new(r"\[\[([^\[\]]+)\]\]")?;
     let body = s(&card["body"]);
-    let masked = target.replace_all(&body, |c: &regex::Captures| {
-        let inner = &c[1];
-        let (label, address) = match inner.rsplit_once('@') {
-            Some((label, address)) => (Some(label), address),
-            None => (None, inner),
-        };
-        let book = address.split('/').next().unwrap_or_default();
+    let mut masked = body.clone();
+    for link in zt_check::text::link_occurrences(&body).into_iter().rev() {
+        let book = link.target.split('/').next().unwrap_or_default();
         let place = if book == own_book { "*" } else { "other/*" };
-        match label {
-            Some(label) => format!("[[{label}@{place}]]"),
-            None => format!("[[{place}]]"),
-        }
-    });
+        masked.replace_range(link.target_range, place);
+    }
     let mut card = card.clone();
     card["body"] = json!(masked);
     Ok(authored_without_later_writers(&card, true))
@@ -4830,8 +5952,7 @@ pub fn book_cards_finish_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     let unit = cards_book_unit(&p, &declared)?;
     let result = book_cards_finish(&p, &mut zt, &unit, token, &work, check_only)?;
     util::print_line(&serde_json::to_string(&result)?)?;
@@ -4966,13 +6087,11 @@ fn verify_theory_coverage(
 /// The `[[address]]` links of one Card section, in the order they appear. A ZET address
 /// carries `|` in its own right, so the link text is the address verbatim.
 fn links_of(section: &str) -> Vec<String> {
-    let mut links = Vec::new();
-    for part in section.split("[[").skip(1) {
-        if let Some(end) = part.find("]]") {
-            links.push(part[..end].trim().to_string());
-        }
-    }
-    links
+    zt_check::text::link_occurrences(section)
+        .into_iter()
+        .map(|link| link.target.trim().to_owned())
+        .filter(|target| !target.is_empty())
+        .collect()
 }
 
 
@@ -5340,10 +6459,9 @@ fn init(p: &Prepared) -> Result<Value> {
 
 fn initialize(p: &Prepared, prepared: bool) -> Result<Value> {
     let path = p.out.join("ledger.sqlite3");
-    // Existing ledgers are verified read-only: init is not an invocation/resume.
-    if path.exists() {
-        let conn = connect(&path, false)?;
-        verify_binding(&conn, p)?;
+    // Existing ledgers retain their run identity and events across a schema upgrade.
+    if path.try_exists()? {
+        let conn = open_existing_writer(&path, Some(p))?;
         return Ok(json!({"schema_version":1,"run_id":meta(&conn,"run_id")?,"initialized":false}));
     }
     let mut bytes = [0u8; 16];
@@ -5372,7 +6490,7 @@ fn initialize(p: &Prepared, prepared: bool) -> Result<Value> {
         .optional()?
         .is_some()
     {
-        verify_binding(&tx, p)?;
+        upgrade_existing_schema(&tx, Some(p))?;
         let run = meta(&tx, "run_id")?;
         tx.commit()?;
         return Ok(json!({"schema_version":1,"run_id":run,"initialized":false}));
@@ -5385,10 +6503,10 @@ fn initialize(p: &Prepared, prepared: bool) -> Result<Value> {
     if tables != 0 {
         bail!("refusing a non-ledger database");
     }
-    tx.execute_batch(SCHEMA)?;
+    create_schema(&tx)?;
     let target = target(&p.contract)?;
     for (k, v) in [
-        ("schema_version", json!(1)),
+        ("schema_version", json!(2)),
         ("run_id", json!(run)),
         ("preparation", p.contract.clone()),
         ("preparation_hash", json!(p.hash)),
@@ -5765,24 +6883,22 @@ fn refused_of(result: &Value) -> u64 {
     count
 }
 
+fn empty_unit_counts() -> Value {
+    json!({
+        "declared":0,"done":0,"noop":0,"refused":0,"failed":0,"blocked":0,
+        "registered":0,"ready":0,"claimed":0,"retry":0,"superseded":0,"open":0,"total":0
+    })
+}
+
 /// R333: declared obligations and the state/disposition counts of each layer. `declared`
 /// is one per logical key (a superseded revision is history, not declared work).
 fn counts_of(units: &[Value]) -> (Value, Value) {
-    let mut per_layer: std::collections::BTreeMap<String, Value> =
-        std::collections::BTreeMap::new();
-    let mut total = json!({
-        "declared":0,"done":0,"noop":0,"refused":0,"failed":0,"blocked":0,
-        "registered":0,"ready":0,"claimed":0,"retry":0,"superseded":0,"open":0,"total":0
-    });
+    let mut per_layer: BTreeMap<String, Value> = BTreeMap::new();
+    let mut total = empty_unit_counts();
     let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for unit in units {
         let layer = unit["layer"].as_str().unwrap_or_default();
-        let entry = per_layer.entry(layer.to_string()).or_insert_with(|| {
-            json!({
-                "declared":0,"done":0,"noop":0,"refused":0,"failed":0,"blocked":0,
-                "registered":0,"ready":0,"claimed":0,"retry":0,"superseded":0,"open":0,"total":0
-            })
-        });
+        let entry = per_layer.entry(layer.to_string()).or_insert_with(empty_unit_counts);
         let bump = |value: &mut Value, key: &str| {
             value[key] = json!(value[key].as_u64().unwrap_or(0) + 1);
         };
@@ -6369,10 +7485,245 @@ fn status_counts(out: &Path) -> Result<Value> {
 }
 
 fn status_read(out: &Path, layer: &str, placeholders: Option<Value>, with_inputs: bool) -> Result<Value> {
-    let conn = connect(&out.join("ledger.sqlite3"), false)?;
+    let conn = open_existing_db(&out.join("ledger.sqlite3"))?;
     let tx = conn.unchecked_transaction()?;
     verify_schema(&tx)?;
-    if meta(&tx, "preparation_hash")? != canon::hash_value(&meta(&tx, "preparation")?) {
+    let result = status_in(&tx, out, layer, placeholders, with_inputs)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+type ClaimDispositions = HashMap<String, (u64, u64)>;
+
+fn claim_dispositions(conn: &Connection, layer: &str) -> Result<ClaimDispositions> {
+    let layer_filter = if layer.is_empty() { "" } else { "AND layer=?1" };
+    let sql = format!(
+        "WITH refusal_paths(path) AS (
+             VALUES ('$.coverage'), ('$.outcomes'), ('$.dispositions'), ('$.notes')
+         )
+         SELECT layer,
+                SUM(CASE WHEN json_type(result_json, '$.noop')='true'
+                          OR json_extract(result_json, '$.disposition') IN (SELECT value FROM json_each(?2))
+                         THEN 1 ELSE 0 END),
+                SUM((
+                    SELECT COUNT(*) FROM refusal_paths, json_each(result_json, refusal_paths.path) AS item
+                    WHERE json_type(result_json, refusal_paths.path)='array'
+                      AND CASE WHEN item.type='object' THEN
+                              json_extract(item.value, '$.outcome')='refused'
+                              OR json_extract(item.value, '$.disposition')='refused'
+                          ELSE 0 END
+                ))
+         FROM units WHERE state='done' {layer_filter}
+             AND json_extract(fault_json, '$.code') IS NOT 'superseded'
+         GROUP BY layer",
+    );
+    let mut statement = conn.prepare(&sql)?;
+    let rows = statement.query_map(params![layer, serde_json::to_string(NOOP_DISPOSITIONS)?], |r| {
+        Ok((r.get::<_, String>(0)?, (r.get::<_, u64>(1)?, r.get::<_, u64>(2)?)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn claim_counts(
+    conn: &Connection, layer: &str, dispositions: &ClaimDispositions, invocations: Value,
+) -> Result<Value> {
+    let layer_filter = if layer.is_empty() { "WHERE ?1=''" } else { "WHERE layer=?1" };
+    let mut statement = conn.prepare(&format!(
+        "SELECT layer,
+                CASE WHEN json_extract(fault_json, '$.code')='superseded'
+                     THEN 'superseded' ELSE state END AS bucket,
+                COUNT(*)
+         FROM units {layer_filter} GROUP BY layer, bucket",
+    ))?;
+    let rows = statement.query_map([layer], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?))
+    })?;
+    let mut counts = empty_unit_counts();
+    let mut per_layer = BTreeMap::new();
+    for row in rows {
+        let (layer, state, total) = row?;
+        let entry = per_layer.entry(layer.clone()).or_insert_with(empty_unit_counts);
+        for bucket in [entry, &mut counts] {
+            for (key, n) in [("total", total), (&state, total)] {
+                bucket[key] = json!(bucket[key].as_u64().unwrap_or(0) + n);
+            }
+            if state == "done" {
+                let (noop, refused) = dispositions.get(&layer).copied().unwrap_or_default();
+                bucket["noop"] = json!(bucket["noop"].as_u64().unwrap_or(0) + noop);
+                bucket["refused"] = json!(bucket["refused"].as_u64().unwrap_or(0) + refused);
+            }
+        }
+    }
+    let mut statement = conn.prepare(&format!(
+        "SELECT layer, COUNT(DISTINCT logical_key) FROM units {layer_filter}
+         AND json_extract(fault_json, '$.code') IS NOT 'superseded' GROUP BY layer",
+    ))?;
+    let rows = statement.query_map([layer], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+    let mut declared = 0;
+    for row in rows {
+        let (layer, n) = row?;
+        per_layer.get_mut(&layer).context("unit count is missing its layer")?["declared"] = json!(n);
+        declared += n;
+    }
+    counts["declared"] = json!(declared);
+    counts["open"] = json!(["registered", "ready", "claimed", "retry"].into_iter()
+        .map(|state| counts[state].as_u64().unwrap_or(0)).sum::<u64>());
+    counts["per_layer"] = json!(per_layer);
+    counts["invocations"] = invocations;
+    Ok(counts)
+}
+
+fn claim_projection(
+    tx: &Transaction, layer: &str, claimed: &[Value], dispositions: &ClaimDispositions,
+    observed_seq: i64,
+) -> Result<Value> {
+    let preparation = meta(tx, "preparation")?;
+    let preparation_hash = meta(tx, "preparation_hash")?;
+    if preparation_hash != canon::hash_value(&preparation) {
+        bail!("ledger preparation hash mismatch");
+    }
+    let target = verified_target(tx, &preparation)?;
+    let required = required_layers(tx)?;
+    let (excluded, sealed) = layer_schedule(tx, layer, &target, &required)?;
+    let counts = claim_counts(tx, layer, dispositions, claim_invocation_counts(tx, observed_seq)?)?;
+    let settled = sealed && counts["open"] == 0;
+    let complete = settled && !excluded && counts["failed"] == 0 && counts["blocked"] == 0
+        && status_coverage_faults(tx, &preparation, &required, &canon::hash_value(
+            &json!({"preparation_hash":preparation_hash}),
+        ))?.is_empty();
+    let status = json!({
+        "schema_version":1,"run_id":meta(tx,"run_id")?,"invocation":meta(tx,"invocation")?,
+        "citation_key":preparation["citation_key"],"variant":preparation["variant"],
+        "layer":layer,"sealed":sealed,"settled":settled,"complete":complete,"counts":counts,
+    });
+    Ok(claim_reply(&status, claimed))
+}
+
+fn verified_target(conn: &Connection, preparation: &Value) -> Result<Value> {
+    let declared = meta(conn, "target")?;
+    if declared != target(preparation)? {
+        bail!("ledger declared target mismatch");
+    }
+    Ok(declared)
+}
+
+fn layer_schedule(
+    conn: &Connection, layer: &str, target: &Value, required: &[&str],
+) -> Result<(bool, bool)> {
+    let excluded = target["excluded"].as_array().unwrap().iter().any(|l| l == layer);
+    let mut sealed = true;
+    for name in target["enabled"].as_array().context("missing declared target")?
+        .iter().filter_map(Value::as_str).filter(|name| layer.is_empty() || *name == layer)
+    {
+        sealed &= meta(conn, &format!("barrier/{name}"))?["sealed"] == true;
+        // A missing required publication is still outstanding work.
+        if required.contains(&name) {
+            sealed &= required_publication(conn, name)?.is_some();
+        }
+    }
+    Ok((excluded, sealed))
+}
+
+fn invocation_counts(conn: &Connection) -> Result<Value> {
+    let mut statement = conn.prepare(
+        "SELECT invocation,SUM(event='claimed'),SUM(event='completed'),SUM(event='failed'),MIN(utc),MAX(utc) FROM events GROUP BY invocation ORDER BY invocation",
+    )?;
+    let rows = statement.query_map([], |r| {
+        Ok(json!({
+            "invocation":r.get::<_,i64>(0)?,
+            "claimed":r.get::<_,Option<i64>>(1)?,
+            "completed":r.get::<_,Option<i64>>(2)?,
+            "failed":r.get::<_,Option<i64>>(3)?,
+            "first_event":r.get::<_,Option<String>>(4)?,
+            "last_event":r.get::<_,Option<String>>(5)?
+        }))
+    })?;
+    Ok(Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+}
+
+/// Events are append-only. Bootstrap once for older ledgers, then aggregate
+/// only rows added after the last projection using the event sequence key.
+fn claim_invocation_counts(tx: &Transaction, observed_seq: i64) -> Result<Value> {
+    let checkpoint: Option<String> = tx.query_row(
+        "SELECT value FROM meta WHERE key='claim_invocation_counts'", [], |r| r.get(0),
+    ).optional()?;
+    let counts = if let Some(checkpoint) = checkpoint {
+        let cached: Value = serde_json::from_str(&checkpoint)?;
+        let previous_seq = cached["seq"].as_i64().context("invalid invocation count checkpoint")?;
+        if previous_seq == observed_seq {
+            return Ok(cached["counts"].clone());
+        }
+        let mut statement = tx.prepare(
+            "WITH counts(invocation, claimed, completed, failed, first_event, last_event) AS (
+                 SELECT value ->> '$.invocation', value ->> '$.claimed',
+                        value ->> '$.completed', value ->> '$.failed',
+                        value ->> '$.first_event', value ->> '$.last_event'
+                 FROM json_each(?1)
+                 UNION ALL
+                 SELECT invocation,SUM(event='claimed'),SUM(event='completed'),SUM(event='failed'),
+                        MIN(utc),MAX(utc) FROM events WHERE seq>?2 GROUP BY invocation
+             )
+             SELECT invocation,SUM(claimed),SUM(completed),SUM(failed),MIN(first_event),MAX(last_event)
+             FROM counts GROUP BY invocation ORDER BY invocation",
+        )?;
+        let rows = statement.query_map(params![cached["counts"].to_string(), previous_seq], |r| {
+            Ok(json!({
+                "invocation":r.get::<_,i64>(0)?,
+                "claimed":r.get::<_,i64>(1)?,
+                "completed":r.get::<_,i64>(2)?,
+                "failed":r.get::<_,i64>(3)?,
+                "first_event":r.get::<_,String>(4)?,
+                "last_event":r.get::<_,String>(5)?
+            }))
+        })?;
+        Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    } else {
+        invocation_counts(tx)?
+    };
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES('claim_invocation_counts',?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [json!({"seq":observed_seq,"counts":counts}).to_string()],
+    )?;
+    Ok(counts)
+}
+
+fn status_coverage_faults(
+    conn: &Connection, preparation: &Value, required: &[&str], root_hash: &str,
+) -> Result<Vec<Value>> {
+    let mut coverage_faults = Vec::new();
+    for &layer in required {
+        // The latest required publication must still describe the current inputs.
+        let latest = required_publication(conn, layer)?;
+        let current = match &latest {
+            None => false,
+            Some((_, raw)) => publication_current(conn, layer, &canon::parse_json(raw)?, root_hash)?,
+        };
+        if !current {
+            coverage_faults.push(json!({"code":"required_unit_missing_or_changed","unit":latest.map(|(id,_)|id).unwrap_or(format!("{layer}/book@1"))}));
+        }
+    }
+    for group in preparation["groups"].as_array().context("missing prepared group target")? {
+        let n = group["n"].as_u64().context("invalid prepared group number")?;
+        let id = format!("digest/g{n:03}@1");
+        let hash: Option<String> = conn
+            .query_row("SELECT input_hash FROM units WHERE id=?1", [&id], |r| r.get(0))
+            .optional()?;
+        if hash.as_deref() != Some(canon::hash_value(group).as_str()) {
+            coverage_faults.push(json!({"code":"prepared_group_missing_or_changed","unit":id}));
+        }
+    }
+    coverage_faults.extend(emission_faults(conn)?);
+    Ok(coverage_faults)
+}
+
+fn status_in(
+    tx: &Transaction, out: &Path, layer: &str, placeholders: Option<Value>,
+    with_inputs: bool,
+) -> Result<Value> {
+    let preparation = meta(tx, "preparation")?;
+    let preparation_hash = meta(tx, "preparation_hash")?;
+    if preparation_hash != canon::hash_value(&preparation) {
         bail!("ledger preparation hash mismatch");
     }
     let inputs = if with_inputs { "inputs_json" } else { "NULL" };
@@ -6416,32 +7767,9 @@ fn status_read(out: &Path, layer: &str, placeholders: Option<Value>, with_inputs
             };
         }
     }
-    let target = meta(&tx, "target")?;
-    if target != self::target(&meta(&tx, "preparation")?)? {
-        bail!("ledger declared target mismatch");
-    }
-    let excluded = target["excluded"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|l| l == layer);
-    let layers = target["enabled"]
-        .as_array()
-        .context("missing declared target")?;
-    let preparation = meta(&tx, "preparation")?;
-    let required: Vec<&'static str> = required_layers(&tx)?;
-    let mut sealed = true;
-    for name in layers
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|name| layer.is_empty() || *name == layer)
-    {
-        sealed &= meta(&tx, &format!("barrier/{name}"))?["sealed"] == true;
-        // An absent required publication is outstanding work, not an empty queue.
-        if required.iter().any(|r| *r == name) {
-            sealed &= required_publication(&tx, name)?.is_some();
-        }
-    }
+    let target = verified_target(tx, &preparation)?;
+    let required = required_layers(tx)?;
+    let (excluded, sealed) = layer_schedule(tx, layer, &target, &required)?;
     let (mut counts, per_layer) = counts_of(&units);
     let mut unresolved = Vec::new();
     for unit in &units {
@@ -6452,64 +7780,15 @@ fn status_read(out: &Path, layer: &str, placeholders: Option<Value>, with_inputs
         }
     }
     counts["per_layer"] = per_layer;
-    counts["open"] = json!(
-        counts["registered"].as_u64().unwrap_or(0)
-            + counts["ready"].as_u64().unwrap_or(0)
-            + counts["claimed"].as_u64().unwrap_or(0)
-            + counts["retry"].as_u64().unwrap_or(0)
-    );
-    counts["invocations"] = {
-        let mut statement = tx.prepare(
-            "SELECT invocation,SUM(event='claimed'),SUM(event='completed'),SUM(event='failed'),MIN(utc),MAX(utc) FROM events GROUP BY invocation ORDER BY invocation",
-        )?;
-        let rows = statement.query_map([], |r| {
-            Ok(json!({
-                "invocation":r.get::<_,i64>(0)?,
-                "claimed":r.get::<_,Option<i64>>(1)?,
-                "completed":r.get::<_,Option<i64>>(2)?,
-                "failed":r.get::<_,Option<i64>>(3)?,
-                "first_event":r.get::<_,Option<String>>(4)?,
-                "last_event":r.get::<_,Option<String>>(5)?
-            }))
-        })?;
-        Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    };
-    let mut coverage_faults = Vec::new();
-    let root_hash = canon::hash_value(&json!({"preparation_hash":meta(&tx,"preparation_hash")?}));
-    for layer in required {
-        // The required publication is the latest revision of `<layer>/book`. It must
-        // exist, stay bound to this preparation, and still describe the present
-        // inputs: a stale revision is reported instead of being called current.
-        let latest = required_publication(&tx, layer)?;
-        let current = match &latest {
-            None => false,
-            Some((_, raw)) => publication_current(&tx, layer, &canon::parse_json(raw)?, &root_hash)?,
-        };
-        if !current {
-            coverage_faults.push(json!({"code":"required_unit_missing_or_changed","unit":latest.map(|(id,_)|id).unwrap_or(format!("{layer}/book@1"))}));
-        }
-    }
-    for group in preparation["groups"]
-        .as_array()
-        .context("missing prepared group target")?
-    {
-        let id = format!(
-            "digest/g{:03}@1",
-            group["n"]
-                .as_u64()
-                .context("invalid prepared group number")?
-        );
-        let hash: Option<String> = tx
-            .query_row("SELECT input_hash FROM units WHERE id=?1", [&id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        if hash.as_deref() != Some(canon::hash_value(group).as_str()) {
-            coverage_faults.push(json!({"code":"prepared_group_missing_or_changed","unit":id}));
-        }
-    }
-    coverage_faults.extend(emission_faults(&tx)?);
+    counts["invocations"] = invocation_counts(tx)?;
+    let root_hash = canon::hash_value(&json!({"preparation_hash":preparation_hash}));
+    let coverage_faults = status_coverage_faults(tx, &preparation, &required, &root_hash)?;
     let settled = sealed && counts["open"] == 0;
+    let content_complete = settled
+        && !excluded
+        && counts["failed"] == json!(0)
+        && counts["blocked"] == json!(0)
+        && coverage_faults.is_empty();
     // Cleanup reports its own half of the run beside the content half (R330): content success is
     // never erased by a cleanup failure, and a cleanup failure still makes the whole run partial.
     let cleanup_facts = {
@@ -6577,13 +7856,6 @@ fn status_read(out: &Path, layer: &str, placeholders: Option<Value>, with_inputs
         .iter()
         .filter(|gap| gap["kind"] != json!("cleanup") && !(gap["layer"] == json!("bridge") && gap["code"] == json!("open")))
         .count();
-    // The layer's own completion keeps the pre-existing meaning the gates and their callers use: the
-    // enumeration settled, nothing failed or blocked, and every required publication current.
-    let content_complete = settled
-        && !excluded
-        && counts["failed"] == json!(0)
-        && counts["blocked"] == json!(0)
-        && coverage_faults.is_empty();
     // Quality needs the verified current placeholder count: an unread count cannot certify it.
     let quality_reason = if placeholders["status"] != json!("verified") {
         Value::String("placeholders_not_verified".into())
@@ -6622,9 +7894,6 @@ fn status_read(out: &Path, layer: &str, placeholders: Option<Value>, with_inputs
     let mut deps_query = tx.prepare("SELECT d.unit_id,d.needs_id,d.condition,u.state FROM deps d JOIN units u ON u.id=d.needs_id JOIN units child ON child.id=d.unit_id WHERE (?1='' OR child.layer=?1) ORDER BY d.unit_id,d.needs_id")?;
     let dependencies=deps_query.query_map([layer],|r|Ok(json!({"unit":r.get::<_,String>(0)?,"needs":r.get::<_,String>(1)?,"condition":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let result = json!({"schema_version":1,"run_id":meta(&tx,"run_id")?,"invocation":meta(&tx,"invocation")?,"resume_count":meta(&tx,"resume_count")?,"citation_key":preparation["citation_key"],"variant":preparation["variant"],"archive_identity":preparation["archive_identity"],"source":preparation["source"],"effective_options":preparation["options"],"contracts":preparation["contracts"],"run_options":run_options(field(&preparation,"variant")?,preparation["options"]["no_figures"]==true,preparation["options"].get("run_options"))?,"settings":settings_of(&preparation)?,"archive_verification":"not_requested","layer":layer,"sealed":sealed,"settled":settled,"complete":content_complete,"excluded":excluded,"counts":counts,"completeness":completeness,"gaps":gaps,"placeholders":placeholders,"timing":timing,"usage":usage,"resume":resume,"bridge":bridge,"unresolved":unresolved,"coverage_faults":coverage_faults,"publications":publications(&tx,&root_hash)?,"dependencies":dependencies,"units":units,"excluded_layers":target["excluded"],"enabled_layers":target["enabled"],"cleanup":cleanup_facts});
-    drop(deps_query);
-    drop(statement);
-    tx.commit()?;
     Ok(result)
 }
 
@@ -7004,9 +8273,7 @@ fn event(
 }
 
 pub(crate) fn writer(p: &Prepared) -> Result<Connection> {
-    // Refuse a changed binding before opening a connection that can change WAL mode.
-    verify_binding(&connect(&p.out.join("ledger.sqlite3"), false)?, p)?;
-    connect(&p.out.join("ledger.sqlite3"), true)
+    open_existing_writer(&p.out.join("ledger.sqlite3"), Some(p))
 }
 
 /// Diagnose pending cycles before scheduling. An explicit stack avoids recursion depth limits.
@@ -7116,19 +8383,37 @@ fn detect_cycles(tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
+fn check_dependency_cycles(tx: &Transaction) -> Result<()> {
+    let (epoch, checked): (i64, Option<i64>) = tx.query_row(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='deps_epoch'),0),
+                (SELECT CAST(value AS INTEGER) FROM meta WHERE key='deps_checked_epoch')",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if checked != Some(epoch) {
+        detect_cycles(tx)?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('deps_checked_epoch',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [epoch],
+        )?;
+    }
+    Ok(())
+}
+
 /// The state of the unit that superseded a `failed` prerequisite (its fault `{code: superseded, by}`),
 /// followed through later supersessions; `None` for any other prerequisite.
 fn superseded_successor_state(tx: &Transaction, state: &str, fault: Option<&str>) -> Result<Option<String>> {
     let mut state = state.to_string();
     let mut fault = fault.map(str::to_string);
     let mut followed = false;
-    for _ in 0..16 {
-        if state != "failed" {
-            break;
-        }
+    let mut seen = HashSet::new();
+    while state == "failed" {
         let Some(text) = fault.as_deref() else { break };
         let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         let Some(by) = value["by"].as_str().filter(|_| value["code"] == "superseded") else { break };
+        if !seen.insert(by.to_owned()) {
+            break;
+        }
         let Some((next_state, next_fault)) = tx
             .query_row("SELECT state,fault_json FROM units WHERE id=?1", [by], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -7146,105 +8431,151 @@ fn superseded_successor_state(tx: &Transaction, state: &str, fault: Option<&str>
 
 /// Dependency waiting consumes no attempt. Aggregates wait for their explicit enumeration barrier.
 fn reconcile(tx: &Transaction, now: i64) -> Result<()> {
-    detect_cycles(tx)?;
+    check_dependency_cycles(tx)?;
     close_enumerations(tx)?;
-    loop {
-        let mut statement=tx.prepare("SELECT id,layer,state,retry_after,fault_class,fault_json FROM units WHERE state IN ('registered','ready','blocked','retry') ORDER BY id")?;
-        let rows = statement
-            .query_map([], |r| {
+    let mut current = tx.prepare(
+        "SELECT id FROM units WHERE state IN ('registered','ready','blocked','retry') ORDER BY id",
+    )?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut next_round = BTreeSet::new();
+    let mut dependents = tx.prepare_cached("SELECT unit_id FROM deps WHERE needs_id=?1 ORDER BY unit_id")?;
+    let mut supersedes = BTreeMap::<String, Vec<String>>::new();
+    for row in tx.prepare(
+        "SELECT id,json_extract(fault_json,'$.by') FROM units
+         WHERE state='failed' AND json_extract(fault_json,'$.code')='superseded'
+           AND json_type(fault_json,'$.by')='text'",
+    )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (former, successor) = row?;
+        supersedes.entry(successor).or_default().push(former);
+    }
+    let mut open_runnable = units_that_can_still_run(tx)?.len();
+    let mut candidate = tx.prepare_cached(
+        "SELECT layer,state,retry_after,fault_class,fault_json,attempts FROM units
+         WHERE id=?1 AND state IN ('registered','ready','blocked','retry')",
+    )?;
+    while !current.is_empty() || !next_round.is_empty() {
+        if current.is_empty() {
+            std::mem::swap(&mut current, &mut next_round);
+        }
+        let id = current.pop_first().unwrap();
+        let row = candidate.query_row([&id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?,
+            r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?,
+        ))).optional()?;
+        let Some((layer, state, retry_after, fault_class, previous_fault, attempts)) = row else {
+            continue;
+        };
+        let mut deps=tx.prepare_cached("SELECT d.needs_id,d.condition,u.state,u.fault_json FROM deps d JOIN units u ON u.id=d.needs_id WHERE d.unit_id=?1 ORDER BY d.needs_id")?;
+        let deps = deps
+            .query_map([&id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        let mut changed = false;
-        for (id, layer, state, retry_after, fault_class, previous_fault) in rows {
-            let mut deps=tx.prepare_cached("SELECT d.needs_id,d.condition,u.state,u.fault_json FROM deps d JOIN units u ON u.id=d.needs_id WHERE d.unit_id=?1 ORDER BY d.needs_id")?;
-            let deps = deps
-                .query_map([&id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            // A prerequisite that a later plan revision superseded stands for the unit that replaced it
-            // (`fault.by`), followed to the end of the chain (bedford2026learning, 2026-11-21: the Term-link
-            // pass stayed blocked on `termcards/book@1` after `termcards/book@2` published every row).
-            let deps = deps
-                .into_iter()
-                .map(|(need, condition, state, fault)| {
-                    let state = superseded_successor_state(tx, &state, fault.as_deref())?.unwrap_or(state);
-                    Ok((need, condition, state))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let failed = deps
-                .iter()
-                .filter(|(_, c, s)| c == "success" && matches!(s.as_str(), "failed" | "blocked"))
-                .map(|(id, _, _)| id.clone())
-                .collect::<Vec<_>>();
-            let fault = if failed.is_empty() {
-                Value::Null
+        // A prerequisite that a later plan revision superseded stands for the unit that replaced it
+        // (`fault.by`), followed to the end of the chain (bedford2026learning, 2026-11-21: the Term-link
+        // pass stayed blocked on `termcards/book@1` after `termcards/book@2` published every row).
+        let deps = deps
+            .into_iter()
+            .map(|(need, condition, state, fault)| {
+                let state = superseded_successor_state(tx, &state, fault.as_deref())?.unwrap_or(state);
+                Ok((need, condition, state))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let failed = deps
+            .iter()
+            .filter(|(_, c, s)| c == "success" && matches!(s.as_str(), "failed" | "blocked"))
+            .map(|(id, _, _)| id.clone())
+            .collect::<Vec<_>>();
+        let fault = if failed.is_empty() {
+            Value::Null
+        } else {
+            json!({"code":"dependency_failed","prerequisites":failed})
+        };
+        // The run-level cleanup reads no dependency: it is ready once no unit can still run, so a tail layer a
+        // mode never runs (or a dependency an older ledger recorded on it) never holds it back (2026-11-09).
+        let ready = if id == "cleanup/book@1" {
+            open_runnable == 0
+        } else {
+            deps.iter().all(|(_, c, s)| {
+                s == "done" || (c == "settled" && matches!(s.as_str(), "failed" | "blocked"))
+            })
+        };
+        let aggregate = matches!(
+            layer.as_str(),
+            "cards-book"
+                | "organize"
+                | "skeleton"
+                | "figures"
+                | "bridge"
+                | "audit"
+                | "theory"
+                | "math-check"
+        );
+        let enumerated = !aggregate || meta(tx, &format!("barrier/{layer}"))?["sealed"] == true;
+        let next = if !failed.is_empty() {
+            "blocked"
+        } else if state == "retry" && retry_after.is_some_and(|at| at > now) {
+            "retry"
+        } else if ready && enumerated {
+            "ready"
+        } else {
+            "registered"
+        };
+        if state == next
+            && (next != "blocked"
+                || previous_fault.as_deref() == Some(canon::canonical_json(&fault).as_str()))
+        {
+            continue;
+        }
+        tx.execute("UPDATE units SET state=?2,fault_class=CASE WHEN ?2='blocked' THEN 'dependency' WHEN fault_class='dependency' THEN NULL ELSE fault_class END,fault_json=CASE WHEN ?2='blocked' THEN ?3 WHEN fault_class='dependency' THEN NULL ELSE fault_json END WHERE id=?1",params![id,next,if fault.is_null(){None}else{Some(canon::canonical_json(&fault))}])?;
+        event(
+            tx,
+            &id,
+            None,
+            None,
+            "readiness",
+            &json!({"from":state,"to":next,"fault":fault,"previous_fault_class":fault_class}),
+        )?;
+        if state == next {
+            continue;
+        }
+        let mut enqueue = |child: &str| {
+            if child > id.as_str() {
+                current.insert(child.to_owned());
             } else {
-                json!({"code":"dependency_failed","prerequisites":failed})
-            };
-            // The run-level cleanup reads no dependency: it is ready once no unit can still run, so a tail layer a
-            // mode never runs (or a dependency an older ledger recorded on it) never holds it back (2026-11-09).
-            let ready = if id == "cleanup/book@1" {
-                units_that_can_still_run(tx)?.is_empty()
-            } else {
-                deps.iter().all(|(_, c, s)| {
-                    s == "done" || (c == "settled" && matches!(s.as_str(), "failed" | "blocked"))
-                })
-            };
-            let aggregate = matches!(
-                layer.as_str(),
-                "cards-book"
-                    | "organize"
-                    | "skeleton"
-                    | "figures"
-                    | "bridge"
-                    | "audit"
-                    | "theory"
-                    | "math-check"
-            );
-            let enumerated = !aggregate || meta(tx, &format!("barrier/{layer}"))?["sealed"] == true;
-            let next = if !failed.is_empty() {
-                "blocked"
-            } else if state == "retry" && retry_after.is_some_and(|at| at > now) {
-                "retry"
-            } else if ready && enumerated {
-                "ready"
-            } else {
-                "registered"
-            };
-            if state == next
-                && (next != "blocked"
-                    || previous_fault.as_deref() == Some(canon::canonical_json(&fault).as_str()))
-            {
+                next_round.insert(child.to_owned());
+            }
+        };
+        // A state change can affect direct dependents and dependents of any
+        // failed revision for which this unit now speaks.
+        let mut affected = vec![id.as_str()];
+        let mut seen = BTreeSet::new();
+        while let Some(need) = affected.pop() {
+            if !seen.insert(need) {
                 continue;
             }
-            tx.execute("UPDATE units SET state=?2,fault_class=CASE WHEN ?2='blocked' THEN 'dependency' WHEN fault_class='dependency' THEN NULL ELSE fault_class END,fault_json=CASE WHEN ?2='blocked' THEN ?3 WHEN fault_class='dependency' THEN NULL ELSE fault_json END WHERE id=?1",params![id,next,if fault.is_null(){None}else{Some(canon::canonical_json(&fault))}])?;
-            event(
-                tx,
-                &id,
-                None,
-                None,
-                "readiness",
-                &json!({"from":state,"to":next,"fault":fault,"previous_fault_class":fault_class}),
-            )?;
-            changed = true;
+            for child in dependents.query_map([need], |r| r.get::<_, String>(0))? {
+                enqueue(&child?);
+            }
+            if let Some(former) = supersedes.get(need) {
+                affected.extend(former.iter().map(String::as_str));
+            }
         }
-        if !changed {
-            break;
+        if layer != "cleanup" {
+            let runnable = |state: &str| state == "retry" || (attempts > 0 && matches!(state, "ready" | "registered"));
+            let was_empty = open_runnable == 0;
+            match (runnable(&state), runnable(next)) {
+                (true, false) => open_runnable -= 1,
+                (false, true) => open_runnable += 1,
+                _ => {}
+            }
+            if was_empty != (open_runnable == 0) {
+                enqueue("cleanup/book@1");
+            }
         }
     }
     Ok(())
@@ -7281,9 +8612,15 @@ pub(crate) fn next_filtered(
     ids: Option<&BTreeSet<String>>,
     exclude: Option<&BTreeSet<String>>,
 ) -> Result<Value> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait.max(0) as u64);
+    let deadline = std::time::Instant::now() + Duration::from_secs(wait.max(0) as u64);
+    let matches_unit = |id: &str| {
+        prefix.is_none_or(|prefix| id.starts_with(prefix))
+            && ids.is_none_or(|ids| ids.contains(id))
+            && exclude.is_none_or(|exclude| !exclude.contains(id))
+    };
+    let mut poll = None;
     loop {
-        let claimed = next_once(p, layer, take, owner, lease, prefix, ids, exclude)?;
+        let (claimed, observed_seq) = next_once(p, layer, take, owner, lease, prefix, ids, exclude)?;
         let empty = claimed["units"].as_array().is_none_or(|units| units.is_empty());
         if !empty || wait <= 0 || std::time::Instant::now() >= deadline {
             return Ok(claimed);
@@ -7291,8 +8628,53 @@ pub(crate) fn next_filtered(
         if claimed["settled"] == true {
             return Ok(claimed);
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        if poll.is_none() {
+            poll = Some(open_existing_db(&p.out.join("ledger.sqlite3"))?);
+        }
+        let conn = poll.as_ref().unwrap();
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(Duration::from_millis(250).min(remaining));
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let now = now_seconds();
+            let (ready, changed): (bool, bool) = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM units WHERE layer=?1 AND
+                    (state='ready' OR (state='retry' AND retry_after<=?2))),
+                    COALESCE((SELECT MAX(seq) FROM events),0) != ?3",
+                params![layer, now, observed_seq], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if changed {
+                break;
+            }
+            if ready && take.is_none_or(|take| take > 0) {
+                if prefix.is_none() && ids.is_none() && exclude.is_none() {
+                    break;
+                }
+                // A ready unit outside the filter should not wake a writer.
+                let mut statement = conn.prepare_cached(
+                    "SELECT id FROM units WHERE layer=?1 AND
+                     (state='ready' OR (state='retry' AND retry_after<=?2))",
+                )?;
+                let rows = statement.query_map(params![layer, now], |r| r.get::<_, String>(0))?;
+                let mut eligible = false;
+                for id in rows {
+                    if matches_unit(&id?) {
+                        eligible = true;
+                        break;
+                    }
+                }
+                if eligible {
+                    break;
+                }
+            }
+        }
     }
+}
+
+fn max_event_seq(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?)
 }
 
 /// One claim's lease: the longer of the base lease and the lifetime its caller asks for.
@@ -7329,14 +8711,28 @@ fn next_once(
     prefix: Option<&str>,
     ids: Option<&BTreeSet<String>>,
     exclude: Option<&BTreeSet<String>>,
-) -> Result<Value> {
+) -> Result<(Value, i64)> {
     let mut conn = writer(p)?;
+    // Claims and reconciliation do not change settled results. Parse their
+    // dispositions before acquiring the write lock, and refresh on a raced write.
+    let version: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    let mut dispositions = claim_dispositions(&conn, layer)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    verify_binding(&tx, p)?;
+    verify_preparation_binding(&tx, p)?;
+    let current: i64 = tx.pragma_query_value(None, "data_version", |r| r.get(0))?;
+    if version != current {
+        dispositions = claim_dispositions(&tx, layer)?;
+    }
     let now = now_seconds();
     reconcile(&tx, now)?;
     let limit = take.map(|n| n.max(0) as usize);
     let mut selected: Vec<(String, String, i64)> = Vec::new();
+    if limit == Some(0) {
+        let observed_seq = max_event_seq(&tx)?;
+        let reply = claim_projection(&tx, layer, &[], &dispositions, observed_seq)?;
+        tx.commit()?;
+        return Ok((reply, observed_seq));
+    }
     if prefix.is_none() && ids.is_none() && exclude.is_none() {
         if let Some(lim) = limit {
             let mut statement = tx.prepare(
@@ -7404,9 +8800,10 @@ fn next_once(
         )?;
         claimed.push(claim);
     }
+    let observed_seq = max_event_seq(&tx)?;
+    let reply = claim_projection(&tx, layer, &claimed, &dispositions, observed_seq)?;
     tx.commit()?;
-    let status = status(&p.out, layer, None)?;
-    Ok(claim_reply(&status, &claimed))
+    Ok((reply, observed_seq))
 }
 
 /// `ledger next -Brief`: the claimed units without their frozen inputs (the commands a block manager runs
@@ -7616,6 +9013,7 @@ fn reopen_units(tx: &Transaction, units: &[String], reason: &str, now: i64, rech
     }
     let mut out = Vec::new();
     for (unit, state, attempts) in reopened {
+        reopen_dependency_vertex(tx, &unit)?;
         // atkinson2015lectures: the completion of a rechecked unit inserts its outputs again; the earlier ones
         // (one row per output key) made it fail on the outputs primary key. They leave with the done state, and
         // the event names them.
@@ -7898,6 +9296,7 @@ fn reclaim_filtered(
             continue;
         }
         let new_token = current.checked_add(1).context("claim token exhausted")?;
+        reopen_dependency_vertex(&tx, &unit)?;
         tx.execute(
             "UPDATE units SET state='ready',owner=NULL,claim_token=?2,lease_until=NULL,retry_after=NULL,fault_class=NULL,fault_json=NULL WHERE id=?1",
             params![unit, new_token],
@@ -8446,6 +9845,9 @@ fn fail(p: &Prepared, unit: &str, token: i64, class: &str, fault: &Value) -> Res
         None
     };
     let state = if retry { "retry" } else { "failed" };
+    if retry {
+        reopen_dependency_vertex(&tx, unit)?;
+    }
     tx.execute("UPDATE units SET state=?2,owner=NULL,lease_until=NULL,retry_after=?3,fault_class=?4,fault_json=?5 WHERE id=?1",params![unit,state,retry_after,class,canon::canonical_json(fault)])?;
     event(
         &tx,
@@ -8476,6 +9878,7 @@ fn wait_for_provider(p: &Prepared, unit: &str, token: i64, cause: &str) -> Resul
     }
     let fault = json!({"schema_version":1,"unit":unit,"input_hash":claim.input_hash,"code":"cleanup_waiting","cause":cause});
     tx.execute("UPDATE units SET state='registered',owner=NULL,lease_until=NULL,retry_after=NULL,attempts=max(attempts-1,0),fault_class='retryable',fault_json=?2 WHERE id=?1",params![unit,canon::canonical_json(&fault)])?;
+    reopen_dependency_vertex(&tx, unit)?;
     event(
         &tx,
         unit,
@@ -9138,8 +10541,7 @@ pub fn group_start_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     match selector {
         Selector::Single(group, token) => {
             let result = group_start(&p, &mut zt, group, token)?;
@@ -9193,17 +10595,31 @@ fn finish_claim(p: &Prepared, unit: &str, token: i64) -> Result<(Claim, Value, V
     Ok((claimed, progress, run, done, guard))
 }
 
-/// The moves `ledger relocate` recorded, old address → new address.
-fn relocations_in(conn: &Connection) -> Result<std::collections::BTreeMap<String, String>> {
-    let mut statement = conn.prepare("SELECT facts_json FROM events WHERE event='relocated'")?;
-    let rows = statement.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut moves = std::collections::BTreeMap::new();
-    for facts in rows {
-        let facts: Value = serde_json::from_str(&facts)?;
-        if let (Some(from), Some(to)) = (facts["from"].as_str(), facts["to"].as_str()) {
-            moves.insert(from.to_string(), to.to_string());
+/// The moves that changed this producer's outputs after its latest completion.
+fn relocations_in(conn: &Connection, unit: &str) -> Result<BTreeMap<String, String>> {
+    let mut events = conn.prepare(
+        "SELECT seq,facts_json FROM events WHERE unit_id=?1 AND event='relocated' AND seq>coalesce(
+             (SELECT max(seq) FROM events WHERE unit_id=?1 AND event IN ('completed','adopted')),0
+         ) ORDER BY seq",
+    )?;
+    let rows = events.query_map([unit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let mut moves = BTreeMap::new();
+    let mut simultaneous = BTreeMap::new();
+    let mut operation = None;
+    for row in rows {
+        let (seq, raw) = row?;
+        let facts: Value = serde_json::from_str(&raw)?;
+        let event = Some(facts["relocation_seq"].as_i64().unwrap_or(seq));
+        if operation != event {
+            compose_moves(&mut moves, &simultaneous);
+            simultaneous.clear();
+            operation = event;
         }
+        let from = field(&facts, "from")?;
+        let to = field(&facts, "to")?;
+        simultaneous.insert(from.to_owned(), to.to_owned());
     }
+    compose_moves(&mut moves, &simultaneous);
     Ok(moves)
 }
 
@@ -9426,7 +10842,7 @@ fn emission_faults(conn: &Connection) -> Result<Vec<Value>> {
         }
         let expected_outputs = moved_output_keys(
             if adoption { adoption_output_keys(&result)? } else { completion_output_keys(&result)? },
-            &relocations_in(conn)?,
+            &relocations_in(conn, &producer)?,
         );
         let actual_outputs = conn
             .prepare("SELECT output_key FROM outputs WHERE unit_id=?1")?
@@ -10562,8 +11978,17 @@ fn verify_done_group(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Resul
         bail!("completed group ownership differs from archive receipts");
     }
     let mut cards = std::collections::BTreeMap::new();
-    for (_, kind, locator, fingerprint) in rows {
+    for (key, kind, locator, fingerprint) in rows {
         match kind.as_str() {
+            "file" if matches!(key.as_str(), "owned" | "source") => {
+                read_frozen_manifest(p, &json!({"path":locator,"sha256":fingerprint})).map_err(|err| {
+                    if err.is::<ManifestHeadMismatch>() {
+                        err.context(format!("group completion evidence hash mismatch: {locator}"))
+                    } else {
+                        err
+                    }
+                })?;
+            }
             "file" => check_file(
                 &json!({"path":locator,"sha256":fingerprint}),
                 "group completion evidence",
@@ -11093,11 +12518,6 @@ fn group_finish_with_cache(
     if disposition == "cards" && (!owned.contains(anchor) || substantive.is_empty()) {
         bail!("persisted group is missing its anchor or substantive owned Cards");
     }
-    let owned_path = p.out.join(format!("owned-{}.txt", field(group, "id")?));
-    let owned_record = publish(
-        &owned_path,
-        &format!("{}\n", owned.iter().cloned().collect::<Vec<_>>().join("\n")),
-    )?;
     let mut src = BTreeMap::new();
     let sections = group["sections"]
         .as_array()
@@ -11116,11 +12536,11 @@ fn group_finish_with_cache(
         );
     }
     src.entry(anchor.to_string()).or_insert(sections);
-    let source_record = publish(
-        &p.out.join(format!("src-{}.txt", field(group, "id")?)),
-        &src.iter()
-            .map(|(a, s)| format!("{a}\t{s}\n"))
-            .collect::<String>(),
+    let (owned_record, source_record) = publish_group_manifests(
+        p,
+        field(group, "id")?,
+        &format!("{}\n", owned.iter().cloned().collect::<Vec<_>>().join("\n")),
+        &src.iter().map(|(at, span)| format!("{at}\t{span}\n")).collect::<String>(),
     )?;
     let check = crate::check::Check {
         cards: owned.iter().cloned().collect::<Vec<_>>().join(","),
@@ -11271,15 +12691,11 @@ fn group_finish_with_cache(
         &p.out.join(format!("completion-g{number:03}.json")),
         &serde_json::to_string_pretty(&result)?,
     )?;
-    for record in [
-        draft_record.clone(),
-        accepted.clone(),
-        owned_record.clone(),
-        source_record.clone(),
-        check_record.clone(),
-        result_record.clone(),
-    ] {
-        check_file(&record, "group completion evidence")?;
+    for record in [&draft_record, &accepted, &check_record, &result_record] {
+        check_file(record, "group completion evidence")?;
+    }
+    for record in [&owned_record, &source_record] {
+        read_frozen_manifest(p, record)?;
     }
     let final_view = zt.archive_view()?;
     if final_view["archive_identity"] != p.contract["archive_identity"]
@@ -11560,8 +12976,7 @@ pub fn group_finish_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     match selector {
         Selector::Single {
             group,
@@ -11613,23 +13028,15 @@ fn frozen_inputs(p: &Prepared, unit: &str) -> Result<Value> {
 /// so a changed or shortened file cannot silently shrink a child obligation.
 fn frozen_owned(p: &Prepared, inputs: &Value, label: &str) -> Result<Vec<String>> {
     let record = &inputs["owned"];
-    let path = Path::new(field(record, "path")?);
-    // A card split appends to the manifest after it was frozen (`card::add_owned`): the frozen lines must still
-    // lead the file unchanged; the split Cards after them join the scope (grossman2002integration trial 19).
-    // A move `ledger relocate` recorded rewrites the manifest too (becker2025division-appendix): mapped back, it
-    // is the frozen manifest.
-    if let Err(error) = check_file(record, &format!("{label} owned manifest")) {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let sha = field(record, "sha256")?;
-        if !frozen_prefix_holds(&text, sha) && !frozen_prefix_holds(&unrelocated(&text, &recorded_relocations(p)?), sha) {
-            return Err(error);
+    let text = read_frozen_manifest(p, record).map_err(|err| {
+        let msg = format!("{err:#}");
+        if msg.contains("hash mismatch") || msg.contains("prefix changed") {
+            anyhow::anyhow!("{label} owned manifest: owned enumeration changed ({msg})")
+        } else {
+            err.context(format!("{label} owned manifest"))
         }
-    }
-    if !path.starts_with(&p.out) {
-        bail!("{label} owned manifest escaped the prepared output directory");
-    }
-    let text = util::read_text(path)?;
-    let mut owned = std::collections::BTreeSet::new();
+    })?;
+    let mut owned = BTreeSet::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if line.len() > 200 || line.chars().any(char::is_control) {
             bail!("{label} owned manifest holds an unreadable Card address");
@@ -11644,45 +13051,167 @@ fn frozen_owned(p: &Prepared, inputs: &Value, label: &str) -> Result<Vec<String>
     Ok(owned.into_iter().collect())
 }
 
-/// Whether the text's leading whole lines hash to `sha256`: the frozen manifest, possibly followed by appended lines.
-/// The manifest text with each recorded move mapped back (`back`: new address → the address it replaced), so a
-/// manifest `ledger relocate` rewrote can be compared with its frozen hash.
-fn unrelocated(text: &str, back: &std::collections::BTreeMap<String, String>) -> String {
-    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut body = text.lines().map(|line| back.get(line.trim()).cloned().unwrap_or_else(|| line.to_string())).collect::<Vec<_>>().join(ending);
-    if text.ends_with('\n') {
-        body.push_str(ending);
-    }
-    body
-}
-
-/// The moves `ledger relocate` recorded in this run, new address → the address it replaced.
-fn recorded_relocations(p: &Prepared) -> Result<std::collections::BTreeMap<String, String>> {
-    let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
-    let mut statement = conn.prepare("SELECT facts_json FROM events WHERE event='relocated'")?;
-    let rows = statement.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut back = std::collections::BTreeMap::new();
-    for facts in rows {
-        let facts: Value = serde_json::from_str(&facts)?;
-        if let (Some(from), Some(to)) = (facts["from"].as_str(), facts["to"].as_str()) {
-            back.insert(to.to_string(), from.to_string());
-        }
-    }
-    Ok(back)
-}
-
-fn frozen_prefix_holds(text: &str, sha256: &str) -> bool {
-    let mut end = 0;
+fn read_frozen_manifest(p: &Prepared, record: &Value) -> Result<String> {
+    let path = Path::new(field(record, "path")?);
+    let frozen = field(record, "sha256")?;
+    let conn = open_existing_db(&p.out.join("ledger.sqlite3"))?;
+    let mut retries = 2;
     loop {
-        if canon::sha256_hex(text[..end].as_bytes()) == sha256 {
-            return true;
+        let version: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        let read = conn.unchecked_transaction()?;
+        verify_preparation_binding(&read, p)?;
+        if schema_version(&read)? == 1 || has_pending_relocations(&read)? {
+            break;
         }
-        match text[end..].find('\n') {
-            Some(at) => end += at + 1,
-            None if end < text.len() => end = text.len(),
-            None => return false,
+        let path = manifest_path(&p.out, path)?;
+        let Some((len, sha256)) = manifest_baseline(&read, &path, frozen)? else { break };
+        let head = manifest_head(&read, &path)?;
+        let bytes = std::fs::read(&path).with_context(|| format!("read manifest {}", path.display()))?;
+        let checked = match head.as_deref() {
+            Some(expected) => check_manifest_head(&path, &canon::sha256_hex(&bytes), Some(expected)),
+            None => Ok(()),
+        }.and_then(|()| baseline_prefix(&path, &bytes, len, &sha256));
+        read.commit()?;
+        if checked.is_err() {
+            // A publisher can commit a new baseline and replace the file while
+            // this reader holds an older SQLite snapshot.
+            let current: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
+            if current != version {
+                if retries > 0 {
+                    retries -= 1;
+                    continue;
+                }
+                break;
+            }
+            checked?;
+        }
+        if head.is_none() && len == bytes.len() {
+            break;
+        }
+        return Ok(String::from_utf8(bytes)?.trim_start_matches('\u{FEFF}').to_owned());
+    }
+    drop(conn);
+    with_manifest_transaction(&p.out, |out, tx| {
+        let tx = tx.context("frozen manifests require a prepared ledger")?;
+        verify_preparation_binding(tx, p)?;
+        let path = manifest_path(out, path)?;
+        let bytes = std::fs::read(&path).with_context(|| format!("read manifest {}", path.display()))?;
+        if let Some(head) = manifest_head(tx, &path)? {
+            check_manifest_head(&path, &canon::sha256_hex(&bytes), Some(&head))?;
+        }
+        seed_manifest_baseline(tx, &path, &bytes, frozen)?;
+        Ok(String::from_utf8(bytes)?.trim_start_matches('\u{FEFF}').to_owned())
+    })
+}
+
+/// Imported manifests with no stored length need to locate their original prefix
+/// once. New producers seed the exact length when they publish the manifests.
+fn frozen_prefix_len(bytes: &[u8], sha256: &str) -> Option<usize> {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut expected = [0; 8];
+    for (index, word) in expected.iter_mut().enumerate() {
+        let start = index * 8;
+        *word = u32::from_str_radix(&sha256[start..start + 8], 16).ok()?;
+    }
+    let mut hash = ManifestPrefixHash::new(bytes);
+    let mut end = 0;
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if hash.matches(end, &expected) {
+            return Some(end);
+        }
+        let ending = if line.ends_with(b"\r\n") { 2 } else if line.ends_with(b"\n") { 1 } else { 0 };
+        end += line.len();
+        if ending != 0 && hash.matches(end - ending, &expected) {
+            return Some(end - ending);
         }
     }
+    hash.matches(end, &expected).then_some(end)
+}
+
+// Streaming counterpart of canon::sha256_hex. The digest crate has no direct
+// sha2 dependency. Reuse compressed blocks between increasing prefix lengths.
+struct ManifestPrefixHash<'a> {
+    bytes: &'a [u8],
+    compressed: usize,
+    state: [u32; 8],
+}
+
+impl<'a> ManifestPrefixHash<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            compressed: 0,
+            state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+        }
+    }
+
+    fn matches(&mut self, len: usize, expected: &[u32; 8]) -> bool {
+        let end = len / 64 * 64;
+        for block in self.bytes[self.compressed..end].chunks_exact(64) {
+            Self::compress(&mut self.state, block);
+        }
+        self.compressed = end;
+
+        let mut state = self.state;
+        let mut final_blocks = [0; 128];
+        let tail = &self.bytes[end..len];
+        final_blocks[..tail.len()].copy_from_slice(tail);
+        final_blocks[tail.len()] = 0x80;
+        let padded = if tail.len() < 56 { 64 } else { 128 };
+        final_blocks[padded - 8..padded].copy_from_slice(&(len as u64).wrapping_mul(8).to_be_bytes());
+        for block in final_blocks[..padded].chunks_exact(64) {
+            Self::compress(&mut state, block);
+        }
+        &state == expected
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
+            0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
+            0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
+            0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+            0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+            0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(add);
+        }
+    }
+}
+
+#[cfg(test)]
+fn frozen_prefix_holds(text: &str, sha256: &str) -> bool {
+    frozen_prefix_len(text.as_bytes(), sha256).is_some()
 }
 
 /// The Link unit's owner binding and exact in-scope set.
@@ -11990,16 +13519,15 @@ fn kinded_links(card: &Value) -> Result<std::collections::BTreeSet<String>> {
 }
 
 /// The Link targets written in one receipt-owned paragraph.
-fn paragraph_targets(text: &str) -> Result<Vec<String>> {
-    let target = regex::Regex::new(r"\[\[([^\]]+)\]\]")?;
-    Ok(target
-        .captures_iter(text)
-        // The whole [[...]] is the address: ZT addresses carry '|' (`b/2|a|a|17`), and a Link has no
-        // alias part (grossman2002integration trial 7: a paragraph that rests on a model part was read as
-        // a Link to `b/2` and refused as carrying no kinded Link).
-        .map(|capture| capture[1].trim().to_string())
-        .filter(|target| !target.is_empty())
-        .collect())
+fn paragraph_targets(text: &str) -> Vec<String> {
+    links_of(text)
+}
+
+fn paragraph_facts(text: &str, card: &Value) -> Result<(Vec<String>, Vec<String>)> {
+    let targets = paragraph_targets(text);
+    let kinds = kinded_links(card)?;
+    let kinded = targets.iter().filter(|target| kinds.contains(*target)).cloned().collect();
+    Ok((targets, kinded))
 }
 
 /// Every gap Card's outcome, the receipt-owned paragraph it wrote, and its changed-Card set. A
@@ -12036,12 +13564,10 @@ fn link_verify(
     let anchor_position = |card: &Value| -> bool {
         let paragraphs = link_gap::position_paragraphs(&s(&card["body"]));
         paragraphs.len() == 1
-            && paragraph_targets(&paragraphs[0]).is_ok_and(|targets| {
-                targets.iter().any(|target| {
-                    !ps::eq(target, &scope.book)
-                        && !ps::eq(target, &scope.anchor)
-                        && !own(target)
-                })
+            && paragraph_targets(&paragraphs[0]).iter().any(|target| {
+                !ps::eq(target, &scope.book)
+                    && !ps::eq(target, &scope.anchor)
+                    && !own(target)
             })
     };
     let gap_of = |at: &str| scope.gaps.iter().find(|gap| gap.at == at);
@@ -12082,13 +13608,7 @@ fn link_verify(
                         link_gap::POSITION_PREFIX
                     );
                 }
-                let targets = paragraph_targets(text)?;
-                let kinds = kinded_links(card)?;
-                let kinded: Vec<String> = targets
-                    .iter()
-                    .filter(|target| kinds.contains(*target))
-                    .cloned()
-                    .collect();
+                let (targets, kinded) = paragraph_facts(text, card)?;
                 if kinded.is_empty() {
                     bail!("the owned paragraph of `{at}` carries no kinded Link");
                 }
@@ -12146,7 +13666,7 @@ fn link_verify(
                     .get(index)
                     .with_context(|| format!("missing the owned paragraph receipt of `{from}`"))?;
                 let text = field(&receipt["result"]["owned_paragraph"], "text")?;
-                if !paragraph_targets(text)?.iter().any(|target| target == at) {
+                if !paragraph_targets(text).iter().any(|target| target == at) {
                     bail!("`{at}` is recorded as linked_from `{from}`, whose owned paragraph does not link it");
                 }
                 if !kinded_links(source)?.contains(at) {
@@ -12892,8 +14412,7 @@ pub fn link_start_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     match selector {
         Selector::Single(group, token) => {
             let result = link_start(&p, &mut zt, group, token)?;
@@ -12971,8 +14490,7 @@ pub fn link_finish_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     match selector {
         Selector::Single {
             group,
@@ -13516,8 +15034,7 @@ pub fn cards_finish_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     let result = cards_finish(&p, &mut zt, group, token, check_only)?;
     util::print_line(&serde_json::to_string(&result)?)?;
     Ok(0)
@@ -14550,8 +16067,7 @@ fn empirical_finish_cli(argv: &[String], layer: &Empirical, name: &str) -> Resul
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     let result = empirical_finish(&p, &mut zt, layer, group, token, check_only)?;
     util::print_line(&serde_json::to_string(&result)?)?;
     Ok(0)
@@ -14587,6 +16103,29 @@ fn model_unit_for_header(conn: &Connection, header: &str) -> Result<Option<(Stri
     Ok(None)
 }
 
+fn model_producer_index(conn: &Connection) -> Result<HashMap<String, String>> {
+    let mut statement = conn.prepare(
+        "SELECT id,
+                CASE WHEN json_type(inputs_json,'$.header')='text'
+                     THEN json_extract(inputs_json,'$.header') END,
+                CASE WHEN json_extract(inputs_json,'$.kind')='model_adopted'
+                          AND json_type(inputs_json,'$.model')='text'
+                     THEN json_extract(inputs_json,'$.model') END
+         FROM units WHERE layer='models' ORDER BY id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?))
+    })?;
+    let mut producers = HashMap::new();
+    for row in rows {
+        let (unit, header, adopted) = row?;
+        for header in [header, adopted].into_iter().flatten() {
+            producers.entry(header).or_insert_with(|| unit.clone());
+        }
+    }
+    Ok(producers)
+}
+
 /// The compiler's own work folder for one model: `<out>/models/<batch>/<slug>/plan.json`.
 fn model_plan_dir(p: &Prepared, header: &str) -> Result<PathBuf> {
     let slug: String = header
@@ -14618,18 +16157,41 @@ fn newest_plan_dir(mut dirs: Vec<PathBuf>) -> Option<PathBuf> {
 /// The accepted plan (its exact bytes and hash) and the batch's compiler state.
 fn model_plan_state(p: &Prepared, header: &str) -> Result<(PathBuf, String, Value, Value)> {
     let dir = model_plan_dir(p, header)?;
+    let state_path = dir.parent().context("plan folder outside a model batch")?.join("state.json");
+    read_model_plan_state(dir, &state_path)
+}
+
+fn read_model_plan_state(dir: PathBuf, state_path: &Path) -> Result<(PathBuf, String, Value, Value)> {
     let bytes = std::fs::read(dir.join("plan.json"))?;
     let plan_hash = canon::sha256_hex(&bytes);
     let raw = std::str::from_utf8(&bytes).context("plan.json must be strict UTF-8")?;
     let plan: Value = serde_json::from_str(raw.strip_prefix('\u{FEFF}').unwrap_or(raw))
         .context("invalid plan.json")?;
-    let batch = dir.parent().context("plan folder outside a model batch")?;
-    let state_path = batch.join("state.json");
     if !state_path.is_file() {
         bail!("no compiler state at {}; build the model first", state_path.display());
     }
-    let state = util::read_json(state_path.to_string_lossy().as_ref())?;
+    let state = util::read_json(state_path)?;
     Ok((dir, plan_hash, plan, state))
+}
+
+fn explicit_model_work(p: &Prepared, header: &str, work_dir: &str) -> Result<PathBuf> {
+    let out = std::fs::canonicalize(&p.out)?;
+    let supplied = Path::new(work_dir);
+    let dir = std::fs::canonicalize(supplied).context("model work directory does not exist")?;
+    let slug = crate::model::compiler::slug_of(header);
+    if dir == out || !dir.starts_with(&out) || !dir.is_dir()
+        || dir.file_name().and_then(|part| part.to_str()) != Some(slug.as_str())
+        || supplied.file_name() != dir.file_name()
+    {
+        bail!("model work must be the `{slug}` directory inside the prepared staging folder");
+    }
+    for name in ["plan.json", "state.json"] {
+        let path = dir.join(name);
+        if std::fs::canonicalize(&path)? != path || !path.is_file() {
+            bail!("model work requires its own {name} in {}", dir.display());
+        }
+    }
+    Ok(dir)
 }
 
 fn model_todo(body: &str) -> bool {
@@ -15503,8 +17065,7 @@ pub fn model_finish_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let unit = model_unit_for_header(&conn, &model)?.map(|(unit, _)| unit);
     drop(conn);
@@ -15576,6 +17137,18 @@ pub(crate) fn model_deps_excluding(
     token: i64,
     blocked_in_batch: &std::collections::HashSet<String>,
 ) -> Result<Value> {
+    model_deps_excluding_in_work(p, zt, unit, token, None, blocked_in_batch, &mut None)
+}
+
+fn model_deps_excluding_in_work(
+    p: &Prepared,
+    zt: &mut Zt,
+    unit: &str,
+    token: i64,
+    work_dir: Option<&str>,
+    blocked_in_batch: &std::collections::HashSet<String>,
+    producers: &mut Option<HashMap<String, String>>,
+) -> Result<Value> {
     let (claimed, _progress, _run, done, _hb) = finish_claim(p, unit, token)?;
     if done {
         bail!("Model unit {unit} is already complete; its dependencies need no registration");
@@ -15585,7 +17158,16 @@ pub(crate) fn model_deps_excluding(
         bail!("Model unit input hash mismatch");
     }
     let header = model_header(&inputs)?.to_string();
-    let (dir, plan_hash, plan, compiler) = model_plan_state(p, &header)?;
+    let (dir, plan_hash, plan, compiler, state_path) = if let Some(work_dir) = work_dir {
+        let dir = explicit_model_work(p, &header, work_dir)?;
+        let state_path = dir.join("state.json");
+        let (dir, hash, plan, state) = read_model_plan_state(dir, &state_path)?;
+        (dir, hash, plan, state, state_path)
+    } else {
+        let (dir, hash, plan, state) = model_plan_state(p, &header)?;
+        let state_path = dir.parent().context("model folder outside a batch")?.join("state.json");
+        (dir, hash, plan, state, state_path)
+    };
     if !ps::eq(&s(&plan["model"]), &header) {
         bail!("the plan for `{header}` describes `{}`", s(&plan["model"]));
     }
@@ -15601,6 +17183,9 @@ pub(crate) fn model_deps_excluding(
             })
         });
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
+    if !refs.is_empty() && producers.is_none() {
+        *producers = Some(model_producer_index(&conn)?);
+    }
     let mut wanted = Vec::new();
     let mut resolutions = Vec::new();
     let mut fault: Option<Value> = None;
@@ -15609,7 +17194,7 @@ pub(crate) fn model_deps_excluding(
         if other == header {
             bail!("`{header}` cannot depend on its own part `{part}`");
         }
-        let Some((producer, producer_inputs)) = model_unit_for_header(&conn, other)? else {
+        let Some(producer) = producers.as_ref().and_then(|index| index.get(other)) else {
             fault = Some(json!({
                 "code":"unknown_producer","unit":unit,"input_hash":claimed.input_hash,
                 "cause":format!("reference `{reference}` names no registered Model unit for `{other}`"),
@@ -15617,13 +17202,12 @@ pub(crate) fn model_deps_excluding(
             }));
             break;
         };
-        wanted.push((reference.clone(), producer, producer_inputs));
+        wanted.push((reference.clone(), producer.clone()));
     }
-    drop(conn);
     if fault.is_none() {
-        let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
-        for (reference, producer, _) in &wanted {
-            let (part, other) = (reference.split_once('#').context("incomplete model reference")?.1, reference.split_once('#').context("incomplete model reference")?.0);
+        let mut parts = Vec::new();
+        for (reference, producer) in &wanted {
+            let (other, part) = reference.split_once('#').context("incomplete model reference")?;
             let state: String = conn.query_row("SELECT state FROM units WHERE id=?1", [producer], |row| row.get(0))?;
             if state != "done" {
                 continue;
@@ -15643,8 +17227,36 @@ pub(crate) fn model_deps_excluding(
                 }));
                 break;
             };
-            let card = zt.cards(&[address.clone()], "text")?;
-            let Some(card) = card.cards.first() else {
+            parts.push((reference, producer, other, part, address, fingerprint));
+        }
+        drop(conn);
+        let mut seen = HashSet::new();
+        let addresses: Vec<_> = parts.iter().filter_map(|(_, _, _, _, address, _)| {
+            seen.insert(address.as_str()).then(|| address.clone())
+        }).collect();
+        drop(seen);
+        let mut fingerprints = HashMap::new();
+        if !addresses.is_empty() {
+            match zt.cards(&addresses, "text") {
+                Ok(read) => {
+                    fingerprints.extend(addresses.into_iter().zip(
+                        read.cards.iter().map(crate::calls::authored_fingerprint),
+                    ));
+                }
+                // Retain the original single-address error and its priority if
+                // a required part has disappeared.
+                Err(error) if error.to_string().contains(" required addresses; missing ") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for (reference, producer, other, part, address, fingerprint) in parts {
+            if !fingerprints.contains_key(&address) {
+                let read = zt.cards(std::slice::from_ref(&address), "text")?;
+                if let Some(card) = read.cards.first() {
+                    fingerprints.insert(address.clone(), crate::calls::authored_fingerprint(card));
+                }
+            }
+            let Some(actual) = fingerprints.get(&address) else {
                 fault = Some(json!({
                     "code":"named_part_changed","unit":unit,"input_hash":claimed.input_hash,
                     "cause":format!("part `{part}` of `{other}` was checked at `{address}`, which is gone"),
@@ -15652,7 +17264,7 @@ pub(crate) fn model_deps_excluding(
                 }));
                 break;
             };
-            if crate::calls::authored_fingerprint(card) != fingerprint {
+            if actual != &fingerprint {
                 fault = Some(json!({
                     "code":"named_part_changed","unit":unit,"input_hash":claimed.input_hash,
                     "cause":format!("part `{part}` of `{other}` changed after its accepted output"),
@@ -15662,18 +17274,20 @@ pub(crate) fn model_deps_excluding(
             }
             resolutions.push(json!({"ref":reference,"model":other,"part":part,"producer":producer,"address":address,"fingerprint":fingerprint}));
         }
+    } else {
         drop(conn);
     }
     if let Some(fault) = fault {
         // A precise content fault, recorded through the same checked fault path as a
         // compiler failure; the caller does not spend another attempt guessing.
         let recorded = fail(p, unit, token, "content", &fault)?;
-        return Ok(json!({"ok":false,"unit":unit,"fault":fault,"recorded":recorded}));
+        return Ok(json!({"ok":false,"unit":unit,"fault":fault,"recorded":recorded,
+            "state":recorded["state"],"plan_hash":plan_hash,"waiting":false,"in_batch":in_batch}));
     }
     let waiting: Vec<Value> = wanted
         .iter()
-        .filter(|(reference, producer, _)| !resolutions.iter().any(|r| r["ref"] == json!(reference) && r["producer"] == json!(producer)))
-        .map(|(reference, producer, _)| json!({"ref":reference,"producer":producer}))
+        .filter(|(reference, producer)| !resolutions.iter().any(|r| r["ref"] == json!(reference) && r["producer"] == json!(producer)))
+        .map(|(reference, producer)| json!({"ref":reference,"producer":producer}))
         .collect();
     // The dependency graph must see this unit, so release the claim for cycle detection
     // inside the same transaction; no attempt is spent while a prerequisite is incomplete.
@@ -15681,7 +17295,7 @@ pub(crate) fn model_deps_excluding(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_binding(&tx, p)?;
     let claim = claim(&tx, unit, token)?;
-    for (_, producer, _) in &wanted {
+    for (_, producer) in &wanted {
         let existing: Option<String> = tx
             .query_row(
                 "SELECT condition FROM deps WHERE unit_id=?1 AND needs_id=?2",
@@ -15703,7 +17317,8 @@ pub(crate) fn model_deps_excluding(
         "UPDATE units SET state='registered',owner=NULL,lease_until=NULL WHERE id=?1",
         params![unit],
     )?;
-    detect_cycles(&tx)?;
+    reopen_dependency_vertex(&tx, unit)?;
+    check_dependency_cycles(&tx)?;
     let after: Option<(String, Option<String>)> = tx
         .query_row("SELECT state,fault_json FROM units WHERE id=?1", [unit], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -15717,7 +17332,8 @@ pub(crate) fn model_deps_excluding(
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or(Value::Null);
-        return Ok(json!({"ok":false,"unit":unit,"cycle":fault["cycle"],"fault":fault}));
+        return Ok(json!({"ok":false,"unit":unit,"cycle":fault["cycle"],"fault":fault,
+            "state":"failed","plan_hash":plan_hash,"waiting":false,"in_batch":in_batch}));
     }
     let result = if waiting.is_empty() {
         tx.execute(
@@ -15758,7 +17374,6 @@ pub(crate) fn model_deps_excluding(
             state["models"][other]["ids"][part] = r["address"].clone();
             state["models"][&header]["refs"][field(r, "ref")?] = r.clone();
         }
-        let state_path = dir.parent().context("model folder outside a batch")?.join("state.json");
         canon::save_json(state_path.to_string_lossy().as_ref(), &state)?;
         let key = unit.strip_prefix("models/").and_then(|v| v.strip_suffix("@1")).unwrap_or("model");
         let record = publish(
@@ -15801,8 +17416,7 @@ pub fn model_deps_cli(argv: &[String]) -> Result<i32> {
                 return Ok(2);
             }
         };
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read(&out, &mut zt)?;
+        let (p, mut zt) = Prepared::open(&out, true)?;
         let result = finish_batch::model_deps_batch(&p, &mut zt, &targets)?;
         util::print_line(&serde_json::to_string(&result)?)?;
         return Ok(0);
@@ -15827,8 +17441,7 @@ pub fn model_deps_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let unit = model_unit_for_header(&conn, &model)?.map(|(unit, _)| unit);
     drop(conn);
@@ -16255,8 +17868,7 @@ pub fn explain_finish_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let unit = explain_unit_for_model(&conn, &model)?;
     drop(conn);
@@ -17032,8 +18644,7 @@ pub(crate) fn terms_cli(a: &Args) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     // R328 (§15.2): the claimed Terms plan allocates the one Terms job and its apply writes the
     // table Card into the book's Literature tree. Both stop before their first file or Card when
     // that tree is locked by the owner.
@@ -17393,6 +19004,9 @@ fn resume_run(p: &Prepared) -> Result<Value> {
         }
         match state.as_str() {
             "failed" | "retry" => {
+                if state == "failed" {
+                    reopen_dependency_vertex(&tx, &unit)?;
+                }
                 // R281: only the selected unresolved units get their invocation budget back.
                 tx.execute(
                     "UPDATE units SET state='retry',attempts=0,owner=NULL,lease_until=NULL,retry_after=NULL WHERE id=?1",
@@ -19506,8 +21120,7 @@ pub fn cleanup_run_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, mut zt) = Prepared::open(&out, true)?;
     if step == "settle-empty" {
         let (ok, mut body) = cleanup_run::settle_empty(&p, &owner)?;
         if !ok {
@@ -19574,8 +21187,7 @@ pub fn cleanup_finish_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let mut zt = crate::zt::start()?;
-    let p = Prepared::read(&out, &mut zt)?;
+    let (p, _zt) = Prepared::open(&out, true)?;
     let result = match ready {
         Some(owner) => cleanup_ready(&p, &owner)?,
         None => cleanup_finish(&p, &unit, token, check_only)?,
@@ -19652,7 +21264,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         } else if command == "notes" {
             vec!["Out", "Suggestions"]
         } else if command == "relocate" {
-            vec!["Out", "Moves"]
+            vec!["Out", "Moves", "OpId"]
         } else if command == "math" {
             vec!["Out", "Layer"]
         } else if command == "reclaim" {
@@ -19968,21 +21580,17 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         }
     };
     let result = if command == "publish" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read(&a.str("Out"), &mut zt)?;
+        let (p, _zt) = Prepared::open(&a.str("Out"), true)?;
         publication(&p, &a.str("Layer"), &a.str_or("Key", "book"), &a.str("Scope"))?
     } else if command == "resume-grant" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+        let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
         resume_grant(&p, &a.required("Reason")?)?
     } else if command == "reopen" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+        let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
         let units: Vec<String> = a.required("Units")?.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect();
         reopen(&p, &units, &a.required("Reason")?, a.flag("Recheck"))?
     } else if command == "reclaim" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+        let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
         let only = a.has("Unit").then(|| a.str("Unit"));
         let layer = a.has("Layer").then(|| a.str("Layer"));
         let take = if a.flag("All") {
@@ -20003,8 +21611,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             owner_fence.as_deref(),
         )?
     } else if command == "job" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+        let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
         let unit = a.str("Unit");
         if a.has("Register") {
             job_register(&p, &unit, a.str("Token").parse()?, &a.str("Register"))?
@@ -20016,8 +21623,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             job_list(&p, &unit)?
         }
     } else if command == "resource" && ["RegisterId", "Settle", "SettleWorkspace", "EvidenceFor"].iter().any(|name| a.has(name)) {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+        let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
         let recorded = if a.has("RegisterId") {
             let token = a.has("Token").then(|| a.str("Token").parse::<i64>()).transpose()?;
             resource_register_id(&p, &a.str("Unit"), token, &a.str("RegisterId"), &a.str("Workspace"))?
@@ -20043,40 +21649,25 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         brief[key] = json!(value.trim());
         brief
     } else if command == "resource" {
+        let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
         if a.has("Register") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             resource_register(&p, &a.str("Register"))?
         } else if a.has("RegisterId") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             let token = a.has("Token").then(|| a.str("Token").parse::<i64>()).transpose()?;
             resource_register_id(&p, &a.str("Unit"), token, &a.str("RegisterId"), &a.str("Workspace"))?
         } else if a.has("Settle") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             resource_settle(&p, &a.str("Settle"), &a.str("State"), &a.str("Deleted"), &a.str("Message"), &a.str("Unit"), record_token(&a)?)?
         } else if a.has("SettleWorkspace") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             resource_settle_workspace(&p, &a.str("SettleWorkspace"), a.str("Removed").trim() == "true", &a.str("Remaining"), &a.str("Unknown"), &a.str("Unit"), record_token(&a)?)?
         } else if a.has("EvidenceFor") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             let evidence = a.has("Evidence").then(|| a.str("Evidence"));
             let usage = a.has("Usage").then(|| a.str("Usage"));
             resource_evidence_for(&p, &a.str("EvidenceFor"), evidence.as_deref(), usage.as_deref(), &a.str("Unit"), record_token(&a)?)?
         } else if a.has("Observe") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             resource_observe(&p, &a.str("Observe"), &a.str("Unit"), a.has("Token").then(|| a.str("Token").parse::<i64>()).transpose()?)?
         } else if a.has("SweepEvidence") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             resource_sweep_evidence(&p, &a.str("SweepEvidence"))?
         } else {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
             let listed = resource_list(&p, &a.str("Unit"), a.flag("Brief") || a.flag("Counts") || a.has("Workspace"))?;
             if a.flag("Counts") {
                 resource_counts(&listed)
@@ -20087,26 +21678,23 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             }
         }
     } else if command == "notes" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read(&a.str("Out"), &mut zt)?;
+        let (p, mut zt) = Prepared::open(&a.str("Out"), true)?;
         register_notes(&p, &mut zt, &a.str("Suggestions"))?
     } else if command == "relocate" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read(&a.str("Out"), &mut zt)?;
-        relocate(&p, &mut zt, &a.str("Moves"))?
+        let (p, mut zt) = Prepared::open(&a.str("Out"), true)?;
+        let op_id = a.has("OpId").then(|| a.str("OpId"));
+        relocate(&p, &mut zt, &a.str("Moves"), op_id.as_deref())?
     } else if command == "math" {
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read(&a.str("Out"), &mut zt)?;
+        let (p, mut zt) = Prepared::open(&a.str("Out"), true)?;
         let layer = a.str("Layer");
         math_register(&p, &mut zt, (!layer.is_empty()).then_some(layer.as_str()))?
     } else if matches!(
         command.as_str(),
         "init" | "next" | "renew" | "hold" | "done" | "fail"
     ) {
-        let mut zt = crate::zt::start()?;
         let preparing = matches!(command.as_str(), "done" | "renew" | "fail")
             && a.str("Unit") == "prepare/book@1";
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, !preparing)?;
+        let (p, mut zt) = Prepared::open(&a.str("Out"), !preparing)?;
         if command == "init" {
             init(&p)?
         } else if command == "renew" {
@@ -20373,8 +21961,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
                 directory.display()
             );
         }
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, true)?;
+        let (p, mut zt) = Prepared::open(&a.str("Out"), true)?;
         // R328 (§15.2): a resume dispatches the retained run's work again, and that work writes this
         // book's Literature tree. It stops before it resets a unit or claims anything when the tree
         // is locked by the owner; the retained drafts, results and receipts stay exactly as they are.
@@ -20385,15 +21972,13 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     } else if command == "report" {
         // R331: the run report. It reads the ledger and verifies the current placeholder state
         // through the prepared run's own client, writes its two files and prints the facts.
-        let mut zt = crate::zt::start()?;
-        let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+        let (p, mut zt) = Prepared::open(&a.str("Out"), false)?;
         let line = publish_run_report(&p, &mut zt)?;
         util::print_line(&serde_json::to_string(&line)?)?;
         return Ok(0);
     } else {
         let verified = if command == "status" && a.flag("Verify") {
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+            let (p, mut zt) = Prepared::open(&a.str("Out"), false)?;
             Some(report::placeholders(&mut zt, field(&p.contract, "citation_key")?))
         } else {
             None
@@ -20401,8 +21986,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         if command == "gate" {
             // Settlement is a recorded fact, not a guess: close the dynamic layers whose
             // producers have all settled before reporting the gate (R167, R200).
-            let mut zt = crate::zt::start()?;
-            let p = Prepared::read_mode(&a.str("Out"), &mut zt, false)?;
+            let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
             let mut conn = writer(&p)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             verify_binding(&tx, &p)?;
@@ -20440,6 +22024,685 @@ pub fn cli(argv: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frontier_fixture(conn: &Connection) {
+        create_schema(conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO meta VALUES('target','{\"enabled\":[]}'),('invocation','1');",
+        ).unwrap();
+    }
+
+    fn v1_ledger(path: &Path) -> Connection {
+        let conn = connect(path, true).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            r#"PRAGMA user_version=1;
+               INSERT INTO meta VALUES('schema_version','1'),('run_id','"v1"');
+               INSERT INTO events(invocation,utc,event,facts_json) VALUES(1,'utc','initial','{}');"#
+        ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn existing_writer_migrates_a_valid_v1_without_replacing_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite3");
+        assert!(open_existing_writer(&path, None).is_err());
+        assert!(!path.exists());
+        drop(v1_ledger(&path));
+
+        let conn = open_existing_db(&path).unwrap();
+        verify_schema(&conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+        drop(conn);
+
+        let conn = open_existing_writer(&path, None).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert_eq!(verify_schema_version(&conn, 2).unwrap(), (true, true));
+        assert_eq!(meta(&conn, "run_id").unwrap(), "v1");
+        let history: (i64, String) = conn.query_row(
+            "SELECT seq,event FROM events", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(history, (1, "initial".into()));
+        assert!(!has_pending_relocations(&conn).unwrap());
+    }
+
+    #[test]
+    fn an_existing_v2_writer_installs_epoch_triggers_and_discards_the_old_cycle_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite3");
+        let conn = connect(&path, true).unwrap();
+        create_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER deps_epoch_insert;
+             DROP TRIGGER deps_epoch_update;
+             DROP TRIGGER deps_epoch_delete;
+             INSERT INTO meta VALUES('schema_version','2'),('deps_epoch','4'),('deps_checked_epoch','4');",
+        ).unwrap();
+        drop(conn);
+
+        let conn = open_existing_db(&path).unwrap();
+        assert_eq!(verify_schema_version(&conn, 2).unwrap(), (false, true));
+        drop(conn);
+
+        let conn = open_existing_writer(&path, None).unwrap();
+        assert_eq!(verify_schema_version(&conn, 2).unwrap(), (true, true));
+        assert_eq!(meta(&conn, "deps_epoch").unwrap(), json!(4));
+        let checked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key='deps_checked_epoch')", [], |r| r.get(0),
+        ).unwrap();
+        assert!(!checked);
+    }
+
+    #[test]
+    fn an_existing_v2_writer_backfills_relocation_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite3");
+        let mut conn = connect(&path, true).unwrap();
+        frontier_fixture(&conn);
+        conn.execute_batch("DROP TABLE relocation_addresses; INSERT INTO meta VALUES('schema_version','2');").unwrap();
+        let tx = conn.transaction().unwrap();
+        let known = manifest_event(&tx, "relocation", &json!({"moves":{"A":"B","B":"A"},"archive_revision":11})).unwrap();
+        let unknown = manifest_event(&tx, "relocation", &json!({"moves":{"X":"Y"}})).unwrap();
+        let parent = manifest_event(&tx, "relocation_batch", &json!({"moves":{"P":"Q"}})).unwrap();
+        for (id, seq) in [("known", known), ("unknown", unknown), ("parent", parent)] {
+            tx.execute("INSERT INTO relocation_ops VALUES(?1,'payload',?2)", params![id, seq]).unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let conn = open_existing_db(&path).unwrap();
+        assert_eq!(verify_schema_version(&conn, 2).unwrap(), (true, false));
+        drop(conn);
+
+        let conn = open_existing_writer(&path, None).unwrap();
+        assert_eq!(verify_schema_version(&conn, 2).unwrap(), (true, true));
+        let rows = conn.prepare("SELECT address,archive_revision,event_seq FROM relocation_addresses ORDER BY address").unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, i64>(2)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert_eq!(rows, [
+            ("A".to_owned(), Some(11), known), ("B".to_owned(), Some(11), known),
+            ("X".to_owned(), None, unknown), ("Y".to_owned(), None, unknown),
+        ]);
+    }
+
+    #[test]
+    fn raw_dependency_inserts_invalidate_a_cached_cycle_check() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let a = register(&tx, "digest", "a", 1, &json!({}), None, false).unwrap();
+        let b = register(&tx, "digest", "b", 1, &json!({}), None, false).unwrap();
+        reconcile(&tx, 0).unwrap();
+        assert_eq!(meta(&tx, "deps_checked_epoch").unwrap(), json!(0));
+        tx.commit().unwrap();
+
+        conn.execute(
+            "INSERT INTO deps(unit_id,needs_id,condition) VALUES(?1,?2,'success'),(?2,?1,'success')",
+            params![a, b],
+        ).unwrap();
+        assert_eq!(meta(&conn, "deps_epoch").unwrap(), json!(2));
+
+        let tx = conn.transaction().unwrap();
+        reconcile(&tx, 0).unwrap();
+        assert_eq!(meta(&tx, "deps_checked_epoch").unwrap(), json!(2));
+        for id in [&a, &b] {
+            let (state, code): (String, String) = tx.query_row(
+                "SELECT state,json_extract(fault_json,'$.code') FROM units WHERE id=?1",
+                [id], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(state, "failed");
+            assert_eq!(code, "dependency_cycle");
+        }
+        tx.execute("UPDATE deps SET condition='settled' WHERE unit_id=?1", [&a]).unwrap();
+        assert_eq!(meta(&tx, "deps_epoch").unwrap(), json!(3));
+        tx.execute("DELETE FROM deps WHERE unit_id=?1", [&b]).unwrap();
+        assert_eq!(meta(&tx, "deps_epoch").unwrap(), json!(4));
+    }
+
+    #[test]
+    fn manifest_read_refuses_a_changed_output_from_a_migrated_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(dir.path()).unwrap();
+        let db = out.join("ledger.sqlite3");
+        let owned = out.join("owned-g01.txt");
+        let frozen = canon::sha256_hex(b"K/1\n");
+        std::fs::write(&owned, "K/1\n").unwrap();
+
+        let mut conn = v1_ledger(&db);
+        let tx = conn.transaction().unwrap();
+        let unit = register(&tx, "digest", "g001", 1, &json!({}), None, true).unwrap();
+        output(&tx, &unit, "owned", "file", &owned.to_string_lossy(), &frozen, &json!({})).unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+
+        let conn = open_existing_writer(&db, None).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 2);
+        assert!(manifest_head(&conn, &owned).unwrap().is_none());
+        assert!(manifest_baseline(&conn, &owned, &frozen).unwrap().is_none());
+        drop(conn);
+
+        std::fs::write(&owned, "K/2\n").unwrap();
+        let err = read_manifest_text(&owned.to_string_lossy()).unwrap_err();
+        assert!(err.to_string().contains("frozen manifest prefix changed"), "{err:#}");
+    }
+
+    #[test]
+    fn damaged_v1_is_refused_by_readers_and_left_unmigrated_by_writers() {
+        for (sql, expected) in [
+            ("DROP INDEX units_ready;
+              CREATE INDEX units_ready ON units(layer,state,retry_after) WHERE state='ready';",
+             "ledger index mismatch"),
+            ("DROP TRIGGER events_no_delete;", "ledger event protection mismatch"),
+            ("ALTER TABLE units ADD COLUMN scratch TEXT;", "ledger table mismatch"),
+            ("DROP TABLE deps;
+              CREATE TABLE deps(unit_id TEXT,needs_id TEXT,condition TEXT,PRIMARY KEY(unit_id,needs_id));
+              CREATE INDEX deps_needs ON deps(needs_id);", "ledger foreign key mismatch"),
+            ("PRAGMA journal_mode=DELETE;", "ledger journal mode mismatch"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ledger.sqlite3");
+            let conn = v1_ledger(&path);
+            conn.execute_batch(sql).unwrap();
+            drop(conn);
+
+            let error = open_existing_writer(&path, None).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            let error = status_read(dir.path(), "", None, false).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            let conn = open_existing_db(&path).unwrap();
+            assert_eq!(schema_version(&conn).unwrap(), 1);
+            let tables: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN
+                 ('relocation_ops','relocation_addresses','relocation_addresses_addr','manifest_baselines','pending_relocations')", [], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(tables, 0);
+        }
+    }
+
+    #[test]
+    fn v1_with_intact_schema_and_a_corrupt_unit_row_is_left_unmigrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite3");
+        let conn = v1_ledger(&path);
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints=ON;
+             INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,created_at)
+             VALUES('digest/g001@0','digest','g001',0,'registered','{}','hash','utc');
+             PRAGMA ignore_check_constraints=OFF;",
+        ).unwrap();
+        verify_schema(&conn).unwrap();
+        drop(conn);
+
+        let error = open_existing_writer(&path, None).unwrap_err();
+        assert!(error.to_string().contains("CHECK constraint failed in units"), "{error:#}");
+        let conn = open_existing_db(&path).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), 1);
+        verify_schema_version(&conn, 1).unwrap();
+    }
+
+    #[test]
+    fn a_twenty_hop_supersession_chain_resolves_to_done() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let units: Vec<_> = (1..=21).map(|revision| {
+            register(&tx, "digest", "producer", revision, &json!({}), None, revision == 21).unwrap()
+        }).collect();
+        for pair in units.windows(2) {
+            tx.execute(
+                "UPDATE units SET state='failed',fault_json=?2 WHERE id=?1",
+                params![pair[0], json!({"code":"superseded","by":pair[1]}).to_string()],
+            ).unwrap();
+        }
+        let fault = json!({"code":"superseded","by":units[1]}).to_string();
+        assert_eq!(superseded_successor_state(&tx, "failed", Some(&fault)).unwrap().as_deref(), Some("done"));
+        let dependent = register(&tx, "digest", "dependent", 1, &json!({}), None, false).unwrap();
+        dependency(&tx, &dependent, &units[0], "success").unwrap();
+        reconcile(&tx, 0).unwrap();
+        let state: String = tx.query_row("SELECT state FROM units WHERE id=?1", [dependent], |r| r.get(0)).unwrap();
+        assert_eq!(state, "ready");
+    }
+
+    #[test]
+    fn readiness_keeps_sweep_order_through_superseded_prerequisites() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let a = register(&tx, "digest", "a", 1, &json!({}), None, false).unwrap();
+        let b = register(&tx, "digest", "b", 1, &json!({}), None, false).unwrap();
+        let c = register(&tx, "digest", "c", 1, &json!({}), None, false).unwrap();
+        let old = register(&tx, "digest", "old", 1, &json!({}), None, false).unwrap();
+        let mid = register(&tx, "digest", "mid", 1, &json!({}), None, false).unwrap();
+        let end = register(&tx, "digest", "z", 1, &json!({}), None, true).unwrap();
+        for (from, to) in [(&old, &mid), (&mid, &b)] {
+            tx.execute("UPDATE units SET state='failed', fault_json=?2 WHERE id=?1",
+                params![from, json!({"code":"superseded","by":to}).to_string()]).unwrap();
+        }
+        tx.execute("UPDATE units SET state='failed' WHERE id=?1", [&end]).unwrap();
+        dependency(&tx, &a, &old, "success").unwrap();
+        dependency(&tx, &b, &end, "success").unwrap();
+        dependency(&tx, &c, &b, "settled").unwrap();
+        reconcile(&tx, 0).unwrap();
+        reconcile(&tx, 0).unwrap();
+        let rows = tx.prepare("SELECT unit_id,facts_json FROM events WHERE event='readiness' ORDER BY seq").unwrap()
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap()
+            .map(|r| {
+                let (id, facts) = r.unwrap();
+                (id, serde_json::from_str::<Value>(&facts).unwrap())
+            }).collect::<Vec<_>>();
+        assert_eq!(rows, vec![
+            (b, json!({"from":"registered","to":"blocked","fault":{"code":"dependency_failed","prerequisites":[end]},"previous_fault_class":null})),
+            (c, json!({"from":"registered","to":"ready","fault":null,"previous_fault_class":null})),
+            (a, json!({"from":"registered","to":"blocked","fault":{"code":"dependency_failed","prerequisites":[old]},"previous_fault_class":null})),
+        ]);
+    }
+
+    #[test]
+    fn global_cleanup_waits_for_attempted_work_across_layers() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let cleanup = register(&tx, "cleanup", "book", 1, &json!({}), None, false).unwrap();
+        let open = register(&tx, "digest", "open", 1, &json!({}), None, false).unwrap();
+        let failed = register(&tx, "digest", "failure", 1, &json!({}), None, false).unwrap();
+        register(&tx, "models", "never-started", 1, &json!({}), None, false).unwrap();
+        dependency(&tx, &open, &failed, "success").unwrap();
+        tx.execute("UPDATE units SET attempts=1 WHERE id=?1", [&open]).unwrap();
+        reconcile(&tx, 0).unwrap();
+        let state = || tx.query_row("SELECT state FROM units WHERE id=?1", [&cleanup], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(state(), "registered");
+        tx.execute("UPDATE units SET state='failed' WHERE id=?1", [&failed]).unwrap();
+        reconcile(&tx, 0).unwrap();
+        assert_eq!(state(), "ready");
+        tx.execute("UPDATE units SET state='claimed', attempts=1 WHERE id='models/never-started@1'", []).unwrap();
+        reconcile(&tx, 0).unwrap();
+        assert_eq!(state(), "registered");
+    }
+
+    #[test]
+    fn a_committed_swap_recovers_manifests_before_replay_and_refuses_changed_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(dir.path()).unwrap();
+        let path = out.join("owned-g01.txt");
+        std::fs::write(&path, "K/1\nK/2\n").unwrap();
+        let _lock = manifest_lock(&out).unwrap();
+        let mut conn = connect(&out.join("ledger.sqlite3"), true).unwrap();
+        frontier_fixture(&conn);
+        let mapping = BTreeMap::from([("K/1".into(), "K/2".into()), ("K/2".into(), "K/1".into())]);
+        let tx = conn.transaction().unwrap();
+        let unit = register(&tx, "digest", "g001", 1, &json!({}), None, true).unwrap();
+        output(&tx, &unit, "card/K/1", "card", "K/1", "first", &json!({})).unwrap();
+        output(&tx, &unit, "card/K/2", "card", "K/2", "second", &json!({})).unwrap();
+        let seq = begin_relocation(&tx, "swap", "payload", &mapping, None).unwrap().unwrap();
+        let frozen = canon::sha256_hex(b"K/1\nK/2\n");
+        seed_manifest_baseline(&tx, &path, b"K/1\nK/2\n", &frozen).unwrap();
+        swap_outputs(&tx, seq, &mapping).unwrap();
+        stage_manifest_relocations(&tx, &out, seq, &mapping).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "K/1\nK/2\n");
+        drain_pending_relocations(&mut conn, &out).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "K/2\nK/1\n");
+        let tx = conn.transaction().unwrap();
+        assert!(begin_relocation(&tx, "swap", "payload", &mapping, None).unwrap().is_none());
+        assert!(begin_relocation(&tx, "swap", "changed", &mapping, None).unwrap_err().to_string()
+            .contains("reused with different payload"));
+        let locator: String = tx.query_row("SELECT locator FROM outputs WHERE fingerprint='first'", [], |r| r.get(0)).unwrap();
+        assert_eq!(locator, "K/2");
+        let pending: i64 = tx.query_row("SELECT count(*) FROM pending_relocations", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0);
+        seed_manifest_baseline(&tx, &path, b"K/2\nK/1\n", &frozen).unwrap();
+    }
+
+    #[test]
+    fn relocation_chains_use_the_original_locator_of_each_output() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let unit = register(&tx, "digest", "g001", 1, &json!({}), None, true).unwrap();
+        output(&tx, &unit, "card/A", "card", "A", "first", &json!({})).unwrap();
+        output(&tx, &unit, "card/B", "card", "B", "second", &json!({})).unwrap();
+        output(&tx, &unit, "part/x", "part", "B", "part", &json!({})).unwrap();
+        let moves = BTreeMap::from([("A".into(), "B".into()), ("B".into(), "C".into())]);
+        let conflict = BTreeMap::from([("A".into(), "B".into())]);
+        assert!(swap_outputs(&tx, 1, &conflict).unwrap_err().to_string().contains("duplicate"));
+        let seq = begin_relocation(&tx, "chain", "payload", &moves, None).unwrap().unwrap();
+        assert_eq!(swap_outputs(&tx, seq, &moves).unwrap().0, 3);
+        assert_eq!(relocations_in(&tx, &unit).unwrap(), moves);
+        let locator = |fingerprint: &str| tx.query_row(
+            "SELECT locator FROM outputs WHERE fingerprint=?1", [fingerprint], |r| r.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(locator("first"), "B");
+        assert_eq!(locator("second"), "C");
+        assert_eq!(locator("part"), "C");
+    }
+
+    #[test]
+    fn overlapping_relocations_require_known_revisions_in_commit_order() {
+        let later = BTreeMap::from([("B".into(), "C".into())]);
+        let earlier = BTreeMap::from([("A".into(), "B".into())]);
+        for (current, previous, current_label, previous_label) in [
+            (Some(10), Some(11), "10", "11"),
+            (None, Some(11), "unknown", "11"),
+            (Some(10), None, "10", "unknown"),
+        ] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            frontier_fixture(&conn);
+            let tx = conn.transaction().unwrap();
+            assert!(begin_relocation(&tx, "later", "later-payload", &later, previous).unwrap().is_some());
+            tx.commit().unwrap();
+
+            let tx = conn.transaction().unwrap();
+            let error = begin_relocation(&tx, "earlier", "earlier-payload", &earlier, current).unwrap_err();
+            assert_eq!(error.to_string(), format!(
+                "relocation_order_conflict: relocation at archive revision {current_label} overlaps already-recorded relocation from archive revision {previous_label}"
+            ));
+            let counts: (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM events WHERE event='relocation'), (SELECT count(*) FROM relocation_ops)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(counts, (1, 1));
+        }
+    }
+
+    #[test]
+    fn disjoint_relocations_can_be_recorded_out_of_commit_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let later = BTreeMap::from([("X".into(), "Y".into())]);
+        let earlier = BTreeMap::from([("A".into(), "B".into())]);
+        let later_seq = begin_relocation(&tx, "later", "later-payload", &later, Some(11)).unwrap().unwrap();
+        tx.commit().unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let earlier_seq = begin_relocation(&tx, "earlier", "earlier-payload", &earlier, Some(10)).unwrap().unwrap();
+        assert!(earlier_seq > later_seq);
+        let facts: String = tx.query_row("SELECT facts_json FROM events WHERE seq=?1", [earlier_seq], |row| row.get(0)).unwrap();
+        assert_eq!(canon::parse_json(&facts).unwrap()["archive_revision"].as_u64(), Some(10));
+    }
+
+    #[test]
+    fn explicit_relocation_replay_requires_the_exact_operation_id() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let moves = BTreeMap::from([("A".into(), "B".into())]);
+        begin_relocation(&tx, "legacy-auto", "payload", &moves, Some(10)).unwrap().unwrap();
+
+        let replay = |id, explicit| relocation_replay_id(&tx, id, "payload", Some(10), explicit).unwrap();
+        assert_eq!(replay("explicit", true), None);
+        assert_eq!(replay("legacy-auto", true).as_deref(), Some("legacy-auto"));
+        assert_eq!(replay("new-auto", false).as_deref(), Some("legacy-auto"));
+    }
+
+    fn relocation_fixture() -> (tempfile::TempDir, Prepared) {
+        let dir = tempfile::tempdir().unwrap();
+        let contract = json!({"variant":"history", "citation_key":"K", "groups":[]});
+        let p = Prepared {
+            out: std::fs::canonicalize(dir.path()).unwrap(), hash: canon::hash_value(&contract), contract,
+        };
+        initialize(&p, true).unwrap();
+        (dir, p)
+    }
+
+    #[test]
+    fn manual_relocation_has_an_unknown_revision_and_a_stable_automatic_replay_id() {
+        assert_eq!(relocation_revision(None, None).unwrap(), None);
+        assert_eq!(relocation_revision(Some("manual"), None).unwrap(), None);
+        assert!(relocation_revision(Some("bad\nID"), None).is_err());
+
+        let (_dir, p) = relocation_fixture();
+        let step = CommitRelocation { moves: BTreeMap::from([("A".into(), "B".into())]), archive_revision: None };
+        let steps = std::slice::from_ref(&step);
+        let result = relocate_mapping(&p, &step.moves, steps, None, |wanted| Ok(wanted.iter().cloned().collect())).unwrap();
+        assert_eq!(result["reused"], false);
+        let replay = relocate_mapping(&p, &step.moves, steps, None, |_| panic!("replay must not read live Cards")).unwrap();
+        assert_eq!(replay["op_id"], result["op_id"]);
+        assert_eq!(replay["reused"], true);
+    }
+
+    #[test]
+    fn early_commit_in_a_relocation_batch_cannot_inherit_a_later_revision() {
+        let (_dir, p) = relocation_fixture();
+        let recorded = BTreeMap::from([("B".into(), "C".into()), ("C".into(), "B".into())]);
+        with_manifest_transaction(&p.out, |_, tx| {
+            begin_relocation(tx.unwrap(), "intervening", "intervening-payload", &recorded, Some(11))
+        }).unwrap().unwrap();
+
+        let mut steps = [
+            CommitRelocation { moves: BTreeMap::from([("A".into(), "B".into()), ("B".into(), "A".into())]), archive_revision: Some(10) },
+            CommitRelocation { moves: BTreeMap::from([("X".into(), "Y".into())]), archive_revision: Some(12) },
+        ];
+        let composed = steps.iter().flat_map(|step| step.moves.clone()).collect();
+        let error = relocate_mapping(&p, &composed, &steps, Some("organize"), |wanted| Ok(wanted.iter().cloned().collect())).unwrap_err();
+        assert_eq!(error.to_string(),
+            "relocation_order_conflict: relocation at archive revision 10 overlaps already-recorded relocation from archive revision 11");
+
+        // The same conflict also rolls back a disjoint step staged earlier in the transaction.
+        steps.swap(0, 1);
+        steps[0].archive_revision = Some(9);
+        let after_disjoint = relocate_mapping(&p, &composed, &steps, Some("organize"), |wanted| Ok(wanted.iter().cloned().collect())).unwrap_err();
+        assert_eq!(after_disjoint.to_string(), error.to_string());
+        let conn = open_existing_db(&p.out.join("ledger.sqlite3")).unwrap();
+        let count: i64 = conn.query_row("SELECT count(*) FROM relocation_ops", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let count: i64 = conn.query_row("SELECT count(*) FROM relocation_addresses", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn relocation_batches_keep_each_commit_revision_and_replay_the_parent() {
+        let (_dir, p) = relocation_fixture();
+        let steps = [
+            CommitRelocation { moves: BTreeMap::from([("A".into(), "B".into())]), archive_revision: Some(10) },
+            CommitRelocation { moves: BTreeMap::from([("X".into(), "Y".into())]), archive_revision: Some(12) },
+        ];
+        let composed = steps.iter().flat_map(|step| step.moves.clone()).collect();
+        let result = relocate_mapping(&p, &composed, &steps, Some("organize"), |wanted| Ok(wanted.iter().cloned().collect())).unwrap();
+        assert_eq!(result["reused"], false);
+        let replay = relocate_mapping(&p, &composed, &steps, Some("organize"), |_| panic!("replay must not read live Cards")).unwrap();
+        assert_eq!(replay["reused"], true);
+
+        let manual = CommitRelocation { moves: composed.clone(), archive_revision: None };
+        let replay = relocate_mapping(&p, &composed, &[manual], Some("organize"), |_| panic!("replay must not read live Cards")).unwrap();
+        assert_eq!(replay["reused"], true);
+        with_manifest_transaction(&p.out, |_, tx| {
+            let tx = tx.unwrap();
+            let rows = tx.prepare("SELECT address,archive_revision FROM relocation_addresses ORDER BY address")?
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows, [("A".to_owned(), 10), ("B".to_owned(), 10), ("X".to_owned(), 12), ("Y".to_owned(), 12)]);
+            let later = BTreeMap::from([("B".into(), "C".into())]);
+            assert!(begin_relocation(tx, "later", "later-payload", &later, Some(11))?.is_some());
+            let earlier = BTreeMap::from([("Y".into(), "Z".into())]);
+            let error = begin_relocation(tx, "earlier", "earlier-payload", &earlier, Some(11)).unwrap_err();
+            assert!(error.to_string().ends_with("relocation from archive revision 12"));
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn relocation_order_queries_the_address_index_without_parsing_prior_event_facts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        let seq = manifest_event(&tx, "relocation", &json!({"archive_revision":11})).unwrap();
+        tx.execute("INSERT INTO relocation_ops VALUES('indexed','payload',?1)", [seq]).unwrap();
+        insert_relocation_addresses(&tx, seq, Some(11), &["Z"]).unwrap();
+        let mut moves: BTreeMap<_, _> = (0..400).map(|idx| (format!("A{idx:03}"), format!("B{idx:03}"))).collect();
+        moves.insert("Y".into(), "Z".into());
+        let error = begin_relocation(&tx, "out-of-order", "out-of-order-payload", &moves, Some(10)).unwrap_err();
+        assert!(error.to_string().contains("relocation_order_conflict"));
+        assert!(begin_relocation(&tx, "in-order", "in-order-payload", &moves, Some(12)).unwrap().is_some());
+    }
+
+    #[test]
+    fn manifest_recovery_handles_file_already_written_and_refuses_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(dir.path()).unwrap();
+        let path = out.join("src-g01.txt");
+        let _lock = manifest_lock(&out).unwrap();
+        let mut conn = connect(&out.join("ledger.sqlite3"), true).unwrap();
+        frontier_fixture(&conn);
+        let (before, after) = (b"A\t1\n", b"A\t2\n");
+        std::fs::write(&path, before).unwrap();
+        let tx = conn.transaction().unwrap();
+        let seq = manifest_event(&tx, "manifest_updated", &json!({})).unwrap();
+        queue_manifest_write(&tx, &path, seq, &canon::sha256_hex(before), after).unwrap();
+        // Simulate a pending write queued before whole-file hashes were recorded.
+        tx.execute("DELETE FROM meta WHERE key=?1", [manifest_head_key(&path)]).unwrap();
+        tx.commit().unwrap();
+        std::fs::write(&path, "external\n").unwrap();
+        assert!(drain_pending_relocations(&mut conn, &out).unwrap_err().to_string().contains("external edit"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "external\n");
+        std::fs::write(&path, after).unwrap();
+        drain_pending_relocations(&mut conn, &out).unwrap();
+        assert_eq!(manifest_head(&conn, &path).unwrap(), Some(canon::sha256_hex(after)));
+        let count: i64 = conn.query_row("SELECT count(*) FROM pending_relocations", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn manifest_batch_coalesces_aliases_and_commits_all_files_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(dir.path()).unwrap();
+        let db = out.join("ledger.sqlite3");
+        let owned = out.join("owned-g01.txt");
+        let source = out.join("src-g01.txt");
+        std::fs::write(&owned, "A\n").unwrap();
+        std::fs::write(&source, "A\told\nB\tsecond\n").unwrap();
+        assert_eq!(read_manifest_text(&owned.to_string_lossy()).unwrap(), "A\n");
+        assert!(!db.exists());
+        assert!(!out.join("manifests.lock").exists());
+
+        let mut conn = connect(&db, true).unwrap();
+        frontier_fixture(&conn);
+        let tx = conn.transaction().unwrap();
+        put_meta(&tx, "schema_version", &json!(2)).unwrap();
+        let owned_hash = canon::sha256_hex(b"A\n");
+        let source_hash = canon::sha256_hex(b"A\told\n");
+        seed_manifest_baseline(&tx, &owned, b"A\n", &owned_hash).unwrap();
+        seed_manifest_baseline(&tx, &source, b"A\told\nB\tsecond\n", &source_hash).unwrap();
+        assert_eq!(manifest_head(&tx, &owned).unwrap().as_deref(), Some(owned_hash.as_str()));
+        assert!(manifest_head(&tx, &source).unwrap().is_none());
+        tx.commit().unwrap();
+
+        drain_pending_if_any(&out).unwrap();
+        assert_eq!(read_manifest_text(&owned.to_string_lossy()).unwrap(), "A\n");
+        assert_eq!(read_manifest_text(&source.to_string_lossy()).unwrap(), "A\told\nB\tsecond\n");
+        assert!(!out.join("manifests.lock").exists());
+        let edits = [
+            ManifestEdit::AppendLines {
+                path: owned.to_string_lossy().into_owned(),
+                lines: vec!["B".into()],
+            },
+            ManifestEdit::ReplaceFile {
+                path: source.to_string_lossy().into_owned(),
+                content: "A\tcorrected\nB\tsecond\n".into(),
+            },
+            ManifestEdit::AppendLines {
+                path: dir.path().join(".").join("owned-g01.txt").to_string_lossy().into_owned(),
+                lines: vec!["C\r\n".into()],
+            },
+        ];
+        edit_manifests(&edits).unwrap();
+        assert_eq!(std::fs::read_to_string(&owned).unwrap(), "A\nB\nC\n");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "A\tcorrected\nB\tsecond\n");
+        assert_eq!(manifest_head(&conn, &owned).unwrap(), Some(canon::sha256_hex(b"A\nB\nC\n")));
+        assert_eq!(manifest_head(&conn, &source).unwrap(), Some(canon::sha256_hex(b"A\tcorrected\nB\tsecond\n")));
+        assert_eq!(max_event_seq(&conn).unwrap(), 2);
+        assert!(!has_pending_relocations(&conn).unwrap());
+
+        std::fs::write(&source, "external edit\n").unwrap();
+        assert!(edit_manifests(&edits).unwrap_err().to_string().contains("frozen manifest prefix changed"));
+        assert_eq!(std::fs::read_to_string(&owned).unwrap(), "A\nB\nC\n");
+        assert_eq!(max_event_seq(&conn).unwrap(), 2);
+        assert!(!has_pending_relocations(&conn).unwrap());
+        std::fs::write(&owned, "A\nB\nC\nunrecorded\n").unwrap();
+        assert!(read_manifest_text(&owned.to_string_lossy()).unwrap_err().is::<ManifestHeadMismatch>());
+    }
+
+    #[test]
+    fn split_suffix_survives_relocation_and_frozen_source_can_be_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(dir.path()).unwrap();
+        let owned = out.join("owned-g01.txt");
+        let source = out.join("src-g01.txt");
+        std::fs::write(&owned, "K/1\n").unwrap();
+        std::fs::write(&source, "K/1\told\n").unwrap();
+        let mut conn = connect(&out.join("ledger.sqlite3"), true).unwrap();
+        frontier_fixture(&conn);
+        let owned_hash = canon::sha256_hex(b"K/1\n");
+        let source_hash = canon::sha256_hex(b"K/1\told\n");
+        let tx = conn.transaction().unwrap();
+        put_meta(&tx, "schema_version", &json!(2)).unwrap();
+        seed_manifest_baseline(&tx, &owned, b"K/1\n", &owned_hash).unwrap();
+        seed_manifest_baseline(&tx, &source, b"K/1\told\n", &source_hash).unwrap();
+        tx.commit().unwrap();
+
+        add_manifest_owned(&out, "K/1", "K/2").unwrap();
+        append_manifest_line(&source, "K/2\tother").unwrap();
+        set_manifest_source(&source.to_string_lossy(), "K/1", "corrected").unwrap();
+        let moves = BTreeMap::from([("K/1".into(), "K/123".into()), ("K/2".into(), "K/22".into())]);
+        with_manifest_transaction(&out, |out, tx| {
+            let tx = tx.unwrap();
+            let seq = begin_relocation(tx, "renamed", "payload", &moves, None)?.unwrap();
+            stage_manifest_relocations(tx, out, seq, &moves)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(read_manifest_text(&owned.to_string_lossy()).unwrap(), "K/123\nK/22\n");
+        assert_eq!(read_manifest_text(&source.to_string_lossy()).unwrap(), "K/123\tcorrected\nK/22\tother\n");
+        std::fs::write(&owned, "K/1\nK/22\n").unwrap();
+        assert!(add_manifest_owned(&out, "K/1", "K/3").unwrap_err().to_string().contains("frozen manifest prefix changed"));
+    }
+
+    #[test]
+    fn an_explicit_model_dependency_check_binds_the_requested_directory() {
+        let staging = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(staging.path()).unwrap();
+        let first = out.join("models/first/K_1_a");
+        let second = out.join("models/second/K_1_a");
+        for (dir, batch) in [(&first, "first"), (&second, "second")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("plan.json"), json!({"model":"K/1|a","batch":batch}).to_string()).unwrap();
+            std::fs::write(dir.join("state.json"), json!({"batch":batch}).to_string()).unwrap();
+        }
+        let p = Prepared { out, contract: Value::Null, hash: String::new() };
+        let dir = explicit_model_work(&p, "K/1|a", &first.to_string_lossy()).unwrap();
+        let (_, hash, plan, state) = read_model_plan_state(dir, &first.join("state.json")).unwrap();
+        assert_eq!(hash, canon::sha256_hex(&std::fs::read(first.join("plan.json")).unwrap()));
+        assert_eq!(plan["batch"], "first");
+        assert_eq!(state["batch"], "first");
+        assert!(explicit_model_work(&p, "K/2|a", &first.to_string_lossy()).is_err());
+        assert!(explicit_model_work(&p, "K/1|a", &second.parent().unwrap().to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn fingerprint_restores_real_links_and_chart_targets_without_touching_literals() {
+        let old = json!({
+            "body": "文 [[K/1|a]] [[词@K/1|a]] $[[词@K/1|b]]$ $[[K/1|a]]$\n\n`[[K/1|b]]`\n\n```chart\n<svg><g data-zt='K/1|a'><text>图</text></g></svg>\n<div data-title='data-zt=\"K/1|b\"'>[[K/1|a]]</div>\n```\n\n```html\n<div data-zt=\"K/1|b\">[[K/1|b]]</div>\n```\n"
+        });
+        let mut renamed = old.clone();
+        renamed["body"] = json!(old["body"].as_str().unwrap().replace("K/1|a", "K/1|b"));
+        let back = BTreeMap::from([("K/1|b".into(), "K/1|a".into())]);
+        assert_eq!(fingerprint_before_renames(&renamed, &back), crate::calls::authored_fingerprint(&old));
+    }
+
+    #[test]
+    fn inverse_chart_rewrite_skips_commented_attributes() {
+        let before = concat!(
+            "```chart\n",
+            "<!-- <g data-zt='K/2'>hidden</g>\n",
+            "<g data-zt=\"K/2\">hidden</g> -->\n",
+            "<g data-zt='K/2'>[[K/2]]</g>\n",
+            "```\n",
+        );
+        let expected = before.replace("</g> -->\n<g data-zt='K/2'>[[K/2]]", "</g> -->\n<g data-zt='K/1'>[[K/1]]");
+        let back = BTreeMap::from([("K/2".into(), "K/1".into())]);
+        assert_eq!(restore_chart_targets(before, &back), expected);
+    }
 
     #[test]
     fn an_unmet_proof_is_registered_as_an_obligation_and_a_silent_empty_one_is_refused() {
@@ -20743,6 +23006,18 @@ mod tests {
         assert!(!frozen_prefix_holds("B/8\n", &sha), "a shortened manifest is not an extension");
     }
 
+    #[test]
+    fn the_frozen_prefix_hash_handles_sha256_padding_and_crlf_boundaries() {
+        for len in [55, 56, 63, 64, 65, 119, 120, 127, 128, 129] {
+            let prefix = format!("K/1\r\n{}", "x".repeat(len - 5));
+            let live = format!("{prefix}\r\nK/2\r\n");
+            for frozen in [&live[..len], &live[..len + 2]] {
+                let sha256 = canon::sha256_hex(frozen.as_bytes());
+                assert_eq!(frozen_prefix_len(live.as_bytes(), &sha256), Some(frozen.len()));
+            }
+        }
+    }
+
     // becker2025division-appendix (2026-11-10): a model build merged `24|a|18` into `24|a|b`; `ledger relocate` recorded
     // the move and rewrote owned-g24.txt, and link-start then refused the manifest's hash. With the recorded moves
     // mapped back, the manifest is the frozen one.
@@ -20762,17 +23037,6 @@ mod tests {
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["moved"]["B/24|a|18"], json!("B/24|a|b"));
         assert!(moves_file("D:\\s", &std::collections::BTreeMap::new()).is_none());
-    }
-
-    #[test]
-    fn an_owned_manifest_rewritten_by_a_recorded_move_maps_back_to_its_frozen_form() {
-        let frozen = "B/24\nB/24|a|17\nB/24|a|18\n";
-        let sha = canon::sha256_hex(frozen.as_bytes());
-        let moves: std::collections::BTreeMap<String, String> = [("B/24|a|b".to_string(), "B/24|a|18".to_string())].into();
-        let rewritten = "B/24\nB/24|a|17\nB/24|a|b\n";
-        assert!(!frozen_prefix_holds(rewritten, &sha));
-        assert!(frozen_prefix_holds(&unrelocated(rewritten, &moves), &sha));
-        assert!(frozen_prefix_holds(&unrelocated(frozen, &moves), &sha), "an untouched manifest stays itself");
     }
 
     // #92: a claim that starts a provider run asks for that run's cap, and the base lease never
@@ -21132,7 +23396,7 @@ mod tests {
     #[test]
     fn a_paragraph_target_keeps_the_whole_address() {
         assert_eq!(
-            paragraph_targets("依赖 [[b/2|a|a|17]] 的均衡条件，对应 [[b/3]] 与 [[ b/3|c ]]。").unwrap(),
+            paragraph_targets("依赖 [[b/2|a|a|17]] 的均衡条件，对应 [[b/3]] 与 [[ b/3|c ]]。"),
             vec!["b/2|a|a|17".to_string(), "b/3".to_string(), "b/3|c".to_string()]
         );
     }
@@ -21418,8 +23682,8 @@ mod tests {
     fn ledger_with_content(state: &str, fault: Option<&str>) -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        create_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
         for (key, value) in [
             ("target", json!({"enabled":[],"excluded":[]})),
             ("preparation", json!({"variant":"econ"})),
@@ -21475,7 +23739,7 @@ mod tests {
     fn adopted_staging_ledger() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        create_schema(&conn).unwrap();
         for (key, value) in [("target", json!({"enabled":[],"excluded":[]})), ("invocation", json!(1)), ("barrier/audit", json!({"sealed":true})), ("barrier/bridge", json!({"sealed":true}))] {
             conn.execute("INSERT INTO meta(key,value) VALUES(?1,?2)", params![key, canon::canonical_json(&value)]).unwrap();
         }
@@ -21700,8 +23964,8 @@ mod term_card_ledger_tests {
     fn ledger() -> (TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        create_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
         for (key, value) in [
             ("run_id", json!("run")),
             ("invocation", json!(1)),
@@ -22096,10 +24360,10 @@ mod term_card_ledger_tests {
         });
         let hash = canon::hash_value(&contract);
         let conn = connect(&out.join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        create_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
         for (key, value) in [
-            ("schema_version", json!(1)),
+            ("schema_version", json!(2)),
             ("run_id", json!("run")),
             ("invocation", json!(1)),
             ("preparation", contract.clone()),
@@ -22147,8 +24411,8 @@ mod term_link_ledger_tests {
     fn ledger() -> (TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        create_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
         for (key, value) in [
             ("run_id", json!("run")),
             ("invocation", json!(1)),
@@ -22547,10 +24811,10 @@ mod term_link_ledger_tests {
         let legacy_target = target(&legacy_contract).unwrap();
         assert!(legacy_target["enabled"].as_array().unwrap().contains(&json!("link-check")));
         let conn = connect(&legacy_out.join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        create_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
         for (key, value) in [
-            ("schema_version", json!(1)),
+            ("schema_version", json!(2)),
             ("run_id", json!("legacy-run")),
             ("invocation", json!(1)),
             ("resume_count", json!(0)),
@@ -22629,10 +24893,10 @@ mod term_completion_tests {
         });
         let hash = canon::hash_value(&contract);
         let conn = connect(&out.join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        create_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
         for (key, value) in [
-            ("schema_version", json!(1)),
+            ("schema_version", json!(2)),
             ("run_id", json!("run")),
             ("invocation", json!(1)),
             ("preparation", contract.clone()),
@@ -23133,17 +25397,14 @@ mod fail_class_tests {
     // still required it, so every fault was refused and a relay made up `-Class x`.
     #[test]
     fn a_fault_without_its_class_passes_the_argument_check() {
-        let dir = std::env::temp_dir().join(format!("zt-ledger-fail-class-{}", std::process::id()));
+        let staging = tempfile::tempdir().unwrap();
+        let dir = staging.path().join("missing");
         let argv: Vec<String> = ["fail", "-Out", dir.to_str().unwrap(), "-Unit", "terms/book@1", "-Token", "1", "-Fault", r#"{"schema_version":1,"unit":"terms/book@1","input_hash":"x","cause":"boom"}"#]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let said = match super::cli(&argv) {
-            Ok(code) => format!("exit {code}"),
-            Err(e) => format!("{e:#}"),
-        };
-        // An argument fault exits 2 before the ledger reads anything; a missing run folder fails later.
-        assert_ne!(said, "exit 2", "the argument check refused a fault without -Class");
+        let error = super::cli(&argv).expect_err("the missing staging should fail local validation");
+        assert!(error.to_string().contains("prepared output directory does not exist"), "{error:#}");
     }
 }
 
@@ -23170,12 +25431,12 @@ mod lean_status_tests {
     pub(super) fn ledger() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
+        create_schema(&conn).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
         let preparation = json!({"variant":"econ","groups":[{"n":1,"title":"one"}]});
         let hash = canon::hash_value(&preparation);
         for (key, value) in [
-            ("schema_version", json!(1)),
+            ("schema_version", json!(2)),
             ("run_id", json!("r1")),
             ("invocation", json!(2)),
             ("resume_count", json!(1)),
@@ -23233,6 +25494,27 @@ mod lean_status_tests {
         let mut expected = full["counts"].clone();
         expected.as_object_mut().unwrap().remove("invocations");
         assert_eq!(status_counts(dir.path()).unwrap()["counts"], expected);
+    }
+
+    #[test]
+    fn claim_counts_match_full_status_including_result_dispositions() {
+        let dir = ledger();
+        let conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
+        let result = json!({
+            "disposition":"no_work",
+            "outcomes":[{"outcome":"refused","disposition":"refused"}, "skipped"],
+            "notes":[{"disposition":"refused"}],
+            "coverage":{"outcome":"refused"}
+        });
+        conn.execute(
+            "UPDATE units SET result_json=?1 WHERE id='digest/g001@1'",
+            [result.to_string()],
+        ).unwrap();
+        for layer in ["", "digest", "terms", "links", "absent"] {
+            let dispositions = claim_dispositions(&conn, layer).unwrap();
+            let counts = claim_counts(&conn, layer, &dispositions, invocation_counts(&conn).unwrap()).unwrap();
+            assert_eq!(counts, status(dir.path(), layer, None).unwrap()["counts"]);
+        }
     }
 
     #[test]
@@ -23420,10 +25702,10 @@ mod p1_p2_acceleration_tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("ledger.sqlite3");
         let mut conn = connect(&db, true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        create_schema(&conn).unwrap();
         {
             let tx = conn.transaction().unwrap();
-            put_meta(&tx, "schema_version", &json!(1)).unwrap();
+            put_meta(&tx, "schema_version", &json!(2)).unwrap();
             put_meta(&tx, "invocation", &json!(1)).unwrap();
             put_meta(&tx, "target", &json!({"enabled": ["digest", "models"], "excluded": []})).unwrap();
             put_meta(&tx, "barrier/digest", &json!({"sealed": true})).unwrap();
@@ -23470,10 +25752,10 @@ mod p1_p2_acceleration_tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("ledger.sqlite3");
         let mut conn = connect(&db, true).unwrap();
-        conn.execute_batch(SCHEMA).unwrap();
+        create_schema(&conn).unwrap();
         {
             let tx = conn.transaction().unwrap();
-            put_meta(&tx, "schema_version", &json!(1)).unwrap();
+            put_meta(&tx, "schema_version", &json!(2)).unwrap();
             put_meta(&tx, "invocation", &json!(1)).unwrap();
             register(&tx, "math-skeleton", "book", 1, &json!({}), None, false).unwrap();
             tx.execute("UPDATE units SET state='done' WHERE id='math-skeleton/book@1'", []).unwrap();

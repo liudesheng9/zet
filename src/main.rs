@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use rusqlite::Connection;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -11,6 +11,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod archive;
 mod artifact;
 mod autostart;
 mod batch;
@@ -48,6 +49,7 @@ mod tree_lock;
 mod tree_ops;
 mod workspace;
 
+pub(crate) use archive::*;
 pub(crate) use card::{
     ParsedCard, compose_card_text, parse_card_text, parse_literature_edit_text, regular_template,
     topic_template,
@@ -92,7 +94,7 @@ fn run() -> Result<()> {
     match args.as_slice() {
         [] => {
             let root = require_service_up()?;
-            session::run_session(root)
+            session::run_session(root, require_ready_service)
         }
         [cmd] if cmd == "version" => {
             println!("zt {VERSION}");
@@ -121,7 +123,7 @@ fn run() -> Result<()> {
         [cmd, rest @ ..] if cmd == "gui" => gui::run(rest),
         [cmd, rest @ ..] if cmd == "autostart" => autostart::run(rest),
         [cmd] if cmd == "__boot" => cmd_boot(),
-        [cmd, root] if cmd == "__daemon" => cmd_daemon(PathBuf::from(root)),
+        [cmd, root, run_id] if cmd == "__daemon" => cmd_daemon(PathBuf::from(root), run_id),
         [cmd, sub] if cmd == "config" && sub == "show" => cmd_config_show(),
         [cmd, sub] if cmd == "config" && sub == "policy" => cmd_config_policy(),
         [cmd, sub, key, value] if cmd == "config" && sub == "set" && key == "archive_root" => {
@@ -492,16 +494,19 @@ fn require_service_up() -> Result<PathBuf> {
     if !is_service_up(&root) {
         bail!("service is not up");
     }
-    ensure_markdown_cards(&root)?;
     Ok(root)
 }
 
-fn db_path(root: &Path) -> PathBuf {
-    root.join("zt.sqlite3")
-}
-
-fn log_path(root: &Path) -> PathBuf {
-    root.join("zt.log")
+/// Recheck service readiness during Session admission with lifecycle and registration held.
+fn require_ready_service(root: &Path) -> Result<()> {
+    let state = DaemonState::read(root)?;
+    if !matches!(
+        service_view(root, state, lifetime_held(root)?),
+        ServiceView::Ready(_)
+    ) {
+        bail!("service is not up");
+    }
+    Ok(())
 }
 
 fn service_path(root: &Path) -> PathBuf {
@@ -516,194 +521,270 @@ fn sessions_lock_path(root: &Path) -> PathBuf {
     root.join("zt.sessions.lock")
 }
 
-fn edit_lock_path(root: &Path) -> PathBuf {
-    root.join("zt.edit.lock")
-}
-
-fn edit_guard_path(root: &Path) -> PathBuf {
-    root.join("zt.edit.guard")
-}
-
-fn log_event(root: &Path, event: &str) -> Result<()> {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path(root))
-        .with_context(|| format!("failed to open {}", log_path(root).display()))?;
-    writeln!(file, "{seconds} {event}")?;
-    Ok(())
-}
-
 fn daemon_lock_path(root: &Path) -> PathBuf {
     root.join("zt.daemon.lock")
 }
 
-/// Whether the service is up: its record names a daemon that still holds the daemon lock. A
-/// daemon that ended without `zt down` (the machine lost power, or the daemon was killed) left
-/// its record behind; the check clears it and starts the service again, so the service only
-/// stays down after `zt down` or when the machine ends the session.
-fn is_service_up(root: &Path) -> bool {
-    if !service_path(root).exists() {
-        return restart_in_progress(root) && wait_for_service(root);
-    }
-    if daemon_alive(root) != Some(false) {
-        return true;
-    }
-    // The first process to find the dead daemon restarts the service; the others wait for it.
-    let Some(_marker) = RestartMarker::claim(root) else {
-        return wait_for_service(root);
-    };
-    // Another process may have restarted the service before this one claimed the restart.
-    if !service_path(root).exists() {
-        return false;
-    }
-    if daemon_alive(root) != Some(false) {
-        return true;
-    }
-    match clear_stale_service(root) {
-        Some(pid) => restart_service(root, &pid),
-        None => wait_for_service(root),
-    }
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+const SERVICE_POLL: Duration = Duration::from_millis(20);
+const STOP_SESSION_RETRY: Duration = Duration::from_millis(25);
+const STOP_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn service_state_path(root: &Path) -> PathBuf {
+    root.join("zt.service")
 }
 
-fn restart_marker_path(root: &Path) -> PathBuf {
-    root.join("zt.restart")
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonGui {
+    Url(String),
+    Error(String),
 }
 
-/// A restart that started this long ago was abandoned (its process died): ignore its marker.
-const RESTART_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Whether a process is starting the service again after its daemon ended without `zt down`.
-fn restart_in_progress(root: &Path) -> bool {
-    fs::metadata(restart_marker_path(root))
-        .and_then(|meta| meta.modified())
-        .is_ok_and(|made| made.elapsed().unwrap_or_default() < RESTART_TIMEOUT)
-}
-
-/// The claim on a restart: made atomically, so one process restarts the service, and removed
-/// when the restart is over, however it went.
-struct RestartMarker(PathBuf);
-
-impl RestartMarker {
-    fn claim(root: &Path) -> Option<Self> {
-        let path = restart_marker_path(root);
-        if fs::metadata(&path).is_ok() && !restart_in_progress(root) {
-            let _ = fs::remove_file(&path);
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .ok()?;
-        Some(Self(path))
-    }
-}
-
-impl Drop for RestartMarker {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// Whether the service is up, clearing a record left by a daemon that ended without `zt down`
-/// but not starting the service again: for `zt up`, `zt down` and `zt config set`.
-fn is_service_recorded_up(root: &Path) -> bool {
-    if !service_path(root).exists() {
-        return false;
-    }
-    if daemon_alive(root) != Some(false) {
-        return true;
-    }
-    clear_stale_service(root);
-    false
-}
-
-/// Starts the service again after daemon `pid` ended without `zt down`, and logs the outcome.
-fn restart_service(root: &Path, pid: &str) -> bool {
-    match start_service_at(root) {
-        Ok(_) => {
-            log_event(
-                root,
-                &format!("service restarted: daemon {pid} ended without `zt down`"),
-            )
-            .ok();
-            true
-        }
-        Err(error) => {
-            log_event(root, &format!("service did not restart: {error:#}")).ok();
-            false
+impl DaemonGui {
+    fn line(&self) -> String {
+        match self {
+            Self::Url(url) => format!("gui: {url}"),
+            Self::Error(error) => format!("gui: degraded ({})", error.replace(['\r', '\n'], " ")),
         }
     }
 }
 
-/// Waits for the restart another process is making, until its daemon is up or it is over.
-fn wait_for_service(root: &Path) -> bool {
-    let deadline = Instant::now() + RESTART_TIMEOUT;
-    loop {
-        let recorded = service_path(root).exists();
-        if recorded && daemon_alive(root) != Some(false) {
-            return true;
+#[derive(Debug, PartialEq, Eq)]
+enum DaemonState {
+    Starting {
+        run_id: String,
+        pid: u32,
+        requested: u64,
+    },
+    Ready {
+        run_id: String,
+        pid: u32,
+        gui: DaemonGui,
+    },
+    Stopping {
+        run_id: String,
+    },
+    Failed {
+        run_id: String,
+        error: String,
+    },
+}
+
+impl DaemonState {
+    fn run_id(&self) -> &str {
+        match self {
+            Self::Starting { run_id, .. }
+            | Self::Ready { run_id, .. }
+            | Self::Stopping { run_id }
+            | Self::Failed { run_id, .. } => run_id,
         }
-        if !restart_in_progress(root) || Instant::now() >= deadline {
-            return recorded && daemon_alive(root) != Some(false);
-        }
-        thread::sleep(Duration::from_millis(50));
+    }
+
+    fn read(root: &Path) -> Result<Option<Self>> {
+        let path = service_state_path(root);
+        let body = match fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        let record: serde_json::Value = serde_json::from_str(&body)
+            .with_context(|| format!("parse {}", path.display()))?;
+        Self::decode(&record)
+            .map(Some)
+            .with_context(|| format!("invalid service state in {}", path.display()))
+    }
+
+    fn decode(record: &serde_json::Value) -> Option<Self> {
+        let run_id = record["run_id"].as_str()?.to_owned();
+        let pid = || u32::try_from(record["pid"].as_u64()?).ok();
+        Some(match record["state"].as_str()? {
+            "starting" => Self::Starting {
+                run_id,
+                pid: pid()?,
+                requested: record["requested"].as_u64()?,
+            },
+            "ready" => Self::Ready {
+                run_id,
+                pid: pid()?,
+                gui: if let Some(url) = record["gui"]["url"].as_str() {
+                    DaemonGui::Url(url.to_owned())
+                } else {
+                    DaemonGui::Error(record["gui"]["error"].as_str()?.to_owned())
+                },
+            },
+            "stopping" => Self::Stopping { run_id },
+            "failed" => Self::Failed {
+                run_id,
+                error: record["error"].as_str()?.to_owned(),
+            },
+            _ => return None,
+        })
+    }
+
+    fn write(&self, root: &Path) -> Result<()> {
+        use serde_json::json;
+        let run_id = self.run_id();
+        let record = match self {
+            Self::Starting { pid, requested, .. } => {
+                json!({"state": "starting", "run_id": run_id, "pid": pid, "requested": requested})
+            }
+            Self::Ready { pid, gui, .. } => {
+                let gui = match gui {
+                    DaemonGui::Url(url) => json!({"url": url}),
+                    DaemonGui::Error(error) => json!({"error": error}),
+                };
+                json!({"state": "ready", "run_id": run_id, "pid": pid, "gui": gui})
+            }
+            Self::Stopping { .. } => json!({"state": "stopping", "run_id": run_id}),
+            Self::Failed { error, .. } => json!({"state": "failed", "run_id": run_id, "error": error}),
+        };
+        let path = service_state_path(root);
+        let temporary = root.join("zt.service.tmp");
+        fs::write(&temporary, record.to_string())
+            .and_then(|()| fs::rename(&temporary, &path))
+            .with_context(|| format!("publish {}", path.display()))
     }
 }
 
-/// Whether a daemon holds the daemon lock; `None` when no daemon has made one (a daemon from
-/// zt 0.7 or earlier) or the lock cannot be tested.
-fn daemon_alive(root: &Path) -> Option<bool> {
-    let file = fs::OpenOptions::new()
+fn open_service_lock(path: &Path) -> Result<fs::File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
-        .open(daemon_lock_path(root))
-        .ok()?;
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// Serialize state transitions and lifetime-lock probes. When both guards are needed,
+/// take lifecycle before Session registration.
+fn lock_lifecycle(root: &Path) -> Result<fs::File> {
+    let path = root.join("zt.daemon.lifecycle.lock");
+    let file = open_service_lock(&path)?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+/// Called with lifecycle held so a probe cannot look like an elected daemon to another caller.
+fn lifetime_held(root: &Path) -> Result<Option<bool>> {
+    let path = daemon_lock_path(root);
+    let file = match fs::OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+    };
     match file.try_lock() {
-        Ok(()) => {
-            let _ = file.unlock();
-            Some(false)
+        Ok(()) => Ok(Some(false)),
+        Err(fs::TryLockError::WouldBlock) => Ok(Some(true)),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock {}", path.display()))
         }
-        Err(fs::TryLockError::WouldBlock) => Some(true),
-        Err(fs::TryLockError::Error(_)) => None,
     }
 }
 
-/// Clears the record of a daemon that ended without `zt down`; returns its pid when this
-/// process removed the record, so only one of several processes that find it acts on it.
-fn clear_stale_service(root: &Path) -> Option<String> {
-    let pid = fs::read_to_string(service_path(root)).ok()?;
-    let pid = pid.trim().to_string();
+fn recorded_pid(root: &Path) -> Option<u32> {
+    fs::read_to_string(service_path(root)).ok()?.trim().parse().ok()
+}
+
+struct ReadyService {
+    pid: u32,
+    gui: Option<DaemonGui>,
+}
+
+impl ReadyService {
+    fn start_line(&self, started: bool) -> String {
+        let action = if started {
+            "started"
+        } else {
+            "already running"
+        };
+        format!("service {action} pid: {}", self.pid)
+    }
+}
+
+enum ServiceView {
+    Down,
+    Starting(String),
+    Ready(ReadyService),
+    Stale(u32),
+}
+
+fn service_view(root: &Path, state: Option<DaemonState>, held: Option<bool>) -> ServiceView {
+    match state {
+        Some(DaemonState::Starting { run_id, requested, .. })
+            if held == Some(true)
+                || unix_seconds().saturating_sub(requested) < START_TIMEOUT.as_secs() =>
+        {
+            ServiceView::Starting(run_id)
+        }
+        Some(DaemonState::Ready { pid, gui, .. }) if recorded_pid(root) == Some(pid) => {
+            if held == Some(true) {
+                ServiceView::Ready(ReadyService {
+                    pid,
+                    gui: Some(gui),
+                })
+            } else {
+                ServiceView::Stale(pid)
+            }
+        }
+        // Older daemons wrote only zt.pid and zt.gui. Versions before 0.8 had no lifetime lock.
+        None => match recorded_pid(root) {
+            Some(pid) if held.unwrap_or_else(|| session::process_exists(pid)) => {
+                let gui = gui::recorded_url(root).map(DaemonGui::Url);
+                ServiceView::Ready(ReadyService { pid, gui })
+            }
+            Some(pid) => ServiceView::Stale(pid),
+            None => ServiceView::Down,
+        },
+        _ => ServiceView::Down,
+    }
+}
+
+fn is_service_up(root: &Path) -> bool {
+    running_service(root).is_some()
+}
+
+fn running_service(root: &Path) -> Option<ReadyService> {
+    match start_service_at(root, false) {
+        Ok(service) => service.map(|(ready, _)| ready),
+        Err(error) => {
+            log_event(root, &format!("service did not restart: {error:#}")).ok();
+            None
+        }
+    }
+}
+
+fn is_service_recorded_up(root: &Path) -> Result<bool> {
+    if !root.is_dir() {
+        return Ok(false);
+    }
+    let _lifecycle = lock_lifecycle(root)?;
+    let held = lifetime_held(root)?;
+    Ok(held == Some(true)
+        || matches!(
+            service_view(root, DaemonState::read(root)?, held),
+            ServiceView::Starting(_) | ServiceView::Ready(_)
+        ))
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+fn clear_stale_service(root: &Path, pid: u32) -> Result<()> {
+    remove_if_present(&service_path(root))?;
     gui::clear_record(root);
-    fs::remove_file(service_path(root)).ok()?;
     log_event(
         root,
         &format!("service record of daemon {pid} cleared: the daemon ended without `zt down`"),
     )
     .ok();
-    Some(pid)
-}
-
-/// A record from a daemon of zt 0.7 or earlier, which holds no daemon lock, is stale when no
-/// process has its pid.
-fn clear_stale_legacy_service(root: &Path) {
-    if daemon_alive(root).is_some() {
-        return;
-    }
-    let Ok(pid) = fs::read_to_string(service_path(root)) else {
-        return;
-    };
-    if pid
-        .trim()
-        .parse::<u32>()
-        .is_ok_and(|pid| !session::process_exists(pid))
-    {
-        clear_stale_service(root);
-    }
+    Ok(())
 }
 
 fn cmd_config_show() -> Result<()> {
@@ -826,16 +907,16 @@ fn cmd_config_set_topic_similarity(value: &str) -> Result<()> {
 }
 
 fn cmd_config_set_archive_root(value: &str) -> Result<()> {
-    let new_root = PathBuf::from(value);
+    let new_root = autostart::absolute_path(Path::new(value))?;
     if let Ok(current_root) = require_archive_root()
-        && is_service_recorded_up(&current_root)
+        && is_service_recorded_up(&current_root)?
     {
         bail!("cannot change archive_root while service is up");
     }
     let mut config = Config::load()?;
-    config.archive_root = Some(new_root);
+    config.archive_root = Some(new_root.clone());
     config.save()?;
-    println!("archive_root={value}");
+    println!("archive_root={}", new_root.display());
     Ok(())
 }
 
@@ -851,17 +932,14 @@ fn cmd_config_set_feature(key: &str, value: &str) -> Result<()> {
 }
 
 fn cmd_up() -> Result<()> {
-    println!("{}", start_service()?);
-    print_gui_line()?;
-    Ok(())
-}
-
-/// Where the service's GUI listens, or why it has none.
-fn print_gui_line() -> Result<()> {
-    let root = require_archive_root()?;
-    match gui::recorded_url(&root) {
-        Some(url) => println!("gui: {url}"),
-        None => println!("gui: not running (see {})", log_path(&root).display()),
+    let (ready, started) = start_service()?;
+    println!("{}", ready.start_line(started));
+    match ready.gui {
+        Some(gui) => println!("{}", gui.line()),
+        None => {
+            let root = require_archive_root()?;
+            println!("gui: not running (see {})", log_path(&root).display());
+        }
     }
     Ok(())
 }
@@ -869,7 +947,7 @@ fn print_gui_line() -> Result<()> {
 /// What `zt-boot` runs at sign-in: bring the service up and record how it went, since there
 /// is no console to tell.
 fn cmd_boot() -> Result<()> {
-    let outcome = start_service();
+    let outcome = start_service().map(|(ready, started)| ready.start_line(started));
     let line = match &outcome {
         Ok(message) => message.clone(),
         Err(error) => format!("error: {error:#}"),
@@ -883,44 +961,100 @@ fn cmd_boot() -> Result<()> {
     outcome.map(|_| ())
 }
 
-fn start_service() -> Result<String> {
+fn start_service() -> Result<(ReadyService, bool)> {
     let root = require_archive_root()?;
-    // A second daemon would only wait for the daemon lock behind the one being restarted.
-    if restart_in_progress(&root) {
-        wait_for_service(&root);
-    }
-    start_service_at(&root)
+    start_service_at(&root, true)?.context("daemon did not start")
 }
 
-fn start_service_at(root: &Path) -> Result<String> {
-    fs::create_dir_all(root).with_context(|| format!("failed to create {}", root.display()))?;
-    clear_stale_legacy_service(root);
-    if is_service_recorded_up(root) {
-        let pid = fs::read_to_string(service_path(root)).unwrap_or_else(|_| "unknown".to_string());
-        return Ok(format!("service already running pid: {}", pid.trim()));
+/// Admit one run before handing off to its child. A waiting caller follows that exact run,
+/// so a stop can cancel it even if the process has yet to acquire the lifetime lock.
+fn start_service_at(root: &Path, explicit: bool) -> Result<Option<(ReadyService, bool)>> {
+    if explicit {
+        fs::create_dir_all(root).with_context(|| format!("failed to create {}", root.display()))?;
+    } else if !root.is_dir() {
+        return Ok(None);
     }
-    initialize_database(root)?;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path(root))
-        .with_context(|| format!("failed to open {}", log_path(root).display()))?;
-    let child_id = spawn_daemon(root)?;
-    // Generous, for a machine still busy signing in; a daemon that starts promptly ends the
-    // wait at once.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !service_path(root).exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
+    let deadline = Instant::now() + START_TIMEOUT;
+    let (run_id, started, stale) = loop {
+        let lifecycle = lock_lifecycle(root)?;
+        let held = lifetime_held(root)?;
+        let stale = match service_view(root, DaemonState::read(root)?, held) {
+            ServiceView::Ready(ready) => return Ok(Some((ready, false))),
+            ServiceView::Starting(run_id) => break (run_id, false, None),
+            ServiceView::Stale(pid) => Some(pid),
+            ServiceView::Down if !explicit => return Ok(None),
+            ServiceView::Down => None,
+        };
+        if held == Some(true) {
+            drop(lifecycle);
+            if Instant::now() >= deadline {
+                bail!("previous daemon is still stopping");
+            }
+            thread::sleep(SERVICE_POLL);
+            continue;
+        }
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).context("generate daemon run ID")?;
+        let run_id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let root = autostart::absolute_path(root)?;
+        if let Some(pid) = stale {
+            clear_stale_service(&root, pid)?;
+        }
+        let pid = spawn_daemon(&root, &run_id)?;
+        DaemonState::Starting {
+            run_id: run_id.clone(),
+            pid,
+            requested: unix_seconds(),
+        }
+        .write(&root)?;
+        break (run_id, true, stale);
+    };
+    let ready = wait_for_start(root, &run_id)?;
+    if let Some(pid) = stale {
+        log_event(root, &format!("service restarted: daemon {pid} ended without `zt down`")).ok();
     }
-    if !service_path(root).exists() {
-        bail!("daemon did not start");
+    Ok(Some((ready, started)))
+}
+
+fn wait_for_start(root: &Path, expected: &str) -> Result<ReadyService> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut elected = false;
+    loop {
+        {
+            let _lifecycle = lock_lifecycle(root)?;
+            match DaemonState::read(root)? {
+                Some(DaemonState::Ready { run_id, pid, gui })
+                    if run_id == expected && recorded_pid(root) == Some(pid) =>
+                {
+                    if lifetime_held(root)? != Some(true) {
+                        bail!("daemon exited during startup; see {}", log_path(root).display());
+                    }
+                    if panic_probe_enabled() {
+                        fs::write(panic_probe_ack_path(root), run_id.as_bytes())
+                            .context("acknowledge the panic probe's daemon startup")?;
+                    }
+                    return Ok(ReadyService {
+                        pid,
+                        gui: Some(gui),
+                    });
+                }
+                Some(DaemonState::Failed { run_id, error }) if run_id == expected => {
+                    bail!("{error}");
+                }
+                Some(DaemonState::Starting { run_id, .. }) if run_id == expected => {
+                    // The launch deadline covers reaching the election. The elected
+                    // daemon may spend longer migrating a large archive.
+                    if lifetime_held(root)? == Some(true) {
+                        elected = true;
+                    } else if elected || Instant::now() >= deadline {
+                        bail!("daemon did not start; see {}", log_path(root).display());
+                    }
+                }
+                _ => bail!("daemon startup was cancelled"),
+            }
+        }
+        thread::sleep(SERVICE_POLL);
     }
-    let pid = fs::read_to_string(service_path(root)).unwrap_or_else(|_| {
-        child_id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| "unknown".to_string())
-    });
-    Ok(format!("service started pid: {}", pid.trim()))
 }
 
 #[cfg(windows)]
@@ -1022,7 +1156,7 @@ fn start_independent_service_command(program: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn spawn_daemon(root: &Path) -> Result<Option<u32>> {
+fn spawn_daemon(root: &Path, run_id: &str) -> Result<u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -1045,7 +1179,8 @@ fn spawn_daemon(root: &Path) -> Result<Option<u32>> {
     let mut args: Vec<u16> = "zt __daemon \"".encode_utf16().collect();
     args.extend(path);
     args.extend(std::iter::repeat_n(b'\\' as u16, trailing));
-    args.extend([b'"' as u16, 0]);
+    args.extend([b'"' as u16, b' ' as u16]);
+    args.extend(run_id.encode_utf16().chain(Some(0)));
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -1078,7 +1213,7 @@ fn spawn_daemon(root: &Path) -> Result<Option<u32>> {
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
     }
-    Ok(Some(process.dwProcessId))
+    Ok(process.dwProcessId)
 }
 
 #[cfg(unix)]
@@ -1113,11 +1248,12 @@ fn start_independent_service_command(program: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn spawn_daemon(root: &Path) -> Result<Option<u32>> {
+fn spawn_daemon(root: &Path, run_id: &str) -> Result<u32> {
     let mut command = Command::new(env::current_exe()?);
     command
         .arg("__daemon")
         .arg(root)
+        .arg(run_id)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1127,68 +1263,141 @@ fn spawn_daemon(root: &Path) -> Result<Option<u32>> {
         command.process_group(0);
     }
     let child = command.spawn().context("failed to start daemon")?;
-    Ok(Some(child.id()))
+    Ok(child.id())
 }
 
-fn cmd_daemon(root: PathBuf) -> Result<()> {
-    fs::create_dir_all(&root).with_context(|| format!("failed to create {}", root.display()))?;
-    // Held for the daemon's whole life and released by the system however the daemon ends,
-    // so a record whose daemon is gone reads as down. A daemon that is still stopping holds it
-    // a moment longer; wait for it.
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(daemon_lock_path(&root))
-        .with_context(|| format!("failed to open {}", daemon_lock_path(&root).display()))?;
-    lock.lock()
-        .with_context(|| format!("failed to lock {}", daemon_lock_path(&root).display()))?;
-    // R318/R319: this run's record, and what the previous run left. A previous record without
-    // a normal exit record is the abnormal disappearance, reported here with every preserved fact.
-    let run = begin_daemon_run(&root);
-    log_event(&root, &daemon_start_line(&run))?;
-    install_daemon_panic_hook(&root);
-    // The GUI lives as long as the daemon. It is up before the service record, so a service
-    // that reads as up already shows where its GUI listens.
-    let gui = gui::start(&root)
-        .inspect_err(|error| {
-            gui::clear_record(&root);
-            log_event(&root, &format!("gui did not start: {error:#}")).ok();
-        })
-        .ok();
-    let pid = std::process::id().to_string();
-    fs::write(service_path(&root), &pid)
-        .with_context(|| format!("failed to write {}", service_path(&root).display()))?;
-    // Create the file if it is missing, without truncating one a Session wrote meanwhile.
+fn is_starting(root: &Path, run_id: &str, pid: u32) -> Result<bool> {
+    Ok(matches!(
+        DaemonState::read(root)?,
+        Some(DaemonState::Starting { run_id: current, pid: owner, .. })
+            if current == run_id && owner == pid
+    ))
+}
+
+fn elect_daemon(root: &Path, run_id: &str, pid: u32) -> Result<Option<fs::File>> {
+    let _lifecycle = lock_lifecycle(root)?;
+    if !is_starting(root, run_id, pid)? {
+        return Ok(None);
+    }
+    let path = daemon_lock_path(root);
+    let lifetime = open_service_lock(&path)?;
+    match lifetime.try_lock() {
+        Ok(()) => Ok(Some(lifetime)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("lock {}", path.display()))
+        }
+    }
+}
+
+fn publish_ready(root: &Path, run_id: &str, pid: u32, gui: DaemonGui) -> Result<bool> {
+    let _lifecycle = lock_lifecycle(root)?;
+    if !is_starting(root, run_id, pid)? {
+        return Ok(false);
+    }
+    // Opening in append mode preserves the Session list without taking the registration lock.
     fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(sessions_path(&root))
-        .ok();
-    // An isolated test provokes the panic hook here, after `zt up` could see the service record.
-    panic_probe();
+        .open(sessions_path(root))?;
+    fs::write(service_path(root), pid.to_string())
+        .with_context(|| format!("write {}", service_path(root).display()))?;
+    DaemonState::Ready {
+        run_id: run_id.to_owned(),
+        pid,
+        gui,
+    }
+    .write(root)?;
+    Ok(true)
+}
+
+fn record_start_failure(root: &Path, run_id: &str, pid: u32, error: &anyhow::Error) -> Result<()> {
+    let error = format!("{error:#}");
+    {
+        let _lifecycle = lock_lifecycle(root)?;
+        if is_starting(root, run_id, pid)? {
+            remove_if_present(&service_path(root))?;
+            DaemonState::Failed {
+                run_id: run_id.to_owned(),
+                error: error.clone(),
+            }
+            .write(root)?;
+        }
+    }
+    Ok(())
+}
+
+fn daemon_gui_status(
+    root: &Path,
+    started: Result<gui::Running>,
+) -> (Option<gui::Running>, DaemonGui) {
+    match started {
+        Ok(gui) => {
+            let status = gui::recorded_url(root)
+                .map(DaemonGui::Url)
+                .unwrap_or_else(|| DaemonGui::Error("GUI URL could not be read".to_owned()));
+            (Some(gui), status)
+        }
+        Err(error) => {
+            gui::clear_record(root);
+            log_event(root, &format!("gui did not start: {error:#}")).ok();
+            (None, DaemonGui::Error(format!("{error:#}")))
+        }
+    }
+}
+
+fn cmd_daemon(root: PathBuf, run_id: &str) -> Result<()> {
+    let pid = std::process::id();
+    let Some(_lifetime) = elect_daemon(&root, run_id, pid)? else {
+        return Ok(());
+    };
+    if let Err(error) = initialize_database(&root) {
+        record_start_failure(&root, run_id, pid, &error)?;
+        return Err(error);
+    }
+    if !is_starting(&root, run_id, pid)? {
+        return Ok(());
+    }
+    // R318/R319: this run's record, and what the previous run left. A previous record without
+    // a normal exit record is the abnormal disappearance, reported here with every preserved fact.
+    let run = begin_daemon_run(&root);
+    log_event(&root, &daemon_start_line(&run)).ok();
+    install_daemon_panic_hook(&root);
+    STARTED_AT.store(unix_seconds(), std::sync::atomic::Ordering::Relaxed);
+    let (gui, gui_status) = daemon_gui_status(&root, gui::start(&root));
+    let publication = publish_ready(&root, run_id, pid, gui_status);
+    if !matches!(&publication, Ok(true)) {
+        if let Some(gui) = gui {
+            gui.stop();
+        }
+        end_daemon_run(&root, &run, None);
+        if let Err(error) = publication {
+            record_start_failure(&root, run_id, pid, &error)?;
+            return Err(error);
+        }
+        return finish_daemon(&root, run_id);
+    }
+    panic_probe(&root, run_id, pid);
     // R318: one heartbeat a minute while a ledger-aware digest command keeps a fresh
     // active-run marker, so a disappearance during a run leaves a trace in the log.
-    STARTED_AT.store(unix_seconds(), std::sync::atomic::Ordering::Relaxed);
     let heartbeat = start_daemon_heartbeat(root.clone(), run.clone());
     let ended = shutdown::watch(
         {
-            let (root, pid) = (root.clone(), pid.clone());
-            move || owns_service(&root, &pid)
+            let (root, run_id) = (root.clone(), run_id.to_owned());
+            move || owns_service(&root, &run_id, pid)
         },
         {
-            let (root, pid) = (root.clone(), pid.clone());
-            move |end| stop_for_system(&root, &pid, end)
+            let (root, run_id) = (root.clone(), run_id.to_owned());
+            move |end| stop_for_system(&root, &run_id, pid, end)
         },
     );
     if let Some(gui) = gui {
         gui.stop();
     }
     stop_daemon_heartbeat(heartbeat);
+    let finished = finish_daemon(&root, run_id);
     end_daemon_run(&root, &run, ended);
-    drop(lock);
-    Ok(())
+    finished
 }
 
 /// The daemon's record of its own run: written at start, refreshed by each heartbeat, removed by
@@ -1454,901 +1663,111 @@ fn install_daemon_panic_hook(root: &Path) {
     }));
 }
 
-/// An isolated test may provoke the daemon's panic hook; an ordinary host cannot.
-fn panic_probe() {
-    if isolated_test_switch("ZT_DAEMON_TEST_FAULT").as_deref() == Some("panic") {
-        panic!("daemon fault probe");
-    }
+fn panic_probe_enabled() -> bool {
+    env::var_os("ZT_DAEMON_TEST_FAULT").is_some()
+        && isolated_test_switch("ZT_DAEMON_TEST_FAULT").as_deref() == Some("panic")
 }
 
-fn owns_service(root: &Path, pid: &str) -> bool {
-    matches!(fs::read_to_string(service_path(root)), Ok(current) if current.trim() == pid)
+fn panic_probe_ack_path(root: &Path) -> PathBuf {
+    root.join("zt.daemon.test.ready")
 }
 
-/// The machine is ending the user's session: stop the service as `zt down` does, without
-/// waiting for open Sessions, which the system is ending too.
-fn stop_for_system(root: &Path, pid: &str, end: shutdown::SystemEnd) {
-    if owns_service(root, pid) {
-        gui::clear_record(root);
-        let _ = fs::remove_file(service_path(root));
+/// The isolated panic fixture models a daemon dying after its caller observed it live.
+fn panic_probe(root: &Path, run_id: &str, pid: u32) {
+    if !panic_probe_enabled() {
+        return;
     }
-    let _ = log_event(root, &format!("service stopped: {}", end.describe()));
-}
-
-fn initialize_database(root: &Path) -> Result<()> {
-    // R302: an archive that already existed is backed up before this binary first installs the
-    // Tree Lock schema, and a fresh one has nothing to preserve.
-    let archive_existed = db_path(root).exists();
-    let conn = Connection::open(db_path(root))
-        .with_context(|| format!("failed to open {}", db_path(root).display()))?;
-    tree_lock::register_sql_functions(&conn)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    coord::check_generation(&conn)?;
-    let integrity: String = conn
-        .query_row("PRAGMA quick_check", [], |row| row.get(0))
-        .context("failed to run SQLite integrity check")?;
-    if integrity != "ok" {
-        bail!("SQLite database is corrupted: {integrity}");
-    }
-    let cards_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cards')",
-        [],
-        |row| row.get(0),
-    )?;
-    if cards_exists {
-        let mut stmt = conn.prepare("PRAGMA table_info(cards)")?;
-        let columns = stmt
-            .query_map([], |row| row.get::<_, String>(1))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if columns == ["location", "is_topic", "text"] {
-            bail!(
-                "legacy cards schema detected; back up and manually migrate the database before starting this ZT version"
-            );
+    let ack = panic_probe_ack_path(root);
+    let deadline = Instant::now() + START_TIMEOUT;
+    while owns_service(root, run_id, pid) && Instant::now() < deadline {
+        if fs::read_to_string(&ack).is_ok_and(|observed| observed == run_id) {
+            let _ = fs::remove_file(&ack);
+            panic!("daemon fault probe");
         }
-        let before_workspaces = [
-            "row_id",
-            "location",
-            "citation_key",
-            "is_topic",
-            "is_lit",
-            "bibtex",
-            "text",
-        ];
-        let before_card_types = [&before_workspaces[..], &["workspace"]].concat();
-        let before_facets = [&before_card_types[..], &["card_type"]].concat();
-        let before_emphasis = [&before_facets[..], &["model_facet"]].concat();
-        let before_level = [&before_emphasis[..], &["model_emphasis"]].concat();
-        let before_hubs = [&before_level[..], &["model_level"]].concat();
-        let before_math = [&before_hubs[..], &["hub_level"]].concat();
-        let before_terms = [&before_math[..], &["math_form"]].concat();
-        let before_title_meta = [&before_terms[..], &["term_name"]].concat();
-        let mid_title_meta = [&before_title_meta[..], &["card_title"]].concat();
-        let current = [&before_title_meta[..], &["card_title", "is_restatement"]].concat();
-        if columns != before_workspaces
-            && columns != before_card_types
-            && columns != before_facets
-            && columns != before_emphasis
-            && columns != before_level
-            && columns != before_hubs
-            && columns != before_math
-            && columns != before_terms
-            && columns != before_title_meta
-            && columns != mid_title_meta
-            && columns != current
-        {
-            bail!("unsupported cards schema; database was not modified");
-        }
+        thread::sleep(SERVICE_POLL);
     }
-    // Check declared generations before changing the schema or journal mode. A fresh archive
-    // has no metadata table for the Tree Lock generation query yet.
-    let metadata_exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metadata')",
-        [],
-        |r| r.get(0),
-    )?;
-    if metadata_exists {
-        tree_lock::check_generation(&conn)?;
-    }
-    conn.execute_batch(&format!(
-        "
-        {}
-        CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-            ON cards(citation_key COLLATE NOCASE)
-            WHERE citation_key IS NOT NULL;
-        CREATE TABLE IF NOT EXISTS metadata (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        ",
-        cards_table("IF NOT EXISTS cards")
-    ))?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    // R051/R304 (S07-AC05): remember which canonical protection exists now, so the triggers a Card
-    // rebuild below drops with the table are re-created instead of being reported as tampering.
-    let protection = tree_lock::canonical_protection(&conn)?;
-    // R293: a migration here can rebuild `cards`, change row identity or drop the protection
-    // triggers, so an existing promise is compared and its evidence recorded before it runs.
+}
+
+fn owns_service(root: &Path, run_id: &str, pid: u32) -> bool {
+    recorded_pid(root) == Some(pid)
+        && matches!(
+            DaemonState::read(root),
+            Ok(Some(DaemonState::Ready { run_id: current, pid: owner, .. }))
+                if current == run_id && owner == pid
+        )
+}
+
+fn mark_stopping(root: &Path, run_id: String) -> Result<()> {
+    DaemonState::Stopping { run_id }.write(root)?;
+    gui::clear_record(root);
+    remove_if_present(&service_path(root))
+}
+
+fn finish_daemon(root: &Path, run_id: &str) -> Result<()> {
+    let _lifecycle = lock_lifecycle(root)?;
+    if let Some(state @ (DaemonState::Ready { .. } | DaemonState::Stopping { .. })) =
+        DaemonState::read(root)?
+        && state.run_id() == run_id
     {
-        let _lock = acquire_edit_lock(root, "migration integrity check")?;
-        tree_lock::check_before_migration(&conn)?;
+        remove_if_present(&service_state_path(root))?;
     }
-    ensure_workspace_column(&conn, root)?;
-    ensure_card_type_column(&conn, root)?;
-    ensure_model_facet_column(&conn, root)?;
-    ensure_open_model_parts(&conn, root)?;
-    ensure_model_level_column(&conn, root)?;
-    ensure_hub_cards(&conn, root)?;
-    ensure_math_form_column(&conn, root)?;
-    ensure_finding_cards(&conn, root)?;
-    ensure_term_cards(&conn, root)?;
-    ensure_cited_cards(&conn, root)?;
-    ensure_empirical_level(&conn, root)?;
-    drop(conn);
-    ensure_markdown_cards(root)?;
-    // The Tree Lock tables and triggers are installed after every Card-table rebuild, so a
-    // migration never drops the SQL backstop it just installed. The guarded startup comparison
-    // inspects the protection catalog BEFORE repairing it, so an accidentally missing or altered
-    // trigger is recorded and latched rather than silently restored (R290, R296–R298).
-    let conn = open_db(root)?;
-    ensure_title_metadata_columns(&conn, root)?;
-    literature::ensure_type_table(&conn)?;
-    {
-        let _lock = acquire_edit_lock(root, "startup integrity check")?;
-        // R051/R304 (S07-AC05): the rebuilds above dropped the triggers that belong to `cards`.
-        // They are re-created here, after the final rename and before the guarded comparison, so an
-        // authorized rebuild is not recorded as tampering. A trigger already missing before the
-        // rebuild keeps its recorded evidence and is left to the guarded comparison.
-        let restored = tree_lock::restore_rebuilt_protection(&conn, &protection)?;
-        if !restored.is_empty() {
-            log_event(
-                root,
-                &format!(
-                    "tree lock rebuild: protection reinstalled after the Card rebuild: {}",
-                    restored.join(", ")
-                ),
-            )
-            .ok();
-        }
-        // R302 (S07-AC01): one consistent SQLite backup before the first installation. It is taken
-        // before the guarded transaction, so a failed installation still leaves it for rollback.
-        if let Some(backup) = tree_lock::backup_before_install(&conn, root, archive_existed)? {
-            log_event(
-                root,
-                &format!("installing tree lock protection; backup {}", backup.display()),
-            )
-            .ok();
-        }
-        let guard = tree_lock::startup_guard(&conn)?;
-        let integrity = &guard.integrity;
-        if guard.recorded > 0 || !guard.repaired.is_empty() {
-            log_event(
-                root,
-                &format!(
-                    "tree lock startup: {} new fault event(s) recorded; protection reinstalled: {}",
-                    guard.recorded,
-                    if guard.repaired.is_empty() {
-                        "none".to_string()
-                    } else {
-                        guard.repaired.join(", ")
-                    }
-                ),
-            )
-            .ok();
-        }
-        if !integrity.ok() {
-            log_event(root, &format!("tree lock {}", integrity.summary())).ok();
-        }
-    }
-    {
-        // Install fresh coordinate storage after the Lock tables and fence all writer tables.
-        let _lock = acquire_edit_lock(root, "coordinate storage")?;
-        coord::ensure_schema(&conn, root)?;
-    }
-    drop(conn);
     Ok(())
 }
 
-/// `CREATE TABLE <name> (…)` for the current cards schema. A Model facet is a
-/// short label of the model's author; only a Model part has an emphasis, only
-/// a Model Card (no facet) has an elaboration level or a Math form, and only a
-/// Hub Card has a hub level.
-fn cards_table(name: &str) -> String {
-    format!(
-        "CREATE TABLE {name} (
-            row_id INTEGER PRIMARY KEY,
-            location TEXT UNIQUE,
-            citation_key TEXT UNIQUE,
-            is_topic INTEGER NOT NULL CHECK(is_topic IN (0, 1)),
-            is_lit INTEGER NOT NULL CHECK(is_lit IN (0, 1)),
-            bibtex TEXT,
-            text TEXT NOT NULL,
-            workspace TEXT NOT NULL DEFAULT 'human' CHECK(workspace IN ('human', 'agent')),
-            card_type TEXT NOT NULL DEFAULT 'idea' CHECK(card_type IN ('idea', 'event', 'finding', 'model', 'hub', 'term', 'cited')),
-            model_facet TEXT CHECK(model_facet IS NULL OR length(model_facet) BETWEEN 1 AND {}),
-            model_emphasis TEXT CHECK(model_emphasis IS NULL OR model_emphasis IN ('core', 'aside')),
-            model_level TEXT CHECK(model_level IS NULL OR model_level IN ('concept', 'formal', 'empirical')),
-            hub_level TEXT CHECK(hub_level IS NULL OR hub_level IN ('line', 'topic', 'field', 'register')),
-            math_form TEXT CHECK(math_form IS NULL OR math_form IN ({})),
-            term_name TEXT CHECK(term_name IS NULL OR length(term_name) BETWEEN 1 AND {}),
-            card_title TEXT,
-            is_restatement INTEGER CHECK(is_restatement IS NULL OR is_restatement IN (0, 1)),
-            CHECK(
-                (is_lit = 0 AND location IS NOT NULL AND citation_key IS NULL AND bibtex IS NULL)
-                OR
-                (is_lit = 1 AND is_topic = 0 AND location IS NULL AND citation_key IS NOT NULL AND bibtex IS NOT NULL)
-            ),
-            CHECK(model_emphasis IS NULL OR model_facet IS NOT NULL),
-            CHECK(model_level IS NULL OR (card_type = 'model' AND model_facet IS NULL)),
-            CHECK(hub_level IS NULL OR card_type = 'hub'),
-            CHECK(math_form IS NULL OR (card_type = 'model' AND model_facet IS NULL)),
-            CHECK(term_name IS NULL OR card_type = 'term')
-        );",
-        model::Facet::MAX_CHARS,
-        math_form_values(),
-        term::MAX_NAME_CHARS
-    )
-}
-
-/// The Math forms as an SQL list: `'theory', 'definition', …`.
-fn math_form_values() -> String {
-    math::MathForm::ALL
-        .iter()
-        .map(|form| format!("'{}'", form.id()))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Archives written before Model Cards could state a mathematical unit: add the
-/// `math_form` column with no form on any Model Card. A column added by ALTER
-/// TABLE takes only column constraints, so the rule that only a Model Card has
-/// a form is kept by `math::set_form` and `model::set`.
-fn ensure_math_form_column(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'math_form')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        return Ok(());
-    }
-    conn.execute_batch(&format!(
-        "ALTER TABLE cards ADD COLUMN math_form TEXT
-             CHECK(math_form IS NULL OR math_form IN ({}));",
-        math_form_values()
-    ))
-    .context("failed to add Math forms to the archive")?;
-    log_event(root, "added math forms; no model card states a unit yet").ok();
-    Ok(())
-}
-
-/// Archives created before Workspaces existed hold only the human's Cards:
-/// add the `workspace` column with every existing Card in the human workspace.
-fn ensure_workspace_column(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'workspace')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        return Ok(());
-    }
-    conn.execute_batch(
-        "ALTER TABLE cards ADD COLUMN workspace TEXT NOT NULL DEFAULT 'human'
-             CHECK(workspace IN ('human', 'agent'));",
-    )
-    .context("failed to add Workspaces to the archive")?;
-    log_event(
-        root,
-        "added workspaces; existing cards are in the human workspace",
-    )
-    .ok();
-    Ok(())
-}
-
-/// Archives created before Card types existed hold only Idea Cards: add the
-/// `card_type` column with every existing Card an Idea Card.
-fn ensure_card_type_column(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'card_type')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        return Ok(());
-    }
-    conn.execute_batch(
-        "ALTER TABLE cards ADD COLUMN card_type TEXT NOT NULL DEFAULT 'idea'
-             CHECK(card_type IN ('idea', 'event', 'finding', 'model', 'hub'));",
-    )
-    .context("failed to add Card types to the archive")?;
-    log_event(root, "added card types; existing cards are idea cards").ok();
-    Ok(())
-}
-
-/// Archives created before Model parts existed have no facets: add the
-/// `model_facet` column with every existing Model Card a head.
-fn ensure_model_facet_column(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'model_facet')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        return Ok(());
-    }
-    conn.execute_batch("ALTER TABLE cards ADD COLUMN model_facet TEXT;")
-        .context("failed to add Model facets to the archive")?;
-    log_event(
-        root,
-        "added model facets; existing model cards are model heads",
-    )
-    .ok();
-    Ok(())
-}
-
-/// Archives written before a model's author chose its facets allow only the
-/// eight common facets and have no emphasis. SQLite cannot drop a CHECK, so
-/// the cards table is rebuilt in one transaction after a backup copy; every
-/// Card keeps its row id, facet, and text, and no part has an emphasis.
-fn ensure_open_model_parts(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'model_emphasis')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        return Ok(());
-    }
-    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))?;
-    if cards > 0 {
-        let backup = root.join(format!(
-            "zt.sqlite3.pre-open-models-{}.bak",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        ));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
-            .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
-    }
-    let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_open_models ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_open_models RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_open_models")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
-    })
-    .context("failed to let Model parts take any facet")?;
-    log_event(
-        root,
-        "model facets are free labels and model parts may carry an emphasis",
-    )
-    .ok();
-    Ok(())
-}
-
-/// Archives written before models had elaboration levels: add the
-/// `model_level` column with no level on any Model Card. A column added by
-/// ALTER TABLE takes only column constraints, so the rule that only a Model
-/// Card has a level is kept by `model::set_level` and `model::set`.
-fn ensure_model_level_column(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'model_level')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        return Ok(());
-    }
-    conn.execute_batch(
-        "ALTER TABLE cards ADD COLUMN model_level TEXT
-             CHECK(model_level IS NULL OR model_level IN ('concept', 'formal', 'empirical'));",
-    )
-    .context("failed to add elaboration levels to the archive")?;
-    log_event(
-        root,
-        "added model elaboration levels; no model has a level yet",
-    )
-    .ok();
-    Ok(())
-}
-
-/// Archives written before Hub Cards existed allow only the Idea, Event, and
-/// Model types and have no hub level. SQLite cannot change a CHECK, so the
-/// cards table is rebuilt in one transaction after a backup copy; every Card
-/// keeps its row id, type, facet, emphasis, level, and text, and no Card is a
-/// Hub Card.
-fn ensure_hub_cards(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'hub_level')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        return Ok(());
-    }
-    ensure_model_level_column(conn, root)?;
-    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))?;
-    if cards > 0 {
-        let backup = root.join(format!(
-            "zt.sqlite3.pre-hub-cards-{}.bak",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        ));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
-            .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
-    }
-    let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_hubs ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_hubs RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_hubs")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
-    })
-    .context("failed to add Hub Cards to the archive")?;
-    log_event(root, "added hub cards; no card is a hub card yet").ok();
-    Ok(())
-}
-
-/// Archives written before Finding Cards existed allow only the Idea, Event,
-/// Model, and Hub types. No column is added, so the stored table definition
-/// tells whether `finding` is allowed. SQLite cannot change a CHECK, so the
-/// cards table is rebuilt in one transaction after a backup copy; every Card
-/// keeps its row id, type, facet, emphasis, levels, form, and text, and no
-/// Card is a Finding Card.
-fn ensure_finding_cards(conn: &Connection, root: &Path) -> Result<()> {
-    let definition: String = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cards'",
-        [],
-        |row| row.get(0),
-    )?;
-    if definition.contains("'finding'") {
-        return Ok(());
-    }
-    ensure_math_form_column(conn, root)?;
-    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))?;
-    if cards > 0 {
-        let backup = root.join(format!(
-            "zt.sqlite3.pre-finding-cards-{}.bak",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        ));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
-            .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
-    }
-    let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_findings ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_findings RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_findings")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
-    })
-    .context("failed to add Finding Cards to the archive")?;
-    log_event(root, "added finding cards; no card is a finding card yet").ok();
-    Ok(())
-}
-
-/// Allow the Card type `cited` (#217). Only the type CHECK changes, so the cards table is rebuilt
-/// with every column kept, as the Finding Card upgrade did; a non-empty archive is backed up first.
-fn ensure_cited_cards(conn: &Connection, root: &Path) -> Result<()> {
-    let definition: String = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cards'",
-        [],
-        |row| row.get(0),
-    )?;
-    if definition.contains("'cited'") {
-        return Ok(());
-    }
-    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))?;
-    if cards > 0 {
-        let backup = root.join(format!(
-            "zt.sqlite3.pre-cited-cards-{}.bak",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        ));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
-            .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
-    }
-    let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_cited ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_cited RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_cited")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
-    })
-    .context("failed to add Cited Cards to the archive")?;
-    log_event(root, "added cited cards; no card is a cited card yet").ok();
-    Ok(())
-}
-
-/// Archives written before empirical models allow only the levels `concept` and `formal`.
-/// SQLite cannot change a CHECK, so the cards table is rebuilt in one transaction after a
-/// backup copy, as for Cited Cards: every Card keeps its row id, its fields and its text, and no
-/// model is empirical yet (docs/empirical-models-proposal.md §4.1).
-fn ensure_empirical_level(conn: &Connection, root: &Path) -> Result<()> {
-    let definition: String = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cards'",
-        [],
-        |row| row.get(0),
-    )?;
-    if definition.contains("'empirical'") {
-        return Ok(());
-    }
-    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))?;
-    if cards > 0 {
-        let backup = root.join(format!(
-            "zt.sqlite3.pre-empirical-models-{}.bak",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        ));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
-            .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
-    }
-    let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_empirical ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_empirical RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_empirical")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
-    })
-    .context("failed to add empirical models to the archive")?;
-    log_event(root, "added empirical models (level 3); no model is empirical yet").ok();
-    Ok(())
-}
-
-/// One Card row's identity as a migration must preserve it: every stored column except the new
-/// Term name. Comparing these rows before and after a rebuild proves the row ids, addresses, text,
-/// Workspace, type fields and BibTeX stayed exactly as they were (S07-AC04, R0240).
-#[derive(Debug, Eq, PartialEq)]
-struct CardIdentityRow {
-    row_id: i64,
-    location: Option<String>,
-    citation_key: Option<String>,
-    is_topic: i64,
-    is_lit: i64,
-    bibtex: Option<String>,
-    text: String,
-    workspace: String,
-    card_type: String,
-    model_facet: Option<String>,
-    model_emphasis: Option<String>,
-    model_level: Option<String>,
-    hub_level: Option<String>,
-    math_form: Option<String>,
-}
-
-fn card_identity_rows(conn: &Connection) -> Result<Vec<CardIdentityRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace,
-                card_type, model_facet, model_emphasis, model_level, hub_level, math_form
-           FROM cards ORDER BY row_id",
-    )?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(CardIdentityRow {
-                row_id: row.get(0)?,
-                location: row.get(1)?,
-                citation_key: row.get(2)?,
-                is_topic: row.get(3)?,
-                is_lit: row.get(4)?,
-                bibtex: row.get(5)?,
-                text: row.get(6)?,
-                workspace: row.get(7)?,
-                card_type: row.get(8)?,
-                model_facet: row.get(9)?,
-                model_emphasis: row.get(10)?,
-                model_level: row.get(11)?,
-                hub_level: row.get(12)?,
-                math_form: row.get(13)?,
-            })
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-/// Archives written before Term Cards existed allow only the first five types and have no
-/// `term_name`. SQLite cannot change a CHECK, so the cards table is rebuilt in one transaction
-/// after a consistent backup: every Card keeps its row id, identity, Legacy text, Workspace, type
-/// fields and Lock evidence, the new field starts null, and the current indexes are re-created.
-/// When the archive still declares Tree Lock generation 1, the same transaction installs the
-/// term-aware generation-2 protection, so the widened schema and the contract that protects it
-/// change together (S07-AC04/AC07, R0234-R0248).
-fn ensure_term_cards(conn: &Connection, root: &Path) -> Result<()> {
-    let has_column: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'term_name')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_column {
-        // The previous release always lacks the column, so this arm only handles a state a partial
-        // manual change left behind. The protection still moves as one validated transaction.
-        if tree_lock::upgrade_generation(conn)? {
-            log_event(root, "installed term-aware tree lock generation 2").ok();
-        }
-        return Ok(());
-    }
-    // Every earlier column list already exists: `initialize_database` runs `ensure_finding_cards`
-    // (and the steps before it) first, and the column generations above accept only those shapes.
-    // Keeping this rebuild the only transaction from the previous release lets the widened table
-    // and the generation-2 protection commit together.
-    let generation = tree_lock::stored_generation(conn)?;
-    let cards: i64 = conn.query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))?;
-    if cards > 0 {
-        let backup = root.join(format!(
-            "zt.sqlite3.pre-term-cards-{}.bak",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        ));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
-            .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
-    }
-    let before_rows = card_identity_rows(conn)?;
-    let before_locks = tree_lock::check(conn)?;
-    let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form";
-    let migrated = (|| -> Result<()> {
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .context("failed to start the Term Card migration")?;
-        conn.execute_batch(&format!(
-            "{}
-             INSERT INTO cards_terms ({columns}) SELECT {columns} FROM cards;
-             DROP TABLE cards;
-             ALTER TABLE cards_terms RENAME TO cards;
-             CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-                 ON cards(citation_key COLLATE NOCASE)
-                 WHERE citation_key IS NOT NULL;",
-            cards_table("cards_terms")
-        ))
-        .context("failed to rebuild the cards table for Term Cards")?;
-        if generation == Some(tree_lock::Generation::One) {
-            tree_lock::upgrade_generation_tx(conn)?;
-        }
-        // R0240: prove the result before the new writes are enabled. The checks run inside the
-        // transaction, so a failure leaves the archive exactly as it was.
-        if card_identity_rows(conn)? != before_rows {
-            bail!("the Term Card migration changed a stored Card; archive was not modified");
-        }
-        let after_locks = tree_lock::check(conn)?;
-        let faults = |set: &tree_lock::Integrity| {
-            set.faults.iter().map(tree_lock::Fault::value).collect::<Vec<_>>()
-        };
-        if faults(&after_locks) != faults(&before_locks) {
-            bail!("the Term Card migration changed Lock integrity; archive was not modified");
-        }
-        let loaded = load_cards(conn)?;
-        if loaded.len() != before_rows.len() || loaded.iter().any(|card| card.term_name.is_some()) {
-            bail!("the Term Card migration did not read back; archive was not modified");
-        }
-        if generation == Some(tree_lock::Generation::One)
-            && tree_lock::stored_generation(conn)? != Some(tree_lock::Generation::Two)
-        {
-            bail!("the Term Card migration did not install generation 2; archive was not modified");
+/// The system also ends the user's Sessions, so this transition skips the open-Session check.
+fn stop_for_system(root: &Path, run_id: &str, pid: u32, end: shutdown::SystemEnd) {
+    let stopped = (|| -> Result<()> {
+        let _lifecycle = lock_lifecycle(root)?;
+        if owns_service(root, run_id, pid) {
+            mark_stopping(root, run_id.to_owned())?;
         }
         Ok(())
     })();
-    match migrated {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .context("failed to commit the Term Card migration")?,
-        Err(error) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            return Err(error);
-        }
-    }
-    log_event(
-        root,
-        "added Term Cards; no card is a term card yet, and Lock generation 2 protects the new name",
-    )
-    .ok();
-    Ok(())
-}
-
-/// Pre-parsed `(title, is_restatement)` metadata stored beside each Card for fast `export_titles`.
-pub(crate) fn card_title_meta(text: &str) -> Result<(String, i64)> {
-    let parsed = parse_card_text(text)?;
-    let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
-    Ok((parsed.title, restatement))
-}
-
-/// Archives written before `card_title` and `is_restatement` columns existed: acquire the edit
-/// lock and run both `ALTER TABLE` statements plus bounded backfill inside one `BEGIN IMMEDIATE`
-/// transaction so an interrupted run or concurrent write cannot strand or overwrite newer text.
-fn ensure_title_metadata_columns(conn: &Connection, root: &Path) -> Result<()> {
-    let cols_ready = |conn: &Connection| -> Result<(bool, bool)> {
-        let has_title: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'card_title')",
-            [],
-            |row| row.get(0),
-        )?;
-        let has_restatement: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'is_restatement')",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok((has_title, has_restatement))
+    match stopped {
+        Ok(()) => log_event(root, &format!("service stopped: {}", end.describe())).ok(),
+        Err(error) => log_event(root, &format!("system stop failed: {error:#}")).ok(),
     };
-    let (has_title, has_restatement) = cols_ready(conn)?;
-    if has_title && has_restatement {
-        let any_null: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cards WHERE card_title IS NULL OR is_restatement IS NULL)",
-            [],
-            |row| row.get(0),
-        )?;
-        if !any_null {
-            return Ok(());
-        }
-    }
-    let _lock = acquire_edit_lock(root, "title metadata migration")?;
-    conn.execute_batch("BEGIN IMMEDIATE;")?;
-    let res = (|| -> Result<usize> {
-        let (has_title, has_restatement) = cols_ready(conn)?;
-        if !has_title {
-            conn.execute_batch("ALTER TABLE cards ADD COLUMN card_title TEXT;")
-                .context("failed to add card_title column to the archive")?;
-        }
-        if !has_restatement {
-            conn.execute_batch(
-                "ALTER TABLE cards ADD COLUMN is_restatement INTEGER
-                     CHECK(is_restatement IS NULL OR is_restatement IN (0, 1));",
-            )
-            .context("failed to add is_restatement column to the archive")?;
-        }
-        let mut updated = 0usize;
-        let mut cursor: i64 = 0;
-        let mut sel = conn.prepare(
-            "SELECT row_id, text FROM cards
-             WHERE row_id > ?1 AND (card_title IS NULL OR is_restatement IS NULL)
-             ORDER BY row_id LIMIT 1024",
-        )?;
-        let mut upd = conn.prepare(
-            "UPDATE cards SET card_title = ?1, is_restatement = ?2 WHERE row_id = ?3",
-        )?;
-        loop {
-            let chunk: Vec<(i64, String)> = sel
-                .query_map([cursor], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            if chunk.is_empty() {
-                break;
-            }
-            for (row_id, text) in chunk {
-                cursor = row_id;
-                if let Ok((title, restatement)) = card_title_meta(&text) {
-                    upd.execute(params![title, restatement, row_id])?;
-                    updated += 1;
-                }
-            }
-        }
-        Ok(updated)
-    })();
-    match res {
-        Ok(updated) => {
-            conn.execute_batch("COMMIT;")?;
-            if updated > 0 {
-                log_event(root, &format!("backfilled title metadata for {updated} card(s)")).ok();
-            }
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
 }
 
-const CARD_FORMAT: &str = "markdown";
-
-/// Convert an archive written before Cards were Markdown documents. The
-/// original database is first copied next to it as a backup.
-fn ensure_markdown_cards(root: &Path) -> Result<()> {
-    use rusqlite::OptionalExtension;
-    let mut conn = open_db(root)?;
-    ensure_workspace_column(&conn, root)?;
-    ensure_card_type_column(&conn, root)?;
-    ensure_model_facet_column(&conn, root)?;
-    ensure_open_model_parts(&conn, root)?;
-    ensure_hub_cards(&conn, root)?;
-    let format: Option<String> = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = 'card_format'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if format.as_deref() == Some(CARD_FORMAT) {
-        return link_index::ensure(root, &mut conn);
+fn stop_service(root: &Path) -> Result<bool> {
+    if !root.is_dir() {
+        return Ok(false);
     }
-    let cards = load_cards(&conn)?;
-    let converted = cards
-        .iter()
-        .filter_map(|card| Some((card.row_id, card::from_legacy_text(&card.text)?)))
-        .collect::<Vec<_>>();
-    if !converted.is_empty() {
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let backup = root.join(format!("zt.sqlite3.pre-markdown-{seconds}.bak"));
-        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().to_string()])
-            .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
-        log_event(
-            root,
-            &format!(
-                "converting {} cards to Markdown; backup {}",
-                converted.len(),
-                backup.display()
-            ),
-        )
-        .ok();
+    let deadline = Instant::now() + STOP_SESSION_TIMEOUT;
+    loop {
+        let lifecycle = lock_lifecycle(root)?;
+        let state = DaemonState::read(root)?;
+        let starting = matches!(state.as_ref(), Some(DaemonState::Starting { .. }));
+        let run_id = state.as_ref().map(|state| state.run_id().to_owned());
+        let run_id = match service_view(root, state, lifetime_held(root)?) {
+            ServiceView::Starting(run_id) => run_id,
+            ServiceView::Ready(ready) => run_id.unwrap_or_else(|| format!("legacy-{}", ready.pid)),
+            ServiceView::Stale(pid) => {
+                clear_stale_service(root, pid)?;
+                return Ok(false);
+            }
+            // Even a launch that timed out can still have a child waiting to be elected.
+            ServiceView::Down => match run_id.filter(|_| starting) {
+                Some(run_id) => run_id,
+                None => return Ok(false),
+            },
+        };
+        if let Some(sessions) = session::try_hold_registration(root)? {
+            let count = sessions.prune()?.len();
+            if count > 0 {
+                bail!("cannot stop service while {count} session(s) are open");
+            }
+            mark_stopping(root, run_id)?;
+            return Ok(true);
+        }
+        // A whole-archive delete may hold registration while waiting for confirmation.
+        drop(lifecycle);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("cannot stop service: timed out waiting for the Session-registration lock");
+        }
+        thread::sleep(STOP_SESSION_RETRY.min(remaining));
     }
-    let tx = conn.transaction()?;
-    for (row_id, text) in &converted {
-        tx.execute(
-            "UPDATE cards SET text = ?1 WHERE row_id = ?2",
-            params![text, row_id],
-        )?;
-    }
-    regenerate_reverse_links_tx(&tx).context("failed to convert Cards to Markdown")?;
-    tx.execute(
-        "INSERT INTO metadata(key, value) VALUES('card_format', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [CARD_FORMAT],
-    )?;
-    tx.commit()?;
-    link_index::ensure(root, &mut conn)
 }
 
 fn cmd_down() -> Result<()> {
@@ -2359,16 +1778,10 @@ fn cmd_down() -> Result<()> {
             return Ok(());
         }
     };
-    if !is_service_recorded_up(&root) {
+    if !stop_service(&root)? {
         println!("service already stopped");
         return Ok(());
     }
-    let sessions = session::session_count(&root);
-    if sessions > 0 {
-        bail!("cannot stop service while {sessions} session(s) are open");
-    }
-    fs::remove_file(service_path(&root))
-        .with_context(|| format!("failed to remove {}", service_path(&root).display()))?;
     log_event(&root, "service stop requested").ok();
     println!("service stopped");
     Ok(())
@@ -2384,13 +1797,12 @@ fn cmd_status() -> Result<()> {
         }
         return Ok(());
     };
-    let up = is_service_up(&root);
-    println!("state: {}", if up { "up" } else { "down" });
-    if up {
-        let pid = fs::read_to_string(service_path(&root)).unwrap_or_else(|_| "unknown".to_string());
-        println!("pid: {}", pid.trim());
-        if let Some(url) = gui::recorded_url(&root) {
-            println!("gui: {url}");
+    let ready = running_service(&root);
+    println!("state: {}", if ready.is_some() { "up" } else { "down" });
+    if let Some(ready) = ready {
+        println!("pid: {}", ready.pid);
+        if let Some(gui) = ready.gui {
+            println!("{}", gui.line());
         }
     }
     println!("archive_root: {}", root.display());
@@ -2490,7 +1902,7 @@ fn cmd_status_check_locks() -> Result<()> {
     };
     println!("archive_root: {}", root.display());
     let checked = (|| -> Result<(tree_lock::Scope, tree_lock::Integrity, usize, tree_lock::Integrity)> {
-        let conn = open_db(&root)?;
+        let conn = crate::open_existing_db(&root)?;
         let scope = tree_lock::scope(&conn)?;
         let integrity = tree_lock::check(&conn)?;
         if !integrity.needs_recording() {
@@ -2723,537 +2135,6 @@ fn cmd_help() -> Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-struct Counts {
-    total: i64,
-    topics: i64,
-    regular: i64,
-    literature: i64,
-}
-
-fn card_counts(root: &Path) -> Result<Counts> {
-    if !db_path(root).exists() {
-        return Ok(Counts::default());
-    }
-    let conn = open_db(root)?;
-    let total = conn
-        .query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))
-        .unwrap_or(0);
-    let topics = conn
-        .query_row("SELECT COUNT(*) FROM cards WHERE is_topic = 1", [], |row| {
-            row.get(0)
-        })
-        .unwrap_or(0);
-    let literature = conn
-        .query_row("SELECT COUNT(*) FROM cards WHERE is_lit = 1", [], |row| {
-            row.get(0)
-        })
-        .unwrap_or(0);
-    Ok(Counts {
-        total,
-        topics,
-        regular: total - topics - literature,
-        literature,
-    })
-}
-
-fn open_db(root: &Path) -> Result<Connection> {
-    let conn = Connection::open(db_path(root))
-        .with_context(|| format!("failed to open {}", db_path(root).display()))?;
-    tree_lock::register_sql_functions(&conn)?;
-    // The coordinate tables rely on deferred composite foreign keys; enforce them explicitly.
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    Ok(conn)
-}
-
-#[derive(Clone, Debug)]
-struct Card {
-    row_id: i64,
-    address: String,
-    citation_key: Option<String>,
-    is_topic: bool,
-    is_lit: bool,
-    bibtex: Option<String>,
-    text: String,
-    workspace: Workspace,
-    card_type: CardType,
-    /// Set only on a Model part: which facet of its model it presents.
-    facet: Option<model::Facet>,
-    /// Set only on a Model part: how much of a reader's attention it asks for.
-    emphasis: Option<model::Emphasis>,
-    /// Set only on a Model Card: how fully its model is elaborated.
-    level: Option<model::Level>,
-    /// Set only on a Hub Card: how wide its subject is.
-    hub_level: Option<hub::HubLevel>,
-    /// Set only on a Model Card: the mathematical unit it states, if any.
-    form: Option<math::MathForm>,
-    /// Set only on a Term Card: the exact term it defines, or `None` for a candidate Term list.
-    term_name: Option<String>,
-}
-
-impl Card {
-    /// The Card's level as clients see it: a Model Card's elaboration level
-    /// or a Hub Card's hub level.
-    fn level_id(&self) -> Option<&'static str> {
-        self.level
-            .map(model::Level::id)
-            .or(self.hub_level.map(hub::HubLevel::id))
-    }
-}
-
-fn link_lifecycle(conn: &Connection) -> Result<link::LinkLifecycle> {
-    Ok(link_lifecycle_from_cards(&load_cards(conn)?)?.with_aliases(coord::aliases(conn)?))
-}
-
-fn link_lifecycle_from_cards(cards: &[Card]) -> Result<link::LinkLifecycle> {
-    // A Term use to an existing row that is no valid head is a semantic fault, so the lifecycle
-    // carries the same computed head set `term::is_head` answers (S11, #153).
-    let heads = crate::term::head_addresses(
-        cards
-            .iter()
-            .map(|card| (card.address.as_str(), card.card_type, card.term_name.as_deref())),
-    )?;
-    let snapshots = cards
-        .iter()
-        .map(|card| {
-            let parsed = parse_card_text(&card.text)?;
-            Ok(link::CardSnapshot {
-                address: card.address.clone(),
-                title: parsed.title,
-                body: parsed.body,
-                term_head: heads.contains(&card.address),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(link::LinkLifecycle::from_cards(snapshots))
-}
-
-fn validate_card_text(
-    conn: &Connection,
-    _location: &str,
-    text: &str,
-    old_text: Option<&str>,
-) -> Result<ParsedCard> {
-    let parsed = parse_card_text(text)?;
-    let old = old_text.map(parse_card_text).transpose()?;
-    let authored_changed = old
-        .as_ref()
-        .is_none_or(|before| before.title != parsed.title || before.body != parsed.body);
-    if authored_changed && card::body_starts_with_title(&parsed.title, &parsed.body) {
-        bail!("duplicate leading title in Card body; keep the title only in its Card heading");
-    }
-    gate::validate_authored_links(
-        conn,
-        &parsed.body,
-        old.as_ref().map(|card| card.body.as_str()),
-    )?;
-    Ok(parsed)
-}
-fn is_valid_location(location: &str) -> bool {
-    is_valid_topic_location(location) || is_valid_regular_location(location)
-}
-
-fn is_valid_topic_location(location: &str) -> bool {
-    let Some((topic, rest)) = location.split_once('/') else {
-        return false;
-    };
-    rest == "0" && valid_topic_id(topic)
-}
-
-fn is_valid_regular_location(location: &str) -> bool {
-    let Some((tree, rest)) = location.split_once('/') else {
-        return false;
-    };
-    if !valid_tree_id(tree) {
-        return false;
-    }
-    let mut segments = rest.split('|');
-    let Some(first) = segments.next() else {
-        return false;
-    };
-    if !valid_positive_number(first) {
-        return false;
-    }
-    segments.all(|segment| valid_positive_number(segment) || valid_side_label(segment))
-}
-
-fn valid_topic_id(value: &str) -> bool {
-    value == "0" || valid_positive_number(value)
-}
-
-/// A tree id is the Location text before `/`: a Topic number or a Citation key.
-fn valid_tree_id(value: &str) -> bool {
-    valid_topic_id(value) || is_literature_tree_id(value)
-}
-
-fn is_literature_tree_id(value: &str) -> bool {
-    literature::validate_citation_key(value).is_ok()
-}
-
-/// The tree an address belongs to. A Citation key is its own Literature tree id.
-fn tree_id(address: &str) -> &str {
-    // A native Connection-tree Card `~7#4` belongs to tree `~7`; a coordinate `~7/2` names tree `~7`.
-    if address.starts_with('~')
-        && let Some((tree, _)) = address.split_once(['#', '/'])
-    {
-        return tree;
-    }
-    address
-        .split_once('/')
-        .map(|(tree, _)| tree)
-        .unwrap_or(address)
-}
-
-fn tree_root_address(tree: &str) -> String {
-    if valid_topic_id(tree) {
-        format!("{tree}/0")
-    } else {
-        tree.to_string()
-    }
-}
-
-fn is_tree_member(address: &str, tree: &str) -> bool {
-    if tree.starts_with('~') {
-        // A Connection tree's home members: its root `~7` and its native Cards `~7#k`.
-        return address == tree || address.starts_with(&format!("{tree}#"));
-    }
-    address == tree_root_address(tree) || address.starts_with(&format!("{tree}/"))
-}
-
-fn is_tree_root(card: &Card) -> bool {
-    card.is_topic
-        || card.is_lit
-        || coord::Handle::parse(&card.address).is_some_and(|h| h.local.is_none())
-}
-
-fn ensure_side_parent(card: &Card) -> Result<()> {
-    if card.is_topic {
-        bail!("side successors cannot start from a Topic Card");
-    }
-    if card.is_lit {
-        bail!("side successors cannot start from a Literature Card");
-    }
-    Ok(())
-}
-
-fn valid_positive_number(value: &str) -> bool {
-    if value.is_empty() || !value.chars().all(|ch| ch.is_ascii_digit()) {
-        return false;
-    }
-    if value.len() > 1 && value.starts_with('0') {
-        return false;
-    }
-    value != "0"
-}
-
-fn valid_side_label(value: &str) -> bool {
-    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_lowercase())
-}
-
-fn topic_id(location: &str) -> Result<&str> {
-    location
-        .split_once('/')
-        .map(|(topic, _)| topic)
-        .context("invalid location")
-}
-
-fn location_exists(conn: &Connection, location: &str) -> Result<bool> {
-    Ok(stored_location_exists(conn, location)? || coord::secondary_coordinate_at(conn, location)?.is_some())
-}
-
-fn stored_location_exists(conn: &Connection, location: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM cards WHERE location = ?1)",
-        [location],
-        |row| row.get::<_, i64>(0),
-    )? == 1)
-}
-
-fn citation_key_exists(conn: &Connection, citation_key: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM cards WHERE citation_key = ?1)",
-        [citation_key],
-        |row| row.get::<_, i64>(0),
-    )? == 1)
-}
-
-fn target_exists(conn: &Connection, target: &str) -> Result<bool> {
-    if coord::is_handle(target) {
-        return Ok(coord::canonical(conn, target)?.is_some());
-    }
-    if is_valid_location(target) {
-        stored_location_exists(conn, target)
-    } else if literature::validate_citation_key(target).is_ok() {
-        citation_key_exists(conn, target)
-    } else {
-        Ok(false)
-    }
-}
-
-fn card_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
-    Ok(Card {
-        row_id: row.get(0)?,
-        address: row.get(1)?,
-        citation_key: row.get(2)?,
-        is_topic: row.get::<_, i64>(3)? == 1,
-        is_lit: row.get::<_, i64>(4)? == 1,
-        bibtex: row.get(5)?,
-        text: row.get(6)?,
-        workspace: Workspace::from_stored(&row.get::<_, String>(7)?),
-        card_type: CardType::from_stored(&row.get::<_, String>(8)?),
-        facet: model::Facet::from_stored(row.get::<_, Option<String>>(9)?.as_deref()),
-        emphasis: model::Emphasis::from_stored(row.get::<_, Option<String>>(10)?.as_deref()),
-        level: model::Level::from_stored(row.get::<_, Option<String>>(11)?.as_deref()),
-        hub_level: hub::HubLevel::from_stored(row.get::<_, Option<String>>(12)?.as_deref()),
-        form: math::MathForm::from_stored(row.get::<_, Option<String>>(13)?.as_deref()),
-        term_name: row.get::<_, Option<String>>(14)?,
-    })
-}
-
-fn load_card(conn: &Connection, target: &str) -> Result<Card> {
-    let found = conn
-        .query_row(
-            "SELECT row_id, COALESCE(location, citation_key), citation_key,
-                    is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name
-             FROM cards WHERE location = ?1 OR citation_key = ?1",
-            [target],
-            card_from_row,
-        )
-        .optional()?;
-    if let Some(card) = found {
-        return Ok(card);
-    }
-    // A permanent handle whose Card was promoted out of its Connection tree (`~7#4` → `3/6`)
-    // still names that Card; a coordinate never does (it is navigation, not identity).
-    if coord::is_handle(target)
-        && let Some(address) = coord::handle_target(conn, target)?
-        && address != target
-    {
-        return load_card(conn, &address);
-    }
-    if coord::is_coordinate(target) {
-        bail!(
-            "`{target}` is a coordinate (a station of a tree), not a Card address; read it with get_card, or act on the Card at its home address"
-        );
-    }
-    if let Some((canonical, coord_id)) = coord::secondary_coordinate_at(conn, target)? {
-        bail!("{}", coord::secondary_coordinate_link_hint(target, &canonical, &coord_id));
-    }
-    bail!("card `{target}` does not exist")
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many whole-archive Card reads this test thread made, so a test can prove a plan or a
-    /// gate reads none (S2, #230).
-    static CARD_TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn load_cards(conn: &Connection) -> Result<Vec<Card>> {
-    #[cfg(test)]
-    CARD_TEXT_READS.with(|count| count.set(count.get() + 1));
-    let mut stmt = conn.prepare(
-        "SELECT row_id, COALESCE(location, citation_key), citation_key,
-                is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name
-         FROM cards ORDER BY COALESCE(location, citation_key)",
-    )?;
-    let rows = stmt.query_map([], card_from_row)?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
-}
-
-/// Every Card's address (a Location, or a Citation key for a Literature Card), without reading any
-/// text: what the Location planners need (S2, #230).
-fn addresses(conn: &Connection) -> Result<BTreeSet<String>> {
-    // Both columns are UNIQUE, so each half reads its own index and no Card text is touched.
-    let mut stmt = conn.prepare_cached(
-        "SELECT location FROM cards WHERE location IS NOT NULL
-         UNION ALL SELECT citation_key FROM cards WHERE citation_key IS NOT NULL",
-    )?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    rows.collect::<std::result::Result<BTreeSet<_>, _>>()
-        .map_err(Into::into)
-}
-
-fn last_segment(location: &str) -> &str {
-    location
-        .rsplit_once('|')
-        .map(|(_, segment)| segment)
-        .or_else(|| location.rsplit_once('/').map(|(_, segment)| segment))
-        .unwrap_or(location)
-}
-
-fn replace_last_segment(location: &str, replacement: &str) -> String {
-    if let Some((prefix, _)) = location.rsplit_once('|') {
-        format!("{prefix}|{replacement}")
-    } else if let Some((topic, _)) = location.rsplit_once('/') {
-        format!("{topic}/{replacement}")
-    } else {
-        replacement.to_string()
-    }
-}
-
-fn direct_successor(location: &str) -> Result<String> {
-    if is_valid_topic_location(location) {
-        let topic = topic_id(location)?;
-        return Ok(format!("{topic}/1"));
-    }
-    if is_literature_tree_id(location) {
-        return Ok(format!("{location}/1"));
-    }
-    if !is_valid_regular_location(location) {
-        bail!("invalid regular card location `{location}`");
-    }
-    let last = last_segment(location);
-    if valid_positive_number(last) {
-        let next = last.parse::<u64>()? + 1;
-        Ok(replace_last_segment(location, &next.to_string()))
-    } else {
-        Ok(format!("{location}|1"))
-    }
-}
-
-fn parent_location(location: &str) -> Option<String> {
-    if is_valid_topic_location(location) {
-        return None;
-    }
-    if !is_valid_regular_location(location) {
-        return None;
-    }
-    let last = last_segment(location);
-    if valid_side_label(last) {
-        return location
-            .rsplit_once('|')
-            .map(|(prefix, _)| prefix.to_string());
-    }
-    let number = last.parse::<u64>().ok()?;
-    if number > 1 {
-        return Some(replace_last_segment(location, &(number - 1).to_string()));
-    }
-    if let Some((prefix, _)) = location.rsplit_once('|') {
-        Some(prefix.to_string())
-    } else {
-        Some(tree_root_address(tree_id(location)))
-    }
-}
-
-fn immediate_side_label(location: &str, parent: &str) -> Option<String> {
-    let prefix = format!("{parent}|");
-    let rest = location.strip_prefix(&prefix)?;
-    let label = rest.split('|').next()?;
-    valid_side_label(label).then_some(label.to_string())
-}
-
-fn side_label_to_number(label: &str) -> u64 {
-    label
-        .bytes()
-        .fold(0_u64, |acc, byte| acc * 26 + (byte - b'a' + 1) as u64)
-}
-
-fn number_to_side_label(mut value: u64) -> String {
-    let mut chars = Vec::new();
-    while value > 0 {
-        value -= 1;
-        chars.push((b'a' + (value % 26) as u8) as char);
-        value /= 26;
-    }
-    chars.iter().rev().collect()
-}
-
-fn next_side_successor(
-    conn: &Connection,
-    parent: &str,
-    excluding: &BTreeSet<String>,
-) -> Result<String> {
-    let mut max_label = 0;
-    let mut occupied = coord::occupied_paths_in_tree(conn, tree_id(parent))?;
-    if occupied.is_empty() {
-        occupied = addresses(conn)?;
-    }
-    for address in occupied {
-        if excluding.contains(&address) {
-            continue;
-        }
-        if let Some(label) = immediate_side_label(&address, parent) {
-            max_label = max_label.max(side_label_to_number(&label));
-        }
-    }
-    Ok(format!("{parent}|{}", number_to_side_label(max_label + 1)))
-}
-
-fn descendant_locations(conn: &Connection, root: &str) -> Result<BTreeSet<String>> {
-    let locations = addresses(conn)?;
-    if !root.starts_with('~')
-        && let Some(tree) = coord::tree_by_public_key(conn, tree_id(root))?
-    {
-        let shape = coord::load_tree_shape(conn, &tree)?;
-        if let Some(id) = shape.by_coord.get(root) {
-            return Ok(shape.subtree(id).into_iter().filter_map(|id| {
-                let path = &shape.coord[&id];
-                locations.contains(path).then(|| path.clone())
-            }).collect());
-        }
-    }
-    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for location in &locations {
-        if let Some(parent) = parent_location(location)
-            && locations.contains(&parent)
-        {
-            children.entry(parent).or_default().push(location.clone());
-        }
-    }
-    let mut result = BTreeSet::new();
-    let mut queue = VecDeque::from([root.to_string()]);
-    while let Some(location) = queue.pop_front() {
-        if !result.insert(location.clone()) {
-            continue;
-        }
-        if let Some(children) = children.get(&location) {
-            for child in children {
-                queue.push_back(child.clone());
-            }
-        }
-    }
-    Ok(result)
-}
-
-fn next_topic_location(conn: &Connection) -> Result<String> {
-    Ok(format!("{}/0", next_topic_id(conn)?))
-}
-
-/// The Topic number the next new Topic will take. Deleted Topic numbers are
-/// never reused, so this can exceed the largest existing Topic number.
-fn next_topic_id(conn: &Connection) -> Result<u64> {
-    let next = conn
-        .query_row(
-            "SELECT value FROM metadata WHERE key = 'next_topic_id'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            let max_existing: Option<u64> = load_cards(conn)
-                .unwrap_or_default()
-                .iter()
-                .filter(|card| card.is_topic)
-                .filter_map(|card| topic_id(&card.address).ok()?.parse::<u64>().ok())
-                .max();
-            max_existing.map(|value| value + 1).unwrap_or(0)
-        });
-    Ok(next)
-}
-
-fn bump_next_topic_id(conn: &Connection, topic_location: &str) -> Result<()> {
-    let next = topic_id(topic_location)?.parse::<u64>()? + 1;
-    conn.execute(
-        "INSERT INTO metadata(key, value) VALUES('next_topic_id', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [next.to_string()],
-    )?;
-    Ok(())
-}
-
 enum EditOutcome {
     Saved(String),
     Canceled,
@@ -3288,20 +2169,17 @@ fn run_editor_with_suffix(initial_text: &str, suffix: &str) -> Result<EditOutcom
 
 fn shell_create_literature(workspace: Workspace) -> Result<()> {
     let root = require_service_up()?;
-    let _lock = acquire_edit_lock(&root, "create_literature")?;
-    let mut conn = open_db(&root)?;
     let mut metadata_buffer = String::new();
     let (bibtex, metadata) = loop {
         let EditOutcome::Saved(edited) = run_editor_with_suffix(&metadata_buffer, ".bib")? else {
             return Ok(());
         };
         match literature::parse_metadata(&edited) {
-            Ok(metadata)
-                if !citation_key_exists_case_insensitive(&conn, &metadata.citation_key)? =>
-            {
-                break (edited, metadata);
-            }
             Ok(metadata) => {
+                let conn = open_existing_db(&root)?;
+                if !citation_key_exists_case_insensitive(&conn, &metadata.citation_key)? {
+                    break (edited, metadata);
+                }
                 eprintln!("Literature Card `{}` already exists", metadata.citation_key);
             }
             Err(error) => eprintln!("{error:#}"),
@@ -3314,486 +2192,14 @@ fn shell_create_literature(workspace: Workspace) -> Result<()> {
     };
     let parsed = parse_literature_edit_text(&edited_text)?;
     let text = compose_card_text(&metadata.title, &parsed.body, "");
+    artifact::require_present(&root, &text)?;
+    let _lock = acquire_edit_lock(&root, "create_literature")?;
+    let mut conn = open_existing_db(&root)?;
     let accepted =
         insert_literature_card(&mut conn, &metadata.citation_key, workspace, &bibtex, &text)?;
     print_warnings(&accepted);
     println!("{}", metadata.citation_key);
     Ok(())
-}
-
-fn citation_key_exists_case_insensitive(conn: &Connection, citation_key: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM cards WHERE citation_key = ?1 COLLATE NOCASE)",
-        [citation_key],
-        |row| row.get::<_, i64>(0),
-    )? == 1)
-}
-
-fn citation_key_conflicts(
-    conn: &Connection,
-    citation_key: &str,
-    excluding_row_id: i64,
-) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM cards
-            WHERE citation_key = ?1 COLLATE NOCASE AND row_id != ?2
-        )",
-        params![citation_key, excluding_row_id],
-        |row| row.get::<_, i64>(0),
-    )? == 1)
-}
-
-fn insert_literature_card(
-    conn: &mut Connection,
-    citation_key: &str,
-    workspace: Workspace,
-    bibtex: &str,
-    text: &str,
-) -> Result<gate::Accepted> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let accepted = insert_literature_card_tx(&tx, citation_key, workspace, bibtex, text)?;
-    link_index::source_changed(&tx, citation_key)?;
-    tx.commit()?;
-    Ok(accepted)
-}
-
-fn insert_literature_card_tx(
-    conn: &Connection,
-    citation_key: &str,
-    workspace: Workspace,
-    bibtex: &str,
-    text: &str,
-) -> Result<gate::Accepted> {
-    literature::validate_citation_key(citation_key)?;
-    if citation_key_exists_case_insensitive(conn, citation_key)? {
-        bail!("Literature Card `{citation_key}` already exists");
-    }
-    tree_lock::ensure_unlocked(conn, tree_lock::Change::CreateAt(citation_key))?;
-    let accepted = gate::check_proposed(
-        conn,
-        &gate::Candidate::create(
-            citation_key,
-            gate::Kind::Literature,
-            workspace,
-            text,
-            CardType::Idea,
-            None,
-        ),
-    )?;
-    let parsed = parse_card_text(text)?;
-    let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
-    let text = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
-    conn.execute(
-        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, card_title, is_restatement)
-         VALUES(NULL, ?1, 0, 1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            citation_key,
-            bibtex,
-            text,
-            workspace.id(),
-            CardType::Idea.id(),
-            parsed.title,
-            restatement
-        ],
-    )?;
-    coord::register_root_card_tx(
-        conn, conn.last_insert_rowid(), coord::TreeRole::Literature, citation_key,
-        None, workspace, &parsed.title, None,
-    )?;
-    Ok(accepted)
-}
-
-/// The first line of an edit lock file whose holder also keeps the file's OS lock.
-const EDIT_LOCK_MARKER: &str = "zt edit lock";
-
-/// A wait longer than this is worth one diagnostic line; the poll loop itself stays silent.
-const EDIT_WAIT_LOG_AFTER: Duration = Duration::from_secs(5);
-
-/// A hold longer than this is worth one line that attributes the write to its queue wait and
-/// its lock-held duration, so a slow apply can be told apart from a slow wait (R317).
-const EDIT_HOLD_LOG_AFTER: Duration = Duration::from_secs(5);
-
-/// What the diagnostic line can observe of the process that keeps the edit lock: the marker and
-/// pid of a zt holder, the marker of an older zt that kept no OS lock, or only the marker line.
-fn observed_holder(text: &str) -> String {
-    if !text.starts_with(EDIT_LOCK_MARKER) {
-        return "legacy-marker".to_string();
-    }
-    match text.lines().find_map(|line| line.trim().strip_prefix("pid ")) {
-        Some(pid) if !pid.is_empty() => format!("pid:{pid}"),
-        _ => "marker-only".to_string(),
-    }
-}
-
-/// Why an edit-lock attempt found the lock held: contention that is worth waiting for, as
-/// distinct from every other failure (R314).
-#[derive(Debug)]
-enum EditConflict {
-    /// The lock file of another holder is there; `holder` is what could be observed of it.
-    Held { holder: String },
-    /// The operating system's contention error while opening, reading or removing the lock
-    /// file: Windows `ERROR_SHARING_VIOLATION` (os error 32) or the byte-range
-    /// `ERROR_LOCK_VIOLATION` (os error 33) that a live holder's `LockFileEx` produces. The
-    /// holder that could still be observed is kept, so the line names both facts.
-    Sharing {
-        code: i32,
-        step: &'static str,
-        holder: String,
-    },
-}
-
-impl EditConflict {
-    fn holder(&self) -> String {
-        match self {
-            EditConflict::Held { holder } => holder.clone(),
-            EditConflict::Sharing { code, step, holder } => {
-                format!("{holder}({step} refused with os error {code})")
-            }
-        }
-    }
-}
-
-/// The operating system's contention codes. Only Windows defines them as sharing/lock
-/// violations; elsewhere the same numbers mean unrelated errors, so they are never contention.
-fn contention_code(error: &io::Error) -> Option<i32> {
-    if !cfg!(windows) {
-        return None;
-    }
-    match error.raw_os_error() {
-        Some(code @ (32 | 33)) => Some(code),
-        _ => None,
-    }
-}
-
-/// A refused or failed edit-lock attempt. Contention is retryable within the patience; every
-/// other error is a fault that is reported instead of being mistaken for a busy lock (R314).
-enum EditLockError {
-    Busy(EditConflict, Duration),
-    Fault(anyhow::Error),
-}
-
-#[derive(Debug)]
-struct EditBusy {
-    operation: &'static str,
-    holder: String,
-    waited: Duration,
-    patience: Option<Duration>,
-}
-
-impl std::fmt::Display for EditBusy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "edit in progress: {} is held by {}",
-            self.operation, self.holder
-        )?;
-        if !self.waited.is_zero() {
-            write!(f, " after {} ms of waiting", self.waited.as_millis())?;
-        }
-        if let Some(patience) = self.patience {
-            write!(f, " (patience {} s)", patience.as_secs())?;
-        }
-        Ok(())
-    }
-}
-impl std::error::Error for EditBusy {}
-
-/// The edit lock: `zt.edit.lock`, created new by its holder and removed when the holder is done.
-/// The holder also keeps the file's OS lock, which the system releases however the holder ends,
-/// so the file of a holder that was killed is found stale and taken over. A lock file without
-/// the marker comes from an older zt, which keeps no OS lock; it counts as held. The short-lived
-/// `zt.edit.guard` lock orders taking over and removing, so no two processes hold the edit lock.
-struct EditLock {
-    root: PathBuf,
-    file: Option<fs::File>,
-    /// The operation the lock was taken for, so a slow hold names what it slowed down.
-    operation: &'static str,
-    /// How long the acquisition waited for another holder before it got the lock.
-    queue_wait: Duration,
-    acquired: Instant,
-}
-
-impl Drop for EditLock {
-    fn drop(&mut self) {
-        // Remove the file before its OS lock is released, under the guard, so no process can
-        // find it free and take it over in between.
-        let guard = lock_edit_guard(&self.root).ok();
-        fs::remove_file(edit_lock_path(&self.root)).ok();
-        drop(self.file.take());
-        drop(guard);
-        let held = self.acquired.elapsed();
-        // One line per slow wait or slow hold (R316/R317): the fast path stays silent, and the
-        // line records both durations so a slow apply is attributable to waiting or to writing.
-        let line = if self.queue_wait > EDIT_WAIT_LOG_AFTER {
-            Some(format!(
-                "edit wait done: op={} waiter_pid={} outcome=acquired queue_wait_ms={} held_ms={}",
-                self.operation,
-                std::process::id(),
-                self.queue_wait.as_millis(),
-                held.as_millis()
-            ))
-        } else if held > EDIT_HOLD_LOG_AFTER {
-            Some(format!(
-                "edit lock held: op={} waiter_pid={} queue_wait_ms={} held_ms={}",
-                self.operation,
-                std::process::id(),
-                self.queue_wait.as_millis(),
-                held.as_millis()
-            ))
-        } else {
-            None
-        };
-        if let Some(line) = line {
-            let _ = log_event(&self.root, &line);
-        }
-    }
-}
-
-fn lock_edit_guard(root: &Path) -> Result<fs::File> {
-    let path = edit_guard_path(root);
-    let guard = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
-    guard
-        .lock()
-        .with_context(|| format!("failed to lock {}", path.display()))?;
-    Ok(guard)
-}
-
-/// Takes the edit lock at once, or reports why it could not: contention, which another client
-/// may wait out, or a fault, which waiting cannot fix. The caller holds the guard across the
-/// stale-file takeover and the caller's own `EditLock` drop holds it across removal.
-fn try_acquire_edit_lock(
-    root: &Path,
-    operation: &'static str,
-) -> std::result::Result<EditLock, EditLockError> {
-    let path = edit_lock_path(root);
-    let _guard = lock_edit_guard(root).map_err(EditLockError::Fault)?;
-    // A second try follows only after a stale lock file was removed.
-    for attempt in 0..2 {
-        let opened = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path);
-        match opened {
-            Ok(mut file) => {
-                let marked = writeln!(file, "{EDIT_LOCK_MARKER}\npid {}", std::process::id())
-                    .and_then(|()| file.lock())
-                    .with_context(|| format!("failed to lock {}", path.display()));
-                return match marked {
-                    Ok(()) => Ok(EditLock {
-                        root: root.to_path_buf(),
-                        file: Some(file),
-                        operation,
-                        queue_wait: Duration::ZERO,
-                        acquired: Instant::now(),
-                    }),
-                    Err(error) => Err(EditLockError::Fault(error)),
-                };
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                match remove_stale_edit_lock(&path) {
-                    Ok(StaleLock::Removed) if attempt == 0 => continue,
-                    Ok(StaleLock::Removed) => {
-                        return Err(EditLockError::Fault(anyhow::anyhow!(
-                            "the edit lock file {} could not be taken over",
-                            path.display()
-                        )));
-                    }
-                    Ok(StaleLock::Held(conflict)) => return Err(EditLockError::Busy(conflict, Duration::ZERO)),
-                    Err(EditLockError::Busy(conflict, waited)) => {
-                        return Err(EditLockError::Busy(conflict, waited));
-                    }
-                    Err(EditLockError::Fault(error)) => return Err(EditLockError::Fault(error)),
-                }
-            }
-            Err(err) => {
-                return match contention_code(&err) {
-                    Some(code) => Err(EditLockError::Busy(
-                        EditConflict::Sharing {
-                            code,
-                            step: "create",
-                            holder: "unobserved".to_string(),
-                        },
-                        Duration::ZERO,
-                    )),
-                    None => Err(EditLockError::Fault(
-                        anyhow::Error::new(err).context(format!("failed to create {}", path.display())),
-                    )),
-                };
-            }
-        }
-    }
-    Err(EditLockError::Fault(anyhow::anyhow!(
-        "the edit lock file {} could not be taken over",
-        path.display()
-    )))
-}
-
-/// Whether a held lock file was removed, or what keeps it: the caller holds the guard.
-enum StaleLock {
-    Removed,
-    Held(EditConflict),
-}
-
-/// Removes the lock file of a holder that ended without removing it: the file has the marker
-/// and nobody keeps its OS lock. A file that cannot be read, opened or removed for any reason
-/// other than contention is a fault, not a busy lock (R314).
-fn remove_stale_edit_lock(path: &Path) -> std::result::Result<StaleLock, EditLockError> {
-    let mut file = match fs::OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(StaleLock::Removed),
-        Err(err) => return Err(classify_lock_step(err, "open", path, "unobserved")),
-    };
-    // Read before taking the file's lock: a live holder's byte-range lock makes its own marker
-    // unreadable, which is itself the observation that the holder is alive.
-    let mut text = String::new();
-    match io::Read::read_to_string(&mut file, &mut text) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-            return Err(EditLockError::Fault(anyhow::anyhow!(
-                "malformed edit lock file {}: it is not UTF-8 text, so it cannot be classified as a live or a stale holder; remove it by hand if no edit is open",
-                path.display()
-            )));
-        }
-        Err(err) => return Err(classify_lock_step(err, "read", path, "unreadable")),
-    }
-    let holder = observed_holder(&text);
-    if file.try_lock().is_err() {
-        return Ok(StaleLock::Held(EditConflict::Held { holder }));
-    }
-    if !text.starts_with(EDIT_LOCK_MARKER) {
-        return Ok(StaleLock::Held(EditConflict::Held { holder }));
-    }
-    // The guard serializes stale cleanup; release this handle before Windows deletion.
-    drop(file);
-    match fs::remove_file(path) {
-        Ok(()) => Ok(StaleLock::Removed),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(StaleLock::Removed),
-        Err(err) => Err(classify_lock_step(err, "remove", path, &holder)),
-    }
-}
-
-/// Times out of a wait for another client's short write instead of refusing at once. A Session
-/// holds the lock while its editor is open, so after `patience` the refusal stands. A fault is
-/// reported at once: waiting cannot repair it.
-fn acquire_edit_lock_within(
-    root: &Path,
-    patience: Duration,
-    operation: &'static str,
-) -> Result<EditLock> {
-    let start = Instant::now();
-    let mut pause = Duration::from_millis(20);
-    let mut logged = false;
-    let mut last_holder = String::new();
-    loop {
-        match try_acquire_edit_lock(root, operation) {
-            Ok(mut lock) => {
-                let waited = start.elapsed();
-                lock.queue_wait = waited;
-                lock.acquired = Instant::now();
-                // The last poll of a wait can succeed more than five seconds after the previous
-                // refusal, so the crossing is also reported when the lock arrives: one wait
-                // event, never one per poll, and never a wait that waited silently.
-                if !logged && waited > EDIT_WAIT_LOG_AFTER {
-                    let held_by = if last_holder.is_empty() { "unknown" } else { last_holder.as_str() };
-                    let _ = log_event(
-                        root,
-                        &format!(
-                            "edit wait: op={operation} waiter_pid={} elapsed_ms={} patience_s={} holder={held_by}",
-                            std::process::id(),
-                            waited.as_millis(),
-                            patience.as_secs()
-                        ),
-                    );
-                }
-                return Ok(lock);
-            }
-            Err(EditLockError::Fault(error)) => return Err(error),
-            Err(EditLockError::Busy(conflict, _)) => {
-                let waited = start.elapsed();
-                let holder = conflict.holder();
-                last_holder = holder.clone();
-                if waited >= patience {
-                    // One timeout line, with the wait and the patience it overran.
-                    let _ = log_event(
-                        root,
-                        &format!(
-                            "edit wait done: op={operation} waiter_pid={} outcome=timeout waited_ms={} patience_s={} holder={holder}",
-                            std::process::id(),
-                            waited.as_millis(),
-                            patience.as_secs()
-                        ),
-                    );
-                    return Err(EditBusy {
-                        operation,
-                        holder,
-                        waited,
-                        patience: Some(patience),
-                    }
-                    .into());
-                }
-                if !logged && waited > EDIT_WAIT_LOG_AFTER {
-                    // One wait event after five seconds, never one line per poll.
-                    let _ = log_event(
-                        root,
-                        &format!(
-                            "edit wait: op={operation} waiter_pid={} elapsed_ms={} patience_s={} holder={holder}",
-                            std::process::id(),
-                            waited.as_millis(),
-                            patience.as_secs()
-                        ),
-                    );
-                    logged = true;
-                }
-                thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(400));
-            }
-        }
-    }
-}
-
-/// Turns a lock-file IO error into contention or a fault that names the file and the step.
-fn classify_lock_step(
-    err: io::Error,
-    step: &'static str,
-    path: &Path,
-    holder: &str,
-) -> EditLockError {
-    match contention_code(&err) {
-        Some(code) => EditLockError::Busy(
-            EditConflict::Sharing {
-                code,
-                step,
-                holder: holder.to_string(),
-            },
-            Duration::ZERO,
-        ),
-        None => EditLockError::Fault(
-            anyhow::Error::new(err).context(format!("failed to {step} {}", path.display())),
-        ),
-    }
-}
-
-/// Takes the edit lock for a shell command or a Session edit, refusing at once when it is held.
-fn acquire_edit_lock(root: &Path, operation: &'static str) -> Result<EditLock> {
-    match try_acquire_edit_lock(root, operation) {
-        Ok(lock) => Ok(lock),
-        Err(EditLockError::Fault(error)) => Err(error),
-        Err(EditLockError::Busy(conflict, waited)) => Err(EditBusy {
-            operation,
-            holder: conflict.holder(),
-            waited,
-            patience: None,
-        }
-        .into()),
-    }
 }
 
 /// Print the warnings of an accepted write to the diagnostic stream, keeping stdout the
@@ -3806,46 +2212,113 @@ fn print_warnings(accepted: &gate::Accepted) {
 
 fn shell_create_topic(workspace: Workspace, title: &str) -> Result<()> {
     let root = require_service_up()?;
-    let _lock = acquire_edit_lock(&root, "create_topic")?;
     if title.trim().is_empty() || title.contains('\n') || title.contains('\r') {
         bail!("topic title must be non-empty single-line text");
     }
-    let mut conn = open_db(&root)?;
     match run_editor(&topic_template(title))? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            let (location, accepted) = create_topic(&mut conn, workspace, &text)?;
+            artifact::require_present(&root, &text)?;
+            let _lock = acquire_edit_lock(&root, "create_topic")?;
+            let mut conn = open_existing_db(&root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let (location, accepted) = save_topic_tx(&tx, workspace, &text)?;
+            tx.commit()?;
             print_warnings(&accepted);
             println!("{location}");
             Ok(())
         }
     }
+}
+
+fn save_topic_tx(conn: &Connection, workspace: Workspace, text: &str) -> Result<(String, gate::Accepted)> {
+    let (location, accepted) = ops::create_topic_tx(conn, Access::Owner, workspace, text)?;
+    link_index::source_changed(conn, &location)?;
+    Ok((location, accepted))
 }
 
 fn shell_create_direct(at: &str, typed: TypeArgs) -> Result<()> {
+    shell_create_successor(at, typed, ops::Successor::Direct, "create_direct")
+}
+
+fn shell_create_side(at: &str, typed: TypeArgs) -> Result<()> {
+    shell_create_successor(at, typed, ops::Successor::Side, "create_side")
+}
+
+fn available_successor(
+    conn: &Connection,
+    parent: &Card,
+    kind: ops::Successor,
+) -> Result<String> {
+    let location = match kind {
+        ops::Successor::Direct => {
+            let location = direct_successor(&parent.address)?;
+            if location_exists(conn, &location)? {
+                bail!("direct successor already exists: {location}");
+            }
+            location
+        }
+        ops::Successor::Side => {
+            ensure_side_parent(parent)?;
+            next_side_successor(conn, &parent.address, &BTreeSet::new())?
+        }
+    };
+    tree_lock::ensure_unlocked(conn, tree_lock::Change::CreateAt(&location))?;
+    Ok(location)
+}
+
+fn verify_successor(
+    conn: &Connection,
+    parent: &Card,
+    kind: ops::Successor,
+    location: &str,
+) -> Result<()> {
+    if available_successor(conn, parent, kind)? != location {
+        bail!("the successor slot changed while the editor was open; run the command again");
+    }
+    Ok(())
+}
+
+fn save_successor_tx(
+    conn: &Connection,
+    parent: &Card,
+    location: &str,
+    meta: &CreateMeta,
+    text: &str,
+) -> Result<gate::Accepted> {
+    let accepted = insert_card_tx_with_meta(conn, location, false, parent.workspace, meta, text)?;
+    link_index::source_changed(conn, location)?;
+    Ok(accepted)
+}
+
+fn shell_create_successor(
+    at: &str,
+    typed: TypeArgs,
+    kind: ops::Successor,
+    operation: &'static str,
+) -> Result<()> {
     let (card_type, term) = typed.create()?;
     let root = require_service_up()?;
-    let _lock = acquire_edit_lock(&root, "create_direct")?;
-    let mut conn = open_db(&root)?;
-    let parent = load_card(&conn, at)?;
-    let location = direct_successor(&parent.address)?;
-    if location_exists(&conn, &location)? {
-        bail!("direct successor already exists: {location}");
-    }
-    tree_lock::ensure_unlocked(&conn, tree_lock::Change::CreateAt(&location))?;
+    let (home, location) = {
+        let _lock = acquire_edit_lock(&root, operation)?;
+        let conn = open_db(&root)?;
+        let snapshot = conn.unchecked_transaction()?;
+        let parent = load_card(&snapshot, at)?;
+        let location = available_successor(&snapshot, &parent, kind)?;
+        (CardHome::capture(&snapshot, &parent)?, location)
+    };
     match run_editor(&regular_template())? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            let accepted = insert_card_with_term(
-                &mut conn,
-                &location,
-                false,
-                parent.workspace,
-                card_type,
-                None,
-                term.as_deref(),
-                &text,
-            )?;
+            artifact::require_present(&root, &text)?;
+            let _lock = acquire_edit_lock(&root, operation)?;
+            let mut conn = open_existing_db(&root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let parent = home.verify(&tx)?;
+            verify_successor(&tx, &parent, kind, &location)?;
+            let meta = CreateMeta { card_type, term, ..CreateMeta::default() };
+            let accepted = save_successor_tx(&tx, &parent, &location, &meta, &text)?;
+            tx.commit()?;
             print_warnings(&accepted);
             println!("{location}");
             Ok(())
@@ -3853,49 +2326,128 @@ fn shell_create_direct(at: &str, typed: TypeArgs) -> Result<()> {
     }
 }
 
-fn shell_create_side(at: &str, typed: TypeArgs) -> Result<()> {
-    let (card_type, term) = typed.create()?;
-    let root = require_service_up()?;
-    let _lock = acquire_edit_lock(&root, "create_side")?;
-    let mut conn = open_db(&root)?;
-    let parent = load_card(&conn, at)?;
-    ensure_side_parent(&parent)?;
-    let location = next_side_successor(&conn, &parent.address, &BTreeSet::new())?;
-    tree_lock::ensure_unlocked(&conn, tree_lock::Change::CreateAt(&location))?;
-    match run_editor(&regular_template())? {
-        EditOutcome::Canceled => Ok(()),
-        EditOutcome::Saved(text) => {
-            let accepted = insert_card_with_term(
-                &mut conn,
-                &location,
-                false,
-                parent.workspace,
-                card_type,
-                None,
-                term.as_deref(),
-                &text,
-            )?;
-            print_warnings(&accepted);
-            println!("{location}");
-            Ok(())
-        }
+/// The live Card row and its Home at the time a command was prepared.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CardHome {
+    card_id: String,
+    row_id: i64,
+    filing_coord_id: Option<String>,
+    home_tree_id: Option<String>,
+    address: String,
+}
+
+impl CardHome {
+    fn capture(conn: &Connection, card: &Card) -> Result<Self> {
+        let card_id = coord::card_id_of_row(conn, card.row_id)?;
+        Self::resolve(conn, &card_id)?.context("Card has no live Home")
     }
+
+    fn resolve(conn: &Connection, card_id: &str) -> Result<Option<Self>> {
+        let Some(identity) = coord::identity(conn, card_id)? else {
+            return Ok(None);
+        };
+        let Some(row_id) = identity.card_row.filter(|_| identity.live) else {
+            return Ok(None);
+        };
+        let filing = connection::filing_row(conn, &identity)?;
+        let address = coord::address_of_card_id(conn, card_id)?.context("live Card has no address")?;
+        Ok(Some(Self {
+            card_id: identity.card_id,
+            row_id,
+            filing_coord_id: identity.filing_coord_id,
+            home_tree_id: Some(filing.tree_id),
+            address,
+        }))
+    }
+
+    fn verify(&self, conn: &Connection) -> Result<Card> {
+        if Self::resolve(conn, &self.card_id)?.as_ref() != Some(self) {
+            bail!("Card `{}` changed while the editor was open; reopen it to edit", self.address);
+        }
+        connection::card_by_row(conn, self.row_id)
+    }
+}
+
+struct EditorTarget {
+    home: CardHome,
+    fingerprint: String,
+}
+
+impl EditorTarget {
+    fn capture(conn: &Connection, card: &Card) -> Result<Self> {
+        tree_lock::ensure_unlocked(conn, tree_lock::Change::Edit(card.row_id))?;
+        Ok(Self {
+            home: CardHome::capture(conn, card)?,
+            fingerprint: card::authored_fingerprint(card)?,
+        })
+    }
+
+    fn verify(&self, tx: &Connection, before: &Card) -> Result<Card> {
+        let card = self.home.verify(tx)?;
+        if card.workspace != before.workspace
+            || card.bibtex != before.bibtex
+            || card::authored_fingerprint(&card)? != self.fingerprint
+        {
+            bail!("Card `{}` changed while the editor was open; reopen it to edit", before.address);
+        }
+        tree_lock::ensure_unlocked(tx, tree_lock::Change::Edit(card.row_id))?;
+        Ok(card)
+    }
+}
+
+fn save_editor_text_tx(
+    tx: &Connection,
+    card: &Card,
+    edited: &str,
+    change: ops::TypeChange,
+) -> Result<gate::Accepted> {
+    if card.is_lit {
+        gate::validate_level_and_form(card.level, card.form)?;
+        let metadata = literature::parse_metadata(
+            card.bibtex.as_deref().context("Literature Card is missing its BibTeX metadata")?,
+        )?;
+        let parsed = parse_literature_edit_text(edited)?;
+        let stored = parse_card_text(&card.text)?;
+        if parsed.body == stored.body && metadata.title == stored.title {
+            return Ok(gate::Accepted::none());
+        }
+        let text = compose_card_text(&metadata.title, &parsed.body, "");
+        let accepted = gate::check_proposed(
+            tx,
+            &gate::Candidate::edit(card, &text, CardType::Idea, None, None, None, None, None),
+        )?;
+        let (title, is_restatement) = card_title_meta(&text)?;
+        tx.execute(
+            "UPDATE cards SET text = ?1, card_title = ?2, is_restatement = ?3 WHERE row_id = ?4",
+            rusqlite::params![text, title, is_restatement, card.row_id],
+        )?;
+        link_index::source_changed(tx, &card.address)?;
+        return Ok(accepted);
+    }
+    let (address, changed, accepted) =
+        ops::edit_tx(tx, Access::Owner, &card.address, Some(edited), change, None)?;
+    if changed {
+        link_index::source_changed(tx, &address)?;
+    }
+    Ok(accepted)
 }
 
 fn shell_edit(at: &str, part: Option<EditPart>, typed: TypeArgs) -> Result<()> {
     let root = require_service_up()?;
-    let _lock = acquire_edit_lock(&root, "edit")?;
-    let mut conn = open_db(&root)?;
-    let card = load_card(&conn, at)?;
-    // The Lock refuses before an editor opens; the transaction writers check again.
-    tree_lock::ensure_unlocked(&conn, tree_lock::Change::Edit(card.row_id))?;
+    let (card, target) = {
+        let _lock = acquire_edit_lock(&root, "edit")?;
+        let conn = open_db(&root)?;
+        let card = load_card(&conn, at)?;
+        let target = EditorTarget::capture(&conn, &card)?;
+        (card, target)
+    };
     if card.is_lit {
         if typed.card_type.is_some() || typed.term.is_some() {
             bail!("a Literature Card is always an Idea Card; --type and --term apply to Regular Cards");
         }
         return match part {
-            Some(EditPart::Metadata) => shell_edit_literature_metadata(&mut conn, &card),
-            Some(EditPart::Text) => shell_edit_literature_text(&mut conn, &card),
+            Some(EditPart::Metadata) => shell_edit_literature_metadata(&root, &target, &card),
+            Some(EditPart::Text) => shell_edit_literature_text(&root, &target, &card),
             None => bail!("Literature Card editing requires --part metadata or --part text"),
         };
     }
@@ -3915,12 +2467,12 @@ fn shell_edit(at: &str, part: Option<EditPart>, typed: TypeArgs) -> Result<()> {
     match run_editor(&card.text)? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            let tx = conn.transaction()?;
-            let (address, changed, accepted) =
-                crate::ops::edit_tx(&tx, Access::Owner, at, Some(&text), change, None)?;
-            if changed {
-                link_index::source_changed(&tx, &address)?;
-            }
+            artifact::require_present(&root, &text)?;
+            let _lock = acquire_edit_lock(&root, "edit")?;
+            let mut conn = open_existing_db(&root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current = target.verify(&tx, &card)?;
+            let accepted = save_editor_text_tx(&tx, &current, &text, change)?;
             tx.commit()?;
             print_warnings(&accepted);
             Ok(())
@@ -3928,59 +2480,24 @@ fn shell_edit(at: &str, part: Option<EditPart>, typed: TypeArgs) -> Result<()> {
     }
 }
 
-fn shell_edit_literature_text(conn: &mut Connection, card: &Card) -> Result<()> {
+fn shell_edit_literature_text(root: &Path, target: &EditorTarget, card: &Card) -> Result<()> {
     match run_editor(&card.text)? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(edited) => {
-            let accepted = update_literature_text(conn, card, &edited)?;
+            artifact::require_present(root, &parse_literature_edit_text(&edited)?.body)?;
+            let _lock = acquire_edit_lock(root, "edit")?;
+            let mut conn = open_existing_db(root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current = target.verify(&tx, card)?;
+            let accepted = save_editor_text_tx(&tx, &current, &edited, ops::TypeChange::default())?;
+            tx.commit()?;
             print_warnings(&accepted);
             Ok(())
         }
     }
 }
 
-fn update_literature_text(
-    conn: &mut Connection,
-    card: &Card,
-    edited: &str,
-) -> Result<gate::Accepted> {
-    tree_lock::ensure_unlocked(conn, tree_lock::Change::Edit(card.row_id))?;
-    let metadata = literature::parse_metadata(
-        card.bibtex
-            .as_deref()
-            .context("Literature Card is missing its BibTeX metadata")?,
-    )?;
-    let parsed = parse_literature_edit_text(edited)?;
-    let text = compose_card_text(&metadata.title, &parsed.body, "");
-    let stored = parse_card_text(&card.text)?;
-    if parsed.body == stored.body && metadata.title == stored.title {
-        return Ok(gate::Accepted::none());
-    }
-    let accepted = gate::check_proposed(
-        conn,
-        &gate::Candidate::edit(
-            card,
-            &text,
-            CardType::Idea,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ),
-    )?;
-    let tx = conn.transaction()?;
-    let (card_title, is_restatement) = card_title_meta(&text)?;
-    tx.execute(
-        "UPDATE cards SET text = ?1, card_title = ?2, is_restatement = ?3 WHERE row_id = ?4",
-        params![text, card_title, is_restatement, card.row_id],
-    )?;
-    link_index::source_changed(&tx, &card.address)?;
-    tx.commit()?;
-    Ok(accepted)
-}
-
-fn shell_edit_literature_metadata(conn: &mut Connection, card: &Card) -> Result<()> {
+fn shell_edit_literature_metadata(root: &Path, target: &EditorTarget, card: &Card) -> Result<()> {
     let citation_key = card
         .citation_key
         .as_deref()
@@ -4002,340 +2519,63 @@ fn shell_edit_literature_metadata(conn: &mut Connection, card: &Card) -> Result<
             }
         };
         let renaming = metadata.citation_key != citation_key;
-        if renaming
-            && (metadata.citation_key.eq_ignore_ascii_case(citation_key)
-                || citation_key_conflicts(conn, &metadata.citation_key, card.row_id)?)
-        {
-            eprintln!(
-                "Citation key `{}` conflicts with an existing Literature Card",
-                metadata.citation_key
-            );
-            buffer = edited;
-            continue;
+        if metadata.title != parse_card_text(&card.text)?.title {
+            artifact::require_present(root, &compose_card_text(&metadata.title, "", ""))?;
         }
-        if renaming {
-            let lines = citation_rename_lines(conn, citation_key, &metadata.citation_key)?;
-            for line in lines {
+        let rename_preview = if renaming {
+            let lines = {
+                let conn = open_existing_db(root)?;
+                let snapshot = conn.unchecked_transaction()?;
+                let current = target.verify(&snapshot, card)?;
+                if metadata.citation_key.eq_ignore_ascii_case(citation_key)
+                    || citation_key_conflicts(&snapshot, &metadata.citation_key, current.row_id)?
+                {
+                    eprintln!(
+                        "Citation key `{}` conflicts with an existing Literature Card",
+                        metadata.citation_key
+                    );
+                    buffer = edited;
+                    continue;
+                }
+                citation_rename_lines(&snapshot, citation_key, &metadata.citation_key)?
+            };
+            for line in &lines {
                 println!("{line}");
             }
             let stdin = io::stdin();
             let mut input = stdin.lock();
             read_confirmation(&mut input, "move")?;
-        }
-        let accepted =
-            update_literature_metadata(conn, card, &metadata.citation_key, &edited, &metadata.title)?;
+            Some(lines)
+        } else {
+            None
+        };
+        let _lock = acquire_edit_lock(root, "edit")?;
+        let mut conn = open_existing_db(root)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = target.verify(&tx, card)?;
+        gate::validate_level_and_form(current.level, current.form)?;
+        let mapping = if let Some(preview) = rename_preview {
+            let mapping = citation_rename_mapping(&tx, citation_key, &metadata.citation_key)?;
+            if citation_rename_lines_mapped(&tx, &mapping)? != preview {
+                bail!("the Citation key rename changed during confirmation; reopen the Card to edit");
+            }
+            Some(mapping)
+        } else {
+            None
+        };
+        let accepted = update_literature_metadata_tx_mapped(
+            &tx,
+            root,
+            &current,
+            &metadata.citation_key,
+            &edited,
+            &metadata.title,
+            mapping.as_ref(),
+        )?;
+        tx.commit()?;
         print_warnings(&accepted);
         return Ok(());
     }
-}
-
-/// Renaming a Citation key renames its whole Literature tree: `Old -> New`
-/// and every `Old/<suffix> -> New/<suffix>`.
-fn citation_rename_mapping(
-    conn: &Connection,
-    old_key: &str,
-    new_key: &str,
-) -> Result<BTreeMap<String, String>> {
-    let old_prefix = format!("{old_key}/");
-    let new_prefix = format!("{new_key}/");
-    let mut mapping = BTreeMap::from([(old_key.to_string(), new_key.to_string())]);
-    for address in addresses(conn)? {
-        if address.starts_with(&new_prefix) {
-            bail!("Location `{address}` already uses Citation key `{new_key}`");
-        }
-        if let Some(suffix) = address.strip_prefix(&old_prefix) {
-            mapping.insert(address.clone(), format!("{new_prefix}{suffix}"));
-        }
-    }
-    Ok(mapping)
-}
-
-fn citation_rename_lines(conn: &Connection, old_key: &str, new_key: &str) -> Result<Vec<String>> {
-    let mapping = citation_rename_mapping(conn, old_key, new_key)?;
-    let rewritten_links = count_rewritten_links(conn, &mapping)?;
-    let mut lines = vec!["citation key rename:".to_string()];
-    for (old, new) in &mapping {
-        lines.push(format!("{old} -> {new}"));
-    }
-    lines.push(format!("renamed cards: {}", mapping.len()));
-    lines.push(format!("link macros rewritten: {rewritten_links}"));
-    Ok(lines)
-}
-
-fn update_literature_metadata(
-    conn: &mut Connection,
-    card: &Card,
-    citation_key: &str,
-    bibtex: &str,
-    title: &str,
-) -> Result<gate::Accepted> {
-    tree_lock::ensure_unlocked(conn, tree_lock::Change::Edit(card.row_id))?;
-    let parsed = parse_card_text(&card.text)?;
-    if citation_key == card.address
-        && card.bibtex.as_deref() == Some(bibtex)
-        && title == parsed.title
-    {
-        return Ok(gate::Accepted::none());
-    }
-    let text = compose_card_text(title, &parsed.body, "");
-    // A Citation-key remap or another BibTeX field changes no authored prose, so it keeps the
-    // existing structural path and runs no prose check (S04-AC08). A new title is authored text
-    // and is checked like any other edit.
-    let accepted = if title == parsed.title {
-        gate::Accepted::none()
-    } else {
-        let mut candidate = gate::Candidate::edit(
-            card,
-            &text,
-            CardType::Idea,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
-        candidate.address = citation_key.to_string();
-        gate::check_proposed(conn, &candidate)?
-    };
-    let (card_title, is_restatement) = card_title_meta(&text)?;
-    let tx = conn.transaction()?;
-    let mapping = if citation_key != card.address {
-        citation_rename_mapping(&tx, &card.address, citation_key)?
-    } else {
-        BTreeMap::new()
-    };
-    tree_lock::ensure_unlocked(&tx, tree_lock::Change::Mapping(&mapping))?;
-    tx.execute(
-        "UPDATE cards SET citation_key = ?1, bibtex = ?2, text = ?3, card_title = ?4, is_restatement = ?5 WHERE row_id = ?6",
-        params![citation_key, bibtex, text, card_title, is_restatement, card.row_id],
-    )?;
-    if mapping.is_empty() {
-        link_index::source_changed(&tx, citation_key)?;
-    } else {
-        // The Literature Card's new title and body, at its new key, after its tree is renamed.
-        let mut changes = link_index::Changes::default();
-        apply_location_mapping_tx(&tx, &mapping, &mut changes)?;
-        changes.resync(&tx, citation_key)?;
-        changes.finish(&tx)?;
-    }
-    tx.commit()?;
-    Ok(accepted)
-}
-
-/// Insert a Topic or Regular Card. A Regular Card must name the Workspace of
-/// the tree it joins; only a Regular Card may be an Event, Finding, Model, Hub,
-/// or Term Card.
-fn insert_card(
-    conn: &mut Connection,
-    location: &str,
-    is_topic: bool,
-    workspace: Workspace,
-    card_type: CardType,
-    part: Option<&model::Part>,
-    text: &str,
-) -> Result<gate::Accepted> {
-    insert_card_with_term(
-        conn, location, is_topic, workspace, card_type, part, None, text,
-    )
-}
-
-/// The same insert with a Term Card's exact name, set in the one `INSERT` so the table's own
-/// `term_name IS NULL OR card_type = 'term'` check never sees half of the pair.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_card_with_term(
-    conn: &mut Connection,
-    location: &str,
-    is_topic: bool,
-    workspace: Workspace,
-    card_type: CardType,
-    part: Option<&model::Part>,
-    term_name: Option<&str>,
-    text: &str,
-) -> Result<gate::Accepted> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let accepted = insert_card_tx_with_term(
-        &tx,
-        location,
-        is_topic,
-        workspace,
-        card_type,
-        part,
-        term_name,
-        text,
-    )?;
-    link_index::source_changed(&tx, location)?;
-    tx.commit()?;
-    Ok(accepted)
-}
-
-/// Validate and insert within a caller-owned transaction. The caller finalizes
-/// indexed sources, generated sections and the revision once before commit.
-fn insert_card_tx(
-    conn: &Connection,
-    location: &str,
-    is_topic: bool,
-    workspace: Workspace,
-    card_type: CardType,
-    part: Option<&model::Part>,
-    text: &str,
-) -> Result<gate::Accepted> {
-    insert_card_tx_with_term(
-        conn, location, is_topic, workspace, card_type, part, None, text,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_card_tx_with_term(
-    conn: &Connection,
-    location: &str,
-    is_topic: bool,
-    workspace: Workspace,
-    card_type: CardType,
-    part: Option<&model::Part>,
-    term_name: Option<&str>,
-    text: &str,
-) -> Result<gate::Accepted> {
-    if !is_valid_location(location) {
-        bail!("invalid location `{location}`");
-    }
-    if is_topic && card_type != CardType::Idea {
-        bail!("only Regular Cards can be Event, Finding, Model, Hub, Term, or Cited Cards");
-    }
-    crate::term::ensure_on_type(term_name, card_type)?;
-    if location_exists(conn, location)? {
-        bail!("card `{location}` already exists");
-    }
-    if !is_topic {
-        let tree_workspace = workspace::tree_workspace(conn, location)?;
-        if tree_workspace != workspace {
-            bail!(
-                "card `{location}` belongs to the {tree_workspace} workspace, not the {workspace} workspace"
-            );
-        }
-    }
-    let facet = part.map(|part| &part.facet);
-    let emphasis = part.and_then(|part| part.emphasis);
-    model::ensure_allowed(conn, None, card_type, facet, emphasis)?;
-    // Access and Locks precede the authored change; the gate then checks the final candidate
-    // inside this same transaction (R0155).
-    tree_lock::ensure_unlocked(conn, tree_lock::Change::CreateAt(location))?;
-    let kind = if is_topic {
-        gate::Kind::Topic
-    } else {
-        gate::Kind::Regular
-    };
-    let accepted = gate::check_proposed(
-        conn,
-        &gate::Candidate::create(location, kind, workspace, text, card_type, part)
-            .with_term(term_name),
-    )?;
-    let parsed = parse_card_text(text)?;
-    let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
-    let text = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
-    conn.execute(
-        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, term_name, card_title, is_restatement)
-         VALUES(?1, NULL, ?2, 0, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            location,
-            if is_topic { 1 } else { 0 },
-            text,
-            workspace.id(),
-            card_type.id(),
-            facet.map(model::Facet::id),
-            emphasis.map(model::Emphasis::id),
-            term_name,
-            parsed.title,
-            restatement
-        ],
-    )?;
-    if is_topic {
-        let key = tree_id(location);
-        coord::register_root_card_tx(
-            conn, conn.last_insert_rowid(), coord::TreeRole::Topic, key,
-            Some(key.parse()?), workspace, &parsed.title, None,
-        )?;
-        bump_next_topic_id(conn, location)?;
-    } else {
-        coord::register_regular_card_tx(conn, conn.last_insert_rowid(), location, workspace, &parsed.title)?;
-    }
-    Ok(accepted)
-}
-
-/// Create a Topic in `workspace` at the next Topic number.
-fn create_topic(
-    conn: &mut Connection,
-    workspace: Workspace,
-    text: &str,
-) -> Result<(String, gate::Accepted)> {
-    let location = next_topic_location(conn)?;
-    let accepted = insert_card(conn, &location, true, workspace, CardType::Idea, None, text)?;
-    Ok((location, accepted))
-}
-
-fn update_card_text(
-    conn: &mut Connection,
-    card: &Card,
-    text: &str,
-) -> Result<gate::Accepted> {
-    tree_lock::ensure_unlocked(conn, tree_lock::Change::Edit(card.row_id))?;
-    let before = parse_card_text(&card.text)?;
-    let after = parse_card_text(text)?;
-    if before.title == after.title && before.body == after.body {
-        return Ok(gate::Accepted::none());
-    }
-    let accepted = gate::check_proposed(
-        conn,
-        &gate::Candidate::edit(
-            card,
-            text,
-            card.card_type,
-            card.facet.clone(),
-            card.emphasis,
-            card.level,
-            card.hub_level,
-            card.form,
-        ),
-    )?;
-    let restatement = i64::from(entry::is_restatement_entry(&after.body));
-    let text = compose_card_text(&after.title, &after.body, &after.reverse);
-    let tx = conn.transaction()?;
-    tx.execute(
-        "UPDATE cards SET text = ?1, card_title = ?2, is_restatement = ?3 WHERE row_id = ?4",
-        params![text, after.title, restatement, card.row_id],
-    )?;
-    link_index::source_changed(&tx, &card.address)?;
-    tx.commit()?;
-    Ok(accepted)
-}
-
-fn regenerate_reverse_links_tx(conn: &Connection) -> Result<()> {
-    if link_index::ready(conn) {
-        link_index::rebuild(conn)?;
-        return link_index::bump_revision(conn);
-    }
-    let cards = load_cards(conn)?;
-    let reverse_sections = link_lifecycle_from_cards(&cards)?
-        .with_aliases(coord::aliases(conn)?)
-        .reverse_sections()?;
-    for card in &cards {
-        let parsed = parse_card_text(&card.text)?;
-        let reverse = reverse_sections
-            .get(&card.address)
-            .context("Link lifecycle omitted a Card Reverse link section")?;
-        let text = compose_card_text(&parsed.title, &parsed.body, reverse);
-        conn.execute(
-            "UPDATE cards SET text = ?1 WHERE row_id = ?2",
-            params![text, card.row_id],
-        )?;
-    }
-    Ok(())
-}
-
-fn replace_link_locations(text: &str, mapping: &BTreeMap<String, String>) -> Result<String> {
-    let parsed = parse_card_text(text)?;
-    // A chart's click targets (`data-zt`, `[[…]]` in a chart fence) follow their Cards as Links do.
-    let body = link::rewrite_body(&parsed.body, mapping)?;
-    Ok(compose_card_text(&parsed.title, &body, &parsed.reverse))
 }
 
 fn shell_delete(command: DeleteCommand) -> Result<()> {
@@ -4398,481 +2638,10 @@ fn delete_success_line(result: &DeleteResult) -> String {
     }
 }
 
-struct DeleteResult {
-    deleted_count: usize,
-    moved: BTreeMap<String, String>,
-    /// The Tree root a keep-root delete retained.
-    root_kept: Option<String>,
-    /// Whether this delete reset the Topic allocation to zero (the whole-archive delete).
-    next_topic_reset: bool,
-}
-
-/// What a delete selects: one Card's successors, a whole tree, one tree's Regular Cards with its
-/// root kept (S11, #134), or every Card of the archive (S12, #135).
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum DeleteScope {
-    /// The Card and its successors.
-    Subtree,
-    /// The whole Tree, including its root Coordinate.
-    Tree { surviving_root_impact: Vec<String> },
-    /// Every Card of the tree except its root, which keeps its address and authored identity.
-    KeepRoot { root: String, workspace: Workspace },
-    /// Every Card of the archive, with the Topic allocation the delete resets (R264–R275).
-    All { next_topic_id: u64 },
-}
-
-struct DeletePlan {
-    scope: DeleteScope,
-    delete_set: BTreeSet<String>,
-    confirmation: String,
-    /// Links from Cards that stay to Cards that go, as (source, target): each breaks unless the
-    /// plan re-points it with `into`.
-    inbound: Vec<(String, String)>,
-    /// The Card that takes over those Links: a deleted part's content now lives there.
-    into: Option<String>,
-    /// The later Side successors of the same parent, each one letter down (`side_compaction_mapping`).
-    side_compaction: BTreeMap<String, String>,
-}
-
-impl DeletePlan {
-    /// The application gate this plan must pass before it prompts and again inside its
-    /// transaction. The whole-archive delete refuses on any active Lock record, so an orphaned or
-    /// damaged Locked tree still protects its promise (R272).
-    fn gate(&self) -> tree_lock::Change<'_> {
-        match self.scope {
-            DeleteScope::All { .. } => tree_lock::Change::DeleteAll,
-            DeleteScope::Subtree | DeleteScope::Tree { .. } | DeleteScope::KeepRoot { .. } => {
-                tree_lock::Change::Delete(self)
-            }
-        }
-    }
-
-    /// The root a keep-root plan retains, with its Workspace.
-    fn kept_root(&self) -> Option<(&str, Workspace)> {
-        match &self.scope {
-            DeleteScope::KeepRoot { root, workspace } => Some((root.as_str(), *workspace)),
-            DeleteScope::Subtree | DeleteScope::Tree { .. } | DeleteScope::All { .. } => None,
-        }
-    }
-
-    fn surviving_root_impact(&self) -> &[String] {
-        match &self.scope {
-            DeleteScope::Tree { surviving_root_impact } => surviving_root_impact,
-            _ => &[],
-        }
-    }
-
-    /// Re-point every Link into the deleted Cards to `into`, which must exist and stay.
-    fn into(mut self, conn: &Connection, into: &str) -> Result<Self> {
-        let target = load_card(conn, into)?;
-        if self.delete_set.contains(&target.address) {
-            bail!("`{into}` is deleted too; re-point the Links to a Card that stays");
-        }
-        self.into = Some(target.address);
-        Ok(self)
-    }
-
-    /// Each deleted Card that a staying Card links, mapped to `into`.
-    fn repoint_mapping(&self) -> BTreeMap<String, String> {
-        self.into
-            .as_ref()
-            .map(|into| {
-                self.inbound
-                    .iter()
-                    .map(|(_, target)| (target.clone(), into.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// The renames the delete applies: the side compaction, unless a Link that breaks targets an
-    /// address a renamed Card would take. Then every Card keeps its Location and the Link stays
-    /// broken (new Side successors take the next label after the highest, so the gap stays).
-    fn compaction(&self) -> BTreeMap<String, String> {
-        if self.compaction_kept_out() {
-            BTreeMap::new()
-        } else {
-            self.side_compaction.clone()
-        }
-    }
-
-    fn compaction_kept_out(&self) -> bool {
-        self.into.is_none()
-            && self
-                .inbound
-                .iter()
-                .any(|(_, target)| self.side_compaction.values().any(|new| new == target))
-    }
-}
-
-/// The delete plan of a span (S4, #232): its Cards with their Side successors go, and the rest of
-/// its chain moves up into the span's place. The second value says whether the plan closes a Direct
-/// chain: such a gap must close, so a span whose broken Links would land on the Cards that move up is
-/// refused unless `into` re-points them.
-fn span_delete_plan(conn: &Connection, from: &str, through: &str) -> Result<(DeletePlan, bool)> {
-    let card = load_card(conn, from)?;
-    if is_tree_root(&card) {
-        bail!("a span starts at a Regular Card, not the tree root `{from}`");
-    }
-    let (delete_set, close) = place::span_delete(&addresses(conn)?, &card.address, through)?;
-    let closes_chain = !close.is_empty();
-    let side_compaction = if closes_chain {
-        close
-    } else {
-        side_compaction_mapping(conn, &card.address, &delete_set)?
-    };
-    let inbound = links_into(conn, &delete_set)?;
-    Ok((
-        DeletePlan {
-            scope: DeleteScope::Subtree,
-            delete_set,
-            confirmation: "delete".to_string(),
-            inbound,
-            into: None,
-            side_compaction,
-        },
-        closes_chain,
-    ))
-}
-
-/// Links from Cards outside `delete_set` to Cards in it, once per (source, target).
-fn links_into(conn: &Connection, delete_set: &BTreeSet<String>) -> Result<Vec<(String, String)>> {
-    let mut found = BTreeSet::new();
-    if link_index::ready(conn) {
-        for target in delete_set {
-            // A source citing a promoted Card by its permanent handle breaks too.
-            for spelling in coord::spellings(conn, target)? {
-                for source in link_index::sources_linking(conn, [&spelling])? {
-                    if !delete_set.contains(&source) {
-                        found.insert((source, spelling.clone()));
-                    }
-                }
-            }
-        }
-        return Ok(found.into_iter().collect());
-    }
-    for card in load_cards(conn)? {
-        if delete_set.contains(&card.address) {
-            continue;
-        }
-        let parsed = parse_card_text(&card.text)?;
-        for occurrence in link::LinkBody::parse(&parsed.body)?.occurrences() {
-            if delete_set.contains(occurrence.target) {
-                found.insert((card.address.clone(), occurrence.target.to_string()));
-            }
-        }
-    }
-    Ok(found.into_iter().collect())
-}
-
-/// Deleting a Tree root removes its whole tree and must be confirmed by
-/// typing the root's own address; any other Card is confirmed with `delete`.
-fn delete_plan(conn: &Connection, at: &str) -> Result<DeletePlan> {
-    plan_delete(conn, at, false)
-}
-
-/// Emptying a Tree keeps its root: every other member goes, and the root's own
-/// address confirms the request (S11, #134).
-fn keep_root_delete_plan(conn: &Connection, at: &str) -> Result<DeletePlan> {
-    plan_delete(conn, at, true)
-}
-
-fn plan_delete(conn: &Connection, at: &str, keep_root: bool) -> Result<DeletePlan> {
-    let card = load_card(conn, at)?;
-    let is_tree_root = is_tree_root(&card);
-    if keep_root && !is_tree_root {
-        bail!("keep root takes a Tree root (a Topic like 3/0 or a Citation key); `{at}` is a Regular Card");
-    }
-    let tree = tree_id(&card.address);
-    let delete_set = if is_tree_root {
-        if coord::installed(conn) {
-            coord::tree_delete_classification(conn, tree, keep_root)?.0
-        } else {
-            addresses(conn)?
-                .into_iter()
-                .filter(|member| is_tree_member(member, tree))
-                .filter(|member| !keep_root || member != &card.address)
-                .collect()
-        }
-    } else {
-        descendant_locations(conn, &card.address)?
-    };
-    let scope = if keep_root {
-        DeleteScope::KeepRoot {
-            root: card.address.clone(),
-            workspace: card.workspace,
-        }
-    } else if is_tree_root {
-        let surviving_root_impact = if delete_set.contains(&card.address) {
-            Vec::new()
-        } else {
-            // With the root Card surviving, the delete set alone cannot identify the Tree.
-            coord::delete_tree_impact_lines(conn, &delete_set, &card.address)?
-        };
-        DeleteScope::Tree { surviving_root_impact }
-    } else {
-        DeleteScope::Subtree
-    };
-    let confirmation = if is_tree_root {
-        card.address.clone()
-    } else {
-        "delete".to_string()
-    };
-    let inbound = links_into(conn, &delete_set)?;
-    let side_compaction = if is_tree_root {
-        BTreeMap::new()
-    } else {
-        side_compaction_mapping(conn, &card.address, &delete_set)?
-    };
-    Ok(DeletePlan {
-        scope,
-        delete_set,
-        confirmation,
-        inbound,
-        into: None,
-        side_compaction,
-    })
-}
-
-/// The whole-archive delete selects every Card and resets the Topic allocation to zero; its
-/// confirmation is `delete all` (S12, #135 R237–R243, R264–R275).
-fn plan_delete_all(conn: &Connection) -> Result<DeletePlan> {
-    Ok(DeletePlan {
-        scope: DeleteScope::All {
-            next_topic_id: next_topic_id(conn)?,
-        },
-        delete_set: load_cards(conn)?
-            .into_iter()
-            .map(|card| card.address)
-            .collect(),
-        confirmation: "delete all".to_string(),
-        inbound: Vec::new(),
-        into: None,
-        side_compaction: BTreeMap::new(),
-    })
-}
-
-fn delete_verification_lines(plan: &DeletePlan) -> Vec<String> {
-    if let Some((root, workspace)) = plan.kept_root() {
-        return keep_root_verification_lines(plan, root, workspace);
-    }
-    if let DeleteScope::All { next_topic_id } = plan.scope {
-        return vec![
-            "delete verification:".to_string(),
-            format!("cards: {}", plan.delete_set.len()),
-            format!("next topic id: {next_topic_id} -> 0"),
-        ];
-    }
-    let mut lines = vec!["delete verification:".to_string()];
-    for location in &plan.delete_set {
-        lines.push(format!("delete {location}"));
-    }
-    let successors = if plan.surviving_root_impact().is_empty() {
-        plan.delete_set.len().saturating_sub(1)
-    } else {
-        plan.delete_set.len()
-    };
-    lines.push(format!("successors: {successors}"));
-    lines.extend_from_slice(plan.surviving_root_impact());
-    if !plan.inbound.is_empty() {
-        match &plan.into {
-            Some(into) => {
-                lines.push(format!(
-                    "links re-pointed to {into}: {}",
-                    plan.inbound.len()
-                ));
-                for (source, target) in &plan.inbound {
-                    lines.push(format!("{source}: [[{target}]] -> [[{into}]]"));
-                }
-            }
-            None => {
-                lines.push(format!("links that will break: {}", plan.inbound.len()));
-                for (source, target) in &plan.inbound {
-                    lines.push(format!("{source} -> {target}"));
-                }
-                if plan.compaction_kept_out() {
-                    lines.push(
-                        "later side successors keep their locations, so no card takes over a broken link"
-                            .to_string(),
-                    );
-                }
-            }
-        }
-    }
-    lines
-}
-
-/// How many breaking-Link pairs the keep-root plan prints before it states the exact remainder.
-const BREAKING_LINK_PREVIEW: usize = 20;
-
-/// The keep-root plan identifies the retained root, its Workspace, how many Regular Cards go,
-/// and every Link from a staying Card that will break (R251).
-fn keep_root_verification_lines(
-    plan: &DeletePlan,
-    root: &str,
-    workspace: Workspace,
-) -> Vec<String> {
-    let kind = if is_valid_topic_location(root) {
-        "Topic"
-    } else {
-        "Literature"
-    };
-    let mut lines = vec![
-        "delete verification:".to_string(),
-        format!("root kept: {root} ({kind}, {workspace} workspace)"),
-        format!("delete regular cards: {}", plan.delete_set.len()),
-    ];
-    if plan.inbound.is_empty() {
-        return lines;
-    }
-    lines.push(format!("links that will break: {}", plan.inbound.len()));
-    for (source, target) in plan.inbound.iter().take(BREAKING_LINK_PREVIEW) {
-        lines.push(format!("{source} -> {target}"));
-    }
-    if plan.inbound.len() > BREAKING_LINK_PREVIEW {
-        lines.push(format!(
-            "... and {} more",
-            plan.inbound.len() - BREAKING_LINK_PREVIEW
-        ));
-    }
-    lines
-}
-
 fn print_delete_verification(plan: &DeletePlan) {
     for line in delete_verification_lines(plan) {
         println!("{line}");
     }
-}
-
-fn apply_delete_plan(conn: &mut Connection, plan: DeletePlan) -> Result<DeleteResult> {
-    if let DeleteScope::All { next_topic_id } = plan.scope {
-        return apply_delete_all_plan(conn, plan, next_topic_id);
-    }
-    let root_kept = plan.kept_root().map(|(root, _)| root.to_string());
-    let compaction = plan.compaction();
-    let repoint = plan.repoint_mapping();
-    let host_work = match plan.kept_root() {
-        Some((root, _)) => coord::keep_root_has_host_work(conn, root)?,
-        None => matches!(plan.scope, DeleteScope::Tree { .. }),
-    };
-    if plan.delete_set.is_empty() && repoint.is_empty() && compaction.is_empty() && !host_work {
-        // An already empty unlocked Tree: the owner still confirmed the plan, and nothing is
-        // written, so no revision moves and no derived data is rebuilt (R262).
-        tree_lock::ensure_unlocked(&*conn, plan.gate())?;
-        return Ok(DeleteResult {
-            deleted_count: 0,
-            moved: compaction,
-            root_kept,
-            next_topic_reset: false,
-        });
-    }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tree_lock::ensure_unlocked(&tx, plan.gate())?;
-    let mut changes = link_index::Changes::default();
-    apply_delete_plan_into(&tx, &plan, &mut changes)?;
-    changes.finish(&tx)?;
-    tx.commit()?;
-    Ok(DeleteResult {
-        deleted_count: plan.delete_set.len(),
-        moved: compaction,
-        root_kept,
-        next_topic_reset: false,
-    })
-}
-
-/// The delete itself inside the caller's transaction, after its Lock gate: re-point, drop the index
-/// rows, delete, compact Side labels. `changes` gathers what it touched; the caller refreshes once,
-/// so a structural batch refreshes all its items together (S3, #231).
-fn apply_delete_plan_into(
-    tx: &Connection,
-    plan: &DeletePlan,
-    changes: &mut link_index::Changes,
-) -> Result<()> {
-    // A Lock that pins a mounted target refuses its delete on every path (`pinned-delete`).
-    coord_lock::ensure_delete_allowed(tx, &plan.delete_set)?;
-    let compaction = plan.compaction();
-    let repoint = plan.repoint_mapping();
-    scope::ensure_no_connection_rewrite(tx, &repoint)?;
-    // Re-point first, so a side compaction that renames `into` carries the new Links along.
-    if !repoint.is_empty() {
-        let cards = if link_index::ready(tx) {
-            link_index::rewrite_sources(tx, repoint.keys())?
-                .iter()
-                .map(|source| load_card(tx, source))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            load_cards(tx)?
-        };
-        for card in cards {
-            if plan.delete_set.contains(&card.address) {
-                continue;
-            }
-            let text = replace_link_locations(&card.text, &repoint)?;
-            if text != card.text {
-                tx.execute(
-                    "UPDATE cards SET text = ?1 WHERE row_id = ?2",
-                    params![text, card.row_id],
-                )?;
-                changes.resync(tx, &card.address)?;
-            }
-        }
-    }
-    changes.drop_sources(tx, &plan.delete_set)?;
-    // Coordinate retirement and the Card trigger's filing-pointer clear share this transaction.
-    if matches!(plan.scope, DeleteScope::Tree { .. }) {
-        coord::delete_tree_hosts(tx, &plan.delete_set, &plan.confirmation)?;
-    } else {
-        coord::delete_hosts(tx, &plan.delete_set, plan.kept_root().map(|(root, _)| root))?;
-    }
-    for address in &plan.delete_set {
-        tx.execute(
-            "DELETE FROM cards WHERE location = ?1 OR citation_key = ?1",
-            [address],
-        )?;
-    }
-    spread::follow(tx, &BTreeMap::new(), &plan.delete_set)?;
-    apply_location_mapping_tx(tx, &compaction, changes)
-}
-
-/// The whole-archive delete keeps today's `clear` effects on Cards, derived Links and the Topic
-/// allocation, and leaves config, dumps, artifacts, other metadata, receipts, Spread metadata and
-/// the ended Locks' history alone (R264–R269, R275).
-fn apply_delete_all_plan(
-    conn: &mut Connection,
-    plan: DeletePlan,
-    next_topic_id_before: u64,
-) -> Result<DeleteResult> {
-    // Only an already empty archive whose allocation is already zero has nothing to change, so the
-    // confirmed request writes nothing and advances no revision (R275).
-    if plan.delete_set.is_empty() && next_topic_id_before == 0 {
-        tree_lock::ensure_unlocked(&*conn, tree_lock::Change::DeleteAll)?;
-        return Ok(DeleteResult {
-            deleted_count: 0,
-            moved: BTreeMap::new(),
-            root_kept: None,
-            next_topic_reset: true,
-        });
-    }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tree_lock::ensure_unlocked(&tx, tree_lock::Change::DeleteAll)?;
-    coord::delete_all_hosts(&tx)?;
-    let deleted_count = tx.execute("DELETE FROM cards", [])?;
-    if link_index::ready(&tx) {
-        link_index::rebuild(&tx)?;
-        link_index::bump_revision(&tx)?;
-    }
-    tx.execute(
-        "INSERT INTO metadata(key, value) VALUES('next_topic_id', '0')
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [],
-    )?;
-    tx.commit()?;
-    Ok(DeleteResult {
-        deleted_count,
-        moved: BTreeMap::new(),
-        root_kept: None,
-        next_topic_reset: true,
-    })
 }
 
 /// Read exactly one confirmation line and remove only its line terminator, so a pipe, a wrong word
@@ -4885,154 +2654,6 @@ fn read_confirmation<R: BufRead>(input: &mut R, expected: &str) -> Result<()> {
         bail!("confirmation did not match");
     }
     Ok(())
-}
-
-fn side_compaction_mapping(
-    conn: &Connection,
-    deleted_root: &str,
-    delete_set: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>> {
-    let last = last_segment(deleted_root);
-    if !valid_side_label(last) {
-        return Ok(BTreeMap::new());
-    }
-    let Some(parent) = parent_location(deleted_root) else {
-        return Ok(BTreeMap::new());
-    };
-    let deleted_rank = side_label_to_number(last);
-    let cards = addresses(conn)?;
-    let mut occupied = coord::occupied_paths_in_tree(conn, tree_id(&parent))?;
-    occupied.extend(cards.iter().filter(|address| tree_id(address) == tree_id(&parent)).cloned());
-    let mut siblings = BTreeMap::new();
-    for path in occupied {
-        if parent_location(&path).as_deref() == Some(parent.as_str())
-            && let Some(label) = immediate_side_label(&path, &parent)
-        {
-            siblings.insert(side_label_to_number(&label), path);
-        }
-    }
-    // Keep an existing gap and leave Secondary siblings at their own slots.
-    if siblings.keys().copied().ne(1..=siblings.len() as u64)
-        || siblings.range((deleted_rank + 1)..).any(|(_, path)| !cards.contains(path))
-    {
-        return Ok(BTreeMap::new());
-    }
-    let mut prefix_map = BTreeMap::new();
-    for (rank, path) in siblings.range((deleted_rank + 1)..) {
-        prefix_map.insert(path.clone(), format!("{parent}|{}", number_to_side_label(rank - 1)));
-    }
-    let mut mapping = BTreeMap::new();
-    for address in cards {
-        if delete_set.contains(&address) {
-            continue;
-        }
-        for (old_prefix, new_prefix) in &prefix_map {
-            if address == *old_prefix || address.starts_with(&format!("{old_prefix}|")) {
-                let suffix = &address[old_prefix.len()..];
-                mapping.insert(address.clone(), format!("{new_prefix}{suffix}"));
-                break;
-            }
-        }
-    }
-    Ok(mapping)
-}
-
-/// Rename Locations through `mapping` and rewrite the Links to them. With the Link index only the
-/// sources that link a renamed Card are read and rewritten, and `changes` gathers what the caller
-/// refreshes once before its commit (S1, #229).
-fn apply_location_mapping_tx(
-    conn: &Connection,
-    mapping: &BTreeMap<String, String>,
-    changes: &mut link_index::Changes,
-) -> Result<()> {
-    apply_location_mapping_with_insert_tx(conn, mapping, changes, None)
-}
-
-fn apply_location_mapping_with_insert_tx(
-    conn: &Connection,
-    mapping: &BTreeMap<String, String>,
-    changes: &mut link_index::Changes,
-    pending: Option<(&str, &str)>,
-) -> Result<()> {
-    if mapping.is_empty() {
-        return Ok(());
-    }
-    // A Connection-homed Card (`~7`, `~7#4`) is never relocated by the legacy Location arithmetic:
-    // its stations move with move_placement and its home with promote_card.
-    if let Some(native) = mapping.keys().find(|address| address.starts_with('~')) {
-        bail!(
-            "`{native}` lives in a Connection tree: move its station with move_placement, or move its home into a Topic with promote_card"
-        );
-    }
-    // Legacy layout plans can include Secondary paths. Only canonical filing addresses
-    // have Card rows, authored Links, or Spread metadata to rewrite.
-    let authored = filing_link_mapping(conn, mapping)?;
-    scope::ensure_no_connection_rewrite(conn, &authored)?;
-    coord_lock::ensure_moves_allowed(conn, authored.keys().filter(|a| !a.starts_with("__")))?;
-    tree_lock::ensure_unlocked(conn, tree_lock::Change::Mapping(mapping))?;
-    let indexed = link_index::ready(conn);
-    let sources = if indexed {
-        link_index::rewrite_sources(conn, authored.keys())?
-    } else {
-        BTreeSet::new()
-    };
-    if pending.is_some() {
-        coord::sync_filing_moves_with_insert_tx(conn, mapping, pending)?;
-    } else {
-        coord::sync_filing_moves_tx(conn, mapping)?;
-    }
-    for old in authored.keys() {
-        conn.execute(
-            "UPDATE cards SET location = ?1 WHERE location = ?2",
-            params![format!("__moving__{old}"), old],
-        )?;
-    }
-    for (old, new) in &authored {
-        conn.execute(
-            "UPDATE cards SET location = ?1 WHERE location = ?2",
-            params![new, format!("__moving__{old}")],
-        )?;
-    }
-    let cards = if indexed {
-        sources
-            .iter()
-            .map(|source| load_card(conn, authored.get(source).unwrap_or(source)))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        load_cards(conn)?
-    };
-    // The rewritten bodies name exactly the re-keyed targets, so their rows need no re-read.
-    changes.renamed(conn, &authored)?;
-    for card in cards {
-        let text = replace_link_locations(&card.text, &authored)?;
-        if text != card.text {
-            conn.execute(
-                "UPDATE cards SET text = ?1 WHERE row_id = ?2",
-                params![text, card.row_id],
-            )?;
-            // Recomposing a body re-emits the generated tail as parsed; the refresh writes it
-            // back exactly, as the full regeneration did.
-            changes.rewrote(&card.address);
-        }
-    }
-    spread::follow(conn, &authored, &BTreeSet::new())
-}
-
-fn filing_link_mapping(
-    conn: &Connection,
-    mapping: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, String>> {
-    let mut authored = BTreeMap::new();
-    for (old, new) in mapping {
-        // The Literature metadata editor has already stored the root's new Citation key.
-        if stored_location_exists(conn, old)?
-            || (is_literature_tree_id(old)
-                && (citation_key_exists(conn, old)? || citation_key_exists(conn, new)?))
-        {
-            authored.insert(old.clone(), new.clone());
-        }
-    }
-    Ok(authored)
 }
 
 fn shell_move(at: &str, target: &place::Target, alone: bool) -> Result<()> {
@@ -5053,16 +2674,51 @@ fn shell_move(at: &str, target: &place::Target, alone: bool) -> Result<()> {
     Ok(())
 }
 
+struct InsertDraft {
+    plan: place::InsertPlan,
+    moved_coordinates: Vec<(String, String)>,
+}
+
+impl InsertDraft {
+    fn prepare(conn: &Connection, at: &str) -> Result<Self> {
+        let plan = place::insert_plan(conn, at)?;
+        tree_lock::ensure_unlocked(conn, tree_lock::Change::Mapping(&plan.mapping))?;
+        tree_lock::ensure_unlocked(conn, tree_lock::Change::CreateAt(&plan.location))?;
+        let tree = coord::resolve_any_tree(conn, &plan.location)?;
+        let shape = coord::load_tree_shape(conn, &tree)?;
+        let moved_coordinates = plan.mapping.keys().map(|path| {
+            let id = shape.by_coord.get(path)
+                .with_context(|| format!("Coordinate `{path}` is missing from the insertion plan's tree"))?;
+            let row = &shape.by_id[id];
+            Ok((row.coord_id.clone(), row.card_id.clone()))
+        }).collect::<Result<_>>()?;
+        Ok(Self { plan, moved_coordinates })
+    }
+
+    fn verify(&self, conn: &Connection) -> Result<()> {
+        let current = Self::prepare(conn, &self.plan.location)?;
+        if current.plan.mapping != self.plan.mapping
+            || current.plan.rewritten_links != self.plan.rewritten_links
+            || current.moved_coordinates != self.moved_coordinates
+        {
+            bail!("the insertion plan changed while the editor was open; run the command again");
+        }
+        Ok(())
+    }
+}
+
 /// Insert a new Card at `at`: confirm the renumbering, then write the Card.
 fn shell_insert(at: &str, typed: TypeArgs) -> Result<()> {
     let (card_type, term) = typed.create()?;
     let root = require_service_up()?;
-    let _lock = acquire_edit_lock(&root, "insert")?;
-    let mut conn = open_db(&root)?;
-    let plan = place::insert_plan(&conn, at)?;
-    tree_lock::ensure_unlocked(&conn, tree_lock::Change::Mapping(&plan.mapping))?;
-    tree_lock::ensure_unlocked(&conn, tree_lock::Change::CreateAt(&plan.location))?;
-    for line in place::insert_verification_lines(&plan) {
+    let (home, draft) = {
+        let _lock = acquire_edit_lock(&root, "insert")?;
+        let conn = open_db(&root)?;
+        let snapshot = conn.unchecked_transaction()?;
+        let card = load_card(&snapshot, at)?;
+        (CardHome::capture(&snapshot, &card)?, InsertDraft::prepare(&snapshot, &card.address)?)
+    };
+    for line in place::insert_verification_lines(&draft.plan) {
         println!("{line}");
     }
     let stdin = io::stdin();
@@ -5070,198 +2726,30 @@ fn shell_insert(at: &str, typed: TypeArgs) -> Result<()> {
     match run_editor(&regular_template())? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            let accepted = place::apply_insert_plan(
-                &mut conn,
-                &plan,
+            artifact::require_present(&root, &text)?;
+            let meta = CreateMeta {
                 card_type,
-                None,
-                term.as_deref(),
-                &text,
-            )?;
+                term,
+                ..CreateMeta::default()
+            };
+            let _lock = acquire_edit_lock(&root, "insert")?;
+            let mut conn = open_existing_db(&root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            home.verify(&tx)?;
+            draft.verify(&tx)?;
+            let accepted = place::apply_insert_plan_tx(&tx, &draft.plan, &meta, &text)?;
+            tx.commit()?;
             print_warnings(&accepted);
-            println!("{}", plan.location);
+            println!("{}", draft.plan.location);
             Ok(())
         }
     }
-}
-
-struct MovePlan {
-    mapping: BTreeMap<String, String>,
-    rewritten_links: usize,
-}
-
-fn move_plan(conn: &Connection, at: &str, new_location: &str) -> Result<MovePlan> {
-    let card = load_card(conn, at)?;
-    if card.is_lit {
-        bail!("Literature Card cannot be moved; edit metadata to change its Citation key");
-    }
-    if card.is_topic {
-        bail!("Topic Cards cannot be moved");
-    }
-    if !is_valid_regular_location(new_location) {
-        bail!("invalid move location `{new_location}`");
-    }
-    ensure_same_tree_kind_boundary(&card.address, new_location)?;
-    workspace::ensure_same_workspace(conn, &card.address, new_location)?;
-    let moved = descendant_locations(conn, at)?;
-    if moved.contains(new_location) {
-        bail!("cannot move a card into its own successors");
-    }
-    validate_move_target(conn, &moved, new_location)?;
-    let mapping = move_mapping(conn, at, new_location, &moved)?;
-    let conflicts: Vec<String> = mapping
-        .values()
-        .filter(|location| {
-            location_exists(conn, location).unwrap_or(false) && !moved.contains(*location)
-        })
-        .cloned()
-        .collect();
-    if !conflicts.is_empty() {
-        bail!(
-            "destination locations already exist: {}",
-            conflicts.join(", ")
-        );
-    }
-    let rewritten_links = count_rewritten_links(conn, &mapping)?;
-    Ok(MovePlan {
-        mapping,
-        rewritten_links,
-    })
-}
-
-fn move_verification_lines(plan: &MovePlan) -> Vec<String> {
-    let mut lines = vec!["move verification:".to_string()];
-    for (old, new) in &plan.mapping {
-        lines.push(format!("{old} -> {new}"));
-    }
-    lines.push(format!("moved cards: {}", plan.mapping.len()));
-    lines.push(format!("link macros rewritten: {}", plan.rewritten_links));
-    lines
 }
 
 fn print_move_verification(plan: &MovePlan) {
     for line in move_verification_lines(plan) {
         println!("{line}");
     }
-}
-
-fn apply_move_plan(conn: &mut Connection, plan: &MovePlan) -> Result<()> {
-    let tx = conn.transaction()?;
-    let mut changes = link_index::Changes::default();
-    apply_location_mapping_tx(&tx, &plan.mapping, &mut changes)?;
-    changes.finish(&tx)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Literature tree Cards stay in their originating Literature tree, and Topic
-/// tree Cards never move into a Literature tree.
-fn ensure_same_tree_kind_boundary(from: &str, to: &str) -> Result<()> {
-    let from_tree = tree_id(from);
-    let to_tree = tree_id(to);
-    if from_tree == to_tree {
-        return Ok(());
-    }
-    if is_literature_tree_id(from_tree) {
-        bail!("Literature tree Cards cannot leave Literature tree `{from_tree}`");
-    }
-    if is_literature_tree_id(to_tree) {
-        bail!("Topic tree Cards cannot move into Literature tree `{to_tree}`");
-    }
-    Ok(())
-}
-
-fn validate_move_target(
-    conn: &Connection,
-    moved: &BTreeSet<String>,
-    new_location: &str,
-) -> Result<()> {
-    let parent = parent_location(new_location).context("move target has no parent")?;
-    if !target_exists(conn, &parent)? || moved.contains(&parent) {
-        bail!("move target parent does not exist outside the moved subtree");
-    }
-    let last = last_segment(new_location);
-    if valid_side_label(last) {
-        let expected = next_side_successor(conn, &parent, moved)?;
-        if expected != new_location {
-            bail!("side successor move target must be the next available label: {expected}");
-        }
-    } else if direct_successor(&parent)? != new_location {
-        bail!("move target does not preserve direct successor rules");
-    }
-    Ok(())
-}
-
-fn move_mapping(
-    conn: &Connection,
-    old_root: &str,
-    new_root: &str,
-    moved: &BTreeSet<String>,
-) -> Result<BTreeMap<String, String>> {
-    let mut occupied = addresses(conn)?;
-    let old_tree = tree_id(old_root);
-    let new_tree = tree_id(new_root);
-    occupied.extend(coord::occupied_paths_in_tree(conn, old_tree)?);
-    if new_tree != old_tree {
-        occupied.extend(coord::occupied_paths_in_tree(conn, new_tree)?);
-    }
-    let mut mapping = BTreeMap::new();
-    for location in moved {
-        let edges = path_edges(old_root, location, &occupied)?;
-        let mut target = new_root.to_string();
-        for edge in edges {
-            target = match edge {
-                Edge::Direct => direct_successor(&target)?,
-                Edge::Side(label) => format!("{target}|{label}"),
-            };
-        }
-        mapping.insert(location.clone(), target);
-    }
-    Ok(mapping)
-}
-
-enum Edge {
-    Direct,
-    Side(String),
-}
-
-fn path_edges(root: &str, location: &str, existing: &BTreeSet<String>) -> Result<Vec<Edge>> {
-    if root == location {
-        return Ok(Vec::new());
-    }
-    let mut current = location.to_string();
-    let mut reversed = Vec::new();
-    while current != root {
-        let parent = parent_location(&current).context("location has no parent")?;
-        if !existing.contains(&parent) && parent != root {
-            bail!("missing parent `{parent}`");
-        }
-        let last = last_segment(&current);
-        if valid_side_label(last) {
-            reversed.push(Edge::Side(last.to_string()));
-        } else {
-            reversed.push(Edge::Direct);
-        }
-        current = parent;
-    }
-    reversed.reverse();
-    Ok(reversed)
-}
-
-fn count_rewritten_links(conn: &Connection, mapping: &BTreeMap<String, String>) -> Result<usize> {
-    let mapping = filing_link_mapping(conn, mapping)?;
-    if link_index::ready(conn) {
-        // One index row per authored macro, Term uses included (S2, #230).
-        return link_index::occurrences_of(conn, mapping.keys());
-    }
-    let mut count = 0;
-    for card in load_cards(conn)? {
-        let parsed = parse_card_text(&card.text)?;
-        count += link::LinkBody::parse(&parsed.body)?
-            .rewrite_targets(&mapping)
-            .count;
-    }
-    Ok(count)
 }
 
 /// `zt apply <plan.json> [--preview]` (S6, #234): the owner applies one batch plan, the same `items`
@@ -5394,6 +2882,133 @@ fn cmd_lsbk() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reserve_daemon(root: &Path, run_id: &str, pid: u32) {
+        let _lifecycle = lock_lifecycle(root).expect("lock lifecycle");
+        DaemonState::Starting {
+            run_id: run_id.to_owned(),
+            pid,
+            requested: unix_seconds(),
+        }
+        .write(root)
+        .expect("reserve a run");
+    }
+
+    #[test]
+    fn daemon_election_rejects_duplicates_while_the_winner_holds_lifetime() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let pid = std::process::id();
+        reserve_daemon(root, "winner", pid);
+        assert!(elect_daemon(root, "other", pid).unwrap().is_none());
+        assert!(elect_daemon(root, "winner", pid + 1).unwrap().is_none());
+        let lifetime = elect_daemon(root, "winner", pid).unwrap().expect("winner");
+        assert!(elect_daemon(root, "winner", pid).unwrap().is_none());
+        assert!(elect_daemon(root, "other", pid).unwrap().is_none());
+        let _lifecycle = lock_lifecycle(root).unwrap();
+        assert_eq!(lifetime_held(root).unwrap(), Some(true));
+        drop(lifetime);
+    }
+
+    #[test]
+    fn stop_revokes_a_starting_run_before_or_after_lifetime_election() {
+        for elected in [false, true] {
+            let temp = tempfile::tempdir().expect("archive");
+            let root = temp.path();
+            let pid = std::process::id();
+            reserve_daemon(root, "cancelled", pid);
+            let lifetime = elected.then(|| elect_daemon(root, "cancelled", pid).unwrap().unwrap());
+            assert!(stop_service(root).unwrap());
+            assert_eq!(
+                DaemonState::read(root).unwrap(),
+                Some(DaemonState::Stopping {
+                    run_id: "cancelled".to_owned(),
+                })
+            );
+            assert!(wait_for_start(root, "cancelled").is_err());
+            assert!(
+                !publish_ready(root, "cancelled", pid, DaemonGui::Url("url".to_owned())).unwrap()
+            );
+            assert!(elect_daemon(root, "cancelled", pid).unwrap().is_none());
+            assert!(!service_path(root).exists());
+            assert!(!is_service_up(root));
+            drop(lifetime);
+            reserve_daemon(root, "replacement", pid);
+            assert!(elect_daemon(root, "cancelled", pid).unwrap().is_none());
+            assert!(elect_daemon(root, "replacement", pid).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn stop_revokes_an_expired_starting_run() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let pid = std::process::id();
+        let run_id = "expired";
+        DaemonState::Starting {
+            run_id: run_id.to_owned(),
+            pid,
+            requested: unix_seconds().saturating_sub(START_TIMEOUT.as_secs() + 1),
+        }
+        .write(root)
+        .unwrap();
+        assert!(matches!(
+            service_view(root, DaemonState::read(root).unwrap(), None),
+            ServiceView::Down
+        ));
+
+        assert!(stop_service(root).unwrap());
+        assert_eq!(
+            DaemonState::read(root).unwrap(),
+            Some(DaemonState::Stopping {
+                run_id: run_id.to_owned(),
+            })
+        );
+        assert!(elect_daemon(root, run_id, pid).unwrap().is_none());
+        assert!(!publish_ready(root, run_id, pid, DaemonGui::Url("url".to_owned())).unwrap());
+        assert!(!service_path(root).exists());
+    }
+
+    #[test]
+    fn startup_waiter_rejects_ready_after_lifetime_ends() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let pid = std::process::id();
+        let run_id = "exited";
+        reserve_daemon(root, run_id, pid);
+        let lifetime = elect_daemon(root, run_id, pid).unwrap().expect("winner");
+        assert!(publish_ready(root, run_id, pid, DaemonGui::Url("url".to_owned())).unwrap());
+        assert_eq!(wait_for_start(root, run_id).unwrap().pid, pid);
+        drop(lifetime);
+
+        match wait_for_start(root, run_id) {
+            Err(error) => assert!(error.to_string().contains("daemon exited during startup")),
+            Ok(_) => panic!("startup succeeded despite the released lifetime lock"),
+        }
+    }
+
+    #[test]
+    fn gui_bind_error_is_reported_for_a_ready_service() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let pid = std::process::id();
+        reserve_daemon(root, "degraded", pid);
+        let _lifetime = elect_daemon(root, "degraded", pid).unwrap().expect("winner");
+        let error = "address already in use";
+        let (gui, status) = daemon_gui_status(root, Err(anyhow::anyhow!("{error}")));
+        assert!(gui.is_none());
+        assert!(publish_ready(root, "degraded", pid, status).unwrap());
+        let record = read_record(&service_state_path(root)).expect("service record");
+        assert_eq!(record["state"], "ready");
+        assert_eq!(record["gui"], serde_json::json!({"error": error}));
+        let ready = running_service(root).expect("service remains up");
+        assert_eq!(ready.pid, pid);
+        assert_eq!(
+            ready.gui.unwrap().line(),
+            "gui: degraded (address already in use)"
+        );
+        assert!(gui::recorded_url(root).is_none());
+    }
 
     /// #253: a dump only reads, so it does not take the edit lock: it is taken while another
     /// client writes, and its one read transaction still describes one archive state (WAL).
@@ -5552,25 +3167,42 @@ mod tests {
 
     #[test]
     fn move_boundary_keeps_literature_trees_closed() {
-        ensure_same_tree_kind_boundary("Smith2024/1|a", "Smith2024/2").unwrap();
-        ensure_same_tree_kind_boundary("0/1|a", "1/2").unwrap();
+        use crate::coord::{TreeRecord, TreeRole, ensure_same_tree_kind_boundary};
+
+        let tree = |key: &str, role| TreeRecord {
+            tree_id: key.to_string(),
+            role,
+            workspace: Workspace::Agent,
+            public_key: key.to_string(),
+            display_num: None,
+            root_card_id: String::new(),
+            purpose: None,
+            next_local_seq: 1,
+            created_at: String::new(),
+        };
+        let smith = tree("Smith2024", TreeRole::Literature);
+        let jones = tree("Jones2025", TreeRole::Literature);
+        let first = tree("0", TreeRole::Topic);
+        let second = tree("1", TreeRole::Topic);
+        ensure_same_tree_kind_boundary(&smith, &smith).unwrap();
+        ensure_same_tree_kind_boundary(&first, &second).unwrap();
         assert_eq!(
-            ensure_same_tree_kind_boundary("Smith2024/1", "Jones2025/1")
+            ensure_same_tree_kind_boundary(&smith, &jones)
                 .unwrap_err()
                 .to_string(),
-            "Literature tree Cards cannot leave Literature tree `Smith2024`"
+            "Literature tree Cards cannot leave `Smith2024`"
         );
         assert_eq!(
-            ensure_same_tree_kind_boundary("Smith2024/1", "0/2")
+            ensure_same_tree_kind_boundary(&smith, &first)
                 .unwrap_err()
                 .to_string(),
-            "Literature tree Cards cannot leave Literature tree `Smith2024`"
+            "Literature tree Cards cannot leave `Smith2024`"
         );
         assert_eq!(
-            ensure_same_tree_kind_boundary("0/1", "Smith2024/2")
+            ensure_same_tree_kind_boundary(&first, &smith)
                 .unwrap_err()
                 .to_string(),
-            "Topic tree Cards cannot move into Literature tree `Smith2024`"
+            "Cards filed elsewhere cannot enter Literature tree `Smith2024`"
         );
     }
 }

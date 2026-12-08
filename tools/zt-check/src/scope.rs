@@ -17,13 +17,23 @@ pub fn is_topic_address(address: &str) -> bool {
     !tree.is_empty() && tree.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn authored_slice(text: &str) -> &str {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == REVERSE_LINKS {
+            return &text[..offset];
+        }
+        offset += line.len();
+    }
+    text
+}
+
 /// The Topic-tree Link targets of authored text, ignoring the generated Reverse links section.
 /// R0272 (S12, #154): each macro's actual target comes from the shared Link scan, so a Term use
 /// names the address after `@`, never the `label@target` text the old bracket regex reported. A
 /// malformed Term-like macro is no Link; the strict write path refuses it on its own.
 pub fn topic_links(text: &str) -> Vec<String> {
-    let authored = text.split(REVERSE_LINKS).next().unwrap_or_default();
-    link_occurrences(authored)
+    link_occurrences(authored_slice(text))
         .into_iter()
         .filter(|occurrence| match occurrence.form {
             LinkForm::Ordinary => true,
@@ -59,8 +69,18 @@ pub fn literature_violation(tool: &str, arguments: &Value) -> Option<Violation> 
             "",
             format!("{scope}: it creates no Topic tree; Topic trees belong to zt-idea-grow"),
         ),
-        "create_successor" | "edit_card" | "insert_card" | "move_card" | "delete_card" | "edit_literature_metadata" | "set_literature_type" => {
-            for name in ["at", "before", "to", "into"] {
+        "create_successor"
+        | "edit_card"
+        | "insert_card"
+        | "move_card"
+        | "delete_card"
+        | "move_span"
+        | "delete_span"
+        | "indent"
+        | "outdent"
+        | "edit_literature_metadata"
+        | "set_literature_type" => {
+            for name in ["at", "before", "to", "into", "after", "side_of", "from", "through"] {
                 let address = text(name);
                 if is_topic_address(address) {
                     return violation(
@@ -70,7 +90,7 @@ pub fn literature_violation(tool: &str, arguments: &Value) -> Option<Violation> 
                     );
                 }
             }
-            if text("type").eq_ignore_ascii_case("hub") {
+            if text("type").trim().eq_ignore_ascii_case("hub") {
                 return violation("hub", text("at"), format!("{scope}: it makes or changes no Hub Card; hubs belong to zt-idea-grow"));
             }
             authored_topic_links(arguments, text("at"))
@@ -160,6 +180,15 @@ mod tests {
         assert!(topic_links("only [[Smith2024/1|a]] here").is_empty());
     }
 
+    #[test]
+    fn inline_reverse_marker_does_not_hide_authored_topic_links() {
+        let body = format!(
+            "This paragraph mentions {REVERSE_LINKS} inline.\r\n\r\n\
+             [[0/1]]\r\n\r\n  {REVERSE_LINKS} \r\n\r\n[[0/2]]"
+        );
+        assert_eq!(topic_links(&body), vec!["0/1".to_string()]);
+    }
+
     /// R0272/S12-AC02 (S12, #154): a Term use of a Topic-tree Card is refused by the address after
     /// `@`; malformed Term-like markup is no Link and never one concatenated address.
     #[test]
@@ -181,11 +210,39 @@ mod tests {
         assert_eq!(reason("move_card", json!({ "at": "Smith2024/1|a", "to": "12/1|b" })), Some("topic_tree"));
         assert_eq!(reason("delete_card", json!({ "at": "Smith2024/3", "into": "12/1" })), Some("topic_tree"));
         assert_eq!(reason("create_successor", json!({ "at": "Smith2024/1", "title": "x", "type": "hub" })), Some("hub"));
+        assert_eq!(reason("create_successor", json!({ "at": "Smith2024/1", "title": "x", "type": " HuB " })), Some("hub"));
         assert_eq!(reason("edit_card", json!({ "at": "Smith2024/1|a", "text": "# t\n\n[[3/1]]" })), Some("topic_link"));
         assert_eq!(reason("edit_card", json!({ "at": "Smith2024/1|a", "owned_paragraph": { "text": "对照 [[3/1]]。" } })), Some("topic_link"));
         assert_eq!(reason("create_successor", json!({ "at": "Smith2024/1", "kind": "side", "title": "x", "body": "依赖 [[Smith2024/1]]，对照 [[Jones2020/2|a]]。" })), None);
         assert_eq!(reason("edit_card", json!({ "at": "Smith2024/1|a", "body": "x\n\n<!-- zt:reverse-links -->\n## Reverse links\n\n- [[408/1]] t" })), None);
         assert_eq!(reason("create_literature", json!({ "bibtex": "@book{Smith2024, title={T}}" })), None);
         assert_eq!(reason("get_card", json!({ "at": "408/1" })), None);
+    }
+
+    #[test]
+    fn literature_scope_refuses_topic_destinations_and_span_endpoints() {
+        for tool in ["move_card", "insert_card", "move_span"] {
+            for (field, address) in [("after", "0/1"), ("side_of", "3/2")] {
+                let mut args = if tool == "move_span" {
+                    json!({"from": "Smith2024/1", "through": "Smith2024/2"})
+                } else {
+                    json!({"at": "Smith2024/1"})
+                };
+                args[field] = json!(address);
+                let refusal = literature_violation(tool, &args).unwrap();
+                assert_eq!(refusal.reason, "topic_tree", "{tool} {field}");
+                assert_eq!(refusal.at, address);
+
+                args[field] = json!("Smith2024/3");
+                assert!(literature_violation(tool, &args).is_none(), "{tool} {field}");
+            }
+        }
+        for (field, address) in [("from", "0/1"), ("through", "3/2")] {
+            let mut args = json!({"from": "Smith2024/1", "through": "Smith2024/2", "after": "Smith2024/3"});
+            args[field] = json!(address);
+            let refusal = literature_violation("move_span", &args).unwrap();
+            assert_eq!(refusal.reason, "topic_tree");
+            assert_eq!(refusal.at, address);
+        }
     }
 }

@@ -455,7 +455,7 @@ fn translate(mapping: &Value, at: &str) -> String {
         .to_string()
 }
 
-/// The Spread document the page posts to `/api/spreads`.
+/// The proposed Spread document in a save request.
 fn spread_document(spreads: &Value, id: &str, name: &str, question: &str, cards: &[(&str, f64)]) -> Value {
     let mut doc = spreads.clone();
     doc["spreads"].as_array_mut().expect("spreads list").push(json!({
@@ -759,10 +759,9 @@ fn the_owner_writes_change_only_what_they_write_and_survive_a_restart() {
     // Keep the Ask proposal: one Spread with the whole question, no Card changed (S16, D233).
     let question = "为什么策略互补会产生多重均衡？";
     let ask = gui.post("/api/ask", &json!({ "question": question }));
-    let kept = gui.post(
-        "/api/spreads",
-        &keep_document(&gui.get("/api/spreads"), &ask, "kept-release"),
-    );
+    let base = gui.get("/api/spreads");
+    let doc = keep_document(&base, &ask, "kept-release");
+    let kept = gui.post("/api/spreads", &json!({ "base": base, "doc": doc }));
     let spread = kept_spread(&kept, "kept-release");
     assert_eq!(spread["question"], json!(question));
     assert_eq!(spread["name"], json!(question), "a short question is no cut name");
@@ -778,7 +777,7 @@ fn the_owner_writes_change_only_what_they_write_and_survive_a_restart() {
     );
     let reply = gui.post(
         "/api/reply",
-        &json!({ "at": f.book_b, "base": target["authored_fingerprint"], "text": text }),
+        &json!({ "at": f.book_b, "card_id": target["card_id"], "base": target["authored_fingerprint"], "text": text }),
     );
     assert_eq!(reply["saved"], json!(true), "{reply}");
     assert_eq!(reply["kind"], json!("illustrates"));
@@ -829,7 +828,7 @@ fn the_owner_writes_change_only_what_they_write_and_survive_a_restart() {
     let before_stale = gui.get("/api/graph");
     let stale = gui.post(
         "/api/reply",
-        &json!({ "at": f.book_b, "base": target["authored_fingerprint"], "text": text }),
+        &json!({ "at": f.book_b, "card_id": target["card_id"], "base": target["authored_fingerprint"], "text": text }),
     );
     assert_eq!(stale["saved"], json!(false), "{stale}");
     assert_eq!(stale["reason"], json!("target_changed"));
@@ -941,14 +940,15 @@ fn moves_a_citation_change_and_a_delete_keep_the_saved_state_current() {
     let gui = home.gui();
     let mut mcp = home.mcp();
     // One kept Spread holding the Idea Card a move renumbers and the book Card a rename renames.
+    let base = gui.get("/api/spreads");
     let doc = spread_document(
-        &gui.get("/api/spreads"),
+        &base,
         "release",
         "Release set",
         "这套卡说明什么？",
         &[(f.idea.as_str(), 0.0), (f.book_b.as_str(), 236.0)],
     );
-    let saved = gui.post("/api/spreads", &doc);
+    let saved = gui.post("/api/spreads", &json!({ "base": base, "doc": doc }));
     assert_eq!(
         spread_addresses(&kept_spread(&saved, "release")),
         vec![f.idea.clone(), f.book_b.clone()]

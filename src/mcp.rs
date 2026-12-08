@@ -11,10 +11,11 @@ use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
+use crate::connection::optional_plan_hash;
 use crate::literature::LiteratureType;
-use crate::model::{Emphasis, Facet, Level};
-use crate::ops::{self, Outcome, Snapshot, Successor};
-use crate::{Access, CardType, Workspace};
+use crate::model::Facet;
+use crate::ops::{self, Outcome, Snapshot};
+use crate::Access;
 
 /// Every change made through MCP is limited to the agent Workspace.
 const ACCESS: Access = Access::Agent;
@@ -154,19 +155,14 @@ repeat the call with the `confirm` text the plan names to apply it. The scholar_
 bridge; file a paper you use as a Literature Card and cite its DOI. To show a paper's figure in a Card, list the Work's figures with scholar_archive_read `list_work_artifacts`, take one with scholar_archive_artifact, and paste the `![caption](artifact:<sha256>)` Markdown it returns. To point a reader at the source document itself (a PDF or Markdown the archive manages), write a Document link `[label](scholar:<file_id>)` (add `#page=12` for a PDF page); scholar_archive_file returns one as `link`.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    // The connection's Write scope is fixed before the first message, so a bad declaration fails
-    // the start instead of leaving a client in a wider scope than it asked for.
-    let scope = crate::scope::WriteScope::from_args(args)?;
-    // R315: a declared value outside the documented range is reported once, here, instead of
-    // quietly turning a batch client's long patience back into the ordinary short bound.
-    if let Some(note) = patience_note()
-        && let Ok(root) = crate::require_archive_root()
-    {
-        crate::log_event(&root, &note).ok();
-    }
+    let mut scope = crate::scope::WriteScope::from_args(args)?;
+    bind_startup_scope(&mut scope, crate::require_archive_root())?;
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
-    let mut server = Server { initialized: false, scope };
+    let mut server = Server {
+        state: State::New,
+        scope,
+    };
     for line in stdin.lock().lines() {
         let line = line.context("failed to read an MCP message")?;
         if line.trim().is_empty() {
@@ -180,9 +176,39 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn bind_startup_scope(scope: &mut crate::scope::WriteScope, root: Result<PathBuf>) -> Result<()> {
+    let required = scope.has_declarations();
+    let root = match root {
+        Ok(root) => root,
+        Err(error) if required => return Err(error),
+        Err(_) => return Ok(()),
+    };
+    // R315: report invalid edit patience once at startup.
+    if let Some(note) = patience_note() {
+        crate::log_event(&root, &note).ok();
+    }
+    let conn = match crate::open_existing_db(&root) {
+        Ok(conn) => conn,
+        Err(error) if required => return Err(error),
+        Err(_) => return Ok(()),
+    };
+    let view = conn.unchecked_transaction()?;
+    scope.bind(&view)?;
+    view.rollback()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    New,
+    AwaitInitialized(&'static str),
+    Ready(&'static str),
+}
+
 #[derive(Default)]
 struct Server {
-    initialized: bool,
+    state: State,
     /// This connection's Write scope and the Cards it has made.
     scope: crate::scope::WriteScope,
 }
@@ -201,6 +227,25 @@ impl Server {
         };
         match message {
             Value::Array(batch) => {
+                if !matches!(
+                    self.state,
+                    State::AwaitInitialized("2025-03-26") | State::Ready("2025-03-26")
+                ) {
+                    return Some(
+                        error_response(
+                            Value::Null,
+                            -32600,
+                            "invalid request: JSON-RPC batches require protocol version 2025-03-26",
+                        )
+                        .to_string(),
+                    );
+                }
+                if batch.is_empty() {
+                    return Some(
+                        error_response(Value::Null, -32600, "invalid request: empty JSON-RPC batch")
+                            .to_string(),
+                    );
+                }
                 let replies = batch
                     .into_iter()
                     .filter_map(|message| self.handle(message))
@@ -219,52 +264,104 @@ impl Server {
                 "invalid request: expected a JSON object",
             ));
         };
-        let id = object.get("id").cloned();
-        let Some(method) = object.get("method").and_then(Value::as_str) else {
-            // A response from the client: nothing to answer.
-            return id.map(|id| error_response(id, -32600, "invalid request: missing method"));
+        let id = object.get("id");
+        let valid_id = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64());
+        let invalid = |message| {
+            Some(error_response(
+                valid_id.cloned().unwrap_or(Value::Null),
+                -32600,
+                message,
+            ))
         };
-        let params = object.get("params").cloned().unwrap_or(Value::Null);
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return invalid("invalid request: jsonrpc must be \"2.0\"");
+        }
+        if id.is_some() && valid_id.is_none() {
+            return invalid("invalid request: id must be a string or integer");
+        }
+        let Some(method) = object.get("method").and_then(Value::as_str) else {
+            return invalid("invalid request: method must be a string");
+        };
+        let params = object.get("params");
+        let initialize_request = method == "initialize" && id.is_some();
+        if !initialize_request
+            && params.is_some_and(|params| !params.is_object() && !params.is_array())
+        {
+            return invalid("invalid request: params must be an object or array");
+        }
         let Some(id) = id else {
-            if method == "notifications/initialized" {
-                self.initialized = true;
+            if method == "notifications/initialized"
+                && let State::AwaitInitialized(version) = self.state
+            {
+                self.state = State::Ready(version);
             }
             return None;
         };
-        Some(match self.request(method, &params) {
+        Some(match self.request(method, params.unwrap_or(&Value::Null)) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(RpcError { code, message }) => error_response(id, code, &message),
+            Err(RpcError { code, message }) => error_response(id.clone(), code, &message),
         })
     }
 
+    fn initialize(&mut self, params: &Value) -> std::result::Result<Value, RpcError> {
+        let params = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_params("initialize params must be an object"))?;
+        let requested = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::invalid_params("initialize params must include a string `protocolVersion`")
+            })?;
+        let version = PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|version| *version == requested)
+            .unwrap_or(PROTOCOL_VERSIONS[0]);
+        self.state = State::AwaitInitialized(version);
+        Ok(json!({
+            "protocolVersion": version,
+            "capabilities": { "tools": { "listChanged": false } },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "title": "ZT slip-box",
+                "version": crate::VERSION,
+            },
+            // The checker contract this stdio process carries (design 8.3,
+            // R0198). The authoritative facts come from the running
+            // service's read/write replies, because a proxy and a daemon
+            // can be different builds.
+            "zt_check_version": zt_check::VERSION,
+            "check_contract": {
+                "rule_version": zt_check::contract::RULE_VERSION,
+                "diagnostic_schema": zt_check::contract::DIAGNOSTIC_SCHEMA,
+                "applicability_version": zt_check::contract::APPLICABILITY_VERSION,
+            },
+            "instructions": INSTRUCTIONS,
+        }))
+    }
+
     fn request(&mut self, method: &str, params: &Value) -> std::result::Result<Value, RpcError> {
-        match method {
-            "initialize" => {
-                let requested = params.get("protocolVersion").and_then(Value::as_str);
-                let version = requested
-                    .filter(|version| PROTOCOL_VERSIONS.contains(version))
-                    .unwrap_or(PROTOCOL_VERSIONS[0]);
-                Ok(json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "title": "ZT slip-box",
-                        "version": crate::VERSION,
-                    },
-                    // The checker contract this stdio process carries (design 8.3,
-                    // R0198). The authoritative facts come from the running
-                    // service's read/write replies, because a proxy and a daemon
-                    // can be different builds.
-                    "zt_check_version": zt_check::VERSION,
-                    "check_contract": {
-                        "rule_version": zt_check::contract::RULE_VERSION,
-                        "diagnostic_schema": zt_check::contract::DIAGNOSTIC_SCHEMA,
-                        "applicability_version": zt_check::contract::APPLICABILITY_VERSION,
-                    },
-                    "instructions": INSTRUCTIONS,
-                }))
+        if method == "initialize" {
+            return match self.state {
+                State::New => self.initialize(params),
+                _ => Err(RpcError {
+                    code: -32600,
+                    message: "invalid request: initialize was already received".to_string(),
+                }),
+            };
+        }
+        let version = match self.state {
+            State::New => return Err(RpcError::not_initialized("send initialize first")),
+            State::AwaitInitialized(version) if method == "ping" => version,
+            State::AwaitInitialized(_) => {
+                return Err(RpcError::not_initialized(
+                    "send notifications/initialized first",
+                ));
             }
+            State::Ready(version) => version,
+        };
+        match method {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
             "tools/call" => {
@@ -279,6 +376,13 @@ impl Server {
                         "tool `arguments` must be an object",
                     ));
                 }
+                if name == "edit_card"
+                    && arguments.get("base").is_some_and(|base| !base.is_string())
+                {
+                    return Err(RpcError::invalid_params(
+                        "edit_card argument `base` must be a string",
+                    ));
+                }
                 if !tool_definitions()
                     .iter()
                     .any(|tool| tool["name"].as_str() == Some(name))
@@ -287,7 +391,7 @@ impl Server {
                 }
                 Ok(match call_tool(name, arguments, &mut self.scope) {
                     Ok(value) => {
-                        let result = tool_result(value, false);
+                        let result = tool_result(version, value, false);
                         if matches!(name, "get_cards" | "get_tree" | "export_titles" | "get_terms") || (name == "apply_batch" && arguments["preview"] == true) {
                             let size = serde_json::to_vec(&result)
                                 .map_err(|e| {
@@ -299,6 +403,7 @@ impl Server {
                             let limit = reply_limit();
                             if size > limit {
                                 tool_result(
+                                    version,
                                     crate::read::Limit {
                                         kind: "reply_bytes",
                                         limit,
@@ -315,6 +420,7 @@ impl Server {
                         }
                     }
                     Err(error) => tool_result(
+                        version,
                         error
                             .downcast_ref::<crate::read::Limit>()
                             .map(crate::read::Limit::value)
@@ -348,6 +454,13 @@ struct RpcError {
 }
 
 impl RpcError {
+    fn not_initialized(next: &str) -> Self {
+        Self {
+            code: -32002,
+            message: format!("server not initialized: {next}"),
+        }
+    }
+
     fn invalid_params(message: &str) -> Self {
         Self {
             code: -32602,
@@ -360,13 +473,13 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn tool_result(value: Value, is_error: bool) -> Value {
+fn tool_result(version: &str, value: Value, is_error: bool) -> Value {
     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
     let mut result = json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
     });
-    if value.is_object() {
+    if matches!(version, "2025-06-18" | "2025-11-25") && value.is_object() {
         result["structuredContent"] = value;
     }
     result
@@ -383,7 +496,7 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
             .get("file_id")
             .and_then(Value::as_u64)
             .context("missing integer argument `file_id`")?;
-        let path = string_arg(args, "path")?;
+        let path = ops::string_arg(args, "path")?;
         let caption = args.get("caption").and_then(Value::as_str);
         let mut bridge = crate::scholar::Bridge::connect()?;
         return crate::scholar::keep_artifact(&mut bridge, &root, file_id, &path, caption);
@@ -392,30 +505,19 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
         return call_scholar_tool(name, args);
     }
     let root = archive_root()?;
-    // Every writer below checks its real Link rewrites against a Literature scope.
-    let _rewrites = scope.rewrite_guard(name);
     if name != "delete_card" && crate::connection::is_tool(name) {
-        if crate::connection::is_write_tool(name) {
-            scope.check(&crate::open_db(&root)?, name, args, &Default::default())?;
-        }
-        return crate::connection::run(&root, ACCESS, name, args);
-    }
-    if name != "delete_card"
-        && (matches!(
-            name,
-            "edit_literature_metadata" | "set_literature_type" | "move_card" | "insert_card"
-        ) || crate::tree_ops::is_structural(name))
-    {
-        // These writers open their own transaction; the scope check reads only the addresses the
-        // call names and, for a change, the named Card's type, before any plan is made.
-        scope.check(&crate::open_db(&root)?, name, args, &Default::default())?;
+        return crate::connection::run_scoped(&root, ACCESS, name, args, scope);
     }
     match name {
-        "apply_batch" => crate::batch::apply(&root, args, scope),
+        "apply_batch" => {
+            crate::batch::apply_with_patience(&root, ACCESS, args, scope, edit_patience())
+        }
         "list_workspaces" => crate::read::workspaces(&root),
-        "list_trees" => crate::read::trees(&root, optional_workspace(args)?, optional_zone(args)?),
+        "list_trees" => {
+            crate::read::trees(&root, ops::optional_workspace(args)?, optional_zone(args)?)
+        }
         "get_tree" => {
-            let tree = string_arg(args, "tree")?;
+            let tree = ops::string_arg(args, "tree")?;
             let bodies = args
                 .get("bodies")
                 .map(|v| v.as_bool().context("argument `bodies` must be a boolean"))
@@ -430,42 +532,15 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
             crate::read::tree(&root, &tree, bodies, term_links)
         }
         "export_titles" => {
-            crate::read::titles(&root, optional_workspace(args)?, optional_zone(args)?)
+            crate::read::titles(&root, ops::optional_workspace(args)?, optional_zone(args)?)
         }
-        "get_card" => {
-            let at = string_arg(args, "at")?;
-            crate::read::card(&root, &at, term_links_arg(args)?)
-        }
-        "get_cards" => {
-            let addresses = args
-                .get("addresses")
-                .and_then(Value::as_array)
-                .context("missing array argument `addresses`")?
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .context("each address must be a string")
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let text = match args
-                .get("view")
-                .map(|v| v.as_str().context("argument `view` must be full or text"))
-                .transpose()?
-                .unwrap_or("full")
-            {
-                "full" => false,
-                "text" => true,
-                other => bail!("unknown Card view `{other}`; expected full or text"),
-            };
-            crate::read::cards(&root, &addresses, text, term_links_arg(args)?)
-        }
+        "get_card" | "get_cards" => card_read(&root, name, args),
         "get_model" => {
-            let at = string_arg(args, "at")?;
+            let at = ops::string_arg(args, "at")?;
             crate::read::model(&root, &at)
         }
         "get_hub" => {
-            let at = string_arg(args, "at")?;
+            let at = ops::string_arg(args, "at")?;
             let limits = crate::hub::Limits::from_args(args)?;
             let entries = crate::entry::EntryArgs::from_args(args)?;
             crate::read::hubs(&root, Some(&at), None, &limits, &entries)
@@ -475,15 +550,15 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
             crate::read::hubs(
                 &root,
                 None,
-                optional_workspace(args)?,
+                ops::optional_workspace(args)?,
                 &limits,
                 &crate::entry::EntryArgs::default(),
             )
         }
         "get_register" => {
-            let workspace = crate::Workspace::parse(&string_arg(args, "workspace")?)?;
+            let workspace = crate::Workspace::parse(&ops::string_arg(args, "workspace")?)?;
             let entries = crate::entry::EntryArgs::from_args(args)?;
-            let terms_for = optional_string(args, "at")?;
+            let terms_for = ops::optional_string(args, "at")?;
             let terms_for = (!terms_for.is_empty()).then_some(terms_for);
             crate::read::register(&root, workspace, &entries, terms_for.as_deref())
         }
@@ -495,9 +570,9 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                     bail!("get_terms reads the whole list and takes no page bound; remove `{bound}`");
                 }
             }
-            crate::read::terms(&root, &string_arg(args, "at")?)
+            crate::read::terms(&root, &ops::string_arg(args, "at")?)
         }
-        "get_cited" => crate::read::cited(&root, &string_arg(args, "at")?),
+        "get_cited" => crate::read::cited(&root, &ops::string_arg(args, "at")?),
         "ask_box" => {
             let ask = crate::entry::AskArgs::from_args(args)?;
             crate::read::ask(&root, &ask)
@@ -505,12 +580,12 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
         "search_cards" => {
             let mode = crate::entry::Mode::from_args(args)?;
             let snapshot = Snapshot::read(&root)?;
-            let card_type = optional_card_type(args)?;
-            let form = optional_form(args)?.flatten();
+            let card_type = ops::optional_card_type(args)?;
+            let form = ops::optional_form(args)?.flatten();
             // With a type or a form, the query may be left out to list every Card of it.
             let query = match (card_type, form) {
-                (None, None) => string_arg(args, "query")?,
-                _ => optional_string(args, "query")?,
+                (None, None) => ops::string_arg(args, "query")?,
+                _ => ops::optional_string(args, "query")?,
             };
             let limit = args
                 .get("limit")
@@ -523,7 +598,7 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                     &snapshot,
                     &crate::entry::SearchArgs {
                         query,
-                        workspace: optional_workspace(args)?,
+                        workspace: ops::optional_workspace(args)?,
                         card_type,
                         form,
                         limit,
@@ -531,17 +606,43 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                 ));
             }
             Ok(json!({
-                "results": snapshot.search_in(&query, optional_workspace(args)?, card_type, form, limit),
+                "results": snapshot.search_in(&query, ops::optional_workspace(args)?, card_type, form, limit),
             }))
         }
-        "list_links" => crate::read::links(
-            &root,
-            optional_workspace(args)?,
-            args.get("cross_workspace_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        ),
-        "list_broken_links" => crate::read::broken(&root, optional_workspace(args)?),
+        "list_links" => {
+            let cross_only = if args.get("cross_only").is_some_and(|v| !v.is_null()) {
+                ops::optional_bool(args, "cross_only")?
+            } else {
+                ops::optional_bool(args, "cross_workspace_only")?
+            };
+            let targets = args
+                .get("targets")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    serde_json::from_value::<Vec<String>>(v.clone())
+                        .context("argument `targets` must be an array of strings")
+                })
+                .transpose()?;
+            let cursor = args
+                .get("cursor")
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_str().context("argument `cursor` must be a string"))
+                .transpose()?;
+            let limit = args
+                .get("limit")
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_u64().context("argument `limit` must be a positive integer"))
+                .transpose()?;
+            crate::read::links(
+                &root,
+                ops::optional_workspace(args)?,
+                cross_only,
+                targets.as_deref(),
+                cursor,
+                limit,
+            )
+        }
+        "list_broken_links" => crate::read::broken(&root, ops::optional_workspace(args)?),
         "create_topic" | "create_literature" | "create_successor" | "edit_card" => {
             // R316: the wait line names the tool that waited.
             let operation = match name {
@@ -550,121 +651,116 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                 "create_successor" => "create_successor",
                 _ => "edit_card",
             };
-            let _lock=crate::acquire_edit_lock_within(&root,edit_patience(),operation)?;
-            let mut conn=crate::open_db(&root)?;
-            let tx=conn.transaction()?;
-            scope.check(&tx,name,args,&Default::default())?;
-            let (result,changed)=write_card_tx(&root,&tx,name,args)?;
-            if changed {crate::link_index::source_changed(&tx,result["address"].as_str().context("write result missing address")?)?;}
-            tx.commit()?;
-            if name != "edit_card" && let Some(address) = result["address"].as_str() {
-                scope.record([address.to_string()]);
+            let _lock = crate::acquire_edit_lock_within(&root, edit_patience(), operation)?;
+            let mut conn = crate::open_existing_db(&root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let _rewrites = scope.rewrite_guard(name);
+            scope.bind(&tx)?;
+            scope.check(&tx, name, args, &Default::default())?;
+            let mut changes = crate::link_index::Changes::default();
+            let (result, changed) =
+                ops::write_card_as_into(&root, &tx, ACCESS, name, args, Some(&mut changes))?;
+            let address = result["address"]
+                .as_str()
+                .context("write result missing address")?;
+            if changed {
+                // Side-before already resynced the inserted Card in this accumulator.
+                if result.get("moved").is_none() {
+                    changes.resync(&tx, address)?;
+                }
+                changes.finish(&tx)?;
             }
+            let created = (name != "edit_card")
+                .then(|| crate::coord::card_id_of(&tx, address))
+                .transpose()?;
+            tx.commit()?;
+            scope.record(created);
             Ok(result)
         }
         "edit_literature_metadata" => {
-            let outcome = ops::edit_metadata(
+            let outcome = ops::edit_metadata_scoped(
                 &root,
                 ACCESS,
-                &string_arg(args, "at")?,
-                &string_arg(args, "bibtex")?,
+                &ops::string_arg(args, "at")?,
+                &ops::string_arg(args, "bibtex")?,
                 None,
                 args.get("confirm").and_then(Value::as_str),
+                Some(scope),
             )?;
             Ok(plan_or_done(outcome))
         }
-        "set_literature_type" => ops::set_literature_type(
+        "set_literature_type" => ops::set_literature_type_scoped(
             &root,
             ACCESS,
-            &string_arg(args, "at")?,
-            LiteratureType::parse(&string_arg(args, "literature_type")?)?,
+            &ops::string_arg(args, "at")?,
+            LiteratureType::parse(&ops::string_arg(args, "literature_type")?)?,
+            Some(scope),
         ),
         "delete_card" => {
-            if let Some(card_id) = args.get("card_id").filter(|value| !value.is_null()) {
-                if args.get("at").is_some_and(|value| !value.is_null()) {
-                    bail!("give either `at` (legacy subtree delete) or `card_id` (single Card identity delete), not both");
-                }
-                let card_id = card_id.as_str().context("argument `card_id` must be a string")?;
-                {
-                    let conn = crate::open_db(&root)?;
-                    let identity = crate::coord::identity(&conn, card_id)?
-                        .with_context(|| format!("Card identity `{card_id}` does not exist"))?;
-                    let at = if identity.live {
-                        crate::coord::address_of_card_id(&conn, card_id)?
-                            .unwrap_or(identity.last_address)
-                    } else if args.get("op_key").and_then(Value::as_str).is_some() {
-                        identity.last_address
-                    } else {
-                        bail!("Card identity `{card_id}` is retired or does not exist");
-                    };
-                    let mut scoped_args = args.clone();
-                    scoped_args["at"] = json!(at);
-                    scope.check(&conn, name, &scoped_args, &Default::default())?;
-                }
-                return crate::connection::delete_card_identity(&root, ACCESS, args);
+            if args.get("card_id").is_some_and(|value| !value.is_null()) {
+                return crate::connection::run_scoped(&root, ACCESS, name, args, scope);
             }
-            let into = optional_string(args, "into")?;
-            let at = string_arg(args, "at")?;
-            scope.check(&crate::open_db(&root)?, name, args, &Default::default())?;
-            let outcome = ops::delete_reviewed(
+            let into = ops::optional_string(args, "into")?;
+            let at = ops::string_arg(args, "at")?;
+            let outcome = ops::delete_reviewed_scoped(
                 &root,
                 ACCESS,
                 &at,
                 (!into.is_empty()).then_some(into.as_str()),
                 args.get("confirm").and_then(Value::as_str),
-                args.get("plan_hash").and_then(Value::as_str),
+                optional_plan_hash(args)?,
+                Some(scope),
             )?;
             Ok(plan_or_done(outcome))
         }
         "move_card" => {
-            let target = match (
-                optional_string(args, "to")?,
-                optional_string(args, "before")?,
-            ) {
-                (to, before) if !to.is_empty() && !before.is_empty() => {
-                    bail!("give either `to` or `before`, not both")
-                }
-                (to, _) if !to.is_empty() => ops::Target::To(to),
-                (_, before) if !before.is_empty() => ops::Target::Before(before),
-                _ => bail!("missing string argument `to` or `before`"),
+            let to = ops::optional_string(args, "to")?;
+            let before = ops::optional_string(args, "before")?;
+            let target = match (to.is_empty(), before.is_empty()) {
+                (false, false) => bail!("give either `to` or `before`, not both"),
+                (true, true) => bail!("missing string argument `to` or `before`"),
+                (false, true) => ops::Target::To(to),
+                (true, false) => ops::Target::Before(before),
             };
-            let alone = match args.get("alone") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(alone)) => *alone,
-                Some(_) => bail!("argument `alone` must be true or false"),
-            };
-            let outcome = ops::move_card(
+            let alone = ops::optional_bool(args, "alone")?;
+            let at = ops::string_arg(args, "at")?;
+            let outcome = ops::move_card_scoped(
                 &root,
                 ACCESS,
-                &string_arg(args, "at")?,
+                &at,
                 &target,
                 alone,
                 args.get("confirm").and_then(Value::as_str),
+                optional_plan_hash(args)?,
+                Some(scope),
             )?;
             Ok(plan_or_done(outcome))
         }
         "move_span" | "delete_span" | "indent" | "outdent" | "reorder" | "relink" => {
-            let outcome = ops::tree_tool(
+            let outcome = ops::tree_tool_scoped(
                 &root,
                 ACCESS,
                 name,
                 args,
                 args.get("confirm").and_then(Value::as_str),
+                optional_plan_hash(args)?,
+                Some(scope),
             )?;
             Ok(plan_or_done(outcome))
         }
         "insert_card" => {
-            let before = string_arg(args, "before")?;
-            let (card_type, part, term, text) = insert_request(&root, args)?;
-            let outcome = ops::insert_card_with_term(
+            let before = ops::string_arg(args, "before")?;
+            args.get("title").context("missing string argument `title`")?;
+            let (meta, text) = ops::insert_request(&root, args)?;
+            let outcome = ops::insert_card_scoped(
                 &root,
                 ACCESS,
                 &before,
-                card_type,
-                part,
-                term.as_deref(),
+                &meta,
                 &text,
                 args.get("confirm").and_then(Value::as_str),
+                optional_plan_hash(args)?,
+                Some(scope),
             )?;
             Ok(plan_or_done(outcome))
         }
@@ -695,426 +791,29 @@ fn plan_or_done(outcome: Outcome) -> Value {
     }
 }
 
-pub(crate) fn write_card_tx(
-    root: &std::path::Path,
-    conn: &rusqlite::Connection,
-    name: &str,
-    args: &Value,
-) -> Result<(Value, bool)> {
-    write_card_as(root, conn, ACCESS, name, args)
-}
-
-/// One create or edit under the given Access: MCP writes as the agent; the owner's `zt apply` and the
-/// GUI's batch write as the owner (S6 #234, S7 #235).
-pub(crate) fn write_card_as(
-    root: &std::path::Path,
-    conn: &rusqlite::Connection,
-    access: crate::Access,
-    name: &str,
-    args: &Value,
-) -> Result<(Value, bool)> {
-    if name == "edit_card" {
-        if args.get("base_fingerprint").is_some()
-            || args.get("base_receipt").is_some()
-            || args.get("owned_paragraph").is_some()
-        {
-            bail!(
-                "base_fingerprint, base_receipt and owned_paragraph are only available within apply_batch; single edit_card keeps its raw base guard"
-            );
-        }
-        let at = string_arg(args, "at")?;
-        let card = crate::load_card(conn, &at)?;
-        access.ensure_writable(card.workspace)?;
-        let (level, hub_level) = ops::parse_level_arg(args.get("level"))?;
-        let change = ops::TypeChange {
-            card_type: optional_card_type(args)?,
-            facet: optional_facet(args)?,
-            emphasis: optional_emphasis(args)?,
-            level,
-            hub_level,
-            form: optional_form(args)?,
-            term: optional_term(args)?,
-        };
-        let parsed = crate::parse_card_text(&card.text)?;
-        let text_given = ["text", "title", "body"]
-            .iter()
-            .any(|name| args.get(name).is_some());
-        let text = match args.get("text").and_then(Value::as_str) {
-            _ if !change.is_empty() && !text_given => None,
-            Some(text) => Some(text.to_string()),
-            None => {
-                if card.is_lit && args.get("title").is_some() {
-                    bail!(
-                        "a Literature Card takes its title from BibTeX; change it with edit_literature_metadata"
-                    );
-                }
-                let title = if args.get("title").is_some() {
-                    title_arg(args)?
-                } else {
-                    parsed.title
-                };
-                let body = if args.get("body").is_some() {
-                    optional_string(args, "body")?
-                } else {
-                    parsed.body
-                };
-                Some(crate::compose_card_text(&title, &body, ""))
-            }
-        };
-        if let Some(text) = &text {
-            crate::artifact::require_present(root, text)?;
-        }
-        let (address, changed, accepted) = ops::edit_tx(
-            conn,
-            access,
-            &at,
-            text.as_deref(),
-            change,
-            args.get("base").and_then(Value::as_str),
-        )?;
-        return Ok((accepted.value(&address), changed));
+fn card_read(root: &std::path::Path, name: &str, args: &Value) -> Result<Value> {
+    if name == "get_card" {
+        let at = ops::string_arg(args, "at")?;
+        return crate::read::card(root, &at, term_links_arg(args)?);
     }
-    if name == "create_literature" {
-        if optional_term(args)?.flatten().is_some() {
-            bail!(crate::term::NAME_NEEDS_TERM_CARD);
-        }
-        let body = optional_string(args, "body")?;
-        crate::artifact::require_present(root, &body)?;
-        let workspace = requested_workspace(args)?;
-        let (address, accepted) = ops::create_literature_tx(
-            conn,
-            access,
-            workspace,
-            &string_arg(args, "bibtex")?,
-            &body,
-            literature_type_arg(args)?,
-        )?;
-        let mut value = json!({"address":address,"workspace":workspace.id()});
-        accepted.attach(&mut value);
-        return Ok((value, true));
-    }
-    let text = crate::compose_card_text(&title_arg(args)?, &optional_string(args, "body")?, "");
-    crate::artifact::require_present(root, &text)?;
-    let accepted;
-    let mut result = match name {
-        "create_topic" => {
-            if optional_term(args)?.flatten().is_some() {
-                bail!(crate::term::NAME_NEEDS_TERM_CARD);
-            }
-            let workspace = requested_workspace(args)?;
-            // D7: an agent Topic never repeats another agent Topic's title, in any scope.
-            if access == crate::Access::Agent {
-                crate::scope::check_topic_title(conn, &title_arg(args)?)?;
-            }
-            let (address, checked) = ops::create_topic_tx(conn, access, workspace, &text)?;
-            accepted = checked;
-            json!({"address":address,"workspace":workspace.id()})
-        }
-        "create_successor" => {
-            let kind = successor_kind(args)?;
-            let before = optional_string(args, "before")?;
-            if !before.is_empty() && kind != Successor::Side {
-                bail!(
-                    "`before` files a Side successor in the place of that sibling; pass kind `side`"
-                );
-            }
-            let (part, card_type) = successor_part_type(args)?;
-            let term = term_for_type(args, card_type)?;
-            let (level, hub_level) = ops::parse_level_arg(args.get("level"))?;
-            let (level, hub_level) = (level.flatten(), hub_level.flatten());
-            let form = optional_form(args)?.flatten();
-            if level.is_some() && (card_type != CardType::Model || part.is_some()) {
-                bail!(crate::model::LEVEL_NEEDS_MODEL_CARD);
-            }
-            if form.is_some() && (card_type != CardType::Model || part.is_some()) {
-                bail!(crate::math::FORM_NEEDS_MODEL_CARD);
-            }
-            if hub_level.is_some() && card_type != CardType::Hub {
-                bail!(crate::hub::LEVEL_NEEDS_HUB_CARD);
-            }
-            let (address, checked, moved) = if before.is_empty() {
-                let (address, checked) = ops::create_successor_tx_with_term(
-                    conn,
-                    access,
-                    kind,
-                    &string_arg(args, "at")?,
-                    card_type,
-                    part.as_ref(),
-                    term.as_deref(),
-                    &text,
-                )?;
-                (address, checked, None)
-            } else {
-                let (plan, checked) = ops::create_side_before_tx_with_term(
-                    conn,
-                    access,
-                    &string_arg(args, "at")?,
-                    &before,
-                    card_type,
-                    part.as_ref(),
-                    term.as_deref(),
-                    &text,
-                )?;
-                (plan.location.clone(), checked, Some(plan))
-            };
-            accepted = checked;
-            let card = crate::load_card(conn, &address)?;
-            if level.is_some() {
-                crate::model::set_level(conn, &card, level)?;
-            }
-            if hub_level.is_some() {
-                crate::hub::set_level(conn, &card, hub_level)?;
-            }
-            if form.is_some() {
-                crate::math::set_form(conn, &card, form)?;
-            }
-            let mut result = json!({"address":address,"type":card_type.id(),"facet":part.as_ref().map(|p|p.facet.id()),"emphasis":part.and_then(|p|p.emphasis).map(Emphasis::id),"level":level.map(Level::id).or(hub_level.map(crate::hub::HubLevel::id)),"form":form.map(crate::math::MathForm::id)});
-            if let Some(plan) = moved {
-                // The whole renamed mapping, as `insert_card` verification reports it: a caller
-                // re-reads every shifted address (S33, #182).
-                result["moved"] = json!(plan.mapping);
-                result["rewritten_links"] = json!(plan.rewritten_links);
-            }
-            result
-        }
-        other => bail!("unsupported batch tool `{other}`"),
+    let addresses = args
+        .get("addresses")
+        .and_then(Value::as_array)
+        .context("missing array argument `addresses`")?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string).context("each address must be a string"))
+        .collect::<Result<Vec<_>>>()?;
+    let text = match args
+        .get("view")
+        .map(|v| v.as_str().context("argument `view` must be full or text"))
+        .transpose()?
+        .unwrap_or("full")
+    {
+        "full" => false,
+        "text" => true,
+        other => bail!("unknown Card view `{other}`; expected full or text"),
     };
-    accepted.attach(&mut result);
-    Ok((result, true))
-}
-
-/// The new Card an `insert_card` request describes: its type, Model part, Term name and text. The
-/// single tool and a batch item read it the same way (S3, #231).
-pub(crate) fn insert_request(
-    root: &std::path::Path,
-    args: &Value,
-) -> Result<(CardType, Option<crate::model::Part>, Option<String>, String)> {
-    let (part, card_type) = successor_part_type(args)?;
-    let term = term_for_type(args, card_type)?;
-    let title = title_arg(args)?;
-    let text = crate::compose_card_text(&title, &optional_string(args, "body")?, "");
-    crate::artifact::require_present(root, &text)?;
-    Ok((card_type, part, term, text))
-}
-
-fn successor_kind(args: &Value) -> Result<Successor> {
-    match optional_string(args, "kind")?.as_str() {
-        "" | "direct" => Ok(Successor::Direct),
-        "side" => Ok(Successor::Side),
-        other => bail!("unknown successor kind `{other}`; expected direct or side"),
-    }
-}
-
-fn successor_part_type(args: &Value) -> Result<(Option<crate::model::Part>, CardType)> {
-    let part = crate::model::Part::from_args(
-        optional_facet(args)?.flatten(),
-        optional_emphasis(args)?.flatten(),
-    )?;
-    let card_type = match (optional_card_type(args)?, &part) {
-        (Some(t), Some(_)) if t != CardType::Model => {
-            bail!("only Model Cards can have a Model facet")
-        }
-        (_, Some(_)) => CardType::Model,
-        (t, None) => t.unwrap_or_default(),
-    };
-    Ok((part, card_type))
-}
-
-/// Canonical explicit creation defaults use the ordinary MCP argument parsers.
-/// Edit omissions remain omissions: an omitted field leaves stored content alone.
-pub(crate) fn canonical_write_args(name: &str, args: &Value) -> Result<Value> {
-    let mut canonical = args.clone();
-    canonical
-        .as_object()
-        .context("item arguments must be an object")?;
-    match name {
-        "create_topic" | "create_literature" => {
-            if optional_term(args)?.flatten().is_some() {
-                bail!(crate::term::NAME_NEEDS_TERM_CARD);
-            }
-            literature_type_arg(args)?;
-            canonical["workspace"] = json!(requested_workspace(args)?.id());
-            canonical["body"] = json!(optional_string(args, "body")?);
-            if name == "create_topic" {
-                canonical["title"] = json!(title_arg(args)?);
-            }
-        }
-        "create_successor" => {
-            let (part, card_type) = successor_part_type(args)?;
-            canonical["kind"] = json!(if successor_kind(args)? == Successor::Side {
-                "side"
-            } else {
-                "direct"
-            });
-            canonical["type"] = json!(card_type.id());
-            canonical["facet"] = json!(part.as_ref().map(|p| p.facet.id()));
-            canonical["emphasis"] = json!(part.and_then(|p| p.emphasis).map(Emphasis::id));
-            // The exact Term name is part of the request identity: two creates that differ only in
-            // the name are different requests, never a replay of one another (S07, #149).
-            canonical["term"] = json!(term_for_type(args, card_type)?);
-            let (level, hub_level) = ops::parse_level_arg(args.get("level"))?;
-            canonical["level"] = json!(
-                level
-                    .flatten()
-                    .map(Level::id)
-                    .or(hub_level.flatten().map(crate::hub::HubLevel::id))
-            );
-            canonical["form"] = json!(
-                optional_form(args)?
-                    .flatten()
-                    .map(crate::math::MathForm::id)
-            );
-            canonical["title"] = json!(title_arg(args)?);
-            canonical["body"] = json!(optional_string(args, "body")?);
-            // A named Side sibling is part of the request identity; an omitted one stays absent, so
-            // a receipt written before `before` existed keeps its exact hash (S33, #182).
-            if canonical.get("before").is_some() {
-                canonical["before"] = json!(optional_string(args, "before")?);
-            }
-        }
-        "edit_card" => {
-            if let Some(value) = args.get("base_fingerprint").and_then(Value::as_str) {
-                canonical["base_fingerprint"] = json!(value.to_ascii_lowercase());
-            }
-            // A present term field is canonicalized; an absent one stays absent, because omission on
-            // an edit preserves the stored name.
-            if canonical.get("term").is_some() {
-                canonical["term"] = json!(optional_term(args)?.flatten());
-            }
-            if let Some(spec) = canonical
-                .get_mut("owned_paragraph")
-                .and_then(Value::as_object_mut)
-            {
-                spec.entry("replaces_receipt").or_insert(Value::Null);
-                if spec.get("adopt_legacy").is_none_or(Value::is_null) {
-                    spec.insert("adopt_legacy".into(), json!(false));
-                }
-            }
-        }
-        // Tree operations (S3, #231): the request identity names every field the operation reads.
-        "move_card" => {
-            canonical["at"] = json!(string_arg(args, "at")?);
-            if args.get("to").is_some_and(|to| !to.is_null()) {
-                bail!(
-                    "a batch names a destination by a Card: pass `after`, `side_of` or `before` instead of `to`"
-                );
-            }
-            let named: Vec<_> = ["after", "side_of", "before"]
-                .into_iter()
-                .filter(|name| args.get(*name).is_some_and(|v| !v.is_null()))
-                .collect();
-            if named.len() != 1 {
-                bail!("move_card in a batch takes exactly one of `after`, `side_of` or `before`");
-            }
-            canonical[named[0]] = json!(string_arg(args, named[0])?);
-            canonical["alone"] = json!(optional_bool(args, "alone")?);
-        }
-        "insert_card" => {
-            canonical["before"] = json!(string_arg(args, "before")?);
-            let (part, card_type) = successor_part_type(args)?;
-            canonical["type"] = json!(card_type.id());
-            canonical["facet"] = json!(part.as_ref().map(|p| p.facet.id()));
-            canonical["emphasis"] = json!(part.and_then(|p| p.emphasis).map(Emphasis::id));
-            canonical["term"] = json!(term_for_type(args, card_type)?);
-            canonical["title"] = json!(title_arg(args)?);
-            canonical["body"] = json!(optional_string(args, "body")?);
-        }
-        "delete_card" => {
-            if args.get("at").is_none_or(Value::is_null)
-                && args.get("card_id").is_some_and(Value::is_string)
-            {
-                bail!("delete_card in apply_batch takes `at`; call delete_card directly to use `card_id`");
-            }
-            canonical["at"] = json!(string_arg(args, "at")?);
-            let into = optional_string(args, "into")?;
-            canonical["into"] = json!((!into.is_empty()).then_some(into));
-        }
-        // Span, outline, reorder and relink items (S4 #232, S5 #233): an omitted `through` is the
-        // span of one Card, so it is written out; lists keep their order.
-        "move_span" | "delete_span" => {
-            let from = string_arg(args, "from")?;
-            let through = optional_string(args, "through")?;
-            canonical["through"] = json!(if through.is_empty() { from.clone() } else { through });
-            canonical["from"] = json!(from);
-            if name == "move_span" {
-                let named: Vec<_> = ["after", "side_of", "before"]
-                    .into_iter()
-                    .filter(|key| args.get(*key).is_some_and(|v| !v.is_null()))
-                    .collect();
-                if named.len() != 1 {
-                    bail!("move_span takes exactly one of `after`, `side_of` or `before`");
-                }
-                canonical[named[0]] = json!(string_arg(args, named[0])?);
-            } else {
-                let into = optional_string(args, "into")?;
-                canonical["into"] = json!((!into.is_empty()).then_some(into));
-            }
-        }
-        "indent" | "outdent" => {
-            let at = string_arg(args, "at")?;
-            let through = optional_string(args, "through")?;
-            canonical["through"] = json!(if through.is_empty() { at.clone() } else { through });
-            canonical["at"] = json!(at);
-        }
-        "reorder" => {
-            canonical["parent"] = json!(string_arg(args, "parent")?);
-            if args.get("side").is_some() == args.get("direct").is_some() {
-                bail!("reorder takes exactly one of `side` or `direct`");
-            }
-        }
-        "relink" => {
-            canonical["from"] = json!(string_arg(args, "from")?);
-            canonical["to"] = json!(string_arg(args, "to")?);
-            if args.get("sources").is_none() {
-                canonical["sources"] = Value::Null;
-            }
-        }
-        other => bail!("unsupported batch tool `{other}`"),
-    }
-    if crate::tree_ops::is_structural(name) {
-        canonical.as_object_mut().expect("an object").remove("confirm");
-    }
-    Ok(canonical)
-}
-
-fn optional_bool(args: &Value, name: &str) -> Result<bool> {
-    match args.get(name) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => bail!("argument `{name}` must be a boolean"),
-    }
-}
-
-fn string_arg(args: &Value, name: &str) -> Result<String> {
-    args.get(name)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .with_context(|| format!("missing string argument `{name}`"))
-}
-
-fn literature_type_arg(args: &Value) -> Result<Option<LiteratureType>> {
-    match args.get("literature_type") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => LiteratureType::parse(value).map(Some),
-        Some(_) => bail!("argument `literature_type` must be a string"),
-    }
-}
-
-fn optional_string(args: &Value, name: &str) -> Result<String> {
-    match args.get(name) {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(value)) => Ok(value.clone()),
-        Some(_) => bail!("argument `{name}` must be a string"),
-    }
-}
-
-fn title_arg(args: &Value) -> Result<String> {
-    let title = string_arg(args, "title")?;
-    let title = title.trim();
-    if title.is_empty() || title.contains(['\n', '\r']) {
-        bail!("title must be non-empty single-line text");
-    }
-    Ok(title.to_string())
+    crate::read::cards(root, &addresses, text, term_links_arg(args)?)
 }
 
 /// R0273 (S12, #154): the optional label projection of `get_card`, `get_cards` and `get_tree`. An
@@ -1129,76 +828,6 @@ fn term_links_arg(args: &Value) -> Result<crate::read::TermLinks> {
             other => bail!("unknown term_links value `{other}`; expected raw or label"),
         },
         Some(_) => bail!("argument `term_links` must be a string: raw or label"),
-    }
-}
-
-fn optional_workspace(args: &Value) -> Result<Option<Workspace>> {
-    match args.get("workspace") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if value == "all" => Ok(None),
-        Some(Value::String(value)) => Workspace::parse(value).map(Some),
-        Some(_) => bail!("argument `workspace` must be a string"),
-    }
-}
-
-/// New trees go to the agent Workspace; naming another one is refused.
-/// The Workspace a create names, without deciding Access: the batch path serves the owner too, and
-/// its writers check Access themselves (S6 #234).
-fn requested_workspace(args: &Value) -> Result<Workspace> {
-    Ok(optional_workspace(args)?.unwrap_or(Workspace::Agent))
-}
-
-fn optional_card_type(args: &Value) -> Result<Option<CardType>> {
-    match args.get("type") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => CardType::parse(value).map(Some),
-        Some(_) => bail!("argument `type` must be a string"),
-    }
-}
-
-/// The Term name field: absent preserves, null or a trimmed-empty string clears, a string sets.
-fn optional_term(args: &Value) -> Result<Option<Option<String>>> {
-    crate::term::parse_field(args.get("term"))
-}
-
-/// A Term name is only valid on a Term Card; a create request that names one on another type is an
-/// invalid field, not a silent typo (S07, #149).
-fn term_for_type(args: &Value, card_type: CardType) -> Result<Option<String>> {
-    let term = optional_term(args)?.flatten();
-    crate::term::ensure_on_type(term.as_deref(), card_type)?;
-    Ok(term)
-}
-
-/// `None` when absent; `Some(None)` for null, an empty string, or `none`,
-/// which clears a Math form.
-fn optional_form(args: &Value) -> Result<Option<Option<crate::math::MathForm>>> {
-    match args.get("form") {
-        None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(value)) => crate::math::parse_optional_form(value).map(Some),
-        Some(_) => bail!("argument `form` must be a string"),
-    }
-}
-
-/// `None` when absent; `Some(None)` for an empty string or `none`, which
-/// clears a facet.
-fn optional_facet(args: &Value) -> Result<Option<Option<Facet>>> {
-    match args.get("facet") {
-        None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(value)) => crate::model::parse_optional(value).map(Some),
-        Some(_) => bail!("argument `facet` must be a string"),
-    }
-}
-
-/// `None` when absent; `Some(None)` for an empty string, `none`, or
-/// `regular`, which clears an emphasis.
-fn optional_emphasis(args: &Value) -> Result<Option<Option<Emphasis>>> {
-    match args.get("emphasis") {
-        None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(value)) => crate::model::parse_optional_emphasis(value).map(Some),
-        Some(_) => bail!("argument `emphasis` must be a string"),
     }
 }
 
@@ -1262,11 +891,34 @@ fn tool_definitions() -> Vec<Value> {
         "type": "string",
         "description": "The confirmation text returned by the plan. Omit it to see the plan without changing anything.",
     });
+    let plan_hash = json!({
+        "type": "string",
+        "description": "The hash returned by the tool's plan. A changed plan is refused as stale.",
+    });
     let body = json!({
         "type": "string",
         "description": "Markdown body. Write `[[address]]` to link any Card in either Workspace.",
     });
-    let batch_item = json!({"type":"object","properties":{"op_key":{"type":"string","pattern":"^[^/]+/[^/]+/[1-9][0-9]*/[^/]+/[^/]+$"},"client_ref":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"},"tool":{"type":"string","enum":["create_topic","create_literature","create_successor","edit_card","move_card","insert_card","delete_card","move_span","delete_span","indent","outdent","reorder","relink"]},"arguments":{"type":"object"}},"required":["op_key","client_ref","tool","arguments"],"additionalProperties":false});
+    let batch_item = json!({
+        "type": "object",
+        "properties": {
+            "op_key": { "type": "string", "pattern": "^[^/]+/[^/]+/[1-9][0-9]*/[^/]+/[^/]+$" },
+            "client_ref": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+            "tool": {
+                "type": "string",
+                "enum": ["create_topic", "create_literature", "create_successor", "edit_card",
+                    "move_card", "insert_card", "delete_card", "move_span", "delete_span",
+                    "indent", "outdent", "reorder", "relink"],
+            },
+            "arguments": {
+                "type": "object",
+                "description": "Batch edit_card takes base_fingerprint or base_receipt. Omit raw base.",
+                "not": { "required": ["base"] },
+            },
+        },
+        "required": ["op_key", "client_ref", "tool", "arguments"],
+        "additionalProperties": false,
+    });
     let facet = |description: &str| {
         json!({
             "type": "string",
@@ -1396,7 +1048,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "get_cards",
             "Get cards",
-            "Read ordered Card addresses in one archive revision. Full matches get_card; text omits model and hub projections. Every Card carries the derived `restatement` navigation role, its exact `statement_fingerprint`, its active Lock facts (`lock`, `pinned_by`) and the truthful `writable`; the full and the text view answer the same Lock facts at one revision. Bodies, stored text and excerpts keep the authored Term-link macros by default; `term_links: \"label\"` returns the visible prose a Term link shows and marks the reply and each projected Card. A text entry's `links` keeps every authored target, `kinds` names only the announced relations, and `term_use_targets` names the targets reached by a Term use (a vocabulary reference, never a reasoning Link). Reports missing addresses explicitly. archive_identity contains the persisted random 128-bit id and resolved archive path, including for an empty address list; bind prepared runs to it rather than a path alone.",
+            "Read ordered Card addresses, Handles, Coordinate paths, or place: bookmarks in one archive revision. Each found row carries its requested spelling, canonical address, Card id, Home Tree, and the Coordinate id when the request names an occurrence. Missing and removed Coordinates have their own details. The full view includes model, hub and navigation facts. The text view includes authored targets, announced Relation kinds, and Term-use targets. Both views include restatement, statement_fingerprint, lock, pinned_by and writable. The default retains authored Term links. Pass term_links: \"label\" for visible prose in body, text and excerpts. archive_identity identifies the archive even with an empty address list.",
             json!({"addresses":{"type":"array","items":{"type":"string"},"maxItems":200},"view":{"type":"string","enum":["full","text"],"default":"full"},"term_links":term_links()}),
             &["addresses"],
             true,
@@ -1538,10 +1190,20 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "list_links",
             "List links",
-            "Every `[[target]]` Link with the Workspace at each end. A Term use is a Link of its own: it carries `kind: \"term\"` and the authored `label` beside its target, so an editor can tell a word use from an ordinary reasoned citation of the same Term Card. Use cross_workspace_only to see how the two Workspaces connect.",
+            "Distinct Links by source and authored target, with the Workspace at each end. Filtered and paged reads include archive_identity. Target-scoped and paged reads also include the current Card identity at each end. A Term use carries kind and label. Use cross_only to see how the two Workspaces connect.",
             json!({
                 "workspace": workspace_filter,
-                "cross_workspace_only": { "type": "boolean" },
+                "cross_only": { "type": "boolean" },
+                "cross_workspace_only": { "type": "boolean", "description": "Alias for cross_only." },
+                "targets": {
+                    "type": "array", "items": { "type": "string" },
+                    "description": "Limit to these target addresses or Handles, including their equivalent spellings."
+                },
+                "cursor": {
+                    "type": "string",
+                    "description": "Continue from the previous page's next_cursor using the same filters."
+                },
+                "limit": { "type": "integer", "minimum": 1, "description": "Maximum Links per page." },
             }),
             &[],
             true,
@@ -1666,7 +1328,7 @@ fn tool_definitions() -> Vec<Value> {
                 "children": { "type": "string", "enum": ["reattach", "detach"], "default": "reattach", "description": "Policy for child Coordinates when deleting by card_id." },
                 "into": { "type": "string", "description": "A Card that stays and now holds the deleted Card's content: every Link to a deleted Card is re-pointed to it." },
                 "confirm": confirm,
-                "plan_hash": { "type": "string", "description": "The plan_hash of the plan you confirm; a plan that changed since is refused as stale." },
+                "plan_hash": plan_hash,
                 "expected_revision": { "type": "integer", "minimum": 0, "description": "Archive revision returned by the identity-delete plan." },
                 "op_key": { "type": "string", "description": "Idempotency key for an identity delete." },
             }),
@@ -1684,6 +1346,7 @@ fn tool_definitions() -> Vec<Value> {
                 "before": { "type": "string", "description": "An existing Regular Card whose place the moved Card takes; it moves down one place (or by the length of the moved chain)." },
                 "alone": { "type": "boolean", "description": "Move only this Card, not its successors; its Direct successors move up to close the gap. Default false." },
                 "confirm": confirm,
+                "plan_hash": plan_hash,
             }),
             &["at"],
             false,
@@ -1692,7 +1355,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "insert_card",
             "Insert card",
-            "Insert a new Card between two Cards of an agent tree: it takes the place of the Regular Card `before`, which moves down one place with its whole subtree and becomes the new Card's Direct successor (`X/2` -> new Card, old `X/2` -> `X/3`, …; before `P|a` the old `P|a` becomes `P|a|1`). Use it to add a missing step to a chain, such as a Derivation part between two parts of a model. Takes title, body, type, facet, emphasis, and term as create_successor does; it has no `level` or `form`, so set a Model Card's level or Math form with edit_card after the insert. Write Links in today's addresses, and they follow the move. Returns a plan of every renamed address first; confirm with `insert`.",
+            "Insert a new Card between two Cards of an agent tree: it takes the place of the Regular Card `before`, which moves down one place with its whole subtree and becomes the new Card's Direct successor (`X/2` -> new Card, old `X/2` -> `X/3`, …; before `P|a` the old `P|a` becomes `P|a|1`). Use it to add a missing step to a chain, such as a Derivation part between two parts of a model. The new Card's metadata, including its level and Math form, is saved in the same transaction as the insert. Write Links in today's addresses, and they follow the move. Returns a plan of every renamed address first; confirm with `insert`.",
             json!({
                 "before": { "type": "string", "description": "The existing Regular Card whose place the new Card takes." },
                 "title": { "type": "string", "description": "The Card title (one line)." },
@@ -1701,7 +1364,11 @@ fn tool_definitions() -> Vec<Value> {
                 "facet": facet("Make the new Card a Model part presenting this facet of its model (implies type model); a Derivation part's facet starts with `推导`."),
                 "emphasis": emphasis("For a Model part: core or aside; omit for a regular part."),
                 "term": term("For a Term Card (type term): its exact term name. Omit or null for a candidate Term list."),
+                "level": level("For a Model Card with no facet: concept, formal, or empirical. For a Hub Card: line, topic, field, or register."),
+                "hub_level": { "type": "string", "enum": ["line", "topic", "field", "register"], "description": "Explicit level for a Hub Card. A Hub level may also be supplied in `level`." },
+                "form": form("Math form for a Model Card with no facet. Empirical Models do not take a Math form."),
                 "confirm": confirm,
+                "plan_hash": plan_hash,
             }),
             &["before", "title"],
             false,
@@ -1718,6 +1385,7 @@ fn tool_definitions() -> Vec<Value> {
                 "side_of": { "type": "string", "description": "The span becomes this Card's next Side branch." },
                 "before": { "type": "string", "description": "The span takes this Card's place; it moves down after the span." },
                 "confirm": confirm,
+                "plan_hash": plan_hash,
             }),
             &["from"],
             false,
@@ -1732,6 +1400,7 @@ fn tool_definitions() -> Vec<Value> {
                 "through": { "type": "string", "description": "The last Card of the span; omit for the span of one Card." },
                 "into": { "type": "string", "description": "A Card that stays and takes over every Link to a deleted Card." },
                 "confirm": confirm,
+                "plan_hash": plan_hash,
             }),
             &["from"],
             false,
@@ -1745,6 +1414,7 @@ fn tool_definitions() -> Vec<Value> {
                 "at": { "type": "string", "description": "The first Card of the span." },
                 "through": { "type": "string", "description": "The last Card of the span; omit for one Card." },
                 "confirm": confirm,
+                "plan_hash": plan_hash,
             }),
             &["at"],
             false,
@@ -1758,6 +1428,7 @@ fn tool_definitions() -> Vec<Value> {
                 "at": { "type": "string", "description": "A Side successor: the first Card of the span." },
                 "through": { "type": "string", "description": "The last Card of the span; omit for one Card." },
                 "confirm": confirm,
+                "plan_hash": plan_hash,
             }),
             &["at"],
             false,
@@ -1772,6 +1443,7 @@ fn tool_definitions() -> Vec<Value> {
                 "side": { "type": "array", "items": { "type": "string" }, "description": "Every Side successor of `parent`, in the new order." },
                 "direct": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 2 }, "description": "The spans of the Direct chain after `parent`, in the new order." },
                 "confirm": confirm,
+                "plan_hash": plan_hash,
             }),
             &["parent"],
             false,
@@ -1785,6 +1457,7 @@ fn tool_definitions() -> Vec<Value> {
                 "from": { "type": "string", "description": "The Card the Links name now." },
                 "to": { "type": "string", "description": "The Card they should name." },
                 "sources": { "type": "array", "items": { "type": "string" }, "description": "Only these Cards (each must link `from`); omit for every Card that links it." },
+                "plan_hash": plan_hash,
             }),
             &["from", "to"],
             false,
@@ -2110,7 +1783,7 @@ fn call_scholar_tool(name: &str, args: &Value) -> Result<Value> {
             }))
         }
         "scholar_archive_read" => {
-            let tool = string_arg(args, "tool")?;
+            let tool = ops::string_arg(args, "tool")?;
             let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if !arguments.is_object() {
                 bail!("`arguments` must be an object");
@@ -2120,11 +1793,11 @@ fn call_scholar_tool(name: &str, args: &Value) -> Result<Value> {
         "scholar_archive_sql" => {
             let params = args.get("params").cloned().unwrap_or_else(|| json!([]));
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(500);
-            let database = match optional_string(args, "database")?.as_str() {
+            let database = match ops::optional_string(args, "database")?.as_str() {
                 "" => "archive".to_string(),
                 other => other.to_string(),
             };
-            bridge.sql(&string_arg(args, "sql")?, &params, limit, &database)
+            bridge.sql(&ops::string_arg(args, "sql")?, &params, limit, &database)
         }
         "scholar_archive_file" => {
             let file_id = args
@@ -2145,11 +1818,11 @@ fn call_scholar_tool(name: &str, args: &Value) -> Result<Value> {
         }
         "scholar_archive_export" => {
             let scholar = args.get("scholar_id").and_then(Value::as_u64);
-            let format = match optional_string(args, "format")?.as_str() {
+            let format = match ops::optional_string(args, "format")?.as_str() {
                 "" => "json".to_string(),
                 other => other.to_string(),
             };
-            let view = match optional_string(args, "view")?.as_str() {
+            let view = match ops::optional_string(args, "view")?.as_str() {
                 "" => "profile".to_string(),
                 other => other.to_string(),
             };
@@ -2170,6 +1843,75 @@ fn call_scholar_tool(name: &str, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_requires_an_archive_for_either_scope_list() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().to_path_buf();
+        let list = root.join("scope.txt");
+        std::fs::write(&list, "0/1\n")?;
+        let mut open = crate::scope::WriteScope::from_args(&[])?;
+        assert!(!open.has_declarations());
+        bind_startup_scope(&mut open, Err(anyhow::anyhow!("no archive root")))?;
+        bind_startup_scope(&mut open, Ok(root.clone()))?;
+
+        for flag in ["--allow", "--beneath"] {
+            let args = [flag.to_string(), list.to_string_lossy().into_owned()];
+            let mut scope = crate::scope::WriteScope::from_args(&args)?;
+            assert!(scope.has_declarations());
+            assert!(
+                bind_startup_scope(&mut scope, Err(anyhow::anyhow!("no archive root"))).is_err()
+            );
+            assert!(bind_startup_scope(&mut scope, Ok(root.clone())).is_err());
+        }
+        // Opening a database file is insufficient if it has no archive identity to bind.
+        drop(crate::open_db(&root)?);
+        let args = ["--allow".to_string(), list.to_string_lossy().into_owned()];
+        let mut scope = crate::scope::WriteScope::from_args(&args)?;
+        assert!(bind_startup_scope(&mut scope, Ok(root)).is_err());
+        Ok(())
+    }
+
+    const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+    fn reply(server: &mut Server, message: Value) -> Value {
+        let line = server
+            .handle_line(&message.to_string())
+            .expect("JSON-RPC reply");
+        serde_json::from_str(&line).expect("valid JSON reply")
+    }
+
+    fn initialize(server: &mut Server, version: &str) -> Value {
+        reply(
+            server,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": version },
+            }),
+        )
+    }
+
+    #[test]
+    fn card_readback_agrees_on_identity_for_filing_bookmarks_and_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        let (address, _) = crate::ops::create_topic(
+            root, crate::Access::Agent, crate::Workspace::Agent, "# Card\n\nBody.\n",
+        ).unwrap();
+        let conn = crate::open_existing_db(root).unwrap();
+        let card_id = crate::coord::card_id_of(&conn, &address).unwrap();
+        let filing = crate::coord::identity(&conn, &card_id).unwrap().unwrap().filing_coord_id.unwrap();
+        let bookmark = format!("place:{filing}");
+        let single = card_read(root, "get_card", &json!({"at":bookmark})).unwrap();
+        let bulk = card_read(root, "get_cards", &json!({"addresses":[address, bookmark]})).unwrap();
+        assert_eq!(single["requested"], bookmark);
+        assert_eq!(single["station"]["coord_id"], filing);
+        assert_eq!(bulk["cards"][0]["requested"], address);
+        for key in ["requested", "address", "card_id", "tree", "coord_id"] {
+            assert_eq!(single[key], bulk["cards"][1][key], "{key}");
+        }
+    }
 
     #[test]
     fn edit_patience_is_a_bounded_whole_number_of_seconds() {
@@ -2200,7 +1942,7 @@ mod tests {
     }
 
     #[test]
-    fn insert_card_names_the_create_successor_fields_it_does_not_take() {
+    fn insert_card_accepts_the_create_successor_metadata() {
         let tools = tool_definitions();
         let find = |name: &str| {
             tools
@@ -2211,36 +1953,60 @@ mod tests {
         };
         let (insert, create) = (find("insert_card"), find("create_successor"));
         let insert_fields = insert["inputSchema"]["properties"].as_object().unwrap();
-        let description = insert["description"].as_str().unwrap();
         for field in create["inputSchema"]["properties"]
             .as_object()
             .unwrap()
             .keys()
         {
-            if ["at", "kind"].contains(&field.as_str()) || insert_fields.contains_key(field) {
-                continue;
+            if !["at", "kind"].contains(&field.as_str()) {
+                assert!(insert_fields.contains_key(field), "insert_card is missing `{field}`");
             }
-            assert!(
-                description.contains(&format!("`{field}`")) && description.contains("edit_card"),
-                "insert_card has no `{field}` and its description does not send it to edit_card: {description}"
-            );
         }
+        assert!(insert_fields.contains_key("hub_level"));
     }
 
     #[test]
     fn initialize_negotiates_a_known_protocol_version() {
         let mut server = Server::default();
-        let reply = server
-            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
-            .unwrap();
-        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let reply = initialize(&mut server, "2025-06-18");
         assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(reply["result"]["serverInfo"]["name"], "zt");
-        let reply = server
-            .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#)
-            .unwrap();
-        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let reply = initialize(&mut Server::default(), "1999-01-01");
         assert_eq!(reply["result"]["protocolVersion"], PROTOCOL_VERSIONS[0]);
+    }
+
+    #[test]
+    fn initialize_with_null_id_leaves_the_server_new() {
+        let mut server = Server::default();
+        let response = reply(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": null, "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" },
+            }),
+        );
+        assert_eq!(response["error"]["code"], -32600);
+        assert_eq!(response.get("id"), Some(&Value::Null));
+        assert_eq!(server.state, State::New);
+    }
+
+    #[test]
+    fn invalid_initialize_params_leave_the_server_new() {
+        let mut server = Server::default();
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
+        assert_eq!(reply(&mut server, request.clone())["error"]["code"], -32602);
+        assert_eq!(server.state, State::New);
+        for params in [json!([]), Value::Null, json!({}), json!({ "protocolVersion": 42 })] {
+            let mut message = request.clone();
+            message["params"] = params;
+            let response = reply(&mut server, message.clone());
+            assert_eq!(response["error"]["code"], -32602, "{message}");
+            assert_eq!(response["id"], 1);
+            assert_eq!(server.state, State::New, "{message}");
+        }
+        let response = initialize(&mut server, "2025-06-18");
+        assert_eq!(response["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(server.state, State::AwaitInitialized("2025-06-18"));
     }
 
     /// S17-AC01/AC02 (#140): the server's instructions carry the owner's Lock policy in the
@@ -2249,10 +2015,7 @@ mod tests {
     #[test]
     fn initialize_states_the_lock_policy_without_a_route_or_a_token() {
         let mut server = Server::default();
-        let reply = server
-            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
-            .unwrap();
-        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let reply = initialize(&mut server, "2025-06-18");
         let said = reply["result"]["instructions"].as_str().unwrap();
         let lower = said.to_lowercase();
         for expected in [
@@ -2288,14 +2051,159 @@ mod tests {
     }
 
     #[test]
+    fn operational_requests_require_both_steps_of_initialization() {
+        let mut server = Server::default();
+        let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+        let ping = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" });
+        let call = json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call" });
+        let initialized_request =
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "notifications/initialized" });
+        assert!(server.handle_line(INITIALIZED).is_none());
+        assert_eq!(server.state, State::New);
+        assert_eq!(reply(&mut server, list.clone())["error"]["code"], -32002);
+        assert_eq!(reply(&mut server, ping.clone())["error"]["code"], -32002);
+
+        initialize(&mut server, "2025-06-18");
+        assert_eq!(server.state, State::AwaitInitialized("2025-06-18"));
+        assert_eq!(reply(&mut server, list.clone())["error"]["code"], -32002);
+        assert_eq!(
+            reply(&mut server, initialized_request)["error"]["code"],
+            -32002
+        );
+        assert_eq!(reply(&mut server, call)["error"]["code"], -32002);
+        assert_eq!(reply(&mut server, ping)["result"], json!({}));
+        assert_eq!(initialize(&mut server, "2025-03-26")["error"]["code"], -32600);
+        assert_eq!(server.state, State::AwaitInitialized("2025-06-18"));
+
+        assert!(server.handle_line(INITIALIZED).is_none());
+        assert_eq!(server.state, State::Ready("2025-06-18"));
+        assert!(reply(&mut server, list)["result"]["tools"].is_array());
+        assert_eq!(initialize(&mut server, "2025-03-26")["error"]["code"], -32600);
+        assert_eq!(server.state, State::Ready("2025-06-18"));
+    }
+
+    #[test]
+    fn invalid_json_rpc_envelopes_get_invalid_request_errors() {
+        let mut server = Server::default();
+        initialize(&mut server, "2025-06-18");
+        for message in [
+            json!({ "id": 2, "method": "ping" }),
+            json!({ "jsonrpc": "1.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": 2.0, "method": "notifications/initialized" }),
+            json!({ "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0" }),
+            json!({ "jsonrpc": "2.0", "method": 42 }),
+            json!({ "jsonrpc": "2.0", "method": "ping", "id": true }),
+            json!({ "jsonrpc": "2.0", "method": "ping", "params": null }),
+            json!(42),
+        ] {
+            let response = reply(&mut server, message.clone());
+            assert_eq!(response["jsonrpc"], "2.0", "{message}");
+            assert_eq!(response["error"]["code"], -32600, "{message}");
+        }
+        assert_eq!(server.state, State::AwaitInitialized("2025-06-18"));
+    }
+
+    #[test]
+    fn ping_accepts_only_string_or_integer_request_ids() {
+        let mut server = Server::default();
+        initialize(&mut server, "2025-06-18");
+        assert!(server.handle_line(INITIALIZED).is_none());
+        for id in [Value::Null, json!(1.5), json!(1.0), json!(true), json!([]), json!({})] {
+            let response = reply(&mut server, json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+            assert_eq!(response["error"]["code"], -32600, "{id}");
+            assert_eq!(response.get("id"), Some(&Value::Null));
+        }
+        for id in [json!("ping"), json!(i64::MIN), json!(u64::MAX)] {
+            let response = reply(&mut server, json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+            assert_eq!(response["id"], id);
+            assert_eq!(response["result"], json!({}));
+        }
+    }
+
+    #[test]
+    fn json_rpc_batches_are_scoped_to_the_negotiated_version() {
+        let ping = json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" });
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let batch = json!([notification, ping, 42]);
+        let mut server = Server::default();
+        assert_eq!(reply(&mut server, batch.clone())["error"]["code"], -32600);
+        assert_eq!(server.state, State::New);
+
+        for &version in PROTOCOL_VERSIONS {
+            let mut server = Server::default();
+            initialize(&mut server, version);
+            let response = reply(&mut server, batch.clone());
+            if version == "2025-03-26" {
+                assert_eq!(server.state, State::Ready(version));
+                assert_eq!(
+                    response,
+                    json!([
+                        { "jsonrpc": "2.0", "id": 2, "result": {} },
+                        { "jsonrpc": "2.0", "id": null, "error": {
+                            "code": -32600, "message": "invalid request: expected a JSON object"
+                        } },
+                    ])
+                );
+                assert_eq!(reply(&mut server, json!([]))["error"]["code"], -32600);
+                assert!(server.handle_line(&format!("[{INITIALIZED}]")).is_none());
+                let response = reply(&mut server, json!([ping]));
+                assert_eq!(response, json!([{ "jsonrpc": "2.0", "id": 2, "result": {} }]));
+            } else {
+                assert_eq!(response["error"]["code"], -32600, "{version}");
+                assert_eq!(server.state, State::AwaitInitialized(version));
+                assert!(server.handle_line(INITIALIZED).is_none());
+                assert_eq!(reply(&mut server, batch.clone())["error"]["code"], -32600, "{version}");
+            }
+        }
+    }
+
+    #[test]
+    fn structured_content_requires_protocol_2025_06_18_or_later() {
+        for &version in PROTOCOL_VERSIONS {
+            for (payload, is_error) in [
+                (json!({ "ok": true }), false),
+                (json!({ "error": "failed" }), true),
+            ] {
+                let result = tool_result(version, payload.clone(), is_error);
+                assert_eq!(result["isError"], is_error, "{version}");
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(text).unwrap(), payload);
+                if matches!(version, "2024-11-05" | "2025-03-26") {
+                    assert!(result.get("structuredContent").is_none(), "{version}");
+                } else {
+                    assert_eq!(result["structuredContent"], payload, "{version}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_edit_card_rejects_non_string_base() {
+        let mut server = Server::default();
+        initialize(&mut server, "2025-06-18");
+        assert!(server.handle_line(INITIALIZED).is_none());
+        for base in [json!(42), json!(true), json!([]), json!({}), Value::Null] {
+            let response = reply(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "edit_card",
+                        "arguments": { "at": "0/1", "body": "Replacement", "base": base },
+                    },
+                }),
+            );
+            assert_eq!(response["error"]["code"], -32602, "{base}");
+            assert_eq!(response["error"]["message"], "edit_card argument `base` must be a string");
+        }
+    }
+
+    #[test]
     fn notifications_get_no_reply_and_unknown_methods_are_errors() {
         let mut server = Server::default();
-        assert!(
-            server
-                .handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-                .is_none()
-        );
-        assert!(server.initialized);
+        initialize(&mut server, "2025-06-18");
+        assert!(server.handle_line(INITIALIZED).is_none());
         let reply: Value = serde_json::from_str(
             &server
                 .handle_line(r#"{"jsonrpc":"2.0","id":"x","method":"bogus"}"#)
@@ -2333,8 +2241,11 @@ mod tests {
     fn new_trees_cannot_target_the_human_workspace() {
         // A create names the agent Workspace by default; MCP writes as the agent, whose Access refuses
         // the human Workspace in every writer (S6 #234 moved the check into the writers).
-        assert_eq!(requested_workspace(&json!({})).unwrap(), Workspace::Agent);
-        let human = requested_workspace(&json!({ "workspace": "human" })).unwrap();
+        assert_eq!(
+            ops::requested_workspace(&json!({})).unwrap(),
+            crate::Workspace::Agent
+        );
+        let human = ops::requested_workspace(&json!({ "workspace": "human" })).unwrap();
         assert!(ACCESS.ensure_writable(human).is_err());
     }
 }

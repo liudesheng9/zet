@@ -198,6 +198,16 @@ impl Home {
         command
     }
 
+    fn configure_archive(&self) -> PathBuf {
+        let root = self._tmp.path().join("archive");
+        self.zt()
+            .args(["config", "set", "archive_root"])
+            .arg(&root)
+            .assert()
+            .success();
+        root
+    }
+
     fn output(&self, args: &[&str]) -> (bool, String) {
         let output = self.zt().args(args).output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned()
@@ -211,10 +221,46 @@ impl Home {
     }
 }
 
+fn mcp_request(
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    writeln!(stdin, "{message}").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], id, "{reply}");
+    reply
+}
+
+fn initialize_mcp(stdin: &mut impl Write, stdout: &mut impl BufRead) {
+    let reply = mcp_request(
+        stdin,
+        stdout,
+        0,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "zt-scholar-bridge-tests", "version": "1" },
+        }),
+    );
+    assert_eq!(reply["result"]["protocolVersion"], "2025-06-18", "{reply}");
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    writeln!(stdin, "{initialized}").unwrap();
+    stdin.flush().unwrap();
+}
+
 #[test]
 fn zet_pairs_itself_then_reads_works_sql_and_documents() {
     let archive = FakeArchive::start(false);
     let home = Home::new(&archive);
+    let root = home.configure_archive();
     assert!(home.credential().is_none());
 
     let (ok, text) = home.output(&["scholar", "call", "list_scholars"]);
@@ -233,10 +279,9 @@ fn zet_pairs_itself_then_reads_works_sql_and_documents() {
     assert!(ok, "{text}");
     let summary: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(summary["name"], "paper.md");
-    assert_eq!(
-        fs::read_to_string(Path::new(summary["path"].as_str().unwrap())).unwrap(),
-        DOCUMENT
-    );
+    let cached = Path::new(summary["path"].as_str().unwrap());
+    assert!(cached.starts_with(root.join("scholar-cache")), "{summary}");
+    assert_eq!(fs::read_to_string(cached).unwrap(), DOCUMENT);
 
     let (ok, text) = home.output(&["scholar"]);
     assert!(
@@ -286,6 +331,7 @@ fn answers_not_signed_by_the_paired_archive_are_refused() {
 fn zt_mcp_offers_the_bridge_as_read_only_tools() {
     let archive = FakeArchive::start(false);
     let home = Home::new(&archive);
+    let root = home.configure_archive();
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("zt"))
         .arg("mcp")
         .env("ZT_CONFIG_DIR", &home.config_dir)
@@ -298,18 +344,8 @@ fn zt_mcp_offers_the_bridge_as_read_only_tools() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut request = |id: u64, method: &str, params: Value| -> Value {
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
-    };
+    initialize_mcp(&mut stdin, &mut stdout);
+    let mut request = |id, method, params| mcp_request(&mut stdin, &mut stdout, id, method, params);
     let tools = request(1, "tools/list", json!({}));
     let bridge_tools = tools["result"]["tools"]
         .as_array()
@@ -344,10 +380,10 @@ fn zt_mcp_offers_the_bridge_as_read_only_tools() {
         "tools/call",
         json!({ "name": "scholar_archive_file", "arguments": { "file_id": 3 } }),
     );
-    assert_eq!(
-        reply["result"]["structuredContent"]["text"], DOCUMENT,
-        "{reply}"
-    );
+    let document = &reply["result"]["structuredContent"];
+    assert_eq!(document["text"], DOCUMENT, "{reply}");
+    let cached = Path::new(document["path"].as_str().unwrap());
+    assert!(cached.starts_with(root.join("scholar-cache")), "{reply}");
 
     let reply = request(
         4,
@@ -363,11 +399,7 @@ fn zt_mcp_offers_the_bridge_as_read_only_tools() {
 fn a_card_shows_a_figure_only_after_zet_keeps_it_from_the_archive() {
     let archive = FakeArchive::start(false);
     let home = Home::new(&archive);
-    let root = home.config_dir.parent().unwrap().join("archive");
-    home.zt()
-        .args(["config", "set", "archive_root", root.to_str().unwrap()])
-        .assert()
-        .success();
+    let root = home.configure_archive();
     home.zt().arg("up").assert().success();
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("zt"))
         .arg("mcp")
@@ -382,17 +414,10 @@ fn a_card_shows_a_figure_only_after_zet_keeps_it_from_the_archive() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    initialize_mcp(&mut stdin, &mut stdout);
     let mut call = |id: u64, name: &str, arguments: Value| -> Value {
-        writeln!(
-            stdin,
-            "{}",
-            json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } })
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+        let params = json!({ "name": name, "arguments": arguments });
+        mcp_request(&mut stdin, &mut stdout, id, "tools/call", params)["result"].clone()
     };
     let digest = hex(&Sha256::digest(FIGURE));
     let unknown = "f".repeat(64);

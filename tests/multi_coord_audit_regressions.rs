@@ -325,9 +325,42 @@ fn m3_and_m4_v2_lock_card_id_pin_baseline_and_seal_loss_detection() {
     );
 }
 
-/// M5: Mixed Filing + Secondary Direct chain move and interleaved Filing/Secondary Side reorder!
+/// M5: Adding a Secondary Coordinate cannot displace a Filing Coordinate.
 #[test]
-fn m5_mixed_filing_and_secondary_move_and_reorder() {
+fn m5_secondary_splice_before_a_filing_card_is_refused() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+
+    mcp.ok("create_topic", json!({"title": "Source", "body": "Root."}));
+    mcp.ok("create_successor", json!({"at": "0/0", "title": "Parent", "body": "Parent."}));
+    mcp.ok("create_successor", json!({"at": "0/1", "title": "Continuation", "body": "Continuation."}));
+    mcp.ok("create_topic", json!({"title": "Other", "body": "Root."}));
+    mcp.ok("create_successor", json!({"at": "1/0", "title": "Citing Card", "body": "See [[0/2]]."}));
+
+    let before = mcp.ok("get_tree_coordinates", json!({"tree": "0"}));
+    let error = mcp
+        .refused(
+            "add_coordinate",
+            json!({"tree": "0", "parent_coord": "0/1", "edge": "direct", "target_at": "1/1"}),
+        )
+        .to_string()
+        .to_lowercase();
+    assert!(
+        error.contains("citation address") && error.contains("0/2"),
+        "expected a filing displacement refusal for 0/2: {error}"
+    );
+    assert!(error.contains("free slot") && error.contains("connection tree"), "{error}");
+    let after = mcp.ok("get_tree_coordinates", json!({"tree": "0"}));
+    assert_eq!(after["coordinates"], before["coordinates"]);
+    assert_eq!(after["archive_revision"], before["archive_revision"]);
+    assert_eq!(mcp.ok("get_card", json!({"at": "0/2"}))["title"], "Continuation");
+    assert_eq!(mcp.ok("get_card", json!({"at": "1/1"}))["body"], "See [[0/2]].");
+}
+
+/// M5: A filing reorder preserves an intervening Secondary Side slot.
+/// A subtree move also carries a Direct chain with Filing and Secondary Coordinates.
+#[test]
+fn m5_mixed_filing_and_secondary_subtree_moves_and_side_reorder() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
 
@@ -335,9 +368,10 @@ fn m5_mixed_filing_and_secondary_move_and_reorder() {
     mcp.ok("create_successor", json!({"at": "0/0", "title": "F1", "body": "Filing 1."}));
     mcp.ok("create_topic", json!({"title": "Other", "body": "Root."}));
     mcp.ok("create_successor", json!({"at": "1/0", "title": "Sec Card", "body": "Secondary."}));
+    mcp.ok("create_successor", json!({"at": "1/1", "title": "Tail", "body": "Filing after a Secondary Coordinate."}));
     mcp.ok("create_topic", json!({"title": "Dest", "body": "Root."}));
 
-    // Build interleaved Side siblings under 0/1: 0/1|a (filing), 0/1|b (secondary), 0/1|c (filing)!
+    // Put a Secondary Side Coordinate between two Filing Side Coordinates under 0/1.
     mcp.ok("create_successor", json!({"at": "0/1", "kind": "side", "title": "Side A", "body": "A."}));
     let t0 = mcp.ok("get_tree_coordinates", json!({"tree": "0"}));
     let f1_id = t0["coordinates"].as_array().unwrap().iter().find(|c| c["coord"] == "0/1").unwrap()["coord_id"].as_str().unwrap().to_string();
@@ -346,7 +380,7 @@ fn m5_mixed_filing_and_secondary_move_and_reorder() {
     let side_c = mcp.ok("create_successor", json!({"at": "0/1", "kind": "side", "title": "Side C", "body": "C."}));
     assert_eq!(side_c["address"], "0/1|c");
 
-    // Reorder Filing Side siblings [0/1|c, 0/1|a] -> must swap a & c while preserving Secondary at 0/1|b!
+    // Swap the Filing Side siblings around the Secondary Coordinate at 0/1|b.
     let reordered = confirm_mcp(&mut mcp, "reorder", json!({"parent": "0/1", "side": ["0/1|c", "0/1|a"]}));
     assert_eq!(reordered["applied"], true);
     let t0_after_reorder = mcp.ok("get_tree_coordinates", json!({"tree": "0"}));
@@ -355,24 +389,44 @@ fn m5_mixed_filing_and_secondary_move_and_reorder() {
     assert_eq!(mcp.ok("get_card", json!({"at": "0/1|a"}))["title"], "Side C");
     assert_eq!(mcp.ok("get_card", json!({"at": "0/1|c"}))["title"], "Side A");
 
-    // Build mixed Direct chain: 0/1 (filing) -> 0/2 (secondary of 1/1) -> 0/3 (filing)!
-    // First create 0/2 (filing F3), then splice Secondary 1/1 directly after 0/1 so F3 shifts to 0/3!
-    let f3 = mcp.ok("create_successor", json!({"at": "0/1", "title": "F3", "body": "Filing 3 shifted under Secondary 0/2."}));
-    assert_eq!(f3["address"], "0/2");
-    let sec_dir = confirm_mcp(
-        &mut mcp,
+    // Extend the chain at free Direct tips and explicitly file the tail there.
+    let sec_dir = mcp.ok(
         "add_coordinate",
         json!({"tree": "0", "parent_coord_id": &f1_id, "edge": "direct", "target_at": "1/1"}),
     );
     assert_eq!(sec_dir["coord"], "0/2");
-    assert_eq!(mcp.ok("get_card", json!({"at": "0/3"}))["title"], "F3");
+    let tail = mcp.ok(
+        "add_coordinate",
+        json!({"tree": "0", "parent_coord_id": sec_dir["coord_id"], "edge": "direct", "target_at": "1/2"}),
+    );
+    let refiled = confirm_mcp(
+        &mut mcp,
+        "refile_card",
+        json!({"at": "1/2", "to_coord_id": tail["coord_id"]}),
+    );
+    assert_eq!(refiled["applied"], true);
+    assert_eq!(refiled["address"], "0/3");
 
-    // Move 0/1 subtree into Topic 2 (to 2/1) -> MUST succeed without `missing parent 0/2`!
+    // Moving the subtree must resolve the Filing tail's Secondary parent at its new path.
     let moved = confirm_mcp(&mut mcp, "move_card", json!({"at": "0/1", "to": "2/1"}));
     assert_eq!(moved["applied"], true);
     let t2 = mcp.ok("get_tree_coordinates", json!({"tree": "2"}));
-    let paths: Vec<&str> = t2["coordinates"].as_array().unwrap().iter().filter_map(|c| c["coord"].as_str()).collect();
-    assert!(paths.contains(&"2/1") && paths.contains(&"2/2") && paths.contains(&"2/3"), "mixed subtree moved cleanly: {paths:?}");
+    let coordinates = t2["coordinates"].as_array().unwrap();
+    let secondary = coordinates
+        .iter()
+        .find(|c| c["coord_id"] == sec_dir["coord_id"])
+        .expect("the Secondary Coordinate moved with its parent");
+    assert_eq!(secondary["coord"], "2/2");
+    assert_eq!(secondary["parent_coord_id"], f1_id);
+    assert_eq!(secondary["is_filing"], false);
+    let filing_tail = coordinates
+        .iter()
+        .find(|c| c["coord_id"] == tail["coord_id"])
+        .expect("the Filing Coordinate moved with its Secondary parent");
+    assert_eq!(filing_tail["coord"], "2/3");
+    assert_eq!(filing_tail["parent_coord_id"], sec_dir["coord_id"]);
+    assert_eq!(filing_tail["is_filing"], true);
+    assert_eq!(mcp.ok("get_card", json!({"at": "2/3"}))["title"], "Tail");
 }
 
 /// M6 & Minor 2: Filing-only tree exports Portable v4 AND offline `portable-rules.js` resolves

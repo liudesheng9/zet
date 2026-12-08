@@ -39,7 +39,7 @@ use crate::util;
 use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const SCHEMA_VERSION: i64 = 1;
 /// The most targets a term may name (D289).
@@ -2120,11 +2120,13 @@ impl Register {
         // A fresh read must confirm the exact root, parts, targets, and revision (§8.5, D190): the
         // publication unit is complete only after every page, both bodies, and the layout agree.
         let (view, published) = self.published()?;
+        let published_by_term = first_published_targets(&published);
+        let planned_names: HashSet<&str> = planned.iter().map(|(term, _)| term.as_str()).collect();
         let mut divergence = Vec::new();
         for (term, targets) in &planned {
-            match published.iter().find(|(name, _)| name == term) {
-                Some((_, found)) if found == targets => {}
-                Some((_, found)) => divergence.push(json!({
+            match published_by_term.get(term.as_str()).copied() {
+                Some(found) if found == targets => {}
+                Some(found) => divergence.push(json!({
                     "term": term, "planned": targets, "published": found,
                 })),
                 None => divergence.push(json!({"term": term, "planned": targets, "published": Value::Null})),
@@ -2132,7 +2134,7 @@ impl Register {
         }
         let extra = published
             .iter()
-            .filter(|(term, _)| !planned.iter().any(|(name, _)| name == term))
+            .filter(|(term, _)| !planned_names.contains(term.as_str()))
             .map(|(term, targets)| json!({"term": term, "targets": targets}))
             .collect::<Vec<_>>();
         if !divergence.is_empty() || !extra.is_empty() || view["complete"] != json!(true) {
@@ -2242,10 +2244,12 @@ impl Register {
                 .map(|row| crate::ps::pipe(&row["read_only_targets"]).len())
                 .sum::<usize>();
             let planned = planned_terms(&plan)?;
+            let published_by_term = first_published_targets(&published);
+            let planned_names: HashSet<&str> = planned.iter().map(|(term, _)| term.as_str()).collect();
             for (term, targets) in &planned {
-                match published.iter().find(|(name, _)| name == term) {
+                match published_by_term.get(term.as_str()).copied() {
                     None => missing.push(json!({"term": term, "planned": targets})),
-                    Some((_, found)) if found != targets => {
+                    Some(found) if found != targets => {
                         diverged.push(json!({"term": term, "planned": targets, "published": found}))
                     }
                     Some(_) => {}
@@ -2253,19 +2257,21 @@ impl Register {
             }
             extra = published
                 .iter()
-                .filter(|(term, _)| !planned.iter().any(|(name, _)| name == term))
+                .filter(|(term, _)| !planned_names.contains(term.as_str()))
                 .map(|(term, targets)| json!({"term": term, "targets": targets}))
                 .collect();
             // The layout is part of the acceptance: a published part whose label or address moved,
             // or an obsolete part that is declared empty, is reported here too (AC04, AC08).
-            let published_parts = crate::ps::pipe(&view["parts"]);
+            let mut published_parts = HashMap::new();
+            for declared in crate::ps::pipe(&view["parts"]) {
+                if declared["place"] == json!("ok") {
+                    published_parts.entry(crate::ps::s(&declared["label"])).or_insert(declared);
+                }
+            }
             for part in crate::ps::pipe(&plan["parts"]) {
                 let label = crate::ps::s(&part["label"]);
                 let address = crate::ps::s(&part["address"]);
-                match published_parts
-                    .iter()
-                    .find(|declared| declared["place"] == json!("ok") && crate::ps::s(&declared["label"]) == label)
-                {
+                match published_parts.get(&label).copied() {
                     None => plan_parts.push(json!({"label": label, "address": address, "published": Value::Null})),
                     Some(declared) if !address.is_empty() && crate::ps::s(&declared["address"]) != address => {
                         plan_parts.push(json!({
@@ -2510,6 +2516,15 @@ fn merged_terms(
         )));
     }
     Ok((first.clone(), terms))
+}
+
+/// The first targets for each term, as in the ordered publication check.
+fn first_published_targets(published: &[(String, Vec<String>)]) -> HashMap<&str, &Vec<String>> {
+    let mut by_term = HashMap::with_capacity(published.len());
+    for (term, targets) in published {
+        by_term.entry(term.as_str()).or_insert(targets);
+    }
+    by_term
 }
 
 /// The published entries as term → target addresses, in register order.

@@ -6,6 +6,8 @@
 //! service before the system ends the process. Elsewhere, and whenever a daemon dies without
 //! warning, the daemon lock tells observers it is gone.
 
+const POLL_MS: u32 = 250;
+
 /// Why the machine ended the daemon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SystemEnd {
@@ -35,7 +37,7 @@ pub(crate) fn watch(
     _on_end: impl Fn(SystemEnd) + 'static,
 ) -> Option<SystemEnd> {
     while keep_running() {
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(POLL_MS)));
     }
     None
 }
@@ -45,15 +47,16 @@ pub(crate) use windows::watch;
 
 #[cfg(windows)]
 mod windows {
-    use super::{SystemEnd, WINDOW_CLASS};
+    use super::{POLL_MS, SystemEnd, WINDOW_CLASS};
     use std::cell::{Cell, RefCell};
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WAIT_FAILED, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ENDSESSION_LOGOFF,
-        GetMessageW, KillTimer, MSG, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage,
-        WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+        GetMessageW, KillTimer, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+        PostQuitMessage, QS_ALLINPUT, RegisterClassW, SetTimer, TranslateMessage, WM_DESTROY,
+        WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
     };
 
     const POLL_TIMER: usize = 1;
@@ -76,6 +79,17 @@ mod windows {
         keep_running: impl Fn() -> bool + 'static,
         on_end: impl Fn(SystemEnd) + 'static,
     ) -> Option<SystemEnd> {
+        watch_with_timer(keep_running, on_end, |window| unsafe {
+            SetTimer(window, POLL_TIMER, POLL_MS, None)
+        })
+    }
+
+    fn watch_with_timer(
+        keep_running: impl Fn() -> bool + 'static,
+        on_end: impl Fn(SystemEnd) + 'static,
+        set_timer: impl FnOnce(HWND) -> usize,
+    ) -> Option<SystemEnd> {
+        ENDED.with(|ended| ended.set(None));
         HANDLERS.with(|handlers| {
             *handlers.borrow_mut() = Some(Handlers {
                 keep_running: Box::new(keep_running),
@@ -111,21 +125,45 @@ mod windows {
             // machine going down.
             if let Some(handlers) = HANDLERS.with(|handlers| handlers.borrow_mut().take()) {
                 while (handlers.keep_running)() {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(POLL_MS)));
                 }
             }
             return None;
         }
-        unsafe {
-            SetTimer(window, POLL_TIMER, 250, None);
-            let mut message: MSG = std::mem::zeroed();
-            while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
+        if set_timer(window) == 0 {
+            poll_window(window);
+        } else {
+            unsafe {
+                let mut message: MSG = std::mem::zeroed();
+                while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
             }
         }
         HANDLERS.with(|handlers| handlers.borrow_mut().take());
         ENDED.with(Cell::get)
+    }
+
+    /// Keep servicing session-end messages while a timed wait supplies the missing timer ticks.
+    fn poll_window(window: HWND) {
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            while keep_running() {
+                if MsgWaitForMultipleObjects(0, null(), 0, POLL_MS, QS_ALLINPUT) == WAIT_FAILED {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(POLL_MS)));
+                }
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if message.message == WM_QUIT {
+                        return;
+                    }
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            DestroyWindow(window);
+            PeekMessageW(&mut message, std::ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE);
+        }
     }
 
     fn keep_running() -> bool {
@@ -180,6 +218,34 @@ mod windows {
                 0
             }
             _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::rc::Rc;
+
+        #[test]
+        fn timer_failure_still_polls_until_the_service_stops() {
+            let timer_attempted = Cell::new(false);
+            let polls = Rc::new(Cell::new(0));
+            let keep_running = {
+                let polls = Rc::clone(&polls);
+                move || {
+                    polls.set(polls.get() + 1);
+                    polls.get() < 2
+                }
+            };
+            assert_eq!(
+                watch_with_timer(keep_running, |_| panic!("unexpected system end"), |_| {
+                    timer_attempted.set(true);
+                    0
+                }),
+                None
+            );
+            assert!(timer_attempted.get(), "expected a Windows message window");
+            assert_eq!(polls.get(), 2);
         }
     }
 }

@@ -39,8 +39,13 @@ try {
     )}
     Save-Json $started.draft $groupDraft
     $group=Run-Digest @('group-finish','-Out',$out,'-Group','1','-Token',"$($claim.token)",'-Draft',$started.draft)
-    # A semantic Link needs a target outside the group; the anchor and the book are source places (#110).
-    $null=Invoke-Zt @(@{tool='create_topic';arguments=@{title='融资约束';body='一个已有主题。'}},@{tool='create_successor';arguments=@{at='0/0';title='融资成本影响投资';body='融资成本影响企业的投资选择。'}})
+    # A Card in a second Literature tree supplies the semantic target outside the group (#110).
+    $other='OtherBook/1|a'
+    $null=Invoke-Zt @(
+        @{tool='create_literature';arguments=@{bibtex='@book{OtherBook,title={Other book}}'}},
+        @{tool='create_successor';arguments=@{at='OtherBook';kind='direct';title='融资约束';body='§1 企业融资'}},
+        @{tool='create_successor';arguments=@{at='OtherBook/1';kind='side';title='融资成本影响投资';body='融资成本影响企业的投资选择。来源：[[OtherBook/1]]'}}
+    )
     $owned=@($group.owned)
     $created=$group.substantive[0]
     Assert ($owned.Count -eq 2 -and $owned -contains 'LinkBook/1' -and $owned -contains $created) 'the group completion enumerates its anchor and substantive owned Card'
@@ -48,10 +53,11 @@ try {
     Assert (@($unready).Count -eq 0) 'the Link unit waits for the Cards/group obligation the group emitted'
     $cardsClaim=(Run-Digest @('ledger','next','-Out',$out,'-Layer','cards','-Take','1','-Owner','link-manager')).units[0]
     $cardsDone=Run-Digest @('cards-finish','-Out',$out,'-Group','1','-Token',"$($cardsClaim.token)")
-    Assert ($cardsDone.state -eq 'done' -and $cardsDone.complete -and $cardsDone.disposition -eq 'deferred' -and $cardsDone.deferred[0].consumer -eq 'cards-book/book@1') 'the Cards/group obligation completes through its own offline check'
+    Assert ($cardsDone.state -eq 'done' -and $cardsDone.complete -and $cardsDone.disposition -eq 'verified' -and @($cardsDone.self_check.faults).Count -eq 0 -and @($cardsDone.deferred).Count -eq 0) 'the Cards/group obligation completes through its own offline check'
+    Assert (@($cardsDone.self_check.advisories | Where-Object { $_ -match "^$([regex]::Escape($created)) I4 \(advisory\) " }).Count -eq 1) 'the missing kinded Link is recorded as I4 advice on the owned Card'
     $linkClaim=(Run-Digest @('ledger','next','-Out',$out,'-Layer','link','-Take','1','-Owner','link-manager')).units[0]
     Assert ($linkClaim.id -eq 'link/g001@1' -and $linkClaim.inputs.owned.path -like '*owned-*' -and $linkClaim.input_hash) 'the claim freezes the exact owned enumeration of the Link unit'
-    $paragraph='依赖 [[0/1]]，后者给出这家企业的融资约束。'
+    $paragraph="依赖 [[$other]]，后者给出这家企业的融资约束。"
     $linkDraft=@{schema_version=1;unit='link/g001@1';token=$linkClaim.token;input_hash=$linkClaim.input_hash;calls=@(
         @{tool='edit_card';arguments=@{at=$created;base_receipt=$group.receipt_keys[1];owned_paragraph=@{text=$paragraph}}}
     );dispositions=@(@{at='LinkBook/1';outcome='no_link';reason='锚点只承接本组的写作分支，它的 Link 由全书卡片周期决定。'})}
@@ -67,7 +73,7 @@ try {
     Assert ($open.units[0].state -eq 'claimed' -and -not (Test-Path (Join-Path $out 'link-accepted-g001.json'))) 'the draft check creates no accepted plan or completion transition'
 
     # Defensive guards: a silent omission, an invented Card, a duplicate outcome, a
-    # raw edit and an unkinded or unreasonable paragraph are all refused.
+    # raw edit and an unkinded paragraph are refused. A missing reason is advisory.
     $savedDraft=[IO.File]::ReadAllText($draftPath,$utf8)
     function Copy-Draft { $savedDraft | ConvertFrom-Json -AsHashtable }
     $omitted=Copy-Draft; $omitted.dispositions=@()
@@ -82,9 +88,11 @@ try {
     $unkinded=Copy-Draft; $unkinded.calls=@(@{tool='edit_card';arguments=@{at=$created;base_receipt=$group.receipt_keys[1];owned_paragraph=@{text='参见 [[LinkBook/1]]。'}}})
     Save-Json $draftPath $unkinded
     Refused $checkArgs 'no kinded Link' 'an owned paragraph whose Link reads as a plain reference is refused'
-    $noreason=Copy-Draft; $noreason.calls=@(@{tool='edit_card';arguments=@{at=$created;base_receipt=$group.receipt_keys[1];owned_paragraph=@{text='依赖 [[0/1]]。'}}})
+    $noreason=Copy-Draft; $noreason.calls=@(@{tool='edit_card';arguments=@{at=$created;base_receipt=$group.receipt_keys[1];owned_paragraph=@{text="依赖 [[$other]]。"}}})
     Save-Json $draftPath $noreason
-    Refused $checkArgs 'L2' 'the Link SELF-CHECK refuses a Link with no reason'
+    $noReasonCheck=Run-Digest $checkArgs
+    Assert ($noReasonCheck.check_only -and -not $noReasonCheck.applied -and $noReasonCheck.complete -and $noReasonCheck.self_check.count -eq 0 -and @($noReasonCheck.self_check.faults).Count -eq 0) 'a kinded Link with no reason passes the check without a blocking fault'
+    Assert (@($noReasonCheck.self_check.lines | Where-Object { $_ -match "^$([regex]::Escape($created)) L2 \(advisory\) " }).Count -eq 1) 'the Link SELF-CHECK records the missing reason as L2 advice on the owned Card'
     $falseClaim=Copy-Draft; $falseClaim.calls=@(); $falseClaim.dispositions=@(
         @{at='LinkBook/1';outcome='already_linked';reason='锚点已有 Link。'},
         @{at=$created;outcome='no_link';reason='本卡暂时没有目标。'})
@@ -106,10 +114,12 @@ try {
     Save-Json $draftPath $badToken
     Refused $checkArgs 'binding' 'a draft for another claim token is refused'
     [IO.File]::WriteAllText($draftPath,$savedDraft,$utf8)
-    Assert ((BodyOf $created) -eq $body -and (Revision) -eq $before) 'every refused draft leaves the archive unchanged'
+    Assert ((BodyOf $created) -eq $body -and (Revision) -eq $before) 'all draft checks leave the archive unchanged'
     $anchorBody=BodyOf 'LinkBook/1'
     Invoke-Zt @(@{tool='edit_card';arguments=@{at='LinkBook/1';body="$anchorBody`n`n参见 [[$created]]，本组的写作分支从这里开始。"}}) | Out-Null
-    Refused $checkArgs 'L1' 'an unkinded Link in an owned Card the draft does not write is the Link unit''s fault too'
+    $anchorCheck=Run-Digest $checkArgs
+    Assert ($anchorCheck.check_only -and -not $anchorCheck.applied -and $anchorCheck.complete -and $anchorCheck.self_check.count -eq 0 -and @($anchorCheck.self_check.faults).Count -eq 0) 'the anchor Link passes the check without a blocking fault'
+    Assert (@($anchorCheck.self_check.lines | Where-Object { $_ -match '^LinkBook/1 L1 \(advisory\) ' }).Count -eq 1) 'the Link SELF-CHECK records L1 advice on the owned anchor outside the draft'
     Invoke-Zt @(@{tool='edit_card';arguments=@{at='LinkBook/1';body=$anchorBody}}) | Out-Null
     $before=Revision
 
@@ -120,7 +130,7 @@ try {
     Remove-Item Env:ZT_LEDGER_COMPLETE_FAULT
     Assert ((Run-Digest @('ledger','status','-Out',$out,'-Layer','link')).units[0].state -eq 'claimed') 'the injected fault leaves the Link unit claimed'
     $changedDraft=Copy-Draft
-    $changedDraft.calls[0].arguments.owned_paragraph.text='依赖 [[0/1]]，后者限定这家企业可选的融资方式。'
+    $changedDraft.calls[0].arguments.owned_paragraph.text="依赖 [[$other]]，后者限定这家企业可选的融资方式。"
     Save-Json $draftPath $changedDraft
     Refused $finishArgs 'accepted_plan_changed' 'a different draft cannot replace the accepted plan after its first write'
     [IO.File]::WriteAllText($draftPath,$savedDraft,$utf8)

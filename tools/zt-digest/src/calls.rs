@@ -29,6 +29,7 @@
 //! The digest tools run the same code in-process through `run` and `invoke`.
 
 use crate::args::Args;
+use crate::ledger::{ManifestEdit, edit_manifests};
 use crate::util;
 use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
@@ -166,6 +167,42 @@ fn typed_message(message: &str, refusal: &Option<Value>) -> String {
     }
 }
 
+pub(crate) fn identified_batch_reply(mut raw: Value, invalid_json: &'static str) -> Result<Value> {
+    if let Some(message) = reply_error(&raw) {
+        let refusal = refusal_of(&raw).or_else(|| {
+            if !raw["result"]["structuredContent"].is_null() {
+                return None;
+            }
+            serde_json::from_str::<Value>(&reply_text(&raw))
+                .ok()
+                .filter(|refusal| refusal["error"].is_string())
+        });
+        let said = typed_message(&message, &refusal);
+        match refusal {
+            Some(refusal) if crate::lockcheck::is_planning_stop(&refusal) => {
+                return Err(crate::lockcheck::Stopped(refusal).into());
+            }
+            Some(refusal) => bail!("zt: {said} {}", util::compact(&refusal)),
+            None => bail!("zt: {said}"),
+        }
+    }
+    let reply = match raw.get_mut("result").and_then(|result| result.get_mut("structuredContent")) {
+        Some(value) if value.is_object() => value.take(),
+        None | Some(Value::Null) => serde_json::from_str(&reply_text(&raw)).context(invalid_json)?,
+        Some(_) => bail!("apply_batch structuredContent must be a JSON object"),
+    };
+    // Previews return refusals as rows, including the archive's typed planning stops.
+    if let Some(refusals) = reply["refusals"].as_array().filter(|rows| !rows.is_empty()) {
+        if let Some(stop) = refusals.iter().map(|row| &row["refusal"])
+            .find(|refusal| crate::lockcheck::is_planning_stop(refusal))
+        {
+            return Err(crate::lockcheck::Stopped(stop.clone()).into());
+        }
+        bail!("zt: preview refused {}", util::compact(&reply["refusals"]));
+    }
+    Ok(reply)
+}
+
 static WS_NEWLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\r?\n\s*").unwrap());
 static REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"@@(\d+)").unwrap());
 
@@ -246,9 +283,46 @@ fn arg_str(arguments: &Value, key: &str) -> String {
     }
 }
 
-/// Runs the calls in order and stops at the first failure. Err only when
-/// zt mcp itself fails (it closed, or wrote no reply).
+/// Single-call replies can identify their output by address alone.
+fn single_call_reference_address<'a>(tool: &str, result: &'a Value) -> Option<&'a str> {
+    if matches!(tool, "delete_card" | "delete_span" | "relink" | "reorder")
+        || result.get("card_id").is_some_and(|id| !id.is_string())
+    {
+        return None;
+    }
+    result["address"].as_str().filter(|address| !address.is_empty())
+}
+
+fn reference_address<'a>(tool: &str, result: &'a Value) -> Option<&'a str> {
+    result.get("card_id").and_then(Value::as_str).filter(|id| !id.is_empty())?;
+    single_call_reference_address(tool, result)
+}
+
+/// Runs the calls in order, then records the confirmed creates even if a later call failed.
 pub fn run(zt: &mut Zt, calls: &[Value], options: &mut Options) -> Result<(Vec<Done>, Option<Failure>)> {
+    let mut log_lines = Vec::new();
+    let mut src_log_lines = Vec::new();
+    let outcome = run_calls(zt, calls, options, &mut log_lines, &mut src_log_lines);
+    let mut edits = Vec::new();
+    if !log_lines.is_empty() {
+        edits.push(ManifestEdit::AppendLines { path: options.log.clone(), lines: log_lines });
+    }
+    if !src_log_lines.is_empty() {
+        edits.push(ManifestEdit::AppendLines { path: options.src_log.clone(), lines: src_log_lines });
+    }
+    if !edits.is_empty() {
+        edit_manifests(&edits)?;
+    }
+    outcome
+}
+
+fn run_calls(
+    zt: &mut Zt,
+    calls: &[Value],
+    options: &Options,
+    log_lines: &mut Vec<String>,
+    src_log_lines: &mut Vec<String>,
+) -> Result<(Vec<Done>, Option<Failure>)> {
     let mut done = Vec::new();
     let mut resolved: Vec<String> = (0..options.from).map(|i| options.addresses.get(i).cloned().unwrap_or_default()).collect();
     macro_rules! fail {
@@ -300,15 +374,17 @@ pub fn run(zt: &mut Zt, calls: &[Value], options: &mut Options) -> Result<(Vec<D
         }
         let structured = &reply["result"]["structuredContent"];
         let address = structured["address"].as_str().map(str::to_string);
-        resolved.push(address.clone().unwrap_or_default());
+        resolved.push(single_call_reference_address(&call_tool, structured).unwrap_or_default().to_string());
         if let Some(address) = &address
             && call_tool.starts_with("create")
         {
             if !options.log.is_empty() {
-                util::append_text(&options.log, &format!("{address}\n"))?;
+                log_lines.push(format!("{address}\n"));
             }
             if !options.src_log.is_empty() && !src.is_empty() {
-                util::append_text(&options.src_log, &format!("{address}\t{src}\n"))?;
+                // When both options name one file, keep its per-Card line order.
+                let lines = if options.log == options.src_log { &mut *log_lines } else { &mut *src_log_lines };
+                lines.push(format!("{address}\t{src}\n"));
             }
         }
         if !options.moves.is_empty()
@@ -433,11 +509,86 @@ pub(crate) fn preview_identified(
 
 /// Apply an immutable accepted call list cleanly across `<= 64`-item / `<= 1 MiB` `apply_batch`
 /// chunks with caller-supplied stable 5-segment `op_key`s (`run/unit/rev/step/item`).
+/// The caller resolves replayed Cards whose historical addresses no longer hold their IDs.
 pub(crate) fn invoke_identified_keys(
     zt: &mut Zt,
     items: &[(String, Value)],
 ) -> Result<Vec<Value>> {
-    invoke_identified_keys_with_chunk_cb(zt, items, |_, _| Ok(()))
+    invoke_keyed(zt, items, None)
+}
+
+/// Confirm a merge cleanup only when the archive plans to delete exactly its source Card.
+pub(crate) fn invoke_identified_single_delete(
+    zt: &mut Zt, key: &str, from: &str, into: &str, expected_source_id: Option<&str>,
+    expected_target_id: Option<&str>,
+) -> Result<Value> {
+    let items = [json!({
+        "op_key": key, "client_ref": "0", "tool": "delete_card",
+        "arguments": {"at": from, "into": into}
+    })];
+    let raw = zt.request("apply_batch", json!({"preview": true, "items": items}))?;
+    let plan = identified_batch_reply(raw, "merge cleanup preview is not JSON")?;
+    if plan["complete"] != true {
+        bail!("incomplete merge cleanup preview for `{from}`");
+    }
+
+    let replay = plan["results"].as_array().filter(|rows| rows.len() == 1)
+        .and_then(|rows| rows.first())
+        .filter(|row| row["replayed"] == true && row["op_key"].as_str() == Some(key)
+            && row["result"].is_object());
+    let mut deleted = plan.get("deleted").filter(|value| !value.is_null())
+        .unwrap_or(&plan["plan"]["deleted"]);
+    // A pure replay has an empty composed plan and retains its original deletion in the receipt.
+    if deleted.as_array().is_some_and(Vec::is_empty)
+        && let Some(receipt) = replay
+    {
+        deleted = &receipt["result"]["deleted"];
+    }
+    if !deleted.as_array().is_some_and(|cards| {
+        matches!(cards.as_slice(), [card] if card.as_str().is_some_and(|at| at.eq_ignore_ascii_case(from)))
+    }) {
+        bail!(
+            "merge cleanup preview for `{from}` would delete additional or mismatched Cards: {}",
+            util::compact(deleted)
+        );
+    }
+
+    if replay.is_none() {
+        let source = merge_cleanup_id(key, from, "source_id", expected_source_id)?;
+        let target = merge_cleanup_id(key, into, "target_id", expected_target_id)?;
+        let read = zt.cards(&[from.to_string(), into.to_string()], "text")?;
+        check_merge_cleanup_cards(&read.cards, [(from, source), (into, target)])?;
+        // Confirm binds to the preview revision, so the identity must be read at that revision.
+        if Some(read.archive_revision) != plan["archive_revision"].as_u64() {
+            bail!("read_view_changed: merge cleanup identity check");
+        }
+    }
+
+    let confirm = plan["plan_hash"].as_str().filter(|hash| !hash.is_empty())
+        .context("merge cleanup preview has no plan hash")?;
+    let raw = zt.request("apply_batch", json!({"items": items, "confirm": confirm}))?;
+    let reply = identified_batch_reply(raw, "merge cleanup receipt is not JSON")?;
+    let receipt = reply["results"].as_array().filter(|rows| rows.len() == 1)
+        .and_then(|rows| rows.first())
+        .filter(|row| row["op_key"].as_str() == Some(key) && row["result"].is_object())
+        .context("merge cleanup returned no matching operation receipt")?;
+    Ok(receipt["result"].clone())
+}
+
+fn merge_cleanup_id<'a>(key: &str, at: &str, field: &str, id: Option<&'a str>) -> Result<&'a str> {
+    id.filter(|id| !id.is_empty())
+        .with_context(|| format!("merge cleanup operation `{key}` is missing its recorded {field} for `{at}`"))
+}
+
+fn check_merge_cleanup_cards(cards: &[Value], expected: [(&str, &str); 2]) -> Result<()> {
+    for (index, (at, id)) in expected.into_iter().enumerate() {
+        if !cards.get(index).is_some_and(|card| card["address"].as_str() == Some(at)
+            && card["card_id"].as_str() == Some(id))
+        {
+            bail!("merge cleanup target `{at}` identity changed");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn invoke_identified_keys_with_chunk_cb<F>(
@@ -448,6 +599,14 @@ pub(crate) fn invoke_identified_keys_with_chunk_cb<F>(
 where
     F: FnMut(usize, &[Value]) -> Result<()>,
 {
+    invoke_keyed(zt, items, Some(&mut on_chunk))
+}
+
+fn invoke_keyed(
+    zt: &mut Zt,
+    items: &[(String, Value)],
+    on_chunk: Option<&mut dyn FnMut(usize, &[Value]) -> Result<()>>,
+) -> Result<Vec<Value>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -475,7 +634,7 @@ where
         false,
         None,
         true,
-        Some(&mut on_chunk),
+        on_chunk,
     )?
     .0)
 }
@@ -525,7 +684,12 @@ fn execute_identified_with_keys(
             None => format!("{prefix}/item-{index:06}"),
         }
     };
-    fn arguments(value: &Value, resolved: &[String], index: usize, start: usize) -> Result<Value> {
+    fn arguments(
+        value: &Value,
+        resolved: &[Option<String>],
+        index: usize,
+        start: usize,
+    ) -> Result<Value> {
         Ok(match value {
             Value::String(text) => {
                 let mut error = None;
@@ -535,7 +699,7 @@ fn execute_identified_with_keys(
                         error = Some(format!("call {index}: @@{n} is not an earlier result"));
                         String::new()
                     } else if n < start {
-                        match resolved.get(n) {
+                        match resolved.get(n).and_then(Option::as_ref) {
                             Some(address) => address.clone(),
                             None => {
                                 error =
@@ -594,6 +758,8 @@ fn execute_identified_with_keys(
         }
         arguments(&call["arguments"], &[], index, 0)?;
         if call["tool"] == "edit_card" {
+            // The batch validates Card identity and automatic Term heads against its write view.
+            // Keep both guards in the forwarded arguments.
             let args = &call["arguments"];
             if args.get("base").is_some() {
                 bail!(
@@ -696,64 +862,32 @@ fn execute_identified_with_keys(
                 }
             }
         }
-        // A chunk with a tree operation (zt 0.51, PRD #228) is one start-state batch: it previews in
-        // `items` and commits only under the plan hash its own preview returns.
-        let tree = items
+        // Only tree tools need a plan hash. A Side successor filed before a sibling is an ordinary
+        // create request, and its receipt carries any shifted addresses.
+        let requires_confirmation = items
             .iter()
             .any(|item| item["tool"].as_str().is_some_and(|tool| TREE_TOOLS.contains(&tool)));
-        let request = if tree && preview {
-            json!({"preview":true,"lean":lean,"items":items})
-        } else if tree {
-            let planned = zt.request("apply_batch", json!({"preview":true,"items":items}))?;
-            if let Some(message) = reply_error(&planned) {
-                bail!("zt: identified chunk starting at call {start}: {message}");
+        let request = if preview {
+            if requires_confirmation {
+                json!({"preview":true,"lean":lean,"items":items})
+            } else if lean {
+                json!({"preview":true,"lean":true,"preview_items":items})
+            } else {
+                json!({"preview":true,"preview_items":items})
             }
-            let plan: Value = serde_json::from_str(&reply_text(&planned)).context("apply_batch preview is not JSON")?;
+        } else if requires_confirmation {
+            let planned = zt.request("apply_batch", json!({"preview":true,"items":items}))?;
+            let plan = identified_batch_reply(planned, "apply_batch preview is not JSON")?;
             if plan["complete"] != true {
                 bail!("zt: identified chunk starting at call {start} has refused or blocked items: {}", util::compact(&plan["refusals"]));
             }
             json!({"items":items,"confirm":plan["plan_hash"]})
-        } else if preview && lean {
-            json!({"preview":true,"lean":true,"preview_items":items})
-        } else if preview {
-            json!({"preview":true,"preview_items":items})
         } else {
             json!({"items":items})
         };
         let raw=zt.request("apply_batch",request).with_context(||format!("identified chunk starting at call {start}; repeat the same accepted input and OperationPrefix to recover"))?;
         drop(concept_lock);
-        // R338: an atomic chunk that the archive refused keeps its typed refusal, so the stage stops
-        // on `card_locked` instead of reading a permission change or a provider fault into it. The
-        // chunk itself wrote nothing; the earlier chunks' receipts are already committed.
-        if let Some(message) = reply_error(&raw) {
-            let refusal = refusal_of(&raw);
-            let said = typed_message(&message, &refusal);
-            match &refusal {
-                Some(refusal) if crate::lockcheck::is_planning_stop(refusal) => {
-                    // The typed refusal travels as itself (R338, S16-AC05): a stage stops the
-                    // affected write and answers the archive's own JSON, not a sentence.
-                    return Err(anyhow::Error::new(crate::lockcheck::Stopped(refusal.clone())));
-                }
-                Some(refusal) => bail!("zt: {said} {}", util::compact(refusal)),
-                None => bail!("zt: {said}"),
-            }
-        }
-        let reply: Value = serde_json::from_str(&reply_text(&raw))
-            .context("incomplete identified batch: the answer is not JSON")?;
-        // A preview collects a refused item instead of failing (D5): a planning stop it reports ends
-        // the run here, with the archive's own JSON, before any chunk is written; any other refusal
-        // (such as a `card_check` gate refusal like R22) surfaces its diagnostic JSON directly
-        // instead of falling through to an opaque "0 of N results" count.
-        if let Some(refusals) = reply["refusals"].as_array().filter(|r| !r.is_empty()) {
-            if let Some(stop) = refusals
-                .iter()
-                .map(|r| r["refusal"].clone())
-                .find(|r| crate::lockcheck::is_planning_stop(r))
-            {
-                return Err(anyhow::Error::new(crate::lockcheck::Stopped(stop)));
-            }
-            bail!("zt: preview refused {}", util::compact(&json!(refusals)));
-        }
+        let reply = identified_batch_reply(raw, "incomplete identified batch: the answer is not JSON")?;
         let results = reply["results"]
             .as_array()
             .context("incomplete identified batch: missing results")?;
@@ -773,11 +907,32 @@ fn execute_identified_with_keys(
                     "incomplete identified batch: result identity/order mismatch at call {index}"
                 );
             }
-            let address = result["result"]["address"]
+            let outcome = &result["result"];
+            outcome["address"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .context("incomplete identified batch: no allocated address")?;
-            resolved.push(address.to_string());
+            // Follow the address changes in receipt order, including replays, so later chunks
+            // resolve @@ references to the same Cards. Side placements also return a moved map.
+            let moved = outcome["moved"].as_object().filter(|map| !map.is_empty());
+            let deleted = outcome["deleted"].as_array().filter(|list| !list.is_empty());
+            if moved.is_some() || deleted.is_some() {
+                for bound in &mut resolved {
+                    let Some(at) = bound else { continue };
+                    if deleted.is_some_and(|list| {
+                        list.iter().any(|item| item.as_str() == Some(at.as_str()))
+                    }) {
+                        *bound = None;
+                    } else if let Some(to) = moved
+                        .and_then(|map| map.get(at.as_str()))
+                        .and_then(Value::as_str)
+                    {
+                        *at = to.to_string();
+                    }
+                }
+            }
+            let tool = calls[index]["tool"].as_str().unwrap_or_default();
+            resolved.push(reference_address(tool, outcome).map(str::to_string));
             done.push(result.clone());
         }
         if !preview && let Some(cb) = on_chunk.as_deref_mut() {
@@ -788,7 +943,7 @@ fn execute_identified_with_keys(
         }
     }
     if !preview && verify {
-        verify_identified(zt, &done)?;
+        verify_identified(zt, &done, custom_keys.is_some() && on_chunk.is_none())?;
     }
     Ok((done, draft))
 }
@@ -929,32 +1084,75 @@ fn precheck_identified(
 /// authored outputs to match the final accepted write for each address, seen in one
 /// coherent read. Another client's commit is not this unit's fault: the archive
 /// revision moves for unrelated work, so only the unit's own outputs are compared.
-fn verify_identified(zt: &mut Zt, receipts: &[Value]) -> Result<()> {
+fn verify_identified(zt: &mut Zt, receipts: &[Value], allow_relocated_replays: bool) -> Result<()> {
     let mut expected = BTreeMap::new();
     for receipt in receipts {
         let result = &receipt["result"];
-        // A tree operation (zt 0.51, PRD #228) carries no fingerprint: it may rename, delete, or
-        // rewrite the Links of the outputs before it, so only the outputs after it are compared.
-        if result.get("after_fingerprint").is_none() && result.get("moved").is_some() {
+        let moved = result["moved"].as_object();
+        if moved.is_some() && result.get("after_fingerprint").is_none() {
+            // Tree operations can rewrite earlier outputs and carry no authored fingerprint.
             expected.clear();
             continue;
+        }
+        if let Some(moved) = moved.filter(|map| !map.is_empty()) {
+            if result["rewritten_links"].as_u64() == Some(0) {
+                expected = expected
+                    .into_iter()
+                    .map(|(at, fingerprint)| {
+                        let address = moved.get(&at).and_then(Value::as_str).map(str::to_owned);
+                        (address.unwrap_or(at), fingerprint)
+                    })
+                    .collect();
+            } else {
+                // A Side placement can also rewrite Links of earlier outputs.
+                expected.clear();
+            }
         }
         expected.insert(
             result["address"]
                 .as_str()
                 .context("receipt missing address")?
                 .to_string(),
-            result["after_fingerprint"]
-                .as_str()
-                .context("receipt missing authored fingerprint")?
-                .to_string(),
+            (
+                result["after_fingerprint"]
+                    .as_str()
+                    .context("receipt missing authored fingerprint")?
+                    .to_string(),
+                result["card_id"].as_str().filter(|id| {
+                    allow_relocated_replays && receipt["replayed"] == true && !id.is_empty()
+                }),
+            ),
         );
     }
     if expected.is_empty() {
         return Ok(());
     }
-    let read = zt.cards(&expected.keys().cloned().collect::<Vec<_>>(), "text")?;
-    verified_outputs(&expected, &read.cards)
+    let addresses = expected.keys().cloned().collect::<Vec<_>>();
+    if expected.values().all(|(_, id)| id.is_none()) {
+        let read = zt.cards(&addresses, "text")?;
+        let fingerprints = expected.into_iter().map(|(at, (hash, _))| (at, hash)).collect();
+        return verified_outputs(&fingerprints, &read.cards);
+    }
+
+    // A renumber may vacate the historical address or put a different Card there.
+    // Keep the original receipt intact so the caller can resolve that Card by ID.
+    let read = zt.cards_optional(&addresses, "text")?;
+    let mut fingerprints = BTreeMap::new();
+    let mut cards = Vec::new();
+    for (at, card) in read.resolved {
+        let (hash, id) = expected.remove(&at).context("unexpected identified output address")?;
+        if id.is_some_and(|id| card["card_id"].as_str() != Some(id) || card["address"] != at) {
+            continue;
+        }
+        fingerprints.insert(at, hash);
+        cards.push(card);
+    }
+    for (at, (hash, id)) in expected {
+        if id.is_none() {
+            fingerprints.insert(at, hash);
+        }
+    }
+    verified_outputs(&fingerprints, &cards)
 }
 
 /// Every accepted output must be present, in the agent Workspace, with exactly its
@@ -1091,6 +1289,33 @@ pub fn cli(argv: &[String], open: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_cleanup_requires_both_recorded_ids_for_a_fresh_delete() {
+        let key = "run/model/1/merge-cleanup/item";
+        for (at, field) in [("K/1|a", "source_id"), ("K/1|b", "target_id")] {
+            for missing in [None, Some("")] {
+                let err = merge_cleanup_id(key, at, field, missing).unwrap_err();
+                assert_eq!(err.to_string(), format!(
+                    "merge cleanup operation `{key}` is missing its recorded {field} for `{at}`"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn merge_cleanup_refuses_a_replaced_or_misaddressed_destination() {
+        let expected = [("K/1|a", "source"), ("K/1|b", "target")];
+        let source = json!({"address": "K/1|a", "card_id": "source"});
+        for target in [
+            json!({"address": "K/1|b", "card_id": "replacement"}),
+            json!({"address": "K/1|c", "card_id": "target"}),
+        ] {
+            let err = check_merge_cleanup_cards(&[source.clone(), target], expected).unwrap_err();
+            assert_eq!(err.to_string(), "merge cleanup target `K/1|b` identity changed");
+        }
+        check_merge_cleanup_cards(&[source, json!({"address": "K/1|b", "card_id": "target"})], expected).unwrap();
+    }
 
     #[test]
     fn refs_resolve_and_fail_without_address() {

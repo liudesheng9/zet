@@ -127,20 +127,23 @@ try {
     # --- the fix scenario: one correctable Card, one Card a done Model build owns -----------------------
     $key = 'FinalizeBook'
     $out = New-Prepared $key
-    # "依赖 [[…]]，后者…" is a kinded Link with its reason, so the two Idea Cards are each other's
-    # kinded peer and each has an authored inbound Link: the only hard fault left is the semicolon.
+    # Each Idea Card has a kinded peer Link. The correctable Card is missing its book source.
+    $goodProse = '契约无法提前写明资产在需求波动和设备故障时的全部用法。合同留下空白时，所有者决定是继续经营、出租设备还是出售资产。经营条件改变时，这项权利使所有者可以在无需另签合同的情况下调整资产用途。'
+    $faultyProse = '剩余控制权让资产所有者在续约谈判中有更多选择。合同到期后，所有者可以拒绝现有承租人的报价，并按市场租金把设备出租给其他经营者。现有承租人若要继续使用设备，可以提高续约报价以减少停工损失。'
+    $sourceLine = "来源：[[$key]] §1"
     $made = Write-Calls @(
         @{ tool = 'create_successor'; arguments = @{ at = "$key/1"; kind = 'side'; title = '所有权决定空白处的用法'
-                body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。`n`n来源：[[$key]] §1" } },
-        @{ tool = 'create_successor'; arguments = @{ at = "$key/1"; kind = 'side'; title = '剩余控制权提高谈判地位'
-                body = "剩余控制权提高谈判地位；所有者可以拒绝合作并带走资产，谈判地位因此提高。`n`n来源：[[$key]] §1" } },
+                body = "$goodProse`n`n$sourceLine" } },
+        @{ tool = 'create_successor'; arguments = @{ at = "$key/1"; kind = 'side'; type = 'idea'; title = '剩余控制权提高谈判地位'
+                body = $faultyProse } },
         @{ tool = 'create_successor'; arguments = @{ at = "$key/2"; kind = 'side'; type = 'model'; level = 'concept'; title = '债务治理模型'
                 body = "债务把控制权交给债权人；违约时治理结构改变。`n`n来源：[[$key]] §2" } }
     )
     $good, $faulty, $model = $made
+    $faultyLink = "依赖 [[$good]]，后者说明契约留白时谁能决定设备用途。"
     $null = Write-Calls @(
-        @{ tool = 'edit_card'; arguments = @{ at = $good; body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。依赖 [[$faulty]]，后者给出剩余控制权提高谈判地位的论证。`n`n来源：[[$key]] §1" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $faulty; body = "剩余控制权提高谈判地位；所有者可以拒绝合作并带走资产，谈判地位因此提高。依赖 [[$good]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$key]] §1" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $good; body = "$goodProse`n`n依赖 [[$faulty]]，后者说明所有权怎样影响设备租约的续约报价。`n`n$sourceLine" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $faulty; body = "$faultyProse`n`n$faultyLink" } }
     )
     Complete-Upstream $out
 
@@ -150,8 +153,8 @@ try {
     $scheduledRevision = $audit.archive_revision
     Assert ($audit.complete -and $scheduledRevision -gt 0) "audit: a complete read-only audit at graph revision $scheduledRevision"
     $faultText = Get-Content -Raw (Join-Path $out 'audit-faults.txt') -Encoding utf8
-    Assert ($faultText -match [regex]::Escape($faulty) -and $faultText -match 'R3') 'audit: the semicolon Card is an R3 fault'
-    Assert ($faultText -match [regex]::Escape($model) -and $faultText -match 'R3') 'audit: the Model Card carries its own R3 fault'
+    Assert ($faultText -match "(?m)^$([regex]::Escape($faulty)) I3 ") 'audit: the Idea Card without a book source has an I3 fault'
+    Assert ($faultText -match "(?m)^$([regex]::Escape($model)) R3 ") 'audit: the Model Card carries its own R3 fault'
     Assert (-not ($faultText -match ("(?m)^" + [regex]::Escape($good) + ' '))) 'audit: the linked Idea Card is clean'
 
     # --- plan: the scheduling audit becomes a revision, and the plan names the branches --------------------
@@ -162,7 +165,7 @@ try {
     Assert ($plan.audit.graph_revision -eq $scheduledRevision) "plan: the plan names the graph revision the audit read ($($plan.audit.graph_revision))"
     Assert ($plan.branch -ceq 'fix') "plan: one correctable fault takes the fix branch ($($plan.branch))"
     Assert (@($plan.fix_cycle.cards) -contains $faulty -and @($plan.fix_cycle.cards).Count -eq 1) "plan: the cycle's Card list is exactly the correctable Card ($(@($plan.fix_cycle.cards) -join ', '))"
-    Assert (@($plan.fix_cycle.rules) -contains 'R3' -and $plan.fix_cycle.permitted -eq 1 -and $plan.fix_cycle.used -eq 0) "plan: one permitted cycle and the rules it corrects ($(@($plan.fix_cycle.rules) -join ','))"
+    Assert (@($plan.fix_cycle.rules) -contains 'I3' -and $plan.fix_cycle.permitted -eq 1 -and $plan.fix_cycle.used -eq 0) "plan: one permitted cycle and the rules it corrects ($(@($plan.fix_cycle.rules) -join ','))"
     $modelFault = @($plan.faults.list | Where-Object { $_.address -ceq $model })
     Assert ($modelFault.Count -ge 1 -and @($modelFault | Where-Object { $_.outcome -ceq 'blocked' }).Count -eq $modelFault.Count) 'plan: a fault on a done Model build is blocked, never a correction target'
     Assert (@($plan.refresh | Where-Object { $_.layer -eq 'figures' -and $_.applicable -eq $false -and $_.reason -match 'excluded' }).Count -eq 1) 'plan: an excluded layer names its own reason'
@@ -181,7 +184,7 @@ try {
     $fixJob = $state.jobs[$fixJobs[0]]
     Assert (@($fixJob.cards) -contains $faulty -and @($fixJob.cards).Count -eq 1) 'cards: the job names the planned Card only'
     Save-Json (Join-Path $fixWork "out\$($fixJobs[0]).json") @{ cards = @(@{ address = $faulty; verdict = 'fix'; title = '剩余控制权提高谈判地位'
-                body = "剩余控制权提高谈判地位。所有者可以拒绝合作并带走资产，谈判地位因此提高。依赖 [[$good]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$key]] §1" }) }
+                body = "$faultyProse`n`n$faultyLink`n`n$sourceLine" }) }
     $null = Run-Digest @('card', '-Step', 'apply', '-Work', $fixWork)
     $check = Run-Digest @('card', '-Step', 'check', '-Work', $fixWork)
     Assert ($check.faults -eq 0) "cards: the rewritten Card has no fault left ($($check.faults))"
@@ -255,19 +258,19 @@ try {
     # --- the conflict branch: a Card edited after the audit it scheduled ----------------------------------
     $conflictKey = 'FinalizeConflict'
     $conflictOut = New-Prepared $conflictKey
-    # The peer Card keeps the audited Card's kinded-peer and inbound obligations clean, so the
-    # semicolon is its only hard fault before the hand edit that takes the conflict branch.
+    # The peer supplies a kinded inbound Link. The hand edit adds the missing book source.
     $peer = (Write-Calls @(@{ tool = 'create_successor'; arguments = @{ at = "$conflictKey/1"; kind = 'side'; title = '所有权决定空白处的用法'
-                body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。`n`n来源：[[$conflictKey]] §1" } }))[0]
-    $conflictCard = (Write-Calls @(@{ tool = 'create_successor'; arguments = @{ at = "$conflictKey/1"; kind = 'side'; title = '剩余控制权提高谈判地位'
-                body = "剩余控制权提高谈判地位；所有者可以拒绝合作，谈判地位因此提高，这是本节的主张。依赖 [[$peer]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$conflictKey]] §1" } }))[0]
-    $null = Write-Calls @(@{ tool = 'edit_card'; arguments = @{ at = $peer; body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。依赖 [[$conflictCard]]，后者给出剩余控制权提高谈判地位的论证。`n`n来源：[[$conflictKey]] §1" } })
+                body = "$goodProse`n`n来源：[[$conflictKey]] §1" } }))[0]
+    $conflictBody = "$faultyProse`n`n依赖 [[$peer]]，后者说明契约留白时谁能决定设备用途。"
+    $conflictCard = (Write-Calls @(@{ tool = 'create_successor'; arguments = @{ at = "$conflictKey/1"; kind = 'side'; type = 'idea'; title = '剩余控制权提高谈判地位'
+                body = $conflictBody } }))[0]
+    $null = Write-Calls @(@{ tool = 'edit_card'; arguments = @{ at = $peer; body = "$goodProse`n`n依赖 [[$conflictCard]]，后者说明续约谈判如何影响设备用途。`n`n来源：[[$conflictKey]] §1" } })
     Complete-Upstream $conflictOut
     $null = Run-Digest @('audit', '-CitationKey', $conflictKey, '-Out', $conflictOut)
-    $null = Write-Calls @(@{ tool = 'edit_card'; arguments = @{ at = $conflictCard; body = "剩余控制权提高谈判地位。所有者可以拒绝合作，谈判地位因此提高，这是本节的主张。依赖 [[$peer]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$conflictKey]] §1" } })
+    $null = Write-Calls @(@{ tool = 'edit_card'; arguments = @{ at = $conflictCard; body = "$conflictBody`n`n来源：[[$conflictKey]] §1" } })
     $conflictPlan = Finalize 'plan' $conflictOut
     Assert ($conflictPlan.branch -ceq 'conflict' -and @($conflictPlan.fix_cycle.cards).Count -eq 0) "conflict: a Card that changed after its audit takes the conflict branch ($($conflictPlan.branch))"
-    Assert (@($conflictPlan.faults.list | Where-Object { $_.address -ceq $conflictCard -and $_.outcome -ceq 'conflict' }).Count -ge 1) 'conflict: the stale audited base is named instead of rewritten'
+    Assert (@($conflictPlan.faults.list | Where-Object { $_.address -ceq $conflictCard -and $_.rule -ceq 'I3' -and $_.outcome -ceq 'conflict' }).Count -eq 1) 'conflict: the stale I3 fault is named instead of rewritten'
     $conflictFinal = Finalize 'final' $conflictOut
     Assert ($conflictFinal.status -ceq 'done' -and $conflictFinal.faults.residual -eq 0) "conflict: the hand edit resolved the fault, so the fresh final audit is clean ($($conflictFinal.status))"
 
@@ -317,16 +320,18 @@ try {
     $termOut = New-Prepared $termKey
     $termList = (New-TermList $termKey "$termKey/1")[0]
     $termHead = New-TermHead $termKey $termList '均衡'
+    $termProse = "$faultyProse`n`n供给量与需求量相等时，市场达到均衡。"
     $termPeers = Write-Calls @(
         @{ tool = 'create_successor'; arguments = @{ at = "$termKey/1"; kind = 'side'; title = '所有权决定空白处的用法'
-                body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。`n`n来源：[[$termKey]] §1" } },
-        @{ tool = 'create_successor'; arguments = @{ at = "$termKey/1"; kind = 'side'; title = '剩余控制权提高谈判地位'
-                body = "剩余控制权提高谈判地位；所有者可以拒绝合作并带走资产，谈判地位因此提高。`n`n来源：[[$termKey]] §1" } }
+                body = "$goodProse`n`n来源：[[$termKey]] §1" } },
+        @{ tool = 'create_successor'; arguments = @{ at = "$termKey/1"; kind = 'side'; type = 'idea'; title = '剩余控制权提高谈判地位'
+                body = $termProse } }
     )
     $termPeer, $termFaulty = $termPeers
+    $termLink = "依赖 [[$termPeer]]，后者说明契约留白时谁能决定设备用途。"
     $null = Write-Calls @(
-        @{ tool = 'edit_card'; arguments = @{ at = $termPeer; body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。依赖 [[$termFaulty]]，后者给出剩余控制权提高谈判地位的论证。`n`n来源：[[$termKey]] §1" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $termFaulty; body = "剩余控制权提高谈判地位；所有者可以拒绝合作并带走资产，谈判地位因此提高。均衡 [[均衡@$termHead]] 决定价格。依赖 [[$termPeer]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$termKey]] §1" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $termPeer; body = "$goodProse`n`n依赖 [[$termFaulty]]，后者说明续约谈判如何影响设备用途。`n`n来源：[[$termKey]] §1" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $termFaulty; body = "$($termProse.Replace('均衡', "[[均衡@$termHead]]"))`n`n$termLink" } }
     )
     Complete-Upstream $termOut
     # The run's one whole-book pass had nothing to link (the macro is already exact): a proven no-op
@@ -342,14 +347,14 @@ try {
     $appliedPlan = Read-Json (Join-Path $termOut 'term-link\plan.json')
     Assert ($term.fingerprints.list -ceq $appliedPlan.fingerprints.list -and $term.fingerprints.mapping -ceq $appliedPlan.fingerprints.mapping -and $term.fingerprints.autolink -ceq $appliedPlan.fingerprints.autolink -and $term.fingerprints.vocabulary -ceq $appliedPlan.fingerprints.vocabulary) 'terms: the audit and the plan publish the same mapping fingerprints (one shared derivation)'
     $termPlan = Finalize 'plan' $termOut
-    Assert ($termPlan.branch -ceq 'fix' -and @($termPlan.fix_cycle.cards).Count -eq 1 -and @($termPlan.fix_cycle.cards)[0] -ceq $termFaulty) 'terms: the semicolon Card is the one correction target'
+    Assert ($termPlan.branch -ceq 'fix' -and @($termPlan.fix_cycle.cards).Count -eq 1 -and @($termPlan.fix_cycle.cards)[0] -ceq $termFaulty -and $termPlan.fix_cycle.rules -contains 'I3') 'terms: the missing source makes the Idea Card the one correction target'
     $termFix = Join-Path $termOut 'finalize\fix'
-    $null = Run-Digest @('card', '-Step', 'plan', '-Book', $termKey, '-Work', $termFix, '-Cards', (Join-Path $termOut 'finalize\fix-cards.txt'), '-Rules', 'R3', '-NoOrphans')
+    $null = Run-Digest @('card', '-Step', 'plan', '-Book', $termKey, '-Work', $termFix, '-Cards', (Join-Path $termOut 'finalize\fix-cards.txt'), '-Rules', 'I3', '-NoOrphans')
     $termState = Read-Json (Join-Path $termFix 'state.json')
     $termJob = @($termState.jobs.Keys | Where-Object { $_ -like 'fix-*' })[0]
     Assert ($null -ne $termJob) 'terms: the correction cycle has one fix job'
     Save-Json (Join-Path $termFix "out\$termJob.json") @{ cards = @(@{ address = $termFaulty; verdict = 'fix'; title = '剩余控制权提高谈判地位'
-                body = "剩余控制权提高谈判地位。所有者可以拒绝合作并带走资产，谈判地位因此提高。均衡决定价格。依赖 [[$termPeer]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$termKey]] §1" }) }
+                body = "$termProse`n`n$termLink`n`n来源：[[$termKey]] §1" }) }
     $null = Run-Digest @('card', '-Step', 'apply', '-Work', $termFix)
     $null = Run-Digest @('card', '-Step', 'check', '-Work', $termFix)
     $null = Run-Digest @('card', '-Step', 'apply', '-Work', $termFix)
@@ -385,30 +390,32 @@ try {
     $mapOut = New-Prepared $mapKey
     $mapList = (New-TermList $mapKey "$mapKey/1")[0]
     $mapHead = New-TermHead $mapKey $mapList '均衡'
+    $mapPlainProse = '弹性衡量在其他条件相同的情况下，价格变化引起的购买量变化。比较不同商品时，应按价格和购买量各自的原有水平计算变化比例。若两种商品的价格上涨相同幅度，购买量下降比例较大的商品对涨价更敏感。'
     $mapCards = Write-Calls @(
         @{ tool = 'create_successor'; arguments = @{ at = "$mapKey/1"; kind = 'side'; title = '所有权决定空白处的用法'
-                body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。`n`n来源：[[$mapKey]] §1" } },
-        @{ tool = 'create_successor'; arguments = @{ at = "$mapKey/1"; kind = 'side'; title = '剩余控制权提高谈判地位'
-                body = "剩余控制权提高谈判地位；所有者可以拒绝合作并带走资产，谈判地位因此提高。均衡 [[均衡@$mapHead]] 决定价格。`n`n来源：[[$mapKey]] §1" } },
+                body = "$goodProse`n`n来源：[[$mapKey]] §1" } },
+        @{ tool = 'create_successor'; arguments = @{ at = "$mapKey/1"; kind = 'side'; type = 'idea'; title = '剩余控制权提高谈判地位'
+                body = $termProse.Replace('均衡', "[[均衡@$mapHead]]") } },
         @{ tool = 'create_successor'; arguments = @{ at = "$mapKey/1"; kind = 'side'; title = '弹性衡量价格反应'
-                body = "弹性衡量价格反应，价格变化越大反应越强。`n`n来源：[[$mapKey]] §2" } }
+                body = "$mapPlainProse`n`n来源：[[$mapKey]] §2" } }
     )
     $mapPeer, $mapFaulty, $mapPlain = $mapCards
+    $mapLink = "依赖 [[$mapPeer]]，后者说明契约留白时谁能决定设备用途。"
     $null = Write-Calls @(
-        @{ tool = 'edit_card'; arguments = @{ at = $mapPeer; body = "契约无法写明所有情形，所有者因此决定空白处的资产用法，这个用法由所有权决定。依赖 [[$mapFaulty]]，后者给出剩余控制权提高谈判地位的论证。对应 [[$mapPlain]]，后者讨论价格对数量的反应。`n`n来源：[[$mapKey]] §1" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $mapFaulty; body = "剩余控制权提高谈判地位；所有者可以拒绝合作并带走资产，谈判地位因此提高。均衡 [[均衡@$mapHead]] 决定价格。依赖 [[$mapPeer]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$mapKey]] §1" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $mapPlain; body = "弹性衡量价格反应，价格变化越大反应越强。依赖 [[$mapPeer]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$mapKey]] §2" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $mapPeer; body = "$goodProse`n`n依赖 [[$mapFaulty]]，后者说明续约谈判如何影响设备用途。对应 [[$mapPlain]]，后者讨论价格对购买量的影响。`n`n来源：[[$mapKey]] §1" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $mapFaulty; body = "$($termProse.Replace('均衡', "[[均衡@$mapHead]]"))`n`n$mapLink" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $mapPlain; body = "$mapPlainProse`n`n依赖 [[$mapPeer]]，后者说明需求改变时所有者能够调整设备用途。`n`n来源：[[$mapKey]] §2" } }
     )
     Complete-Upstream $mapOut
     $null = Run-Digest @('audit', '-CitationKey', $mapKey, '-Out', $mapOut)
     $mapPlan = Finalize 'plan' $mapOut
-    Assert ($mapPlan.branch -ceq 'fix' -and @($mapPlan.fix_cycle.cards)[0] -ceq $mapFaulty) 'terms: the mapping fixture schedules its one correction'
+    Assert ($mapPlan.branch -ceq 'fix' -and @($mapPlan.fix_cycle.cards).Count -eq 1 -and @($mapPlan.fix_cycle.cards)[0] -ceq $mapFaulty -and $mapPlan.fix_cycle.rules -contains 'I3') 'terms: the mapping fixture schedules its one missing-source correction'
     $mapFix = Join-Path $mapOut 'finalize\fix'
-    $null = Run-Digest @('card', '-Step', 'plan', '-Book', $mapKey, '-Work', $mapFix, '-Cards', (Join-Path $mapOut 'finalize\fix-cards.txt'), '-Rules', 'R3', '-NoOrphans')
+    $null = Run-Digest @('card', '-Step', 'plan', '-Book', $mapKey, '-Work', $mapFix, '-Cards', (Join-Path $mapOut 'finalize\fix-cards.txt'), '-Rules', 'I3', '-NoOrphans')
     $mapState = Read-Json (Join-Path $mapFix 'state.json')
     $mapJob = @($mapState.jobs.Keys | Where-Object { $_ -like 'fix-*' })[0]
     Save-Json (Join-Path $mapFix "out\$mapJob.json") @{ cards = @(@{ address = $mapFaulty; verdict = 'fix'; title = '剩余控制权提高谈判地位'
-                body = "剩余控制权提高谈判地位。所有者可以拒绝合作并带走资产，谈判地位因此提高。均衡决定价格。依赖 [[$mapPeer]]，后者给出契约不完全时所有权决定用法的前提。`n`n来源：[[$mapKey]] §1" }) }
+                body = "$termProse`n`n$mapLink`n`n来源：[[$mapKey]] §1" }) }
     $null = Run-Digest @('card', '-Step', 'apply', '-Work', $mapFix)
     $null = Run-Digest @('card', '-Step', 'check', '-Work', $mapFix)
     $null = Run-Digest @('card', '-Step', 'apply', '-Work', $mapFix)

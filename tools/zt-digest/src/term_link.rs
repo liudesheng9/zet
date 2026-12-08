@@ -19,9 +19,9 @@
 //! inside eligible prose runs.
 //!
 //! The plan is a pure function of its frozen inputs: `<Staging>/term-link/plan.json` and
-//! `preview.md` carry no clock, so equal inputs produce equal bytes. Every Card freezes its
-//! authored fingerprint (the archive's own receipt projection) and, when changed, its planned
-//! output's fingerprint, so an apply never edits from a stale offset or base.
+//! `preview.md` carry no clock, so equal inputs produce equal bytes. The plan freezes Card and
+//! Term-head identities, each Card's authored fingerprint and, when changed, the planned output
+//! fingerprint, so an apply never edits a replacement Card or from a stale offset or base.
 //!
 //! `apply` revalidates the frozen plan against the archive (identity, book/list/head mapping,
 //! policy contract, options, scope and each Card's authored guard), explicitly replans a Card whose
@@ -58,6 +58,10 @@ static TERM_MACRO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]@\[]
 /// what this pass writes, so a writer that owns the rest of a Card can tell it from a rewrite.
 pub(crate) fn unlinked(body: &str) -> String {
     TERM_MACRO.replace_all(body, "$1").into_owned()
+}
+
+fn card_id(card: &Value) -> Option<&str> {
+    card["card_id"].as_str().filter(|id| !id.trim().is_empty())
 }
 
 /// The declared steps, in command order (design 13.1, plus live-box `relink`).
@@ -871,6 +875,7 @@ pub(crate) fn build_plan(
         });
         let mut value = json!({
             "address": address,
+            "card_id": card_id(card),
             "title": title,
             "type": pstr(card, "type"),
             "term_role": card.get("term_role").cloned().unwrap_or(Value::Null),
@@ -920,6 +925,7 @@ pub(crate) fn build_plan(
         .iter()
         .map(|card| json!({
             "address": card["address"],
+            "card_id": card["card_id"],
             "authored_fingerprint": card["authored_fingerprint"],
             "body_sha256": card["body_sha256"],
         }))
@@ -1089,10 +1095,15 @@ pub(crate) fn vocabulary(
                 .map(|card| !auto_link_off(&pstr(card, "body")))
                 .unwrap_or(false)
         });
+        let head = match heads.as_slice() {
+            [head] => Some(head),
+            _ => None,
+        };
         head_rows.push(json!({
             "row": row["row"],
             "term": term,
-            "head": (heads.len() == 1).then(|| heads[0].clone()),
+            "head": head,
+            "head_id": head.and_then(|at| by_address.get(at)).and_then(|card| card_id(card)),
             "heads": heads,
             "auto_link": auto_link,
             "published": row["published"],
@@ -1697,6 +1708,26 @@ mod tests {
         assert_eq!(first["new_body"], "[[净生产函数@K/8]]决定产出。");
         let second = planned_cards.iter().find(|card| card["address"] == "K/2").unwrap();
         assert_eq!(second["new_body"], "生产函数影响[[均衡@K/4]]。均衡是稳定的。");
+    }
+
+    #[test]
+    fn the_plan_freezes_source_and_head_ids_even_for_a_card_subset() {
+        let (titles, mut cards, terms) = book();
+        for (at, id) in [("K/2", "source-id"), ("K/4", "head-id")] {
+            let card = cards.iter_mut().find(|card| card["address"] == at).unwrap();
+            card["card_id"] = json!(id);
+        }
+        let p = plan_params("plan", Policy::First, &["K/2"]);
+        let built = planned(&titles, &cards, &terms, &p).unwrap();
+        assert_eq!(built.plan["cards"][0]["card_id"], "source-id");
+        assert_eq!(built.plan["cards"][0]["edits"][0]["target"], "K/4");
+        assert_eq!(built.plan["heads"][0]["head_id"], "head-id");
+
+        cards.iter_mut().find(|card| card["address"] == "K/4").unwrap()["card_id"] =
+            json!("replacement-id");
+        let replaced = planned(&titles, &cards, &terms, &p).unwrap();
+        assert_eq!(built.plan["cards"], replaced.plan["cards"]);
+        assert_ne!(built.plan["plan_hash"], replaced.plan["plan_hash"]);
     }
 
     #[test]

@@ -4,9 +4,8 @@
   Call zt MCP tools from a book-digest script. Dot-source it: . (Join-Path $PSScriptRoot 'zt-calls.ps1')
 
 .DESCRIPTION
-  Invoke-Zt runs an array of calls through the zt helper (skills\zt\scripts\zt-mcp.ps1) and returns
-  the JSON result of each read call, in order. It throws when the helper fails or a call returns
-  `N error`.
+  Invoke-Zt runs an array of zt calls and returns the JSON result of each read call, in order.
+  It throws when the command fails or a call returns `N error`.
 
   The helper writes UTF-8. PowerShell decodes a child's output with [Console]::OutputEncoding,
   which is the console's code page (GBK on this machine) unless a script sets it. Decoded as GBK,
@@ -46,14 +45,14 @@ function Invoke-ZtCheck {
     $out
 }
 
-$script:ZtHelper =Join-Path $PSScriptRoot '..\..\skills\zt\scripts\zt-mcp.ps1' | Resolve-Path | ForEach-Object Path
+$script:ZtRepoHelper = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\skills\zt\scripts\zt-mcp.ps1')).ProviderPath
+$script:ZtHelper = $script:ZtRepoHelper
 
 # Direct reads. Starting the helper costs a new pwsh and a new `zt mcp` per call (about 0.8 s). A
 # batch of read-only calls goes instead to one long-lived `zt mcp` per PowerShell process (per
-# runspace), with the helper's read output and its stop-at-first-error rule. Writes always go
-# through the helper: it keeps the allow-list, `@@N`, the logs, and the Topic gate. The direct path
-# is used only when the helper file carries the line `zt-calls: direct reads`, so a replacement
-# helper (a test's fault or race seam) still gets every call. ZT_CALLS_DIRECT=0 turns it off.
+# runspace), with the helper's read output and its stop-at-first-error rule. Other fixture batches
+# go directly to the same `zt-digest open-call` the repo helper runs, when available. A replacement
+# helper (a test's fault or race seam) gets every call. ZT_CALLS_DIRECT=0 also routes all calls there.
 $script:ZtReadTools = @('list_workspaces', 'list_trees', 'get_tree', 'get_card', 'get_model', 'get_hub', 'list_hubs', 'list_links', 'list_broken_links', 'search_cards')
 $script:ZtDirectOk = [bool](Select-String -LiteralPath $script:ZtHelper -SimpleMatch 'zt-calls: direct reads' -Quiet)
 $script:ZtServer = $null
@@ -111,18 +110,61 @@ function Invoke-ZtDirect($calls) {
 
 function Invoke-Zt($calls) {
     $calls = @($calls)
-    if ($script:ZtDirectOk -and $env:ZT_CALLS_DIRECT -ne '0' -and $calls.Count -and
+    $direct = $script:ZtDirectOk -and $env:ZT_CALLS_DIRECT -ne '0' -and
+        (Resolve-Path -LiteralPath $script:ZtHelper -ErrorAction SilentlyContinue).ProviderPath -eq $script:ZtRepoHelper
+    if ($direct -and $calls.Count -and
         -not @($calls | Where-Object { $_.tool -cnotin $script:ZtReadTools }).Count -and
         (ConvertTo-Json -InputObject $calls -Depth 10 -Compress) -notmatch '@@\d') {
         # A read changes nothing, so a batch that hit a dead server runs again on a new one.
         try { $values = Invoke-ZtDirect $calls } catch [IO.IOException] { Close-ZtServer; $values = Invoke-ZtDirect $calls }
         return $values
     }
-    # -Open: Invoke-Zt is the tests' fixture path (only tests dot-source this file), which builds Topic
+    # open-call: Invoke-Zt is the tests' fixture path (only tests dot-source this file), which builds Topic
     # trees and hubs; every digest step writes through zt-digest itself, in the Literature scope
     # (docs/literature-only-digest-design.md).
-    $lines = @(($calls | ConvertTo-Json -Depth 10 -AsArray) | pwsh -NoProfile -File $script:ZtHelper open-call -)
-    if ($LASTEXITCODE -ne 0) { throw "zt-mcp failed: $($lines -join ' | ')" }
+    $json = $calls | ConvertTo-Json -Depth 10 -AsArray
+    $exe = if ($direct) {
+        $program = if ($env:ZT_DIGEST) { $env:ZT_DIGEST } else { 'zt-digest' }
+        (Get-Command $program -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    }
+    if ($exe -and (-not $IsWindows -or [IO.Path]::GetExtension($exe) -eq '.exe')) {
+        $start = [Diagnostics.ProcessStartInfo]::new($exe, 'open-call -')
+        $start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        $start.UseShellExecute = $false
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $utf8 = [Text.UTF8Encoding]::new($false)
+        $start.StandardInputEncoding = $utf8
+        $start.StandardOutputEncoding = $utf8
+        $start.StandardErrorEncoding = $utf8
+        $proc = $null
+        try {
+            $proc = [Diagnostics.Process]::Start($start)
+            $output = $proc.StandardOutput.ReadToEndAsync()
+            $errors = $proc.StandardError.ReadToEndAsync()
+            try { $proc.StandardInput.Write([string]$json) } finally { $proc.StandardInput.Close() }
+            $stdout = $output.GetAwaiter().GetResult()
+            $stderr = $errors.GetAwaiter().GetResult()
+            $proc.WaitForExit()
+            $code = $proc.ExitCode
+        } catch {
+            throw "zt-mcp failed: $($_.Exception.Message)"
+        } finally {
+            if ($proc) {
+                $proc.StandardOutput.Dispose()
+                $proc.StandardError.Dispose()
+                $proc.Dispose()
+            }
+        }
+        if ($stderr) { [Console]::Error.Write($stderr) }
+        $reader = [IO.StringReader]::new($stdout)
+        $lines = @(while ($null -ne ($line = $reader.ReadLine())) { $line })
+    } else {
+        $lines = @($json | pwsh -NoProfile -File $script:ZtHelper open-call -)
+        $code = $LASTEXITCODE
+    }
+    if ($code -ne 0) { throw "zt-mcp failed: $($lines -join ' | ')" }
     foreach ($line in $lines) {
         if ($line -match '^\d+ (\{.*)$') { $Matches[1] | ConvertFrom-Json -DateKind String }
         elseif ($line -match '^\d+ error (.*)$') { throw "zt: $($Matches[1])" }

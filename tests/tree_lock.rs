@@ -2552,6 +2552,7 @@ fn an_incoming_link_and_a_reply_keep_a_locked_tree_untouched() {
         "/api/reply",
         &json!({
             "at": first,
+            "card_id": member["card_id"],
             "base": member_fingerprint,
             "text": format!("# 回应：条件与边界\n\n印证 [[{first}]]：这条回应补充了条件与适用边界。\n"),
         }),
@@ -2801,7 +2802,8 @@ fn a_draft_into_a_locked_destination_leaves_no_partial_card() {
     assert_ne!(human_lock["lock_id"], agent_lock["lock_id"]);
     let seal = agent_lock["seal"].clone();
 
-    let base = gui.get(&format!("/api/card?at={agent_card}&text=1"))["authored_fingerprint"]
+    let target = gui.get(&format!("/api/card?at={agent_card}&text=1"));
+    let base = target["authored_fingerprint"]
         .as_str()
         .expect("fingerprint")
         .to_string();
@@ -2813,6 +2815,7 @@ fn a_draft_into_a_locked_destination_leaves_no_partial_card() {
         &gui.token,
         &json!({
             "at": agent_card,
+            "card_id": target["card_id"],
             "base": base,
             "topic": human,
             "text": format!("# 回应：条件\n\n印证 [[{agent_card}]]：这条回应落在被锁的目的地里。\n"),
@@ -2857,6 +2860,7 @@ fn a_draft_into_a_locked_destination_leaves_no_partial_card() {
         "/api/reply",
         &json!({
             "at": agent_card,
+            "card_id": target["card_id"],
             "base": base,
             "topic": open_topic,
             "text": format!("# 回应：条件\n\n印证 [[{agent_card}]]：这条回应落在开放的目的地里。\n"),
@@ -2910,17 +2914,16 @@ fn a_draft_into_a_locked_destination_leaves_no_partial_card() {
     assert_eq!(stored_addresses(&home), cards_before);
 
     // A Spread is not an authored Card change, so keeping one over locked Cards is allowed.
-    let spreads = gui.post(
-        "/api/spreads",
-        &json!({ "current": "s1", "spreads": [{
-            "id": "s1",
-            "name": "Locked set",
-            "cards": [
-                { "at": agent_card, "x": 0, "y": 0 },
-                { "at": agent_member, "x": 40, "y": 20 }
-            ]
-        }] }),
-    );
+    let spread_base = gui.get("/api/spreads");
+    let doc = json!({ "current": "s1", "spreads": [{
+        "id": "s1",
+        "name": "Locked set",
+        "cards": [
+            { "at": agent_card, "x": 0, "y": 0 },
+            { "at": agent_member, "x": 40, "y": 20 }
+        ]
+    }] });
+    let spreads = gui.post("/api/spreads", &json!({ "base": spread_base, "doc": doc }));
     assert!(
         spreads["spreads"].as_array().map(Vec::len) == Some(1),
         "{spreads}"
@@ -3077,7 +3080,8 @@ fn every_read_path_still_serves_locked_cards() {
             { "at": other, "x": 60, "y": 20 }
         ]
     }] });
-    gui.post("/api/spreads", &spread);
+    let base = gui.get("/api/spreads");
+    gui.post("/api/spreads", &json!({ "base": base, "doc": spread }));
 
     // Reads before the Lock.
     let before = json!({

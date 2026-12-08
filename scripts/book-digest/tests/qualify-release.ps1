@@ -206,7 +206,14 @@ function Start-WarmServer {
     $process = [Diagnostics.Process]::Start($start)
     $process.BeginErrorReadLine()
     $script:server = @{ process = $process; next = 1 }
-    $null = Send-Warm @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = '2025-06-18' } }
+    $protocolVersion = '2025-06-18'
+    Send-Warm @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = $protocolVersion } }
+    $initialize = (Receive-Warm 0).reply
+    if ($initialize.error) { throw "warm zt mcp initialization failed: $($initialize.error.message)" }
+    if ($initialize.result.protocolVersion -ne $protocolVersion) {
+        throw "warm zt mcp did not negotiate protocol version $protocolVersion"
+    }
+    Send-Warm @{ jsonrpc = '2.0'; method = 'notifications/initialized' }
 }
 function Stop-WarmServer {
     if (-not $script:server) { return }

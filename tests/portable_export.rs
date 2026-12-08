@@ -193,7 +193,7 @@ fn rich() -> Rich {
             "at": &first,
             "title": "第二章",
             "body": format!(
-                "见 [[{first}]]，又见 [[{far_card}]]。\n\n质量是 $x^2$。\n\n均衡 [[均衡@{head}]] 与弹性 [[弹性@{far_head}]]。\n\n![图一](artifact:{figure})\n\n![图一再现](artifact:{figure})\n\n![不在了](artifact:{gone})\n\n读 [原书](scholar:77#page=3)。\n\n```chart\n<div>[[{first}]] 和 [[{far_card}]]</div>\n```\n"
+                "见 [[{first}]]，又见 [[{far_card}]]。\n\n质量是 $x^2$。\n\n先读 [[{head}]]。均衡 [[均衡@{head}]] 与弹性 [[价格弹性@{far_head}]]。再读 [[{far_head}]]。\n\n![图一](artifact:{figure})\n\n![图一再现](artifact:{figure})\n\n![不在了](artifact:{gone})\n\n读 [原书](scholar:77#page=3)。\n\n```chart\n<div>[[{first}]] 和 [[{far_card}]]</div>\n```\n"
             ),
         }),
     ));
@@ -318,7 +318,19 @@ fn a_card_carries_its_data_and_its_rendered_html() {
     assert_eq!(shows["type"], "idea");
     assert!(shows["text"].as_str().unwrap().contains("# 第二章"), "{shows}");
     assert!(shows["html"].as_str().unwrap().contains("<p>"), "{shows}");
+    assert_eq!(shows["links"], json!([scene.first, scene.far_card, scene.head, scene.far_head]));
     assert_eq!(shows["term_use_targets"], json!([scene.head, scene.far_head]));
+    assert_eq!(shows["ordinary_and_term"], json!([scene.head, scene.far_head]));
+    assert!(head.get("ordinary_and_term").is_none());
+
+    let outbound = shows["outbound"].as_array().expect("outbound");
+    assert_eq!(outbound.len(), 4, "{outbound:?}");
+    assert_eq!(outbound[2]["address"], scene.head.as_str());
+    assert_eq!(outbound[2]["form"], "ordinary");
+    assert!(outbound[2].get("label").is_none());
+    assert_eq!(outbound[3]["address"], scene.far_head.as_str());
+    assert_eq!(outbound[3]["form"], "term");
+    assert_eq!(outbound[3]["label"], "价格弹性");
 }
 
 #[test]
@@ -348,12 +360,18 @@ fn a_link_inside_routes_and_a_link_outside_stays_inert() {
     let data = cards_json(&export(&scene.scratch, &["Test2026"]));
     let html = card(&data, &scene.shows)["html"].as_str().unwrap().to_string();
     assert!(html.contains(&format!("href=\"#/card/{}\"", scene.first)), "{html}");
+    assert!(html.contains(&format!("data-target=\"{}\"", scene.first)), "{html}");
     assert!(!html.contains(&format!("#/card/{}", scene.far_card)), "no route out: {html}");
     assert!(html.contains("class=\"zt-link outside\""), "{html}");
     assert!(html.contains("远处的卡"), "the outside chip keeps its title: {html}");
 
-    assert!(html.contains("class=\"zt-link zt-term\""), "{html}");
-    assert!(html.contains("双方都不改变策略"), "an inside Term link keeps its meaning: {html}");
+    let term = html
+        .split_once("<a class=\"zt-link zt-term\"")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map(|(opening, _)| opening)
+        .expect("the inside Term anchor");
+    assert!(term.contains(&format!("data-target=\"{}\"", scene.head)), "{html}");
+    assert!(term.contains("data-meaning=\"双方都不改变策略\""), "{html}");
     assert!(html.contains("class=\"zt-link zt-term outside\""), "{html}");
     assert!(html.contains("价格变化的反应程度"), "an outside Term link keeps its meaning: {html}");
 

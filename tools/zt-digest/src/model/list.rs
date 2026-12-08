@@ -23,6 +23,7 @@ use crate::util;
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
+use std::path::Path;
 
 
 pub fn cli(argv: &[String]) -> Result<i32> {
@@ -52,6 +53,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         .collect::<Result<_>>()?;
 
     // Which group wrote each address.
+    crate::ledger::drain_pending_if_any(Path::new(&staging))?;
     let mut owner: CiMap<i64> = CiMap::new();
     let prefix = Regex::new("(?i)^owned-g").unwrap();
     for name in ps::child_files(&staging, "owned-g", ".txt") {

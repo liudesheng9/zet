@@ -7,7 +7,7 @@
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LOG_FILE: &str = "autostart.log";
@@ -59,33 +59,58 @@ fn last_boot() -> Option<String> {
     log.lines().last().map(str::to_string)
 }
 
-/// The login command: `zt-boot` beside this `zt`, told which config directory to use when
-/// `ZT_CONFIG_DIR` overrides the default.
-fn login_command() -> Result<(PathBuf, String)> {
-    let exe = std::env::current_exe().context("cannot locate the zt binary")?;
-    let boot = exe.with_file_name(format!("zt-boot{}", std::env::consts::EXE_SUFFIX));
-    let mut command = format!("\"{}\"", boot.display());
-    if let Some(dir) = std::env::var_os("ZT_CONFIG_DIR") {
-        let dir = PathBuf::from(dir);
-        let dir = dir.to_string_lossy();
-        command.push_str(&format!(
-            " --config-dir \"{}\"",
-            dir.trim_end_matches(['\\', '/'])
-        ));
+pub(crate) fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path)
+        .with_context(|| format!("resolve absolute path for {}", path.display()))
+}
+
+fn quote_windows_path(path: &Path) -> Result<String> {
+    let path = path.to_str().context("login command path is not valid Unicode")?;
+    if path.contains(['"', '\0']) {
+        bail!("invalid Windows login command path: {path:?}");
     }
-    Ok((boot, command))
+    // Windows argv parsing treats backslashes before a closing quote as escapes.
+    let trailing = path.bytes().rev().take_while(|&byte| byte == b'\\').count();
+    Ok(format!("\"{}{}\"", path, "\\".repeat(trailing)))
+}
+
+/// The Run key launches zt-boot directly. Keep paths independent of the sign-in working directory.
+fn login_command(boot: &Path, config_dir: Option<&Path>) -> Result<String> {
+    let mut command = quote_windows_path(&absolute_path(boot)?)?;
+    if let Some(dir) = config_dir {
+        command.push_str(" --config-dir ");
+        command.push_str(&quote_windows_path(&absolute_path(dir)?)?);
+    }
+    Ok(command)
+}
+
+/// Normalize an existing relative setting while the registration command still knows its base.
+/// The launcher continues to load the current archive_root from config at each sign-in.
+fn normalize_archive_root(config: &mut crate::Config) -> Result<bool> {
+    let Some(root) = config.archive_root.as_mut().filter(|root| !root.is_absolute()) else {
+        return Ok(false);
+    };
+    *root = absolute_path(root)?;
+    Ok(true)
 }
 
 fn enable() -> Result<()> {
     if !registry::supported() {
         bail!("zt autostart is only available on Windows");
     }
-    let (boot, command) = login_command()?;
+    let exe = std::env::current_exe().context("cannot locate the zt binary")?;
+    let boot = exe.with_file_name(format!("zt-boot{}", std::env::consts::EXE_SUFFIX));
     if !boot.is_file() {
         bail!(
             "{} is missing; install zt with `cargo install --path . --locked`",
             boot.display()
         );
+    }
+    let config_dir = std::env::var_os("ZT_CONFIG_DIR").map(PathBuf::from);
+    let command = login_command(&boot, config_dir.as_deref())?;
+    let mut config = crate::Config::load()?;
+    if normalize_archive_root(&mut config)? {
+        config.save()?;
     }
     registry::write(&command)?;
     println!("autostart: on");
@@ -269,8 +294,8 @@ mod registry {
 
 #[cfg(test)]
 mod tests {
-    use super::program_of;
-    use std::path::PathBuf;
+    use super::{absolute_path, login_command, normalize_archive_root, program_of, quote_windows_path};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn program_of_reads_the_quoted_or_bare_first_word() {
@@ -283,5 +308,37 @@ mod tests {
             Some(PathBuf::from(r"C:\zt\zt-boot.exe"))
         );
         assert_eq!(program_of("   "), None);
+    }
+
+    #[test]
+    fn login_command_quotes_absolute_paths_with_spaces() {
+        let boot = Path::new("program files/zt-boot.exe");
+        let config = Path::new("my config");
+        let command = login_command(boot, Some(config)).expect("build command");
+        let boot = absolute_path(boot).unwrap();
+        let config = absolute_path(config).unwrap();
+        assert!(boot.is_absolute() && config.is_absolute());
+        assert_eq!(program_of(&command), Some(boot.clone()));
+        assert_eq!(
+            command,
+            format!("\"{}\" --config-dir \"{}\"", boot.display(), config.display())
+        );
+    }
+
+    #[test]
+    fn login_command_preserves_a_windows_drive_root() {
+        assert_eq!(quote_windows_path(Path::new(r"C:\")).unwrap(), r#""C:\\""#);
+    }
+
+    #[test]
+    fn registration_resolves_a_legacy_relative_archive_root() {
+        let relative = PathBuf::from("my archive");
+        let mut config = crate::Config {
+            archive_root: Some(relative.clone()),
+            ..Default::default()
+        };
+        assert!(normalize_archive_root(&mut config).unwrap());
+        assert_eq!(config.archive_root, Some(absolute_path(&relative).unwrap()));
+        assert!(!normalize_archive_root(&mut config).unwrap());
     }
 }

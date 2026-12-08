@@ -150,7 +150,10 @@ try {
         @{ at = "$a/1"; x = 10; y = 20 },
         @{ at = "$b/1"; x = 30; y = 40 }
     ) }) }
-    $null = Invoke-RestMethod -Uri "http://127.0.0.1:$($script:gui.port)/api/spreads" -Method Post -Headers @{ 'X-ZT-Token' = $script:gui.token } -ContentType 'application/json' -Body ($spread | ConvertTo-Json -Depth 10)
+    $spreadUri = "http://127.0.0.1:$($script:gui.port)/api/spreads"
+    $spreadHeaders = @{ 'X-ZT-Token' = $script:gui.token }
+    $spreadBase = Invoke-RestMethod -Uri $spreadUri -Method Get -Headers $spreadHeaders
+    $null = Invoke-RestMethod -Uri $spreadUri -Method Post -Headers $spreadHeaders -ContentType 'application/json' -Body (@{ base = $spreadBase; doc = $spread } | ConvertTo-Json -Depth 10)
     $revisionBefore = Revision
 
     # --- plan: the P5 review, read-only ---------------------------------------------------------

@@ -334,10 +334,9 @@ fn a_cross_tree_ask_spread_files_as_one_agent_field_hub() {
     let question = "多重均衡与策略互补有什么关系？";
     let proposal = gui.post("/api/ask", &json!({ "question": question }));
     assert_eq!(proposal["held"], cards["focus"], "{proposal}");
-    let kept = gui.post(
-        "/api/spreads",
-        &keep_document(&gui.get("/api/spreads"), &proposal, "kept-1"),
-    );
+    let base = gui.get("/api/spreads");
+    let doc = keep_document(&base, &proposal, "kept-1");
+    let kept = gui.post("/api/spreads", &json!({ "base": base, "doc": doc }));
     assert_eq!(kept["current"], json!("kept-1"));
     let before = gui.get("/api/overview");
     let members = proposal["spread"]["cards"]
@@ -483,10 +482,9 @@ fn a_single_topic_ask_spread_rewrites_the_trees_topic_hub() {
     let question = "学习怎样影响产出？";
     let proposal = gui.post("/api/ask", &json!({ "question": question }));
     assert_eq!(proposal["held"], json!(format!("{first}|a")), "{proposal}");
-    let kept = gui.post(
-        "/api/spreads",
-        &keep_document(&gui.get("/api/spreads"), &proposal, "kept-1"),
-    );
+    let spread_base = gui.get("/api/spreads");
+    let doc = keep_document(&spread_base, &proposal, "kept-1");
+    let kept = gui.post("/api/spreads", &json!({ "base": spread_base, "doc": doc }));
     let members = proposal["spread"]["cards"]
         .as_array()
         .expect("cards")

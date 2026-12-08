@@ -783,27 +783,44 @@ Return ok (true when no conversation stayed open), deleted (deleted or already g
   const HASHES = new Map()
   const remember = (units) => { for (const u of units) if (u && u.id && u.input_hash) HASHES.set(u.id, u.input_hash); return units }
   const hashOf = (unit, inputs) => (inputs && inputs.input_hash) || HASHES.get(unit) || ''
-  // A claim command that fails is tried again, three times in all, before the caller hears of it: on
-  // ebrill2001modern trial 1 one `ledger next` refused while parallel lanes changed the archive, and the
-  // events layer ended with 40 of its 73 units never claimed.
+  // A failed claim can have reached the ledger before its reply was lost. Read what the owner holds
+  // before retrying. A claim that took no units can be tried three times in all (ebrill2001modern trial 1).
   const CLAIM_TRIES = 3
   const claim = async (label, layer, take, wait = 0) => {
-    let out
-    for (let attempt = 1; attempt <= CLAIM_TRIES; attempt++) {
-      out = await runScript(attempt === 1 ? label : `${label} (try ${attempt})`, LEDGER_PHASE, ledgerCommand(`next -Out "${OUT}" -Layer ${layer} -Take ${take} -Owner "${label}"${wait ? ` -Wait ${wait}` : ''} -Lease ${CLAIM_LEASE} -Brief`))
-      if (out.json || (out.run && out.run.ok)) break
-      log(`${label}: the claim failed (${String((out.run && out.run.output) || 'no output').slice(0, 200)})${attempt < CLAIM_TRIES ? '; it is tried again' : ''}.`)
+    const relayFailure = (error) => {
+      if (error?.lock_refusal || error?.name === 'AbortError') throw error
+      return { error: String(error) }
     }
-    const parsed = out.json
-    // A line without a `units` array is unreadable, never an empty claim: a relay replaced it with its own
-    // `units_claimed` id list (grossman2002integration trial 17), and the layer ended with four models held.
-    if (parsed && Array.isArray(parsed.units) && heldUnits(parsed.units, layer)) return { ok: true, units: remember(parsed.units), layer: parsed.layer, settled: parsed.settled, complete: parsed.complete, counts: parsed.counts }
-    if (!parsed && !(out.run && out.run.ok)) return { ok: false, error: (out.run && out.run.output) || 'no output from ledger next', units: [] }
-    log(`${label}: the claim line came back without its units; the held units are read from the ledger.`)
-    const held = await runScript(`${label}: held units`, LEDGER_PHASE, ledgerCommand(`status -Out "${OUT}" -Held "${label}"`))
-    const units = held.json && heldUnits(held.json.units, layer) ? remember(held.json.units) : null
-    if (!units) return { ok: false, error: `the claim's held units could not be read: ${(held.run && held.run.output) || 'no output'}`, units: [] }
-    return { ok: true, units, layer, settled: parsed ? parsed.settled : undefined, complete: parsed ? parsed.complete : undefined, counts: parsed ? parsed.counts : undefined }
+    for (let attempt = 1; attempt <= CLAIM_TRIES; attempt++) {
+      const out = await runScript(attempt === 1 ? label : `${label} (try ${attempt})`, LEDGER_PHASE, ledgerCommand(`next -Out "${OUT}" -Layer ${layer} -Take ${take} -Owner "${label}"${wait ? ` -Wait ${wait}` : ''} -Lease ${CLAIM_LEASE} -Brief`)).catch(relayFailure)
+      const parsed = out.json
+      // The relay can omit the units or replace them with a summary (grossman2002integration trial 17).
+      if (parsed && heldUnits(parsed.units, layer)) return { ok: true, units: remember(parsed.units), layer: parsed.layer, settled: parsed.settled, complete: parsed.complete, counts: parsed.counts }
+
+      log(`${label}: the claim returned no usable units; reading held units from the ledger.`)
+      const heldCommand = ledgerCommand(`status -Out "${OUT}" -Held "${label}"`)
+      let held
+      for (let probe = 1; probe <= 3; probe++) {
+        const probeLabel = probe === 1 ? `${label}: held units` : `${label}: held units (try ${probe})`
+        held = await runScript(probeLabel, LEDGER_PHASE, heldCommand).catch(relayFailure)
+        if (Array.isArray(held.json?.units)) break
+      }
+      const units = held.json?.units
+      if (!Array.isArray(units)) {
+        return { ok: false, error: `unable to verify held claims before retrying ledger next: ${held.error || held.run?.output || 'no output from ledger status -Held'}`, units: [] }
+      }
+      // The held view identifies the layer by the unit ID prefix.
+      if (units.length) {
+        if (!heldUnits(units, layer) || !units.every((unit) => unit.id.startsWith(`${layer}/`))) {
+          return { ok: false, error: `unable to verify held claims before retrying ledger next: ledger status -Held returned unusable units for ${layer}`, units: [] }
+        }
+        log(`${label}: recovered ${units.length} held unit(s) from the ledger.`)
+        return { ok: true, units: remember(units), layer, settled: parsed?.settled, complete: parsed?.complete, counts: parsed?.counts }
+      }
+      const error = out.error || out.run?.output || 'no usable claim reply from ledger next'
+      if (attempt === CLAIM_TRIES) return { ok: false, error, units: [] }
+      log(`${label}: the claim failed (${String(error).slice(0, 200)}); the ledger confirms no held units, so it is tried again.`)
+    }
   }
   const gate = async (label, layer) => {
     const out = await runScript(label, LEDGER_PHASE, ledgerCommand(`gate -Out "${OUT}" -Layer ${layer} -Brief`), ' (exit 3 means the layer still has open work)', { always: true })

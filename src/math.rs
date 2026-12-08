@@ -380,6 +380,10 @@ impl View<'_> {
     /// The units and models that cite the unit `head` as a premise (rests-on to
     /// its Model Card), each once, outside the unit itself.
     pub(crate) fn citers(&self, head: &str) -> Vec<String> {
+        self.citers_by(head, |source| self.citer(source))
+    }
+
+    fn citers_by(&self, head: &str, citer_of: impl Fn(&str) -> String) -> Vec<String> {
         let mut citers = BTreeSet::new();
         for source in self.inbound.get(head).into_iter().flatten() {
             let cites = self
@@ -389,7 +393,7 @@ impl View<'_> {
             if !cites {
                 continue;
             }
-            let citer = self.citer(source);
+            let citer = citer_of(source);
             if citer != head {
                 citers.insert(citer);
             }
@@ -399,29 +403,44 @@ impl View<'_> {
         citers
     }
 
-    /// The unit heads that a set of Cards rests on, outside `own`: a cited
-    /// premise counts its unit; a reach-in counts the unit of the part.
-    fn premises_of(&self, cards: &[String], own: &str) -> BTreeSet<String> {
+    /// The full and statement-only premises of a unit. A reach-in counts the
+    /// unit of the part it names.
+    fn unit_premises(
+        &self,
+        own: &str,
+        membership: &model::ModelParts<'_>,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let parts = membership.parts_by_head.get(own).into_iter().flatten();
+        let cards = std::iter::once((own, true)).chain(parts.map(|part| {
+            (part.address.as_str(), part.facet.as_ref().and_then(role) == Some(Role::Premises))
+        }));
         let mut premises = BTreeSet::new();
-        for at in cards {
+        let mut statement_premises = BTreeSet::new();
+        for (at, in_statement) in cards {
             for read in self.reads(at) {
                 if read.kind != RelationKind::RestsOn {
                     continue;
                 }
                 let target = self.by_address.get(&read.target);
                 let unit = if target.is_some_and(is_unit_head) {
-                    Some(read.target.clone())
+                    Some(read.target)
                 } else {
-                    self.unit_of(&read.target)
+                    membership
+                        .heads(&read.target)
+                        .into_iter()
+                        .find(|head| self.by_address.get(head).is_some_and(is_unit_head))
                 };
                 if let Some(unit) = unit
                     && unit != own
                 {
+                    if in_statement {
+                        statement_premises.insert(unit.clone());
+                    }
                     premises.insert(unit);
                 }
             }
         }
-        premises
+        (premises, statement_premises)
     }
 }
 
@@ -830,6 +849,72 @@ fn unit_study(
     stations
 }
 
+/// Prerequisites come first, with book order breaking ties. When a cycle
+/// stalls the sort, append all remaining units in book order and identify
+/// the units in cycles among them.
+fn theory_order(
+    book_order: &[String],
+    premises: &BTreeMap<String, BTreeSet<String>>,
+) -> (Vec<String>, Vec<String>) {
+    let ranks = book_order
+        .iter()
+        .enumerate()
+        .map(|(rank, at)| (at.as_str(), rank))
+        .collect::<BTreeMap<_, _>>();
+    let mut indegrees = vec![0; book_order.len()];
+    let mut dependents = vec![Vec::new(); book_order.len()];
+    for (rank, unit) in book_order.iter().enumerate() {
+        for premise in &premises[unit] {
+            if let Some(&premise_rank) = ranks.get(premise.as_str()) {
+                indegrees[rank] += 1;
+                dependents[premise_rank].push(rank);
+            }
+        }
+    }
+    let mut ready = indegrees
+        .iter()
+        .enumerate()
+        .filter_map(|(rank, &count)| (count == 0).then_some(rank))
+        .collect::<BTreeSet<_>>();
+    let mut placed = Vec::with_capacity(book_order.len());
+    while let Some(rank) = ready.pop_first() {
+        placed.push(book_order[rank].clone());
+        for &dependent in &dependents[rank] {
+            indegrees[dependent] -= 1;
+            if indegrees[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if placed.len() == book_order.len() {
+        return (placed, Vec::new());
+    }
+
+    let remaining = book_order
+        .iter()
+        .zip(indegrees)
+        .filter(|(_, count)| *count > 0)
+        .map(|(unit, _)| unit.clone())
+        .collect::<Vec<_>>();
+    let nodes = remaining.iter().cloned().collect::<BTreeSet<_>>();
+    let edges = nodes
+        .iter()
+        .map(|unit| (unit.clone(), premises[unit].intersection(&nodes).cloned().collect()))
+        .collect::<BTreeMap<String, BTreeSet<String>>>();
+    let cyclic = crate::dependencies::components(&nodes, &edges)
+        .into_iter()
+        .filter(|component| component.len() > 1 || edges[&component[0]].contains(&component[0]))
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let cycles = remaining
+        .iter()
+        .filter(|unit| cyclic.contains(*unit))
+        .cloned()
+        .collect();
+    placed.extend(remaining);
+    (placed, cycles)
+}
+
 /// The theory report of a Theory Card: its units in dependency order with
 /// their weights, the cycles and forward citations among them, the tools it
 /// takes from other theories, the theories that use it, and its study passes.
@@ -851,84 +936,34 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
         .into_iter()
         .filter(|at| member_set.contains(at))
         .collect::<Vec<_>>();
-    // Each unit's Cards: its Model Card and its parts.
-    let cards_of = |unit: &str| {
-        let mut cards = vec![unit.to_string()];
-        cards.extend(
-            model::parts_of(unit, view.by_address, view.parsed)
-                .into_iter()
-                .map(|part| part.address.clone()),
-        );
-        cards
-    };
-    // The Cards of a unit's statement: its Model Card and its `前提` parts.
-    let statement_of = |unit: &str| {
-        let mut cards = vec![unit.to_string()];
-        cards.extend(
-            model::parts_of(unit, view.by_address, view.parsed)
-                .into_iter()
-                .filter(|part| part.facet.as_ref().and_then(role) == Some(Role::Premises))
-                .map(|part| part.address.clone()),
-        );
-        cards
-    };
     // All premises (statement and proof) decide the order; the statement
     // premises alone are what a reader needs to read a unit at a step.
-    let premises = units
-        .iter()
-        .map(|unit| (unit.clone(), view.premises_of(&cards_of(unit), unit)))
-        .collect::<BTreeMap<_, _>>();
-    let statement_premises = units
-        .iter()
-        .map(|unit| (unit.clone(), view.premises_of(&statement_of(unit), unit)))
-        .collect::<BTreeMap<_, _>>();
-    // Dependency order: each unit after the units it cites; book order breaks ties.
-    let mut placed = Vec::new();
-    let mut done = BTreeSet::new();
-    loop {
-        let mut ready = units
-            .iter()
-            .filter(|unit| !done.contains(*unit))
-            .filter(|unit| {
-                premises[*unit]
-                    .iter()
-                    .all(|premise| !member_set.contains(premise) || done.contains(premise))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if ready.is_empty() {
-            break;
+    let mut premises = BTreeMap::new();
+    let mut statement_premises = BTreeMap::new();
+    let mut citers = BTreeMap::new();
+    if !units.is_empty() {
+        // Share the filing and membership indexes across premise and citer lookups.
+        let filing = model::Filing::of(view.by_address);
+        let membership = model::ModelParts::of(view.by_address, view.parsed, &filing);
+        for unit in &units {
+            let (all, statement) = view.unit_premises(unit, &membership);
+            premises.insert(unit.clone(), all);
+            statement_premises.insert(unit.clone(), statement);
+            let unit_citers = view.citers_by(unit, |source| {
+                membership
+                    .heads(source)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| source.to_string())
+            });
+            citers.insert(unit.as_str(), unit_citers);
         }
-        ready.sort_by(|a, b| model::address_order(a, b));
-        let next = ready.remove(0);
-        done.insert(next.clone());
-        placed.push(next);
     }
-    // What is left lies on or behind a cycle.
-    let mut left = units
+    let mut book_order = units.clone();
+    book_order.sort_by(|a, b| model::address_order(a, b));
+    let (placed, cycles) = theory_order(&book_order, &premises);
+    let cycle = cycles
         .iter()
-        .filter(|unit| !done.contains(*unit))
-        .cloned()
-        .collect::<Vec<_>>();
-    left.sort_by(|a, b| model::address_order(a, b));
-    let reaches = |from: &str, to: &str| {
-        let mut stack = vec![from.to_string()];
-        let mut seen = BTreeSet::new();
-        while let Some(at) = stack.pop() {
-            for premise in premises.get(&at).into_iter().flatten() {
-                if premise == to {
-                    return true;
-                }
-                if member_set.contains(premise) && seen.insert(premise.clone()) {
-                    stack.push(premise.clone());
-                }
-            }
-        }
-        false
-    };
-    let cycle = left
-        .iter()
-        .filter(|unit| reaches(unit, unit))
         .map(|unit| {
             json!({
                 "unit": view.reference(unit),
@@ -936,7 +971,6 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    placed.extend(left);
     let mut forward = Vec::new();
     for unit in &units {
         for premise in &premises[unit] {
@@ -971,11 +1005,11 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
     // Users: theories (or models in none) whose units cite this theory's units.
     let mut users: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
     for unit in &units {
-        for citer in view.citers(unit) {
-            if member_set.contains(&citer) {
+        for citer in &citers[unit.as_str()] {
+            if member_set.contains(citer) {
                 continue;
             }
-            let theories = view.theories_of(&citer);
+            let theories = view.theories_of(citer);
             if theories.is_empty() {
                 users.entry(None).or_default().insert(citer.clone());
             }
@@ -1005,7 +1039,7 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
                     _ => 1,
                 }
             };
-        let load = view.citers(unit).len();
+        let load = citers[unit].len();
         let raised = (base + usize::from(load >= HIGH_LOAD)).min(2);
         (["detail", "support", "focus"][raised], load)
     };
@@ -1070,6 +1104,8 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
     mains.sort_by(|a, b| model::address_order(a, b));
     for main in &mains {
         let mut needed = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(main.clone());
         let mut stack = vec![main.clone()];
         while let Some(at) = stack.pop() {
             let followed = if at != *main && view.form(&at) == Some(MathForm::Lemma) {
@@ -1078,7 +1114,8 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
                 &premises
             };
             for premise in followed.get(&at).into_iter().flatten() {
-                if member_set.contains(premise) && needed.insert(premise.clone()) {
+                if member_set.contains(premise) && visited.insert(premise.clone()) {
+                    needed.insert(premise.clone());
                     stack.push(premise.clone());
                 }
             }
@@ -1117,6 +1154,91 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn theory_with_units(body: &str, units: &[(&str, &str)]) -> Value {
+        let head = "book/20";
+        let mut by_address = BTreeMap::new();
+        let mut parsed = BTreeMap::new();
+        let mut inbound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let cards = std::iter::once((head, body, MathForm::Theory)).chain(
+            units.iter().map(|&(address, body)| (address, body, MathForm::Theorem)),
+        );
+        for (row, (address, body, form)) in cards.enumerate() {
+            let text = format!("# {address}\n\n{body}");
+            parsed.insert(address.to_string(), crate::parse_card_text(&text).unwrap());
+            for link in model::read_links(body, str::to_string) {
+                inbound.entry(link.target).or_default().insert(address.to_string());
+            }
+            by_address.insert(address.to_string(), Card {
+                row_id: row as i64 + 1,
+                address: address.to_string(),
+                citation_key: None,
+                is_topic: false,
+                is_lit: false,
+                bibtex: None,
+                text,
+                workspace: crate::Workspace::Agent,
+                card_type: CardType::Model,
+                facet: None,
+                emphasis: None,
+                level: Some(Level::Formal),
+                hub_level: None,
+                form: Some(form),
+                term_name: None,
+            });
+        }
+        theory_report(&View { by_address: &by_address, parsed: &parsed, inbound: &inbound }, head)
+    }
+
+    #[test]
+    fn theory_order_prioritizes_book_rank_and_reports_only_cycle_members() {
+        let report = theory_with_units(
+            "**结构**\n- [[book/12]]\n- [[book/8]]\n- [[book/3]]\n- [[book/7]]\n- [[book/2]]\n- [[book/6]]\n- [[book/10]]\n- [[book/9]]\n- [[book/5]]",
+            &[
+                ("book/2", "依赖 [[book/3]]。"),
+                ("book/3", "陈述。"),
+                ("book/5", "依赖 [[book/6]]、[[book/3]]。"),
+                ("book/6", "依赖 [[book/7]]。"),
+                ("book/7", "依赖 [[book/6]]。"),
+                ("book/8", "依赖 [[book/9]]。"),
+                ("book/9", "依赖 [[book/8]]、[[book/7]]。"),
+                ("book/10", "陈述。"),
+                ("book/12", "陈述。"),
+            ],
+        );
+        let order = report["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|unit| unit["address"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["book/3", "book/2", "book/10", "book/12", "book/5", "book/6", "book/7", "book/8", "book/9"],
+        );
+        let cycle = report["cycle"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fault| fault["unit"]["address"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(cycle, ["book/6", "book/7", "book/8", "book/9"]);
+    }
+
+    #[test]
+    fn a_back_edge_to_the_main_result_keeps_it_out_of_its_own_study_path() {
+        let report = theory_with_units(
+            "**主要结果**：[[book/2]]\n\n**结构**\n- [[book/2]]\n- [[book/3]]\n- [[book/4]]",
+            &[
+                ("book/2", "依赖 [[book/3]]。"),
+                ("book/3", "依赖 [[book/2]]、[[book/4]]。"),
+                ("book/4", "陈述。"),
+            ],
+        );
+        assert_eq!(report["study"][1]["results"], json!([
+            { "result": "book/2", "path": ["book/4", "book/3"] },
+        ]));
+    }
 
     #[test]
     fn forms_parse_in_both_languages_and_only_theories_are_not_units() {

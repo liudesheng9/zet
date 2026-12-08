@@ -119,7 +119,7 @@ function Settle([string]$Layer, [string]$Evidence) {
     if (-not (Test-Path -LiteralPath $Evidence)) { $result.error = "no evidence file $Evidence"; return $result }
     $seen = @{}
     while ($true) {
-        $claim = Run @('ledger', 'next', '-Out', $Out, '-Layer', $Layer, '-Take', '64', '-Brief', '-Owner', "math-steps $Layer")
+        $claim = Run @('ledger', 'next', '-Out', $Out, '-Layer', $Layer, '-Take', '16', '-Lease', '1800', '-Brief', '-Owner', "math-steps $Layer")
         if ($claim.code -ne 0 -or -not $claim.json -or -not ($claim.json.PSObject.Properties.Name -contains 'units')) {
             $result.error = "the $Layer claim failed: $($claim.tail)"
             return $result

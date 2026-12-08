@@ -24,21 +24,28 @@ function Refused([string[]]$Arguments, [string]$text, [string]$message) {
     $lines = @(& $Digest @Arguments 2>&1)
     Assert ($LASTEXITCODE -ne 0 -and ($lines -join ' ').Contains($text)) "$message [$($lines -join ' ')]"
 }
-function Save-Json($path, $value) { [IO.File]::WriteAllText($path, ($value | ConvertTo-Json -Depth 30), $utf8) }
+function Save-Json($path, $value) { [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $value -Depth 30), $utf8) }
 function State($work) { Get-Content -LiteralPath (Join-Path $work 'state.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
+function Write-ReviewVerdicts($work, $model) {
+    foreach ($pending in (State $work).pending_reviews | Where-Object { $_.model -eq $model }) {
+        $verdicts = @($pending.addresses | ForEach-Object { @{ address = $_; verdict = 'ok' } })
+        Save-Json $pending.output $verdicts
+    }
+}
 function Plan($model, $take = $null) {
     $parts = @(
-        [ordered]@{ id = 'S'; line = 'main'; facet = '设定'; emphasis = 'core'; title = '设定：企业与清算价值'; spec = '参与者'; src = @('sections/s01.md:2-3') }
+        [ordered]@{ id = 'S'; line = 'main'; facet = '设定'; emphasis = 'core'; title = '设定：企业与清算价值'; spec = '参与者'; src = @('sections/s01.md:2-3') },
+        [ordered]@{ id = 'N'; line = 'side'; of = 'S'; facet = '符号表与读法'; title = '符号表与读法'; spec = '符号与用语'; src = @('sections/s01.md:2-3') },
+        [ordered]@{ id = 'C1'; line = 'main'; facet = '第 1 章：融资条件'; title = '第 1 章：清算价值决定能否融资'; spec = '融资条件'; rests = @(, @('S', '用到模型前提')); src = @('sections/s01.md:4-4') }
     )
     if ($take) {
-        $parts += [ordered]@{ id = 'T'; take = $take; use = '生产者模型的命题' }
-        $parts += [ordered]@{ id = 'P'; line = 'main'; facet = '命题'; emphasis = 'core'; title = '命题：清算价值决定融资'; spec = '命题'; rests = @(, @('T', '用到它')); src = @('sections/s01.md:4') }
-    } else {
-        $parts += [ordered]@{ id = 'P'; line = 'main'; facet = '命题'; emphasis = 'core'; title = '命题：清算价值决定融资'; spec = '命题'; rests = @(, @('S', '用到设定')); src = @('sections/s01.md:4') }
+        $parts += [ordered]@{ id = 'T'; take = $take; use = '生产者模型的融资结果' }
     }
+    $premise = if ($take) { 'T' } else { 'S' }
+    $parts += [ordered]@{ id = 'P'; line = 'side'; of = 'C1'; facet = '结果：融资条件'; emphasis = 'core'; title = '结果：清算价值决定融资'; spec = '融资条件'; source_kind = 'unnumbered'; logical_force = 'necessary'; justifications = @([ordered]@{ force = 'omitted'; location = 'local' }); rests = @(, @($premise, '用到模型前提')); src = @('sections/s01.md:4-4') }
     return [ordered]@{
-        model = $model; level = 'formal'; card = '问题、机制、结论'
-        symbols = @(, @('$L$', '清算价值')); terms = @(, @('清算', '卖资产'))
+        model = $model; level = 'formal'; claim_objects = @('choice-optimum'); card = '问题、机制、结论'
+        symbols = @(@('$w$', '企业家财富', 'S'), @('$K$', '项目成本', 'S'), @('$L$', '清算价值', 'S'), @('$P$', '还款额', 'S')); terms = @(, @('清算', '卖资产'))
         parts = $parts
     }
 }
@@ -96,16 +103,20 @@ try {
 
     # Build and complete M1 through its own compiler and the checked Model completion.
     $null = Run-Digest @('model', '-Step', 'apply', '-Work', $workOf[$M1], '-Staging', $out)
-    $s1 = (State $workOf[$M1]).models[$M1].ids['S']
-    $p1 = (State $workOf[$M1]).models[$M1].ids['P']
+    $m1Ids = (State $workOf[$M1]).models[$M1].ids
+    $s1 = $m1Ids['S']
+    $p1 = $m1Ids['P']
     $m1Head = Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $M1 } })
-    $m1Structure = ([regex]'(?s)\*\*结构\*\*.*$').Match($m1Head.body).Value
     Invoke-Zt @(
-        @{ tool = 'edit_card'; arguments = @{ at = $M1; body = "问题：清算价值怎样决定融资？机制：还款上限。结论：清算价值够大才能融资。`n`n来源：第一章。`n`n$m1Structure" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $s1; body = '企业家有财富 $w$，项目需要 $K$，清算价值为 $L$。' } },
-        @{ tool = 'edit_card'; arguments = @{ at = $p1; body = "清算价值够大，项目才能融资。依赖 [[$s1]]。`n`n来源：第一章。" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $M1; body = ($m1Head.body -replace '(?m)^问题：[^\r\n]*', '问题：清算价值怎样决定融资？').Replace('待写（核心参与者、作用域与求解判据）。', '企业家用清算所得担保贷款，投资者比较可回收金额与融资缺口。') } },
+        @{ tool = 'edit_card'; arguments = @{ at = $s1; body = "**起点**`n- 原始设定：一期项目。`n`n**设定**`n企业家有财富 `$w`$，项目需要 `$K`$，清算价值为 `$L`$。还款记为 `$P`$。`n`n**直觉**`n- 是什么：企业家用项目价值作抵押。`n- 为什么需要：抵押价值约束投资者可收回的金额。`n- 怎样进入模型：清算价值决定还款上限。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $m1Ids['N']; body = "**怎样读卡片上的记号**`n字母表示同一项目的货币金额。`n`n| 符号 | 含义 | 首次出现 |`n| --- | --- | --- |`n| `$w`$ | 企业家财富 | [[$($m1Ids['S'])]] |`n| `$K`$ | 项目成本 | [[$($m1Ids['S'])]] |`n| `$L`$ | 清算价值 | [[$($m1Ids['S'])]] |`n| `$P`$ | 还款额 | [[$($m1Ids['S'])]] |`n`n**统一用语**`n`n| 术语 | 不用 |`n| --- | --- |`n| 清算 | 卖资产 |" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $m1Ids['C1']; body = "**直觉**`n投资者从项目清算所得收回贷款，因此企业可承诺的还款额决定能否覆盖融资缺口。`n`n**本章结果**`n- 参照 [[$p1]]：融资条件。`n`n**承上启下**`n依赖 [[$s1]]：确定投资者的回收金额。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $p1; body = "**陈述**`n- 出处与力度：未编号，力度：necessary。`n- 条件与作用域：项目用清算所得担保。`n清算价值必须覆盖企业的融资缺口。`n`n**为什么**`n违约时投资者只能从清算所得中收回贷款。依赖 [[$s1]]：用到模型前提。`n`n**依据**`n- 原文未证：正文直接给出这一条件。`n`n来源：[[DepsBook]] §1" } }
     ) | Out-Null
     $null = Run-Digest @('model', '-Step', 'report', '-Work', $workOf[$M1], '-Staging', $out)
+    $null = Run-Digest @('model', '-Step', 'review', '-Work', $workOf[$M1], '-Staging', $out)
+    Write-ReviewVerdicts $workOf[$M1] $M1
     $m1Done = Run-Digest @('model-finish', '-Out', $out, '-Model', $M1, '-Token', "$($tokenOf[$M1])")
     Assert ($m1Done.state -eq 'done' -and $m1Done.parts.S -eq $s1) 'the producer model completes through its checked Model unit'
     $m1Fingerprints = $m1Done.card_fingerprints | ConvertTo-Json -Compress
@@ -125,13 +136,16 @@ try {
     Assert ($applied.models[0].status -eq 'built') 'the dependent plan validates only after its producer dependency is resolved'
     $m2Ids = (State $workOf[$M2]).models[$M2].ids
     $m2Head = Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $M2 } })
-    $m2Structure = ([regex]'(?s)\*\*结构\*\*.*$').Match($m2Head.body).Value
     Invoke-Zt @(
-        @{ tool = 'edit_card'; arguments = @{ at = $M2; body = "问题：第二个模型。机制：依赖生产者。结论：成立。`n`n来源：第一章。`n`n$m2Structure" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $m2Ids['S']; body = '第二个模型的设定。' } },
-        @{ tool = 'edit_card'; arguments = @{ at = $m2Ids['P']; body = "命题成立。依赖 [[$($m2Ids['T'])]]。`n`n来源：第一章。" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $M2; body = ($m2Head.body -replace '(?m)^问题：[^\r\n]*', '问题：融资条件对第二个项目也成立吗？').Replace('待写（核心参与者、作用域与求解判据）。', '企业家用清算所得担保贷款，投资者比较可回收金额与融资缺口。') } },
+        @{ tool = 'edit_card'; arguments = @{ at = $m2Ids['S']; body = "**起点**`n- 原始设定：一期项目。`n`n**设定**`n企业家有财富 `$w`$，项目需要 `$K`$，清算价值为 `$L`$。还款记为 `$P`$。`n`n**直觉**`n- 是什么：企业家用项目价值作抵押。`n- 为什么需要：抵押价值约束投资者可收回的金额。`n- 怎样进入模型：清算价值决定还款上限。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $m2Ids['N']; body = "**怎样读卡片上的记号**`n字母表示同一项目的货币金额。`n`n| 符号 | 含义 | 首次出现 |`n| --- | --- | --- |`n| `$w`$ | 企业家财富 | [[$($m2Ids['S'])]] |`n| `$K`$ | 项目成本 | [[$($m2Ids['S'])]] |`n| `$L`$ | 清算价值 | [[$($m2Ids['S'])]] |`n| `$P`$ | 还款额 | [[$($m2Ids['S'])]] |`n`n**统一用语**`n`n| 术语 | 不用 |`n| --- | --- |`n| 清算 | 卖资产 |" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $m2Ids['C1']; body = "**直觉**`n投资者从项目清算所得收回贷款，因此企业可承诺的还款额决定能否覆盖融资缺口。`n`n**本章结果**`n- 参照 [[$($m2Ids['P'])]]：融资条件。`n`n**承上启下**`n依赖 [[$($m2Ids['S'])]]：确定投资者的回收金额。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $m2Ids['P']; body = "**陈述**`n- 出处与力度：未编号，力度：necessary。`n- 条件与作用域：项目用清算所得担保。`n第二个项目也必须用清算所得覆盖融资缺口。`n`n**为什么**`n违约时投资者只能从清算所得中收回贷款。依赖 [[$($m2Ids['T'])]]：用到模型前提。`n`n**依据**`n- 原文未证：正文直接给出这一条件。`n`n来源：[[DepsBook]] §1" } }
     ) | Out-Null
     $null = Run-Digest @('model', '-Step', 'report', '-Work', $workOf[$M2], '-Staging', $out)
+    $null = Run-Digest @('model', '-Step', 'review', '-Work', $workOf[$M2], '-Staging', $out)
+    Write-ReviewVerdicts $workOf[$M2] $M2
     $m2Done = Run-Digest @('model-finish', '-Out', $out, '-Model', $M2, '-Token', "$($released.token)")
     Assert ($m2Done.state -eq 'done' -and $m2Done.complete) 'the dependent model completes on the producer output it waited for'
     $m1After = @((Run-Digest @('ledger', 'status', '-Out', $out, '-Layer', 'models')).units | Where-Object { $_.id -eq $unitOf[$M1] })[0]

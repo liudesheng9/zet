@@ -500,6 +500,44 @@ pub(crate) fn check_generation(conn: &Connection) -> Result<()> {
     }
 }
 
+pub(crate) fn has_topic_allocation_evidence(conn: &Connection) -> Result<bool> {
+    if table_exists(conn, "trees")?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trees WHERE role = 'topic')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
+    if !table_exists(conn, "card_identity")? {
+        return Ok(false);
+    }
+    // The root's retired identity can outlive its Tree and coordinate tombstones.
+    let retired_root: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM card_identity
+             WHERE status = 'retired' AND last_address LIKE '%/0' AND last_address NOT GLOB '~*'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if retired_root || !table_exists(conn, "retired_coordinates")? {
+        return Ok(retired_root);
+    }
+    // A retired coordinate with a numeric filing address can also retain Topic evidence.
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM retired_coordinates r
+             JOIN card_identity i ON i.card_id = r.card_id
+             WHERE i.status = 'retired' AND i.last_address GLOB '[0-9]*/*'
+               AND substr(i.last_address, 1, instr(i.last_address, '/') - 1) NOT GLOB '*[^0-9]*'
+         )",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 fn backup_archive(conn: &Connection, root: &Path) -> Result<()> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -536,6 +574,33 @@ fn install_protection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Check the simulated state before rollback, since releasing a nested savepoint skips
+/// SQLite's deferred foreign-key checks. Inspect all rows, including edges left untouched
+/// when one of their endpoints changes.
+pub(crate) fn verify_deferred_fks_in_preview(conn: &Connection) -> Result<()> {
+    let mut check =
+        conn.prepare_cached("SELECT rowid, parent, fkid FROM pragma_foreign_key_check(?1)")?;
+    for table in [
+        "trees",
+        "card_identity",
+        "card_handles",
+        "coordinates",
+        "coordinate_edges",
+    ] {
+        let violation = check
+            .query_row([table], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+            })
+            .optional()?;
+        if let Some((rowid, parent, fkid)) = violation {
+            bail!(
+                "preview foreign-key violation in {table} (rowid {rowid}, foreign key {fkid}) referencing {parent}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn finish_install(conn: &Connection) -> Result<()> {
     conn.execute_batch(POST_BACKFILL_INDEXES_SQL)?;
     install_protection(conn)?;
@@ -566,6 +631,7 @@ fn finish_install(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Install coordinate storage under the startup owner's edit lock.
 pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
     check_generation(conn)?;
     match schema_version(conn)?.as_deref() {
@@ -976,7 +1042,7 @@ pub(crate) fn spellings(conn: &Connection, address: &str) -> Result<Vec<String>>
         "SELECT h.handle FROM card_handles h
            JOIN card_identity i ON i.card_id = h.card_id AND i.status = 'live'
            JOIN cards c ON c.row_id = i.card_row
-         WHERE coalesce(c.location, c.citation_key) = ?1 AND h.handle <> ?1",
+         WHERE (c.location = ?1 OR c.citation_key = ?1) AND h.handle <> ?1",
     )?;
     for handle in stmt.query_map([address], |r| r.get::<_, String>(0))? {
         out.push(handle?);
@@ -1018,6 +1084,34 @@ pub(crate) struct TreeRecord {
     pub(crate) purpose: Option<String>,
     pub(crate) next_local_seq: u64,
     pub(crate) created_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FilingChange {
+    pub(crate) card_id: String,
+    pub(crate) old_filing_coord_id: String,
+    pub(crate) new_filing_coord_id: String,
+    pub(crate) old_home_tree: TreeRecord,
+    pub(crate) new_home_tree: TreeRecord,
+}
+
+pub(crate) fn ensure_same_tree_kind_boundary(from: &TreeRecord, to: &TreeRecord) -> Result<()> {
+    if from.workspace != to.workspace {
+        bail!("a Filing Coordinate must stay in its owner's Workspace");
+    }
+    if from.tree_id == to.tree_id {
+        return Ok(());
+    }
+    if from.role == TreeRole::Literature {
+        bail!("Literature tree Cards cannot leave `{}`", from.public_key);
+    }
+    if to.role == TreeRole::Literature {
+        bail!(
+            "Cards filed elsewhere cannot enter Literature tree `{}`",
+            to.public_key
+        );
+    }
+    Ok(())
 }
 
 impl TreeRecord {
@@ -1140,7 +1234,6 @@ pub(crate) fn resolve_any_tree(conn: &Connection, name: &str) -> Result<TreeReco
         .with_context(|| format!("Tree {name} does not exist"))
 }
 
-#[allow(dead_code)]
 pub(crate) fn home_tree_of_address(conn: &Connection, address: &str) -> Result<Option<TreeRecord>> {
     let Some(address) = canonical(conn, address)? else {
         return Ok(None);
@@ -2044,23 +2137,27 @@ pub(crate) fn sync_filing_moves_with_insert_tx(
             }
         }
 
-        // Park under each Coordinate's own ID at a temporary Side slot above every existing
-        // slot. Both Direct and Side children can stay in place while their parent is parked.
+        // Park under each Coordinate's own ID at its first free Side slot. Both Direct and
+        // Side children can stay in place while their parent is parked.
         if !changes.is_empty() {
-            let max_slot: i64 =
-                conn.query_row("SELECT coalesce(max(slot), 0) FROM coordinates", [], |r| {
-                    r.get(0)
-                })?;
-            let base = max_slot
-                .checked_add(1_000_000)
-                .context("temporary Side slot overflow")?;
+            let mut occupied = conn.prepare_cached(
+                "SELECT slot FROM coordinates
+                 WHERE tree_id = ?1 AND parent_coord_id = ?2 AND edge = 'side'
+                 ORDER BY slot",
+            )?;
             let mut park = conn.prepare_cached(
                 "UPDATE coordinates SET parent_coord_id = coord_id, edge = 'side', slot = ?2 WHERE coord_id = ?1",
             )?;
-            for (i, (id, _, _, _, _, _)) in changes.iter().enumerate() {
-                let slot = base
-                    .checked_add(i as i64)
-                    .context("temporary Side slot overflow")?;
+            for &(id, _, _, _, _, _) in &changes {
+                let mut slot = 1_i64;
+                for used in
+                    occupied.query_map(params![rows[id].tree_id, id], |r| r.get::<_, i64>(0))?
+                {
+                    if used? != slot {
+                        break;
+                    }
+                    slot = slot.checked_add(1).context("no free temporary Side slot")?;
+                }
                 park.execute(params![id, slot])?;
             }
         }
@@ -2163,7 +2260,7 @@ pub(crate) fn tree_delete_classification(
     conn: &Connection,
     tree_public_key: &str,
     keep_root: bool,
-) -> Result<(BTreeSet<String>, Vec<(String, String, String)>)> {
+) -> Result<(BTreeSet<String>, Vec<(FilingChange, String)>)> {
     if !installed(conn) {
         return Ok((BTreeSet::new(), Vec::new()));
     }
@@ -2176,9 +2273,9 @@ fn classify_tree_filings(
     conn: &Connection,
     tree: &TreeRecord,
     keep_root: bool,
-) -> Result<(BTreeSet<String>, Vec<(String, String, String)>)> {
+) -> Result<(BTreeSet<String>, Vec<(FilingChange, String)>)> {
     let mut filings = conn.prepare_cached(
-        "SELECT i.card_id, coalesce(c.location, c.citation_key), i.owner_workspace
+        "SELECT i.card_id, coalesce(c.location, c.citation_key), i.owner_workspace, f.coord_id
          FROM coordinates f
          JOIN card_identity i ON i.card_id = f.card_id AND i.filing_coord_id = f.coord_id
          JOIN cards c ON c.row_id = i.card_row
@@ -2190,10 +2287,11 @@ fn classify_tree_filings(
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
         ))
     })?;
     let mut lookup = conn.prepare_cached(
-        "SELECT c.coord_id, t.role, t.tree_id, t.public_key
+        "SELECT c.coord_id, t.tree_id
          FROM coordinates c JOIN trees t ON t.tree_id = c.tree_id
          WHERE c.card_id = ?1 AND c.tree_id <> ?2 AND c.host_workspace = ?3
          ORDER BY (t.role = 'connection') DESC, c.coord_id LIMIT 1",
@@ -2201,7 +2299,7 @@ fn classify_tree_filings(
     let mut delete_set = BTreeSet::new();
     let mut reanchor = Vec::new();
     for row in rows {
-        let (card_id, address, workspace) = row?;
+        let (card_id, address, workspace, old_filing_coord_id) = row?;
         // Deleting a Topic/Literature tree deletes its filed Cards (turning external mounts into
         // Missing coordinates); deleting a Connection tree always retires its own defining root.
         if tree.role != TreeRole::Connection || card_id == tree.root_card_id {
@@ -2210,29 +2308,42 @@ fn classify_tree_filings(
         }
         let survivor = lookup
             .query_row(params![card_id, tree.tree_id, workspace], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .optional()?;
-        let Some((coord_id, role, tree_id, key)) = survivor else {
+        let Some((new_filing_coord_id, tree_id)) = survivor else {
             delete_set.insert(address);
             continue;
         };
-        if role != TreeRole::Connection.id() {
+        let new_home_tree = tree_by_id(conn, &tree_id)?.context("surviving Tree is missing")?;
+        let key = &new_home_tree.public_key;
+        if new_home_tree.role != TreeRole::Connection {
             bail!(
-                "Card `{address}` survives in Tree `{key}`; use refile_card with place:{coord_id} before deleting Connection tree `{}`",
+                "Card `{address}` survives in Tree `{key}`; use refile_card with place:{new_filing_coord_id} before deleting Connection tree `{}`",
                 tree.public_key
             );
         }
-        crate::coord_lock::ensure_host_unlocked(conn, &tree_id, &key)?;
-        crate::coord_lock::ensure_card_not_pinned(conn, &card_id, "pinned-move")?;
-        reanchor.push((card_id, coord_id, address));
+        reanchor.push((
+            FilingChange {
+                card_id,
+                old_filing_coord_id,
+                new_filing_coord_id,
+                old_home_tree: tree.clone(),
+                new_home_tree,
+            },
+            address,
+        ));
     }
+    ensure_reanchors_unlocked(conn, &reanchor)?;
     Ok((delete_set, reanchor))
+}
+
+fn ensure_reanchors_unlocked(conn: &Connection, reanchor: &[(FilingChange, String)]) -> Result<()> {
+    if reanchor.is_empty() {
+        return Ok(());
+    }
+    let changes: Vec<_> = reanchor.iter().map(|(change, _)| change.clone()).collect();
+    crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Filing(&changes))
 }
 
 #[derive(Default)]
@@ -2241,7 +2352,7 @@ struct DeleteCoordinates {
     non_connection_filings: BTreeSet<String>,
     missing: BTreeSet<String>,
     trees: BTreeMap<String, TreeRecord>,
-    reanchor: Vec<(String, String, String)>,
+    reanchor: Vec<(FilingChange, String)>,
 }
 
 impl DeleteCoordinates {
@@ -2256,7 +2367,7 @@ impl DeleteCoordinates {
         if !retiring.is_subset(delete_set)
             || reanchor
                 .iter()
-                .any(|(_, _, address)| delete_set.contains(address))
+                .any(|(_, address)| delete_set.contains(address))
         {
             bail!(
                 "stale plan: the Cards filed in Tree `{}` changed",
@@ -2433,14 +2544,24 @@ fn apply_host_delete(conn: &Connection, plan: DeleteCoordinates) -> Result<()> {
     if plan.removed.is_empty() && plan.trees.is_empty() {
         return Ok(());
     }
+    ensure_reanchors_unlocked(conn, &plan.reanchor)?;
     for tree in plan.trees.values() {
         crate::coord_lock::ensure_host_unlocked(conn, &tree.tree_id, &tree.public_key)?;
     }
-    for (card_id, coord_id, _) in &plan.reanchor {
-        conn.execute(
-            "UPDATE card_identity SET filing_coord_id = ?2 WHERE card_id = ?1",
-            params![card_id, coord_id],
+    for (change, address) in &plan.reanchor {
+        ensure_same_tree_kind_boundary(&change.old_home_tree, &change.new_home_tree)?;
+        let updated = conn.execute(
+            "UPDATE card_identity SET filing_coord_id = ?2
+             WHERE card_id = ?1 AND status = 'live' AND filing_coord_id = ?3",
+            params![
+                change.card_id,
+                change.new_filing_coord_id,
+                change.old_filing_coord_id
+            ],
         )?;
+        if updated == 0 {
+            bail!("stale plan: the Filing Coordinate of Card `{address}` changed");
+        }
     }
     remove_coordinates_tx(
         conn,
@@ -2469,18 +2590,23 @@ pub(crate) fn delete_all_hosts(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn delete_state(
+pub(crate) fn delete_state_for(
     conn: &Connection,
     delete_set: &BTreeSet<String>,
+    kept_root_host: Option<&str>,
+    tree_host: Option<&str>,
 ) -> Result<Vec<String>> {
     let mut state = Vec::new();
     for address in delete_set {
         let card = crate::load_card(conn, address)?;
         state.push(format!("card {address} {}", card.text));
     }
-    let plan = classify_delete(conn, delete_set, None, None)?;
-    for (card_id, coord_id, address) in &plan.reanchor {
-        state.push(format!("reanchor {address} {card_id} {coord_id}"));
+    let plan = classify_delete(conn, delete_set, kept_root_host, tree_host)?;
+    for (change, address) in &plan.reanchor {
+        state.push(format!(
+            "reanchor {address} {} {}",
+            change.card_id, change.new_filing_coord_id
+        ));
     }
     let mut edge_ids = BTreeSet::new();
     for id in plan.removed.iter().chain(&plan.missing) {
@@ -2611,13 +2737,10 @@ fn delete_impact_lines_in(
             plan.removed.len()
         ));
     }
-    for (_, coord_id, address) in &plan.reanchor {
-        let coord =
-            coordinate(conn, coord_id)?.context("surviving Filing Coordinate is missing")?;
-        let tree = tree_by_id(conn, &coord.tree_id)?.context("surviving Tree is missing")?;
+    for (change, address) in &plan.reanchor {
         lines.push(format!(
-            "keep {address} filed in {} (place:{coord_id})",
-            tree.handle()
+            "keep {address} filed in {} (place:{})",
+            change.new_home_tree.public_key, change.new_filing_coord_id
         ));
     }
     let mut missing = plan.missing;
@@ -2776,4 +2899,143 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
         "retired_coordinates": table_rows(conn, "SELECT * FROM retired_coordinates ORDER BY coord_id")?,
         "lock_evidence": Value::Object(lock_evidence),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_host_delete, classify_delete, identity, resolve_coord, verify_deferred_fks_in_preview,
+    };
+    use crate::{Access, Workspace, connection, tree_lock};
+    use rusqlite::params;
+    use serde_json::json;
+
+    #[test]
+    fn preview_rejects_a_coordinate_edge_to_another_tree() {
+        let dir = tempfile::tempdir().expect("archive directory");
+        crate::initialize_database(dir.path()).expect("initialize archive");
+        let mut conn = crate::open_db(dir.path()).expect("open archive");
+        let mut tx = conn.transaction().expect("transaction");
+        let (first, _) = crate::ops::create_topic_tx(
+            &tx,
+            Access::Owner,
+            Workspace::Human,
+            "# First topic\n",
+        )
+        .expect("first topic");
+        let (second, _) = crate::ops::create_topic_tx(
+            &tx,
+            Access::Owner,
+            Workspace::Human,
+            "# Second topic\n",
+        )
+        .expect("second topic");
+        let from = resolve_coord(&tx, &first).expect("first root Coordinate");
+        let to = resolve_coord(&tx, &second).expect("second root Coordinate");
+        verify_deferred_fks_in_preview(&tx).expect("valid fixture");
+
+        let mut preview = tx.savepoint().expect("preview savepoint");
+        preview
+            .execute(
+                "INSERT INTO coordinate_edges (
+                    connection_id, tree_id, from_coord_id, to_coord_id, direction,
+                    created_by, created_at_rev, updated_by, updated_at_rev
+                 ) VALUES ('edge', ?1, ?2, ?3, 'directed', 'owner', 0, 'owner', 0)",
+                params![from.tree_id, from.coord_id, to.coord_id],
+            )
+            .expect("foreign keys are deferred");
+        let error = verify_deferred_fks_in_preview(&preview).expect_err("cross-tree endpoint");
+        let message = error.to_string();
+        assert!(
+            message.contains("preview foreign-key violation in coordinate_edges"),
+            "{message}"
+        );
+        assert!(message.ends_with("referencing coordinates"), "{message}");
+        preview.rollback().expect("roll back preview");
+        verify_deferred_fks_in_preview(&preview).expect("valid after rollback");
+    }
+
+    #[test]
+    fn host_delete_reanchor_refuses_a_link_pinned_survivor() {
+        let dir = tempfile::tempdir().expect("archive directory");
+        let root = dir.path();
+        crate::initialize_database(root).expect("initialize archive");
+        let host = connection::run(
+            root,
+            Access::Owner,
+            "create_connection_tree",
+            &json!({"title": "Original home"}),
+        )
+        .expect("create original home");
+        let host = host["tree"].as_str().expect("original Tree key");
+        let survivor = connection::run(
+            root,
+            Access::Owner,
+            "create_connection_card",
+            &json!({
+                "tree": host,
+                "parent_coord": format!("{host}/0"),
+                "title": "Survivor"
+            }),
+        )
+        .expect("create survivor");
+        let address = survivor["address"].as_str().expect("survivor address");
+        let destination = connection::run(
+            root,
+            Access::Owner,
+            "create_connection_tree",
+            &json!({"title": "Surviving home"}),
+        )
+        .expect("create surviving home");
+        connection::run(
+            root,
+            Access::Owner,
+            "add_coordinate",
+            &json!({
+                "tree": destination["tree"],
+                "parent_coord_id": destination["root_placement_id"],
+                "edge": "direct",
+                "target_at": address
+            }),
+        )
+        .expect("give the survivor a replacement Coordinate");
+
+        let (source, _) = crate::ops::create_topic(
+            root,
+            Access::Owner,
+            Workspace::Human,
+            &format!("# Pin source\n\n[[{address}]]\n"),
+        )
+        .expect("create source of the Link pin");
+        let mut conn = crate::open_db(root).expect("open archive");
+        let delete = crate::delete_plan(&conn, host).expect("plan unlocked host delete");
+        let plan = classify_delete(&conn, &delete.delete_set, None, Some(host))
+            .expect("classify unlocked host delete");
+        assert_eq!(plan.reanchor.len(), 1);
+        assert_eq!(plan.reanchor[0].1, address);
+        let change = plan.reanchor[0].0.clone();
+
+        let tx = conn.transaction().expect("Lock transaction");
+        let lock_plan = tree_lock::plan(&tx, &source, None).expect("plan Lock");
+        tree_lock::lock_tx(&tx, &lock_plan).expect("activate Link pin");
+        tx.commit().expect("commit Lock");
+
+        let Err(plan_error) = crate::delete_plan(&conn, host) else {
+            panic!("delete planning must refuse the Link-pinned survivor");
+        };
+        let tx = conn.transaction().expect("delete transaction");
+        let apply_error = apply_host_delete(&tx, plan).expect_err("pinned reanchor");
+        for error in [plan_error, apply_error] {
+            let refusal = error.downcast::<tree_lock::Refusal>().expect("typed refusal");
+            assert_eq!(refusal.reason, tree_lock::Reason::PinnedMove);
+            assert_eq!(refusal.cards, [address.to_string()]);
+            assert_eq!(refusal.sources, [source.clone()]);
+            assert_eq!(refusal.trees, [source.clone()]);
+        }
+        let survivor = identity(&tx, &change.card_id)
+            .expect("read survivor")
+            .expect("live survivor");
+        assert!(survivor.live);
+        assert_eq!(survivor.filing_coord_id, Some(change.old_filing_coord_id));
+    }
 }

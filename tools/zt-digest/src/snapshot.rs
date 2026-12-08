@@ -16,8 +16,11 @@ use std::collections::BTreeMap;
 
 /// A fresh title export per invocation. Keep the existing rendering helpers
 /// and group shape so preparation can use the same compact title catalogue.
-pub(crate) fn read_title_trees(zt:&mut Zt)->Result<Vec<Value>> {
-    let export=zt.call("export_titles",json!({}))?;
+pub(crate) fn read_title_trees(zt: &mut Zt) -> Result<Vec<Value>> {
+    title_trees(zt.call("export_titles", json!({}))?)
+}
+
+fn title_trees(export: Value) -> Result<Vec<Value>> {
     let titles=export["titles"].as_array().context("incomplete title export: missing titles array")?;
     if export["complete"]!=true || export["count"].as_u64()!=Some(titles.len() as u64) || !export["archive_revision"].is_u64() {
         bail!("incomplete title export: completeness, count or archive revision is missing");
@@ -33,10 +36,18 @@ pub(crate) fn read_title_trees(zt:&mut Zt)->Result<Vec<Value>> {
         let mut row=card.clone();
         let root=at==tree || at==format!("{tree}/0");
         row["edge"]=json!(if root{"root"}else{"direct"});
-        row["kind"]=json!(if at==tree{"literature"}else if root{"topic"}else{"regular"});
+        let kind = if !root {
+            "regular"
+        } else if at.starts_with('~') {
+            "connection"
+        } else if at == tree {
+            "literature"
+        } else {
+            "topic"
+        };
+        row["kind"] = json!(kind);
         trees[index]["archive_revision"]=export["archive_revision"].clone();
         if root {
-            let kind=if at==tree{"literature"}else{"topic"};
             trees[index]["zone"]=json!(kind);trees[index]["kind"]=json!(kind);
         }
         trees[index]["cards"].as_array_mut().unwrap().push(row);
@@ -55,7 +66,7 @@ pub(crate) fn read_title_trees(zt:&mut Zt)->Result<Vec<Value>> {
 /// digest step reads, links and reviews Literature trees, never a Topic tree, which is
 /// zt-idea-grow's.
 pub(crate) fn read_literature_trees(zt: &mut Zt) -> Result<Vec<Value>> {
-    Ok(read_title_trees(zt)?.into_iter().filter(|t| !zt_check::mcp::scope::is_topic_address(&s(&t["tree"]))).collect())
+    title_trees(zt.call("export_titles", json!({ "zone": "literature" }))?)
 }
 
 /// `Cut`: a title of at most `chars` UTF-16 units, else cut and `…` added.

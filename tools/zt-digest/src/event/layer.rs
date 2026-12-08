@@ -462,6 +462,7 @@ pub(crate) struct Ctx {
 impl Ctx {
     /// Reads manifest.json and makes the work folder and its out folder (every step does).
     pub fn open(spec: &Spec, staging: &str, work: &str) -> Result<Self> {
+        crate::ledger::drain_pending_if_any(std::path::Path::new(staging))?;
         let raw = util::read_text(join_path(staging, "manifest.json"))?;
         let manifest = ps::parse_json(&raw)?;
         let key = ps::s(prop(&manifest, "citation_key"));

@@ -29,7 +29,7 @@ try {
     [IO.File]::WriteAllText($source, "# 导论`n`n1648 年的账册记载，行会控制了城内的呢绒贸易。`n`n# 参考`n未选择。", $utf8)
 
     # A true switch of a layer the variant leaves out is refused before a Card is written.
-    $refused = @(& $Digest prepare -Source $source -Out (Join-Path $scratch 'refused') -CitationKey HistRefused @common -RunOptions '{"models":true}' 2>&1)
+    $refused = @(& $Digest prepare -Source $source -Out (Join-Path $scratch 'refused') -CitationKey HistBook @common -RunOptions '{"models":true}' 2>&1)
     Assert ($LASTEXITCODE -ne 0 -and ($refused -join ' ').Contains('not available for history')) 'prepare refuses models true for a history run'
 
     $out = Join-Path $scratch 'prepared'

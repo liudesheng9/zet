@@ -46,8 +46,8 @@ window.ZtPortable = (() => {
     for (const link of parsed.body.querySelectorAll('a.zt-link')) {
       const facts = rules.linkFacts(link.getAttribute('href'), link.getAttribute('title'));
       if (!facts) continue;
-      link.dataset.target = facts.target;
-      if (link.classList.contains('zt-term')) link.dataset.meaning = facts.meaning;
+      link.dataset.target ??= facts.target;
+      if (link.classList.contains('zt-term')) link.dataset.meaning ??= facts.meaning;
     }
     for (const node of parsed.body.querySelectorAll('.zt-figure')) {
       const source = figure(node.dataset.artifact);
@@ -65,7 +65,9 @@ window.ZtPortable = (() => {
     if (reply.status === 200 && typeof reply.body.html === 'string') {
       reply.body = { ...reply.body, html: dress(reply.body.html) };
     }
-    if (method === 'POST' && url.startsWith('/api/spreads')) stored.write(reply.body);
+    if (reply.status === 200 && method === 'POST' && /^\/api\/spreads(?:[?#]|$)/.test(url)) {
+      stored.write(reply.body);
+    }
     return new Response(JSON.stringify(reply.body), {
       status: reply.status,
       headers: { 'Content-Type': 'application/json' },
@@ -109,10 +111,10 @@ window.ZtPortable = (() => {
       return;
     }
     index = rules.open(data);
-    index.spreads = stored.read() ?? index.spreads;
+    rules.restoreSpreads(index, stored.read());
     document.title = `${data.tree.title} · portable`;
     byId('zt-slip').hidden = true;
-    if (!location.hash.startsWith('#/card/')) {
+    if (!/^#\/(card|place|conn)\/.+/.test(location.hash)) {
       history.replaceState(null, '', `#/card/${encodeURIComponent(data.tree.root)}`);
     }
     begin();

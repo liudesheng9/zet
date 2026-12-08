@@ -1629,11 +1629,13 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
         let oracle = home.gui_card(at);
         let actual = mcp.ok("get_card", json!({"at":at}));
         for (field, value) in actual.as_object().unwrap() {
-            if field != "writable" {
-                assert_eq!(
+            match field.as_str() {
+                "writable" => {}
+                "requested" => assert_eq!(value, &serde_json::json!(at)),
+                _ => assert_eq!(
                     value, &oracle[field],
                     "full Snapshot field {field} for {at}"
-                );
+                ),
             }
         }
         full_cards.push(actual);

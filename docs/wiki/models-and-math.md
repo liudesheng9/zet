@@ -11,11 +11,13 @@ paths:
   - "tests/math_units.rs"
   - "tests/term_reasoning.rs"
   - "scripts/model-imports/**"
-synced: 2af6bdc72e0b
-updated: 2026-11-09
+synced: cbd3c82ebe3b
+updated: 2026-12-08
 ---
 
 # Model structure and math units
+
+Owner: Xingtong Chen
 
 ## Purpose
 
@@ -58,7 +60,7 @@ The terms are those of `CONTEXT.md`.
 - `Derivation part` — a part whose facet starts with `推导` or (case-insensitive) `derivation` (`is_derivation` in `src/model.rs`; `Role::Derivation` in `src/math.rs`).
 - `Derivation chain` — a run of Derivation parts next to each other in the build order (`build.chains`). The digest's Sonnet architect designs each chain's explanations in `plan.json` (`explain`: the chain's `route` and each part's `shows`, `notes` and `meaning`); `model -Step plan-status` (and `validate`/`apply`) refuses a chain without that entry, and the batch's explain job writes 思路/说明/解读 from it in the model's own conversation (`docs/model-one-conversation-proposal.md` §3.7).
 - `Self-sufficient model` — no `closure`, `reach_in`, `forward`, `unanchored`, `import_target`, or `import_cycle` fault (`build.self_sufficient`).
-- `Tolerated premise` — a premise of a shared part that stays in its home model (`build.tolerated`); not a fault.
+- `Tolerated premise` — a rests-on target outside the borrowing model that is either the shared part's filing head or a part filed under that head. It appears in `build.tolerated` as advice.
 - `Math form` — `theory`, `definition`, `axiom`, `theorem`, `proposition`, `lemma`, or `corollary`, only on a Model Card (`MathForm` in `src/math.rs`).
 - `Unit` — a Model Card with a Math form other than `theory`, with its parts (`is_unit_head`). A `Result` is a theorem, proposition, lemma, or corollary (`MathForm::is_result`).
 - `Theory Card` — a Model Card with the form `theory`; its Links take in whole units (`theory_report`).
@@ -80,7 +82,7 @@ The terms are those of `CONTEXT.md`.
 | Membership | `src/model.rs` (`find_head`, `heads`, `parts_of`, `parts_in_db`) | Which models a Card belongs to; a model's parts |
 | Link reader | `src/model.rs` (`RELATION_KINDS`, `RelationKind::announced_in`, `read_links`, `sentence_start`, `sentence_around`) | Each Link's target, kind, and sentence |
 | Structure | `src/model.rs` (`structure`) | Parts, relations, loose parts, neighbours, discussion, issues; calls the build report and the math report |
-| Build report | `src/model.rs` (`build_report`, `take_in_shared`, `closure_fix`) | Build order, chains, faults |
+| Build report | `src/model.rs` (`build_report`, `Runs`, `take_run`, `closure_fix`) | Build order, chains, faults |
 | Model in context | `src/model.rs` (`structure_in`), `src/ops.rs` (`Snapshot::model_in`) | The structure of a shared part read in the model the reader came from |
 | Math view | `src/math.rs` (`View`) | Unit lookups over the snapshot: `unit_of`, `theories_of`, `citers`, `premises_of` |
 | Unit report | `src/math.rs` (`unit_report`, `unit_study`, `tools`, `building_block`, `group_by_theory`, `role`, `labels`) | Tiers, budget, faults, load, used_by, study stations |
@@ -141,11 +143,11 @@ Control enters at `structure(address, by_address, parsed, inbound)`. It finds th
 
 | Function | Signature | Output |
 |---|---|---|
-| `find_head` | `fn(start: Option<String>, lookup: impl Fn(&str) -> Option<(CardType, bool)>) -> Option<String>` | Walks `parent_location` from `start` through Model parts to the first Model Card without a facet. Stops with `None` at any non-model Card. Call it with the Card's parent, not the Card. |
-| `heads` | `fn(address, by_address, inbound) -> Vec<String>` | Every model a Card belongs to. A Model Card is its own model. A part: the Model Card it is filed under (if any), then every other Model Card that links it, in Folgezettel order. Any other Card: empty. |
-| `parts_of` | `fn<'a>(head, by_address, parsed) -> Vec<&'a Card>` | The parts the Model Card's body links, in the order it names them, then the parts filed under it that it does not name, in Folgezettel order (same tree only). |
+| `find_head` | `fn(start: Option<String>, lookup: impl Fn(&str) -> Option<(CardType, bool)>) -> Option<String>` | Uses `filed_head` in `src/model.rs` to walk a part's filing predecessors to a Model Card without a facet. The walk stops at a gap, another Card type, a repeated node, or a Connection-tree address. |
+| `heads` | `fn(address, by_address, inbound) -> Vec<String>` | A Model head returns itself. A part returns its filing head first when present, followed by the other heads whose computed members include it, in Folgezettel order. |
+| `parts_of` | `fn<'a>(head, by_address, parsed) -> Vec<&'a Card>` | The headed Model's authored part Links in link order, followed by the remaining filed parts in Folgezettel order and the members added by import expansion. Each part appears once. |
 | `structure` | `fn(address, by_address, parsed, inbound) -> Option<Value>` | The model report (see "Data and storage"). `None` when the Card is not of type `model`. |
-| `read_links` | `fn(body: &str, name: impl Fn(&str) -> String) -> Vec<LinkRead>` | Every Link of a body, in order. `LinkRead { target, kind: RelationKind, note, form: LinkForm }`; `note` is the sentence with each Link replaced by `「name(target)」`, at most 140 characters. A Term use (`form: Term`) names its head's address and takes `Refers`: it neither announces nor inherits a reasoning kind and never changes the ordinary Link a later one shares, so Model relations and neighbours leave it to the graph filters of S16 (#158). Returns empty on a body `LinkBody` cannot parse. |
+| `read_links` | `fn(body: &str, name: impl Fn(&str) -> String) -> Vec<LinkRead>` | Every Link of a body, in order. `LinkRead { target, kind: RelationKind, note, form: LinkForm }`; `note` is the sentence with each Link replaced by `「name(target)」`, at most 140 characters. A Term use (`form: Term`) names its head's address and carries `RelationKind::Term`. Model relations and neighbours use the ordinary Links. Returns empty on a body `LinkBody` cannot parse. |
 | `RelationKind` | `enum { RestsOn, Illustrates, Contrasts, Relaxes, Corresponds, Objects, Specializes, Refers }`; `id()` gives `rests-on`, `illustrates`, `contrasts`, `relaxes`, `corresponds`, `objects`, `specializes`, `refers` | |
 | `RELATION_KINDS` | `[(RelationKind, &str, &[&str]); 8]` | Each kind, its meaning, and its cue words (see "Behaviour"). |
 | `address_order` | `fn(&str, &str) -> Ordering` | Folgezettel order: numbers by value, side letters by length then alphabet (`3/2` < `3/2|a|1` < `3/2|b` < `3/2|aa` < `3/9` < `3/10`). Used also by `src/place.rs` and `src/hub.rs`. |
@@ -201,8 +203,8 @@ These interfaces belong to other blocks but are thin wrappers over this one:
 
 ### Read a Link's Relation kind (`read_links`)
 
-1. `LinkBody::parse` finds each `[[target]]` occurrence and its byte range.
-2. `sentence_start` walks back to the last sentence end: `。！？!?；;`, a line break, or a `.` followed by whitespace.
+1. `LinkBody::parse` finds each `[[target]]` occurrence and its byte range. `src/link_index.rs` passes that parse to `read_link_kinds_from_parsed` when building or verifying index rows.
+2. `sentence_start` and `sentence_around` use `ends_sentence` in `src/model.rs`. The punctuation `。！？!?；;` and a period followed by whitespace end a sentence. A newline also ends it, except when a line containing only `印证`, `反驳`, `放宽`, or `对应` wraps onto a line beginning with `[[` after optional indentation. A Markdown hard break ends the sentence even after one of those cues.
 3. If an earlier Link of the same sentence ends after that start, only the words since that Link count; otherwise the words since the sentence start.
 4. `RelationKind::announced_in` lowercases those words and finds every cue of `RELATION_KINDS`. An English cue (one that starts with an ASCII letter) must start a word: the character before it may not be ASCII alphanumeric. The cue that ends last wins, the longer on a tie.
 5. With no cue, a Link right after an earlier Link of the same sentence shares that Link's kind; else it is `refers`. The cue `引出` announces `refers` explicitly, which also stops the sharing.
@@ -240,26 +242,28 @@ The cue words (`RELATION_KINDS`):
 6. `build_report` and the math report complete the value; `imports_report` adds `imports`: one entry per valid `**引入**` line (`root`, `title`, `mode` `card`/`block`/`model`, `home`, `members`, `closure`, and `interface`: the block's result Cards (facet 结果/命题/定理/引理/推论) and notation Cards (facet 符号…)), then one per legacy share named in `结构` (`mode: "legacy"`); a False share is no import. `lent_report` adds `lent` on a home model: each Model Card whose `**引入**` section names this Model Card or a part filed in it (`model`, `title`, `roots` in line order).
 7. `blocks_report` (#199) adds `blocks` and `block_edges` for the GUI's model board. A block is one main-line part with every part filed under it (longest main-line prefix); its `children` are its direct Side parts, each with the chain filed under it as `proof` (`first`, `steps`, `addresses`). A flat model (no main-line part has Side parts, `chaptered: false`) starts a block at each main-line part that is not a Derivation part instead. Parts shared from other models make `shared` blocks before the setting, since the build places each before the step that needs it: a premise from another model, so a rests-on Link into it is never a forward edge. `blocks_report_with` (#209) gives each import that owns a shared Card its own block (`引入：<root title>`, with `import`, `home`, `mode`), in build order (where each import's first Card stands, so no import rests on a later one; found on the #213 box-copy run): its children are its top Cards by Side nesting (`in_block`; a Card under another's Side successors folds into that Card's `proof`, so the chapters of a whole model stay separate), then its closure Cards with `premise: true` (the build order marks them `premise`). The legacy shares make one `共用前提` block after them. `blocks_report` (no imports) remains for the unit tests. Parts filed under the Model Card itself make a last `aside` block (`旁注`). A block's `part` comes from the head's `**分部**` section (`- <name>：[[<main part>]] 起`). `block_edges` aggregates the relations between Cards of different blocks by (`from_block` = the linking Card's block, `to_block`, `kind`) with `count` and the Card `pairs`; plain references are kept as `refers` for the GUI to switch. Each block carries `lead`: the opening of its card's `**直觉**` section (its first sentence, and the second too when the first is shorter than 20 characters), the line the open block starts with on the board; null without one.
 
+`src/model.rs::Filing` indexes native Model ownership. `ModelParts::of_with` expands the authored membership for each head and builds the reverse part-to-head map from those same results. The reverse view lists the filing head first. On the first part-membership lookup, `Snapshot::model_heads` builds the reverse index through `heads_index_with` and shares it for the lifetime of that Snapshot via `OnceLock`. `structure_in_with` can select a preferred head when it is among the part's actual memberships. The scoped reader in `src/read.rs` resolves Handle aliases before expanding imports.
+
 ### The build report (`build_report`)
 
 1. **Range.** The parts whose filed head is this Model Card.
 2. **Setting.** The range part that is an immediate Side successor of the Model Card (`<head>|<label>`) with the lowest side number. A Side successor that is not a part is not in the range, so the setting is the first Side successor that is a part.
 3. **Main line.** The setting, then its Direct successors while they stay in the range.
 4. **Side and off.** Each other range part walks up its parents: the first main-line ancestor makes it a `side` part of that step (`from`); reaching the head first makes it `off`. Side lists and off are sorted in Folgezettel order.
-5. **Shared parts.** Members filed outside the range. `premises` maps each member to its rests-on targets. Each import's shared Cards form one run (`run_order`: the closure, then the block, each after the Cards of the run it rests on; the first import that takes a Card in owns it). For each main step (then its side parts), `take_in_shared` places, depth-first in address order, each shared part it rests on, with its whole run (`take_run`), after the shared parts outside the run that each Card rests on. Shared parts no step needs come after the main line, premises first.
+5. **Shared parts.** `Runs` groups shared Cards by their first import, with closure Cards before block Cards in each run's preferred order. Each remaining shared Card gets its own run. For each main step and its Side parts, `take_run` walks the transitive set of runs needed by their rests-on Links in dependency postorder. It schedules ready Cards by run rank and position within the run, using Card-level premise edges. `build_report` finds strongly connected components (SCCs) in the shared Card graph and reports each cyclic component under `import_cycle`. The scheduler skips edges within each cyclic component and honors the other premise edges. It schedules any remaining shared Cards after the main line.
 6. **Order.** For each main step: its shared parts (`shared`, with `home`), the step (`main`), its side parts (`side`, with `from`). Then the unplaced shared parts, then the `off` parts. A Derivation part carries `derivation: true`.
 7. **Closure, cited, reach-in.** For each Card of the range (the head included), each rests-on Link to an outside Card (not a member, not a tree root), once per target:
    - a unit's Model Card or a Book notation table: `cited`;
    - a part inside a unit (`View::unit_of`): `reach_in`, with the fix to rest on the statement or make the step a lemma;
    - anything else: `closure`, with `closure_fix` (below).
 8. **Forward.** Each main-line step that rests on a member placed later in `order` (a later main step, a side part, a later shared part, or an off part).
-9. **Tolerated.** Each rests-on Link from a shared part to an outside Card. If that premise is a Derivation part, a `fix` says to take it in too.
+9. **Shared-part premises.** For each shared part, classify each outside rests-on target `Q` once. If the part's filing head is `L`, the target goes to `tolerated` when `Q == L || filed_head(Q) == Some(L)`. Every other outside target goes to `closure`, including when the shared part has no filing head. A tolerated Derivation premise carries a `fix` suggesting that the borrower take it in too.
 10. **Unanchored.** Seed the anchored set with the setting and every shared part; repeatedly add each member that rests on an anchored member. Each main step left out is unanchored.
 11. **Beyond level.** For a concept model only, each Derivation part in the range.
 12. **Chains.** Walk `order`: `side` entries are skipped (they neither break a run nor become `after`); a Derivation part on the `main` or `shared` line extends the run; anything else closes it with `before` = that member (or `null` if it is an `off` part). A run open at the end closes with `before: null`. `after` is the last non-side member before the run.
 13. **False share.** Each Link from the Model Card (`read_links` of its body) to a shared part that neither `结构` nor `**引入**` names, once per target, with the fix to import it or link it from a part.
 14. **Import target.** Each `**引入**` line whose target is missing, is not a Model Card or part, is the head or a Card of the range, or is a Model Card named with `单卡`, with its fix.
-15. **Import cycle.** Each rests-on Link from a Card of an import's block or closure to the head or a Card of the range (`import_cycle`: `import`, `home`, `from`, `to`, `fix`).
+15. **Import cycle.** `import_cycle` reports each cyclic component of shared Cards and gives its members in `parts`. It also reports each rests-on Link from an import's block or closure back to the borrowing head or a Card of its range.
 16. `self_sufficient` is true when `closure`, `reach_in`, `forward`, `unanchored`, `import_target`, and `import_cycle` are empty. `beyond_level`, `tolerated`, and `false_share` do not affect it.
 
 The closure fixes (`closure_fix`):
@@ -301,8 +305,8 @@ The closure fixes (`closure_fix`):
 
 1. `units`: the unit heads the Theory Card's `**结构**` (structure) section links, in list order (`theory_members`; the `来源：` line excluded). A Link elsewhere in the body (the problem's prerequisite, a motivating example) cites a unit and never enrols it. `theories_of` (the reverse direction, a unit's theories) reads the same list.
 2. `main_results` (section `主要结果` / `main results`) and `objects` (`对象` / `objects`) keep only those units.
-3. For each unit: `premises` (units cited by its Model Card and all its parts, reach-ins counted as their unit) and `statement_premises` (its Model Card and `前提` parts only).
-4. **Dependency order:** repeatedly take the ready unit (all member premises placed) with the lowest address. Units left over are appended in address order; each that reaches itself through premises is listed in `cycle`.
+3. `unit_premises` in `src/math.rs` collects both sets in one pass. `premises` includes the units cited by the Model head and its parts, with reach-ins counted as their unit. `statement_premises` uses the head and its `前提` parts.
+4. `theory_order` counts member prerequisites and puts ready units in Folgezettel order. If some units remain blocked, it appends them in that same order and reports the units in cyclic components in `cycle`.
 5. `forward`: a unit cites a member that stands later in Folgezettel order (`the book states later`).
 6. `tools`: cited units outside the theory, each with its own theories. `users`: citers of the theory's units outside it, grouped by their other theories (`theory: null` for citers in none).
 7. Weight: `focus` for main results and objects, `detail` for lemmas, `support` otherwise; a load of `HIGH_LOAD` or more raises it one step, capped at `focus`.
@@ -436,7 +440,7 @@ None: the block reads no flag, environment variable, or config key; its limits (
 A Model Card of level `empirical` (`3`, `l3`, `实证`, `实证模型`) is a model the source estimates from data (docs/empirical-models-proposal.md). The level is stored in `model_level` like the other two; the archive's CHECK was widened by one cards-table rebuild (`ensure_empirical_level` in `src/main.rs`, backup `zt.sqlite3.pre-empirical-models-*.bak`, the Cited-Cards migration's pattern).
 
 - **Roles.** A part's role is its facet prefix, read by `zt_check::empirical::role_of` (shared by zt's build report and the digest's evidence check): `数据`, `变量表`, `样本`, `测量`, `描述`, `假说`, `设计`, `背景`, `假设 k`, `规格`, `第 k 章`, `估计`, `表 n`, `图 n`, `检验`, `换算`, `参数`, `反事实`, `推导`, `局限`/`外部有效性`. ZT stores no role. The build report's `order` entries of an empirical model carry `role`.
-- **Build faults** (`src/model/empirical.rs`, reported, never enforced by zt): `empirical_shape` (the main line starts with 数据 and holds 设计 and 规格; the model holds an 估计 or 参数; each entry names what it `lacks`), `estimate_unbound` (an estimate or parameter rests on no 规格 member), `spec_unbound` (a main-line 规格 rests on no 数据/测量/样本 part; a side 规格, a variant, on no 规格), `test_unbound` (a 检验 rests on no 假设 or 参数), `variable_uncovered` (a symbol of a 规格 display equation without a row in any 变量表 among the members, the model's own and each one an import brings in; the fix names the model's own table; symbols read by `zt_check::empirical::symbols`: Greek letters, letter runs, font groups; sub- and superscripts, tags and functions are no symbols), and `beyond_level` for a Derivation part that is not `推导：估计式`/`推导：估计量`. `evidence_bound` is true when all of them are empty (null for another level). `self_sufficient` keeps its meaning.
+- **Build faults** (`src/model/empirical.rs`, reported, never enforced by zt): `empirical_shape` (the main line starts with 数据 and holds 设计 and 规格; the model holds an 估计 or 参数; each entry names what it `lacks`), `estimate_unbound` (an estimate or parameter rests on no 规格 member), `spec_unbound` (a main-line 规格 needs a rests-on Link to a 数据, 测量, or 样本 member. A Side variant needs `依赖` or `放宽` to another member specification), `test_unbound` (a 检验 rests on no 假设 or 参数), `variable_uncovered` (a symbol of a 规格 display equation without a row in any 变量表 among the members, the model's own and each one an import brings in; the fix names the model's own table; symbols read by `zt_check::empirical::symbols`: Greek letters, letter runs, font groups; sub- and superscripts, tags and functions are no symbols), and `beyond_level` for a Derivation part that is not `推导：估计式`/`推导：估计量`. `evidence_bound` is true when all of them are empty (null for another level). `self_sufficient` keeps its meaning.
 - The digest's `model-finish` refuses a model with any role fault, as it does with closure or forward faults.
 
 ## Usage
@@ -511,7 +515,7 @@ cargo test --bin zt ops::tests
 | `src/model.rs` `tests` | Facet parsing, emphasis parsing, `find_head`, `address_order`, sentence notes, kind reading, `印证`/`参照`/`引出`/`来自`, and the Term kind by syntax with the inheritance fixtures |
 | `src/math.rs` `tests` | Form parsing, facet roles, labels, `section_links`, notation tables, `theory_members` (only `结构` links, no section is `None`) |
 
-Gaps: no test covers `cycle` or `forward` in a theory report, `too_many_crux`, `over_budget` (unit or theory), the theory `empty` fault, `no_plan`, a reach-in counted as a theory premise, `users` of a theory, or the `e.g.` cue. The header of `tests/model_levels.rs` names the Session view and the dump manifest, but its tests use MCP only (the dump manifest keys are tested in `src/dump.rs`).
+Gaps: no test covers `forward` in a theory report, `too_many_crux`, `over_budget` (unit or theory), the theory `empty` fault, `no_plan`, a reach-in counted as a theory premise, `users` of a theory, or the `e.g.` cue. The header of `tests/model_levels.rs` names the Session view and the dump manifest, but its tests use MCP only (the dump manifest keys are tested in `src/dump.rs`).
 
 ## Decisions and pitfalls
 
@@ -522,7 +526,7 @@ Gaps: no test covers `cycle` or `forward` in a theory report, `too_many_crux`, `
 - **Relation kinds come from words, not syntax.** An author writes `依赖`, `例示`, `对照` before the Link; there is no `[[a|kind]]` form. `比较` is deliberately not a cue, so `比较静态` is no contrast ([open-models-design](../open-models-design.md)).
 - **Faults are reported, not enforced.** The build report gives each fault a fix and lets the author or the digest decide ([self-sufficient-models-proposal](../self-sufficient-models-proposal.md)).
 - **A model rests on parts, never on a whole Model Card.** A closure fault on a Model Card asks for the parts the step uses ([self-sufficient-models-proposal](../self-sufficient-models-proposal.md)).
-- **One shared part, not copies.** A building block stays in its first model; other Model Cards take it in, and its own premises are tolerated ([self-sufficient-models-proposal](../self-sufficient-models-proposal.md)).
+- **Shared parts retain their filing head.** A Model Card can take in a building block from another model. Its lender remains the head that the filing walk reaches. [Self-sufficient models proposal](../self-sufficient-models-proposal.md)
 - **The level lives on the Model Card only, and adds a check without loosening one.** A model without a level takes the formal rules ([model-elaboration-levels-design](../model-elaboration-levels-design.md)).
 - **Units chunk by citation.** A proof rests on another unit's statement (a cited premise), never on a step inside its proof (a reach-in); a step two proofs need becomes a lemma ([math-cards-design](../math-cards-design.md), [math-cards-proposal](../math-cards-proposal.md)).
 - **A lemma comes just in time.** The theory's study path follows only a lemma's statement premises; its proof premises come with its proof ([math-cards-design](../math-cards-design.md), [math-cards-luhmann-comparison](../math-cards-luhmann-comparison.md) L4).
@@ -530,14 +534,14 @@ Gaps: no test covers `cycle` or `forward` in a theory report, `too_many_crux`, `
 
 ### Pitfalls
 
-- **Semicolons and line breaks end a sentence.** `依赖 [[a]]；[[b]]` gives `b` the kind `refers`. A Link after another in the same sentence shares its kind, so `依赖 [[a]] 与 [[b]]` makes both rests-on.
+- **A Link inherits a cue within its sentence.** `依赖 [[a]]；[[b]]` gives `b` the kind `refers`, while `依赖 [[a]] 与 [[b]]` makes both rests-on. The bare Reply cues have the newline exception described under [Behaviour](#read-a-links-relation-kind-read_links).
 - **The `e.g.` cue is dead in normal writing.** `ends_sentence` treats a `.` followed by whitespace as a sentence end, so in `e.g. [[x]]` the sentence starts after `e.g.` and the Link reads as `refers`. Only `e.g.[[x]]` or `e.g., [[x]]` work.
 - **The last cue wins.** In `依赖设定 [[s]]：区别在触发条件——[[x]]`, `x` is `contrasts`, not rests-on, and any later Link in that sentence shares `contrasts`. A careless word inside a rests-on sentence changes the kind and can remove a premise from the build report.
 - **Changing `RELATION_KINDS` changes every existing Link's kind**, and with it closure faults, the Model board, hub kinds (`src/hub.rs`), and `get_tree` `kinds`. Scan the live archive read-only first. `scripts/book-digest/card-compiler.ps1` keeps a copy of the cue table that must stay in sync.
 - **The setting is the first Side successor that is a Model part.** A model with no part at `<head>|a`, `<head>|b`, … has no setting and an empty main line, so it shows no `forward` or `unanchored` fault at all.
 - **Side parts do not break a Derivation chain**, and an `off` part closes it with `before: null`. A Derivation part filed as a Side successor is a `side` entry and never joins a chain.
 - **A main step that rests on a side or off part is a forward fault**, because side parts come after their step and off parts come last.
-- **Closure checks the range only.** Premises of shared parts go to `tolerated`, never to `closure`.
+- **Closure also checks shared parts.** An outside premise from a third model enters `build.closure` even if the lender imports it. `build.tolerated` covers the lender head and parts whose filing walk reaches that head, including through intermediate Model parts.
 - **The reduced report of a part in no model has no `build` and no `head_links` keys.** Callers must not index into `build` without checking `head`.
 - **The parts check reads the stored body.** To retype a Model Card that links parts, first remove the Links (one edit), then retype (a second edit); `tests/model_structure.rs` does this.
 - **`set_level(None)` and `set_form(None)` never fail**, and `model::set` silently clears the level and form when a Card stops being a Model Card. An `edit_card` that gives a Model Card a facet loses its level and form.
@@ -549,6 +553,12 @@ Gaps: no test covers `cycle` or `forward` in a theory report, `too_many_crux`, `
 - **A new Math form needs a migration** for archives whose `math_form` column was added by `ALTER TABLE`, because the column CHECK lists the forms of the time.
 
 ## Change history
+
+- `2026-12-08` — The same Model membership data drives head-to-part and part-to-head reads. Scoped imports resolve live Handle aliases.
+
+- `2026-12-08` — `src/model.rs` shares the filing walk and uses the same membership projection in both directions. Its Link reader also allows a bare Reply cue to wrap onto the following Link.
+- `2026-12-08` — `src/model/empirical.rs` recognizes an explicit `放宽` Link to another member specification when binding a variant.
+- `2026-12-08` — `src/math.rs` collects both sets of premises in one pass, sorts ready units by book order, and identifies cycles among units still blocked.
 - `2026-11-26` — `src/model/formal.rs`: `setting_dependency` checks only local `in_range` targets (`in_range.contains(&target)`) instead of all `members`, so a Setting/Assumption may legitimately rest on an imported (`shared`) `结果` from an earlier model while still forbidding local later Chapter/Result/Derivation/Argument/Experiment dependencies. Test: `tests/formal_models.rs` `a_setting_or_assumption_may_rest_on_an_imported_result_from_another_model`.
 - `2026-11-22` — zt 0.64.0 (docs/math-digest-redesign-proposal.md §3.6): Theory membership is the explicit `**结构**` list. `theory_members` is the one parser behind `theory_report` and `theories_of`; a Link in the problem or main results no longer enrols an external prerequisite, and a card without the section reports `no_structure`. Test: `math::tests::a_theory_takes_in_only_the_units_its_structure_lists`; `tests/math_units.rs` unchanged and passing.
 - `2026-11-09` — `empirical::badge(facet, body)`: an estimate's value, uncertainty as written (标准误 in parentheses, t, z), stars and N; a table card's columns and rows; a specification variant's change and column. Every block child carries `badge`, a 规格 child also `chain_badges` for the variants filed under it. A chapter `lead` reads a Term link as its label. Tests: `an_estimate_shows_its_value_its_uncertainty_as_the_source_writes_it_and_its_stars`, `a_table_card_shows_its_size_and_a_variant_its_change_and_column`, `a_chapter_lead_reads_a_term_link_as_its_label`.

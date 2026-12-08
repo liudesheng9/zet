@@ -24,7 +24,8 @@ use crate::report::number_json;
 use crate::ps::{self, field, is_in, ps_items, s};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
 /// The report's own schema, so a reader can tell one generation of the bytes from another.
 pub const SCHEMA_VERSION: i64 = 1;
@@ -186,6 +187,7 @@ pub struct Baseline {
     pub path: String,
     pub report: Value,
     pub addresses: Option<HashSet<String>>,
+    pub addresses_sha256: Option<String>,
     pub sources: Option<Value>,
 }
 
@@ -221,8 +223,8 @@ fn n(v: &Value) -> String {
 }
 
 /// A count per 100 of its denominator, or `null` when the denominator is unknown or zero.
-fn per_100(value: i64, of: i64) -> Value {
-    if of <= 0 {
+fn per_100(value: i64, of: i64, complete: bool) -> Value {
+    if !complete || of <= 0 {
         return Value::Null;
     }
     number_json((value as f64) * 100.0 / (of as f64))
@@ -305,7 +307,7 @@ pub fn build(f: &Facts) -> Result<Value> {
     } else if new.is_none() {
         missing.push(json!({
             "kind": "baseline_addresses",
-            "reason": "the baseline folder holds no audit-addresses.txt: the new Cards are unknown",
+            "reason": "the baseline has no verified complete address sidecar: the new Cards are unknown",
             "measures": ["P1", "P2", "P3_P5"]
         }));
     }
@@ -381,7 +383,8 @@ pub fn build(f: &Facts) -> Result<Value> {
             "workspace": "agent",
             "books": f.books,
             "cards": f.cards.len(),
-            "trees": topic_trees
+            "trees": topic_trees,
+            "orphan_targets": if f.p.orphan_targets.is_empty() { "scope" } else { "explicit" }
         },
         "sample": sample,
         "inputs": {
@@ -424,19 +427,33 @@ fn scope_kind(f: &Facts) -> &'static str {
 }
 
 /// The Cards this report can call new: inside its scope and absent from the baseline's address
-/// list. `None` when no baseline address list exists.
+/// list. The address sidecar covers the entire agent Workspace, even for a book report.
 fn new_cards(f: &Facts) -> Option<HashSet<String>> {
-    let known = f.baseline?.addresses.as_ref()?;
-    if known.is_empty() {
+    let baseline = f.baseline.filter(|baseline| verified_baseline(f, baseline))?;
+    let known = baseline.addresses.as_ref()?;
+    let hash = baseline.report["sidecars"]["addresses_sha256"].as_str()?;
+    if baseline.addresses_sha256.as_deref() != Some(hash) {
+        return None;
+    }
+    if baseline.report["workspace"]["cards"].as_u64() != Some(known.len() as u64) {
         return None;
     }
     Some(
         f.cards
             .iter()
             .map(|card| field(card, "address"))
-            .filter(|at| !known.contains(at))
+            .filter(|at| !known.contains(at.as_str()))
             .collect(),
     )
+}
+
+fn verified_baseline(f: &Facts, baseline: &Baseline) -> bool {
+    let report = &baseline.report;
+    report["complete"] == true
+        && report["archive_revision"].as_u64().is_some_and(|before| before <= f.revision)
+        && f.identity["id"].as_str().filter(|id| !id.is_empty()).is_some_and(|id| {
+            report["baseline"]["evidence"]["archive"]["id"].as_str() == Some(id)
+        })
 }
 
 /// The annotation sample: the Idea Cards of the scope, in ordinal order, drawn by the seed.
@@ -567,6 +584,7 @@ fn p1(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<String>
         let mut own_source = 0usize;
         let mut with_rests_on = 0usize;
         let mut unknown = 0usize;
+        let mut incomplete = 0usize;
         let mut addresses: Vec<String> = Vec::new();
         for card in cards {
             let at = field(card, "address");
@@ -574,12 +592,20 @@ fn p1(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<String>
             if set.is_none_or(SourceSet::unknown) {
                 unknown += 1;
             }
-            let Some(kinds) = card["kinds"].as_object() else { continue };
+            let Some(kinds) = card["kinds"].as_object() else {
+                incomplete += 1;
+                continue;
+            };
             let rests: Vec<String> = kinds.iter().filter(|(_, kind)| ps::eq(&s(kind), "rests-on")).map(|(target, _)| target.clone()).collect();
             if rests.is_empty() {
                 continue;
             }
             with_rests_on += 1;
+            if set.is_none_or(SourceSet::unknown)
+                && rests.iter().any(|target| book_of::link_book(target, &f.index.book_set).is_some())
+            {
+                incomplete += 1;
+            }
             if rests.iter().any(|target| own_source_link(target, set, &f.index.book_set)) {
                 own_source += 1;
                 addresses.push(at);
@@ -589,7 +615,9 @@ fn p1(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<String>
             "value": own_source,
             "with_rests_on": with_rests_on,
             "unknown_source": unknown,
-            "denominator": cards.len(),
+            "known": incomplete == 0,
+            "denominator": (incomplete == 0).then_some(cards.len()),
+            "incomplete": incomplete,
             "addresses": addresses
         })
     };
@@ -598,7 +626,7 @@ fn p1(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<String>
         return measure(
             "New Topic Idea Cards with an own-source rests-on Link, of all checked new Topic Idea Cards",
             false,
-            "no baseline report: the new Cards of a comparison interval are unknown",
+            "no baseline with a verified address list: the new Cards are unknown",
             json!({ "current": current }),
             Value::Null,
             "the current-scope figures count every Topic Idea Card, not the new ones, so they are no pilot measure",
@@ -606,15 +634,16 @@ fn p1(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<String>
     };
     let fresh: Vec<&&Value> = population.iter().copied().filter(|card| new.contains(&field(card, "address"))).collect();
     let values = count(&fresh);
+    let known = values["known"] == true;
     let rate = json!({
-        "per_100": per_100(values["value"].as_i64().unwrap_or(0), values["denominator"].as_i64().unwrap_or(0)),
+        "per_100": per_100(values["value"].as_i64().unwrap_or(0), fresh.len() as i64, known),
         "of": values["denominator"],
         "unit": "new Topic Idea Cards"
     });
     let mut out = measure(
         "New Topic Idea Cards with an own-source rests-on Link, of all checked new Topic Idea Cards",
-        true,
-        "",
+        known,
+        if known { "" } else { "the new Topic Idea Card population has incomplete Link or source evidence" },
         json!({
             "value": values["value"], "denominator": values["denominator"],
             "with_rests_on": values["with_rests_on"], "unknown_source": values["unknown_source"],
@@ -639,47 +668,59 @@ fn p2(f: &Facts, new: Option<&HashSet<String>>) -> Value {
     if scope_kind(f) == "book" && !ps::eq(f.scope, &book) {
         return unknown(name, &format!("the concept report reviews `{book}`, which is outside this report's scope `{}`", f.scope));
     }
-    if report["archive"]["id"].as_str() != f.identity["id"].as_str() {
+    if report["archive"]["id"].as_str().filter(|id| !id.is_empty()) != f.identity["id"].as_str()
+        || f.identity["id"].as_str().is_none_or(str::is_empty)
+    {
         return unknown(name, "the concept report reviews another archive");
     }
     let findings: Vec<Value> = ps_items(&report["findings"]).into_iter().filter(|row| n(&row["kind"]) == "restatement").collect();
     let candidates = findings.len();
     let judged = findings.iter().filter(|row| row["unjudged"] != json!(true)).count();
     let judged_same = findings.iter().filter(|row| n(&row["verdict"]) == "same").count();
-    let resolved = concept
-        .decisions
-        .as_ref()
-        .map(|decisions| {
-            ps_items(&decisions.json["decisions"]).into_iter().filter(|row| n(&row["kind"]) == "restatement").count()
-        })
-        .unwrap_or(0);
-    let pending = candidates.saturating_sub(resolved);
+    let decisions = concept.decisions.as_ref().and_then(|decisions| {
+        (decisions.json["report_id"] == report["report_id"])
+            .then(|| decisions.json["decisions"].as_array())
+            .flatten()
+    });
+    let resolved = decisions.map(|rows| rows.iter().filter(|row| n(&row["kind"]) == "restatement").count());
+    let pending = resolved.map(|resolved| candidates.saturating_sub(resolved));
     let denominator = new.map(HashSet::len).unwrap_or(0) as i64;
+    let review_in_interval = f.baseline.is_some_and(|baseline| {
+        report["archive"]["revision"].as_u64().is_some_and(|review| {
+            baseline.report["archive_revision"].as_u64().is_some_and(|before| before <= review)
+                && review <= f.revision
+        })
+    });
+    let known = new.is_some() && denominator > 0
+        && review_in_interval
+        && report["findings"].is_array()
+        && report["coverage"]["restatement_candidates"].as_u64() == Some(candidates as u64)
+        && resolved.is_some_and(|resolved| resolved <= candidates);
     let values = json!({
         "value": resolved,
+        "denominator": known.then_some(denominator),
         "candidates": candidates,
         "judged": judged,
         "judged_same": judged_same,
         "resolved": resolved,
         "pending": pending,
-        "new_cards": if new.is_some() { json!(denominator) } else { Value::Null },
+        "new_cards": new.map(HashSet::len),
         "report_id": report["report_id"],
         "status": report["status"],
         "decisions": concept.decisions.as_ref().map(|d| d.json["decision_id"].clone()).unwrap_or(Value::Null)
     });
     let rate = json!({
-        "per_100": if new.is_some() { per_100(resolved as i64, denominator) } else { Value::Null },
-        "candidates": if new.is_some() { per_100(candidates as i64, denominator) } else { Value::Null },
-        "judged_same": if new.is_some() { per_100(judged_same as i64, denominator) } else { Value::Null },
-        "pending": if new.is_some() { per_100(pending as i64, denominator) } else { Value::Null },
-        "of": if new.is_some() { json!(denominator) } else { Value::Null },
+        "per_100": per_100(resolved.unwrap_or_default() as i64, denominator, known),
+        "candidates": per_100(candidates as i64, denominator, known),
+        "judged_same": per_100(judged_same as i64, denominator, known),
+        "pending": per_100(pending.unwrap_or_default() as i64, denominator, known),
+        "of": known.then_some(denominator),
         "unit": "new Cards"
     });
-    let known = new.is_some();
     measure(
         name,
         known,
-        if known { "" } else { "no baseline report: the new-Card denominator is unknown" },
+        if known { "" } else { "P2 needs a nonempty verified new-Card population and a concept review within its interval, with candidate counts and matching decisions" },
         values,
         rate,
         "a detected pair is not a verified duplicate and not a completed merge",
@@ -693,12 +734,20 @@ fn p3_p5(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<Stri
     // inference. A Topic's hub, root and anchors are navigation, not the Topic's claims.
     let mut tree_books: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut tree_cards: HashSet<String> = HashSet::new();
-    for card in f.cards {
-        if !in_topic_tree(f, card) || navigation(f, card) {
+    let mut model_sources_complete = true;
+    for card in f.cards.iter().filter(|card| in_topic_tree(f, card) && !navigation(f, card)) {
+        tree_cards.insert(field(card, "tree"));
+    }
+    for card in f.graph.iter().filter(|card| !navigation(f, card)) {
+        let tree = field(card, "tree");
+        if !tree_cards.contains(&tree) {
             continue;
         }
-        let tree = field(card, "tree");
-        tree_cards.insert(tree.clone());
+        if f.p.skip_models && category(f, card) == "part"
+            && sets.get(&ps::key(&field(card, "address"))).is_none_or(SourceSet::unknown)
+        {
+            model_sources_complete = false;
+        }
         if let Some(set) = sets.get(&ps::key(&field(card, "address"))) {
             for book in set.all() {
                 tree_books.entry(tree.clone()).or_default().insert(book);
@@ -707,32 +756,34 @@ fn p3_p5(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<Stri
     }
     let mixed: BTreeSet<String> = tree_books.iter().filter(|(_, books)| books.len() > 1).map(|(tree, _)| tree.clone()).collect();
     let topics = tree_cards.len();
+    let topics_known = topics > 0 && model_sources_complete;
     let filing = match new {
         None => json!({ "known": false, "reason": "no baseline report: the new Cards of a comparison interval are unknown" }),
         Some(new) => {
             let fresh: Vec<&&Value> = f.cards.iter().filter(|card| new.contains(&field(card, "address"))).collect();
             let filed = fresh.iter().filter(|card| mixed.contains(&field(card, "tree"))).count();
+            let known = !fresh.is_empty() && topics_known;
             json!({
-                "known": true,
+                "known": known,
                 "value": filed,
-                "denominator": fresh.len(),
-                "per_100": per_100(filed as i64, fresh.len() as i64),
+                "denominator": known.then_some(fresh.len()),
+                "per_100": per_100(filed as i64, fresh.len() as i64, known),
                 "trees": mixed.iter().cloned().collect::<Vec<String>>(),
                 "note": "an earlier mixed-source Topic tree is one whose Cards, read now, are evidence for two or more books; a 来源 line added after the baseline is counted"
             })
         }
     };
     json!({
-        "known": new.is_some(),
-        "reason": if new.is_some() { "" } else { "the new-Card filing measure needs a baseline report" },
+        "known": filing["known"],
+        "reason": if filing["known"] == true { "" } else { "mixed-source filing needs a verified new-Card population and complete in-scope Topic evidence" },
         "measure": "new Cards filed in earlier mixed-source Topic trees, and Topics whose supported sources name several books",
         "values": { "value": filing["value"].clone(), "denominator": filing["denominator"].clone() },
         "filing": filing,
         "topics": {
-            "known": true,
+            "known": topics_known,
             "value": mixed.len(),
-            "denominator": topics,
-            "per_100": per_100(mixed.len() as i64, topics as i64),
+            "denominator": topics_known.then_some(topics),
+            "per_100": per_100(mixed.len() as i64, topics as i64, topics_known),
             "list": mixed.iter().cloned().collect::<Vec<String>>()
         },
         "note": "a Topic's sources come from its Cards' explicit evidence, never from a tree's numeric age or its newest contributor"
@@ -745,6 +796,7 @@ fn p4(f: &Facts) -> Value {
     let mut tails = 0usize;
     let mut cards_with_tails: Vec<String> = Vec::new();
     let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let tails_known = !f.cards.is_empty() && f.cards.iter().all(|card| card["body"].is_string());
     for card in f.cards {
         let at = field(card, "address");
         for paragraph in field(card, "body").split("\n\n") {
@@ -764,33 +816,49 @@ fn p4(f: &Facts) -> Value {
         owners.iter().filter(|(_, rows)| rows.len() > 1).map(|(text, rows)| json!({ "text": text, "addresses": rows })).collect();
     let run = f.run_report.map(|report| {
         let link = &report.json["counts"]["per_layer"]["link"];
+        let usage = &report.json["usage"];
+        let book = field(&report.json["identity"], "citation_key");
+        let in_scope = if scope_kind(f) == "book" {
+            ps::eq(f.scope, &book)
+        } else {
+            f.books.iter().any(|key| ps::eq(key, &book))
+        };
+        let completed = link["done"].as_u64()
+            .and_then(|done| done.checked_add(link["noop"].as_u64().unwrap_or_default()));
+        let known = link["declared"].as_u64().is_some_and(|count| count > 0 && completed == Some(count))
+            && ["open", "refused", "failed", "blocked", "registered", "ready", "claimed", "retry"]
+                .iter().all(|name| link[*name].as_u64().unwrap_or_default() == 0)
+            && usage["status"] == "complete"
+            && usage["missing_runs"].as_u64() == Some(0)
+            && in_scope;
         json!({
-            "known": link.is_object(),
+            "known": known,
             "link": link,
-            "usage": report.json["usage"],
+            "usage": usage,
             "path": report.path,
-            "reason": if link.is_object() { "" } else { "the run report records no Link layer" }
+            "reason": if known { "" } else { "the run report has incomplete Link or usage evidence, or belongs to another scope" }
         })
-    });
+    }).unwrap_or_else(|| json!({"known": false, "reason": "no -RunReport was supplied"}));
+    let known = tails_known && run["known"] == true;
     json!({
-        "known": run.as_ref().is_some_and(|run| run["known"] == json!(true)),
-        "reason": if f.run_report.is_some() { "" } else { "no -RunReport was supplied: the Link jobs and the exact per-run provider usage are unknown" },
+        "known": known,
+        "reason": if !tails_known { json!("the Card bodies are incomplete or the scope is empty") } else { run["reason"].clone() },
         "measure": "appended 关联： tails, duplicate owned paragraphs, Link jobs and exact per-run provider usage",
-        "values": { "value": tails, "denominator": f.cards.len() },
+        "values": { "value": tails, "denominator": known.then_some(f.cards.len()) },
         "tails": {
-            "known": true,
+            "known": tails_known,
             "value": tails,
             "cards": cards_with_tails.len(),
-            "denominator": f.cards.len(),
-            "per_100": per_100(tails as i64, f.cards.len() as i64),
+            "denominator": tails_known.then_some(f.cards.len()),
+            "per_100": per_100(tails as i64, f.cards.len() as i64, tails_known),
             "list": cards_with_tails.iter().take(f.p.sample.max(0) as usize).cloned().collect::<Vec<String>>()
         },
         "duplicate_owned_paragraphs": {
-            "known": true,
+            "known": tails_known,
             "value": duplicates.len(),
             "list": duplicates.iter().take(f.p.sample.max(0) as usize).cloned().collect::<Vec<Value>>()
         },
-        "run": run.unwrap_or_else(|| json!({"known": false, "reason": "no -RunReport was supplied"})),
+        "run": run,
         "note": "quality and cost are read in the same scope: a fault rate beside the exact provider usage"
     })
 }
@@ -803,6 +871,7 @@ fn p7(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
     let mut one_book = 0usize;
     let mut mirror = 0usize;
     let mut unsupported = 0usize;
+    let mut unread = false;
     let mut unsupported_lines: Vec<Value> = Vec::new();
     let mut crossing: Vec<Value> = Vec::new();
     for hub in f.hubs {
@@ -812,9 +881,12 @@ fn p7(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
         let anchor_known = anchor_sources.is_some_and(|set| !set.unknown());
         let mut hub_lines = 0usize;
         let mut hub_cross = 0usize;
+        let before_unsupported = unsupported;
+        unread |= !hub["lines"].is_array();
         for line in ps_items(&hub["lines"]) {
             let target = field(&line, "address");
             if target.is_empty() {
+                unread = true;
                 continue;
             }
             hub_lines += 1;
@@ -840,21 +912,25 @@ fn p7(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
                 crossing.push(json!({ "hub": at, "target": target, "target_sources": target_books, "anchor_sources": anchor_books }));
             }
         }
-        if hub_lines > 0 && hub_cross == 0 {
+        if hub_lines > 0 && hub_cross == 0 && unsupported == before_unsupported {
             one_book += 1;
         }
         if hub["mirror"] == json!(true) {
             mirror += 1;
         }
     }
+    let denom_known = lines > 0 && !unread;
+    let known = lines > 0 && unsupported == 0 && !unread;
     json!({
-        "known": true,
+        "known": known,
+        "reason": if known { "" } else { "hub lines are empty or have incomplete Link or source evidence" },
         "measure": "cross-book hub lines, and the justified one-book and mirror advice",
-        "values": { "value": cross_lines, "denominator": lines },
+        "values": { "value": cross_lines, "denominator": denom_known.then_some(lines) },
         "cross_book_lines": {
             "value": cross_lines,
-            "denominator": lines,
-            "per_100": per_100(cross_lines as i64, lines as i64),
+            "denominator": denom_known.then_some(lines),
+            "observed_lines": lines,
+            "per_100": per_100(cross_lines as i64, lines as i64, known),
             "list": crossing
         },
         "hubs": { "total": f.hubs.len(), "one_book": one_book, "mirror": mirror },
@@ -891,6 +967,7 @@ fn p8(f: &Facts) -> Value {
     let mut all_targets: Vec<String> = Vec::new();
     let mut navigation_targets = 0usize;
     let mut incomplete = 0usize;
+    let mut missing_targets = false;
     let mut navigable: HashSet<String> = HashSet::new();
     navigable.insert(ps::key(&n(&register["register"])));
     for part in ps_items(&register["parts"]) {
@@ -903,8 +980,10 @@ fn p8(f: &Facts) -> Value {
         if entry["complete"] != json!(true) {
             incomplete += 1;
         }
+        missing_targets |= !entry["targets"].is_array();
         for target in ps_items(&entry["targets"]) {
-            if target["exists"] != json!(true) {
+            if target["exists"] != json!(true) || field(&target, "address").is_empty() {
+                missing_targets = true;
                 continue;
             }
             let at = field(&target, "address");
@@ -922,18 +1001,28 @@ fn p8(f: &Facts) -> Value {
     }
     let graph_by: HashMap<String, &Value> = f.graph.iter().map(|card| (ps::key(&field(card, "address")), card)).collect();
     let (at_1, at_2) = register_reach(&targets, &graph_by, &navigable);
+    let known = register["entries"].is_array()
+        && register["parts"].is_array()
+        && register["entry_next_offset"].is_null()
+        && register["entry_total"].as_u64() == Some(entries.len() as u64)
+        && !entries.is_empty() && incomplete == 0 && !missing_targets
+        && all_targets.iter().all(|at| graph_by.contains_key(&ps::key(at)))
+        && targets.iter().chain(&at_1).all(|at| {
+            graph_by.get(&ps::key(at)).is_some_and(|card| card["kinds"].is_object())
+        });
     json!({
-        "known": true,
+        "known": known,
+        "reason": if known { "" } else { "the register is empty or its rows, pages, or target reads are incomplete" },
         "measure": name,
         "values": {
             "value": targets.len(),
-            "denominator": entries.len(),
+            "denominator": known.then_some(entries.len()),
             "targets": all_targets.len(),
             "navigation_targets": navigation_targets
         },
         "terms": {
-            "accepted": entries.len(),
-            "rows": register["entry_total"].as_i64().unwrap_or(0),
+            "accepted": entries.len() - incomplete,
+            "rows": register["entry_total"],
             "unresolved_rows": ps::ps_count(&register["faults"]),
             "incomplete_entries": incomplete
         },
@@ -973,13 +1062,18 @@ fn p9(f: &Facts, sample: &Value) -> Value {
     let outside_sample = annotated.iter().filter(|row| !sampled.contains(&field(row, "address"))).count();
     let local_fp = annotated.iter().filter(|row| row["local_reference_false_positive"] == json!(true)).count();
     let unnamed_fp = annotated.iter().filter(|row| row["unnamed_referent_false_positive"] == json!(true)).count();
-    let manual_known = f.sheet["present"] == json!(true) && !annotated.is_empty();
+    let unique_annotations: HashSet<String> = annotated.iter().map(|row| field(row, "address")).collect();
+    let manual_known = f.sheet["valid"] == true && !annotated.is_empty()
+        && outside_sample == 0 && unique_annotations.len() == annotated.len();
+    let known = !f.cards.is_empty() && (!f.p.skip_models
+        || !f.cards.iter().any(|card| is_in(&category(f, card), &["model", "part"])));
     json!({
-        "known": true,
+        "known": known,
+        "reason": if known { "" } else { "the check population is empty or its Model Cards were skipped" },
         "measure": "local-reference and unnamed-referent rates, and the manually annotated false-positive rate",
-        "values": { "value": local_cards, "denominator": f.cards.len() },
-        "local_reference": { "faults": local_faults, "cards": local_cards, "denominator": f.cards.len(), "per_100": per_100(local_cards as i64, f.cards.len() as i64) },
-        "unnamed_referent": { "faults": unnamed_faults, "cards": unnamed_cards, "denominator": f.cards.len(), "per_100": per_100(unnamed_cards as i64, f.cards.len() as i64) },
+        "values": { "value": local_cards, "denominator": known.then_some(f.cards.len()) },
+        "local_reference": { "faults": local_faults, "cards": local_cards, "denominator": known.then_some(f.cards.len()), "per_100": per_100(local_cards as i64, f.cards.len() as i64, known) },
+        "unnamed_referent": { "faults": unnamed_faults, "cards": unnamed_cards, "denominator": known.then_some(f.cards.len()), "per_100": per_100(unnamed_cards as i64, f.cards.len() as i64, known) },
         "manual": if manual_known {
             json!({
                 "known": true,
@@ -987,11 +1081,11 @@ fn p9(f: &Facts, sample: &Value) -> Value {
                 "outside_sample": outside_sample,
                 "local_reference_false_positive": local_fp,
                 "unnamed_referent_false_positive": unnamed_fp,
-                "local_reference_rate": per_100(local_fp as i64, annotated.len() as i64),
-                "unnamed_referent_rate": per_100(unnamed_fp as i64, annotated.len() as i64)
+                "local_reference_rate": per_100(local_fp as i64, annotated.len() as i64, manual_known),
+                "unnamed_referent_rate": per_100(unnamed_fp as i64, annotated.len() as i64, manual_known)
             })
         } else {
-            json!({ "known": false, "reason": "the task sheet holds no annotation of the sample" })
+            json!({ "known": false, "reason": "the task sheet has no valid, unique annotations from this sample" })
         },
         "sample": sample,
         "note": "a count from a heuristic is not proof that a Card is incomprehensible; the annotation is what judges it"
@@ -1007,22 +1101,25 @@ fn p11(f: &Facts) -> Value {
         f.cards.iter().filter(|card| navigation(f, card)).map(|card| (field(card, "address"), field(card, "title"))).collect();
     let (idea_exact, idea_near, idea_truncated) = title_pairs(&ideas);
     let (nav_exact, nav_near, nav_truncated) = title_pairs(&nav);
+    let ideas_known = !idea_truncated && !ideas.is_empty() && ideas.iter().all(|(_, title)| !title.is_empty());
+    let nav_known = !nav_truncated && !nav.is_empty() && nav.iter().all(|(_, title)| !title.is_empty());
     let anchor_title = f
         .hubs
         .iter()
         .filter(|hub| ps_items(&hub["faults"]).iter().any(|fault| n(&fault["fault"]) == "anchor-title"))
         .count();
     json!({
-        "known": true,
+        "known": ideas_known && (nav_known || nav.is_empty()),
+        "reason": if ideas_known && (nav_known || nav.is_empty()) { "" } else { "the title population is empty, missing titles, or the pair scan was truncated" },
         "measure": "exact and near title pairs and the anchor-title faults, with the idea and navigation populations apart",
-        "values": { "value": idea_exact + idea_near, "denominator": ideas.len() },
+        "values": { "value": idea_exact + idea_near, "denominator": (ideas_known && (nav_known || nav.is_empty())).then_some(ideas.len()) },
         "idea": {
             "cards": ideas.len(), "exact_pairs": idea_exact, "near_pairs": idea_near,
-            "truncated": idea_truncated, "per_100": per_100((idea_exact + idea_near) as i64, ideas.len() as i64)
+            "truncated": idea_truncated, "per_100": per_100((idea_exact + idea_near) as i64, ideas.len() as i64, ideas_known)
         },
         "navigation": {
             "cards": nav.len(), "exact_pairs": nav_exact, "near_pairs": nav_near,
-            "truncated": nav_truncated, "per_100": per_100((nav_exact + nav_near) as i64, nav.len() as i64)
+            "truncated": nav_truncated, "per_100": per_100((nav_exact + nav_near) as i64, nav.len() as i64, nav_known)
         },
         "anchor_title_faults": anchor_title,
         "threshold": NEAR_TITLE,
@@ -1055,18 +1152,26 @@ fn title_pairs(rows: &[(String, String)]) -> (usize, usize, bool) {
     let mut near = 0usize;
     let mut truncated = false;
     for (at, set) in grams.iter().enumerate() {
-        let mut candidates: BTreeSet<usize> = BTreeSet::new();
-        for gram in set {
-            for other in index.get(gram).into_iter().flatten() {
-                if *other != at {
-                    candidates.insert(*other);
-                }
+        let mut postings: Vec<_> = set.iter().map(|gram| index[gram].iter().copied()).collect();
+        let mut queue: BinaryHeap<_> = postings.iter_mut().enumerate()
+            .filter_map(|(list, post)| post.next().map(|other| Reverse((other, list))))
+            .collect();
+        let mut previous = None;
+        let mut candidate_count = 0;
+        // Merge postings in row order and count distinct other rows before filtering pairs.
+        while let Some(Reverse((other, list))) = queue.pop() {
+            if let Some(next) = postings[list].next() {
+                queue.push(Reverse((next, list)));
             }
-        }
-        if candidates.len() > CANDIDATE_MAX {
-            truncated = true;
-        }
-        for other in candidates.into_iter().take(CANDIDATE_MAX) {
+            if other == at || previous == Some(other) {
+                continue;
+            }
+            previous = Some(other);
+            candidate_count += 1;
+            if candidate_count > CANDIDATE_MAX {
+                truncated = true;
+                break;
+            }
             let pair = if at < other { (at, other) } else { (other, at) };
             if !pairs.insert(pair) {
                 continue;
@@ -1106,10 +1211,12 @@ fn p12_p13(f: &Facts) -> Value {
     let first = numbers("first-useful-card", "seconds");
     let kept = numbers("kept-spread", "seconds");
     let ranks = numbers("first-useful-card", "entry_rank");
+    let known = !first.is_empty() && !kept.is_empty() && ranks.len() == first.len();
     json!({
-        "known": true,
+        "known": known,
+        "reason": if known { "" } else { "the task sheet lacks first-useful-Card or kept-Spread observations" },
         "measure": name,
-        "values": { "value": first.len(), "denominator": ps::ps_count(&f.sheet["tasks"]) },
+        "values": { "value": first.len(), "denominator": known.then_some(first.len() + kept.len()) },
         "first_useful_card": { "tasks": first.len(), "median_seconds": median(&first), "seconds": first },
         "kept_spread": { "tasks": kept.len(), "median_seconds": median(&kept), "seconds": kept },
         "entry_rank": { "tasks": ranks.len(), "median": median(&ranks) },
@@ -1125,16 +1232,24 @@ fn p15(f: &Facts) -> Value {
     if f.sheet["present"] != json!(true) {
         return unknown(name, "no -TaskSheet was supplied");
     }
+    if f.sheet["valid"] != true {
+        return unknown(name, "the task sheet is present but its observations do not match the archive");
+    }
     let distant: Vec<Value> = ps_items(&f.sheet["tasks"]).into_iter().filter(|task| n(&task["kind"]) == "distant-card").collect();
-    let sum = |name: &str| -> i64 { distant.iter().map(|task| task[name].as_i64().unwrap_or(0)).sum() };
+    let sum = |name: &str| -> Option<i64> {
+        distant.iter().try_fold(0i64, |total, task| total.checked_add(task[name].as_i64()?))
+    };
+    let (offered, opened, laid) = (sum("offered"), sum("opened"), sum("laid"));
+    let known = offered.is_some_and(|of| of > 0) && opened.is_some() && laid.is_some();
     json!({
-        "known": true,
+        "known": known,
+        "reason": if known { "" } else { "the task sheet has no positive verified total of distant offers" },
         "measure": name,
-        "values": { "value": sum("laid"), "denominator": sum("offered") },
+        "values": { "value": laid, "denominator": offered.filter(|_| known) },
         "tasks": distant.len(),
-        "offered": sum("offered"),
-        "opened": sum("opened"),
-        "laid": sum("laid"),
+        "offered": offered,
+        "opened": opened,
+        "laid": laid,
         "list": distant,
         "note": "manual observation in the task sheet; there is no telemetry store"
     })
@@ -1158,7 +1273,9 @@ fn p14(f: &Facts) -> Value {
     let graph_by: HashMap<String, &Value> = f.graph.iter().map(|card| (ps::key(&field(card, "address")), card)).collect();
     let mut authored = 0usize;
     let mut semantic = 0usize;
+    let mut known = !f.graph.is_empty();
     for card in f.graph.iter().filter(|card| field(card, "workspace") == "human") {
+        known &= card["links"].is_array() && card["kinds"].is_object();
         let Some(kinds) = card["kinds"].as_object() else { continue };
         for target in ps_items(&card["links"]).iter().map(s) {
             let Some(found) = graph_by.get(&ps::key(&target)) else { continue };
@@ -1171,24 +1288,24 @@ fn p14(f: &Facts) -> Value {
             }
         }
     }
-    let interval = f.baseline.and_then(|baseline| {
+    let interval = f.baseline.filter(|baseline| known && verified_baseline(f, baseline)).and_then(|baseline| {
         let before = &baseline.sources.as_ref()?["human"];
-        if !before.is_object() {
-            return None;
-        }
+        let before_cards = i64::try_from(before["cards"].as_u64()?).ok()?;
+        let before_links = i64::try_from(before["to_agent_links"].as_u64()?).ok()?;
         Some(json!({
             "baseline_revision": baseline.report["archive_revision"],
             "human_cards_before": before["cards"],
             "to_agent_links_before": before["to_agent_links"],
-            "human_cards_net_change": human_cards as i64 - before["cards"].as_i64().unwrap_or(0),
-            "to_agent_links_net_change": authored as i64 - before["to_agent_links"].as_i64().unwrap_or(0),
+            "human_cards_net_change": human_cards as i64 - before_cards,
+            "to_agent_links_net_change": authored as i64 - before_links,
             "note": "a net change between two reads, not a count of authored events: a removed Card or Link offsets an added one"
         }))
     });
     json!({
-        "known": true,
+        "known": known,
+        "reason": if known { "" } else { "the graph is empty or its human Link projection is incomplete" },
         "measure": "human Cards and human-to-agent authored Links, with the comparison interval when a baseline reports them",
-        "values": { "value": human_cards, "denominator": f.graph.len() },
+        "values": { "value": human_cards, "denominator": known.then_some(f.graph.len()) },
         "human_cards": human_cards,
         "to_agent_links": { "authored": authored, "semantic": semantic },
         "interval": interval.unwrap_or(Value::Null),
@@ -1210,18 +1327,27 @@ fn comparison(f: &Facts, measures: &Value, new: Option<&HashSet<String>>) -> Val
         });
     };
     let before = &baseline.report;
-    let matched = n(&before["scope"]) == f.scope;
-    let scope_change = if matched {
-        Value::Null
-    } else {
+    let verified = verified_baseline(f, baseline);
+    let same_scope = n(&before["scope"]) == f.scope;
+    let matched = verified && same_scope;
+    let scope_change = if !same_scope {
         json!(format!(
             "the baseline audits `{}` and this report audits `{}`; their denominators differ, so no value is compared as matched",
             n(&before["scope"]),
             f.scope
         ))
+    } else if !verified {
+        json!("the earlier audit's completeness, archive identity, or revision could not be verified")
+    } else {
+        Value::Null
     };
-    let current_row = if matched && scope_kind(f) == "book" { f.book_rows.first().cloned().unwrap_or(Value::Null) } else { f.workspace_row.clone() };
-    let before_row = if matched && scope_kind(f) == "book" { before["books"][0].clone() } else { before["workspace"].clone() };
+    let current_row = if scope_kind(f) == "book" { f.book_rows.first().unwrap_or(&Value::Null) } else { f.workspace_row };
+    let before_row = if n(&before["scope"]) == "agent" { &before["workspace"] } else { &before["books"][0] };
+    let complete_rows = verified
+        && [before_row, current_row].iter().all(|row| row["cards"].as_u64().is_some_and(|count| count > 0));
+    let same_limits = before["limits"] == json!({
+        "MaxSentences": f.p.max_sentences, "MaxChars": f.p.max_chars, "MaxSteps": f.p.max_steps
+    });
     let mut rows = Map::new();
     for (name, path) in [
         ("cards", "cards"),
@@ -1231,7 +1357,15 @@ fn comparison(f: &Facts, measures: &Value, new: Option<&HashSet<String>>) -> Val
         ("style_faults", "style.faults"),
         ("layer_faults", "layer.faults"),
     ] {
-        rows.insert(name.into(), compare_row(lookup(&before_row, path), lookup(&current_row, path), matched));
+        let comparable = complete_rows && match name {
+            "style_faults" | "layer_faults" => same_limits && before["skip_models"] == false && !f.p.skip_models,
+            "orphans" => f.p.orphan_targets.is_empty()
+                && before["baseline"]["evidence"]["scope"]["orphan_targets"] == "scope",
+            "no_source" | "unkinded" => [before_row, current_row].iter()
+                .all(|row| row[name]["of"].as_u64().is_some_and(|of| of > 0)),
+            _ => true,
+        };
+        rows.insert(name.into(), compare_row(lookup(before_row, path), lookup(current_row, path), same_scope, comparable));
     }
     // The S01 measures an earlier report of this version published.
     if let Some(published) = before["baseline"]["measures"].as_object() {
@@ -1241,11 +1375,13 @@ fn comparison(f: &Facts, measures: &Value, new: Option<&HashSet<String>>) -> Val
             if at.is_null() && now.is_null() {
                 continue;
             }
-            rows.insert(name.clone(), compare_row(Some(at), Some(now), matched));
+            let comparable = verified && comparable_measure(measure) && comparable_measure(&measures[name])
+                && !matches!(name.as_str(), "P1" | "P2" | "P3_P5");
+            rows.insert(name.clone(), compare_row(Some(at), Some(now), same_scope, comparable));
         }
     }
     json!({
-        "known": true,
+        "known": verified,
         "baseline": {
             "path": baseline.path,
             "generated": before["generated"],
@@ -1270,6 +1406,19 @@ fn comparison(f: &Facts, measures: &Value, new: Option<&HashSet<String>>) -> Val
     })
 }
 
+fn comparable_measure(measure: &Value) -> bool {
+    let positive = |value: &Value| value.as_i64().is_some_and(|of| of > 0);
+    measure["known"] == true
+        && measure["complete"] != false
+        && measure["incomplete"].as_u64().unwrap_or(0) == 0
+        && measure["terms"]["incomplete_entries"].as_u64().unwrap_or(0) == 0
+        && measure["unsupported"]["value"].as_u64().unwrap_or(0) == 0
+        && measure["idea"]["truncated"] != true
+        && measure["navigation"]["truncated"] != true
+        && positive(&measure["values"]["denominator"])
+        && measure.get("rate").is_none_or(|rate| positive(&rate["of"]))
+}
+
 fn proposal_scope_note() -> Value {
     json!({
         "scope_change": "the accepted proposal's counts keep their original scope (the whole live agent Workspace, 10,887 Cards); this report's counts are its own scope, so the two are shown side by side and never as a delta"
@@ -1277,15 +1426,15 @@ fn proposal_scope_note() -> Value {
 }
 
 /// One compared value: the baseline, the current value, and a delta only when the scopes match.
-fn compare_row(before: Option<Value>, now: Option<Value>, matched: bool) -> Value {
+fn compare_row(before: Option<Value>, now: Option<Value>, same_scope: bool, complete: bool) -> Value {
     let delta = match (&before, &now) {
-        (Some(a), Some(b)) if matched => match (a.as_i64(), b.as_i64()) {
+        (Some(a), Some(b)) if same_scope && complete => match (a.as_i64(), b.as_i64()) {
             (Some(a), Some(b)) => json!(b - a),
             _ => Value::Null,
         },
         _ => Value::Null,
     };
-    let status = if !matched {
+    let status = if !same_scope {
         "scope_mismatch"
     } else if delta.is_null() {
         "not_comparable"
@@ -1779,20 +1928,283 @@ mod tests {
         assert_eq!(median(&[5]), json!(5));
         assert_eq!(median(&[10, 20, 30]), json!(20));
         assert_eq!(median(&[10, 20]), json!(15));
-        assert_eq!(per_100(1, 0), Value::Null);
-        assert_eq!(per_100(1, 4), json!(25));
+        assert_eq!(per_100(1, 0, true), Value::Null);
+        assert_eq!(per_100(1, -1, true), Value::Null);
+        assert_eq!(per_100(1, 4, false), Value::Null);
+        assert_eq!(per_100(1, 4, true), json!(25));
     }
 
     #[test]
     fn a_comparison_delta_exists_only_when_the_scopes_match() {
-        let matched = compare_row(Some(json!(10)), Some(json!(14)), true);
+        let matched = compare_row(Some(json!(10)), Some(json!(14)), true, true);
         assert_eq!(matched["delta"], json!(4));
         assert_eq!(matched["status"], json!("matched"));
-        let mismatched = compare_row(Some(json!(900)), Some(json!(30)), false);
+        let mismatched = compare_row(Some(json!(900)), Some(json!(30)), false, true);
         assert_eq!(mismatched["delta"], Value::Null);
         assert_eq!(mismatched["status"], json!("scope_mismatch"));
         // A non-numeric or absent value is not comparable, never a zero delta.
-        assert_eq!(compare_row(Some(json!("150 of 200")), Some(json!(3)), true)["status"], json!("not_comparable"));
-        assert_eq!(compare_row(None, Some(json!(3)), true)["status"], json!("not_comparable"));
+        assert_eq!(compare_row(Some(json!("150 of 200")), Some(json!(3)), true, true)["status"], json!("not_comparable"));
+        assert_eq!(compare_row(None, Some(json!(3)), true, true)["status"], json!("not_comparable"));
+        let incomplete = compare_row(Some(json!(1)), Some(json!(3)), true, false);
+        assert!(incomplete["delta"].is_null());
+        assert_eq!(incomplete["status"], "not_comparable");
+    }
+
+    #[test]
+    fn comparisons_refuse_partial_and_empty_measure_denominators() {
+        let complete = json!({"known": true, "values": {"value": 1, "denominator": 4}});
+        assert!(comparable_measure(&complete));
+        for (path, value) in [
+            ("known", json!(false)),
+            ("complete", json!(false)),
+            ("incomplete", json!(1)),
+            ("terms", json!({"incomplete_entries": 1})),
+            ("rate", json!({"of": 0})),
+            ("idea", json!({"truncated": true})),
+            ("values", json!({"value": 1, "denominator": 0})),
+        ] {
+            let mut partial = complete.clone();
+            partial[path] = value;
+            assert!(!comparable_measure(&partial), "{partial}");
+        }
+    }
+
+    #[test]
+    fn p4_counts_noop_link_jobs_for_runs_in_scope() {
+        let params = Params {
+            out: String::new(), citation_key: String::new(), orphan_targets: String::new(),
+            max_sentences: 12, max_chars: 400, max_steps: 6, sample: 5, skip_models: false,
+            sample_seed: 1, baseline: String::new(), concept_report: String::new(), decisions: String::new(),
+            run_report: String::new(), task_sheet: String::new(),
+        };
+        let card = json!({"address": "A2020/1", "body": "Claim"});
+        let facts = Facts {
+            p: &params, scope: "agent", books: &["A2020".into()], cards: &[&card], graph: &[], trees: &[],
+            index: &lib_index(&["A2020"]), models: &[], hubs: &[], register: None, book_rows: &[],
+            workspace_row: &Value::Null, revision: 1, identity: &Value::Null, faults: &[],
+            baseline: None, concept: None, run_report: None, sheet: &Value::Null, zt_version: "",
+        };
+        let mut run_report = Input {
+            path: "run-report.json".into(),
+            json: json!({
+                "identity": {"citation_key": "A2020"},
+                "counts": {"per_layer": {"link": {"declared": 3, "done": 2, "noop": 1, "refused": 0, "failed": 0}}},
+                "usage": {"status": "complete", "missing_runs": 0, "totals": {"requests": 120}},
+            }),
+        };
+        let workspace = p4(&Facts { run_report: Some(&run_report), ..facts });
+        assert_eq!(workspace["known"], true);
+        assert_eq!(workspace["run"]["usage"]["totals"]["requests"], 120);
+        let matching_book = p4(&Facts { scope: "A2020", run_report: Some(&run_report), ..facts });
+        assert_eq!(matching_book["run"]["known"], true);
+        let other_book = p4(&Facts { scope: "B2020", run_report: Some(&run_report), ..facts });
+        assert_eq!(other_book["run"]["known"], false);
+        let excluded_book = p4(&Facts { books: &["B2020".into()], run_report: Some(&run_report), ..facts });
+        assert_eq!(excluded_book["run"]["known"], false);
+
+        run_report.json["counts"]["per_layer"]["link"]["refused"] = json!(1);
+        let refused = p4(&Facts { run_report: Some(&run_report), ..facts });
+        assert_eq!(refused["run"]["known"], false);
+    }
+
+    #[test]
+    fn p7_keeps_the_line_count_when_source_evidence_is_missing() {
+        let params = Params {
+            out: String::new(), citation_key: String::new(), orphan_targets: String::new(),
+            max_sentences: 12, max_chars: 400, max_steps: 6, sample: 5, skip_models: false,
+            sample_seed: 1, baseline: String::new(), concept_report: String::new(), decisions: String::new(),
+            run_report: String::new(), task_sheet: String::new(),
+        };
+        let hubs = [json!({
+            "address": "12/1|h", "anchor": "12/1",
+            "lines": [{"address": "13/1"}, {"address": "14/1"}],
+        })];
+        let sets = HashMap::from([
+            (ps::key("12/1"), set(&["book-a"])),
+            (ps::key("13/1"), set(&["book-b"])),
+        ]);
+        let facts = Facts {
+            p: &params, scope: "agent", books: &[], cards: &[], graph: &[], trees: &[],
+            index: &lib_index(&["book-a", "book-b"]), models: &[], hubs: &hubs, register: None,
+            book_rows: &[], workspace_row: &Value::Null, revision: 1, identity: &Value::Null,
+            faults: &[], baseline: None, concept: None, run_report: None, sheet: &Value::Null,
+            zt_version: "",
+        };
+        let report = p7(&facts, &sets);
+        assert_eq!(report["unsupported"]["value"], json!(1));
+        assert_eq!(report["cross_book_lines"]["value"], json!(1));
+        assert_eq!(report["values"]["denominator"], json!(2));
+        assert_eq!(report["cross_book_lines"]["denominator"], json!(2));
+        assert_eq!(report["known"], json!(false));
+        assert_eq!(report["cross_book_lines"]["per_100"], Value::Null);
+    }
+
+    #[test]
+    fn p1_reports_zero_for_a_verified_empty_topic_idea_population() {
+        let params = Params {
+            out: String::new(), citation_key: "A2020".into(), orphan_targets: String::new(),
+            max_sentences: 12, max_chars: 400, max_steps: 6, sample: 5, skip_models: false,
+            sample_seed: 1, baseline: String::new(), concept_report: String::new(), decisions: String::new(),
+            run_report: String::new(), task_sheet: String::new(),
+        };
+        let identity = json!({"id": "archive"});
+        let addresses_sha256 = crate::canon::sha256_hex(b"A2020\n");
+        let baseline = Baseline {
+            path: "audit.json".into(),
+            report: json!({
+                "complete": true, "archive_revision": 1, "workspace": {"cards": 1},
+                "sidecars": {"addresses_sha256": addresses_sha256},
+                "baseline": {"evidence": {"archive": identity}},
+            }),
+            addresses: Some(HashSet::from(["A2020".to_string()])),
+            addresses_sha256: Some(addresses_sha256),
+            sources: None,
+        };
+        let trees = [json!({"tree": "A2020", "kind": "literature", "workspace": "agent"})];
+        let graph = [
+            json!({"address": "A2020", "tree": "A2020", "kind": "literature", "workspace": "agent"}),
+            json!({"address": "A2020/1|a", "tree": "A2020", "kind": "regular", "type": "idea", "workspace": "agent", "kinds": {}}),
+        ];
+        let index = book_of::book_index(&trees, &graph);
+        let facts = Facts {
+            p: &params, scope: "A2020", books: &["A2020".into()], cards: &[&graph[0], &graph[1]],
+            graph: &graph, trees: &trees, index: &index, models: &[], hubs: &[], register: None,
+            book_rows: &[], workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
+            baseline: Some(&baseline), concept: None, run_report: None, sheet: &Value::Null,
+            zt_version: "",
+        };
+        let new = new_cards(&facts).expect("verified baseline addresses");
+        assert_eq!(new, HashSet::from(["A2020/1|a".to_string()]));
+        let report = p1(&facts, &HashMap::new(), Some(&new));
+        assert_eq!(report["known"], true);
+        assert_eq!(report["values"]["denominator"], 0);
+        assert_eq!(report["rate"]["of"], 0);
+        assert_eq!(report["rate"]["per_100"], Value::Null);
+        assert!(!comparable_measure(&report));
+    }
+
+    #[test]
+    fn p2_counts_a_partial_book_review_in_the_workspace() {
+        let params = Params {
+            out: String::new(), citation_key: String::new(), orphan_targets: String::new(),
+            max_sentences: 12, max_chars: 400, max_steps: 6, sample: 5, skip_models: false,
+            sample_seed: 1, baseline: String::new(), concept_report: String::new(), decisions: String::new(),
+            run_report: String::new(), task_sheet: String::new(),
+        };
+        let identity = json!({"id": "archive"});
+        let baseline = Baseline {
+            path: "audit.json".into(), report: json!({"archive_revision": 1}),
+            addresses: None, addresses_sha256: None, sources: None,
+        };
+        let concept = Concept {
+            review: Input {
+                path: "concept-review.json".into(),
+                json: json!({
+                    "report_id": "review", "book": {"citation_key": "A2020"},
+                    "archive": {"id": "archive", "revision": 1},
+                    "status": "partial", "completeness": {"complete": false},
+                    "coverage": {"restatement_candidates": 2},
+                    "findings": [
+                        {"id": "c001", "kind": "restatement", "verdict": "same", "unjudged": false},
+                        {"id": "c002", "kind": "restatement", "verdict": "uncertain", "unjudged": true},
+                    ],
+                }),
+            },
+            decisions: Some(Input {
+                path: "decision.json".into(),
+                json: json!({
+                    "report_id": "review", "decision_id": "decision",
+                    "decisions": [{"finding": "c001", "kind": "restatement", "action": "keep_one"}],
+                }),
+            }),
+        };
+        let facts = Facts {
+            p: &params, scope: "agent", books: &["A2020".into()], cards: &[], graph: &[], trees: &[],
+            index: &lib_index(&["A2020"]), models: &[], hubs: &[], register: None, book_rows: &[],
+            workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
+            baseline: Some(&baseline), concept: Some(&concept), run_report: None, sheet: &Value::Null,
+            zt_version: "",
+        };
+        let new = HashSet::from(["12/2".to_string(), "12/3".to_string()]);
+        let report = p2(&facts, Some(&new));
+        assert_eq!(report["known"], true);
+        assert_eq!(report["values"]["status"], "partial");
+        assert_eq!(report["values"]["denominator"], 2);
+        assert_eq!(report["values"]["candidates"], 2);
+        assert_eq!(report["values"]["judged"], 1);
+        assert_eq!(report["values"]["judged_same"], 1);
+        assert_eq!(report["values"]["resolved"], 1);
+        assert_eq!(report["values"]["pending"], 1);
+        assert_eq!(p2(&Facts { scope: "B2020", ..facts }, Some(&new))["known"], false);
+    }
+
+    #[test]
+    fn register_and_new_card_denominators_require_complete_inputs() {
+        let addresses_sha256 = crate::canon::sha256_hex(b"12/1\n");
+        let identity = json!({"id": "archive"});
+        let mut baseline = Baseline {
+            path: "audit.json".into(),
+            report: json!({
+                "complete": true, "scope": "agent", "archive_revision": 1,
+                "workspace": {"cards": 1},
+                "sidecars": {"addresses_sha256": addresses_sha256},
+                "baseline": {"evidence": {"archive": identity}},
+            }),
+            addresses: Some(HashSet::from(["12/1".to_string()])),
+            addresses_sha256: Some(addresses_sha256.clone()),
+            sources: None,
+        };
+        let graph = [json!({"address": "12/2", "workspace": "agent", "kinds": {}, "links": []})];
+        let cards = [&graph[0]];
+        let index = book_of::book_index(&[], &graph);
+        let params = Params {
+            out: String::new(), citation_key: String::new(), orphan_targets: String::new(),
+            max_sentences: 12, max_chars: 400, max_steps: 6, sample: 5, skip_models: false,
+            sample_seed: 1, baseline: String::new(), concept_report: String::new(), decisions: String::new(),
+            run_report: String::new(), task_sheet: String::new(),
+        };
+        let facts = Facts {
+            p: &params, scope: "agent", books: &[], cards: &cards, graph: &graph, trees: &[],
+            index: &index, models: &[], hubs: &[], register: None, book_rows: &[],
+            workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
+            baseline: None, concept: None, run_report: None, sheet: &Value::Null, zt_version: "",
+        };
+        let mut register = json!({
+            "register": "12/3", "entry_total": 1, "entry_next_offset": null, "complete": true,
+            "entries": [{"complete": true, "targets": [{"exists": true, "address": "12/2"}]}],
+            "parts": [], "faults": [],
+        });
+        let full = p8(&Facts { register: Some(&register), ..facts });
+        assert_eq!(full["known"], true);
+        assert_eq!(full["values"]["denominator"], 1);
+
+        register["complete"] = json!(false);
+        register["faults"] = json!(["unresolved register row"]);
+        let unresolved = p8(&Facts { register: Some(&register), ..facts });
+        assert_eq!(unresolved["known"], true);
+        assert_eq!(unresolved["values"]["denominator"], 1);
+        assert_eq!(unresolved["terms"]["accepted"], 1);
+        assert_eq!(unresolved["terms"]["unresolved_rows"], 1);
+        assert_eq!(unresolved["hub_unreached"]["known"], true);
+        assert_eq!(unresolved["complete"], false);
+
+        register["entry_total"] = json!(2);
+        assert!(p8(&Facts { register: Some(&register), ..facts })["values"]["denominator"].is_null());
+        register["entry_total"] = json!(1);
+        register["entries"][0]["complete"] = json!(false);
+        let partial = p8(&Facts { register: Some(&register), ..facts });
+        assert_eq!(partial["known"], false);
+        assert_eq!(partial["terms"]["incomplete_entries"], 1);
+        assert!(partial["values"]["denominator"].is_null());
+
+        assert_eq!(new_cards(&Facts { baseline: Some(&baseline), ..facts }).unwrap(), HashSet::from(["12/2".to_string()]));
+        baseline.addresses_sha256 = Some(crate::canon::sha256_hex(b"12/9\n"));
+        assert!(new_cards(&Facts { baseline: Some(&baseline), ..facts }).is_none());
+        baseline.addresses_sha256 = Some(addresses_sha256);
+        baseline.report["workspace"]["cards"] = json!(2);
+        assert!(new_cards(&Facts { baseline: Some(&baseline), ..facts }).is_none());
+        baseline.report["workspace"]["cards"] = json!(1);
+        baseline.report["complete"] = json!(false);
+        assert!(new_cards(&Facts { baseline: Some(&baseline), ..facts }).is_none());
     }
 }

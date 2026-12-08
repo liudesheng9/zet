@@ -8,13 +8,58 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use super::ViewLine;
-use super::command::{CardSummary, CommandResult, Execution, Interaction, Listing, Pointer, SessionState};
+use super::command::{
+    CardSummary, CommandResult, Execution, Interaction, Listing, Pointer, SessionState,
+    cancel_if_visit_changed, recover_missing_pointer,
+};
 use crate::coord::{self, CoordinateRow, EdgeKind, TreeRole};
 
-/// Run one owner write through the shared operations: a plan asks for its confirmation word first.
-fn write(root: &Path, interaction: &mut dyn Interaction, tool: &str, args: Value) -> Result<Value> {
-    let mut args = args;
-    let mut first = crate::connection::run(root, crate::Access::Owner, tool, &args)?;
+#[derive(Debug)]
+struct CanceledWrite(Execution);
+
+impl std::fmt::Display for CanceledWrite {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Execution::Continue(CommandResult::NavigationNotice(notice)) => formatter.write_str(notice),
+            _ => formatter.write_str("station command canceled"),
+        }
+    }
+}
+
+impl std::error::Error for CanceledWrite {}
+
+/// The shared writer compares the revision inside its immediate transaction, before applying
+/// the operation. Bind it to the same read snapshot as the Visit, station, and edge checks.
+fn write(
+    root: &Path,
+    state: &mut SessionState,
+    here: Option<&CoordinateRow>,
+    interaction: &mut dyn Interaction,
+    tool: &str,
+    mut args: Value,
+) -> Result<Value> {
+    let revision = {
+        let conn = crate::open_existing_db(root)?;
+        let snapshot = conn.unchecked_transaction()?;
+        if let Some(canceled) = cancel_if_visit_changed(&snapshot, state)? {
+            return Err(CanceledWrite(canceled).into());
+        }
+        if let Some(here) = here {
+            let current = coord::coordinate(&snapshot, &here.coord_id)?;
+            if !current.is_some_and(|row| row.card_id == here.card_id && row.tree_id == here.tree_id) {
+                return Err(CanceledWrite(Execution::Continue(CommandResult::NavigationNotice(
+                    "the station changed; command canceled".to_string(),
+                ))).into());
+            }
+            if let Some(id) = args["connection_id"].as_str() {
+                ensure_incident_connection(&snapshot, here, id)?;
+            }
+        }
+        crate::link_index::revision(&snapshot)?
+    };
+    args["expected_revision"] = json!(revision);
+    let run = |args: &Value| crate::connection::run(root, crate::Access::Owner, tool, args);
+    let mut first = run(&args)?;
     if first.get("applied").and_then(Value::as_bool) != Some(false) {
         return Ok(first);
     }
@@ -38,7 +83,7 @@ fn write(root: &Path, interaction: &mut dyn Interaction, tool: &str, args: Value
         let reviewed = first["expected_revision"].clone();
         let mut preview = args.clone();
         preview["preview"] = json!(true);
-        first = crate::connection::run(root, crate::Access::Owner, tool, &preview)?;
+        first = run(&preview)?;
         if first.get("confirm").and_then(Value::as_str).is_none() || first["expected_revision"] != reviewed {
             bail!("the plan changed during the gloss review; nothing was written, run the command again");
         }
@@ -56,7 +101,7 @@ fn write(root: &Path, interaction: &mut dyn Interaction, tool: &str, args: Value
     confirmed["confirm"] = json!(word);
     confirmed["plan_hash"] = first["plan_hash"].clone();
     confirmed["expected_revision"] = first["expected_revision"].clone();
-    crate::connection::run(root, crate::Access::Owner, tool, &confirmed)
+    run(&confirmed)
 }
 
 fn tree_of(conn: &Connection, row: &CoordinateRow) -> Result<coord::TreeShape> {
@@ -64,8 +109,42 @@ fn tree_of(conn: &Connection, row: &CoordinateRow) -> Result<coord::TreeShape> {
     coord::load_tree_shape(conn, &tree)
 }
 
+fn ensure_incident_connection(
+    conn: &Connection,
+    here: &CoordinateRow,
+    connection: &str,
+) -> Result<()> {
+    let edge = crate::connection::edge_by_id(conn, connection)?
+        .with_context(|| format!("connection `{connection}` does not exist"))?;
+    if edge.tree_id != here.tree_id || (edge.from != here.coord_id && edge.to != here.coord_id) {
+        bail!("connection `{connection}` is not incident to this station");
+    }
+    Ok(())
+}
+
 /// Run coordinate commands. At a Card, coordinate writes start from its Filing Coordinate.
 pub(super) fn execute(
+    root: &Path,
+    state: &mut SessionState,
+    parts: &[&str],
+    line: &str,
+    interaction: &mut dyn Interaction,
+) -> Result<Option<Execution>> {
+    match execute_station(root, state, parts, line, interaction) {
+        Err(error) => match error.downcast::<CanceledWrite>() {
+            Ok(canceled) => Ok(Some(canceled.0)),
+            Err(error) => match recover_missing_pointer(root, state)? {
+                Some(notice) => Ok(Some(Execution::Continue(CommandResult::NavigationNotice(
+                    format!("{notice}; command canceled"),
+                )))),
+                None => Err(error),
+            },
+        },
+        result => result,
+    }
+}
+
+fn execute_station(
     root: &Path,
     state: &mut SessionState,
     parts: &[&str],
@@ -87,7 +166,7 @@ pub(super) fn execute(
             return Ok(Some(places(root, json!({"at": address}))?));
         }
         (Pointer::Card(address), ["promote", to]) => {
-            let promoted = write(root, interaction, "promote_card", json!({"at": address, "to": to}))?;
+            let promoted = write(root, state, None, interaction, "promote_card", json!({"at": address, "to": to}))?;
             let address = promoted["address"].as_str().context("promotion returned no filing address")?;
             state.set_pointer(Pointer::Card(address.to_string()));
             return changed();
@@ -95,7 +174,7 @@ pub(super) fn execute(
         (Pointer::Card(_), ["add-coord" | "detach-coord", ..]) | (Pointer::Station(_), _) => {}
         _ => return Ok(None),
     }
-    let conn = crate::open_db(root)?;
+    let conn = crate::open_existing_db(root)?;
     let here = match pointer {
         Pointer::Station(id) => coord::resolve_coord(&conn, &id)?,
         Pointer::Card(address) => {
@@ -167,13 +246,7 @@ pub(super) fn execute(
                 cards,
             }))))
         }
-        ["e"] => {
-            // Editing at a station edits the Card at its home; the Pointer stays on the station.
-            state.set_pointer(Pointer::Card(open_home()?));
-            let result = super::command::execute_edit(root, state, interaction);
-            state.set_pointer(Pointer::Station(id.clone()));
-            result.map(Some)
-        }
+        ["e"] => super::command::execute_edit(root, state, interaction).map(Some),
         [verb @ ("place" | "add-coord"), target, rest @ ..] => {
             let crate::connection::Host(tree) = crate::connection::host_of(&conn, &here)?;
             let (edge, gloss) = match rest {
@@ -189,7 +262,7 @@ pub(super) fn execute(
             } else {
                 "add_coordinate"
             };
-            let placed = write(root, interaction, tool, args)?;
+            let placed = write(root, state, Some(&here), interaction, tool, args)?;
             let new = placed["coord_id"].as_str().context("addition returned no Coordinate ID")?;
             state.set_pointer(Pointer::Station(new.to_string()));
             changed()
@@ -200,7 +273,7 @@ pub(super) fn execute(
                 args["children"] = json!(policy);
             }
             let tool = if *verb == "unplace" { "unplace" } else { "detach_coordinate" };
-            write(root, interaction, tool, args)?;
+            write(root, state, Some(&here), interaction, tool, args)?;
             let parent = here.parent_coord_id.context("detached Coordinate had no parent")?;
             state.set_pointer(Pointer::Station(parent));
             changed()
@@ -213,7 +286,7 @@ pub(super) fn execute(
             if Some(here.host_workspace) != identity.owner_workspace {
                 bail!("refiling stays inside the Card's owner Workspace");
             }
-            write(root, interaction, "refile_card", json!({"card_id": here.card_id, "to_coord_id": id}))?;
+            write(root, state, Some(&here), interaction, "refile_card", json!({"card_id": here.card_id, "to_coord_id": id}))?;
             changed()
         }
         ["connect", other, rest @ ..] => {
@@ -228,7 +301,7 @@ pub(super) fn execute(
             if !rest.is_empty() {
                 args["relation_label"] = json!(rest.join(" "));
             }
-            write(root, interaction, "connect_placements", args)?;
+            write(root, state, Some(&here), interaction, "connect_placements", args)?;
             changed()
         }
         ["edit-conn", connection, fields @ ..] if !fields.is_empty() => {
@@ -249,29 +322,32 @@ pub(super) fn execute(
                 };
                 args[name] = if value == "none" { Value::Null } else { json!(value) };
             }
-            write(root, interaction, "edit_connection", args)?;
+            write(root, state, Some(&here), interaction, "edit_connection", args)?;
             changed()
         }
         ["unconnect", connection] => {
-            write(root, interaction, "delete_connection", json!({"connection_id": connection}))?;
+            write(root, state, Some(&here), interaction, "delete_connection", json!({
+                "connection_id": connection,
+            }))?;
             changed()
         }
         ["edit-gloss", ..] => {
             let text = line.trim_start().strip_prefix("edit-gloss").unwrap_or_default().trim();
             let gloss = if text == "none" || text.is_empty() { Value::Null } else { json!(text) };
-            write(root, interaction, "edit_placement", json!({"coord_id": id, "gloss": gloss}))?;
+            write(root, state, Some(&here), interaction, "edit_placement", json!({"coord_id": id, "gloss": gloss}))?;
             changed()
         }
-        ["move-place", parent] | ["move-place", parent, _] => {
-            let edge = if parts.len() == 3 && parts[2] == "side" { "side" } else { "direct" };
+        ["move-place", parent] | ["move-place", parent, "side"] => {
+            let edge = if parts.len() == 3 { "side" } else { "direct" };
             let crate::connection::Host(tree) = crate::connection::host_of(&conn, &here)?;
             let tool = if tree.role == TreeRole::Connection { "move_placement" } else { "move_coordinate" };
             let args = json!({"coord_id": id, "destination": {"parent_coord_id": parent, "edge": edge}});
-            write(root, interaction, tool, args)?;
+            write(root, state, Some(&here), interaction, tool, args)?;
             changed()
         }
+        ["move-place", ..] => bail!("usage: move-place <parent-coord-id> [side]"),
         ["promote", to] => {
-            write(root, interaction, "promote_card", json!({"card_id": here.card_id, "to": to}))?;
+            write(root, state, Some(&here), interaction, "promote_card", json!({"card_id": here.card_id, "to": to}))?;
             changed()
         }
         ["del", ..] | ["ins", ..] | ["mv", ..] | ["in", ..] | ["out", ..] | ["ord", ..] | ["ty", ..] | ["lv", ..] | ["mf", ..] | ["lt", ..] => bail!(
@@ -428,4 +504,146 @@ pub(super) fn listing(conn: &Connection, id: &str) -> Result<(String, Vec<String
     }
     let role = tree_role_label(shape.tree.role);
     Ok((format!("{role} tree {}: {} stations", shape.tree.root_address(), shape.order.len()), addresses))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ConfirmDelete;
+
+    impl Interaction for ConfirmDelete {
+        fn edit(&mut self, _: &str, _: &str, _: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
+            panic!("station commands should not open the editor")
+        }
+
+        fn choose_literature_edit_part(&mut self) -> Result<crate::EditPart> {
+            panic!("station commands should not request an edit part")
+        }
+
+        fn confirm(&mut self, expected: &str, _: &[String]) -> Result<()> {
+            assert_eq!(expected, "delete");
+            Ok(())
+        }
+    }
+
+    fn run(root: &Path, tool: &str, args: Value) -> Value {
+        crate::connection::run(root, crate::Access::Owner, tool, &args).expect(tool)
+    }
+
+    fn command_at(root: &Path, station: &str, line: &str) -> Result<Execution> {
+        let mut state = SessionState::root();
+        let mut recovery = None;
+        super::super::command::dispatch(
+            root, &mut state, &format!("go {station}"), &mut ConfirmDelete, &mut recovery,
+        )?;
+        super::super::command::dispatch(root, &mut state, line, &mut ConfirmDelete, &mut recovery)
+    }
+
+    #[test]
+    fn station_navigation_requires_an_existing_archive() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let mut state = SessionState::root();
+        state.set_pointer(Pointer::Station("~1/0".to_string()));
+
+        let error = execute_station(root, &mut state, &["n"], "n", &mut ConfirmDelete)
+            .expect_err("missing database");
+        assert!(error.to_string().contains("failed to open"), "{error:#}");
+        assert!(!crate::db_path(root).exists());
+    }
+
+    #[test]
+    fn move_place_rejects_an_unknown_edge_token() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        crate::initialize_database(root).expect("initialize database");
+        run(root, "create_connection_tree", json!({"title": "Map"}));
+        let error = command_at(root, "~1/0", "move-place parent direct").expect_err("invalid edge");
+        assert_eq!(error.to_string(), "usage: move-place <parent-coord-id> [side]");
+    }
+
+    #[test]
+    fn connection_edits_and_deletes_require_an_endpoint_in_the_current_tree() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        crate::initialize_database(root).expect("initialize database");
+        crate::ops::create_topic(root, crate::Access::Owner, crate::Workspace::Human, "# Source\n")
+            .expect("create Topic");
+        run(root, "create_connection_tree", json!({"title": "Map"}));
+        run(root, "create_connection_tree", json!({"title": "Other map"}));
+        for parent in ["~1/0", "~1/1"] {
+            run(root, "add_coordinate", json!({
+                "tree": "~1", "parent_coord_id": parent, "target_at": "0/0", "edge": "direct",
+            }));
+        }
+        let edge = run(root, "connect_placements", json!({
+            "tree": "~1", "from_coord_id": "~1/1", "to_coord_id": "~1/2", "relation_label": "original",
+        }));
+        let id = edge["connection_id"].as_str().expect("connection ID");
+        let edit = format!("edit-conn {id} label=updated");
+        let delete = format!("unconnect {id}");
+        for station in ["~1/0", "~2/0"] {
+            for command in [&edit, &delete] {
+                let error = command_at(root, station, command).expect_err("non-incident command");
+                assert!(error.to_string().contains("is not incident to this station"), "{error:#}");
+            }
+        }
+        let conn = crate::open_db(root).expect("open database");
+        let label = || {
+            crate::connection::edge_by_id(&conn, id)
+                .expect("read edge").expect("edge exists").label
+        };
+        assert_eq!(label().as_deref(), Some("original"));
+        command_at(root, "~1/1", &edit).expect("edit at first endpoint");
+        assert_eq!(label().as_deref(), Some("updated"));
+        command_at(root, "~1/2", &delete).expect("delete at other endpoint");
+        assert!(crate::connection::edge_by_id(&conn, id).expect("read edge").is_none());
+    }
+
+    #[test]
+    fn gloss_write_cancels_when_the_station_moves_after_dispatch_reads_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::initialize_database(root).unwrap();
+        crate::ops::create_topic(root, crate::Access::Owner, crate::Workspace::Human, "# Source\n")
+            .unwrap();
+        run(root, "create_connection_tree", json!({"title": "First map"}));
+        run(root, "create_connection_tree", json!({"title": "Second map"}));
+        let added = run(root, "add_coordinate", json!({
+            "tree": "~1", "parent_coord_id": "~1/0", "target_at": "0/0", "edge": "direct",
+        }));
+        let id = added["coord_id"].as_str().unwrap();
+        let mut state = SessionState::root();
+        let mut recovery = None;
+        super::super::command::dispatch(root, &mut state, "go ~1/1", &mut ConfirmDelete, &mut recovery)
+            .unwrap();
+        assert_eq!(recover_missing_pointer(root, &mut state).unwrap(), None);
+        let conn = crate::open_db(root).unwrap();
+        let revision = crate::link_index::revision(&conn).unwrap();
+
+        let mut args = json!({
+            "coord_id": id,
+            "destination": {"tree": "~2", "parent_coord_id": "~2/0", "edge": "direct"},
+        });
+        let plan = run(root, "move_coordinate", args.clone());
+        for field in ["confirm", "expected_revision", "plan_hash"] {
+            args[field] = plan[field].clone();
+        }
+        assert_eq!(run(root, "move_coordinate", args)["applied"], true);
+        let stale_write = crate::connection::run(root, crate::Access::Owner, "edit_placement", &json!({
+            "coord_id": id, "gloss": "stale draft", "expected_revision": revision,
+        }));
+        assert!(stale_write.expect_err("the transaction must reject the old revision")
+            .to_string().contains("stale plan"));
+
+        let line = "edit-gloss stale draft";
+        let result = execute(root, &mut state, &["edit-gloss", "stale", "draft"], line, &mut ConfirmDelete)
+            .unwrap();
+        assert!(matches!(result, Some(Execution::Continue(CommandResult::NavigationNotice(notice)))
+            if notice.contains("station moved") && notice.contains("command canceled")));
+        let row = coord::resolve_coord(&conn, id).unwrap();
+        assert_eq!(coord::coordinate_path(&conn, &row).unwrap(), "~2/1");
+        assert_eq!(row.gloss, None);
+    }
 }

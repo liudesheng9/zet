@@ -427,7 +427,7 @@ fn the_reader_lays_out_long_lists_only_on_request() {
     let reader = &reader[..reader.find("\n  }\n").unwrap()];
     assert!(reader.contains("if (card.body.trim()) md.append(bodyNodes(card.html));"), "{reader}");
     assert!(!reader.contains("md.innerHTML = card.html"));
-    assert!(reader.contains("chipRow(card.outbound, (link) => chip(link))"));
+    assert!(reader.contains("chipRow(card.outbound, (link) => (link.form ?? link.kind) === 'term' ? termUseChip(link) : chip(link))"));
     let body = &APP_JS[APP_JS.find("  function bodyNodes(html) {").unwrap()..];
     let body = &body[..body.find("\n  }\n").unwrap()];
     for part in [
@@ -547,11 +547,12 @@ fn the_page_refetches_only_the_trees_whose_fingerprint_moved() {
 /// its fingerprint moved.
 #[test]
 fn refresh_splices_changed_trees_into_the_page() {
-    let refresh = &APP_JS[APP_JS.find("  async function refresh() {").unwrap()..];
+    let refresh = &APP_JS[APP_JS.find("  function refresh(").unwrap()..];
     let refresh = &refresh[..refresh.find("\n  }\n").unwrap()];
     for part in [
         "const change = ZtLayout.changedTrees(state.prints, prints);",
-        "if (change.graph) setNodes((await api('graph')).nodes, overview.trees);",
+        "change.graph ? api('graph') : null",
+        "if (graph) setNodes(graph.nodes, overview.trees);",
         "api('tree?id=' + enc(id))",
         "spliceTrees(change.drop, fetched, overview.trees);",
         "state.prints = prints;",

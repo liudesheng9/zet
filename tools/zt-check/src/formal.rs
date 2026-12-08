@@ -235,26 +235,65 @@ pub fn family_tags_of(model_body: &str) -> Vec<String> {
 /// Parses only links attached to the `沿用` clause (ignoring earlier `参见 [[...]]` clauses on the same line).
 pub fn borrowed_notation_targets(body: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in body.lines() {
-        for clause in line.split(['。', '；', ';']) {
-            let Some(pos) = clause.find("沿用") else {
-                continue;
-            };
-            let tail = &clause[pos..];
-            if !tail.contains("符号") {
-                continue;
-            }
-            for occ in link_occurrences(tail) {
-                if occ.form == LinkForm::Ordinary {
-                    let target = occ.target.to_string();
-                    if !out.contains(&target) {
-                        out.push(target);
-                    }
-                }
-            }
+    let separators = ['\n', '。', '；', ';'];
+    for link in link_occurrences(body) {
+        if link.form != LinkForm::Ordinary || body[link.macro_range.clone()].contains(separators) {
+            continue;
+        }
+        let clause_start = body[..link.macro_range.start]
+            .rsplit(separators)
+            .next()
+            .unwrap_or_default();
+        let Some((_, binding)) = clause_start.split_once("沿用") else {
+            continue;
+        };
+        let clause_end = body[link.macro_range.start..]
+            .split(separators)
+            .next()
+            .unwrap_or_default();
+        if (binding.contains("符号") || clause_end.contains("符号"))
+            && !out.iter().any(|target| target == link.target)
+        {
+            out.push(link.target.to_string());
         }
     }
     out
+}
+
+/// The first ordinary Link of each authored 引入 item, in declaration order.
+pub fn direct_notation_import_targets(body: &str) -> Vec<&str> {
+    let mut fences = crate::text::fenced_code_ranges(body).into_iter().peekable();
+    let mut offset = 0;
+    let mut inside = false;
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::new();
+    for line in body.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        while fences.peek().is_some_and(|range| range.end <= start) {
+            fences.next();
+        }
+        if fences.peek().is_some_and(|range| range.contains(&start)) {
+            continue;
+        }
+        let line = line.trim();
+        let heading = line.strip_prefix("**").and_then(|rest| rest.split_once("**"))
+            .or_else(|| line.starts_with('#').then(|| (line.trim_start_matches('#').trim(), "")));
+        let item = if let Some((label, rest)) = heading {
+            inside = label.trim().trim_end_matches(['：', ':']).trim() == "引入";
+            rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '：' | ':'))
+        } else {
+            line
+        };
+        if inside
+            && let Ok(links) = crate::text::parse_links(item)
+            && let Some(link) = links.into_iter().find(|link| link.form == LinkForm::Ordinary)
+            && seen.insert(link.target)
+        {
+            targets.push(link.target);
+        }
+    }
+    targets
 }
 
 /// The symbols defined in a `符号表与读法` (or legacy `符号表`) Card, ignoring table headers and
@@ -556,8 +595,10 @@ fn criterion_rules(address: &str, body: &str, faults: &mut Faults) {
 
 /// Split a Markdown table row into trimmed cells without splitting on `|` inside `[[...]]` Links
 /// or escaped Markdown `\|`.
-fn split_table_cells(line: &str) -> Vec<&str> {
-    let inner = line.trim().trim_matches('|');
+pub fn split_table_cells(line: &str) -> Vec<&str> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let inner = line.strip_suffix('|').unwrap_or(line);
     let bytes = inner.as_bytes();
     let mut cells = Vec::new();
     let mut start = 0usize;
@@ -996,6 +1037,15 @@ mod tests {
     use super::*;
     use crate::core::{Check, Limits};
     use serde_json::{Value, json};
+
+    #[test]
+    fn table_split_keeps_empty_edge_cells_and_protected_pipes() {
+        assert_eq!(split_table_cells("||B|C|"), ["", "B", "C"]);
+        assert_eq!(
+            split_table_cells(r" | [[K/1|a]] | a\|b || "),
+            ["[[K/1|a]]", r"a\|b", ""]
+        );
+    }
 
     fn formal_part(facet: &str, body: &str) -> Value {
         json!({

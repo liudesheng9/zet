@@ -12,6 +12,8 @@
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+use super::{RelationKind, read_links};
+
 // The role vocabulary and the symbol reading live in zt-check, which the evidence check of the
 // digest shares; the build report reads them from there.
 pub(crate) use zt_check::empirical::{EmpiricalRole, allowed_derivation, display_formulas, role_of, symbols, table_names};
@@ -22,6 +24,16 @@ pub(crate) struct PartView<'a> {
     pub(crate) title: &'a dyn Fn(&str) -> String,
     pub(crate) body: &'a dyn Fn(&str) -> String,
     pub(crate) rests_on: &'a dyn Fn(&str) -> Vec<String>,
+}
+
+impl PartView<'_> {
+    /// Read the authored relation used by the specification variant check.
+    fn relaxes(&self, at: &str) -> impl Iterator<Item = String> {
+        read_links(&(self.body)(at), str::to_string)
+            .into_iter()
+            .filter(move |read| read.kind == RelationKind::Relaxes && read.target != at)
+            .map(|read| read.target)
+    }
 }
 
 /// The role faults of an empirical model (proposal §5.5).
@@ -58,7 +70,11 @@ pub(crate) fn faults(
     let has = |at: &str, wanted: &[EmpiricalRole]| {
         (view.rests_on)(at)
             .iter()
-            .any(|target| members.contains(target) && role(target).is_some_and(|r| wanted.contains(&r)))
+            .any(|target| {
+                target != at
+                    && members.contains(target)
+                    && role(target).is_some_and(|r| wanted.contains(&r))
+            })
     };
     let entry = |at: &str, fix: String| json!({ "address": at, "title": (view.title)(at), "fix": fix });
     let mut out = Faults::default();
@@ -108,10 +124,16 @@ pub(crate) fn faults(
                     )));
                 }
             }
-            Some(EmpiricalRole::Spec) if !has(at, &[EmpiricalRole::Spec]) => {
-                out.spec_unbound.push(entry(at, format!(
-                    "`{at}` is a specification variant but rests on no `规格：` part: a variant rests on the specification it changes (`放宽 [[<规格>]]` or `依赖 [[<规格>]]`) and states the one change"
-                )));
+            Some(EmpiricalRole::Spec) => {
+                if !has(at, &[EmpiricalRole::Spec])
+                    && !view.relaxes(at).any(|target| {
+                        members.contains(&target) && role(&target) == Some(EmpiricalRole::Spec)
+                    })
+                {
+                    out.spec_unbound.push(entry(at, format!(
+                        "`{at}` is a specification variant without a link to the `规格：` part it changes: write `放宽 [[<规格>]]` or `依赖 [[<规格>]]` and state the one change"
+                    )));
+                }
             }
             Some(EmpiricalRole::Test) if !has(at, &[EmpiricalRole::Assumption, EmpiricalRole::Parameter]) => {
                 out.test_unbound.push(entry(at, format!(
@@ -229,6 +251,68 @@ pub(crate) fn badge(facet: &str, body: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn variant_faults(variant_body: &str) -> Faults {
+        let main = ["data", "design", "baseline"].map(str::to_string);
+        let in_range = main
+            .iter()
+            .cloned()
+            .chain(["variant", "estimate"].map(str::to_string))
+            .collect();
+        let facet = |at: &str| match at {
+            "data" => Some("数据".into()),
+            "design" => Some("设计".into()),
+            "baseline" | "variant" | "external" => Some("规格：回归".into()),
+            "estimate" => Some("估计：系数".into()),
+            _ => None,
+        };
+        let body = |at: &str| {
+            match at {
+                "baseline" => "放宽 [[data]]。",
+                "variant" => variant_body,
+                "estimate" => "放宽 [[baseline]]。",
+                _ => "",
+            }
+            .to_string()
+        };
+        let rests_on = |at: &str| {
+            read_links(&body(at), str::to_string)
+                .into_iter()
+                .filter(|read| read.kind == RelationKind::RestsOn)
+                .map(|read| read.target)
+                .collect()
+        };
+        let view = PartView { facet: &facet, title: &str::to_string, body: &body, rests_on: &rests_on };
+        faults("head", &main, &in_range, &in_range, &view)
+    }
+
+    #[test]
+    fn an_empirical_variant_can_relax_a_member_specification() {
+        for body in ["放宽 [[baseline]]。", "依赖 [[baseline]]。"] {
+            let report = variant_faults(body);
+            assert!(report.shape.is_empty());
+            assert_eq!(report.spec_unbound.len(), 1, "{body}");
+            assert_eq!(report.spec_unbound[0]["address"], "baseline");
+            assert_eq!(report.estimate_unbound.len(), 1);
+            assert_eq!(report.estimate_unbound[0]["address"], "estimate");
+        }
+    }
+
+    #[test]
+    fn an_empirical_variant_needs_another_specification_in_the_model() {
+        for body in ["放宽 [[data]]。", "放宽 [[external]]。", "放宽 [[variant]]。", "对照 [[baseline]]。"] {
+            let report = variant_faults(body);
+            assert_eq!(report.spec_unbound.len(), 2, "{body}");
+            assert_eq!(report.spec_unbound[1]["address"], "variant");
+        }
+    }
+
+    #[test]
+    fn a_rests_on_self_link_leaves_an_empirical_variant_unbound() {
+        let report = variant_faults("依赖 [[variant]]。");
+        assert_eq!(report.spec_unbound.len(), 2);
+        assert_eq!(report.spec_unbound[1]["address"], "variant");
+    }
 
     // hansen2021demand/5|c|e on the pilot box (docs/mockups/empirical-board.html).
     #[test]

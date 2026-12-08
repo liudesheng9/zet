@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
 pub struct Gui {
     pub port: u16,
@@ -34,13 +35,15 @@ impl Gui {
     }
 
     pub fn get_with(&self, path: &str) -> (u16, Value) {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect to gui");
+        let mut stream = connect_with_timeouts(self.port, path);
         let request = format!(
             "GET {path} HTTP/1.1\r\nConnection: close\r\nHost: 127.0.0.1:{}\r\nX-ZT-Token: {}\r\nContent-Length: 0\r\n\r\n",
             self.port, self.token
         );
-        stream.write_all(request.as_bytes()).expect("send request");
-        read_reply(stream)
+        stream
+            .write_all(request.as_bytes())
+            .unwrap_or_else(|err| panic!("write GUI request for {path}: {err}"));
+        read_reply(stream, path)
     }
 
     pub fn get(&self, path: &str) -> Value {
@@ -51,15 +54,17 @@ impl Gui {
 
     pub fn post_with(&self, path: &str, body: &Value) -> (u16, Value) {
         let payload = serde_json::to_string(body).expect("JSON body");
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect to gui");
+        let mut stream = connect_with_timeouts(self.port, path);
         let request = format!(
             "POST {path} HTTP/1.1\r\nConnection: close\r\nHost: 127.0.0.1:{}\r\nX-ZT-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
             self.port,
             self.token,
             payload.len()
         );
-        stream.write_all(request.as_bytes()).expect("send request");
-        read_reply(stream)
+        stream
+            .write_all(request.as_bytes())
+            .unwrap_or_else(|err| panic!("write GUI request for {path}: {err}"));
+        read_reply(stream, path)
     }
 
     pub fn post(&self, path: &str, body: &Value) -> Value {
@@ -122,9 +127,24 @@ impl Gui {
     }
 }
 
-pub fn read_reply(mut stream: TcpStream) -> (u16, Value) {
+fn connect_with_timeouts(port: u16, path: &str) -> TcpStream {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .unwrap_or_else(|err| panic!("connect to GUI for {path}: {err}"));
+    let timeout = Some(Duration::from_secs(60));
+    stream
+        .set_read_timeout(timeout)
+        .unwrap_or_else(|err| panic!("set GUI read timeout for {path}: {err}"));
+    stream
+        .set_write_timeout(timeout)
+        .unwrap_or_else(|err| panic!("set GUI write timeout for {path}: {err}"));
+    stream
+}
+
+pub fn read_reply(mut stream: TcpStream, path: &str) -> (u16, Value) {
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream
+        .read_to_string(&mut response)
+        .unwrap_or_else(|err| panic!("read GUI response for {path}: {err}"));
     let status = response
         .split_whitespace()
         .nth(1)
@@ -136,13 +156,15 @@ pub fn read_reply(mut stream: TcpStream) -> (u16, Value) {
 }
 
 pub fn page(port: u16, path: &str) -> String {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to gui");
+    let mut stream = connect_with_timeouts(port, path);
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )
-    .expect("request page");
+    .unwrap_or_else(|err| panic!("write GUI request for {path}: {err}"));
     let mut page = String::new();
-    stream.read_to_string(&mut page).expect("read page");
+    stream
+        .read_to_string(&mut page)
+        .unwrap_or_else(|err| panic!("read GUI response for {path}: {err}"));
     page
 }

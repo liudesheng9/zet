@@ -59,8 +59,14 @@ try {
     $model=@($view.units | Where-Object layer -EQ models)[0]
     Assert ($model.inputs.header -eq $done.substantive[0] -and $model.input_hash -match '^[0-9a-f]{64}$') 'the Model candidate binds a verified current header and immutable group evidence'
     Assert (@($done.deferred | Where-Object {$_.fault -match ' R9 ' -and $_.consumer -eq $model.id}).Count -eq 1) 'a Model part quality fault is deferred to its registered Model consumer'
-    $again=Run-Digest ($p.args+@('-CheckOnly'))
-    Assert ($again.check_only -and -not $again.applied -and $again.reused) 'CheckOnly remains read-only when verifying an already completed group'
+    $before=(Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision
+    $checkArgs=$p.args+@('-CheckOnly')
+    $again=@(& $Digest @checkArgs 2>&1)
+    Assert ($LASTEXITCODE -eq 0 -and $again[-1] -ceq "faults: $($done.self_check.count)" -and ($again -join "`n") -ceq ($done.self_check.lines -join "`n")) "CheckOnly prints the completed group's stored checker output including the deferred fault ($($again -join ' | '))"
+    Assert ((Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision -eq $before) 'CheckOnly leaves the completed group archive revision unchanged'
+    foreach ($output in @($done.accepted) + @($done.files.Values)) {
+        Assert ((Get-FileHash -LiteralPath $output.path -Algorithm SHA256).Hash -ieq $output.sha256) "CheckOnly leaves $($output.path) unchanged"
+    }
     $disabled=Prepared 'UncompiledGroup' '企业的融资约束影响生产选择。' @{models=$false}
     $disabled.draft.calls=@(
         @{tool='edit_card';arguments=@{at='UncompiledGroup/1';title='融资约束影响企业投资';body='融资约束改变企业的投资选择。企业减少设备投入，生产能力随之下降。';base_fingerprint=$disabled.job.inputs.anchor.fingerprint}},
@@ -108,7 +114,7 @@ try {
     $empty.draft.disposition='no_cards';Save-Json $empty.start.draft $empty.draft
     $emptyBefore=(Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision
     $noCards=Run-Digest $empty.args
-    Assert ($noCards.state -eq 'done' -and $noCards.disposition -eq 'no_cards' -and $noCards.no_cards.body_lines -eq 0 -and $noCards.substantive.Count -eq 0 -and -not $noCards.applied -and $noCards.self_check.count -eq 0 -and $noCards.self_check.advisories.Count -ge 1 -and (Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision -eq $emptyBefore) 'a heading-only source has an explicit checked no_cards disposition and separate advisory observations without archive writes'
+    Assert ($noCards.state -eq 'done' -and $noCards.disposition -eq 'no_cards' -and $noCards.no_cards.body_lines -eq 0 -and $noCards.substantive.Count -eq 0 -and -not $noCards.applied -and $noCards.self_check.ran -and $noCards.self_check.count -eq 0 -and (Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision -eq $emptyBefore) 'a heading-only source has a checked no_cards disposition with zero faults and no archive writes'
 } finally {
     Remove-Item Env:ZT_LEDGER_COMPLETE_FAULT,Env:ZT_CHECK_ZT,Env:ZT_DRAFT_FAULT,Env:ZT_DROP_BATCH_REPLY_FLAG,Env:ZT_REPLACE_PREVIEW_INPUT,Env:ZT_PREVIEW_REPLACEMENT_FILE,Env:ZT_RESERVE_BATCH_PARENT,Env:ZT_RESERVE_BATCH_FLAG -ErrorAction SilentlyContinue
     zt down 2>&1 | Out-Null

@@ -107,26 +107,39 @@ try {
     Assert ($plan.groups -eq 2 -and $plan.models -eq 1 -and $plan.events -eq 1 -and $null -eq $plan.topics) "skeleton plan: 2 groups, 1 model, 1 event, no Topic ($($plan.groups), $($plan.models), $($plan.events), $($plan.topics))"
     $jobText = Get-Content (Join-Path $sw 'job.md') -Raw -Encoding utf8
     Assert ($jobText.Contains("SELF-CHECK: ``zt-digest skeleton -Step apply -Staging `"$staging`" -Work `"$sw`"``（不要加 -Apply）")) 'skeleton plan: the SELF-CHECK line names zt-digest skeleton, without -Apply'
-    $entry = @($tree.cards | Where-Object { $_.address -eq $aCards[0] })[0].address
-    Save-Json (Join-Path $sw 'out\skeleton.json') @{
+    $entry = "$key/2"
+    $skeletonPath = Join-Path $sw 'out\skeleton.json'
+    $skeleton = @{
         chapters = @(@{ anchor = "$key/1"; says = '所有权决定剩余控制权。' }, @{ anchor = "$key/2"; says = '债务在违约时转移控制权。' })
-        argument = @(@{ anchor = "$key/1"; adds = '本部分定义剩余控制权。'; key_cards = @($entry) }, @{ anchor = "$key/2"; adds = '本部分把控制权用于融资。'; key_cards = @('99/9') })
+        argument = @(@{ anchor = "$key/1"; adds = '本部分定义剩余控制权。'; key_cards = @($model) }, @{ anchor = "$key/2"; adds = '本部分把控制权用于融资。'; key_cards = @() })
         models   = @(@{ address = $model; shows = '所有权配置决定投资激励。'; built_on_by = @() })
         events   = @(@{ address = $event; supports = @($entry) })
-        topics   = @(@{ root = "$a/0"; body = "本主题追问：谁决定契约没写的事。依赖 [[$entry]] 的定义：所有者决定。" })
     }
+    $invalid = $skeleton.Clone()
+    $invalid.argument = @($skeleton.argument[0].Clone(), $skeleton.argument[1])
+    $invalid.argument[0].key_cards = @($aCards[0], '99/9')
+    $invalid.events = @(@{ address = $event; supports = @($aCards[0]) })
+    $invalid.topics = @(@{ root = "$a/0"; body = "本主题追问：谁决定契约没写的事。依赖 [[$entry]] 的定义：所有者决定。" })
+    Save-Json $skeletonPath $invalid
+    $rejected = Last @(pwsh -NoProfile -File (Join-Path $dir 'book-skeleton.ps1') -Step apply -Staging $staging -Work $sw 2>&1)
+    $expectedProblems = @(
+        ('{0}/1: key_card `[[{1}]]` is invalid or unknown' -f $key, $aCards[0]),
+        ('{0}/1: key_card `[[99/9]]` is invalid or unknown' -f $key),
+        ('{0}: support `[[{1}]]` is invalid or unknown' -f $event, $aCards[0]),
+        "topics: a digest writes no Topic body; Topic trees are zt-idea-grow's"
+    )
+    Assert ($rejected.ok -eq $false -and @($rejected.problems).Count -eq $expectedProblems.Count -and -not (Compare-Object $expectedProblems $rejected.problems -CaseSensitive)) 'skeleton check: Topic bodies, Topic addresses and an unknown key Card are refused'
+    Save-Json $skeletonPath $skeleton
     $sk = Last @(pwsh -NoProfile -File (Join-Path $dir 'book-skeleton.ps1') -Step apply -Staging $staging -Work $sw -Decisions (Join-Path $work 'decisions.json') -Apply 2>&1)
-    Assert ($sk.ok -and $sk.written.structure) "skeleton apply: writes the structure Card ($($sk.written.structure))"
+    Assert ($sk.ok -and $sk.written.structure -and $sk.written.literature -eq $key) "skeleton apply: writes the structure Card ($($sk.written.structure)) and Literature index"
     $structure = Get-Card $sk.written.structure
     Assert ($structure.title -eq '剩余控制权的配置决定企业的边界与融资' -and [string]$structure.parent.address -eq "$key/1") 'skeleton apply: the thesis is the title; the Card is a Side successor of the first anchor'
     Assert ($structure.body -match '## 模型' -and $structure.body -match "\[\[$([regex]::Escape($model))\]\]（概念模型）" -and $structure.body -match '## 事件') 'skeleton apply: the structure Card lists the models with their level and the events'
-    Assert ($structure.body -notmatch '99/9') 'skeleton apply: a key Card that does not exist is dropped'
+    Assert ($structure.body.Contains("关键卡片：[[$model]]") -and $structure.body.Contains("[[$event]]：例示 [[$entry]] 的观点。")) 'skeleton apply: the argument and event carry their Literature Card Links'
     $lit = Get-Card $key
     Assert ($lit.body -match "第 1 组（第一章）：所有权决定剩余控制权。 → \[\[$key/1\]\]" -and $lit.body -match '原书文档：\[原书 PDF\]\(scholar:85\)' -and $lit.body -match [regex]::Escape("[[$($sk.written.structure)]]")) 'skeleton apply: the Literature Card holds the index, the structure Link, and its document line'
     $root = Get-Card "$a/0"
-    # A digest writes no Topic body: an answer that still carries `topics` is a problem, and the root stays.
-    Assert ($root.body -notmatch '本主题追问' -and $root.body -match [regex]::Escape("枢纽：[[$hub]]") -and @($sk.problems | Where-Object { $_ -match 'writes no Topic body' }).Count -eq 1) "skeleton apply: the Topic body is untouched and its answer is a problem ($($root.body -replace "
-", ' / '))"
+    Assert ($root.body -notmatch '本主题追问' -and $root.body -match [regex]::Escape("枢纽：[[$hub]]")) 'skeleton apply: the Topic body and its Hub Link stay intact'
     $again = Last @(pwsh -NoProfile -File (Join-Path $dir 'book-skeleton.ps1') -Step apply -Staging $staging -Work $sw -Thesis '第二个论点' -Apply 2>&1)
     Assert ($again.written.structure -eq $sk.written.structure -and (Get-Card $sk.written.structure).title -eq '第二个论点') 'skeleton apply: a second run rewrites the same structure Card'
 

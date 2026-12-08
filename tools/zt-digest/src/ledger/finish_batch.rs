@@ -338,6 +338,7 @@ fn release_named(p: &Prepared, unit: &str, token: i64) -> Result<()> {
         ],
     )?;
     if changed > 0 {
+        super::reopen_dependency_vertex(&tx, unit)?;
         event(
             &tx,
             unit,
@@ -977,17 +978,39 @@ pub fn model_deps_batch_excluding(
     targets: &[(String, i64)],
     blocked_in_batch: &std::collections::HashSet<String>,
 ) -> Result<Value> {
+    let targets: Vec<_> = targets.iter().map(|(unit, token)| (unit.clone(), *token, None)).collect();
+    model_deps_batch_with_work(p, zt, &targets, blocked_in_batch)
+}
+
+pub fn model_deps_batch_with_work(
+    p: &Prepared,
+    zt: &mut Zt,
+    targets: &[(String, i64, Option<&str>)],
+    blocked_in_batch: &std::collections::HashSet<String>,
+) -> Result<Value> {
     let mut results = Vec::with_capacity(targets.len());
-    for (unit, token) in targets {
-        results.push(match super::model_deps_excluding(p, zt, unit, *token, blocked_in_batch) {
+    let mut producers = None;
+    for (unit, token, work_dir) in targets {
+        results.push(match super::model_deps_excluding_in_work(
+            p, zt, unit, *token, *work_dir, blocked_in_batch, &mut producers,
+        ) {
             Ok(v) => json!({
                 "unit": unit,
                 "ok": v["ok"],
                 "waiting": v["waiting"],
                 "state": v["state"],
+                "plan_hash": v["plan_hash"],
                 "in_batch": v["in_batch"].as_array().map(Vec::len),
             }),
-            Err(error) => json!({"unit": unit, "error": short(&format!("{error:#}"), 300)}),
+            Err(error) => {
+                let state = connect(&p.out.join("ledger.sqlite3"), false).and_then(|conn| {
+                    Ok(conn.query_row("SELECT state FROM units WHERE id=?1", [unit], |row| row.get::<_, String>(0))?)
+                }).ok();
+                json!({
+                    "unit": unit, "ok": false, "waiting": null, "state": state,
+                    "plan_hash": null, "in_batch": null, "error": short(&format!("{error:#}"), 300)
+                })
+            }
         });
     }
     Ok(json!({

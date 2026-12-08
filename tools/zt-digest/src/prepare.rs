@@ -53,7 +53,7 @@ use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -108,6 +108,35 @@ fn mandatory(a: &Args, name: &str) -> Result<String> {
         bail!("Cannot bind argument to parameter '{name}' because it is an empty string.");
     }
     Ok(value)
+}
+
+fn validate_bibtex_citation_key(mut bibtex: &str, key: &str) -> Result<()> {
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)@\s*([a-z][a-z0-9_-]*)\s*\{\s*(?:([^\s{},]+)\s*,)?").unwrap()
+    });
+
+    while let Some(entry) = ENTRY.captures(bibtex) {
+        let entry_type = &entry[1];
+        if !["comment", "preamble", "string"]
+            .iter()
+            .any(|kind| entry_type.eq_ignore_ascii_case(kind))
+            && let Some(bib_key) = entry.get(2).map(|m| m.as_str())
+            && bib_key != key
+        {
+            bail!("BibTeX Citation key `{bib_key}` does not match -CitationKey `{key}`");
+        }
+
+        // Skip the body so an entry written inside a comment or field is not read as a key.
+        let body = &bibtex[entry.get(0).unwrap().end()..];
+        let mut depth = 1;
+        let end = body.match_indices(['{', '}']).find(|&(_, brace)| {
+            depth += if brace == "{" { 1 } else { -1 };
+            depth == 0
+        });
+        let Some((end, _)) = end else { break };
+        bibtex = &body[end + 1..];
+    }
+    Ok(())
 }
 
 /// Whether the text holds a Chinese character: a resolved heading with one survives the
@@ -678,6 +707,9 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             a.str("SkipHeadings"),
         ),
     };
+    if resolved.is_none() {
+        validate_bibtex_citation_key(&bibtex, &key)?;
+    }
     let max_chars = a.int_or("MaxChars", 25000)?;
     let max_units = a.int_or("MaxUnits", 3)?;
     let by_chapter = a.has("GroupBy") && a.choice("GroupBy", &["heading", "chapter"])? == "chapter";
@@ -1200,6 +1232,7 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
     if let Some(refusal) = crate::lockcheck::preflight(&mut zt, "prepare-link", "plan", &key)? {
         return crate::lockcheck::stop("prepare-link", &refusal);
     }
+    crate::ledger::drain_pending_if_any(Path::new(&staging))?;
 
     // --- every Literature tree, both Workspaces (docs/literature-only-digest-design.md: the Link
     // pass reads and links Literature trees only; Topic trees are zt-idea-grow's) ---
@@ -1238,15 +1271,41 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
         bail!("incomplete prepare-link input: changing view between titles and Card bodies");
     }
     let mut bodies: BTreeMap<String, Value> = BTreeMap::new();
-    for card in &read.cards {
-        bodies.insert(ps::key(&s(&card["address"])), card.clone());
+    for card in read.cards {
+        bodies.insert(ps::key(&s(&card["address"])), card);
     }
     if bodies.len() != addresses.len() {
         bail!("read {} of {} required Cards", bodies.len(), addresses.len());
     }
-    // The archive-wide facts the gap classifier reads: every authored Link, both registers, and the
-    // Literature trees with their anchors.
-    let links_view = zt.call("list_links", json!({}))?;
+    // --- ownership: the group's own receipts, and its anchor. Nothing is inferred ---
+    let mut owners: Vec<link_gap::Group> = Vec::new();
+    for group in &groups {
+        let n = ps::int(&group["n"])?;
+        let id = s(&group["id"]);
+        let log = join_path(&staging, &format!("owned-{id}.txt"));
+        let mut owned = vec![s(&group["anchor"])];
+        if Path::new(&log).exists() {
+            for line in crate::ledger::read_manifest_text(&log)?.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if !bodies.contains_key(&ps::key(line)) {
+                    bail!("incomplete prepare-link input: the receipt of group {n} names the missing Card `{line}`");
+                }
+                if !owned.iter().any(|at| eq(at, line)) {
+                    owned.push(line.to_string());
+                }
+            }
+        }
+        owners.push(link_gap::Group { n, id, anchor: s(&group["anchor"]), owned });
+    }
+    let all_owned_and_anchors: Vec<String> = owners.iter()
+        .flat_map(|group| group.owned.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let links_view = zt.list_links_for(&all_owned_and_anchors, Some(read.archive_revision))?;
     let mut register_views = Vec::new();
     for workspace in ["agent", "human"] {
         register_views.push(zt.call(
@@ -1259,58 +1318,42 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
     if zt.cards(&[], "text")?.archive_revision != read.archive_revision {
         bail!("incomplete prepare-link input: changing view while the gap scope is read");
     }
-
-    // --- ownership: the group's own receipts, and its anchor. Nothing is inferred ---
-    let mut owners: Vec<link_gap::Group> = Vec::new();
-    for group in &groups {
-        let n = ps::int(&group["n"])?;
-        let id = s(&group["id"]);
-        let log = join_path(&staging, &format!("owned-{id}.txt"));
-        let mut owned = vec![s(&group["anchor"])];
-        if Path::new(&log).exists() {
-            for line in ps::read_lines(&log)? {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if !facts.cards.contains_key(&ps::key(line)) {
-                    bail!("incomplete prepare-link input: the receipt of group {n} names the missing Card `{line}`");
-                }
-                if !owned.iter().any(|at| eq(at, line)) {
-                    owned.push(line.to_string());
-                }
-            }
-        }
-        owners.push(link_gap::Group { n, id, anchor: s(&group["anchor"]), owned });
-    }
     let scopes = link_gap::classify(&facts, &owners)?;
 
     // --- candidate targets: the most similar Cards outside the gap Card's own group ---
     let mut titles: ByAddress<String> = ByAddress::new();
     let mut cards_by_address: ByAddress<Value> = ByAddress::new();
-    let mut documents: Vec<(String, String)> = Vec::new();
-    for tree in &details {
-        for card in ps::ps_items(&tree["cards"]) {
-            let address = s(&card["address"]);
-            let title = s(&card["title"]);
-            titles.set(&address, title.clone());
-            let full = facts.cards.get(&ps::key(&address))
-                .with_context(|| format!("incomplete candidate input: missing `{address}`"))?;
-            let content = if eq(&s(&card["workspace"]), "agent") && !eq(&s(&card["kind"]), "topic") {
-                s(&full["body"])
-            } else {
-                s(&full["excerpt"])
-            };
-            let text = format!("{title} {title} {content}");
-            cards_by_address.set(&address, card);
-            documents.push((address, text));
+    let ownership_key = |at: &str| ps::key(&ps::culture(at));
+    let mut group_owned: HashMap<i64, HashSet<String>> = HashMap::new();
+    let card_model = if scopes.iter().any(|scope| !scope.gaps.is_empty()) {
+        for owner in &owners {
+            group_owned.entry(owner.n).or_default().extend(owner.owned.iter().map(|at| ownership_key(at)));
         }
-    }
-    let card_model = Relatedness::new(&documents, 80);
-    let group_owns = |n: i64, target: &str| -> bool {
-        owners.iter().any(|owner| owner.n == n && owner.owned.iter().any(|at| eq(at, target)))
+        let mut documents = Vec::new();
+        for tree in &details {
+            for card in ps::ps_items(&tree["cards"]) {
+                let address = s(&card["address"]);
+                let title = s(&card["title"]);
+                titles.set(&address, title.clone());
+                let full = facts.cards.get(&ps::key(&address))
+                    .with_context(|| format!("incomplete candidate input: missing `{address}`"))?;
+                let content = if eq(&s(&card["workspace"]), "agent") && !eq(&s(&card["kind"]), "topic") {
+                    s(&full["body"])
+                } else {
+                    s(&full["excerpt"])
+                };
+                let text = format!("{title} {title} {content}");
+                cards_by_address.set(&address, card);
+                documents.push((address, text));
+            }
+        }
+        Some(Relatedness::new(&documents, 80))
+    } else {
+        None
     };
     let candidates_of = |address: &str, n: i64| -> Vec<String> {
+        let Some(card_model) = &card_model else { return Vec::new() };
+        let owned = group_owned.get(&n);
         let mut linked: HashSet<String> = HashSet::new();
         if let Some(full) = facts.cards.get(&ps::key(address)) {
             for target in ps::each(&full["links"]) {
@@ -1318,9 +1361,9 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
             }
         }
         card_model.find(address, 5, |id| {
-            group_owns(n, id)
+            owned.is_some_and(|owned| owned.contains(&ownership_key(id)))
                 || linked.contains(&ps::key(id))
-                || ps::like(id, "*/0")
+                || id.ends_with("/0")
                 || link_gap::is_book_place(id)
         })
     };
@@ -1483,6 +1526,22 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_bibtex_citation_key_must_match() {
+        let directives = r#"@Comment{ignored, @book{also_ignored, title={Example}}}
+@preamble{"Example, preamble"}
+@string{publisher = "Example, publisher"}"#;
+        let bibtex = format!("{directives}\n@ Book {{\n  Book2026 , title={{Example}}}}");
+
+        assert!(validate_bibtex_citation_key(&bibtex, "Book2026").is_ok());
+        assert_eq!(
+            validate_bibtex_citation_key(&bibtex, "Other2026").unwrap_err().to_string(),
+            "BibTeX Citation key `Book2026` does not match -CitationKey `Other2026`"
+        );
+        assert!(validate_bibtex_citation_key(directives, "Book2026").is_ok());
+        assert!(validate_bibtex_citation_key("@book{ , title={Example}}", "Book2026").is_ok());
+    }
 
     fn units_of(text: &str) -> Vec<Unit> {
         let kept = chinese_blocks(text, &CiMap::new());

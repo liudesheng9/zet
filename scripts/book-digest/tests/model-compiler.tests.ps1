@@ -32,7 +32,7 @@ try {
     Write-Calls @(
         @{ tool = 'create_literature'; arguments = @{ bibtex = '@book{Test2020, title={Firms}}' } },
         @{ tool = 'create_successor'; arguments = @{ at = 'Test2020'; title = '第一章：融资' } },
-        @{ tool = 'create_successor'; arguments = @{ at = 'Test2020/1'; kind = 'side'; type = 'model'; level = 'formal'; title = '融资模型：清算价值决定能否融资'; body = "问题：企业能否融到 $K-w$？`n`n来源：第一章，(5.5)–(5.10)。" } },
+        @{ tool = 'create_successor'; arguments = @{ at = 'Test2020/1'; kind = 'side'; type = 'model'; level = 'formal'; title = '融资模型：清算价值决定能否融资'; body = "问题：企业能否融到 `$K-w`$？`n`n来源：第一章，(5.5)–(5.10)。" } },
         # another, finished model whose Derivation part the plan takes in: the batch never splits it
         @{ tool = 'create_successor'; arguments = @{ at = 'Test2020/1'; kind = 'side'; type = 'model'; level = 'formal'; title = '还款模型：还款不超过清算价值'; body = '问题：企业能还多少？' } },
         @{ tool = 'create_successor'; arguments = @{ at = 'Test2020/1|b'; kind = 'side'; type = 'model'; facet = '推导：别的模型的还款上限'; emphasis = 'aside'; title = '推导：还款上限'; body = "**起点**`n- 从 (5.5) 出发。`n`n**步骤**`n1. a`n`n**结果**`n`$`$P\le L`$`$" } }
@@ -127,10 +127,11 @@ try {
     Assert ((Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $ids['D1'] } })).body -notmatch '\*\*直觉\*\*') 'apply: a Derivation skeleton has no 直觉'
     $intuition = "**直觉**`n- 是什么：企业家用清算价值作抵押。`n- 为什么需要：没有它就没有还款上限。`n- 怎样进入模型：推导用它求还款上限。"
     Write-Calls @(
-        @{ tool = 'edit_card'; arguments = @{ at = $ids['S']; body = "企业家与投资者签约。`n`n**起点**`n- 原始设定：基准框架。`n`n**设定**`n企业家有财富 `$w`$，项目成本 `$K`$，清算价值 `$L`$。`n`n$intuition" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $model; body = $head.body.Replace('待写（核心参与者、作用域与求解判据）。', '企业家以项目的清算所得担保贷款。') } },
+        @{ tool = 'edit_card'; arguments = @{ at = $ids['S']; body = "企业家与投资者签约。`n`n**起点**`n- 原始设定：基准框架。`n`n**设定**`n企业家有财富 `$w`$，项目成本 `$K`$，清算价值 `$L`$。合同约定的还款额是 `$P`$。`n`n$intuition" } },
         @{ tool = 'edit_card'; arguments = @{ at = $ids['N']; body = "**怎样读卡片上的记号**`n标量记号按原书约定。`n`n| 符号 | 含义 | 首次出现 |`n| --- | --- | --- |`n| `$L`$ | 清算价值 | [[$($ids['S'])]] |`n| `$P`$ | 还款额 | [[$($ids['S'])]] |`n| `$K`$ | 项目成本 | [[$($ids['S'])]] |`n| `$w`$ | 自有财富 | [[$($ids['S'])]] |`n`n**统一用语**`n`n| 术语 | 不用 |`n| --- | --- |`n| 清算 | 卖资产、变卖资产 |" } },
         @{ tool = 'edit_card'; arguments = @{ at = $ids['A']; body = "投资者只认清算价值。`n`n**起点**`n- 依赖 [[$($ids['S'])]]：用到参与者。`n`n**假设**`n违约时投资者最多收回 `$L`$。`n`n$intuition" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $ids['C1']; body = "**直觉**`n清算价值决定还款上限与融资条件。`n`n**本章结果**`n- 结果 [[$($ids['P'])]]：融资条件。`n`n**承上启下**`n依赖 [[$($ids['A'])]]：基于抵押假设。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $ids['C1']; body = "**直觉**`n投资者从项目清算所得收回贷款，因此还款上限决定企业能否弥补融资缺口。`n`n**本章结果**`n- 参照 [[$($ids['P'])]]：融资条件。`n`n**承上启下**`n依赖 [[$($ids['A'])]]：用到违约时的回收上限。" } },
         @{ tool = 'edit_card'; arguments = @{ at = $ids['P']; body = "清算价值够大时项目可融资。`n`n**陈述**`n- 出处与力度：Proposition 1，力度：sufficient。`n- 条件与作用域：全模型。`n`$`$L\ge K-w`$`$`n`n**为什么**`n还款不能超过清算价值。`n`n**依据**`n- 局部证明：见 [[$($ids['D1'])]] 推至 [[$($ids['D2'])]] 。`n`n来源：[[Test2020]] §1" } },
         @{ tool = 'edit_card'; arguments = @{ at = $ids['E']; body = "代入 `$L=6`$ 检验条件。" } },
         @{ tool = 'edit_card'; arguments = @{ at = $ids['H']; body = "忽略再谈判与多期情形。" } }
@@ -141,7 +142,7 @@ try {
     Assert ($derive.jobs.Count -eq 1) "derive: one job for the chain, got $($derive.jobs.Count)"
     $deriveText = Get-Content -LiteralPath $derive.jobs[0].files[2] -Raw -Encoding utf8
     Assert ($deriveText -match '前提卡的正文') 'derive: the job copies the premises in'
-    Assert ($deriveText -match '起点：上一步 \[\[[^\]]+\]\] 的结果 \$\$P\\le L\$\$') 'derive: a chain member''s block names the result it starts from'
+    Assert ($deriveText -match '起点：上一步 \[\[[^\]]+\]\] 的结果 \$P\\le L\$') 'derive: a chain member''s block names the result it starts from'
     $d1 = $ids['D1']; $d2 = $ids['D2']
     # The skeleton of a Derivation part has five sections; a chain member's 思路 opens with its position.
     $d1skel = (Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $d1 } })).body
@@ -210,7 +211,7 @@ try {
     # (grossman2002integration trial 6: model-finish refused all four models for these faults).
     $state = Get-Content -LiteralPath (Join-Path $work 'state.json') -Raw | ConvertFrom-Json -AsHashtable
     $ids = $state.models[$model].ids
-    # Fill the newly split pieces (and restore D1's cleared 解读 so close tests only our injected faults below).
+    # Fill the newly split pieces. Their explanations are written in the later explain round.
     Write-Calls @(
         @{ tool = 'edit_card'; arguments = @{ at = $ids['A~2']; body = "补充抵押假设。`n`n**起点**`n- 依赖 [[$($ids['A'])]]：承接抵押假设。`n`n**假设**`n清算成本为零。`n`n$intuition" } },
         @{ tool = 'edit_card'; arguments = @{ at = $ids['D1']; body = "**起点**`n- 依赖 [[$($s.build.setting)]]：用到 L。`n- 依赖 [[$shared]]：对照另一种推导。`n`n**步骤**`n1. a`n   说明：这一步取上界。`n2. b`n`n**结果**`n`$`$P=B`$`$" } },
@@ -235,7 +236,7 @@ try {
     $sBefore = (Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $ids['S'] } })).body
     Write-Calls @(
         @{ tool = 'edit_card'; arguments = @{ at = $model; body = "$headBefore`n`n依赖 [[$outside]]：利率固定。" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $ids['S']; body = "$sBefore`n依赖 [[$($ids['C1'])]]：用到第一章。" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $ids['S']; body = $sBefore.Replace('- 原始设定：基准框架。', "依赖 [[$($ids['C1'])]]：用到第一章。") } }
     )
     $close = Last (Run 'close')
     Assert ($close.faults -ge 2 -and @($close.jobs).Count -ge 1 -and @($close.unowned).Count -eq 0) "close: build faults sent back, none unowned ($($close | ConvertTo-Json -Compress -Depth 4))"

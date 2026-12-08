@@ -154,35 +154,25 @@ fn fences(body: &str) -> Vec<(Range<usize>, bool)> {
 }
 
 /// The Card addresses a chart names outside the Link grammar, as byte ranges of `body` in order:
-/// the value of every `data-zt` attribute that is not inside a non-chart code fence, and every
+/// the value of every `data-zt` attribute outside comments and literal code, and every
 /// `[[address]]` inside a chart fence. The GUI opens the named Card on a click on either, so a move
 /// rewrites them as it rewrites Links (2026-11-13). An ordinary `[[…]]` outside a fence is a Link and
 /// belongs to [`LinkBody`].
 pub(crate) fn chart_target_ranges(body: &str) -> Vec<Range<usize>> {
     let fences = fences(body);
     let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(found) = body[from..].find("data-zt") {
-        let at = from + found;
-        from = at + "data-zt".len();
-        if fences.iter().any(|(range, chart)| !chart && range.contains(&at)) {
-            continue;
-        }
-        let rest = body[from..].trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            continue;
-        };
-        let start = body.len() - rest.len() + 1;
-        let Some(length) = body[start..].find([quote, '\n']) else {
-            continue;
-        };
-        if body[start + length..].starts_with(quote) && length > 0 {
-            out.push(start..start + length);
-        }
+    if body.contains("data-zt") {
+        let code = code_ranges(body);
+        out.extend(zt_check::text::chart_attribute_target_ranges(body).filter(|target| {
+            let at = target.start;
+            let in_code = code
+                .get(code.partition_point(|range| range.end <= at))
+                .is_some_and(|range| range.contains(&at));
+            !in_code
+                || fences
+                    .get(fences.partition_point(|(range, _)| range.end <= at))
+                    .is_some_and(|(range, chart)| *chart && range.contains(&at))
+        }));
     }
     for (range, chart) in &fences {
         if !chart {
@@ -634,6 +624,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn moving_a_chart_target_leaves_commented_attributes_untouched() {
+        let body = concat!(
+            "<!-- <g data-zt=\"0/1\"></g> -->\n",
+            "```chart\n",
+            "<!--\n<g data-zt='0/1'></g>\n-->\n",
+            "<g data-title='data-zt=\"0/1\"' data-zt='0/1'></g>\n",
+            "```\n",
+        );
+        let mapping = BTreeMap::from([("0/1".to_string(), "3/4".to_string())]);
+        let rewritten = rewrite_chart_targets(body, &mapping);
+        assert_eq!(rewritten.count, 1);
+        assert_eq!(
+            rewritten.body,
+            body.replacen("data-zt='0/1'></g>\n```", "data-zt='3/4'></g>\n```", 1),
+        );
+        assert_eq!(rewrite_body(body, &mapping).unwrap(), rewritten.body);
     }
 
     /// A chart names Cards outside the Link grammar: a `data-zt` attribute (either quote) and a

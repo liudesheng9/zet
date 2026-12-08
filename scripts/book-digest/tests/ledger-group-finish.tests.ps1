@@ -49,15 +49,18 @@ try {
     $draft.calls=$ordinaryCalls
     Save-Json $started.draft $draft
     $before=(Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision
-    $checked=Run-Digest ($args+@('-CheckOnly'))
-    Assert ($checked.check_only -and -not $checked.applied -and $checked.complete -and $checked.owned.Count -eq 2 -and $checked.substantive.Count -eq 1 -and $checked.self_check.ran) 'CheckOnly validates real proposed Cards and runs the checker'
+    $checkArgs=$args+@('-CheckOnly')
+    $checked=@(& $Digest @checkArgs 2>&1)
+    Assert ($LASTEXITCODE -eq 0 -and $checked[-1] -match '^faults: 0$' -and -not ($checked -match '^\s*\{')) "CheckOnly validates the proposed Cards and prints checker text ($($checked -join ' | '))"
     $open=Run-Digest @('ledger','status','-Out',$out,'-Layer','digest')
     Assert ($open.units[0].state -eq 'claimed' -and -not $open.complete -and (Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision -eq $before -and -not (Test-Path (Join-Path $out 'accepted-g001.json'))) 'CheckOnly creates no Cards, receipts, accepted plan or completion transition'
     $small=$draft.calls
     for ($i=1;$i -lt 65;$i++) {$draft.calls+=@{tool='create_successor';arguments=@{at='FinishBook/1';kind='side';title="融资条件影响第${i}项投入";body=$body}}}
     Save-Json $started.draft $draft
-    $large=Run-Digest ($args+@('-CheckOnly'))
-    Assert ($large.owned.Count -eq 66 -and $large.substantive.Count -eq 65 -and (Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision -eq $before) 'a complete multi-chunk draft is checked together without a larger write transaction'
+    $large=@(& $Digest @checkArgs 2>&1)
+    Assert ($LASTEXITCODE -eq 0 -and $large[-1] -match '^faults: 0$' -and -not ($large -match '^\s*\{')) "CheckOnly validates the complete multi-chunk draft ($($large -join ' | '))"
+    $open=Run-Digest @('ledger','status','-Out',$out,'-Layer','digest')
+    Assert ($open.units[0].state -eq 'claimed' -and (Invoke-Zt @(@{tool='get_cards';arguments=@{addresses=@();view='text'}})).archive_revision -eq $before -and -not (Test-Path (Join-Path $out 'accepted-g001.json'))) 'the multi-chunk preview leaves the archive, accepted plan and claim unchanged'
     $draft.calls=$small
     $draft.token++; Save-Json $started.draft $draft
     Refused ($args+@('-CheckOnly')) 'binding' 'a draft with the wrong token cannot pass by supplying valid calls'

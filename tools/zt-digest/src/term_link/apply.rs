@@ -10,6 +10,7 @@
 //!   answers one typed `plan_stale` line, so the operator reviews a new preview (R0405).
 //! - the frozen options (`-Occurrences`, `-Cards`) must be the ones the invocation names, and the
 //!   scope must still be the same set of Cards with the same roles (R0405).
+//! - recorded Card and Term-head IDs must match the live IDs before any Card can be replanned.
 //! - every Card's authored/body hash must be the plan's. A changed body is explicitly replanned
 //!   into the next plan revision, whose updated `preview.md` and per-Card diff the report carries
 //!   (R0405). A Card already at its planned output was committed by an earlier run: its frozen
@@ -36,7 +37,7 @@
 
 use super::{
     APPLY, APPLY_MD, Params, PLAN, PLAN_SCHEMA, PREVIEW, SYNTAX_VERSION, book_key, build_plan,
-    counts_of, ensure_book_tree, preview_of, tree_addresses,
+    card_id, counts_of, ensure_book_tree, preview_of, tree_addresses,
 };
 use crate::calls;
 use crate::canon;
@@ -136,7 +137,11 @@ pub(crate) struct Ran {
 impl Ran {
     /// The chunks whose edits are committed (freshly or by replay).
     pub(crate) fn settled(&self) -> impl Iterator<Item = &ChunkState> {
-        self.chunks
+        Self::settled_chunks(&self.chunks)
+    }
+
+    fn settled_chunks(chunks: &[ChunkState]) -> impl Iterator<Item = &ChunkState> {
+        chunks
             .iter()
             .filter(|chunk| chunk.state == "committed" || chunk.state == "replayed")
     }
@@ -200,7 +205,7 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
         util::write_atomic(&ps::join(&work, PREVIEW), &preview_of(&applied_plan))?;
     }
     let plan_path = ps::join(&p.work(), PLAN);
-    let chunks = chunks_of(&applied_plan)?;
+    let chunks = chunks_of(&applied_plan, &read.cards)?;
     // A Lock governs every write; the preflight names it before the first chunk. The archive stays
     // authoritative: a Lock that appears later refuses its chunk with the same typed answer.
     if let Some(refusal) = lockcheck::preflight(zt, "term-link", "apply", &key)? {
@@ -234,7 +239,10 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
         );
     }
     let ran = execute(&chunks, |items| send_batch(zt, items))?;
-    let (ran, settled_revision) = verify_outputs(zt, &applied_plan, ran)?;
+    let (ran, settled_revision) = verify_outputs(&applied_plan, ran, |addresses| {
+        let read = zt.cards_optional(addresses, "text")?;
+        Ok((read.cards, read.archive_revision))
+    })?;
     // A stop after at least one attempted chunk may have left committed writes (and an unknown
     // chunk's commit), so the report names the archive's revision after that work rather than
     // pretending the archive did not move.
@@ -364,6 +372,22 @@ pub(crate) fn review(frozen: &Value, fresh: &Value, p: &Params, cards: &[Value])
         reasons.push("the plan freezes another -Cards subset; repeat it, or plan a new preview".to_string());
     }
     compare_scope(frozen, fresh, &mut reasons);
+    let current: BTreeMap<&str, &Value> = cards
+        .iter()
+        .filter_map(|card| Some((card["address"].as_str()?, card)))
+        .collect();
+    let planned_cards = frozen["cards"].as_array().into_iter().flatten();
+    let planned_heads = frozen["heads"].as_array().into_iter().flatten();
+    for (at, id) in planned_cards
+        .clone()
+        .filter_map(|card| Some((card["address"].as_str()?, card_id(card)?)))
+        .chain(planned_heads.filter_map(|head| Some((head["head"].as_str()?, head_id(head)?))))
+    {
+        let observed = current.get(at).and_then(|card| card_id(card));
+        if let Err(err) = expected_card_id(at, Some(id), observed) {
+            reasons.push(err.to_string());
+        }
+    }
     if !reasons.is_empty() {
         return Review::Stale { reasons };
     }
@@ -373,14 +397,10 @@ pub(crate) fn review(frozen: &Value, fresh: &Value, p: &Params, cards: &[Value])
         .flatten()
         .map(|card| (pstr(card, "address"), card))
         .collect();
-    let current: BTreeMap<String, &Value> = cards
-        .iter()
-        .map(|card| (pstr(card, "address"), card))
-        .collect();
     let mut merged: Vec<Value> = Vec::new();
     let mut replanned: Vec<Value> = Vec::new();
     let mut applied_cards: Vec<Value> = Vec::new();
-    for entry in frozen["cards"].as_array().into_iter().flatten() {
+    for entry in planned_cards {
         let at = pstr(entry, "address");
         let Some(fresh_entry) = fresh_cards.get(&at) else {
             // Unreachable after the scope check, but a plan is never edited from a partial match.
@@ -423,7 +443,7 @@ pub(crate) fn review(frozen: &Value, fresh: &Value, p: &Params, cards: &[Value])
             "body_sha256": fresh_entry["body_sha256"],
             "plan_body": entry["body"],
             "current_body": current
-                .get(&at)
+                .get(at.as_str())
                 .map(|card| json!(pstr(card, "body")))
                 .unwrap_or(Value::Null),
             "previous_edits": entry["edits"],
@@ -532,7 +552,7 @@ fn names(items: &[&String]) -> String {
 /// authored bytes each, in natural address order (R0407). The `op_key` of an item is derived from
 /// the plan content and its revision only, so a retry of the same plan replays the accepted
 /// receipts and a new revision is a new operation.
-pub(crate) fn chunks_of(plan: &Value) -> Result<Vec<Chunk>> {
+pub(crate) fn chunks_of(plan: &Value, read: &[Value]) -> Result<Vec<Chunk>> {
     let hash = plan["plan_hash"]
         .as_str()
         .context("the plan carries no content hash")?;
@@ -545,6 +565,17 @@ pub(crate) fn chunks_of(plan: &Value) -> Result<Vec<Chunk>> {
         .as_u64()
         .filter(|revision| *revision > 0)
         .context("the plan carries no positive revision")?;
+    let ids: BTreeMap<&str, &str> = read
+        .iter()
+        .filter_map(|card| Some((card["address"].as_str()?, card_id(card)?)))
+        .collect();
+    let heads: BTreeMap<(&str, &str), &Value> = plan["heads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|head| head["auto_link"] == true)
+        .filter_map(|head| Some(((head["head"].as_str()?, head["term"].as_str()?), head)))
+        .collect();
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut index = 0usize;
     for card in plan["cards"].as_array().into_iter().flatten() {
@@ -567,11 +598,40 @@ pub(crate) fn chunks_of(plan: &Value) -> Result<Vec<Chunk>> {
                 "`{at}` plans {size} authored bytes; one identified call carries at most {CHUNK_BYTES}"
             );
         }
+        let mut arguments = json!({"at": at, "body": new_body, "base_fingerprint": base});
+        if let Some(id) = expected_card_id(&at, card_id(card), ids.get(at.as_str()).copied())? {
+            arguments["card_id"] = json!(id);
+        }
+        let mut automatic_heads = Vec::new();
+        let present: BTreeSet<(&str, &str)> = zt_check::text::link_occurrences(new_body)
+            .into_iter()
+            .filter(|link| link.is_valid_term_macro())
+            .filter_map(|link| Some((link.target, link.label?)))
+            .collect();
+        let mut seen = BTreeSet::new();
+        // The plan records insertions and repairs, plus uses that it kept. A repair can also
+        // produce plain text when the occurrence limit is reached, so verify the output macro.
+        for link in ["edits", "kept"]
+            .into_iter()
+            .flat_map(|field| card[field].as_array().into_iter().flatten())
+        {
+            let (Some(target), Some(term)) = (link["target"].as_str(), link["term"].as_str()) else {
+                continue;
+            };
+            let pair = (target, term);
+            let Some(head) = heads.get(&pair).filter(|_| present.contains(&pair) && seen.insert(pair)) else {
+                continue;
+            };
+            if let Some(id) = expected_card_id(target, head_id(head), ids.get(target).copied())? {
+                automatic_heads.push(json!({"at": target, "card_id": id, "term": term}));
+            }
+        }
+        arguments["auto_term_heads"] = json!(automatic_heads);
         let item = json!({
             "op_key": format!("{run}/{unit}/{revision}/apply/item-{index:06}"),
             "client_ref": index.to_string(),
             "tool": "edit_card",
-            "arguments": {"at": at, "body": new_body, "base_fingerprint": base},
+            "arguments": arguments,
         });
         index += 1;
         match chunks.last_mut() {
@@ -588,6 +648,26 @@ pub(crate) fn chunks_of(plan: &Value) -> Result<Vec<Chunk>> {
         }
     }
     Ok(chunks)
+}
+
+fn head_id(head: &Value) -> Option<&str> {
+    head["head_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| card_id(head))
+}
+
+/// Use the recorded identity when available. Older plans store only addresses and bind their
+/// identities from the same fresh read that revalidated the authored text and the Term mapping.
+fn expected_card_id<'a>(
+    at: &str,
+    recorded: Option<&'a str>,
+    observed: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    if recorded.is_some() && recorded != observed {
+        bail!("`{at}` now names a different Card or lacks the Card ID recorded in the Term-link plan; replan it");
+    }
+    Ok(recorded.or(observed))
 }
 
 /// Recheck the preservation equation and the exact byte edits of one Card before its write
@@ -781,109 +861,129 @@ pub(crate) fn send_batch(zt: &mut Zt, items: &[Value]) -> Result<Reply> {
 
 // --- output verification -------------------------------------------------------------------------
 
-/// Read every committed output once and compare it with the plan's planned fingerprint. A Card
-/// that changed again is a divergence, never a silent success. Answers the read revision when a
-/// readback happened.
-pub(crate) fn verify_outputs(
-    zt: &mut Zt,
+/// Verify the receipts and read back the committed Cards and their guarded Term heads in one
+/// coherent view. Answers the read revision when a readback happened.
+fn verify_outputs(
     plan: &Value,
     mut ran: Ran,
+    read: impl FnOnce(&[String]) -> Result<(Vec<Value>, u64)>,
 ) -> Result<(Ran, Option<u64>)> {
-    let expected: BTreeMap<String, String> = plan["cards"]
+    let expected: BTreeMap<&str, &Value> = plan["cards"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|card| card["changed"] == true)
-        .filter_map(|card| {
-            Some((
-                pstr(card, "address"),
-                card["new_fingerprint"].as_str()?.to_string(),
-            ))
-        })
+        .filter_map(|card| Some((card["address"].as_str()?, card)))
         .collect();
-    let mut addresses: Vec<String> = Vec::new();
+    let mut outputs = Vec::new();
+    let mut heads = BTreeSet::new();
     let mut receipt_diverge: Option<Stop> = None;
-    for chunk in ran.settled() {
-        for result in &chunk.results {
-            let (Some(at), Some(fingerprint)) = (
-                result["result"]["address"].as_str(),
-                result["result"]["after_fingerprint"].as_str(),
-            ) else {
-                continue;
-            };
-            if !expected.contains_key(at) {
-                if receipt_diverge.is_none() {
-                    receipt_diverge = Some(Stop {
-                        code: "output_diverged",
-                        message: format!(
-                            "the archived receipt returned unexpected address `{at}` not in this plan"
-                        ),
-                        detail: json!({"address": at, "receipt": fingerprint}),
-                        exit: STOP_EXIT,
-                    });
-                }
-                continue;
-            }
-            if !addresses.iter().any(|seen| seen == at) {
-                addresses.push(at.to_string());
-            }
-            // The receipt's own claim must be this plan's planned output.
-            if expected
-                .get(at)
-                .is_some_and(|planned| planned != fingerprint)
-                && receipt_diverge.is_none()
-            {
+    // Readback keeps references to the receipts while the stop fields are updated.
+    'receipts: for chunk in Ran::settled_chunks(&ran.chunks) {
+        for (item, result) in chunk.chunk.items.iter().zip(&chunk.results) {
+            let receipt = &result["result"];
+            let at = receipt["address"].as_str().expect("settled receipt address");
+            let fingerprint = receipt["after_fingerprint"].as_str();
+            let Some(card) = expected.get(at) else {
                 receipt_diverge = Some(Stop {
                     code: "output_diverged",
                     message: format!(
-                        "the archived receipt of `{at}` is not this plan's planned output"
+                        "the archived receipt returned unexpected address `{at}` outside this plan"
                     ),
-                    detail: json!({"address": at, "receipt": fingerprint, "planned": expected.get(at)}),
+                    detail: json!({"address": at, "receipt": fingerprint}),
                     exit: STOP_EXIT,
                 });
+                break 'receipts;
+            };
+            let planned = card["new_fingerprint"].as_str();
+            let planned_id = card_id(card);
+            let sent_id = card_id(&item["arguments"]);
+            let receipt_id = card_id(receipt);
+            if planned.is_none()
+                || planned != fingerprint
+                || planned_id.is_some_and(|id| receipt_id != Some(id))
+                || sent_id.is_some_and(|id| receipt_id != Some(id))
+            {
+                receipt_diverge = Some(Stop {
+                    code: "output_diverged",
+                    message: format!("the archived receipt of `{at}` differs from the planned output"),
+                    detail: json!({
+                        "address": at, "receipt": fingerprint, "planned": planned,
+                        "receipt_card_id": receipt_id, "planned_card_id": planned_id,
+                        "sent_card_id": sent_id,
+                    }),
+                    exit: STOP_EXIT,
+                });
+                break 'receipts;
             }
+            outputs.push((at, planned, planned_id, receipt_id));
+            heads.extend(
+                item["arguments"]["auto_term_heads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|head| Some((head["at"].as_str()?, card_id(head)?))),
+            );
         }
     }
-    if let Some(diverge) = receipt_diverge {
+    if receipt_diverge.is_some() {
+        // H5: keep a primary archive refusal (e.g. `card_locked`) as the reported stop.
         if ran.stop.is_some() {
-            // H5: preserve the archive's primary typed stop (e.g. `card_locked`) and record the
-            // receipt discrepancy separately so a secondary verification fault never masks exit 2.
-            ran.verification_error = Some(diverge);
+            ran.verification_error = receipt_diverge;
         } else {
-            ran.stop = Some(diverge);
+            ran.stop = receipt_diverge;
         }
     }
-    if ran.stop.is_some() || addresses.is_empty() {
+    if ran.stop.is_some() || outputs.is_empty() {
         return Ok((ran, None));
     }
-    let observed = zt.cards(&addresses, "text")?;
-    let revision = observed.archive_revision;
-    let mut by_address: BTreeMap<String, &Value> = BTreeMap::new();
-    for card in &observed.cards {
-        by_address.insert(pstr(card, "address"), card);
-    }
+    let addresses: Vec<String> = outputs
+        .iter()
+        .map(|&(at, ..)| at)
+        .chain(heads.iter().map(|&(at, _)| at))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let (observed, revision) = read(&addresses)?;
+    let by_address: BTreeMap<&str, &Value> = observed
+        .iter()
+        .filter_map(|card| Some((card["address"].as_str()?, card)))
+        .collect();
     let mut diverged: Vec<Value> = Vec::new();
-    for at in &addresses {
-        let planned = expected.get(at).cloned().unwrap_or_default();
-        match by_address.get(at) {
-            Some(card) if calls::authored_fingerprint(card) == planned => {}
-            Some(card) => diverged.push(json!({
+    for (at, planned, planned_id, receipt_id) in outputs {
+        let observed = by_address.get(at).copied();
+        let observed_fingerprint = observed.map(calls::authored_fingerprint);
+        let observed_id = observed.and_then(card_id);
+        if observed_fingerprint.as_deref() != planned
+            || planned_id.is_some_and(|id| observed_id != Some(id))
+            || receipt_id.is_some_and(|id| observed_id != Some(id))
+        {
+            diverged.push(json!({
                 "address": at,
-                "observed": calls::authored_fingerprint(card),
+                "observed": observed_fingerprint,
                 "planned": planned,
-            })),
-            None => diverged.push(json!({
+                "observed_card_id": observed_id,
+                "planned_card_id": planned_id,
+                "receipt_card_id": receipt_id,
+            }));
+        }
+    }
+    for (at, id) in heads {
+        let observed_id = by_address.get(at).copied().and_then(card_id);
+        if observed_id != Some(id) {
+            diverged.push(json!({
                 "address": at,
-                "observed": Value::Null,
-                "planned": planned,
-            })),
+                "planned_head_id": id,
+                "observed_card_id": observed_id,
+            }));
         }
     }
     if !diverged.is_empty() {
         ran.stop = Some(Stop {
             code: "output_diverged",
             message: format!(
-                "{} committed Card(s) no longer match their planned output; keep them and plan a new revision",
+                "{} Card or Term head readback(s) differ from the plan; plan a new revision",
                 diverged.len()
             ),
             detail: json!({"diverged": diverged}),
@@ -1578,6 +1678,40 @@ mod tests {
     }
 
     #[test]
+    fn review_refuses_replacement_ids_before_accepting_unchanged_or_applied_text() {
+        let mut frozen = plan_of(1, vec![card("K/1", "生产函数决定产出。", true)]);
+        frozen["cards"][0]["card_id"] = json!("source-id");
+        frozen["heads"][0]["head_id"] = json!("head-id");
+        let mut read = vec![
+            json!({"address": "K/1", "card_id": "source-id"}),
+            json!({"address": "K/4", "card_id": "head-id"}),
+        ];
+        assert_eq!(review_of(&frozen, &frozen, &params(), &read), Review::Current);
+
+        // A subset plan's Term head can be outside its scanned Cards.
+        read[1]["card_id"] = json!("replacement-head-id");
+        let Review::Stale { reasons } = review_of(&frozen, &frozen, &params(), &read) else {
+            panic!("a head with an unchanged term and a different identity must be refused");
+        };
+        assert!(reasons.iter().any(|reason| reason.contains("K/4")));
+        read[1]["card_id"] = json!("head-id");
+
+        for output_matches in [false, true] {
+            let mut fresh = frozen.clone();
+            read[0]["card_id"] = json!("replacement-source-id");
+            fresh["cards"][0]["card_id"] = read[0]["card_id"].clone();
+            if output_matches {
+                fresh["cards"][0]["authored_fingerprint"] = frozen["cards"][0]["new_fingerprint"].clone();
+                fresh["cards"][0]["body_sha256"] = frozen["cards"][0]["new_body_sha256"].clone();
+            }
+            let Review::Stale { reasons } = review_of(&frozen, &fresh, &params(), &read) else {
+                panic!("a replacement source at the original address must be refused");
+            };
+            assert!(reasons.iter().any(|reason| reason.contains("K/1")));
+        }
+    }
+
+    #[test]
     fn a_changed_body_is_replanned_into_the_next_revision_with_its_diff() {
         let frozen = plan_of(
             1,
@@ -1665,7 +1799,7 @@ mod tests {
             .unwrap();
         assert_eq!(kept["applied"], true);
         assert_eq!(kept["changed"], true, "the record of the edit stays");
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         assert_eq!(chunks.iter().map(|chunk| chunk.items.len()).sum::<usize>(), 1);
         assert_eq!(chunks[0].items[0]["arguments"]["at"], "K/2");
     }
@@ -1770,9 +1904,54 @@ mod tests {
     }
 
     #[test]
+    fn chunks_bind_the_edited_card_and_its_automatic_term_heads() {
+        let mut changed = card("K/1", "生产函数决定产出。另见 [[均衡@K/5]]。", true);
+        changed["card_id"] = json!("source-id");
+        changed["kept"] = json!([
+            {"term": "生产函数", "target": "K/4"},
+            {"term": "均衡", "target": "K/5"},
+            {"term": "微分", "target": "K/6"}
+        ]);
+        changed["retained"] = json!([{"label": "foreign", "target": "other/1"}]);
+        let mut plan = plan_of(1, vec![changed]);
+        plan["heads"][0]["head_id"] = json!("head-id");
+        plan["heads"].as_array_mut().unwrap().push(
+            json!({"term": "均衡", "head": "K/5", "auto_link": true, "card_id": "kept-id"}),
+        );
+        plan["heads"].as_array_mut().unwrap().push(
+            json!({"term": "微分", "head": "K/6", "auto_link": true, "card_id": "absent-id"}),
+        );
+        let mut read = vec![
+            json!({"address": "K/1", "card_id": "source-id"}),
+            json!({"address": "K/4", "card_id": "head-id"}),
+            json!({"address": "K/5", "card_id": "kept-id"}),
+        ];
+        let chunks = chunks_of(&plan, &read).unwrap();
+        let args = &chunks[0].items[0]["arguments"];
+        assert_eq!(args["card_id"], "source-id");
+        assert_eq!(args["auto_term_heads"], json!([
+            {"at": "K/4", "card_id": "head-id", "term": "生产函数"},
+            {"at": "K/5", "card_id": "kept-id", "term": "均衡"}
+        ]));
+        read[1]["card_id"] = json!("replacement-head-id");
+        assert!(chunks_of(&plan, &read).unwrap_err().to_string().contains("K/4"));
+        read[1]["card_id"] = Value::Null;
+        assert!(chunks_of(&plan, &read).unwrap_err().to_string().contains("K/4"));
+        read[1]["card_id"] = json!("head-id");
+        read[0]["card_id"] = Value::Null;
+        assert!(chunks_of(&plan, &read).unwrap_err().to_string().contains("K/1"));
+        read[0]["card_id"] = json!("replacement-id");
+        assert!(chunks_of(&plan, &read).unwrap_err().to_string().contains("different Card"));
+
+        plan["cards"][0].as_object_mut().unwrap().remove("card_id");
+        let chunks = chunks_of(&plan, &read).unwrap();
+        assert_eq!(chunks[0].items[0]["arguments"]["card_id"], "replacement-id");
+    }
+
+    #[test]
     fn the_chunks_are_bounded_stable_and_hold_one_final_edit_per_card() {
         let plan = plan_of(1, changed_cards(300));
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         // 300 edits at 64 items per identified call: five calls, never one unbounded batch.
         assert_eq!(chunks.len(), 5);
         assert_eq!(chunks.iter().map(|chunk| chunk.items.len()).sum::<usize>(), 300);
@@ -1798,12 +1977,12 @@ mod tests {
             card("K/10", "生产函数决定产出。", true)["authored_fingerprint"]
         );
         // Equal plans produce equal chunks; a new revision is a new operation.
-        let again = chunks_of(&plan).unwrap();
+        let again = chunks_of(&plan, &[]).unwrap();
         assert_eq!(chunks, again);
         let mut next = plan.clone();
         next["revision"] = json!(2);
         next["plan_hash"] = json!(hash_of(&next));
-        let moved = chunks_of(&next).unwrap();
+        let moved = chunks_of(&next, &[]).unwrap();
         assert_ne!(moved[0].items[0]["op_key"], first["op_key"]);
     }
 
@@ -1816,7 +1995,7 @@ mod tests {
             card("K/3", "生产函数决定产出。", true),
         ];
         let plan = plan_of(1, cards);
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         assert!(chunks.iter().all(|chunk| chunk.bytes <= CHUNK_BYTES));
         assert_eq!(chunks.iter().map(|chunk| chunk.items.len()).sum::<usize>(), 3);
         // Each large body takes its own chunk; the small body joins the second.
@@ -1838,19 +2017,19 @@ mod tests {
             "kind": "link", "start": 0, "end": 12, "before": "生产函数", "after": "替代弹性",
         }]);
         let plan = plan_of(1, vec![broken]);
-        let error = chunks_of(&plan).unwrap_err().to_string();
+        let error = chunks_of(&plan, &[]).unwrap_err().to_string();
         assert!(error.contains("visible prose"), "{error}");
         // The edits no longer rebuild the planned output.
         let mut broken = card("K/1", "生产函数决定产出。", true);
         broken["new_body"] = json!("[[生产函数@K/4]]影响产出。");
         let plan = plan_of(1, vec![broken]);
-        let error = chunks_of(&plan).unwrap_err().to_string();
+        let error = chunks_of(&plan, &[]).unwrap_err().to_string();
         assert!(error.contains("replan"), "{error}");
         // A faulted Card produces no edit at all, and a clean one still does.
         let mut faulted = card("K/2", "生产函数决定产出。", false);
         faulted["fault"] = json!({"address": "K/2", "title": "t", "code": "malformed_term_markup", "at": 0, "line": 1, "line_text": "", "message": "x"});
         let plan = plan_of(1, vec![card("K/1", "生产函数决定产出。", true), faulted]);
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         assert_eq!(chunks.iter().map(|chunk| chunk.items.len()).sum::<usize>(), 1);
     }
 
@@ -1869,9 +2048,72 @@ mod tests {
     }
 
     #[test]
+    fn readback_refuses_same_text_replacements_and_checks_receipt_ids() {
+        let mut source = card("K/1", "生产函数决定产出。", true);
+        let output = json!({
+            "address": "K/1", "card_id": "source-id", "title": source["title"],
+            "type": source["type"], "body": source["new_body"],
+        });
+        let head = json!({
+            "address": "K/4", "card_id": "head-id", "term": "生产函数",
+            "type": "term", "body": "术语：生产函数",
+        });
+        let fingerprint = calls::authored_fingerprint(&output);
+        source["new_fingerprint"] = json!(fingerprint);
+        let legacy = plan_of(1, vec![source]);
+        let mut plan = legacy.clone();
+        plan["cards"][0]["card_id"] = json!("source-id");
+        plan["heads"][0]["head_id"] = json!("head-id");
+        let observed = vec![output, head];
+        let bound = chunks_of(&plan, &observed).unwrap();
+        let unbound = chunks_of(&legacy, &[]).unwrap();
+        let committed = |chunks: &[Chunk], id: Option<&str>| {
+            execute(chunks, |items| {
+                let Reply::Done(mut results) = answer(items) else { unreachable!() };
+                results[0]["result"]["after_fingerprint"] = json!(fingerprint);
+                if let Some(id) = id {
+                    results[0]["result"]["card_id"] = json!(id);
+                }
+                Ok(Reply::Done(results))
+            }).unwrap()
+        };
+        let ran = committed(&bound, Some("source-id"));
+        let (verified, revision) = verify_outputs(&plan, ran.clone(), |addresses| {
+            assert_eq!(addresses, ["K/1", "K/4"]);
+            Ok((observed.clone(), 6))
+        }).unwrap();
+        assert!(verified.stop.is_none());
+        assert_eq!(revision, Some(6));
+
+        for (index, address) in ["K/1", "K/4"].into_iter().enumerate() {
+            let mut replacement = observed.clone();
+            replacement[index]["card_id"] = json!("replacement-id");
+            let (verified, _) = verify_outputs(&plan, ran.clone(), |_| Ok((replacement, 7))).unwrap();
+            let stop = verified.stop.unwrap();
+            assert_eq!(stop.code, "output_diverged");
+            assert_eq!(stop.detail["diverged"][0]["address"], address);
+        }
+        for id in [Some("replacement-id"), None] {
+            let ran = committed(&bound, id);
+            let (verified, _) = verify_outputs(&plan, ran, |_| panic!("receipt mismatch")).unwrap();
+            assert_eq!(verified.stop.unwrap().code, "output_diverged");
+        }
+
+        let ran = committed(&unbound, None);
+        let mut unbound_output = observed[0].clone();
+        unbound_output.as_object_mut().unwrap().remove("card_id");
+        let (verified, _) = verify_outputs(&legacy, ran, |_| Ok((vec![unbound_output], 6))).unwrap();
+        assert!(verified.stop.is_none());
+
+        let ran = committed(&unbound, Some("replacement-id"));
+        let (verified, _) = verify_outputs(&legacy, ran, |_| Ok((observed, 6))).unwrap();
+        assert_eq!(verified.stop.unwrap().code, "output_diverged");
+    }
+
+    #[test]
     fn every_chunk_commits_and_a_later_failure_leaves_the_rest_pending() {
         let plan = plan_of(1, changed_cards(130));
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         assert_eq!(chunks.len(), 3);
         let mut sent = 0;
         let ran = execute(&chunks, |items| {
@@ -1930,7 +2172,7 @@ mod tests {
     #[test]
     fn a_lost_answer_leaves_its_chunk_unknown_and_never_claims_completion() {
         let plan = plan_of(1, changed_cards(70));
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         let ran = execute(&chunks, |_| {
             Ok(Reply::Lost("the service closed the pipe".to_string()))
         })
@@ -1965,7 +2207,7 @@ mod tests {
     #[test]
     fn an_answered_chunk_with_mismatched_identities_is_an_incomplete_batch() {
         let plan = plan_of(1, changed_cards(2));
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         let error = execute(&chunks, |items| {
             let mut answers = match answer(items) {
                 Reply::Done(answers) => answers,
@@ -1986,7 +2228,7 @@ mod tests {
     #[test]
     fn a_plan_with_no_edit_sends_no_batch_and_reports_no_op() {
         let plan = plan_of(1, vec![card("K/1", "[[生产函数@K/4]]决定产出。", false)]);
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         assert!(chunks.is_empty());
         let ran = execute(&chunks, |_| panic!("a no-op plan must send no batch")).unwrap();
         let report = build_report(
@@ -2031,7 +2273,7 @@ mod tests {
         };
         let plain = card("K/3", "没有术语的一段话。", false);
         let plan = plan_of(1, vec![body_card, refused, plain]);
-        let chunks = chunks_of(&plan).unwrap();
+        let chunks = chunks_of(&plan, &[]).unwrap();
         assert_eq!(chunks.len(), 1);
         let answers = match answer(&chunks[0].items) {
             Reply::Done(answers) => answers,

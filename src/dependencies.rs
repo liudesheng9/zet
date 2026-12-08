@@ -18,7 +18,9 @@
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
 
 use crate::coord;
 use crate::{Access, CardType, Workspace};
@@ -93,6 +95,7 @@ fn is_proof_part(facet: &crate::model::Facet) -> bool {
 #[derive(Clone)]
 struct Node {
     address: String,
+    tree: String,
     title: String,
     card_type: String,
     form: Option<String>,
@@ -112,9 +115,12 @@ fn node_of(conn: &Connection, address: &str, unit_scope: bool) -> Result<(Node, 
     };
     let title = crate::parse_card_text(&node_card.text).map(|p| p.title).unwrap_or_default();
     let card_id = coord::card_id_of_row(conn, node_card.row_id)?;
+    let tree = crate::read::filing_tree_key(conn, node_card.row_id)?
+        .with_context(|| format!("Card `{}` has no Home Tree", node_card.address))?;
     Ok((
         Node {
             address: node_card.address.clone(),
+            tree,
             title,
             card_type: node_card.card_type.id().to_string(),
             form: node_card.form.map(|f| f.id().to_string()),
@@ -135,7 +141,7 @@ fn node_value(node: &Node) -> Value {
         "workspace": node.workspace.id(),
         "card_id": node.card_id,
         "unit": node.unit,
-        "tree": crate::tree_id(&node.address),
+        "tree": node.tree,
     })
 }
 
@@ -145,17 +151,19 @@ struct Occurrence {
     ord: usize,
     target: String,
     kind: Option<String>,
+    canonical_target: Option<String>,
 }
 
 fn occurrences_from(conn: &Connection, carrier: &str) -> Result<Vec<Occurrence>> {
-    let mut stmt = conn.prepare_cached("SELECT ord, target, kind FROM links WHERE source = ?1 ORDER BY ord")?;
-    let rows = stmt
-        .query_map([carrier], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .map(|(ord, target, kind)| Occurrence { carrier: carrier.to_string(), ord: ord as usize, target, kind })
-        .collect())
+    let joins = crate::read::LINK_TARGET_JOINS;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT l.ord, l.target, l.kind, COALESCE(t.location, t.citation_key, i.last_address)
+         FROM links l {joins} WHERE l.source = ?1 ORDER BY l.ord",
+    ))?;
+    Ok(stmt.query_map([carrier], |r| Ok(Occurrence {
+        carrier: carrier.to_string(), ord: r.get(0)?, target: r.get(1)?, kind: r.get(2)?,
+        canonical_target: r.get(3)?,
+    }))?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn occurrences_into(conn: &Connection, target: &str) -> Result<Vec<Occurrence>> {
@@ -164,46 +172,69 @@ fn occurrences_into(conn: &Connection, target: &str) -> Result<Vec<Occurrence>> 
     for spelling in coord::spellings(conn, target)? {
         for row in stmt.query_map([&spelling], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?)))? {
             let (source, ord, kind) = row?;
-            out.push(Occurrence { carrier: source, ord: ord as usize, target: spelling.clone(), kind });
+            out.push(Occurrence { carrier: source, ord: ord as usize, target: spelling.clone(), kind,
+                canonical_target: Some(target.to_string()) });
         }
     }
     Ok(out)
 }
 
-/// The evidence of one occurrence, re-read from the carrier's authored body at this revision.
-fn evidence(conn: &Connection, bodies: &mut BTreeMap<String, (String, String)>, occ: &Occurrence) -> Result<Value> {
-    if !bodies.contains_key(&occ.carrier) {
-        let card = crate::load_card(conn, &occ.carrier)?;
-        let parsed = crate::parse_card_text(&card.text)?;
-        let fp = crate::card::authored_fingerprint(&card)?;
-        bodies.insert(occ.carrier.clone(), (parsed.body, fp));
-    }
-    let (body, fp) = &bodies[&occ.carrier];
-    let links = crate::link::LinkBody::parse(body)?;
-    let found = links
-        .occurrences()
+struct CarrierEvidence {
+    parsed: crate::card::ParsedCard,
+    fingerprint: String,
+    links: Vec<(Range<usize>, Range<usize>)>,
+}
+
+/// The evidence for each occurrence comes from one parse of its carrier at this revision.
+fn evidence(
+    conn: &Connection,
+    bodies: &mut BTreeMap<String, CarrierEvidence>,
+    occ: &Occurrence,
+) -> Result<Value> {
+    let carrier = match bodies.entry(occ.carrier.clone()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let card = crate::load_card(conn, &occ.carrier)?;
+            let parsed = crate::parse_card_text(&card.text)?;
+            let fingerprint = crate::card::authored_fingerprint_framed_term(
+                &parsed.title,
+                &parsed.body,
+                card.bibtex.as_deref().unwrap_or_default(),
+                card.card_type.id(),
+                card.facet.as_ref().map_or("", |facet| facet.id()),
+                card.emphasis.map_or("", |emphasis| emphasis.id()),
+                card.level_id().unwrap_or_default(),
+                card.form.map_or("", |form| form.id()),
+                card.term_name.as_deref(),
+            );
+            let links = crate::link::LinkBody::parse(&parsed.body)?.occurrences().iter()
+                .map(|link| (link.target_range.clone(), link.macro_range.clone())).collect();
+            entry.insert(CarrierEvidence { parsed, fingerprint, links })
+        }
+    };
+    let body = &carrier.parsed.body;
+    let title = &carrier.parsed.title;
+    let (_, macro_range) = carrier.links
         .get(occ.ord)
-        .filter(|o| o.target == occ.target)
+        .filter(|(target_range, _)| body.get(target_range.clone()) == Some(occ.target.as_str()))
         .with_context(|| format!("index_health: the Link index row {}#{} does not match the carrier body; run `zt status --check-links`", occ.carrier, occ.ord))?;
-    let range = sentence_range(body, found.macro_range.clone());
-    let carrier = crate::load_card(conn, &occ.carrier)?;
-    let title = crate::parse_card_text(&carrier.text).map(|p| p.title).unwrap_or_default();
+    let range = sentence_range(body, macro_range.clone());
     Ok(json!({
         "carrier": occ.carrier,
         "carrier_title": title,
-        "carrier_fp": fp,
+        "carrier_fp": carrier.fingerprint,
         "ord": occ.ord,
         "target": occ.target,
         "kind": occ.kind,
         "sentence": &body[range.clone()],
         "sentence_byte_range": [range.start, range.end],
-        "macro_byte_range": [found.macro_range.start, found.macro_range.end],
+        "macro_byte_range": [macro_range.start, macro_range.end],
         "provenance": format!("In the Card · {} ({})", occ.carrier, title),
     }))
 }
 
 /// Tarjan's strongly connected components over `edges` (from → to).
-fn components(nodes: &BTreeSet<String>, edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
+pub(crate) fn components(nodes: &BTreeSet<String>, edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
     struct State<'a> {
         edges: &'a BTreeMap<String, BTreeSet<String>>,
         index: usize,
@@ -325,8 +356,8 @@ pub(crate) fn get(conn: &Connection, args: &Value) -> Result<Value> {
                     truncated = true;
                     break;
                 }
-                let Some(target_address) = coord::canonical(conn, &occ.target)? else { continue };
-                let (target, reached) = node_of(conn, &target_address, unit_scope)?;
+                let Some(target_address) = occ.canonical_target.as_deref() else { continue };
+                let (target, reached) = node_of(conn, target_address, unit_scope)?;
                 if target.address == node.address {
                     // A Link between two carriers of one unit is internal; a Card that cites itself
                     // with a reasoning Link is a genuine self-loop and reaches the cycle report.
@@ -760,4 +791,83 @@ pub(crate) fn seed(
         "connections": 0,
         "changed": true,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependency_nodes_report_the_new_home_of_a_refiled_native_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        let edit = |tool, args: &Value| crate::connection::run(root, Access::Agent, tool, args).unwrap();
+        let origin = edit("create_connection_tree", &json!({"title": "Origin Tree"}));
+        let native = edit("create_connection_card", &json!({
+            "tree": origin["tree"], "parent_coord_id": origin["root_coord_id"],
+            "title": "Native Card", "body": "Body.",
+        }));
+        let home = edit("create_connection_tree", &json!({"title": "Home Tree"}));
+        let destination = edit("add_coordinate", &json!({
+            "tree": home["tree"], "parent_coord_id": home["root_coord_id"],
+            "edge": "direct", "target_at": native["address"],
+        }));
+        let mut args = json!({"at": native["address"], "to_coord_id": destination["coord_id"]});
+        let plan = edit("refile_card", &args);
+        args["confirm"] = plan["confirm"].clone();
+        args["plan_hash"] = plan["plan_hash"].clone();
+        args["expected_revision"] = plan["expected_revision"].clone();
+        let refiled = edit("refile_card", &args);
+        assert_eq!(refiled["applied"], true);
+        assert_eq!(refiled["address"], native["address"]);
+
+        let conn = crate::open_existing_db(root).unwrap();
+        let lens = get(&conn, &json!({"at": native["address"]})).unwrap();
+        assert_eq!(lens["focus"]["address"], native["address"]);
+        assert_eq!(lens["focus"]["tree"], home["tree"]);
+        assert_ne!(lens["focus"]["tree"], origin["tree"]);
+        assert_eq!(lens["nodes"][0]["tree"], home["tree"]);
+    }
+
+    #[test]
+    fn handle_targets_keep_each_authored_sentence_and_reuse_carrier_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        let (target, _) = crate::ops::create_topic(
+            root, Access::Agent, Workspace::Agent, "# Destination\n\nBody.\n",
+        ).unwrap();
+        let (carrier, _) = crate::ops::create_topic(
+            root, Access::Agent, Workspace::Agent, "# Carrier\n\nBody.\n",
+        ).unwrap();
+        let conn = crate::open_existing_db(root).unwrap();
+        let id = coord::card_id_of(&conn, &target).unwrap();
+        conn.execute(
+            "INSERT INTO card_handles(handle, card_id, origin_tree_id, local_seq)
+             VALUES('~99#1', ?1, 'former-connection-tree', 1)", [&id],
+        ).unwrap();
+        let body = "First [[~99#1]]! Second [[~99#1]]?";
+        conn.execute(
+            "UPDATE cards SET text = ?1 WHERE location = ?2",
+            rusqlite::params![crate::compose_card_text("Carrier", body, ""), carrier],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO links(source, ord, target) VALUES (?1, 0, '~99#1'), (?1, 1, '~99#1')",
+            [&carrier],
+        ).unwrap();
+        let rows = occurrences_from(&conn, &carrier).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.canonical_target.as_deref() == Some(target.as_str())));
+        let mut bodies = BTreeMap::new();
+        let first = evidence(&conn, &mut bodies, &rows[0]).unwrap();
+        let card = crate::load_card(&conn, &carrier).unwrap();
+        assert_eq!(first["carrier_fp"], crate::card::authored_fingerprint(&card).unwrap());
+        assert_eq!(first["sentence"], "First [[~99#1]]!");
+        conn.execute("UPDATE cards SET text = '# New title' WHERE location = ?1", [&carrier]).unwrap();
+        let second = evidence(&conn, &mut bodies, &rows[1]).unwrap();
+        assert_eq!(second["sentence"], "Second [[~99#1]]?");
+        assert_eq!(second["carrier_title"], "Carrier");
+        assert_eq!(second["carrier_fp"], first["carrier_fp"]);
+    }
 }

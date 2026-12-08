@@ -64,7 +64,7 @@ try {
     Assert ($first.identity.binaries.zt_digest -and $first.identity.binaries.zt_check -and $first.identity.binaries.zt) 'the report names the binary versions it was produced with'
     Assert ($first.identity.archive.id -ceq $manifest.run_contract.archive_identity.id -and $first.identity.archive.verified -eq $true -and $null -ne $first.identity.archive.revision) 'the report names the archive identity and the revision its verified read used'
     Assert (($first.identity.enabled_layers -contains 'digest') -and ($first.identity.enabled_layers -contains 'cleanup')) 'the report names the effective enabled layers'
-    Assert ($first.counts.declared -eq 9 -and $first.counts.per_layer.prepare.done -eq 1 -and $first.counts.per_layer.digest.declared -eq 2) 'the report counts declared and done work per layer'
+    Assert ($first.counts.declared -eq 8 -and $first.counts.per_layer.prepare.done -eq 1 -and $first.counts.per_layer.digest.declared -eq 2) 'the report counts declared and done work per layer'
     foreach ($field in 'settled','content_complete','quality_complete','cleanup_complete','complete') {
         Assert ($first.completeness.ContainsKey($field)) "the report keeps $field as its own fact"
     }

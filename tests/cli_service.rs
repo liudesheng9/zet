@@ -603,6 +603,8 @@ fn service_bootstraps_configured_archive_root_and_reports_status() {
             "hub_level",
             "math_form",
             "term_name",
+            "card_title",
+            "is_restatement",
         ]
     );
     assert!(
@@ -1770,28 +1772,34 @@ fn a_killed_session_does_not_leave_its_edit_lock_holding_every_write() {
     home.configure_and_up();
     home.create_topic_and_base();
 
-    // A Session holds the edit lock while its editor is open; then the process is killed.
-    let mut editing = StdCommand::new(assert_cmd::cargo::cargo_bin("zt"))
+    let output_path = home._tmp.path().join("delete-session.txt");
+    let mut deleting = StdCommand::new(assert_cmd::cargo::cargo_bin("zt"))
         .env("ZT_CONFIG_DIR", &home.config_dir)
         .env("ZT_GUI_PORT", "0")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(File::create(&output_path).expect("delete session stdout"))
         .spawn()
-        .expect("spawn editing session");
-    editing
+        .expect("spawn deleting session");
+    deleting
         .stdin
         .as_mut()
         .expect("stdin")
-        .write_all(b"go 0/1\ne\n")
-        .expect("enter edit");
-    home.wait_until(|| home.archive_root.join("zt.edit.lock").exists());
+        .write_all(b"go 0/1\ndel\n")
+        .expect("request delete");
+    home.wait_until(|| {
+        fs::read_to_string(&output_path)
+            .is_ok_and(|output| output.lines().any(|line| line == "type `delete` to confirm:"))
+    });
+    let lock = home.archive_root.join("zt.edit.lock");
+    assert!(lock.exists(), "delete holds the edit lock at confirmation");
     home.cmd_with_editor("# Blocked\n\nblocked\n\n<!-- zt:reverse-links -->\n")
         .args(["n", "--at", "0/1"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("edit in progress"));
-    editing.kill().expect("kill session");
-    editing.wait().expect("session ends");
+    deleting.kill().expect("kill session at confirmation");
+    deleting.wait().expect("session ends");
+    assert!(lock.exists(), "the killed session left a stale lock file");
 
     home.cmd_with_editor("# After\n\nafter\n\n<!-- zt:reverse-links -->\n")
         .args(["n", "--at", "0/1"])
@@ -2855,11 +2863,12 @@ fn service_down_availability_help_and_edit_lock_rules_are_enforced() {
         .stderr(predicate::str::contains("edit in progress"));
     fs::remove_file(home.archive_root.join("zt.edit.lock")).expect("unlock");
 
+    let output_path = home._tmp.path().join("edit-session.txt");
     let mut editing = StdCommand::new(assert_cmd::cargo::cargo_bin("zt"))
         .env("ZT_CONFIG_DIR", &home.config_dir)
         .env("ZT_GUI_PORT", "0")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(File::create(&output_path).expect("edit session stdout"))
         .spawn()
         .expect("spawn editing session");
     editing
@@ -2868,25 +2877,28 @@ fn service_down_availability_help_and_edit_lock_rules_are_enforced() {
         .expect("stdin")
         .write_all(b"go 0/1\ne\n")
         .expect("enter edit");
-    home.wait_until(|| home.archive_root.join("zt.edit.lock").exists());
+    home.wait_until(|| {
+        fs::read_to_string(&output_path)
+            .is_ok_and(|output| output.lines().any(|line| line == "edit mode"))
+    });
+    assert!(!home.archive_root.join("zt.edit.lock").exists());
     home.cmd()
         .arg("status")
         .assert()
         .success()
         .stdout(predicate::str::contains("state: up"));
-    home.cmd_with_editor("# Blocked\n\nblocked\n\n<!-- zt:reverse-links -->\n")
+    home.cmd_with_editor("# Successor\n\nNew successor.\n\n<!-- zt:reverse-links -->\n")
         .args(["n", "--at", "0/1"])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("edit in progress"));
+        .success();
+    assert!(home.card_text("0/2").starts_with("# Successor\n"));
     editing
         .stdin
         .as_mut()
         .expect("stdin")
         .write_all(b"\x1bq\n")
         .expect("cancel and quit");
-    let editing_output = editing.wait_with_output().expect("editing session");
-    assert!(editing_output.status.success());
+    assert!(editing.wait().expect("editing session").success());
 
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("zt"))
         .env("ZT_CONFIG_DIR", &home.config_dir)
@@ -4977,15 +4989,17 @@ fn gui_serves_a_token_guarded_api_backed_by_the_same_card_rules() {
     );
     assert_eq!(later["address"], "0/1|b");
     check_links(2);
-    let (status, spread) = api(
-        "POST",
-        "/api/spreads",
-        Some(
-            r##"{"current":"a","spreads":[{"id":"a","name":"Work","cards":[
-                {"at":"0/1","x":0,"y":0},{"at":"0/1|a","x":120,"y":0},
-                {"at":"0/1|b","x":240,"y":0}]}]}"##,
-        ),
-    );
+    let (status, base) = api("GET", "/api/spreads", None);
+    assert_eq!(status, 200, "{base}");
+    let save = serde_json::json!({
+        "base": base,
+        "doc": { "current": "a", "spreads": [{ "id": "a", "name": "Work", "cards": [
+            { "at": "0/1", "x": 0, "y": 0 },
+            { "at": "0/1|a", "x": 120, "y": 0 },
+            { "at": "0/1|b", "x": 240, "y": 0 },
+        ] }] },
+    });
+    let (status, spread) = api("POST", "/api/spreads", Some(&save.to_string()));
     assert_eq!(status, 200);
     assert_eq!(spread["spreads"][0]["cards"].as_array().unwrap().len(), 3);
     // Deleting the unreferenced side successor compacts the later one one label
@@ -5112,6 +5126,7 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
     }));
     let agent = made["address"].as_str().expect("agent card").to_string();
     let card = card_of(&agent);
+    let card_id = card["card_id"].as_str().expect("card ID");
     let fingerprint = card["authored_fingerprint"].as_str().expect("authored fingerprint").to_string();
     assert_eq!(fingerprint.len(), 64);
     let authored_before = card["text"].as_str().expect("text").to_string();
@@ -5127,17 +5142,17 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
 
     // A bare supplied prefix is not a reply, and neither is an unkinded or absent Link.
     let (status, bare) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fingerprint, "text": format!("# 回应剩余控制权\n\n印证 [[{agent}]]：\n"),
+        "at": agent, "card_id": card_id, "base": fingerprint, "text": format!("# 回应剩余控制权\n\n印证 [[{agent}]]：\n"),
     }));
     assert_eq!(status, 200);
     assert_eq!(bare["saved"], false);
     assert_eq!(bare["reason"], "reply_bare");
     let (_, unkinded) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fingerprint, "text": format!("# 关于剩余控制权\n\n参见 [[{agent}]] 与相关讨论。\n"),
+        "at": agent, "card_id": card_id, "base": fingerprint, "text": format!("# 关于剩余控制权\n\n参见 [[{agent}]] 与相关讨论。\n"),
     }));
     assert_eq!((unkinded["saved"].clone(), unkinded["reason"].clone()), (serde_json::json!(false), serde_json::json!("link_unkinded")));
     let (_, unlinked) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fingerprint, "text": "# 关于剩余控制权\n\n印证 [[9/9]]：这是一条回应。\n",
+        "at": agent, "card_id": card_id, "base": fingerprint, "text": "# 关于剩余控制权\n\n印证 [[9/9]]：这是一条回应。\n",
     }));
     assert_eq!(unlinked["reason"], "target_link_missing");
 
@@ -5151,8 +5166,8 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
     // A Save that passes the reply checks but fails Card storage writes nothing: the default Topic
     // is created inside the reply's own transaction, so a failed reply leaves no empty Topic (D246).
     let (failed_status, failed) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fingerprint,
-        "text": format!("# 融资约束\n\n融资约束\n\n印证 [[{agent}]]：融资约束放大了这一效应。\n"),
+        "at": agent, "card_id": card_id, "base": fingerprint,
+        "text": format!("# 印证 [[{agent}]]：融资约束放大了这一效应。\n\n印证 [[{agent}]]：融资约束放大了这一效应。\n"),
     }));
     assert_eq!(failed_status, 400, "{failed}");
     assert!(
@@ -5167,10 +5182,11 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
     }));
     assert_eq!(edited["address"], agent);
     let (_, stale) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fingerprint, "text": format!("# 融资约束\n\n印证 [[{agent}]]：融资约束放大了这一效应。\n"),
+        "at": agent, "card_id": card_id, "base": fingerprint, "text": format!("# 融资约束\n\n印证 [[{agent}]]：融资约束放大了这一效应。\n"),
     }));
     assert_eq!(stale["saved"], false);
     assert_eq!(stale["reason"], "target_changed");
+    assert_eq!(stale["target"]["card_id"], card_id);
     let fresh = stale["target"]["authored_fingerprint"].as_str().expect("fresh fingerprint").to_string();
     assert_ne!(fresh, fingerprint, "the edited Card has a new authored fingerprint");
     assert_eq!(stale["target"]["title"], "剩余控制权决定谈判地位");
@@ -5179,7 +5195,7 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
     // The request also carries `workspace: agent`, like a cabinet standing on the agent Workspace:
     // the route writes only the human Workspace whatever the page shows (D240).
     let (_, saved) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fresh, "workspace": "agent",
+        "at": agent, "card_id": card_id, "base": fresh, "workspace": "agent",
         "text": format!("# 融资约束放大剩余控制权的效应\n\n印证 [[{agent}]]：外部融资越贵，剩余控制权越值钱。\n"),
     }));
     assert_eq!(saved["saved"], true, "{saved}");
@@ -5206,7 +5222,7 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
 
     // The remembered destination is followed, and the next reply is a Side successor of its last Card.
     let (_, again) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fresh, "topic": reply_topic,
+        "at": agent, "card_id": card_id, "base": fresh, "topic": reply_topic,
         "text": format!("# 契约不完全时结论会变\n\n放宽 [[{agent}]]：完全契约的假设，才能得到这个结论。\n"),
     }));
     assert_eq!(again["saved"], true, "{again}");
@@ -5218,7 +5234,7 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
 
     // A destination that no longer exists falls back to the default Topic, never a stale occupant.
     let (_, fallen) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fresh, "topic": "999/0",
+        "at": agent, "card_id": card_id, "base": fresh, "topic": "999/0",
         "text": format!("# 这个结论只在一个方向上成立\n\n反驳 [[{agent}]]：反例出现在控制权不可转让时。\n"),
     }));
     assert_eq!(fallen["saved"], true, "{fallen}");
@@ -5229,7 +5245,7 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
     // The fourth offered kind word: 对应 (corresponds), filed after the last reply as a Side
     // successor, so all four words of the reply row reach their existing Relation kinds.
     let (_, corresponded) = post("/api/reply", serde_json::json!({
-        "at": agent, "base": fresh, "topic": reply_topic,
+        "at": agent, "card_id": card_id, "base": fresh, "topic": reply_topic,
         "text": format!("# 合伙制的控制安排同理\n\n对应 [[{agent}]]：同一机制解释了合伙制里的控制权分配。\n"),
     }));
     assert_eq!(corresponded["saved"], true, "{corresponded}");
@@ -5253,7 +5269,7 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
         .to_string();
     let piped_body = piped_card["body"].as_str().expect("piped body").to_string();
     let (_, piped_saved) = post("/api/reply", serde_json::json!({
-        "at": piped, "base": piped_fingerprint, "topic": reply_topic,
+        "at": piped, "card_id": piped_card["card_id"], "base": piped_fingerprint, "topic": reply_topic,
         "text": format!("# 旁支也要看融资约束\n\n对应 [[{piped}]]：旁支的结论同样受融资约束影响。\n"),
     }));
     assert_eq!(piped_saved["saved"], true, "{piped_saved}");
@@ -5275,16 +5291,24 @@ fn gui_reply_writes_one_human_card_and_refuses_what_is_not_a_reply() {
         "kind": "topic", "text": "# 人类的主题\n\n人类工作区的一个主题。\n", "workspace": "human",
     }));
     let human_at = human_topic["address"].as_str().expect("human topic").to_string();
-    let (_, wrong_ws) = post("/api/reply", serde_json::json!({
-        "at": human_at, "base": "0".repeat(64), "text": format!("# 回应\n\n印证 [[{human_at}]]：这不成立。\n"),
-    }));
+    let human_card = card_of(&human_at);
+    let wrong_workspace = serde_json::json!({
+        "at": human_at, "card_id": human_card["card_id"], "base": "0".repeat(64),
+        "text": format!("# 回应\n\n印证 [[{human_at}]]：这不成立。\n"),
+    });
+    let (_, wrong_ws) = post("/api/reply", wrong_workspace.clone());
     assert_eq!(wrong_ws["saved"], false);
     assert_eq!(wrong_ws["reason"], "target_not_agent");
-    assert_eq!(http_request(port, "POST", "/api/reply", &[], Some("{}")).0, 403);
-    let (status, _) = post("/api/reply", serde_json::json!({
-        "at": "7/7", "base": "0".repeat(64), "text": "# 回应\n\n印证 [[7/7]]：没有这张卡。\n",
+    assert_eq!(http_request(port, "POST", "/api/reply", &[], Some(&wrong_workspace.to_string())).0, 403);
+    let missing_id = "00000000-0000-0000-0000-000000000000";
+    let (status, gone) = post("/api/reply", serde_json::json!({
+        "at": "7/7", "card_id": missing_id, "base": fingerprint,
+        "text": "# 回应\n\n印证 [[7/7]]：没有这张卡。\n",
     }));
-    assert_eq!(status, 400, "a missing Card is an input error, not a saved reply");
+    assert_eq!(status, 200, "a missing Card keeps the draft: {gone}");
+    assert_eq!(gone["reason"], "target_changed");
+    assert_eq!(gone["target"]["card_id"], missing_id);
+    assert!(gone["target"]["authored_fingerprint"].is_null());
 
     // Every saved reply exists, the link index agrees, and only the owner's writes happened.
     let (_, graph) = get("/api/graph");

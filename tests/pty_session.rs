@@ -735,15 +735,21 @@ fn terminal_session_literature_creation_retries_metadata_and_cancels_atomically(
     session.send_text("l");
     session.send_enter();
     session.wait_for_text("metadata edit");
-    let blocked = home
-        .zt_command_with_editor("# Blocked\n\nblocked\n\n<!-- zt:reverse-links -->\n")
-        .args(["t", "Blocked During Metadata"])
+    assert!(!home.archive_root.join("zt.edit.lock").exists());
+    let concurrent = home
+        .zt_command_with_editor("# Research Notes\n\nWritten during metadata editing.\n\n<!-- zt:reverse-links -->\n")
+        .args(["t", "Research Notes"])
         .output()
-        .expect("blocked write during metadata stage");
-    assert!(!blocked.status.success());
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("edit in progress"));
+        .expect("concurrent write during metadata stage");
+    assert!(
+        concurrent.status.success(),
+        "metadata editor blocked the writer: {}",
+        String::from_utf8_lossy(&concurrent.stderr)
+    );
+    assert!(home.card_text("0/0").starts_with("# Research Notes\n"));
+    let root_views = session.plain_output().matches("ROOT").count();
     session.send_key(Key::Esc);
-    session.wait_for_text_count("ROOT", 2);
+    session.wait_for_text_count("ROOT", root_views + 1);
     assert!(!home.citation_exists("NeverStored"));
 
     session.send_text("l");
@@ -758,16 +764,23 @@ fn terminal_session_literature_creation_retries_metadata_and_cancels_atomically(
     }
     session.send_text("@book{NeverStored, title={Canceled Body Stage}}");
     session.send_key(Key::CtrlS);
+    session.wait_for_text("edit mode");
     session.wait_for_text("Canceled Body Stage");
-    let blocked = home
-        .zt_command_with_editor("# Blocked\n\nblocked\n\n<!-- zt:reverse-links -->\n")
-        .args(["t", "Blocked During Body"])
+    assert!(!home.archive_root.join("zt.edit.lock").exists());
+    let concurrent = home
+        .zt_command_with_editor("# Archive Timeline\n\nWritten during body editing.\n\n<!-- zt:reverse-links -->\n")
+        .args(["t", "Archive Timeline"])
         .output()
-        .expect("blocked write during body stage");
-    assert!(!blocked.status.success());
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("edit in progress"));
+        .expect("concurrent write during body stage");
+    assert!(
+        concurrent.status.success(),
+        "body editor blocked the writer: {}",
+        String::from_utf8_lossy(&concurrent.stderr)
+    );
+    assert!(home.card_text("1/0").starts_with("# Archive Timeline\n"));
+    let root_views = session.plain_output().matches("ROOT").count();
     session.send_key(Key::Esc);
-    session.wait_for_text_count("ROOT", 3);
+    session.wait_for_text_count("ROOT", root_views + 1);
     assert!(!home.citation_exists("NeverStored"));
 
     session.send_text("q");
@@ -1306,7 +1319,7 @@ fn terminal_delete_confirmation_does_not_duplicate_prompt_or_append_to_command_b
 }
 
 #[test]
-fn terminal_session_edit_lock_blocks_other_writes() {
+fn terminal_session_edit_mode_releases_lock_and_refuses_stale_save() {
     let home = TestHome::new();
     home.configure_and_up();
     home.create_topic_and_base();
@@ -1319,29 +1332,42 @@ fn terminal_session_edit_lock_blocks_other_writes() {
     session.send_text("e");
     session.send_enter();
     session.wait_for_text("edit mode");
+    assert!(!home.archive_root.join("zt.edit.lock").exists());
+    session.send_key(Key::End);
+    session.send_text(" draft");
 
     let output = home
-        .zt_command_with_editor("# Blocked\n\nblocked\n\n<!-- zt:reverse-links -->\n")
+        .zt_command_with_editor("# Successor\n\nNew successor.\n\n<!-- zt:reverse-links -->\n")
         .args(["n", "--at", "0/1"])
         .output()
-        .expect("blocked write");
-    assert!(!output.status.success(), "write unexpectedly succeeded");
+        .expect("create successor during edit mode");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("edit in progress"),
-        "stderr did not contain edit lock message: {}",
+        output.status.success(),
+        "could not create successor during edit mode: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        home.archive_root.join("zt.edit.lock").exists(),
-        "a live Session lock is reported busy, never removed"
-    );
+    assert!(home.card_text("0/2").starts_with("# Successor\n"));
 
-    session.send_key(Key::Esc);
-    session.wait_for_text("location: 0/1");
+    let output = home
+        .zt_command_with_editor("# Concurrent edit\n\nNew body.\n\n<!-- zt:reverse-links -->\n")
+        .args(["e", "--at", "0/1"])
+        .output()
+        .expect("edit the same Card from the shell");
+    assert!(
+        output.status.success(),
+        "could not edit the same Card from the shell: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = home.card_text("0/1");
+    assert!(saved.starts_with("# Concurrent edit\n"));
+
+    session.send_key(Key::CtrlS);
+    session.wait_for_text("changed while the editor was open");
     session.send_text("q");
     session.send_enter();
     let status = session.wait_for_exit();
     assert!(status.success(), "session exited with {status}");
+    assert_eq!(home.card_text("0/1"), saved);
     assert!(
         home.zt_command()
             .args(["status", "--check-links"])
@@ -1349,6 +1375,52 @@ fn terminal_session_edit_lock_blocks_other_writes() {
             .expect("zt status")
             .success()
     );
+}
+
+#[test]
+fn terminal_creation_editors_allow_a_concurrent_writer() {
+    let home = TestHome::new();
+    home.configure_and_up();
+    home.create_topic_and_base();
+
+    for (index, (command, title, card_title, location)) in [
+        ("n", "Research notes", "Direct", "0/2"),
+        ("b", "Project chronology", "Side", "0/1|a"),
+        ("ins", "Archive inventory", "Inserted", "0/1"),
+    ].into_iter().enumerate() {
+        let mut session = PtySession::spawn(&cargo_bin("zt"), &home.config_dir);
+        session.wait_for_text("ROOT");
+        session.send_text("go 0/1");
+        session.send_enter();
+        session.wait_for_text("location: 0/1");
+        session.send_text(command);
+        session.send_enter();
+        if command == "ins" {
+            session.wait_for_text("insert verification:");
+            session.send_text("insert");
+            session.send_enter();
+        }
+        session.wait_for_text("edit mode");
+        assert!(!home.archive_root.join("zt.edit.lock").exists(), "{command} editor holds the lock");
+
+        let output = home
+            .zt_command_with_editor(&format!("# {title}\n\nIndependent write.\n\n<!-- zt:reverse-links -->\n"))
+            .args(["t", title])
+            .output()
+            .expect("create another Topic while the Session editor is open");
+        assert!(output.status.success(), "{command} blocked the writer: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(home.card_text(&format!("{}/0", index + 1)).starts_with(&format!("# {title}\n")));
+
+        let pointer_line = format!("location: {location}");
+        let redraws = session.plain_output().matches(&pointer_line).count();
+        session.send_text(card_title);
+        session.send_key(Key::CtrlS);
+        session.wait_for_text_count(&pointer_line, redraws + 1);
+        assert!(home.card_text(location).starts_with(&format!("# {card_title}\n")));
+        session.send_text("q");
+        session.send_enter();
+        assert!(session.wait_for_exit().success());
+    }
 }
 
 #[test]

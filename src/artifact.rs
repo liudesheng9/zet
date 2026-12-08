@@ -11,10 +11,12 @@
 //! Archive (`scholar_archive_artifact`), which keeps the documents' figures.
 
 use anyhow::{Context, Result, bail};
+use pulldown_cmark::{Event, Parser, Tag};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The address scheme of an artifact in a Card body.
@@ -92,8 +94,8 @@ pub(crate) fn read(root: &Path, digest: &str) -> Option<(Vec<u8>, &'static str)>
     (sha256_hex(&bytes) == digest).then_some((bytes, media_type))
 }
 
-/// Keep an image in the archive and return its address digest. Storing the
-/// same bytes again changes nothing but refreshes where they came from.
+/// Keep an image in the archive and return its address digest. Reuse matching
+/// bytes, repair a damaged copy, and refresh where the bytes came from.
 pub(crate) fn store(root: &Path, bytes: &[u8], source: &Value) -> Result<String> {
     let Some((extension, _)) = sniff(bytes) else {
         bail!("an artifact must be a PNG, JPEG, GIF, WebP, SVG, or BMP image");
@@ -103,20 +105,25 @@ pub(crate) fn store(root: &Path, bytes: &[u8], source: &Value) -> Result<String>
     fs::create_dir_all(&folder)
         .with_context(|| format!("failed to create {}", folder.display()))?;
     let target = folder.join(format!("{digest}.{extension}"));
-    if !target.is_file() {
-        let temporary = folder.join(format!(".{digest}.tmp"));
-        fs::write(&temporary, bytes)
-            .with_context(|| format!("failed to write {}", temporary.display()))?;
-        fs::rename(&temporary, &target)
+    if !fs::read(&target).is_ok_and(|stored| sha256_hex(&stored) == digest) {
+        persist_bytes(&folder, &target, bytes)
             .with_context(|| format!("failed to write {}", target.display()))?;
     }
     let record = json!({ "sha256": digest, "bytes": bytes.len(), "file": target.file_name().and_then(|name| name.to_str()), "source": source });
-    fs::write(
-        folder.join(format!("{digest}.json")),
-        serde_json::to_string_pretty(&record)?,
+    persist_bytes(
+        &folder,
+        &folder.join(format!("{digest}.json")),
+        &serde_json::to_vec_pretty(&record)?,
     )
     .with_context(|| format!("failed to describe {}", target.display()))?;
     Ok(digest)
+}
+
+fn persist_bytes(folder: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
+    temporary.write_all(bytes)?;
+    temporary.persist(target)?;
+    Ok(())
 }
 
 /// Where a stored artifact came from, as recorded when it was kept.
@@ -130,34 +137,51 @@ pub(crate) fn source(root: &Path, digest: &str) -> Option<Value> {
         .map(|record| record["source"].clone())
 }
 
-/// Every artifact a Card body names, in order of first appearance.
-pub(crate) fn references(body: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (index, _) in body.match_indices(SCHEME) {
-        let digest = body[index + SCHEME.len()..]
-            .chars()
-            .take(64)
-            .collect::<String>();
-        if is_digest(&digest) && seen.insert(digest.clone()) {
-            found.push(digest);
+fn authored_slice(text: &str) -> &str {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim() == crate::card::REVERSE_MARKER {
+            return &text[..offset];
         }
+        offset += line.len();
     }
-    found
+    text
 }
 
-/// The artifacts a Card body names that this archive does not hold.
-pub(crate) fn missing(root: &Path, body: &str) -> Vec<String> {
-    references(body)
-        .into_iter()
-        .filter(|digest| path(root, digest).is_none())
+fn image_artifact_suffixes(text: &str) -> impl Iterator<Item = String> + '_ {
+    let mut seen = BTreeSet::new();
+    Parser::new(authored_slice(text)).filter_map(move |event| {
+        let Event::Start(Tag::Image { dest_url, .. }) = event else {
+            return None;
+        };
+        let suffix = dest_url.strip_prefix(SCHEME)?.to_owned();
+        seen.insert(suffix.clone()).then_some(suffix)
+    })
+}
+
+/// Valid artifact digests in authored Markdown image destinations, in order of first appearance.
+pub(crate) fn references(body: &str) -> Vec<String> {
+    image_artifact_suffixes(body)
+        .filter(|suffix| is_digest(suffix))
         .collect()
 }
 
-/// Refuse an agent's Card text that shows an artifact the archive does not hold.
+/// Malformed or unstored artifact image suffixes, in order of first appearance.
+pub(crate) fn missing(root: &Path, body: &str) -> Vec<String> {
+    image_artifact_suffixes(body)
+        .filter(|suffix| path(root, suffix).is_none())
+        .collect()
+}
+
+/// Refuse an agent's Card text that shows a malformed or unstored artifact.
 pub(crate) fn require_present(root: &Path, text: &str) -> Result<()> {
     let missing = missing(root, text);
     if let Some(first) = missing.first() {
+        if !is_digest(first) {
+            bail!(
+                "the Card shows artifact:{first}, which must use exactly 64 lowercase ASCII hex digits"
+            );
+        }
         bail!(
             "the Card shows artifact:{first}, which this archive does not hold; take it from the Scholar Archive with scholar_archive_artifact first and paste the `markdown` it returns"
         );
@@ -176,6 +200,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let digest = store(root.path(), PNG, &json!({ "file_id": 7 })).unwrap();
         assert_eq!(digest, sha256_hex(PNG));
+        let image = path(root.path(), &digest).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let modified = fs::metadata(&image).unwrap().modified().unwrap();
         assert_eq!(
             store(root.path(), PNG, &json!({ "file_id": 8 })).unwrap(),
             digest
@@ -185,6 +217,7 @@ mod tests {
             (PNG.to_vec(), "image/png")
         );
         assert_eq!(source(root.path(), &digest).unwrap()["file_id"], 8);
+        assert_eq!(fs::metadata(&image).unwrap().modified().unwrap(), modified);
         assert!(
             path(root.path(), &digest)
                 .unwrap()
@@ -193,6 +226,25 @@ mod tests {
         assert!(store(root.path(), b"not an image", &Value::Null).is_err());
         assert!(read(root.path(), &"0".repeat(64)).is_none());
         assert!(path(root.path(), "../secret").is_none());
+    }
+
+    #[test]
+    fn storing_the_original_bytes_repairs_a_corrupt_or_truncated_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let digest = store(root.path(), PNG, &Value::Null).unwrap();
+        let image = path(root.path(), &digest).unwrap();
+        let mut corrupt = PNG.to_vec();
+        *corrupt.last_mut().unwrap() ^= 1;
+
+        for broken in [&corrupt[..], &PNG[..8]] {
+            fs::write(&image, broken).unwrap();
+            assert!(read(root.path(), &digest).is_none());
+            assert_eq!(store(root.path(), PNG, &Value::Null).unwrap(), digest);
+            assert_eq!(
+                read(root.path(), &digest).unwrap(),
+                (PNG.to_vec(), "image/png")
+            );
+        }
     }
 
     #[test]
@@ -207,6 +259,75 @@ mod tests {
         assert_eq!(missing(root.path(), &body), vec![absent]);
         assert!(require_present(root.path(), &body).is_err());
         assert!(require_present(root.path(), &format!("![one](artifact:{held})")).is_ok());
+    }
+
+    #[test]
+    fn artifact_syntax_in_code_links_and_prose_is_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let digest = "a".repeat(64);
+        let body = format!(
+            "`![one](artifact:short)`\n\n```\n![one](artifact:{digest})\n```\n\n\
+             [one](artifact:short) [two](artifact:{digest})\n\nartifact:short artifact:{digest}"
+        );
+        assert!(references(&body).is_empty());
+        assert!(missing(root.path(), &body).is_empty());
+        assert!(require_present(root.path(), &body).is_ok());
+    }
+
+    #[test]
+    fn malformed_image_destinations_are_reported_with_missing_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let absent = "a".repeat(64);
+        let uppercase = "A".repeat(64);
+        let overlong = format!("{absent}b");
+        let body = format!(
+            "![bad](artifact:short) ![absent](artifact:{absent}) ![bad](artifact:{uppercase}) \
+             ![bad again](artifact:short) ![bad](artifact:{overlong})"
+        );
+        assert_eq!(references(&body), vec![absent.clone()]);
+        assert_eq!(
+            missing(root.path(), &body),
+            vec![
+                "short".to_owned(),
+                absent,
+                uppercase.clone(),
+                overlong.clone(),
+            ]
+        );
+        for suffix in ["short", uppercase.as_str(), overlong.as_str()] {
+            let text = format!("# ![bad](artifact:{suffix})");
+            let error = require_present(root.path(), &text).unwrap_err().to_string();
+            assert!(error.contains(&format!("artifact:{suffix}")));
+            assert!(error.contains("64 lowercase ASCII hex digits"));
+        }
+    }
+
+    #[test]
+    fn full_card_text_includes_the_title_and_excludes_generated_reverse_links() {
+        let root = tempfile::tempdir().unwrap();
+        let held = store(root.path(), PNG, &Value::Null).unwrap();
+        let absent = "a".repeat(64);
+        let marker = crate::card::REVERSE_MARKER;
+        let text = format!(
+            "# ![heading](artifact:{held})\n\nCard body\n\n{marker}\n\n\
+             ![absent](artifact:{absent}) ![bad](artifact:short)"
+        );
+        assert_eq!(references(&text), vec![held]);
+        assert!(missing(root.path(), &text).is_empty());
+        assert!(require_present(root.path(), &text).is_ok());
+    }
+
+    #[test]
+    fn inline_reverse_marker_does_not_hide_authored_images() {
+        let authored = "a".repeat(64);
+        let generated = "b".repeat(64);
+        let marker = crate::card::REVERSE_MARKER;
+        let text = format!(
+            "This paragraph mentions {marker} inline.\r\n\r\n\
+             ![authored](artifact:{authored})\r\n\r\n  {marker} \r\n\r\n\
+             ![generated](artifact:{generated})"
+        );
+        assert_eq!(references(&text), vec![authored]);
     }
 
     #[test]

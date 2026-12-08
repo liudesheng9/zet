@@ -38,7 +38,7 @@ use crate::zt::Zt;
 use crate::{canon, lockcheck, prepare};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The record both branches write beside the manifest.
@@ -313,10 +313,10 @@ fn occupancy(cards: &[Value], list: &ListRead, conflicts: &mut Vec<Conflict>) ->
         .filter(|card| immediate_side_child(&pstr(card, "address"), &list.address))
         .collect();
     children.sort_by_key(|card| address_key(&pstr(card, "address")));
-    let row_of: BTreeMap<&str, usize> = list.rows.iter().map(|row| (row.term.as_str(), row.row)).collect();
+    let row_of: HashMap<&str, usize> = list.rows.iter().map(|row| (row.term.as_str(), row.row)).collect();
     let mut occupying: Vec<String> = Vec::new();
     let mut why: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut last_row = 0usize;
     for (index, child) in children.iter().enumerate() {
         let at = pstr(child, "address");
@@ -358,15 +358,13 @@ fn occupancy(cards: &[Value], list: &ListRead, conflicts: &mut Vec<Conflict>) ->
             ),
         ));
     }
-    let heads: Vec<String> = children.iter().map(|card| pstr(card, "address")).collect();
+    let heads: HashSet<&str> = children.iter().filter_map(|card| card["address"].as_str()).collect();
     let parts = cards
         .iter()
-        .filter(|card| {
-            let at = pstr(card, "address");
-            heads.iter().any(|head| below(&at, head))
-        })
+        .filter_map(|card| card["address"].as_str())
+        .filter(|at| descendant_head(at, &list.address).is_some_and(|head| heads.contains(head)))
         .count();
-    (heads.len(), parts, occupying)
+    (children.len(), parts, occupying)
 }
 
 /// The staged source state: the source's availability and hash, and its section slices. `-Sections`
@@ -715,11 +713,11 @@ fn immediate_side_child(address: &str, parent: &str) -> bool {
     !rest.is_empty() && !rest.contains(['/', '|']) && rest.chars().all(|ch| ch.is_ascii_lowercase())
 }
 
-/// Whether `address` lies below `parent` (`parent/1`, `parent|a`, `parent|a/1`).
-fn below(address: &str, parent: &str) -> bool {
-    !parent.is_empty()
-        && address != parent
-        && (address.starts_with(&format!("{parent}/")) || address.starts_with(&format!("{parent}|")))
+/// The possible immediate Side head above a descendant of the Term list.
+fn descendant_head<'a>(address: &'a str, list: &str) -> Option<&'a str> {
+    let label_and_suffix = address.strip_prefix(list)?.strip_prefix('|')?;
+    let label_end = label_and_suffix.find(['/', '|'])?;
+    Some(&address[..list.len() + 1 + label_end])
 }
 
 #[cfg(test)]
@@ -873,8 +871,8 @@ mod tests {
         assert!(!immediate_side_child("Key/1|a|b|c", &list.address));
         assert!(!immediate_side_child("Key/1|a/1", &list.address));
         assert!(!immediate_side_child("Key/1|ab", &list.address));
-        assert!(below("Key/1|a|b/1", "Key/1|a|b"));
-        assert!(!below("Key/1|a|b", "Key/1|a|b"));
-        assert!(!below("Key/1|a|bb", "Key/1|a|b"));
+        assert_eq!(descendant_head("Key/1|a|b/1", &list.address), Some("Key/1|a|b"));
+        assert_eq!(descendant_head("Key/1|a|b", &list.address), None);
+        assert_eq!(descendant_head("Key/1|a|bb", &list.address), None);
     }
 }

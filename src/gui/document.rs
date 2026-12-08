@@ -2,16 +2,18 @@
 //! Markdown document the Scholar Archive manages, beside the slip-box: a PDF goes to the
 //! browser's own viewer, and a Markdown document is set as a reading page whose figures come
 //! through the bridge and whose TeX is typeset as the reader scrolls. Each figure on the page
-//! carries an id (`fig-<file stem>`), so a Card's figure can open its place in the book.
+//! carries an id derived from its archive path, so a Card's figure can open its place in the book.
 //!
-//! The bridge may take seconds for a large document, so each request runs on a thread of its
-//! own and never holds up the slip-box.
+//! The bridge may take seconds for a large document. A separate worker pool keeps those requests
+//! off the slip-box's request threads.
 
 use super::{escape_html, header, normalize_math_delimiters, respond_text};
 use crate::scholar::{Bridge, Document};
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use tiny_http::{Request, Response};
 
@@ -20,11 +22,53 @@ pub(super) const DOC_JS: &str = include_str!("doc.js");
 /// The reading page may run only this server's scripts, so raw HTML in a book cannot act.
 const READING_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
-/// Answer `/scholar/file/<id>` or `/scholar/figure/<file_id>?path=…` on a thread of its own.
+struct DocumentJob {
+    request: Request,
+    path: String,
+    query: BTreeMap<String, String>,
+}
+
+struct DocumentPool(SyncSender<DocumentJob>);
+
+impl DocumentPool {
+    fn start() -> Option<Self> {
+        let (send, receive) = sync_channel::<DocumentJob>(16);
+        let receive = Arc::new(Mutex::new(receive));
+        for worker in 0..2 {
+            let receive = Arc::clone(&receive);
+            let _worker = thread::Builder::new()
+                .name(format!("zt-gui-document-{worker}"))
+                .spawn(move || loop {
+                    // Only receiving is serialized. Release the mutex before calling the bridge.
+                    let job = receive.lock().unwrap().recv();
+                    let Ok(DocumentJob { request, path, query }) = job else {
+                        break;
+                    };
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| answer(request, &path, &query)));
+                })
+                .ok()?;
+        }
+        Some(Self(send))
+    }
+}
+
+/// Queue a Scholar request without making the GUI's request thread wait for a worker.
 pub(super) fn serve(request: Request, path: String, query: BTreeMap<String, String>) {
-    thread::spawn(move || {
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| answer(request, &path, &query)));
-    });
+    static POOL: OnceLock<Option<DocumentPool>> = OnceLock::new();
+    let job = DocumentJob { request, path, query };
+    let rejected = match POOL.get_or_init(DocumentPool::start) {
+        Some(pool) => match pool.0.try_send(job) {
+            Ok(()) => return,
+            Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => job,
+        },
+        None => job,
+    };
+    respond_text(
+        rejected.request,
+        503,
+        "text/plain; charset=utf-8",
+        "Scholar Archive document service is busy or unavailable".to_string(),
+    );
 }
 
 fn answer(request: Request, path: &str, query: &BTreeMap<String, String>) {
@@ -44,7 +88,7 @@ fn answer(request: Request, path: &str, query: &BTreeMap<String, String>) {
             ),
         }
     } else if let (Some(file_id), Some(figure), Some(sha)) = (id("/scholar/explanation/"), query.get("path"), query.get("sha")) {
-        // A figure's explanation comes from the Scholar Archive, here and only here, on this thread of its own.
+        // A figure's explanation comes from the Scholar Archive on the document worker.
         let found = Bridge::connect().and_then(|mut bridge| bridge.explanation(file_id, figure, sha));
         match found {
             Ok(held) => respond_text(request, 200, "application/json", serde_json::json!({ "explanation": held }).to_string()),
@@ -206,7 +250,7 @@ fn reading_page(text: &str, document: &Document) -> String {
 }
 
 /// The document's Markdown as HTML. Relative images become this server's `/scholar/figure/`
-/// addresses, each with the id `fig-<file stem>` and its explanation below it; TeX becomes math
+/// addresses, each with a path-based id and its explanation below it; TeX becomes math
 /// spans for KaTeX.
 fn render_document(text: &str, document: &Document, explained: &BTreeMap<String, String>) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
@@ -263,21 +307,16 @@ fn render_document(text: &str, document: &Document, explained: &BTreeMap<String,
     output
 }
 
-/// The id a figure carries on a reading page: `fig-` and its file name without the extension.
+/// The id a figure carries on a reading page: `fig-` and the full UTF-8 path in hex.
 pub(crate) fn figure_anchor(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-    let stem = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>();
-    format!("fig-{stem}")
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut anchor = String::with_capacity(4 + 2 * path.len());
+    anchor.push_str("fig-");
+    for byte in path.bytes() {
+        anchor.push(char::from(HEX[usize::from(byte >> 4)]));
+        anchor.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+    anchor
 }
 
 /// A relative image address of a document in `folder`, as a path below the archive's `files/`.
@@ -410,10 +449,10 @@ mod tests {
             &book(),
             &BTreeMap::new(),
         );
-        assert!(
-            html.contains("<img id=\"fig-0b30f66\" src=\"/scholar/figure/83?path=Books/MWG/images/0b30f66.jpg\""),
-            "{html}"
-        );
+        let path = "Books/MWG/images/0b30f66.jpg";
+        let anchor = "fig-426f6f6b732f4d57472f696d616765732f306233306636362e6a7067";
+        assert_eq!(figure_anchor(path), anchor);
+        assert!(html.contains(&format!("<img id=\"{anchor}\" src=\"/scholar/figure/83?path={path}\"")), "{html}");
         assert!(html.contains("class=\"math math-inline\""), "{html}");
         // Raw HTML passes through, but the page's policy runs only this server's scripts.
         let scripts = READING_POLICY
@@ -423,6 +462,12 @@ mod tests {
         assert_eq!(scripts, Some("script-src 'self'"));
         let page = reading_page("x", &book());
         assert!(page.contains("<script src=\"/doc.js\"></script>"));
-        assert_eq!(figure_anchor("Books/MWG/images/0b30f66.jpg"), "fig-0b30f66");
+    }
+
+    #[test]
+    fn figure_anchors_distinguish_directories_extensions_and_unicode() {
+        let paths = ["a-b.png", "a/b.png", "c/b.png", "a/b.jpg", "a/图.png", "a/画.png"];
+        let anchors: std::collections::BTreeSet<_> = paths.into_iter().map(figure_anchor).collect();
+        assert_eq!(anchors.len(), paths.len());
     }
 }

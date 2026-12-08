@@ -3,7 +3,6 @@ use rusqlite::Connection;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use crate::*;
 
@@ -12,7 +11,11 @@ mod station;
 
 use command::{CommandResult, Execution, Interaction, Pointer, SessionState};
 
-pub(crate) fn run_session(root: PathBuf) -> Result<()> {
+pub(crate) fn run_session(
+    root: PathBuf,
+    verify_ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let _session = admit_registration(&root, verify_ready)?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
         return cmd_tui_session(root);
     }
@@ -131,8 +134,6 @@ where
 }
 
 fn cmd_line_session(root: PathBuf) -> Result<()> {
-    register_session(&root)?;
-    let guard = SessionGuard { root: root.clone() };
     let mut state = SessionState::root();
     print_view(&root, &state)?;
     let stdin = io::stdin();
@@ -147,15 +148,14 @@ fn cmd_line_session(root: PathBuf) -> Result<()> {
             break;
         }
         let line = line.trim_end_matches(['\r', '\n']).to_string();
-        // A station detached (or a Card deleted) by another client since the last view is reported
-        // before this command runs, never acted on.
-        if let Some(notice) = command::recover_missing_pointer(&root, &mut state)? {
-            println!("{notice}");
-        }
+        let mut recovery = None;
         let execution = {
             let mut interaction = LineInteraction { input: &mut input };
-            command::execute(&root, &mut state, &line, &mut interaction)
+            command::dispatch(&root, &mut state, &line, &mut interaction, &mut recovery)
         };
+        if let Some(notice) = &recovery {
+            println!("{notice}");
+        }
         match execution {
             Ok(Execution::Exit) => break,
             Ok(Execution::Continue(result)) => {
@@ -167,10 +167,15 @@ fn cmd_line_session(root: PathBuf) -> Result<()> {
             }
             Err(err) => {
                 println!("{err:#}");
+                if let Some(notice) = command::recover_missing_pointer(&root, &mut state)? {
+                    println!("{notice}");
+                    print_view(&root, &state)?;
+                } else if recovery.is_some() {
+                    print_view(&root, &state)?;
+                }
             }
         }
     }
-    drop(guard);
     Ok(())
 }
 
@@ -493,8 +498,8 @@ fn card_view_lines(conn: &Connection, target: &str, show_neighbors: bool) -> Res
     Ok(lines)
 }
 
-pub(crate) struct SessionGuard {
-    pub(crate) root: PathBuf,
+struct SessionGuard {
+    root: PathBuf,
 }
 
 impl Drop for SessionGuard {
@@ -504,28 +509,44 @@ impl Drop for SessionGuard {
 }
 
 pub(crate) fn session_count(root: &Path) -> i64 {
-    update_session_pids(root, process_exists, |_| {})
-        .map(|active| active.len())
-        .unwrap_or_else(|_| active_session_pids(root, process_exists).len()) as i64
+    // Status can fall back to the recorded count without pruning uncertain PIDs.
+    hold_registration(root)
+        .and_then(|registration| registration.prune())
+        .or_else(|_| read_session_pids(root))
+        .map_or(0, |active| active.len() as i64)
 }
 
-fn active_session_pids(root: &Path, alive: impl Fn(u32) -> bool) -> Vec<u32> {
-    fs::read_to_string(sessions_path(root))
-        .ok()
-        .map(|value| {
-            value
-                .lines()
-                .filter_map(|line| line.trim().parse::<u32>().ok())
-                .filter(|pid| alive(*pid))
-                .collect()
-        })
-        .unwrap_or_default()
+fn read_session_pids(root: &Path) -> Result<Vec<u32>> {
+    let path = sessions_path(root);
+    let value = match fs::read_to_string(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    Ok(value
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect())
+}
+
+fn active_session_pids(root: &Path, alive: impl Fn(u32) -> io::Result<bool>) -> Result<Vec<u32>> {
+    let mut active = Vec::new();
+    for pid in read_session_pids(root)? {
+        let running = alive(pid)
+            .with_context(|| format!("could not determine whether Session PID {pid} is running"))?;
+        if running {
+            active.push(pid);
+        }
+    }
+    Ok(active)
 }
 
 /// The Session-registration lock, held from the active-Session check through the commit that
 /// depends on it (S12, #135 R270–R271). Session registration takes the same lock, so a Session that
-/// starts while this guard is held waits before it records its pid. The edit lock is always taken
-/// before this one, and registration never waits for the edit lock while holding it.
+/// starts while this guard is held waits before it records its pid. When a caller also needs
+/// the lifecycle or edit lock, it takes that lock before the registration lock.
 pub(crate) struct RegistrationGuard {
     root: PathBuf,
     _file: fs::File,
@@ -534,13 +555,7 @@ pub(crate) struct RegistrationGuard {
 /// Take the Session-registration lock. Dropping the guard releases it.
 pub(crate) fn hold_registration(root: &Path) -> Result<RegistrationGuard> {
     let path = sessions_lock_path(root);
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
+    let file = open_service_lock(&path)?;
     file.lock()
         .with_context(|| format!("failed to lock {}", path.display()))?;
     Ok(RegistrationGuard {
@@ -549,11 +564,40 @@ pub(crate) fn hold_registration(root: &Path) -> Result<RegistrationGuard> {
     })
 }
 
+/// Take the registration lock if it is immediately available.
+pub(crate) fn try_hold_registration(root: &Path) -> Result<Option<RegistrationGuard>> {
+    let path = sessions_lock_path(root);
+    let file = open_service_lock(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(RegistrationGuard {
+            root: root.to_path_buf(),
+            _file: file,
+        })),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("failed to lock {}", path.display()))
+        }
+    }
+}
+
 impl RegistrationGuard {
     /// The pids of the Sessions still open, pruning dead pids from `zt.sessions` while the guard is
     /// held, so the check and the change it protects cannot interleave with a registration (R270).
     pub(crate) fn prune(&self) -> Result<Vec<u32>> {
-        let active = active_session_pids(&self.root, process_exists);
+        self.prune_with(probe_process)
+    }
+
+    fn prune_with(&self, alive: impl Fn(u32) -> io::Result<bool>) -> Result<Vec<u32>> {
+        self.update(alive, |_| {})
+    }
+
+    fn update(
+        &self,
+        alive: impl Fn(u32) -> io::Result<bool>,
+        change: impl FnOnce(&mut Vec<u32>),
+    ) -> Result<Vec<u32>> {
+        let mut active = active_session_pids(&self.root, alive)?;
+        change(&mut active);
         write_session_pids(&self.root, &active)?;
         Ok(active)
     }
@@ -564,29 +608,39 @@ impl RegistrationGuard {
 /// never drop each other's pid.
 fn update_session_pids(
     root: &Path,
-    alive: impl Fn(u32) -> bool,
+    alive: impl Fn(u32) -> io::Result<bool>,
     change: impl FnOnce(&mut Vec<u32>),
 ) -> Result<Vec<u32>> {
-    let _guard = hold_registration(root)?;
-    let mut active = active_session_pids(root, alive);
-    change(&mut active);
-    write_session_pids(root, &active)?;
-    Ok(active)
+    hold_registration(root)?.update(alive, change)
 }
 
-pub(crate) fn register_session(root: &Path) -> Result<()> {
-    let pid = std::process::id();
-    update_session_pids(root, process_exists, |active| {
-        if !active.contains(&pid) {
-            active.push(pid);
+fn admit_registration(
+    root: &Path,
+    verify_ready: impl FnOnce(&Path) -> Result<()>,
+) -> Result<SessionGuard> {
+    loop {
+        let lifecycle = lock_lifecycle(root)?;
+        if let Some(registration) = try_hold_registration(root)? {
+            verify_ready(root)?;
+            let pid = std::process::id();
+            registration.update(probe_process, |active| {
+                if !active.contains(&pid) {
+                    active.push(pid);
+                }
+            })?;
+            return Ok(SessionGuard {
+                root: root.to_path_buf(),
+            });
         }
-    })
-    .map(drop)
+        // Wait for the current holder without blocking service transitions. Retry in lock order.
+        drop(lifecycle);
+        drop(hold_registration(root)?);
+    }
 }
 
 fn unregister_session(root: &Path) -> Result<()> {
     let pid = std::process::id();
-    update_session_pids(root, process_exists, |active| {
+    update_session_pids(root, probe_process, |active| {
         active.retain(|active_pid| *active_pid != pid);
     })
     .map(drop)
@@ -602,29 +656,64 @@ fn write_session_pids(root: &Path, pids: &[u32]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+/// A legacy daemon without a lifetime lock may still be live if probing fails.
 pub(crate) fn process_exists(pid: u32) -> bool {
-    let filter = format!("PID eq {pid}");
-    Command::new("tasklist")
-        .args(["/FI", &filter, "/NH"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-        .unwrap_or(false)
+    probe_process(pid).unwrap_or(true)
+}
+
+#[cfg(windows)]
+fn probe_process(pid: u32) -> io::Result<bool> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_PARAMETER, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    // OpenProcess returned a new handle. Keep it open until the zero-time wait finishes.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(false),
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_FAILED => Err(io::Error::last_os_error()),
+        result => Err(io::Error::other(format!(
+            "unexpected process wait result {result}"
+        ))),
+    }
 }
 
 #[cfg(not(windows))]
-pub(crate) fn process_exists(pid: u32) -> bool {
-    Command::new("sh")
+fn probe_process(pid: u32) -> io::Result<bool> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    let output = std::process::Command::new("sh")
         .args(["-c", &format!("kill -0 {pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()
-        .is_some_and(|status| status.success())
+        .env("LC_ALL", "C")
+        .output()?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    let stderr = std::str::from_utf8(&output.stderr)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if output.status.code() == Some(1) && stderr.trim_end().ends_with("No such process") {
+        return Ok(false);
+    }
+    Err(io::Error::other(format!(
+        "kill -0 exited with {}: {}",
+        output.status,
+        stderr.trim()
+    )))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1113,9 +1202,7 @@ fn paste_command_bar(command: &mut String, clipboard: &mut dyn ClipboardAccess) 
     Ok(())
 }
 
-struct TuiGuard {
-    root: PathBuf,
-}
+struct TuiGuard;
 
 impl Drop for TuiGuard {
     fn drop(&mut self) {
@@ -1127,21 +1214,20 @@ impl Drop for TuiGuard {
         .ok();
         // ConPTY needs cooked input restored after the terminal UI has been left.
         crossterm::terminal::disable_raw_mode().ok();
-        unregister_session(&self.root).ok();
     }
 }
 
 fn cmd_tui_session(root: PathBuf) -> Result<()> {
-    register_session(&root)?;
     crossterm::terminal::enable_raw_mode()?;
+    let _guard = TuiGuard;
     crossterm::execute!(
         io::stdout(),
         crossterm::terminal::EnterAlternateScreen,
         crossterm::event::EnableMouseCapture
     )?;
-    let _guard = TuiGuard { root: root.clone() };
     let mut state = SessionState::root();
     let mut command = String::new();
+    let mut pending_recovery = None;
     let mut view = TuiView::default();
     let mut clipboard = SessionClipboard::new();
     let mut selection = None;
@@ -1162,10 +1248,7 @@ fn cmd_tui_session(root: PathBuf) -> Result<()> {
                         view.message =
                             StatusMessage::Error(format!("clipboard copy failed: {error:#}"));
                     }
-                    frame = draw_tui(&root, &state, &view, &command, selection.as_ref())?;
-                    continue;
-                }
-                if is_paste_shortcut(&key) {
+                } else if is_paste_shortcut(&key) {
                     match paste_command_bar(&mut command, &mut clipboard) {
                         Ok(()) => selection = None,
                         Err(error) => {
@@ -1173,49 +1256,61 @@ fn cmd_tui_session(root: PathBuf) -> Result<()> {
                                 StatusMessage::Error(format!("clipboard paste failed: {error:#}"));
                         }
                     }
-                    frame = draw_tui(&root, &state, &view, &command, selection.as_ref())?;
-                    continue;
-                }
-                selection = None;
-                match key.code {
-                    _ if is_plain_ctrl_c(&key) => {
-                        break;
-                    }
-                    crossterm::event::KeyCode::Char(ch) => command.push(ch),
-                    crossterm::event::KeyCode::Backspace => {
-                        command.pop();
-                    }
-                    crossterm::event::KeyCode::Enter => {
-                        let line = command.trim().to_string();
-                        command.clear();
-                        let mut interaction = TuiInteraction {
-                            clipboard: &mut clipboard,
-                            warnings: Vec::new(),
-                        };
-                        let execution =
-                            command::execute(&root, &mut state, &line, &mut interaction);
-                        let warnings = std::mem::take(&mut interaction.warnings);
-                        match execution {
-                            Ok(Execution::Exit) => break,
-                            Ok(Execution::Continue(result)) => {
-                                present_tui_result(result, &mut view);
-                                // An accepted write's warnings take the status row the Session
-                                // already uses for its own notices (S15-AC05).
-                                if !warnings.is_empty() {
-                                    view.message = StatusMessage::Info(warnings.join(" | "));
+                } else {
+                    selection = None;
+                    match key.code {
+                        _ if is_plain_ctrl_c(&key) => break,
+                        crossterm::event::KeyCode::Char(ch) => command.push(ch),
+                        crossterm::event::KeyCode::Backspace => {
+                            command.pop();
+                        }
+                        crossterm::event::KeyCode::Enter => {
+                            let line = command.trim().to_string();
+                            command.clear();
+                            let mut interaction = TuiInteraction {
+                                clipboard: &mut clipboard,
+                                warnings: Vec::new(),
+                            };
+                            let execution = command::dispatch(
+                                &root,
+                                &mut state,
+                                &line,
+                                &mut interaction,
+                                &mut pending_recovery,
+                            );
+                            let mut warnings = std::mem::take(&mut interaction.warnings);
+                            match execution {
+                                Ok(Execution::Exit) => break,
+                                Ok(Execution::Continue(result)) => {
+                                    present_tui_result(result, &mut view);
+                                    if let Some(notice) = pending_recovery.take() {
+                                        if let StatusMessage::Info(text) = &view.message {
+                                            warnings.insert(0, text.clone());
+                                        }
+                                        warnings.insert(0, notice);
+                                    }
+                                    if !warnings.is_empty() {
+                                        view.message = StatusMessage::Info(warnings.join(" | "));
+                                    }
+                                }
+                                Err(err) => {
+                                    let error = match pending_recovery.take() {
+                                        Some(notice) => format!("{notice} | {err:#}"),
+                                        None => format!("{err:#}"),
+                                    };
+                                    view.message = StatusMessage::Error(error);
                                 }
                             }
-                            Err(err) => view.message = StatusMessage::Error(format!("{err:#}")),
                         }
+                        crossterm::event::KeyCode::Esc if command.is_empty() => {
+                            view.panel = None;
+                            view.scroll = 0;
+                        }
+                        crossterm::event::KeyCode::Esc => command.clear(),
+                        crossterm::event::KeyCode::PageDown => view.scroll = frame.scrolled_down(),
+                        crossterm::event::KeyCode::PageUp => view.scroll = frame.scrolled_up(),
+                        _ => {}
                     }
-                    crossterm::event::KeyCode::Esc if command.is_empty() => {
-                        view.panel = None;
-                        view.scroll = 0;
-                    }
-                    crossterm::event::KeyCode::Esc => command.clear(),
-                    crossterm::event::KeyCode::PageDown => view.scroll = frame.scrolled_down(),
-                    crossterm::event::KeyCode::PageUp => view.scroll = frame.scrolled_up(),
-                    _ => {}
                 }
             }
             crossterm::event::Event::Mouse(mouse) => {
@@ -1275,9 +1370,19 @@ fn cmd_tui_session(root: PathBuf) -> Result<()> {
             }
             _ => continue,
         }
+        if command.trim().is_empty() {
+            pending_recovery = None;
+        }
         if let Some(notice) = command::recover_missing_pointer(&root, &mut state)? {
+            if !command.trim().is_empty() {
+                pending_recovery = Some(notice.clone());
+            }
+            let previous = std::mem::take(&mut view.message);
             present_tui_result(CommandResult::Navigated, &mut view);
-            view.message = StatusMessage::Info(notice);
+            view.message = match previous {
+                StatusMessage::Error(error) => StatusMessage::Error(format!("{error} | {notice}")),
+                _ => StatusMessage::Info(notice),
+            };
         }
         frame = draw_tui(&root, &state, &view, &command, selection.as_ref())?;
     }
@@ -1410,42 +1515,67 @@ fn draw_tui(
     command: &str,
     selection: Option<&ScreenSelection>,
 ) -> Result<TuiFrame> {
-    let conn = open_db(root)?;
+    let conn = open_existing_db(root)?;
     let link_lifecycle = link_lifecycle(&conn)?;
     let content = match &view.panel {
         Some(panel) => panel.clone(),
         None => view_lines(&conn, state.pointer(), state.workspace())?,
     };
-    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+    let size = crossterm::terminal::size().unwrap_or((80, 24));
+    let (frame, cursor) = layout_tui(&content, &link_lifecycle, view, command, size);
+    let mut stdout = io::stdout();
+    crossterm::queue!(
+        stdout,
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+        crossterm::cursor::MoveTo(0, 0)
+    )?;
+    for (row_index, row) in frame.screen.rows.iter().enumerate() {
+        queue_screen_row(&mut stdout, row_index as u16, row)?;
+    }
+    if let Some(selection) = selection {
+        queue_screen_selection(&mut stdout, &frame.screen, *selection)?;
+    }
+    crossterm::queue!(stdout, crossterm::cursor::MoveTo(cursor.column, cursor.row))?;
+    stdout.flush()?;
+    Ok(frame)
+}
+
+fn layout_tui(
+    content: &[ViewLine],
+    link_lifecycle: &crate::link::LinkLifecycle,
+    view: &TuiView,
+    command: &str,
+    (width, height): (u16, u16),
+) -> (TuiFrame, ScreenPosition) {
     let width = width.max(1);
-    let height = height.max(3);
+    let height = usize::from(height.max(1));
     let (message_segments, message_rows) = match &view.message {
         StatusMessage::None => (Vec::new(), 1),
         StatusMessage::Info(text) => status_line(text, Ink::Plain, width),
         StatusMessage::Error(text) => status_line(text, Ink::StatusError, width),
     };
-    let command_row = height - 1;
-    let message_row = command_row - message_rows as u16;
+    let command_row = height.saturating_sub(1);
+    let message_row = command_row.saturating_sub(message_rows);
     let total_lines = content.len();
     let scroll = view.scroll.min(total_lines.saturating_sub(1));
 
     let mut builder = ScreenBuilder::new(width);
     let mut visible_lines = 0;
     for line in content.iter().skip(scroll) {
-        let remaining = (message_row as usize).saturating_sub(builder.len());
+        let remaining = message_row.saturating_sub(builder.len());
         if remaining == 0 {
             break;
         }
-        let segments = segments_of(line, &link_lifecycle);
+        let segments = segments_of(line, link_lifecycle);
         if !builder.try_push_line(&segments, remaining) {
             break;
         }
         visible_lines += 1;
-        if builder.len() >= message_row as usize {
+        if builder.len() >= message_row {
             break;
         }
     }
-    while builder.len() < message_row as usize {
+    while builder.len() < message_row {
         builder.push_line(&[]);
     }
 
@@ -1460,49 +1590,31 @@ fn draw_tui(
     } else {
         message_segments
     };
-    builder.try_push_line(&message_segments, message_rows);
-    while builder.len() < message_row as usize + message_rows {
+    builder.try_push_line(&message_segments, command_row.saturating_sub(message_row));
+    while builder.len() < command_row {
         builder.push_line(&[]);
     }
 
     let command_text = command_bar_text(command, width);
-    builder.push_line(&[LineSegment::plain(&command_text)]);
-    while builder.len() < height as usize {
-        builder.push_line(&[]);
-    }
+    builder.try_push_line(&[LineSegment::plain(&command_text)], 1);
     let screen = RenderedScreen {
         rows: builder.rows,
         links: builder.links,
     };
 
-    let mut stdout = io::stdout();
-    crossterm::queue!(
-        stdout,
-        crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
-        crossterm::cursor::MoveTo(0, 0)
-    )?;
-    for (row_index, row) in screen.rows.iter().enumerate() {
-        queue_screen_row(&mut stdout, row_index as u16, row)?;
-    }
-    if let Some(selection) = selection {
-        queue_screen_selection(&mut stdout, &screen, *selection)?;
-    }
-    crossterm::queue!(
-        stdout,
-        crossterm::cursor::MoveTo(
-            (tui_text_width(&command_text) as u16).min(width.saturating_sub(1)),
-            command_row
-        )
-    )?;
-    stdout.flush()?;
-    Ok(TuiFrame {
+    let cursor = ScreenPosition {
+        column: (tui_text_width(&command_text) as u16).min(width.saturating_sub(1)),
+        row: command_row as u16,
+    };
+    let frame = TuiFrame {
         links: screen.links.clone(),
         screen,
         scroll,
         visible_lines,
         total_lines,
-        content_rows: message_row as usize,
-    })
+        content_rows: message_row,
+    };
+    (frame, cursor)
 }
 
 /// One status message as rendered runs and the rows it takes (S15, #157): a long warning or error
@@ -2831,7 +2943,7 @@ fn line_select_literature_edit_part<R: BufRead>(input: &mut R) -> Result<EditPar
 }
 
 fn print_view(root: &Path, state: &SessionState) -> Result<()> {
-    let conn = open_db(root)?;
+    let conn = open_existing_db(root)?;
     let lifecycle = link_lifecycle(&conn)?;
     for line in view_lines(&conn, state.pointer(), state.workspace())? {
         println!("{}", rendered_view_text(&line, &lifecycle));
@@ -2856,12 +2968,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn views_require_an_existing_archive() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let state = SessionState::root();
+
+        assert!(print_view(root, &state).is_err());
+        assert!(!db_path(root).exists());
+        assert!(draw_tui(root, &state, &TuiView::default(), "", None).is_err());
+        assert!(!db_path(root).exists());
+    }
+
+    #[test]
+    fn short_tui_keeps_the_command_row_when_a_status_wraps() {
+        let lifecycle = rendering_lifecycle();
+        let view = TuiView {
+            message: StatusMessage::Error("an error long enough to fill three rows".to_string()),
+            ..TuiView::default()
+        };
+        let content = [ViewLine::Plain("Card text".to_string())];
+        for reported_height in 0..=5 {
+            let height = usize::from(reported_height.max(1));
+            let (frame, cursor) = layout_tui(&content, &lifecycle, &view, "long input", (4, reported_height));
+            assert_eq!(frame.screen.rows.len(), height);
+            assert_eq!(usize::from(cursor.row), height - 1);
+            assert_eq!(frame.content_rows, height.saturating_sub(4));
+            assert_eq!(frame.screen.rows[height - 1].glyphs[0].ch, '>');
+        }
+    }
+
+    #[test]
+    fn session_admission_rechecks_readiness_before_recording_the_pid() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let refused = admit_registration(root, |root| {
+            assert!(try_hold_registration(root)?.is_none());
+            require_ready_service(root)
+        });
+        let error = refused.err().expect("the service is down");
+        assert_eq!(error.to_string(), "service is not up");
+        assert!(!sessions_path(root).exists());
+    }
+
+    #[test]
     fn sessions_that_register_at_the_same_moment_all_stay_registered() {
         let root = tempfile::tempdir().unwrap();
-        // A slow liveness check, like `tasklist`, widens the window between read and write.
+        // A slow liveness check widens the window between read and write.
         let alive = |_pid: u32| {
             std::thread::sleep(std::time::Duration::from_millis(5));
-            true
+            Ok(true)
         };
         let threads = (1..=12u32)
             .map(|pid| {
@@ -2874,9 +3029,46 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
-        let mut registered = active_session_pids(root.path(), |_| true);
+        let mut registered = read_session_pids(root.path()).unwrap();
         registered.sort_unstable();
         assert_eq!(registered, (1..=12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn prune_preserves_the_session_file_when_a_pid_probe_fails() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let path = sessions_path(root);
+        let original = b"41\n42\n";
+        fs::write(&path, original).unwrap();
+        let registration = hold_registration(root).unwrap();
+
+        let error = registration
+            .prune_with(|pid| match pid {
+                41 => Ok(false),
+                42 => Err(io::Error::new(io::ErrorKind::PermissionDenied, "probe failed")),
+                _ => panic!("unexpected PID {pid}"),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("Session PID 42"));
+        assert_eq!(fs::read(&path).unwrap().as_slice(), original);
+
+        assert_eq!(registration.prune_with(|pid| Ok(pid == 42)).unwrap(), vec![42]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "42");
+    }
+
+    #[test]
+    fn prune_distinguishes_a_missing_session_file_from_an_unreadable_one() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let path = sessions_path(root);
+        let registration = hold_registration(root).unwrap();
+        assert!(registration.prune().unwrap().is_empty());
+
+        let unreadable = [0xff];
+        fs::write(&path, unreadable).unwrap();
+        assert!(registration.prune().is_err());
+        assert_eq!(fs::read(&path).unwrap().as_slice(), &unreadable);
     }
 
     /// R231/S08-AC01: a Card can carry both marks at once, and each mark is read from that Card's own

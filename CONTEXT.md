@@ -1,20 +1,22 @@
 # ZT Note System
 
+Owner: Xingtong Chen
+
 ZT is a local note system built around addressable Markdown cards, with terminal navigation and a local GUI.
 
 ## Language
 
 **Card**:
-A note item in the system. A Card is one Markdown document: a `# Title` heading, a Markdown body, and a generated Reverse link section after the `<!-- zt:reverse-links -->` marker. It has a unique address.
+A note item in the system. A Card is one Markdown document with a `# Title` heading, a Markdown body, and a generated Reverse link section after the `<!-- zt:reverse-links -->` marker. It has a canonical citation address and can retain a permanent Handle.
 _Avoid_: Note item, note record
 
 **Regular Card**:
-A non-root Card in a Topic tree or Literature tree.
+A Card whose Filing Coordinate is below the Tree root in its Home. A non-root Coordinate of a Tree root leaves that Card a Tree root.
 _Avoid_: Normal Card
 
 **Card type**:
-What a Card holds: `idea` (the default), `event`, `finding`, `model`, `hub`, or `term`. Only Regular Cards can be Event, Finding, Model, Hub, or Term Cards; Topic and Literature Cards are always Idea Cards. The type stays with the Card when it moves.
-_Avoid_: Card kind (kind means Topic, Literature, or Regular), tag, category
+The kind of content a Card holds. The types are `idea` (the default), `event`, `finding`, `model`, `hub`, `term`, and `cited`. Tree roots are always Idea Cards. A Regular Card filed in a Connection tree may be an Idea, Event, or Finding Card. The type stays with the Card when it moves.
+_Avoid_: Card kind (kind means Topic, Literature, Connection root, or Regular), tag, category
 
 **Idea Card**:
 A Card of type `idea`: one idea or claim, in the Card's own words. Most Cards are Idea Cards.
@@ -92,39 +94,39 @@ What kind of work a Literature Card is: `history`, `economics`, `mathematics`, o
 _Avoid_: Card type (that is what a Card holds), category, tag
 
 **Tree root**:
-The Topic or Literature Card at the top of a tree. A Tree root has a direct successor but no side successors, cannot be moved, and deleting it deletes its whole tree.
+The defining Card of a Topic, Literature, or Connection tree. The Tree record names it in `trees.root_card_id`, and its Filing Coordinate is the tree's root Coordinate. It can take a Direct successor. The defining Coordinate cannot move or take a Side successor, and deleting the root uses the whole-tree delete plan. The same Card can stand at a non-root Secondary Coordinate.
 
 **Topic tree**:
-A Topic and all Regular Cards whose Location starts with `<topic>/`. Also called the idea tree.
+A Tree of role `topic` rooted at its Topic Card (`<topic>/0`). It holds the Filing Coordinates of its own Cards and can host Secondary Coordinates of Cards from any Tree or Workspace. Also called the idea tree.
 
 **Literature tree**:
-A Literature Card and all Regular Cards whose Location starts with `<citation-key>/`. Its Cards can never move to another tree, and Topic tree Cards can never move into it.
+A Tree of role `literature` rooted at its Literature Card (`<citation-key>`). It holds the Filing Coordinates of its own Cards and may host repeat Coordinates of those Cards, including its root. Filing stays within that Literature tree.
 _Avoid_: Reference tree
 
 **Connection tree**:
-关联树. An authored Folgezettel tree `~<n>` in which a person or agent places any Cards, or any set of Cards at once, from anywhere in the archive (including the same Card multiple times), arranges them freely on a spine (`~7/1`, `~7/2`, Side branches `~7/2|a`) whatever their Filing trees are, writes native Cards in it (`~7#4`), and records Tree connections between any two of its Coordinates. Its root Card `~7` has no special meaning: unlike a Literature root (the source's metadata) or a Topic root (a Topic), it is an ordinary Card that may hold a title, a body, or nothing (an untitled root is stored with its handle as its title and reads as untitled). A short shelf tag `purpose` is optional metadata. The root is citable as `[[~7]]`. Its number is never reused. There are meant to be many more Connection trees than Literature trees. See docs/multi-tree-coordinates-proposal.md, docs/connection-trees-free-proposal.md, and docs/multi-coordinate-cards-proposal.md.
+关联树. An authored Folgezettel tree `~<n>` in which a person or agent places any Cards, or any set of Cards at once, from anywhere in the archive (including the same Card multiple times), arranges them freely on a spine (`~7/1`, `~7/2`, Side branches `~7/2|a`) whatever their Homes are, writes native Cards in it (`~7#4`), and records Tree connections between any two of its Coordinates. Its defining Card `~7` may hold a title, a body, or nothing (an untitled root is stored with its Handle as its title and reads as untitled). A short shelf tag `purpose` is optional metadata. The root is citable as `[[~7]]` and can take a whole-tree Lock. Its number is never reused. There are meant to be many more Connection trees than Literature trees. See docs/multi-tree-coordinates-proposal.md, docs/connection-trees-free-proposal.md, and docs/multi-coordinate-cards-proposal.md.
 _Avoid_: Reading tree, working tree, relation tree, graph tree
 
 **Card identity**:
-The immutable `card_id` a Card receives once when it is created, independent of its Location or Citation key. It carries its immutable `owner_workspace` and a commit-enforced `filing_coord_id` pointing to its Filing Coordinate. A deleted Card's identity is retired (with its last address and title), never deleted or reused.
+The immutable `card_id` a Card receives once when it is created, independent of its citation address. It carries its immutable `owner_workspace` and a commit-enforced `filing_coord_id` pointing to its Filing Coordinate. A deleted Card's identity is retired (with its last address and title), never deleted or reused.
 
 **Coordinate**:
 坐标. One occurrence (`coord_id`, UUID) of a Card in any Tree (`Topic`, `Literature`, or `Connection`), stored uniformly in `coordinates` with `(tree_id, host_workspace, card_id, parent_coord_id, edge, slot, gloss)`. Every live Card has **at least one** Coordinate, and may hold **multiple** Coordinates across different Trees or **multiple** Coordinates in the **same** Tree (including beneath itself by Card identity, while `parent_coord_id` stays strictly acyclic). Its path (`3/2|a`, `Hart1995/4`, `~7/2|a`) is derived from the Tree topology and sparse `slot`; a Secondary Coordinate path is navigation-only and refused inside `[[…]]`, whereas `[label](place:<coord_id>)` bookmarks one specific occurrence. See docs/multi-coordinate-cards-proposal.md.
 _Avoid_: Copy, duplicate, placement (legacy storage term)
 
 **Filing Coordinate**:
-主归档坐标. The single distinguished Coordinate (`card_identity.filing_coord_id`) of a live Card in its `owner_workspace` that defines its canonical citation address (`Location`, `Citation key`, or Connection `Handle`), its write-gate context, and its membership in scholarly structural reports (`Model`, `Math`, `Term`, `Cited`, `Hub`). Changing it requires an explicit `refile_card` (or `promote_card`) operation within `owner_workspace`. Also referred to as a Card's **Home** coordinate.
+主归档坐标. The single distinguished Coordinate of a live Card, identified by `card_identity.filing_coord_id` and held in its `owner_workspace`. Its Tree and position determine the Card's canonical address (Location, Citation key, or Handle), write-gate context, and membership in Model, Math, Term, Cited, and Hub reports. A filing move can relocate that Coordinate, and `refile_card` can designate another Coordinate in the owner Workspace.
 _Avoid_: Primary copy
 
 **Secondary Coordinate**:
-次坐标. Any Coordinate of a Card other than its Filing Coordinate (`coord_id != card_identity.filing_coord_id`). It has its own parent, edge (`direct` or `side`), sparse `slot`, children, positional gloss, and Tree connections, without copying Card text, rewriting `[[…]]` Links, or altering scholarly structural reports. Topic trees admit Secondary Coordinates from any Tree directly onto standard Direct/Side slots (replacing retired `+k` mounts); Literature trees admit repeated Secondary Coordinates of their own filed Cards; Connection trees admit any Card freely.
+次坐标. Any Coordinate of a Card other than its Filing Coordinate (`coord_id != card_identity.filing_coord_id`). It has its own parent, edge (`direct` or `side`), sparse `slot`, children, positional gloss, and Tree connections. A Secondary Coordinate at a free slot leaves Card text, citation addresses, and scholarly filing unchanged. A splice that displaces a Filing Coordinate in a Topic or Literature tree is refused unless the operation explicitly authorizes that filing change. A free Side slot or a Connection tree (`~n`) can hold the occurrence without displacing the filing.
 _Avoid_: Topic-side mount (retired `+k` shelf), alias, copy
 
 **Home**:
-The Tree containing a Card's Filing Coordinate (Topic, Literature, or Connection tree). It decides the Card's canonical address, its write-gate context, and every scholarly structural report (Model, Math, Term, Cited, Hub). Adding or moving Secondary Coordinates never changes it; explicit `refile_card` or `promote_card` does.
+The Tree containing a Card's Filing Coordinate. Resolve `card_identity.filing_coord_id` to its Coordinate and follow `coordinates.tree_id` to the record in `trees`. That Tree supplies the Card's role, write-gate context, and Lock membership. For example, after Card `~7#4` is refiled into `~8`, its Home is `~8` and its Handle still cites it as `~7#4`.
 
 **Handle**:
-A permanent citation address issued by a Connection tree: `~7` for its root and `~7#4` for its fourth native Card. A handle is never reused and keeps naming its Card after the Card is promoted or refiled into a Topic tree and after its Connection tree is deleted. `/` always means tree traversal; `#` always means a handle.
+A permanent citation issued by a Connection tree, of the form `~<tree>` for its root or `~<tree>#<handle>` for a native Card. `[[~7#4]]` follows the same Card through moves, refiling and deletion of the issuing tree as long as the Card survives. A Handle is never reused. A path such as `~7/4` identifies a Coordinate for navigation.
 
 **Station**:
 A Coordinate viewed in the Terminal Session or a Connection tree (`coord_id`, bookmarked by `[label](place:<uuid>)`). Its derived coordinate path changes when the tree is reorganized; only a Filing Coordinate's canonical address or Handle may stand inside `[[…]]`.
@@ -155,26 +157,26 @@ The client-assigned, case-significant string address of a Literature Card. It is
 _Avoid_: Literature Location, Literature ID
 
 **Workspace**:
-One of the two halves of the archive: the **human** Workspace and the **agent** (AI agent) Workspace. Every tree belongs to exactly one Workspace, and every Card in a tree shares its Workspace. Addresses are unique across both Workspaces, so Links may cross them, but Cards and trees can never move between them. Archives created before Workspaces existed hold only human Cards.
+One of the two halves of the archive, **human** and **agent**. A Card has one immutable owner Workspace and files there. A Tree has one Workspace, which is the host Workspace of every Coordinate it holds. A Topic or Connection tree can host Secondary Coordinates of Cards owned by the other Workspace. Card addresses are unique across both Workspaces and Links may cross them.
 _Avoid_: Space, vault, account
 
 **Zone**:
-One of the two kinds of tree inside a Workspace: the Topic zone holds its Topic trees, and the Literature zone holds its Literature trees. Each Zone may hold many trees.
+The grouping of a Workspace's trees by role. The Topic, Literature, and Connection zones each hold the trees of that role. A Card's own Zone comes from its Home.
 _Avoid_: Section, folder
 
 **Access**:
-Which Workspaces a client may change. Every client may read both Workspaces. The human's own tools (the Session, the GUI, and shell commands) may change both; the MCP server may change only the agent Workspace, and refuses any change that would rewrite the body of a human Card. Regenerating a human Card's Reverse links is not a change to it.
+Which Workspaces a client may change. Every client may read both Workspaces. The human's own tools (the Session, the GUI, and shell commands) may change both. The MCP server may change only the agent Workspace and refuses any change that would rewrite the body of a human Card. Card writes use the owner Workspace. Coordinate writes use the host Workspace. Regenerating a human Card's Reverse links is not a change to it.
 
 **Lock**:
-One owner promise about one whole tree: until the owner unlocks it in the GUI, the tree takes no new Cards, none of its Cards changes its authored identity, address, Workspace or Card kind, and every Card its Links name outside the tree keeps its address and row identity. A Lock belongs to exactly one real Topic or Literature root, and one tree has at most one active Lock. Its history — the note, the end of the Lock, any integrity fault — stays in the archive after it ends.
+One owner promise about one whole Topic, Literature, or Connection tree, set and ended at its defining root. A tree has at most one active Lock. It seals the authored identity of Cards filed there and the tree's Coordinates and Tree connections. A Card belongs to the Lock of its Home, including a Connection Card whose Handle was issued by another tree. The Lock also pins external Cards named by members' Links or held at the tree's Coordinates. Its note, end, and any integrity faults stay in the archive after it ends.
 _Avoid_: Freeze, read-only flag, archive lock
 
 **Locked tree**:
-A tree whose active Lock still governs it. Its Cards stay readable, selectable, linkable, and usable in a Spread or as the target of a Reply; an authored write is refused for the owner and the agent alike, and the refusal names the Lock and its root.
+A tree whose active Lock still governs it. Its Cards stay readable, selectable, linkable, and usable in a Spread or as the target of a Reply. Authored writes to its filed Cards and changes to its hosted Coordinates and Tree connections are refused for owner and agent alike. The refusal names the Lock and its root.
 _Avoid_: Read-only tree, frozen note, closed topic
 
 **Pinned target**:
-A Card outside a Locked tree that one or more of its Cards name with a Link. Its authored body and metadata stay editable, but its address, row identity, Workspace and Card kind are frozen while any active Lock pins it. A Link to a Card that was already broken when the owner accepted the Lock is a warning and pins nothing, so a target that resolves later joins the promise only when the owner unlocks and locks again.
+A live Card with its Home outside a Locked tree that pins it. Both kinds of pin prevent deletion, a change to its citation address or Home, and replacement of its Filing Coordinate. A Link pin comes from a filed member's authored Link (including a Term use) and records its source Card and the target row. Rewriting that literal Link would edit the Locked source. A Coordinate pin comes from a hosted occurrence of the Card and records that Coordinate and the target's identity. The target's body stays editable subject to its own Home's Lock and Workspace access. An edit to a Coordinate-pinned Card can appear as advisory drift for that occurrence. Broken Links and Missing coordinates at lock time create no pin.
 _Avoid_: Frozen Card, referenced note, dependent Card
 
 **Emptied tree**:
@@ -198,7 +200,7 @@ The authenticated connection between ZET and the Scholar Archive. Each side has 
 _Avoid_: API, sync, import
 
 **Location**:
-A unique string address for a Topic or Regular Card, such as `1/0`, `1/1`, `1/2|c|4|b|b`, or `Smith2024/1|a`. The text before `/` is the tree id: a Topic number or a Citation key.
+A canonical filing address for a Topic Card or a Regular Card filed in a Topic or Literature tree, such as `1/0`, `1/1`, `1/2|c|4|b|b`, or `Smith2024/1|a`. The text before `/` is the tree's public key (a Topic number or a Citation key). A Secondary Coordinate can have the same path syntax and is addressed for navigation.
 _Avoid_: ID, path
 
 **Topic**:
@@ -218,7 +220,7 @@ One interactive terminal view with its own pointer, current Workspace, and comma
 _Avoid_: Window, shell
 
 **Link**:
-A Card-text reference written with the `[[target]]` macro. Its target is a Location or Citation key.
+A Card-text reference written with the `[[target]]` macro. Its target is a Location, Citation key, or Handle such as `[[~7#4]]`. Use `[label](place:<coord_id>)` to bookmark a specific Coordinate. A Secondary Coordinate path or Connection traversal path is refused in a Link.
 _Avoid_: Edge, relation
 
 **Broken link**:
@@ -230,11 +232,11 @@ Generated text on a target card showing which source cards link to it.
 _Avoid_: Backlink, inbound edge
 
 **Direct successor**:
-The single continuation card from another regular card. It is recorded with a number in the location.
+The single continuation of a Coordinate, recorded with a number in its path.
 _Avoid_: Direct success, next note
 
 **Side successor**:
-An alternative continuation from another regular card. It is recorded with a letter in the location, and a card may have many side successors.
+An alternative continuation of a non-root Coordinate. A Coordinate can have many Side successors. Each gets its letter label from its slot.
 _Avoid_: Side success, branch
 
 **GUI**:
@@ -294,7 +296,7 @@ A model a reader can build from nothing by reading only its own Cards in build o
 _Avoid_: Closed model, complete model
 
 **Elaboration level**:
-How the source builds a model, stored on its Model Card (never on a part): level 1, `concept` (in words), level 2, `formal` (in mathematics), or level 3, `empirical` (from data). Level 3 is a sibling of level 2 with its own rules, not a more elaborate formal model: the number only names the value. A Model Card without a level has not been classified, and its build report applies the formal rules. The book digest decides the level from how the source states the model, and builds each model only as far as its level asks.
+How the source builds a model, stored on its Model Card. Level 1 is `concept` (in words), level 2 is `formal` (in mathematics), and level 3 is `empirical` (from data). Formal and empirical models each have their own rules. A Model Card without a level is unclassified. The build report runs formal-model checks only when the Model Card explicitly has `Level::Formal` and has no Math form. The book digest decides the level from how the source states the model and builds it to that level.
 _Avoid_: Depth, detail level, maturity, tier
 
 **Concept model**:
@@ -314,7 +316,7 @@ What an Empirical model estimates, in words: the effect (or association) of what
 _Avoid_: Target, parameter of interest (for the words)
 
 **Specification**:
-One estimating equation of an Empirical model with everything that defines its estimate: the outcome, the regressor of interest, the fixed effects, the controls, the sample, the weights, the estimator and the standard errors (规格). The baseline specification stands on the main line; every other specification is a variant filed under the one it changes, and states that one change.
+One estimating equation of an Empirical model with the outcome, the regressor of interest, the fixed effects, the controls, the sample, the weights, the estimator and the standard errors (规格). A main-line specification is a baseline and needs a `rests-on` Link to a Data, Measure, or Sample member. An off-main-line specification is a variant filed under the specification it changes and states that one change. For `spec_unbound`, a variant may use either `rests-on` (`依赖`) or `relaxes` (`放宽`) to link to another Specification member. Only `rests-on` Links contribute premises to the build order.
 _Avoid_: Setting (of an empirical model), model column
 
 **Estimate part**:
@@ -334,7 +336,7 @@ A premise of a shared part that lies in the shared part's home model but is not 
 _Avoid_: Borrowed premise, leak
 
 **Math form**:
-What mathematical unit a Model Card states: `theory`, `definition`, `axiom`, `theorem`, `proposition`, `lemma`, or `corollary`. It is stored on the Model Card, never on a part; a Model Card without one is an ordinary model.
+The kind of mathematical unit a Model Card states. The forms are `theory`, `definition`, `axiom`, `theorem`, `proposition`, `lemma`, and `corollary`. Only the unit's Model Card can store the form. An Empirical Model Card cannot carry a Math form. This restriction applies at every write-gate stage. A Model Card without a form is an ordinary model.
 _Avoid_: Math type, statement kind, role
 
 **Unit**:

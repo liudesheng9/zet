@@ -489,12 +489,14 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
   if (tool === 'get_cards' && Array.isArray(args.addresses) && args.addresses.length === 0 && st.seen_export && reply.result?.content?.[0]?.text) {{
     const body = JSON.parse(reply.result.content[0].text);
     if (st.mode === 'swap_identity') {{
-      body.archive_identity = {{ archive_id: 'swapped-other-box' }};
+      body.archive_identity = {{ ...body.archive_identity, id: 'swapped-other-box', archive_id: 'swapped-other-box' }};
       reply.result.content[0].text = JSON.stringify(body);
+      reply.result.structuredContent = body;
     }} else if (st.mode === 'incomplete_fence') {{
       body.complete = false;
       body.missing = ['missing-fence-sentinel'];
       reply.result.content[0].text = JSON.stringify(body);
+      reply.result.structuredContent = body;
     }}
   }}
   process.stdout.write(JSON.stringify(reply) + '\n');

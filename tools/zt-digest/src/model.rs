@@ -52,10 +52,14 @@ pub(crate) fn read_calls(zt: &mut Zt, calls: &[(&str, Value)]) -> Result<Vec<Val
     let mut values = Vec::new();
     for (i, (tool, arguments)) in calls.iter().enumerate() {
         let reply = zt.request(tool, arguments.clone())?;
-        let text = reply_text(&reply);
         if let Some(message) = reply_error(&reply) {
             anyhow::bail!("zt-mcp failed: {i} error {}", WS_NEWLINE.replace_all(&message, " "));
         }
+        if reply["result"]["structuredContent"].is_object() {
+            values.push(reply["result"]["structuredContent"].clone());
+            continue;
+        }
+        let text = reply_text(&reply);
         if text.trim_start().starts_with('{') {
             values.push(serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("Conversion from JSON failed with error: {e}"))?);
         }
@@ -74,7 +78,7 @@ pub(crate) fn get_card(zt: &mut Zt, at: &Value) -> Result<Value> {
 }
 
 pub(crate) fn get_model(zt: &mut Zt, at: &Value) -> Result<Value> {
-    read_one(zt, "get_model", json!({ "at": at }))
+    zt.call("get_model", json!({ "at": at }))
 }
 
 /// Where the scripts live: `<repo>\scripts\book-digest`. The repository is

@@ -292,6 +292,37 @@ pub(crate) struct RegisterRow {
     pub(crate) shape: Option<String>,
 }
 
+impl RegisterRow {
+    pub(crate) fn has_entry(&self) -> bool {
+        !self.term.is_empty() && (1..=3).contains(&self.targets.len())
+    }
+
+    /// Canonical destinations in display order, keeping the first occurrence of each Card.
+    pub(crate) fn entry_targets<'a>(&'a self, snapshot: &'a Snapshot) -> Vec<&'a str> {
+        let mut seen = BTreeSet::new();
+        self.targets
+            .iter()
+            .map(|address| snapshot.canonical(address))
+            .filter(|address| seen.insert(*address))
+            .collect()
+    }
+}
+
+/// The identity shared by the Register entry projection and its membership report.
+pub(crate) fn register_entry_key<'a>(
+    snapshot: &'a Snapshot,
+    term: &str,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> (String, Vec<String>) {
+    let mut targets = targets
+        .into_iter()
+        .map(|address| snapshot.canonical(address).to_string())
+        .collect::<Vec<_>>();
+    targets.sort_unstable();
+    targets.dedup();
+    (term.to_string(), targets)
+}
+
 /// The term rows of a register body. The parser is deliberately tolerant: a row that breaks the
 /// grammar stays a row, so a check can name it instead of letting it vanish.
 pub(crate) fn register_rows(body: &str) -> Vec<RegisterRow> {
@@ -435,26 +466,133 @@ fn part_label(item: &str) -> String {
         .to_string()
 }
 
-/// The Cards that can be a register's part by place alone: its immediate Side successors in the
-/// same Workspace, in address order (D182). A part is one of these that the root also declares and
-/// that holds `词条` rows; the read adapter loads their bodies so the projection can name an
-/// undeclared one instead of treating it as a new register.
+/// Why a declaration cannot supply a register's rows.
+pub(crate) enum RegisterPartFault {
+    Missing,
+    WrongType(CardType),
+    WrongPlace,
+}
+
+/// The register's root rows and declarations, with one filing rule for every reader.
+pub(crate) struct RegisterInputs<'a> {
+    snapshot: &'a Snapshot,
+    register: &'a str,
+    pub(crate) rows: Vec<RegisterRow>,
+    pub(crate) parts: Vec<RegisterPartRow>,
+}
+
+impl<'a> RegisterInputs<'a> {
+    pub(crate) fn new(snapshot: &'a Snapshot, register: &'a str) -> Self {
+        let body = snapshot
+            .parsed
+            .get(register)
+            .map_or("", |parsed| parsed.body.as_str());
+        Self {
+            snapshot,
+            register,
+            rows: register_rows(body),
+            parts: register_part_rows(body),
+        }
+    }
+
+    pub(crate) fn part_card(&self, address: &str) -> Result<&'a Card, RegisterPartFault> {
+        let Some(card) = self.snapshot.by_address.get(self.snapshot.canonical(address)) else {
+            return Err(RegisterPartFault::Missing);
+        };
+        if card.card_type != CardType::Idea {
+            return Err(RegisterPartFault::WrongType(card.card_type));
+        }
+        if !self.is_filing_side_child(card) {
+            return Err(RegisterPartFault::WrongPlace);
+        }
+        Ok(card)
+    }
+
+    fn is_filing_side_child(&self, card: &Card) -> bool {
+        self.snapshot.workspace(self.register) == Some(card.workspace)
+            && card
+                .address
+                .strip_prefix(self.register)
+                .and_then(|suffix| suffix.strip_prefix('|'))
+                .is_some_and(crate::valid_side_label)
+    }
+
+    /// Candidates for the first body batch, including eligible undeclared parts for diagnostics.
+    pub(crate) fn body_addresses(&self) -> BTreeSet<String> {
+        self.rows
+            .iter()
+            .flat_map(|row| &row.targets)
+            .map(|target| self.snapshot.canonical(target).to_string())
+            .chain(self.side_successors())
+            .collect()
+    }
+
+    pub(crate) fn declared_parts(&self) -> impl Iterator<Item = &'a Card> + '_ {
+        self.parts
+            .iter()
+            .filter_map(|row| self.part_card(row.address.as_deref()?).ok())
+    }
+
+    /// Targets discovered in the first batch's declared part bodies, for the second body batch.
+    pub(crate) fn part_target_addresses(&self, bodies: &BTreeMap<String, String>) -> BTreeSet<String> {
+        self.declared_parts()
+            .filter_map(|part| bodies.get(&part.address))
+            .flat_map(|body| register_rows(body))
+            .flat_map(|row| row.targets)
+            .map(|target| self.snapshot.canonical(&target).to_string())
+            .filter(|target| !bodies.contains_key(target))
+            .collect()
+    }
+
+    pub(crate) fn side_successors(&self) -> impl Iterator<Item = String> + '_ {
+        let prefix = format!("{}|", self.register);
+        self.snapshot
+            .by_address
+            .range(prefix.clone()..)
+            .take_while(move |(address, _)| address.starts_with(&prefix))
+            .filter(|(_, card)| card.card_type == CardType::Idea && self.is_filing_side_child(card))
+            .map(|(address, _)| address.clone())
+    }
+}
+
 pub(crate) fn register_side_successors(snapshot: &Snapshot, register: &str) -> Vec<String> {
-    let Some(own) = snapshot.by_address.get(register) else {
-        return Vec::new();
-    };
-    let mut found = snapshot
-        .cards
-        .iter()
-        .filter(|card| card.workspace == own.workspace)
-        .filter(|card| {
-            crate::immediate_side_label(&card.address, register)
-                .is_some_and(|label| card.address == format!("{register}|{label}"))
-        })
-        .map(|card| card.address.clone())
+    RegisterInputs::new(snapshot, register).side_successors().collect()
+}
+
+/// Load authored bodies for a batch of stored addresses. Unresolved addresses have no map entry.
+pub(crate) fn load_bodies_batch(
+    conn: &Connection,
+    addresses: impl IntoIterator<Item = String>,
+) -> Result<BTreeMap<String, String>> {
+    // Keep below SQLite's historical 999-variable limit and allow both address indexes to serve
+    // the same bind parameters.
+    const BATCH_SIZE: usize = 500;
+    let addresses = addresses
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect::<Vec<_>>();
-    found.sort();
-    found
+    let mut bodies = BTreeMap::new();
+    for batch in addresses.chunks(BATCH_SIZE) {
+        let parameters = (1..=batch.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT COALESCE(location, citation_key), text FROM cards
+             WHERE location IN ({parameters}) OR citation_key IN ({parameters})"
+        ))?;
+        let rows = statement.query_map(rusqlite::params_from_iter(batch), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (address, text) = row?;
+            let parsed = crate::parse_card_text(&text)
+                .with_context(|| format!("read authored body of `{address}`"))?;
+            bodies.insert(address, parsed.body);
+        }
+    }
+    Ok(bodies)
 }
 
 /// The targets of a register's `词条分册` declaration, in declaration order (§8.4): every Link of
@@ -565,74 +703,102 @@ fn reason_chars(reason: &str) -> usize {
         .count()
 }
 
-/// The hubs that list a Card directly, highest level last. Only hubs whose body holds a Link to
-/// the Card are parsed. A register lists all one to three targets of a term, so a Card named as a
-/// term's second or third target is a member too (D051); that item also carries `term` and the
-/// 0-based `target_index`.
+/// The hubs that list a Card directly, highest level last. Register memberships carry the term and
+/// its zero-based `target_index` in the first served row's distinct destinations (D051, D189).
 pub(crate) fn hubs_of(snapshot: &Snapshot, address: &str) -> Vec<Value> {
-    let link = format!("[[{address}]]");
+    let address = snapshot.canonical(address);
+    hub_memberships(snapshot, Some(address)).remove(address).unwrap_or_default()
+}
+
+pub(crate) type HubIndex = BTreeMap<String, Vec<Value>>;
+
+/// Index direct memberships once for callers projecting many Cards from the same Snapshot.
+pub(crate) fn hub_index(snapshot: &Snapshot) -> HubIndex {
+    hub_memberships(snapshot, None)
+}
+
+fn hub_memberships(snapshot: &Snapshot, address: Option<&str>) -> HubIndex {
     let mut hubs = snapshot
         .cards
         .iter()
-        .filter(|card| card.card_type == CardType::Hub && card.address != address)
-        .filter_map(|card| {
-            let parsed = snapshot.parsed.get(&card.address)?;
-            let mut listed = Vec::new();
-            if card.hub_level == Some(HubLevel::Register) {
-                for row in register_rows(&parsed.body) {
-                    for (index, target) in row.targets.iter().enumerate() {
-                        if target == address && !listed.contains(&(row.term.clone(), index)) {
-                            listed.push((row.term.clone(), index));
-                        }
-                    }
-                }
-                // A term written in a declared part names the part's Cards, so its targets are
-                // members of the register too (D187, §8.4). A part's body is read when the
-                // caller's read includes it; a truncated read reports only what it holds.
-                for part in register_part_rows(&parsed.body) {
-                    let Some(part) = part.address else { continue };
-                    let Some(part) = snapshot.parsed.get(&part) else {
-                        continue;
-                    };
-                    for row in register_rows(&part.body) {
-                        for (index, target) in row.targets.iter().enumerate() {
-                            if target == address && !listed.contains(&(row.term.clone(), index)) {
-                                listed.push((row.term.clone(), index));
-                            }
-                        }
-                    }
-                }
-            } else if parsed.body.contains(&link)
-                && parse_body(&parsed.body)
-                    .lines
-                    .iter()
-                    .any(|line| line.target == address)
-            {
-                listed.push((String::new(), 0));
-            }
-            if listed.is_empty() {
-                return None;
-            }
-            Some((card.hub_level.map_or(0, HubLevel::number), card, listed))
-        })
+        .filter(|card| card.card_type == CardType::Hub && address != Some(card.address.as_str()))
         .collect::<Vec<_>>();
-    hubs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.address.cmp(&b.1.address)));
-    let mut values = Vec::new();
-    for (_, hub, listed) in hubs {
-        for (term, index) in listed {
+    hubs.sort_by(|a, b| {
+        a.hub_level.map_or(0, HubLevel::number)
+            .cmp(&b.hub_level.map_or(0, HubLevel::number))
+            .then_with(|| a.address.cmp(&b.address))
+    });
+    let mut memberships = HubIndex::new();
+    let link = address.map(|address| format!("[[{address}]]"));
+    for hub in hubs {
+        let Some(parsed) = snapshot.parsed.get(&hub.address) else {
+            continue;
+        };
+        let add_target = |target: &str| {
+            target != hub.address && address.is_none_or(|address| target == address)
+        };
+        let mut add = |target: &str, term: Option<(&str, usize)>| {
             let mut value = json!({
                 "address": hub.address,
                 "title": snapshot.title(&hub.address),
                 "level": hub.hub_level.map(HubLevel::id),
             });
-            if hub.hub_level == Some(HubLevel::Register) {
+            if let Some((term, index)) = term {
                 value["term"] = json!(term);
                 value["target_index"] = json!(index);
             }
-            values.push(value);
+            memberships.entry(target.to_string()).or_default().push(value);
+        };
+        if hub.hub_level == Some(HubLevel::Register) {
+            let inputs = RegisterInputs::new(snapshot, &hub.address);
+            let mut seen = BTreeMap::<_, BTreeSet<String>>::new();
+            let mut add_row = |row: &RegisterRow| {
+                if !row.has_entry() {
+                    return;
+                }
+                let targets = row.entry_targets(snapshot);
+                if !targets.iter().any(|target| add_target(target)) {
+                    return;
+                }
+                let seen = seen
+                    .entry(register_entry_key(snapshot, &row.term, targets.iter().copied()))
+                    .or_default();
+                for (index, target) in targets.into_iter().enumerate() {
+                    if add_target(target) && seen.insert(target.to_string()) {
+                        add(target, Some((&row.term, index)));
+                    }
+                }
+            };
+            for row in &inputs.rows {
+                add_row(row);
+            }
+            // A declared part contributes only when its body is present in this read.
+            for part in inputs.declared_parts() {
+                if let Some(part) = snapshot.parsed.get(&part.address) {
+                    for row in &register_rows(&part.body) {
+                        add_row(row);
+                    }
+                }
+            }
+        } else if link.as_ref().is_none_or(|link| parsed.body.contains(link.as_str())) {
+            let mut seen = BTreeSet::new();
+            for line in parse_body(&parsed.body).lines {
+                if !add_target(&line.target) || seen.contains(&line.target) {
+                    continue;
+                }
+                // The original membership rule requires the literal ordinary macro somewhere
+                // in the body, even when the list item's first Link is written as a Term use.
+                if link.is_some() || {
+                    let literal = format!("[[{}]]", line.target);
+                    line.text.contains(&literal) || parsed.body.contains(&literal)
+                } {
+                    add(&line.target, None);
+                    seen.insert(line.target);
+                }
+            }
         }
     }
-    values
+    memberships
 }
 
 /// The source evidence of one Card (design §4.3, D068-D072): the Citation keys its `来源` lines
@@ -1620,7 +1786,9 @@ impl<'a> Graph<'a> {
         // and its rows are checked by their own grammar (D050, D289, D297).
         if level == Some(HubLevel::Register) {
             for row in register_rows(raw) {
-                let exists = |at: &str| self.snapshot.by_address.contains_key(at);
+                let exists = |at: &str| {
+                    self.snapshot.by_address.contains_key(self.snapshot.canonical(at))
+                };
                 faults.extend(register_row_faults(&row, &exists));
             }
         } else {
@@ -1945,7 +2113,11 @@ impl<'a> Graph<'a> {
             }
         }
         // An empty set is unknown, not "no book": claiming another book then would be a guess.
-        let view = crate::entry::register_of(self.snapshot, hub.workspace);
+        let view = crate::entry::register_of(
+            self.snapshot,
+            hub.workspace,
+            (!self.full).then_some(&self.bodies),
+        );
         let register = view
             .as_ref()
             .map_or(Value::Null, |view| json!(view.register));
@@ -1967,19 +2139,15 @@ impl<'a> Graph<'a> {
             if !entry.faults.is_empty() {
                 continue;
             }
+            // A treatment is relevant when an accepted term links it to a member.
+            let Some(member) = entry.targets.iter().find(|target| members.contains(&target.address))
+            else {
+                continue;
+            };
             for target in &entry.targets {
                 if !target.exists || covered.contains(&target.address) || members.contains(&target.address) {
                     continue;
                 }
-                // A treatment is only relevant when an accepted term already links it to a member.
-                let Some(member) = entry
-                    .targets
-                    .iter()
-                    .find(|other| members.contains(&other.address))
-                    .map(|other| other.address.clone())
-                else {
-                    continue;
-                };
                 let (evidence, _) = self.source_evidence(&target.address);
                 let added = evidence
                     .iter()
@@ -1990,7 +2158,7 @@ impl<'a> Graph<'a> {
                         "address": target.address,
                         "title": target.title,
                         "term": entry.term,
-                        "member": member,
+                        "member": member.address,
                         "source": source,
                         "sources": evidence,
                     })),
@@ -1998,7 +2166,7 @@ impl<'a> Graph<'a> {
                         "address": target.address,
                         "title": target.title,
                         "term": entry.term,
-                        "member": member,
+                        "member": member.address,
                     })),
                     // The same book, no different source evidence: no advice for it.
                     None => {}
@@ -2177,10 +2345,14 @@ impl<'a> Graph<'a> {
         // (§8.5, D188): they neither make the tree require a topic hub of its own nor form a branch.
         let register_parts: BTreeSet<String> = self
             .hubs
-            .values()
-            .flat_map(|(_, body)| body.lines.iter())
-            .filter(|line| line.group.as_deref() == Some(REGISTER_PART_GROUP))
-            .flat_map(|line| line.targets.iter().cloned())
+            .iter()
+            .filter(|(_, (level, _))| *level == Some(HubLevel::Register))
+            .flat_map(|(address, _)| {
+                RegisterInputs::new(self.snapshot, address)
+                    .declared_parts()
+                    .map(|part| part.address.clone())
+                    .collect::<Vec<_>>()
+            })
             .collect();
         let mut missing = Vec::new();
         let roots = self
@@ -2503,6 +2675,123 @@ mod tests {
         // A fenced row is not a declaration.
         let fenced = register_part_rows("## 词条分册\n```\n- [[196/1|a]] A–F\n```\n");
         assert!(fenced.is_empty(), "{fenced:?}");
+    }
+
+    #[test]
+    fn register_parts_must_be_direct_filing_side_children_of_type_idea() {
+        use crate::ops::{self, Successor};
+
+        let archive = DraftArchive::new();
+        let root = archive._temp.path();
+        let register = &archive.register;
+        let add = |parent: &str, kind, card_type, text: &str| {
+            ops::create_successor(root, crate::Access::Owner, kind, parent, card_type, None, text)
+                .expect("create Card")
+                .0
+        };
+        let body = |term: &str| format!("# {term}\n\n## 词条\n- {term}：[[{}]]\n", archive.topic_card);
+        let side = add(register, Successor::Side, CardType::Idea, &body("Accepted"));
+        let numbered = add(register, Successor::Direct, CardType::Idea, &body("Numbered"));
+        let nested = add(&side, Successor::Side, CardType::Idea, &body("Nested"));
+        let event = add(register, Successor::Side, CardType::Event, &body("Event"));
+        let declarations = format!(
+            "# Index\n\n## 词条分册\n- [[{side}]] A\n- [[{numbered}]] B\n- [[{nested}]] C\n- [[{event}]] D\n"
+        );
+        ops::edit(root, crate::Access::Owner, register, Some(&declarations), Default::default(), None)
+            .expect("declare parts");
+        let snapshot = Snapshot::read(root).expect("snapshot");
+        let inputs = RegisterInputs::new(&snapshot, register);
+        assert_eq!(inputs.side_successors().collect::<Vec<_>>(), vec![side.clone()]);
+        assert_eq!(
+            inputs.declared_parts().map(|card| &card.address).collect::<Vec<_>>(),
+            vec![&side],
+        );
+        assert!(matches!(inputs.part_card(&numbered), Err(RegisterPartFault::WrongPlace)));
+        assert!(matches!(inputs.part_card(&nested), Err(RegisterPartFault::WrongPlace)));
+        assert!(matches!(inputs.part_card(&event), Err(RegisterPartFault::WrongType(CardType::Event))));
+        let first_batch = BTreeMap::from([(side.clone(), snapshot.parsed[&side].body.clone())]);
+        assert_eq!(
+            inputs.part_target_addresses(&first_batch),
+            BTreeSet::from([archive.topic_card.clone()]),
+        );
+        let memberships = hubs_of(&snapshot, &archive.topic_card);
+        assert_eq!(memberships.len(), 1, "{memberships:?}");
+        assert_eq!(memberships[0]["term"], json!("Accepted"));
+    }
+
+    #[test]
+    fn register_membership_uses_the_served_rows_and_their_target_order() {
+        use crate::ops::{self, Successor};
+
+        let archive = DraftArchive::new();
+        let root = archive._temp.path();
+        let register = &archive.register;
+        let first = &archive.topic_card;
+        let part = ops::create_successor(
+            root,
+            crate::Access::Owner,
+            Successor::Side,
+            register,
+            CardType::Idea,
+            None,
+            &format!("# Part\n\n## 词条\n- Match：[[bookA]] [[{first}]]\n"),
+        )
+        .expect("create part")
+        .0;
+        let body = format!(
+            "# Index\n\n## 词条\n- Match：[[{first}]] [[bookA]]\n- Match：[[bookB]] [[bookA]]\n- Repeated：[[{first}]] [[{first}]] [[bookA]]\n\n## 词条分册\n- [[{part}]] M–R\n"
+        );
+        ops::edit(root, crate::Access::Owner, register, Some(&body), Default::default(), None)
+            .expect("declare part and root terms");
+        let snapshot = Snapshot::read(root).expect("snapshot");
+        let memberships = hubs_of(&snapshot, "bookA");
+        let reported = memberships
+            .iter()
+            .map(|row| (row["term"].as_str().unwrap(), row["target_index"].as_u64().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(reported, [("Match", 1), ("Match", 1), ("Repeated", 1)]);
+
+        let bodies = BTreeMap::from([(part.clone(), snapshot.parsed[&part].body.clone())]);
+        let view = crate::entry::View::read(&snapshot, register, &bodies, &BTreeMap::new());
+        assert_eq!(view.duplicates.len(), 1);
+        let served = view
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let index = entry.targets.iter().position(|target| target.address == "bookA")?;
+                Some((entry.term.as_str(), index as u64))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(reported, served);
+    }
+
+    #[test]
+    fn batch_body_loading_spans_chunks_and_returns_authored_text_only() {
+        let conn = Connection::open_in_memory().expect("database");
+        conn.execute_batch(
+            "CREATE TABLE cards(location TEXT UNIQUE, citation_key TEXT UNIQUE, text TEXT);
+             INSERT INTO cards VALUES (NULL, 'Book2026', '# Book');",
+        )
+        .expect("cards table");
+        let mut addresses = Vec::new();
+        for index in 1..=505 {
+            let address = format!("1/{index}");
+            let text = format!("# Title\n\nBody {index}\n\n<!-- zt:reverse-links -->\nGenerated");
+            conn.execute(
+                "INSERT INTO cards VALUES (?1, NULL, ?2)",
+                params![address, text],
+            )
+            .expect("insert Card");
+            addresses.push(address);
+        }
+        addresses.extend(["1/1", "Book2026", "missing"].map(str::to_string));
+        assert!(load_bodies_batch(&conn, Vec::new()).unwrap().is_empty());
+        let bodies = load_bodies_batch(&conn, addresses).expect("load bodies");
+        assert_eq!(bodies.len(), 506);
+        assert_eq!(bodies["Book2026"], "");
+        assert_eq!(bodies["1/1"], "Body 1");
+        assert_eq!(bodies["1/505"], "Body 505");
+        assert!(!bodies.contains_key("missing"));
     }
 
     /// A scratch archive for the draft precheck: the agent register (a Hub Card of level

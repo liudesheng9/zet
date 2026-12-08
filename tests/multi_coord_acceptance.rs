@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 fn confirm_mcp(mcp: &mut Mcp, tool: &str, mut args: Value) -> Value {
@@ -271,18 +271,21 @@ fn acceptance_3_commit_enforced_floor_and_concurrency() {
         use std::io::{BufRead, BufReader, Write};
         let mut stdin = child.stdin.take().unwrap();
         let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut send = |msg: Value| -> Value {
+        let mut send = |stdin: &mut std::process::ChildStdin, msg: Value| -> Value {
             writeln!(stdin, "{msg}").unwrap();
             stdin.flush().unwrap();
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             serde_json::from_str(&line).unwrap()
         };
-        send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "race", "version": "1"}}}));
-        let r1 = send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "detach_coordinate", "arguments": {"coord_id": cid}}}));
+        send(&mut stdin, json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "race", "version": "1"}}}));
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        writeln!(stdin, "{initialized}").unwrap();
+        stdin.flush().unwrap();
+        let r1 = send(&mut stdin, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "detach_coordinate", "arguments": {"coord_id": cid}}}));
         let sc = &r1["result"]["structuredContent"];
         if r1["result"]["isError"] == json!(false) && sc["applied"] == json!(false) {
-            let _ = send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "detach_coordinate", "arguments": {
+            let _ = send(&mut stdin, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "detach_coordinate", "arguments": {
                 "coord_id": cid,
                 "confirm": sc["confirm"],
                 "plan_hash": sc["plan_hash"],
@@ -556,6 +559,9 @@ fn acceptance_7_idempotency_and_legacy_replay() {
 /// (NEVER touches or modifies `D:\zt`).
 #[test]
 fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
+    use std::process::{Child, ChildStdin, Output, Stdio};
+    use std::sync::mpsc;
+
     let live_db = Path::new(r"D:\zt\zt.sqlite3");
     if !live_db.exists() {
         eprintln!("skipping acceptance_8: D:\\zt\\zt.sqlite3 not present on this machine");
@@ -650,12 +656,13 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
         (cards, live_ids, retired_ids, handles, retired_c, receipts, locks, sparse_addrs)
     };
 
-    let zt = || {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("zt"));
+    let zt_command = || {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("zt"));
         cmd.env("ZT_CONFIG_DIR", &config_dir)
             .env("ZT_GUI_PORT", "0");
         cmd
     };
+    let zt = || Command::from_std(zt_command());
     zt().args(["config", "set", "archive_root", archive_root.to_str().unwrap()])
         .assert()
         .success();
@@ -743,54 +750,128 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
     );
 
     // 5. Exercise GUI tree read + adding a repeated Secondary Coordinate + Portable v4 export on the 62k copy!
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) && self.0.kill().is_ok() {
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    eprintln!("[acceptance_8] Connecting to the GUI on the 62k copy");
     let gui = Gui::connect(zt());
     // Create a fresh Topic on the migrated 62k copy, add a repeated Secondary Coordinate, and export Portable v4!
-    let mut mcp_child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("zt"))
-        .env("ZT_CONFIG_DIR", &config_dir)
-        .env("ZT_GUI_PORT", "0")
-        .arg("mcp")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut mcp_child = ChildGuard(
+        zt_command()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn zt mcp"),
+    );
     {
         use std::io::{BufRead, BufReader, Write};
-        let mut stdin = mcp_child.stdin.take().unwrap();
-        let mut reader = BufReader::new(mcp_child.stdout.take().unwrap());
-        let mut req = |id: u64, method: &str, params: Value| -> Value {
+        let mut stdin = mcp_child.0.stdin.take().unwrap();
+        let stdout = mcp_child.0.stdout.take().unwrap();
+        let (response_tx, responses) = mpsc::sync_channel(1);
+        // MCP sends one newline-delimited JSON response per request.
+        let _reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let read_failed = line.is_err();
+                if response_tx.send(line).is_err() || read_failed {
+                    break;
+                }
+            }
+        });
+        let req = |stdin: &mut ChildStdin, id: u64, method: &str, params: Value| -> Value {
+            let operation = params["name"].as_str().unwrap_or(method);
             writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
             stdin.flush().unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
+            let line = match responses.recv_timeout(Duration::from_secs(60)) {
+                Ok(Ok(line)) => line,
+                Ok(Err(err)) => panic!("read MCP response for {operation} (request {id}): {err}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("MCP {operation} (request {id}) timed out waiting 60s for a response")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("MCP {operation} (request {id}) closed stdout before replying")
+                }
+            };
             serde_json::from_str(&line).unwrap()
         };
-        req(1, "initialize", json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "acc8", "version": "1"}}));
-        let top = req(2, "tools/call", json!({"name": "create_topic", "arguments": {"title": "Scale Test", "body": "Testing on 62k copy."}}));
+        eprintln!("[acceptance_8] MCP initialize");
+        req(&mut stdin, 1, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "acc8", "version": "1"}}));
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        eprintln!("[acceptance_8] MCP notifications/initialized");
+        writeln!(stdin, "{initialized}").unwrap();
+        stdin.flush().unwrap();
+        eprintln!("[acceptance_8] MCP create_topic");
+        let top = req(&mut stdin, 2, "tools/call", json!({"name": "create_topic", "arguments": {"title": "Scale Test", "body": "Testing on 62k copy."}}));
         let top_addr = top["result"]["structuredContent"]["address"].as_str().unwrap().to_string();
         let top_id = top_addr.split('/').next().unwrap().to_string();
-        let c1 = req(3, "tools/call", json!({"name": "create_successor", "arguments": {"at": &top_addr, "title": "Item 1", "body": "Body."}}));
+        eprintln!("[acceptance_8] MCP create_successor");
+        let c1 = req(&mut stdin, 3, "tools/call", json!({"name": "create_successor", "arguments": {"at": &top_addr, "title": "Item 1", "body": "Body."}}));
         let c1_addr = c1["result"]["structuredContent"]["address"].as_str().unwrap().to_string();
-        let tree_c = req(4, "tools/call", json!({"name": "get_tree_coordinates", "arguments": {"tree": &top_id}}));
+        eprintln!("[acceptance_8] MCP get_tree_coordinates");
+        let tree_c = req(&mut stdin, 4, "tools/call", json!({"name": "get_tree_coordinates", "arguments": {"tree": &top_id}}));
         let c1_cid = tree_c["result"]["structuredContent"]["coordinates"].as_array().unwrap().iter().find(|c| c["coord"] == c1_addr).unwrap()["coord_id"].as_str().unwrap().to_string();
-        let add2 = req(5, "tools/call", json!({"name": "add_coordinate", "arguments": {"tree": &top_id, "parent_coord_id": &c1_cid, "edge": "side", "target_at": &c1_addr}}));
+        eprintln!("[acceptance_8] MCP add_coordinate");
+        let add2 = req(&mut stdin, 5, "tools/call", json!({"name": "add_coordinate", "arguments": {"tree": &top_id, "parent_coord_id": &c1_cid, "edge": "side", "target_at": &c1_addr}}));
         assert_eq!(add2["result"]["isError"], json!(false), "{add2}");
 
+        let tree_path = format!("/api/tree?id={top_id}");
+        eprintln!("[acceptance_8] GUI GET {tree_path} on the 62k copy");
         let t_read = Instant::now();
-        let gui_tree = gui.get(&format!("/api/tree?id={top_id}"));
-        eprintln!("[acceptance_8] GUI /api/tree on 62k copy completed in {:.2?}", t_read.elapsed());
+        let gui_tree = gui.get(&tree_path);
+        let read_elapsed = t_read.elapsed();
+        eprintln!("[acceptance_8] GUI /api/tree on 62k copy completed in {read_elapsed:.2?}");
+        assert!(
+            read_elapsed < Duration::from_secs(30),
+            "GUI GET {tree_path} took {read_elapsed:.2?} on the 62k copy. Expected under 30 seconds, including in debug builds."
+        );
         assert_eq!(gui_tree["coordinates"].as_array().unwrap().len(), 3);
 
         let exp_dir = tmp.path().join("export-v4");
+        eprintln!("[acceptance_8] Running zt export for {top_addr} on the 62k copy");
         let t_exp = Instant::now();
-        let exp = zt().args(["export", &top_addr, "--out", exp_dir.to_str().unwrap()]).output().unwrap();
+        // Capture stderr in a file so export can write while the test polls for exit.
+        let stderr_path = tmp.path().join("export-stderr.log");
+        let stderr = fs::File::create(&stderr_path).expect("create zt export stderr log");
+        let mut export_child = ChildGuard(
+            zt_command()
+                .args(["export", &top_addr, "--out", exp_dir.to_str().unwrap()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr))
+                .spawn()
+                .expect("spawn zt export"),
+        );
+        let deadline = t_exp + Duration::from_secs(120);
+        let status = loop {
+            if let Some(status) = export_child.0.try_wait().expect("poll zt export") {
+                break status;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("zt export for {top_addr} timed out after 120s");
+            }
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        };
+        let exp = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: fs::read(stderr_path).expect("read zt export stderr log"),
+        };
         assert!(exp.status.success(), "export failed: {}", String::from_utf8_lossy(&exp.stderr));
         eprintln!("[acceptance_8] Portable v4 export on 62k copy completed in {:.2?}", t_exp.elapsed());
         let exported: Value = serde_json::from_str(&fs::read_to_string(exp_dir.join("cards.json")).unwrap()).unwrap();
         assert_eq!(exported["version"], 4);
         assert_eq!(exported["coordinates"].as_array().unwrap().len(), 3);
     }
-    let _ = mcp_child.kill();
+    drop(mcp_child);
     drop(gui);
     let _ = zt().arg("down").output();
 }

@@ -25,8 +25,14 @@ function Refused([string[]]$Arguments, [string]$text, [string]$message) {
     $lines = @(& $Digest @Arguments 2>&1)
     Assert ($LASTEXITCODE -ne 0 -and ($lines -join ' ').Contains($text)) "$message [$($lines -join ' ')]"
 }
-function Save-Json($path, $value) { [IO.File]::WriteAllText($path, ($value | ConvertTo-Json -Depth 30), $utf8) }
+function Save-Json($path, $value) { [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $value -Depth 30), $utf8) }
 function State($work) { Get-Content -LiteralPath (Join-Path $work 'state.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
+function Write-ReviewVerdicts($work, $model) {
+    foreach ($pending in (State $work).pending_reviews | Where-Object { $_.model -eq $model }) {
+        $verdicts = @($pending.addresses | ForEach-Object { @{ address = $_; verdict = 'ok' } })
+        Save-Json $pending.output $verdicts
+    }
+}
 function DepCondition([string]$database, [string]$unit, [string]$needs) {
     $query = @'
 const {DatabaseSync}=require('node:sqlite');const path=require('node:path');
@@ -70,14 +76,16 @@ try {
     $step = { param($s, [string[]]$more = @()) Run-Digest (@('model', '-Step', $s, '-Work', $work, '-Staging', $out) + $more) }
     $null = & $step 'brief' @('-Models', $model)
     $plan = [ordered]@{
-        model = $model; level = 'formal'; card = '问题、机制、结论'
-        symbols = @(, @('$L$', '清算价值')); terms = @(, @('清算', '卖资产', '变卖资产'))
+        model = $model; level = 'formal'; claim_objects = @('choice-optimum'); card = '问题、机制、结论'
+        symbols = @(@('$w$', '企业家财富', 'S'), @('$K$', '项目成本', 'S'), @('$L$', '清算价值', 'S'), @('$P$', '还款额', 'S')); terms = @(, @('清算', '卖资产、变卖资产'))
         parts = @(
             [ordered]@{ id = 'S'; line = 'main'; facet = '设定'; emphasis = 'core'; title = '设定：企业家、项目与清算价值'; spec = '参与者与时点'; src = @('sections/s01.md:2-3') },
-            [ordered]@{ id = 'A'; line = 'main'; facet = '假设'; title = '假设：投资者只认清算价值'; spec = '假设'; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:2-2') }
-            [ordered]@{ id = 'D'; line = 'main'; derive = $true; facet = '推导：还款上限'; title = '推导：还款不超过清算价值'; from = '(5.5)'; to = '$$P\le L$$'; steps = 2; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:4-4') }
-            [ordered]@{ id = 'P'; line = 'main'; facet = '命题'; emphasis = 'core'; title = '命题：清算价值够大才能融资'; spec = '命题'; rests = @(, @('D', '用到 (5.10)')); src = @('sections/s01.md:5-5') }
-            [ordered]@{ id = 'E'; line = 'side'; of = 'P'; facet = '数值例子'; emphasis = 'aside'; title = '例子：L=6 时能融资'; spec = '代入数字'; src = @('sections/s01.md:3-3') }
+            [ordered]@{ id = 'N'; line = 'side'; of = 'S'; facet = '符号表与读法'; title = '符号表与读法'; spec = '符号与用语'; src = @('sections/s01.md:2-3') },
+            [ordered]@{ id = 'A'; line = 'side'; of = 'S'; facet = '假设'; title = '假设：投资者只认清算价值'; spec = '假设'; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:2-2') },
+            [ordered]@{ id = 'C1'; line = 'main'; facet = '第 1 章：融资条件'; title = '第 1 章：清算价值决定能否融资'; spec = '融资条件'; rests = @(, @('A', '用到模型前提')); src = @('sections/s01.md:4-5') },
+            [ordered]@{ id = 'P'; line = 'side'; of = 'C1'; facet = '结果：融资条件'; emphasis = 'core'; title = '结果：清算价值够大才能融资'; spec = '融资条件'; source_kind = 'unnumbered'; logical_force = 'necessary'; justifications = @([ordered]@{ force = 'proof'; location = 'local'; ref = 'D' }); src = @('sections/s01.md:5-5') },
+            [ordered]@{ id = 'D'; line = 'side'; of = 'P'; derive = $true; facet = '推导：还款上限'; title = '推导：还款不超过清算价值'; from = '(5.5)'; to = '$$P\le L$$'; steps = 2; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:4-4') },
+            [ordered]@{ id = 'E'; line = 'side'; of = 'P'; facet = '例示'; rests = @(, @('P', '例示融资条件')); emphasis = 'aside'; title = '例示：L=6 时能融资'; spec = '代入数字'; src = @('sections/s01.md:3-3') }
         )
         explain = @([ordered]@{
             chain = @('D'); route = '从清算价值直接得到还款上限。'
@@ -90,13 +98,14 @@ try {
     $ids = $state.models[$model].ids
     $setting = $ids['S']; $assumption = $ids['A']; $derivation = $ids['D']; $proposition = $ids['P']; $example = $ids['E']
     $headCard = Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $model } })
-    $structure = ([regex]'(?s)\*\*结构\*\*.*$').Match($headCard.body).Value
     Invoke-Zt @(
-        @{ tool = 'edit_card'; arguments = @{ at = $model; body = "问题：企业能否融到 `$K-w`$？机制：清算价值决定还款上限。结论：清算价值够大才能融资。`n`n来源：第一章，(5.5)–(5.10)。`n`n$structure" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $setting; body = '企业家有财富 $w$，项目需要 $K$，清算价值为 $L$。' } },
-        @{ tool = 'edit_card'; arguments = @{ at = $assumption; body = "投资者只认清算价值。依赖 [[$setting]]：用到 `$L`$。" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $proposition; body = "清算价值够大，项目才能融资。依赖 [[$derivation]] 的结果。`n`n来源：第一章，(5.10)。" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $example; body = "代入 `$L=6`$：项目能融资。它站在 [[$proposition]] 旁边。" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $model; body = ($headCard.body -replace '(?m)^问题：[^\r\n]*', '问题：企业能否融到所需的资金？').Replace('待写（核心参与者、作用域与求解判据）。', '企业家用清算所得担保贷款，投资者比较可回收金额与融资缺口。') } },
+        @{ tool = 'edit_card'; arguments = @{ at = $setting; body = "**起点**`n- 原始设定：一期项目。`n`n**设定**`n企业家有财富 `$w`$，项目需要 `$K`$，清算价值为 `$L`$。还款记为 `$P`$。`n`n**直觉**`n- 是什么：企业家用项目价值作抵押。`n- 为什么需要：抵押价值约束投资者可收回的金额。`n- 怎样进入模型：清算价值决定还款上限。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $ids['N']; body = "**怎样读卡片上的记号**`n字母表示同一项目的货币金额。`n`n| 符号 | 含义 | 首次出现 |`n| --- | --- | --- |`n| `$w`$ | 企业家财富 | [[$($ids['S'])]] |`n| `$K`$ | 项目成本 | [[$($ids['S'])]] |`n| `$L`$ | 清算价值 | [[$($ids['S'])]] |`n| `$P`$ | 还款额 | [[$($ids['S'])]] |`n`n**统一用语**`n`n| 术语 | 不用 |`n| --- | --- |`n| 清算 | 卖资产、变卖资产 |" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $assumption; body = "**起点**`n- 依赖 [[$setting]]：用到项目的清算价值。`n`n**假设**`n违约时投资者最多收回 `$L`$。`n`n**直觉**`n- 是什么：违约后的回收额有上限。`n- 为什么需要：投资者按可回收金额放款。`n- 怎样进入模型：用清算价值限制可承诺的还款。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $ids['C1']; body = "**直觉**`n投资者从项目清算所得收回贷款，因此企业可承诺的还款额决定能否覆盖融资缺口。`n`n**主要结果**`n- 参照 [[$proposition]]：融资条件。`n`n**承上启下**`n依赖 [[$assumption]]：确定投资者的回收金额。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $proposition; body = "**陈述**`n- 出处与力度：未编号，力度：necessary。`n- 条件与作用域：项目用清算所得担保。`n清算价值必须覆盖企业的融资缺口。`n`n**为什么**`n违约时投资者只能从清算所得中收回贷款。`n`n**依据**`n- 局部证明：见 [[$derivation]]。`n`n来源：[[FinishBook]] §1" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $example; body = "代入 `$L=6`$：项目能融资。依赖 [[$proposition]]：例示融资条件。" } }
     ) | Out-Null
     $finish = @('model-finish', '-Out', $out, '-Model', $model, '-Token', "$token")
     # The report sees the Derivation part still unwritten: its checked todo blocks completion.
@@ -107,13 +116,14 @@ try {
     Invoke-Zt @(@{ tool = 'edit_card'; arguments = @{ at = $derivation; body = "**起点**`n- 依赖 [[$setting]] 的结果：清算价值为 `$L`$。`n`n**步骤**`n1. 还款不超过清算价值。`n`n**结果**`n`$`$P\le L`$`$" } }) | Out-Null
     Refused $finish 'the last report names unwritten parts' 'a report older than the fill cannot complete the model'
     $report = & $step 'report'
-    Assert ($report.models[0].todo.Count -eq 0 -and $report.models[0].parts -eq 5) 'the fresh report names five parts and no unwritten placeholder'
+    Assert ($report.models[0].todo.Count -eq 0 -and $report.models[0].parts -eq 7) 'the fresh report names seven parts and no unwritten placeholder'
     Refused $finish 'missing derive evidence' 'a formal model without a commanded derive step cannot complete'
     $derive = & $step 'derive'
     Assert (@($derive.jobs).Count -eq 1) 'the derive step commands the derivation job'
     Refused $finish 'missing review evidence' 'a formal model without a commanded review cannot complete'
     $review = & $step 'review'
     Assert (@($review.jobs).Count -eq 1) 'the review step commands the review job'
+    Write-ReviewVerdicts $work $model
 
     # Preview writes nothing; the checked evidence is the compiler's own step state and Cards.
     $checkOnly = Run-Digest ($finish + @('-CheckOnly'))
@@ -128,10 +138,10 @@ try {
     Assert (@((Run-Digest @('ledger', 'status', '-Out', $out, '-Layer', 'models')).units | Where-Object { $_.id -eq $unit })[0].state -eq 'claimed') 'the injected fault leaves the Model unit claimed'
     $done = Run-Digest $finish
     Assert ($done.schema_version -eq 1 -and $done.kind -eq 'model_completion' -and $done.unit -eq $unit -and $done.state -eq 'done' -and $done.complete -and -not $done.reused) 'the real model completion records typed evidence'
-    Assert ($done.model -eq $model -and $done.level -eq 'formal' -and $done.plan_hash -and @($done.parts.Keys).Count -eq 5 -and @($done.part_order).Count -eq 5) 'the completion retains the accepted plan, level and exact part map'
-    Assert ($done.steps.brief.context_hash -and $done.steps.plan.plan_hash -eq $done.plan_hash -and $done.steps.apply.plan_hash -eq $done.plan_hash -and $done.steps.derive.jobs -eq 1 -and $done.steps.review.jobs -eq 1 -and $done.steps.report.todo -eq 0 -and $done.steps.report.parts -eq 5) 'every required step has command evidence for the accepted plan'
-    Assert ($done.structure.lines.Count -eq 5 -and $done.structure.fingerprint -and @($done.links.requirements).Count -eq 4) 'the completion retains the structure contribution and every required semantic Link'
-    Assert (@($done.trees).Count -eq 1 -and $done.trees[0] -eq 'FinishBook' -and $done.build.order -eq 5 -and $done.style -and $done.style.count -eq 0) 'the completion names the touched tree and keeps style/build facts as tolerances'
+    Assert ($done.model -eq $model -and $done.level -eq 'formal' -and $done.plan_hash -and @($done.parts.Keys).Count -eq 7 -and @($done.part_order).Count -eq 7) 'the completion retains the accepted plan, level and exact part map'
+    Assert ($done.steps.brief.context_hash -and $done.steps.plan.plan_hash -eq $done.plan_hash -and $done.steps.apply.plan_hash -eq $done.plan_hash -and $done.steps.derive.jobs -eq 1 -and $done.steps.review.jobs -eq 1 -and $done.steps.report.todo -eq 0 -and $done.steps.report.parts -eq 7) 'every required step has command evidence for the accepted plan'
+    Assert ($done.structure.lines.Count -eq 7 -and $done.structure.fingerprint -and @($done.links.requirements).Count -eq 4) 'the completion retains the structure contribution and every required semantic Link'
+    Assert (@($done.trees).Count -eq 1 -and $done.trees[0] -eq 'FinishBook' -and $done.build.order -eq 7 -and $done.style -and $done.style.count -eq 0) 'the completion names the touched tree and keeps style/build facts as tolerances'
     Assert ($done.explanation.status -eq 'required' -and $done.explain_unit -eq "explain/$key@1") 'the completion emits one explanation unit for its unchecked explanation work'
     $view = Run-Digest @('ledger', 'status', '-Out', $out, '-Layer', 'models')
     $row = @($view.units | Where-Object { $_.id -eq $unit })[0]

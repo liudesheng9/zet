@@ -243,7 +243,7 @@ pub(super) fn pointer_context(root: &Path, pointer: &Pointer) -> Result<PointerC
         Pointer::Root => Ok(PointerContext::Root),
         Pointer::Station(_) => Ok(PointerContext::Station),
         Pointer::Card(target) => {
-            let conn = crate::open_db(root)?;
+            let conn = crate::open_existing_db(root)?;
             let card = crate::load_card(&conn, target)?;
             Ok(if crate::is_tree_root(&card) {
                 PointerContext::TreeRoot
@@ -298,6 +298,9 @@ struct Visit {
     workspace: crate::Workspace,
     coord_id: Option<String>,
     card_id: Option<String>,
+    home: Option<crate::CardHome>,
+    station_path: Option<String>,
+    station_tree_id: Option<String>,
 }
 
 impl Visit {
@@ -311,6 +314,9 @@ impl Visit {
             workspace,
             coord_id,
             card_id: None,
+            home: None,
+            station_path: None,
+            station_tree_id: None,
         }
     }
 
@@ -320,23 +326,24 @@ impl Visit {
             Pointer::Station(id) => {
                 if let Some(row) = crate::coord::coordinate(conn, id)? {
                     self.workspace = row.host_workspace;
+                    self.station_path = Some(crate::coord::coordinate_path(conn, &row)?);
+                    self.station_tree_id = Some(row.tree_id);
+                    self.home = crate::CardHome::resolve(conn, &row.card_id)?;
                     self.card_id = Some(row.card_id);
                 }
             }
             Pointer::Card(address) => {
                 let card = crate::load_card(conn, address)?;
                 self.workspace = card.workspace;
-                if let Some((card_id, coord_id)) = conn
-                    .query_row(
-                        "SELECT card_id, filing_coord_id FROM card_identity
-                         WHERE card_row = ?1 AND status = 'live'",
-                        [card.row_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?
-                {
+                let card_id = conn.query_row(
+                    "SELECT card_id FROM card_identity WHERE card_row = ?1 AND status = 'live'",
+                    [card.row_id],
+                    |row| row.get::<_, String>(0),
+                ).optional()?;
+                if let Some(card_id) = card_id {
+                    self.home = crate::CardHome::resolve(conn, &card_id)?;
+                    self.coord_id = self.home.as_ref().and_then(|home| home.filing_coord_id.clone());
                     self.card_id = Some(card_id);
-                    self.coord_id = coord_id;
                 }
             }
         }
@@ -344,7 +351,8 @@ impl Visit {
     }
 
     fn restore(mut self, conn: &Connection) -> Result<(Option<Self>, Option<String>)> {
-        if let Some(id) = &self.coord_id {
+        let mut notice = None;
+        let coordinate = if let Some(id) = &self.coord_id {
             let Some(row) = crate::coord::coordinate(conn, id)? else {
                 let recovery = match self.card_id.as_deref() {
                     Some(card_id) => Some(recover_removed_coordinate(conn, card_id)?),
@@ -354,33 +362,83 @@ impl Visit {
                     return Ok((None, None));
                 };
                 if pointer == Pointer::Root {
+                    let notice = match &self.pointer {
+                        Pointer::Card(address) => format!("card `{address}` no longer exists (deleted)"),
+                        _ => notice,
+                    };
                     return Ok((None, Some(notice)));
                 }
                 let mut visit = Self::new(pointer, self.workspace);
                 visit.capture(conn)?;
                 return Ok((Some(visit), Some(notice)));
             };
+            if let Some(card_id) = &self.card_id
+                && *card_id != row.card_id
+            {
+                if matches!(self.pointer, Pointer::Card(_)) {
+                    let (pointer, _) = recover_removed_coordinate(conn, card_id)?;
+                    let notice = format!("the visited Filing Coordinate `{id}` was rebound");
+                    if pointer == Pointer::Root {
+                        return Ok((None, Some(notice)));
+                    }
+                    let mut visit = Self::new(pointer, self.workspace);
+                    visit.capture(conn)?;
+                    return Ok((Some(visit), Some(notice)));
+                }
+                notice = Some(format!("station `{id}` was rebound to a different Card"));
+            }
             self.workspace = row.host_workspace;
-            self.card_id.get_or_insert(row.card_id);
-        }
+            self.card_id = Some(row.card_id.clone());
+            Some(row)
+        } else {
+            None
+        };
+        let home = match &self.card_id {
+            Some(card_id) => crate::CardHome::resolve(conn, card_id)?,
+            None => None,
+        };
         if let Pointer::Card(address) = &self.pointer {
-            let Some(card_id) = &self.card_id else {
-                return Ok((None, None));
-            };
-            let Some(identity) = crate::coord::identity(conn, card_id)?.filter(|i| i.live) else {
+            let Some(live_home) = &home else {
+                if self.card_id.is_none() {
+                    return Ok((None, None));
+                }
                 return Ok((
                     None,
-                    Some(format!("Card visited at `{address}` was deleted")),
+                    Some(format!("card `{address}` no longer exists (deleted)")),
                 ));
             };
             self.pointer = match &self.coord_id {
-                Some(id) if identity.filing_coord_id.as_deref() != Some(id.as_str()) => {
+                Some(id) if live_home.filing_coord_id.as_deref() != Some(id.as_str()) => {
+                    notice = Some(format!("`{address}` is now a station; use `home` to open its Card"));
                     Pointer::Station(id.clone())
                 }
-                _ => Pointer::Card(identity.last_address),
+                _ => {
+                    if address != &live_home.address {
+                        notice = Some(format!("Card moved from `{address}` to `{}`", live_home.address));
+                    }
+                    Pointer::Card(live_home.address.clone())
+                }
             };
         }
-        Ok((Some(self), None))
+        if let (Pointer::Station(_), Some(row)) = (&self.pointer, coordinate) {
+            let path = crate::coord::coordinate_path(conn, &row)?;
+            if notice.is_none()
+                && let Some(old_path) = &self.station_path
+            {
+                if home.is_none() && self.home.is_some() {
+                    notice = Some(format!("the Card at station `{path}` was deleted"));
+                } else if *old_path != path || self.station_tree_id.as_ref() != Some(&row.tree_id) {
+                    notice = Some(format!("station moved from `{old_path}` to `{path}`"));
+                }
+            }
+            self.station_path = Some(path);
+            self.station_tree_id = Some(row.tree_id);
+        }
+        if notice.is_none() && self.home.is_some() && self.home != home {
+            notice = Some("the visited Card's Home changed".to_string());
+        }
+        self.home = home;
+        Ok((Some(self), notice))
     }
 }
 
@@ -411,7 +469,7 @@ impl SessionState {
     pub(super) fn follow_link(&mut self, root: &Path, target: &str) -> Result<CommandResult> {
         self.capture_current(root);
         let before = self.current.clone();
-        let conn = crate::open_db(root)?;
+        let conn = crate::open_existing_db(root)?;
         let snapshot = conn.unchecked_transaction()?;
         let result = if let Some(address) = crate::coord::canonical(&snapshot, target)? {
             self.set_pointer(Pointer::Card(address));
@@ -446,12 +504,9 @@ impl SessionState {
             Pointer::Station(coord::resolve_coord(conn, target)?.coord_id)
         } else if coord::Handle::parse(target).is_some_and(|handle| handle.local.is_none()) {
             Pointer::Station(coord::resolve_coord(conn, &format!("{target}/0"))?.coord_id)
-        } else if let Some(address) = coord::canonical(conn, target)? {
-            Pointer::Card(address)
-        } else if let Some((_, id)) = coord::secondary_coordinate_at(conn, target)? {
-            Pointer::Station(id)
         } else {
-            bail!("target `{target}` does not exist");
+            pointer_at_address(conn, target)?
+                .with_context(|| format!("target `{target}` does not exist"))?
         };
         self.set_pointer(pointer);
         Ok(CommandResult::Navigated)
@@ -461,6 +516,7 @@ impl SessionState {
     /// move forgets the places `back` came from.
     fn remember(&mut self, before: Visit) {
         if before.pointer == self.current.pointer
+            && before.workspace == self.current.workspace
             && before.card_id == self.current.card_id
             && before.coord_id == self.current.coord_id
         {
@@ -475,7 +531,7 @@ impl SessionState {
 
     /// Step through history. A detached Coordinate offers its Card's current filing address.
     fn step(&mut self, root: &Path, forward: bool) -> Result<CommandResult> {
-        let conn = crate::open_db(root)?;
+        let conn = crate::open_existing_db(root)?;
         let snapshot = conn.unchecked_transaction()?;
         let mut notices = Vec::new();
         loop {
@@ -520,9 +576,10 @@ impl SessionState {
     fn capture_current(&mut self, root: &Path) {
         if self.current.card_id.is_none()
             && self.current.pointer != Pointer::Root
-            && let Ok(conn) = crate::open_db(root)
+            && let Ok(conn) = crate::open_existing_db(root)
+            && let Ok(snapshot) = conn.unchecked_transaction()
         {
-            let _ = self.current.capture(&conn);
+            let _ = self.current.capture(&snapshot);
         }
     }
 
@@ -660,34 +717,82 @@ pub(super) fn recover_missing_pointer(
     root: &Path,
     state: &mut SessionState,
 ) -> Result<Option<String>> {
-    if let Pointer::Station(id) = state.pointer() {
-        let conn = crate::open_db(root)?;
-        if crate::coord::coordinate(&conn, id)?.is_some() {
-            return Ok(None);
-        }
-        let (pointer, notice) = retired_station(&conn, id)?
-            .unwrap_or_else(|| (Pointer::Root, format!("coordinate `{id}` no longer exists")));
-        state.set_pointer(pointer);
-        state.capture_current(root);
-        return Ok(Some(notice));
-    }
-    let Pointer::Card(target) = state.pointer() else {
+    if state.pointer() == &Pointer::Root {
         return Ok(None);
+    }
+    let conn = crate::open_existing_db(root)?;
+    let snapshot = conn.unchecked_transaction()?;
+    recover_visit(&snapshot, state)
+}
+
+fn pointer_at_address(conn: &Connection, address: &str) -> Result<Option<Pointer>> {
+    if let Some(card) = crate::coord::canonical(conn, address)? {
+        return Ok(Some(Pointer::Card(card)));
+    }
+    Ok(crate::coord::secondary_coordinate_at(conn, address)?
+        .map(|(_, id)| Pointer::Station(id)))
+}
+
+fn surviving_parent(conn: &Connection, address: &str) -> Result<Pointer> {
+    let mut parent = crate::parent_location(address);
+    while let Some(address) = parent {
+        if let Some(pointer) = pointer_at_address(conn, &address)? {
+            return Ok(pointer);
+        }
+        parent = crate::parent_location(&address);
+    }
+    Ok(Pointer::Root)
+}
+
+fn recover_visit(conn: &Connection, state: &mut SessionState) -> Result<Option<String>> {
+    if state.pointer() == &Pointer::Root {
+        return Ok(None);
+    }
+    if state.current.card_id.is_none()
+        && let Pointer::Card(target) = state.pointer()
+        && crate::target_exists(conn, target)?
+    {
+        state.current.capture(conn)?;
+        return Ok(None);
+    }
+    let (restored, notice) = state.current.clone().restore(conn)?;
+    if let Some(restored) = restored {
+        let workspace_changed = restored.workspace != state.workspace();
+        state.current = restored;
+        return Ok(notice.or_else(|| workspace_changed.then(|| {
+            format!("the visited Card or station moved to workspace `{}`", state.workspace().id())
+        })));
+    }
+
+    let (fallback, notice) = match state.pointer() {
+        Pointer::Root => return Ok(None),
+        Pointer::Station(id) => (
+            Pointer::Root,
+            notice.unwrap_or_else(|| format!("coordinate `{id}` no longer exists")),
+        ),
+        Pointer::Card(target) => (
+            surviving_parent(conn, target)?,
+            notice.unwrap_or_else(|| format!("card `{target}` no longer exists")),
+        ),
     };
-    let conn = crate::open_db(root)?;
-    if crate::target_exists(&conn, target)? {
-        return Ok(None);
+    state.set_pointer(fallback);
+    state.current.capture(conn)?;
+    Ok(Some(notice))
+}
+
+pub(super) fn cancel_if_visit_changed(
+    conn: &Connection,
+    state: &mut SessionState,
+) -> Result<Option<Execution>> {
+    if let Some(notice) = recover_visit(conn, state)? {
+        return Ok(Some(Execution::Continue(CommandResult::NavigationNotice(
+            format!("{notice}; command canceled"),
+        ))));
     }
-    let missing = target.clone();
-    let mut ancestor = crate::parent_location(&missing);
-    while let Some(candidate) = &ancestor {
-        if crate::target_exists(&conn, candidate)? {
-            break;
-        }
-        ancestor = crate::parent_location(candidate);
+    if matches!(state.pointer(), Pointer::Card(_)) && state.current.home.is_none() {
+        bail!("the visited Card has no live filing identity");
     }
-    state.set_pointer(ancestor.map(Pointer::Card).unwrap_or(Pointer::Root));
-    Ok(Some(format!("card `{missing}` no longer exists")))
+    Ok(None)
 }
 
 /// The two ends of a span written `<from>..<through>`; a left-out `<from>` is the current Card, and a
@@ -741,124 +846,200 @@ fn tree_command(
     let _lock = crate::acquire_edit_lock(root, "session tree")?;
     let mut conn = crate::open_db(root)?;
     let plan = {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+            return Ok(canceled);
+        }
         let mut changes = crate::link_index::Changes::default();
         let applied =
             crate::tree_ops::apply_tx(root, &tx, crate::Access::Owner, tool, &args, &mut changes)?;
+        crate::coord::verify_deferred_fks_in_preview(&tx)?;
         tx.rollback()?;
         applied
     };
     if let Some(word) = crate::tree_ops::confirmation(tool) {
         interaction.confirm(word, &plan.lines)?;
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+        return Ok(canceled);
+    }
     let mut changes = crate::link_index::Changes::default();
     let applied = crate::tree_ops::apply_tx(root, &tx, crate::Access::Owner, tool, &args, &mut changes)?;
     changes.finish(&tx)?;
-    tx.commit()?;
-    let pointer = match tool {
-        "delete_span" if crate::target_exists(&conn, &applied.address)? => applied.address,
-        "delete_span" => crate::parent_location(&applied.address).unwrap_or(applied.address),
-        _ => applied.address,
+    let pointer = if tool == "delete_span" {
+        match pointer_at_address(&tx, &applied.address)? {
+            Some(pointer) => pointer,
+            None => surviving_parent(&tx, &applied.address)?,
+        }
+    } else {
+        Pointer::Card(applied.address)
     };
-    state.set_pointer(Pointer::Card(pointer));
+    let mut visit = Visit::new(pointer, state.workspace());
+    visit.capture(&tx)?;
+    tx.commit()?;
+    state.current = visit;
     Ok(Execution::Continue(CommandResult::Changed))
 }
 
-/// `e`: edit the Card under the Pointer (at a station, the Session points this at the home Card).
+/// `e`: edit the Card under the Pointer, following a station to its home Card for the write.
 pub(super) fn execute_edit(
     root: &Path,
     state: &mut SessionState,
     interaction: &mut dyn Interaction,
 ) -> Result<Execution> {
-        let at = state.current_card("e")?;
+    let at = if matches!(state.pointer(), Pointer::Station(_)) {
+        None
+    } else {
+        Some(state.current_card("e")?)
+    };
+    let (card, target) = {
         let _lock = crate::acquire_edit_lock(root, "session e")?;
-        let mut conn = crate::open_db(root)?;
-        let card = crate::load_card(&conn, &at)?;
-        // R232 (S08-AC02): the Locked Card refuses before the part choice or the editor opens.
-        // The writers check again, so an editor opened before a Lock cannot save into it.
-        crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Edit(card.row_id))?;
-        if card.is_lit {
-            return match interaction.choose_literature_edit_part()? {
-                crate::EditPart::Metadata => {
-                    let old_key = card
-                        .citation_key
-                        .as_deref()
-                        .context("Literature Card is missing its Citation key")?;
-                    let initial = card
-                        .bibtex
-                        .as_deref()
-                        .context("Literature Card is missing its BibTeX metadata")?;
-                    let mut accepted = None;
-                    let mut save = |text: &str| {
-                        let metadata = crate::literature::parse_metadata(text)?;
-                        if metadata.citation_key != old_key
-                            && (metadata.citation_key.eq_ignore_ascii_case(old_key)
-                                || crate::citation_key_conflicts(
-                                    &conn,
-                                    &metadata.citation_key,
-                                    card.row_id,
-                                )?)
-                        {
-                            bail!(
-                                "Citation key `{}` conflicts with an existing Literature Card",
-                                metadata.citation_key
-                            );
-                        }
-                        accepted = Some((text.to_string(), metadata));
-                        Ok(())
-                    };
-                    if !interaction.edit(initial, "metadata edit", &mut save)? {
-                        return Ok(Execution::Continue(CommandResult::Changed));
-                    }
-                    let (bibtex, metadata) =
-                        accepted.context("validated Literature metadata is missing")?;
-                    if metadata.citation_key != old_key {
-                        let lines = crate::citation_rename_lines(
-                            &conn,
-                            old_key,
-                            &metadata.citation_key,
-                        )?;
-                        interaction.confirm("move", &lines)?;
-                    }
-                    let accepted = crate::update_literature_metadata(
-                        &mut conn,
-                        &card,
-                        &metadata.citation_key,
-                        &bibtex,
-                        &metadata.title,
-                    )?;
-                    interaction.check(&accepted);
-                    state.set_pointer(Pointer::Card(metadata.citation_key));
-                    Ok(Execution::Continue(CommandResult::Changed))
-                }
-                crate::EditPart::Text => {
-                    let mut accepted = None;
-                    let mut save = |text: &str| {
-                        accepted = Some(crate::update_literature_text(&mut conn, &card, text)?);
-                        Ok(())
-                    };
-                    interaction.edit(&card.text, "edit mode", &mut save)?;
-                    if let Some(accepted) = accepted {
-                        interaction.check(&accepted);
-                    }
-                    Ok(Execution::Continue(CommandResult::Changed))
-                }
-            };
+        let conn = crate::open_existing_db(root)?;
+        let snapshot = conn.unchecked_transaction()?;
+        if let Some(canceled) = cancel_if_visit_changed(&snapshot, state)? {
+            return Ok(canceled);
         }
-        let mut accepted = None;
-        let mut save = |text: &str| {
-            accepted = Some(crate::update_card_text(&mut conn, &card, text)?);
+        let at = match at {
+            Some(at) => at,
+            None => {
+                let card_id = state.current.card_id.as_deref().context("station has no Card identity")?;
+                crate::coord::address_of_card_id(&snapshot, card_id)?
+                    .context("missing mount: the Card of this station was deleted at its home")?
+            }
+        };
+        let card = crate::load_card(&snapshot, &at)?;
+        let target = crate::EditorTarget::capture(&snapshot, &card)?;
+        crate::card_type::ensure_allowed(&card, card.card_type)?;
+        (card, target)
+    };
+    let visit = state.current.clone();
+    let verify = |conn: &Connection| {
+        if matches!(&visit.pointer, Pointer::Station(_)) {
+            let (restored, notice) = visit.clone().restore(conn)?;
+            if restored.as_ref() != Some(&visit) || notice.is_some() {
+                bail!("the station changed while the editor was open; reopen it to edit");
+            }
+        }
+        target.verify(conn, &card)
+    };
+    let changed = Execution::Continue(CommandResult::Changed);
+    if card.is_lit && matches!(interaction.choose_literature_edit_part()?, crate::EditPart::Metadata) {
+        let old_key = card.citation_key.as_deref().context("Literature Card is missing its Citation key")?;
+        let initial = card.bibtex.as_deref().context("Literature Card is missing its BibTeX metadata")?;
+        let parsed = crate::parse_card_text(&card.text)?;
+        let mut edited = None;
+        let mut validate = |text: &str| {
+            let metadata = crate::literature::parse_metadata(text)?;
+            if metadata.title != parsed.title {
+                let composed = crate::compose_card_text(&metadata.title, &parsed.body, "");
+                crate::artifact::require_present(root, &composed)?;
+            }
+            if metadata.citation_key != old_key {
+                let conn = crate::open_existing_db(root)?;
+                if metadata.citation_key.eq_ignore_ascii_case(old_key)
+                    || crate::citation_key_conflicts(&conn, &metadata.citation_key, card.row_id)?
+                {
+                    bail!("Citation key `{}` conflicts with an existing Literature Card", metadata.citation_key);
+                }
+            }
+            edited = Some((text.to_string(), metadata));
             Ok(())
         };
-        interaction.edit(&card.text, "edit mode", &mut save)?;
-        if let Some(accepted) = accepted {
-            interaction.check(&accepted);
+        if !interaction.edit(initial, "metadata edit", &mut validate)? {
+            return Ok(changed);
         }
-        Ok(Execution::Continue(CommandResult::Changed))
+        let (bibtex, metadata) = edited.context("validated Literature metadata is missing")?;
+        let rename_preview = if metadata.citation_key != old_key {
+            let lines = {
+                let conn = crate::open_existing_db(root)?;
+                let snapshot = conn.unchecked_transaction()?;
+                verify(&snapshot)?;
+                crate::citation_rename_lines(&snapshot, old_key, &metadata.citation_key)?
+            };
+            interaction.confirm("move", &lines)?;
+            Some(lines)
+        } else {
+            None
+        };
+        let _lock = crate::acquire_edit_lock(root, "session e")?;
+        let mut conn = crate::open_existing_db(root)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = verify(&tx)?;
+        crate::gate::validate_level_and_form(current.level, current.form)?;
+        if let Some(preview) = rename_preview
+            && crate::citation_rename_lines(&tx, old_key, &metadata.citation_key)? != preview
+        {
+            bail!("the Citation key rename changed during confirmation; reopen the Card to edit");
+        }
+        let accepted = crate::update_literature_metadata_tx(
+            &tx, &current, &metadata.citation_key, &bibtex, &metadata.title,
+        )?;
+        let mut updated = state.current.clone();
+        if matches!(updated.pointer, Pointer::Card(_)) {
+            updated.pointer = Pointer::Card(metadata.citation_key);
+        }
+        updated.capture(&tx)?;
+        tx.commit()?;
+        state.current = updated;
+        interaction.check(&accepted);
+        return Ok(changed);
+    }
+
+    let mut accepted = None;
+    let mut canceled = None;
+    let mut save = |text: &str| {
+        let _lock = crate::acquire_edit_lock(root, "session e")?;
+        let mut conn = crate::open_existing_db(root)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = match verify(&tx) {
+            Ok(current) => current,
+            Err(error) => {
+                // Leave the editor on a stale target. Validation errors on the draft can retry.
+                canceled = Some(error);
+                return Ok(());
+            }
+        };
+        crate::artifact::require_present(root, text)?;
+        let written = crate::save_editor_text_tx(&tx, &current, text, crate::ops::TypeChange::default())?;
+        tx.commit()?;
+        accepted = Some(written);
+        Ok(())
+    };
+    interaction.edit(&card.text, "edit mode", &mut save)?;
+    if let Some(error) = canceled {
+        return Err(error);
+    }
+    if let Some(accepted) = accepted {
+        interaction.check(&accepted);
+    }
+    Ok(changed)
 }
 
-pub(super) fn execute(
+/// Resolve what the user last visited before either adapter dispatches the command.
+pub(super) fn dispatch(
+    root: &Path,
+    state: &mut SessionState,
+    line: &str,
+    interaction: &mut dyn Interaction,
+    recovery: &mut Option<String>,
+) -> Result<Execution> {
+    if let Some(notice) = recover_missing_pointer(root, state)? {
+        *recovery = Some(notice);
+    }
+    if !matches!(
+        line.split_whitespace().next(),
+        None | Some("q" | "go" | "root" | "ws" | "back" | "fwd" | "stats" | "status" | "lsbk")
+    ) && let Some(notice) = recovery.take()
+    {
+        return Ok(Execution::Continue(CommandResult::NavigationNotice(format!(
+            "{notice}; command canceled"
+        ))));
+    }
+    execute(root, state, line, interaction)
+}
+
+fn execute(
     root: &Path,
     state: &mut SessionState,
     line: &str,
@@ -873,6 +1054,70 @@ pub(super) fn execute(
         state.remember(before);
     }
     execution
+}
+
+enum NewCard {
+    Topic,
+    Successor { at: String, kind: crate::ops::Successor, location: String },
+    Insert(crate::InsertDraft),
+}
+
+fn edit_new_card(
+    root: &Path,
+    state: &mut SessionState,
+    interaction: &mut dyn Interaction,
+    operation: &'static str,
+    initial: &str,
+    draft: NewCard,
+) -> Result<Execution> {
+    let mut outcome = Ok(Execution::Continue(CommandResult::Changed));
+    let mut accepted = None;
+    let mut save = |text: &str| {
+        let _lock = crate::acquire_edit_lock(root, operation)?;
+        let mut conn = crate::open_existing_db(root)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+            outcome = Ok(canceled);
+            return Ok(());
+        }
+        let meta = crate::CreateMeta::default();
+        let (location, shown) = match &draft {
+            NewCard::Topic => {
+                crate::artifact::require_present(root, text)?;
+                crate::save_topic_tx(&tx, state.workspace(), text)?
+            }
+            NewCard::Successor { at, kind, location } => {
+                let parent = crate::load_card(&tx, at)?;
+                if let Err(error) = crate::verify_successor(&tx, &parent, *kind, location) {
+                    outcome = Err(error);
+                    return Ok(());
+                }
+                crate::artifact::require_present(root, text)?;
+                let shown = crate::save_successor_tx(&tx, &parent, location, &meta, text)?;
+                (location.clone(), shown)
+            }
+            NewCard::Insert(draft) => {
+                if let Err(error) = draft.verify(&tx) {
+                    outcome = Err(error);
+                    return Ok(());
+                }
+                crate::artifact::require_present(root, text)?;
+                let shown = crate::place::apply_insert_plan_tx(&tx, &draft.plan, &meta, text)?;
+                (draft.plan.location.clone(), shown)
+            }
+        };
+        let mut visit = Visit::new(Pointer::Card(location), state.workspace());
+        visit.capture(&tx)?;
+        tx.commit()?;
+        state.current = visit;
+        accepted = Some(shown);
+        Ok(())
+    };
+    interaction.edit(initial, "edit mode", &mut save)?;
+    if let Some(accepted) = accepted {
+        interaction.check(&accepted);
+    }
+    outcome
 }
 
 fn execute_command(
@@ -893,7 +1138,7 @@ fn execute_command(
             Ok(Execution::Continue(CommandResult::Navigated))
         }
         ["go", target] => {
-            let conn = crate::open_db(root)?;
+            let conn = crate::open_existing_db(root)?;
             let snapshot = conn.unchecked_transaction()?;
             let target = target.trim_matches(|c| c == '\'' || c == '"');
             let result = state.open_target(&snapshot, target)?;
@@ -902,7 +1147,7 @@ fn execute_command(
         }
         ["go", _, _, ..] => bail!("usage: go [<target>]"),
         ["ws"] => {
-            let conn = crate::open_db(root)?;
+            let conn = crate::open_existing_db(root)?;
             let cards = crate::load_cards(&conn)?;
             Ok(Execution::Continue(CommandResult::Workspaces(
                 crate::Workspace::ALL
@@ -935,7 +1180,7 @@ fn execute_command(
         ["fwd"] => Ok(Execution::Continue(state.step(root, true)?)),
         ["fwd", ..] => bail!("usage: fwd"),
         ["ls"] => {
-            let conn = crate::open_db(root)?;
+            let conn = crate::open_existing_db(root)?;
             let (heading, cards) = super::cards_for_list(&conn, state.pointer(), state.workspace())?;
             let cards = cards
                 .into_iter()
@@ -976,7 +1221,7 @@ fn execute_command(
             })))
         }
         ["lsbk"] => {
-            let conn = crate::open_db(root)?;
+            let conn = crate::open_existing_db(root)?;
             Ok(Execution::Continue(CommandResult::BrokenLinks(
                 crate::link_lifecycle(&conn)?.broken_links()?,
             )))
@@ -989,95 +1234,35 @@ fn execute_command(
             if title.trim().is_empty() || title.contains('\n') || title.contains('\r') {
                 bail!("topic title must be non-empty single-line text");
             }
-            let _lock = crate::acquire_edit_lock(root, "session Topic")?;
-            let mut conn = crate::open_db(root)?;
-            let workspace = state.workspace();
-            let mut created = None;
-            let mut accepted = None;
-            let mut save = |text: &str| {
-                let (location, shown) = crate::create_topic(&mut conn, workspace, text)?;
-                accepted = Some(shown);
-                created = Some(location);
-                Ok(())
-            };
-            if interaction.edit(&crate::topic_template(&title), "edit mode", &mut save)?
-                && let Some(location) = created
-            {
-                state.set_pointer(Pointer::Card(location));
-            }
-            if let Some(accepted) = accepted {
-                interaction.check(&accepted);
-            }
-            Ok(Execution::Continue(CommandResult::Changed))
+            edit_new_card(root, state, interaction, "session Topic", &crate::topic_template(&title), NewCard::Topic)
         }
-        ["n"] => {
-            let at = state.current_card("n")?;
-            let _lock = crate::acquire_edit_lock(root, "session n")?;
-            let mut conn = crate::open_db(root)?;
-            let parent = crate::load_card(&conn, &at)?;
-            let location = crate::direct_successor(&parent.address)?;
-            if crate::location_exists(&conn, &location)? {
-                bail!("direct successor already exists: {location}");
-            }
-            // R232 (S08-AC02): a Locked destination refuses before the editor opens. The writer
-            // checks again, because an editor can outlive the view this precheck reads.
-            crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::CreateAt(&location))?;
-            let mut accepted = None;
-            let mut save = |text: &str| {
-                accepted = Some(crate::insert_card(
-                    &mut conn,
-                    &location,
-                    false,
-                    parent.workspace,
-                    crate::CardType::Idea,
-                    None,
-                    text,
-                )?);
-                Ok(())
+        [command @ ("n" | "b")] => {
+            let at = state.current_card(command)?;
+            let (kind, operation) = if *command == "n" {
+                (crate::ops::Successor::Direct, "session n")
+            } else {
+                (crate::ops::Successor::Side, "session b")
             };
-            if interaction.edit(&crate::regular_template(), "edit mode", &mut save)? {
-                state.set_pointer(Pointer::Card(location));
-            }
-            if let Some(accepted) = accepted {
-                interaction.check(&accepted);
-            }
-            Ok(Execution::Continue(CommandResult::Changed))
-        }
-        ["b"] => {
-            let at = state.current_card("b")?;
-            let _lock = crate::acquire_edit_lock(root, "session b")?;
-            let mut conn = crate::open_db(root)?;
-            let parent = crate::load_card(&conn, &at)?;
-            crate::ensure_side_parent(&parent)?;
-            let location = crate::next_side_successor(&conn, &parent.address, &BTreeSet::new())?;
-            crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::CreateAt(&location))?;
-            let mut accepted = None;
-            let mut save = |text: &str| {
-                accepted = Some(crate::insert_card(
-                    &mut conn,
-                    &location,
-                    false,
-                    parent.workspace,
-                    crate::CardType::Idea,
-                    None,
-                    text,
-                )?);
-                Ok(())
+            let location = {
+                let _lock = crate::acquire_edit_lock(root, operation)?;
+                let conn = crate::open_existing_db(root)?;
+                let snapshot = conn.unchecked_transaction()?;
+                if let Some(canceled) = cancel_if_visit_changed(&snapshot, state)? {
+                    return Ok(canceled);
+                }
+                let parent = crate::load_card(&snapshot, &at)?;
+                crate::available_successor(&snapshot, &parent, kind)?
             };
-            if interaction.edit(&crate::regular_template(), "edit mode", &mut save)? {
-                state.set_pointer(Pointer::Card(location));
-            }
-            if let Some(accepted) = accepted {
-                interaction.check(&accepted);
-            }
-            Ok(Execution::Continue(CommandResult::Changed))
+            edit_new_card(
+                root, state, interaction, operation, &crate::regular_template(),
+                NewCard::Successor { at, kind, location },
+            )
         }
         ["l"] => {
-            let _lock = crate::acquire_edit_lock(root, "session l")?;
-            let mut conn = crate::open_db(root)?;
             let mut accepted = None;
             let mut save_metadata = |text: &str| {
                 let metadata = crate::literature::parse_metadata(text)?;
+                let conn = crate::open_existing_db(root)?;
                 if crate::citation_key_exists_case_insensitive(&conn, &metadata.citation_key)? {
                     bail!("Literature Card `{}` already exists", metadata.citation_key);
                 }
@@ -1093,25 +1278,36 @@ fn execute_command(
             let citation_key = metadata.citation_key.clone();
             let workspace = state.workspace();
             let mut checked = None;
+            let mut outcome = Ok(Execution::Continue(CommandResult::Changed));
             let mut save_text = |edited: &str| {
                 let parsed = crate::parse_literature_edit_text(edited)?;
                 let text = crate::compose_card_text(&metadata.title, &parsed.body, "");
-                checked = Some(crate::insert_literature_card(
-                    &mut conn,
-                    &citation_key,
-                    workspace,
-                    &bibtex,
-                    &text,
-                )?);
+                crate::artifact::require_present(root, &text)?;
+                let _lock = crate::acquire_edit_lock(root, "session l")?;
+                let mut conn = crate::open_existing_db(root)?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+                    outcome = Ok(canceled);
+                    return Ok(());
+                }
+                if crate::citation_key_exists_case_insensitive(&tx, &citation_key)? {
+                    outcome = Err(anyhow::anyhow!("Literature Card `{citation_key}` already exists"));
+                    return Ok(());
+                }
+                let shown = crate::insert_literature_card_tx(&tx, &citation_key, workspace, &bibtex, &text)?;
+                crate::link_index::source_changed(&tx, &citation_key)?;
+                let mut visit = Visit::new(Pointer::Card(citation_key.clone()), workspace);
+                visit.capture(&tx)?;
+                tx.commit()?;
+                state.current = visit;
+                checked = Some(shown);
                 Ok(())
             };
-            if interaction.edit(&initial_text, "edit mode", &mut save_text)? {
-                state.set_pointer(Pointer::Card(citation_key));
-            }
+            interaction.edit(&initial_text, "edit mode", &mut save_text)?;
             if let Some(checked) = checked {
                 interaction.check(&checked);
             }
-            Ok(Execution::Continue(CommandResult::Changed))
+            outcome
         }
         ["e"] => execute_edit(root, state, interaction),
         // S8 (#236): span and outline commands run the shared tree-operation executor.
@@ -1166,25 +1362,39 @@ fn execute_command(
             let at = state.current_card("del")?;
             let _lock = crate::acquire_edit_lock(root, "session del")?;
             let mut conn = crate::open_db(root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+                return Ok(canceled);
+            }
             let plan = if keep_root {
-                crate::keep_root_delete_plan(&conn, &at)?
+                crate::keep_root_delete_plan(&tx, &at)?
             } else {
-                crate::delete_plan(&conn, &at)?
+                crate::delete_plan(&tx, &at)?
             };
             // R232 (S08-AC02): no confirmation is asked for a deletion the Lock forbids. R030: a
             // Locked tree is refused even when its delete set is empty.
-            crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Delete(&plan))?;
+            crate::tree_lock::ensure_unlocked(&tx, plan.gate())?;
             let mut lines = crate::delete_verification_lines(&plan);
-            lines.extend(crate::coord::delete_impact_lines(&conn, &plan.delete_set, plan.kept_root().map(|(root, _)| root))?);
+            let kept_root = plan.kept_root().map(|(root, _)| root);
+            lines.extend(crate::coord::delete_impact_lines(&tx, &plan.delete_set, kept_root)?);
             interaction.confirm(&plan.confirmation, &lines)?;
-            let result = crate::apply_delete_plan(&mut conn, plan)?;
-            let pointer = match result.root_kept {
-                Some(root_address) => Pointer::Card(root_address),
-                None => crate::parent_location(&at)
-                    .map(Pointer::Card)
-                    .unwrap_or(Pointer::Root),
+            let host_work = match kept_root {
+                Some(root) => crate::coord::keep_root_has_host_work(&tx, root)?,
+                None => matches!(plan.scope, crate::DeleteScope::Tree { .. }),
             };
-            state.set_pointer(pointer);
+            if !plan.delete_set.is_empty() || host_work {
+                let mut changes = crate::link_index::Changes::default();
+                crate::apply_delete_plan_into(&tx, &plan, &mut changes)?;
+                changes.finish(&tx)?;
+            }
+            let pointer = match kept_root {
+                Some(root_address) => Pointer::Card(root_address.to_string()),
+                None => surviving_parent(&tx, &at)?,
+            };
+            let mut visit = Visit::new(pointer, state.workspace());
+            visit.capture(&tx)?;
+            tx.commit()?;
+            state.current = visit;
             Ok(Execution::Continue(CommandResult::Changed))
         }
         ["mv", rest @ ..] if !rest.is_empty() => {
@@ -1202,45 +1412,41 @@ fn execute_command(
             };
             let _lock = crate::acquire_edit_lock(root, "session mv")?;
             let mut conn = crate::open_db(root)?;
-            let plan = crate::place::move_plan(&conn, &at, &target, alone)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+                return Ok(canceled);
+            }
+            let plan = crate::place::move_plan(&tx, &at, &target, alone)?;
             // R232 (S08-AC02): the complete mapping refuses before the confirmation prompt.
-            crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Mapping(&plan.mapping))?;
+            crate::tree_lock::ensure_unlocked(&tx, crate::tree_lock::Change::Mapping(&plan.mapping))?;
             interaction.confirm("move", &crate::move_verification_lines(&plan))?;
-            crate::apply_move_plan(&mut conn, &plan)?;
+            let mut changes = crate::link_index::Changes::default();
+            crate::apply_location_mapping_tx(&tx, &plan.mapping, &mut changes)?;
+            changes.finish(&tx)?;
             let moved_to = plan.mapping.get(&at).cloned().unwrap_or(at);
-            state.set_pointer(Pointer::Card(moved_to));
+            let mut visit = Visit::new(Pointer::Card(moved_to), state.workspace());
+            visit.capture(&tx)?;
+            tx.commit()?;
+            state.current = visit;
             Ok(Execution::Continue(CommandResult::Changed))
         }
         ["mv"] => bail!("usage: mv [alone] <new-location> | mv [alone] before <location>"),
         ["ins"] => {
             let at = state.current_card("ins")?;
-            let _lock = crate::acquire_edit_lock(root, "session ins")?;
-            let mut conn = crate::open_db(root)?;
-            let plan = crate::place::insert_plan(&conn, &at)?;
-            // R232 (S08-AC02): the renumbering and the new Card's destination are both checked
-            // before the confirmation or the editor opens.
-            crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Mapping(&plan.mapping))?;
-            crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::CreateAt(&plan.location))?;
-            interaction.confirm("insert", &crate::place::insert_verification_lines(&plan))?;
-            let mut accepted = None;
-            let mut save = |text: &str| {
-                accepted = Some(crate::place::apply_insert_plan(
-                    &mut conn,
-                    &plan,
-                    crate::CardType::Idea,
-                    None,
-                    None,
-                    text,
-                )?);
-                Ok(())
+            let draft = {
+                let _lock = crate::acquire_edit_lock(root, "session ins")?;
+                let conn = crate::open_existing_db(root)?;
+                let snapshot = conn.unchecked_transaction()?;
+                if let Some(canceled) = cancel_if_visit_changed(&snapshot, state)? {
+                    return Ok(canceled);
+                }
+                crate::InsertDraft::prepare(&snapshot, &at)?
             };
-            if interaction.edit(&crate::regular_template(), "edit mode", &mut save)? {
-                state.set_pointer(Pointer::Card(plan.location.clone()));
-            }
-            if let Some(accepted) = accepted {
-                interaction.check(&accepted);
-            }
-            Ok(Execution::Continue(CommandResult::Changed))
+            interaction.confirm("insert", &crate::place::insert_verification_lines(&draft.plan))?;
+            edit_new_card(
+                root, state, interaction, "session ins", &crate::regular_template(),
+                NewCard::Insert(draft),
+            )
         }
         ["ty", name, label @ ..] => {
             let at = state.current_card("ty")?;
@@ -1255,7 +1461,11 @@ fn execute_command(
             };
             let _lock = crate::acquire_edit_lock(root, "session ty")?;
             let mut conn = crate::open_db(root)?;
-            let card = crate::load_card(&conn, &at)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+                return Ok(canceled);
+            }
+            let card = crate::load_card(&tx, &at)?;
             // A part keeps its emphasis while it stays a part. The type change is one combined
             // candidate through the same gate as every other authoring route (R0163).
             let emphasis = card.emphasis.filter(|_| facet.is_some());
@@ -1265,7 +1475,6 @@ fn execute_command(
                 emphasis: Some(emphasis),
                 ..crate::ops::TypeChange::default()
             };
-            let tx = conn.transaction()?;
             let (address, changed, accepted) = crate::ops::edit_tx(
                 &tx,
                 crate::Access::Owner,
@@ -1286,7 +1495,11 @@ fn execute_command(
             let at = state.current_card("lv")?;
             let _lock = crate::acquire_edit_lock(root, "session lv")?;
             let mut conn = crate::open_db(root)?;
-            let card = crate::load_card(&conn, &at)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+                return Ok(canceled);
+            }
+            let card = crate::load_card(&tx, &at)?;
             let change = if card.card_type == crate::CardType::Hub {
                 let level = if value.eq_ignore_ascii_case("none") {
                     None
@@ -1304,7 +1517,6 @@ fn execute_command(
                     ..crate::ops::TypeChange::default()
                 }
             };
-            let tx = conn.transaction()?;
             let (address, changed, accepted) =
                 crate::ops::edit_tx(&tx, crate::Access::Owner, &at, None, change, None)?;
             if changed {
@@ -1318,7 +1530,21 @@ fn execute_command(
         ["lt", value] => {
             let at = state.current_card("lt")?;
             let literature_type = crate::literature::LiteratureType::parse(value)?;
-            crate::ops::set_literature_type(root, crate::Access::Owner, &at, literature_type)?;
+            let _lock = crate::acquire_edit_lock(root, "session lt")?;
+            let mut conn = crate::open_db(root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+                return Ok(canceled);
+            }
+            let card = crate::load_card(&tx, &at)?;
+            if !card.is_lit {
+                bail!("`{at}` has no Literature type: only a Literature Card has one");
+            }
+            if crate::literature::stored_type(&tx, card.row_id)? != literature_type {
+                crate::literature::store_type(&tx, card.row_id, literature_type)?;
+                crate::link_index::bump_revision(&tx)?;
+            }
+            tx.commit()?;
             Ok(Execution::Continue(CommandResult::Changed))
         }
         ["lt", ..] => bail!("usage: lt <history|economics|mathematics|others>"),
@@ -1331,7 +1557,10 @@ fn execute_command(
                 form: Some(form),
                 ..crate::ops::TypeChange::default()
             };
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
+                return Ok(canceled);
+            }
             let (address, changed, accepted) =
                 crate::ops::edit_tx(&tx, crate::Access::Owner, &at, None, change, None)?;
             if changed {
@@ -1378,6 +1607,17 @@ mod tests {
         line: &str,
     ) -> Result<Execution> {
         execute(root, state, line, &mut NoopInteraction)
+    }
+
+    #[test]
+    fn root_visits_in_different_workspaces_have_distinct_history() {
+        let mut state = SessionState::root();
+        let human = state.current.clone();
+        state.current.workspace = crate::Workspace::Agent;
+        state.remember(human.clone());
+        assert_eq!(state.back, [human]);
+        state.remember(state.current.clone());
+        assert_eq!(state.back.len(), 1);
     }
 
     struct ScriptedInteraction {
@@ -2212,6 +2452,66 @@ mod tests {
     }
 
     #[test]
+    fn literature_editors_release_the_lock_and_cancel_if_the_key_is_taken() {
+        const WINNER_BIBTEX: &str = "@book{CaseKey, title={Concurrent Work}}";
+
+        struct ConcurrentWriter<'a>(&'a Path);
+
+        impl Interaction for ConcurrentWriter<'_> {
+            fn edit(
+                &mut self,
+                _: &str,
+                header: &str,
+                save: &mut dyn FnMut(&str) -> Result<()>,
+            ) -> Result<bool> {
+                let draft = {
+                    let _lock = crate::acquire_edit_lock(self.0, "concurrent Literature test")?;
+                    let mut conn = crate::open_db(self.0)?;
+                    if header == "metadata edit" {
+                        crate::create_topic(&mut conn, crate::Workspace::Human, "# Concurrent Topic\n")?;
+                        "@book{casekey, title={Draft Work}}"
+                    } else {
+                        assert_eq!(header, "edit mode");
+                        crate::insert_literature_card(
+                            &mut conn,
+                            "CaseKey",
+                            crate::Workspace::Human,
+                            WINNER_BIBTEX,
+                            "# Concurrent Work\n\nSaved by the other writer.\n",
+                        )?;
+                        "# Draft Work\n\nUnsaved draft.\n"
+                    }
+                };
+                save(draft)?;
+                Ok(true)
+            }
+
+            fn choose_literature_edit_part(&mut self) -> Result<crate::EditPart> {
+                panic!("creation has no part choice")
+            }
+
+            fn confirm(&mut self, _: &str, _: &[String]) -> Result<()> {
+                panic!("creation requires no confirmation")
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        crate::initialize_database(root).expect("initialize database");
+        let mut state = SessionState::root();
+        let error = execute(root, &mut state, "l", &mut ConcurrentWriter(root))
+            .expect_err("the body save must reject the concurrent key collision");
+        assert_eq!(error.to_string(), "Literature Card `casekey` already exists");
+        assert_eq!(state.pointer(), &Pointer::Root);
+        let conn = crate::open_db(root).expect("open database");
+        assert!(crate::load_card(&conn, "0/0").is_ok());
+        assert!(crate::load_card(&conn, "casekey").is_err());
+        let winner = crate::load_card(&conn, "CaseKey").expect("concurrent Card survives");
+        assert_eq!(winner.bibtex.as_deref(), Some(WINNER_BIBTEX));
+        assert!(winner.text.contains("Saved by the other writer."));
+    }
+
+    #[test]
     fn regular_card_edit_uses_current_pointer_and_preserves_it_after_save() {
         let temp = tempfile::tempdir().expect("temp dir");
         crate::initialize_database(temp.path()).expect("initialize database");
@@ -2323,6 +2623,47 @@ mod tests {
         assert_eq!(state.pointer(), &Pointer::Card("0/1".to_string()));
         let conn = crate::open_db(temp.path()).expect("open database");
         assert!(crate::load_card(&conn, "0/1|a").is_err());
+    }
+
+    #[test]
+    fn deleting_a_filing_card_returns_to_its_secondary_parent() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        crate::initialize_database(root).expect("initialize database");
+        seed_topic(root, crate::Workspace::Human, "# Host\n");
+        seed_topic(root, crate::Workspace::Human, "# Source\n");
+        let mounted = crate::connection::run(
+            root,
+            crate::Access::Owner,
+            "add_coordinate",
+            &serde_json::json!({
+                "tree": "0", "parent_coord_id": "0/0", "target_at": "1/0", "edge": "direct",
+            }),
+        )
+        .expect("mount a Secondary Coordinate at 0/1");
+        let parent_id = mounted["coord_id"].as_str().expect("Secondary Coordinate ID");
+        let mut conn = crate::open_db(root).expect("open database");
+        crate::insert_card(
+            &mut conn,
+            "0/1|a",
+            false,
+            crate::Workspace::Human,
+            crate::CardType::Idea,
+            None,
+            "# Reply\n",
+        )
+        .expect("file a Reply under the Secondary Coordinate");
+
+        let mut state = SessionState::at("0/1|a");
+        assert_eq!(
+            execute(root, &mut state, "del", &mut recorder(&["delete"])).expect("delete Reply"),
+            Execution::Continue(CommandResult::Changed)
+        );
+        assert_eq!(state.pointer(), &Pointer::Station(parent_id.to_string()));
+        assert!(crate::load_card(&conn, "0/1|a").is_err());
+        assert!(crate::load_card(&conn, "1/0").is_ok());
+        let station = crate::coord::resolve_coord(&conn, parent_id).expect("parent survives");
+        assert_eq!(crate::coord::coordinate_path(&conn, &station).unwrap(), "0/1");
     }
 
     #[test]
@@ -2565,8 +2906,15 @@ mod tests {
         let mut other_session = SessionState::root();
         let bookmark = format!("go place:{detached}");
         execute_without_interaction(root, &mut other_session, &bookmark).expect("open by bookmark");
+        let mut still_at_station = other_session.clone();
         execute(root, &mut other_session, "detach-coord detach", &mut recorder(&["detach"]))
             .expect("detach old Coordinate");
+
+        let recovered = dispatch(root, &mut still_at_station, "e", &mut NoopInteraction, &mut None)
+            .expect("recover a retired station before dispatch");
+        assert!(matches!(recovered, Execution::Continue(CommandResult::NavigationNotice(notice))
+            if notice.contains("placement removed") && notice.contains("command canceled")));
+        assert_eq!(still_at_station.pointer(), &Pointer::Card("1/1".to_string()));
 
         let restored = execute_without_interaction(root, &mut detached_observer, "back")
             .expect("restore a detached filing visit");
@@ -2635,6 +2983,166 @@ mod tests {
         execute_without_interaction(root, &mut state, "back").expect("restore first Card");
         assert_eq!(state.pointer(), &Pointer::Card("0/2".to_string()));
         execute_without_interaction(root, &mut state, "fwd").expect("restore second Card");
+        assert_eq!(state.pointer(), &Pointer::Card("0/1".to_string()));
+    }
+
+    #[test]
+    fn dispatch_cancels_edit_after_a_visit_moves_even_if_the_old_address_is_occupied() {
+        let temp = outline_archive();
+        let root = temp.path();
+        let mut state = SessionState::root();
+        execute_without_interaction(root, &mut state, "go 0/1").expect("visit first Card");
+        let mut other = SessionState::at("0/0");
+        execute(
+            root,
+            &mut other,
+            "ord direct 0/2..0/2 0/1..0/1 0/3..0/4",
+            &mut recorder(&["move"]),
+        )
+        .expect("swap first and second Cards");
+
+        // The TUI may already have recovered on a redraw while the command was being typed.
+        for recover_during_redraw in [false, true] {
+            let mut state = state.clone();
+            let mut recovery = if recover_during_redraw {
+                recover_missing_pointer(root, &mut state).expect("recover on redraw")
+            } else {
+                None
+            };
+            let result = dispatch(root, &mut state, "e", &mut NoopInteraction, &mut recovery)
+                .expect("recover instead of opening the editor");
+            assert!(matches!(result, Execution::Continue(CommandResult::NavigationNotice(notice))
+                if notice.contains("moved from `0/1` to `0/2`") && notice.contains("command canceled")));
+            assert_eq!(state.pointer(), &Pointer::Card("0/2".to_string()));
+            assert_eq!(recovery, None);
+        }
+    }
+
+    #[test]
+    fn tree_and_level_writes_recheck_a_visit_after_the_dispatch_read() {
+        let temp = outline_archive();
+        let root = temp.path();
+        let mut state = SessionState::root();
+        execute_without_interaction(root, &mut state, "go 0/1").expect("visit first Card");
+        assert_eq!(recover_missing_pointer(root, &mut state).unwrap(), None);
+
+        let mut mover = SessionState::at("0/0");
+        execute(
+            root,
+            &mut mover,
+            "ord direct 0/2..0/2 0/1..0/1 0/3..0/4",
+            &mut recorder(&["move"]),
+        )
+        .expect("reuse the address before the pending write starts");
+        let conn = crate::open_db(root).unwrap();
+        let revision = crate::link_index::revision(&conn).unwrap();
+        for command in ["out", "lv none"] {
+            let mut pending = state.clone();
+            let result = execute_without_interaction(root, &mut pending, command)
+                .expect("transaction cancels stale command");
+            assert!(matches!(result, Execution::Continue(CommandResult::NavigationNotice(notice))
+                if notice.contains("moved from `0/1` to `0/2`") && notice.contains("command canceled")));
+            assert_eq!(pending.pointer(), &Pointer::Card("0/2".to_string()));
+        }
+        assert_eq!(crate::link_index::revision(&conn).unwrap(), revision);
+        assert_eq!(title_of(root, "0/1"), "二");
+    }
+
+    #[test]
+    fn connection_card_edit_refuses_a_new_home_with_the_same_handle_and_filing_id() {
+        use serde_json::json;
+
+        struct MoveHome<'a> {
+            root: &'a Path,
+            coord_id: &'a str,
+        }
+        impl Interaction for MoveHome<'_> {
+            fn edit(&mut self, _: &str, _: &str, save: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
+                let mut args = json!({
+                    "coord_id": self.coord_id,
+                    "destination": {"tree": "~2", "parent_coord_id": "~2/0", "edge": "direct"},
+                });
+                let move_card = |args: &serde_json::Value| {
+                    crate::connection::run(self.root, crate::Access::Owner, "move_coordinate", args)
+                };
+                let plan = move_card(&args)?;
+                for field in ["confirm", "expected_revision", "plan_hash"] {
+                    args[field] = plan[field].clone();
+                }
+                assert_eq!(move_card(&args)?["applied"], true);
+                save("# Stale draft\n\nOld body.\n")?;
+                Ok(true)
+            }
+            fn choose_literature_edit_part(&mut self) -> Result<crate::EditPart> {
+                panic!("a native Connection Card has no part choice")
+            }
+            fn confirm(&mut self, _: &str, _: &[String]) -> Result<()> {
+                panic!("editing text requires no confirmation")
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::initialize_database(root).unwrap();
+        let run = |tool: &str, args: &serde_json::Value| {
+            crate::connection::run(root, crate::Access::Owner, tool, args)
+        };
+        run("create_connection_tree", &json!({"title": "First map"})).unwrap();
+        run("create_connection_tree", &json!({"title": "Second map"})).unwrap();
+        let created = run("create_connection_card", &json!({
+            "tree": "~1", "parent_coord_id": "~1/0", "edge": "direct", "title": "Original",
+        })).unwrap();
+        let at = created["address"].as_str().unwrap();
+        let coord_id = created["coord_id"].as_str().unwrap();
+        let conn = crate::open_db(root).unwrap();
+        let before = crate::CardHome::capture(&conn, &crate::load_card(&conn, at).unwrap()).unwrap();
+        let mut state = SessionState::root();
+        execute_without_interaction(root, &mut state, &format!("go {at}")).unwrap();
+        let error = execute(root, &mut state, "e", &mut MoveHome { root, coord_id })
+            .expect_err("the Home move makes this edit stale");
+        assert!(error.to_string().contains("changed while the editor was open"), "{error:#}");
+        let after = crate::CardHome::capture(&conn, &crate::load_card(&conn, at).unwrap()).unwrap();
+        assert_eq!(before.address, after.address);
+        assert_eq!(before.card_id, after.card_id);
+        assert_eq!(before.filing_coord_id, after.filing_coord_id);
+        assert_ne!(before.home_tree_id, after.home_tree_id);
+        assert_eq!(title_of(root, at), "Original");
+    }
+
+    #[test]
+    fn edit_releases_the_lock_and_refuses_to_overwrite_a_concurrent_edit() {
+        struct ConcurrentEdit<'a>(&'a Path);
+
+        impl Interaction for ConcurrentEdit<'_> {
+            fn edit(&mut self, _: &str, _: &str, save: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
+                // A second writer must be able to acquire the lock before the editor returns.
+                let lock = crate::acquire_edit_lock(self.0, "concurrent test write")?;
+                let mut conn = crate::open_db(self.0)?;
+                let tx = conn.transaction()?;
+                let card = crate::load_card(&tx, "0/1")?;
+                crate::save_editor_text_tx(&tx, &card, "# Concurrent\n\nNew text.\n", crate::ops::TypeChange::default())?;
+                tx.commit()?;
+                drop(lock);
+                save("# Stale draft\n\nOld text.\n")?;
+                Ok(true)
+            }
+
+            fn choose_literature_edit_part(&mut self) -> Result<crate::EditPart> {
+                panic!("a Regular Card has no part choice")
+            }
+
+            fn confirm(&mut self, _: &str, _: &[String]) -> Result<()> {
+                panic!("text editing requires no confirmation")
+            }
+        }
+
+        let temp = outline_archive();
+        let root = temp.path();
+        let mut state = SessionState::at("0/1");
+        let error = execute(root, &mut state, "e", &mut ConcurrentEdit(root))
+            .expect_err("a stale draft must be refused");
+        assert!(error.to_string().contains("changed while the editor was open"), "{error:#}");
+        assert_eq!(title_of(root, "0/1"), "Concurrent");
         assert_eq!(state.pointer(), &Pointer::Card("0/1".to_string()));
     }
 

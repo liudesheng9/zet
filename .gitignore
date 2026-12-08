@@ -11,3 +11,6 @@ tools/*/target/
 
 # local backup of the slip-box database: never tracked
 /backups/
+
+# local swarm subagent storage & history copies for analysis: never tracked
+/swarm-archive/

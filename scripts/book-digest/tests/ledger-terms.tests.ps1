@@ -39,14 +39,20 @@ try {
     Refused @('terms','-Step','plan','-Staging',$out,'-Token',"$($claim.token)",'-MaxTerms','61') 'frozen' 'a claimed Terms run cannot silently change its accepted limits'
     $args=@('terms','-Step','apply','-Staging',$out,'-Token',"$($claim.token)",'-Apply')
     $job=Get-Content -LiteralPath $plan.job -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
-    $prompt=$job.artifacts.prompt.path;$promptBytes=[IO.File]::ReadAllBytes($prompt)
+    $prompt=$job.artifacts['explore-01'].path;$promptBytes=[IO.File]::ReadAllBytes($prompt)
     [IO.File]::AppendAllText($prompt,"`n已改写。",$utf8)
     Refused $args 'Terms plan artifact hash mismatch' 'an edited frozen Terms prompt cannot supply completion evidence'
     [IO.File]::WriteAllBytes($prompt,$promptBytes)
-    Refused $args 'missing Terms answer' 'an unproduced expected Terms job cannot complete'
+    Refused $args 'missing Terms merge round' 'expected explorer jobs require a merge round before apply'
+    $answer=@{schema_version=1;unit=$plan.unit;token=$plan.token;input_hash=$plan.input_hash;disposition='terms';terms=@(@{term='外部融资溢价';avoid=@('融资差额');meaning='外部融资成本与内部融资成本的差额';section='sections/s01.md:3'})}
+    Save-Json $job.explore[0].answer @{
+        schema_version=1;unit=$plan.unit;token=$plan.token;input_hash=$plan.input_hash;part=1;terms=@($answer.terms[0])
+    }
+    $merge=Run-Digest @('terms','-Step','merge','-Staging',$out,'-Token',"$($claim.token)")
+    Assert ($merge.parts -eq 1 -and $merge.rows -eq 1 -and $merge.expected_jobs -eq 1 -and $merge.jobs[0].output -eq $plan.answer) 'the explorer row produces one merge job bound to the final answer path'
+    Refused $args 'missing Terms answer' 'an unproduced merge answer cannot complete Terms'
     Save-Json $plan.answer @{}
     Refused $args 'binding' 'an empty JSON object cannot stand in for a successful Terms answer'
-    $answer=@{schema_version=1;unit=$plan.unit;token=$plan.token;input_hash=$plan.input_hash;disposition='terms';terms=@(@{term='外部融资溢价';avoid=@('融资差额');meaning='外部融资成本与内部融资成本的差额';section='sections/s01.md:3'})}
     $bad=$answer.Clone();$bad.terms=@(@{term='外部融资溢价';avoid=@();section='sections/s01.md:3'});Save-Json $plan.answer $bad
     Refused $args 'meaning' 'a malformed selected row cannot silently disappear during Terms normalization'
     $cross=$answer.Clone();$cross.terms=@($answer.terms[0],@{term='融资差额';avoid=@();meaning='两种融资成本的差额';section='sections/s01.md:3'});Save-Json $plan.answer $cross
@@ -106,7 +112,9 @@ const db=new DatabaseSync(p);console.log(JSON.stringify({outputs:db.prepare("sel
     $receiptTool=@'
 const {DatabaseSync}=require('node:sqlite');const fs=require('node:fs');const path=require('node:path');const os=require('node:os');
 const p=path.resolve(process.argv[1]);if(!p.startsWith(path.resolve(os.tmpdir())+path.sep)||!path.basename(path.dirname(path.dirname(p))).startsWith('ledger-terms-test-'))throw new Error('not the isolated archive');
-const db=new DatabaseSync(p);const key=process.argv[2],backup=process.argv[3];
+const db=new DatabaseSync(p);
+db.function('zt_writer_epoch', () => 2);
+const key=process.argv[2],backup=process.argv[3];
 if(process.argv[4]==='delete'){const row=db.prepare('select * from applied_ops where op_key=?').get(key);if(!row)throw new Error('missing fixture receipt');fs.writeFileSync(backup,JSON.stringify(row));db.prepare('delete from applied_ops where op_key=?').run(key);}
 else{const r=JSON.parse(fs.readFileSync(backup,'utf8'));db.prepare('insert into applied_ops(op_key,request_hash,result_json,committed_at) values(?,?,?,?)').run(r.op_key,r.request_hash,r.result_json,r.committed_at);}
 db.close();

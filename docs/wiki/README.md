@@ -14,14 +14,16 @@ ignore:
   - Cargo.lock
   - "src/gui/vendor/**"
   - ".claude/workflow-framework/*/history/**"
-updated: 2026-10-19
+updated: 2026-12-08
 ---
 
 # ZT wiki
 
+Owner: Xingtong Chen
+
 ## Overview
 
-ZT is a local note system of addressable Markdown Cards for one person and one AI agent (`README.md`, `CONTEXT.md`). Cards live in Topic trees and Literature trees in two Workspaces (`human` and `agent`) of one SQLite archive. The person reads and writes them in a terminal Session (`zt`) or in the browser GUI that runs inside the service. Coding agents read both Workspaces and write the agent Workspace through the `zt mcp` server. Around the Rust binary, the repository holds the book-digest tooling: Workflow scripts, PowerShell compilers, DeepSeek prompts, and the `zt-check` quality checker. Together they turn a Chinese-translated book from the Scholar Archive into agent Cards.
+ZT is a local note system of addressable Markdown Cards for one person and one AI agent (`README.md`, `CONTEXT.md`). Cards have a Home in a Topic, Literature, or Connection tree and can have Secondary Coordinates across the two Workspaces (`human` and `agent`) of one SQLite archive. The person reads and writes them in a terminal Session (`zt`) or in the browser GUI that runs inside the service. Coding agents read both Workspaces and write the agent Workspace through the `zt mcp` server. Around the Rust binary, the repository holds the book-digest tooling: Workflow scripts, PowerShell compilers, DeepSeek prompts, and the `zt-check` quality checker. Together they turn a Chinese-translated book from the Scholar Archive into agent Cards.
 
 | Part | Language and tools | Where |
 |---|---|---|
@@ -51,9 +53,9 @@ Each block doc's **Testing** section names its own suites.
 | Block | Responsibility | Main paths |
 |---|---|---|
 | [Cards, Workspaces and Links](cards-and-links.md) | The stored Markdown Card format, Card types, Literature Cards and BibTeX, Workspaces, and Links with Reverse links and Broken links | `src/card.rs`, `src/card_type.rs`, `src/literature.rs`, `src/workspace.rs`, `src/link.rs` |
-| [Service, CLI and storage](service-and-cli.md) | `zt` commands, config, the daemon's life, autostart and shutdown, the SQLite schema and its migrations, Location rules, dump and the one delete command | `src/main.rs`, `src/shutdown.rs`, `src/autostart.rs`, `src/bin/`, `src/dump.rs` |
+| [Service, CLI and storage](service-and-cli.md) | `zt` commands, config, daemon lifecycle, and the SQLite storage kernel with migrations, Location rules, dump and delete | `src/main.rs`, `src/archive.rs`, `src/shutdown.rs`, `src/autostart.rs`, `src/bin/`, `src/dump.rs` |
 | [Card operations](card-operations.md) | The create, edit, retype, delete, move, and insert operations shared by the GUI and the MCP server, gated by Workspace access and two-step for destructive changes | `src/ops.rs`, `src/place.rs` |
-| [Multi-tree coordinates and Connection trees](coordinates.md) | Card identity and permanent handles, Connection trees (`~n`, 关联树) with mounts, native Cards and tree connections, Topic-side mounts (`<loc>+k`), their Locks, pins and drift review, the cross-book Dependency Lens and seeding, the Session station pointer and the GUI station views | `src/coord.rs`, `src/connection.rs`, `src/coord_lock.rs`, `src/dependencies.rs`, `src/session/station.rs`, `src/gui/connections.js` |
+| [First-class multi-coordinate Cards and Connection trees](coordinates.md) | Card identity, Home and permanent Handles, Filing and Secondary Coordinates, Connection trees (`~n`, 关联树), Coordinate Locks, pins and drift review, and the cross-book Dependency Lens and seeding | `src/coord.rs`, `src/connection.rs`, `src/coord_lock.rs`, `src/dependencies.rs` |
 | [Terminal Session](session.md) | The interactive terminal Session: Pointer, views, commands, the editor, mouse selection and clipboard | `src/session.rs`, `src/session/` |
 | [Model structure and math units](models-and-math.md) | Model Cards and Model parts, levels, build order, model faults, mathematical units and Theory Cards | `src/model.rs`, `src/math.rs` |
 | [Hub Cards](hub-cards.md) | Hub Cards: levels, groups and members, the hub checks, the concept register's shared entry projection, the entry-first search ranking that the MCP server and the GUI share, and the bounded question that proposes a Spread | `src/hub.rs`, `src/entry.rs` |
@@ -83,11 +85,13 @@ flowchart TD
         MOD["Model structure and math units"]
         HUB["Hub Cards"]
         CARD["Cards, Workspaces and Links"]
+        COORD["Coordinates and Connection trees"]
         SCH["Scholar Archive bridge and artifacts"]
     end
     subgraph digest["Digest tooling"]
         WF["Digest workflows"]
         DS["Digest scripts"]
+        ZD["zt-digest compilers and ledger"]
         DP["Digest prompts"]
         CHK["zt-check"]
         SK["Agent skills and integrations"]
@@ -103,6 +107,9 @@ flowchart TD
     OPS --> MOD
     OPS --> HUB
     OPS --> CARD
+    OPS --> COORD
+    MCP --> COORD
+    COORD --> CLI
     MOD --> CARD
     HUB --> MOD
     HUB --> CARD
@@ -112,17 +119,19 @@ flowchart TD
     CLI --> SCH
     WF --> DS
     WF --> DP
+    DS --> ZD
+    ZD --> CHK
+    ZD --> MCP
     DS --> SK
-    DS --> CHK
     SK --> MCP
     CHK --> MCP
 ```
 
-Control enters the binary at `run` in `src/main.rs` ([Service, CLI and storage](service-and-cli.md)). The bare command opens a [Terminal Session](session.md); the shell write commands (`t l n b e del mv ins`) run directly; `zt mcp` starts the [MCP server](mcp-server.md); `zt up` spawns the daemon, which keeps the service record and runs the [GUI](gui.md) server for its whole life. The GUI and the MCP server change Cards only through [Card operations](card-operations.md). These operations take the edit lock and write the archive through the crate-root storage helpers in `src/main.rs`. They also run the structure checks of [Model structure and math units](models-and-math.md) and [Hub Cards](hub-cards.md). Every write is validated by the Card format and Link rules of [Cards, Workspaces and Links](cards-and-links.md).
+Control enters the binary at `run` in `src/main.rs` ([Service, CLI and storage](service-and-cli.md)). The bare command opens a [Terminal Session](session.md). Shell write commands (`t l n b e del mv ins`) run directly, `zt mcp` starts the [MCP server](mcp-server.md), and `zt up` spawns the daemon that keeps the service record and runs the [GUI](gui.md) server. Shared [Card operations](card-operations.md) take the edit lock and write through the storage helpers in `src/archive.rs`, re-exported at the crate root by `src/main.rs`. Writes use the Card format and Link rules of [Cards, Workspaces and Links](cards-and-links.md) and the applicable structure checks from [Model structure and math units](models-and-math.md) and [Hub Cards](hub-cards.md).
 
 All data is stored under the archive root: `zt.sqlite3` holds every Card, and its `metadata` table holds Spreads. The `artifacts/` folder holds Card images, keyed by content. Logs and the service, session, and lock files sit beside them. Source books and figures stay in the Scholar Archive and come through the [bridge](scholar-bridge.md).
 
-The digest tooling is a client of the binary. A [Digest workflow](digest-workflows.md) runs stages that send [prompts](digest-prompts.md) to DeepSeek and call [scripts](digest-scripts.md). The scripts call the `zt mcp` server through the `zt-mcp.ps1` helper of the [zt skill](agent-skills.md) and check every Card with [zt-check](zt-check.md), which also reads Cards through `zt mcp`. The zt binary itself links zt-check's process-free core (a path dependency with `default-features = false`), so the service and the tools share one rule implementation; a shared-rule change rebuilds and redeploys both.
+Digest workflows dispatch writer prompts and run stage scripts. The scripts call the native digest compilers, which use the run ledger and read and write Cards through MCP. The digest binary invokes the checker in process. The service links the same rule core with `default-features = false`. [Digest workflows](digest-workflows.md) · [zt-digest](zt-digest.md) · [MCP server](mcp-server.md) · [zt-check](zt-check.md)
 
 ## Cross-block flows
 
@@ -163,7 +172,7 @@ The digest tooling is a client of the binary. A [Digest workflow](digest-workflo
 
 ### Dump and delete
 
-1. `zt dp` takes the edit lock, reads one captured SQLite view — every Card, `next_topic_id`, the archive identity/revision and the Lock export (`tree_lock::dump_export`) — and hands them to `src/dump.rs`, which writes one Markdown file per Card, the `archive.json` manifest, `locks.json` with the Lock history and integrity evidence, and the artifacts, and compresses the folder ([Service, CLI and storage](service-and-cli.md)).
+1. `zt dp` captures every Card, `next_topic_id`, the archive identity and revision, the Lock export, and coordinate data in one SQLite read transaction without taking `zt.edit.lock`. It closes the read transaction before handing the data to `src/dump.rs` to write and compress the archive. See [Service, CLI and storage](service-and-cli.md).
 2. `zt del --all` asks for `delete all` and empties every Card in one transaction, resetting the Topic allocation ([Service, CLI and storage](service-and-cli.md)).
 
 ## Glossary

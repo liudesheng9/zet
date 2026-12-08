@@ -80,11 +80,12 @@ impl TestHome {
         mcp.request(
             "initialize",
             json!({
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": "2025-06-18",
                 "capabilities": {},
                 "clientInfo": { "name": "term-session-test", "version": "0" },
             }),
         );
+        mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         mcp
     }
 

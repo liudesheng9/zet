@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{CardType, MovePlan, model};
+use crate::{CardType, MovePlan, coord, model};
 
 /// Where a moving Card goes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,8 +41,7 @@ pub(crate) struct InsertPlan {
 
 /// Plan a move of the Card at `at` to `target`. Without `alone` the Card moves
 /// with its successors; with it, only the Card moves and its Direct successor
-/// chain closes the gap. Every address is today's address. A plain move to a
-/// free Location keeps the rules of [`crate::move_plan`].
+/// chain closes the gap. Every address is today's address.
 pub(crate) fn move_plan(
     conn: &Connection,
     at: &str,
@@ -55,9 +54,6 @@ pub(crate) fn move_plan(
     let at = canonical.as_str();
     if at.starts_with('~') {
         bail!("`{at}` lives in a Connection tree: move its station with move_placement, or its home with promote_card");
-    }
-    if let (Target::To(to), false) = (target, alone) {
-        return crate::move_plan(conn, at, to);
     }
     let card = crate::load_card(conn, at)?;
     if card.is_lit {
@@ -73,22 +69,68 @@ pub(crate) fn move_plan(
     if !crate::is_valid_regular_location(destination) {
         bail!("invalid move location `{destination}`");
     }
-    crate::ensure_same_tree_kind_boundary(&card.address, destination)?;
-    let locations = all_locations(conn, &[&card.address, destination])?;
+    ensure_move_tree_boundary(conn, &card.address, destination)?;
+    let locations = tree_locations(conn, &[&card.address, destination])?;
     if let Target::Before(before) = target
-        && !locations.contains(before)
+        && !locations.occupied.contains(before)
     {
         bail!("card `{before}` does not exist");
     }
-    crate::workspace::ensure_same_workspace(conn, &card.address, destination)?;
-    let mapping = layout(&locations, &card.address, target, alone)?;
+    if let (Target::To(to), false) = (target, alone) {
+        // A plain subtree move to a free slot still requires a filing parent.
+        let parent = crate::parent_location(to).context("move target has no parent")?;
+        if !locations.filing.contains(&parent) {
+            bail!("move target parent does not exist outside the moved subtree");
+        }
+    }
+    let mapping = layout(&locations.occupied, &card.address, target, alone)?;
     if mapping.is_empty() {
         bail!("`{at}` is already there; nothing moves");
     }
-    let rewritten_links = crate::count_rewritten_links(conn, &mapping)?;
+    let rewritten_links = count_filing_link_rewrites(conn, &mapping)?;
     Ok(MovePlan {
         mapping,
         rewritten_links,
+    })
+}
+
+fn ensure_move_tree_boundary(conn: &Connection, from: &str, to: &str) -> Result<()> {
+    let from_tree = coord::home_tree_of_address(conn, from)?
+        .with_context(|| format!("Card `{from}` has no filing Tree"))?;
+    let to_key = crate::tree_id(to);
+    let to_tree = coord::tree_by_public_key(conn, to_key)?.with_context(|| {
+        if from_tree.role == coord::TreeRole::Literature {
+            format!(
+                "Literature tree Cards cannot leave Literature tree `{}`",
+                from_tree.public_key
+            )
+        } else {
+            format!(
+                "tree root `{}` does not exist",
+                crate::tree_root_address(to_key)
+            )
+        }
+    })?;
+    // Preserve the move commands' diagnostics while sharing the stored-tree rule.
+    coord::ensure_same_tree_kind_boundary(&from_tree, &to_tree).map_err(|error| {
+        if from_tree.workspace != to_tree.workspace {
+            error.context(format!(
+                "Cards cannot move between workspaces: `{from}` is in the {} workspace and `{to}` is in the {} workspace",
+                from_tree.workspace, to_tree.workspace
+            ))
+        } else if from_tree.role == coord::TreeRole::Literature {
+            error.context(format!(
+                "Literature tree Cards cannot leave Literature tree `{}`",
+                from_tree.public_key
+            ))
+        } else if from_tree.role == coord::TreeRole::Topic {
+            error.context(format!(
+                "Topic tree Cards cannot move into Literature tree `{}`",
+                to_tree.public_key
+            ))
+        } else {
+            error
+        }
     })
 }
 
@@ -103,9 +145,9 @@ pub(crate) fn insert_plan(conn: &Connection, before: &str) -> Result<InsertPlan>
     if crate::is_tree_root(&card) {
         bail!("cannot insert before a tree root; insert before its Direct successor instead");
     }
-    let locations = all_locations(conn, &[&card.address])?;
-    let mapping = make_room(&locations, &card.address, 1)?;
-    let rewritten_links = crate::count_rewritten_links(conn, &mapping)?;
+    let locations = tree_locations(conn, &[&card.address])?;
+    let mapping = make_room(&locations.occupied, &card.address, 1)?;
+    let rewritten_links = count_filing_link_rewrites(conn, &mapping)?;
     Ok(InsertPlan {
         location: card.address,
         mapping,
@@ -125,9 +167,13 @@ pub(crate) fn insert_side_plan(conn: &Connection, before: &str) -> Result<Insert
     let label = crate::immediate_side_label(&card.address, &parent).with_context(|| {
         format!("`{before}` is not a Side successor of `{parent}`; name the Side child the new Card takes the place of")
     })?;
-    let locations = all_locations(conn, &[&card.address])?;
-    let mapping = shift_later_siblings(&locations, &parent, crate::side_label_to_number(&label))?;
-    let rewritten_links = crate::count_rewritten_links(conn, &mapping)?;
+    let locations = tree_locations(conn, &[&card.address])?;
+    let mapping = shift_later_siblings(
+        &locations.occupied,
+        &parent,
+        crate::side_label_to_number(&label),
+    )?;
+    let rewritten_links = count_filing_link_rewrites(conn, &mapping)?;
     Ok(InsertPlan {
         location: card.address,
         mapping,
@@ -142,20 +188,29 @@ fn shift_later_siblings(
     parent: &str,
     label: u64,
 ) -> Result<BTreeMap<String, String>> {
-    let mut later: Vec<(u64, String)> = locations
-        .iter()
-        .filter(|location| crate::parent_location(location).as_deref() == Some(parent))
-        .filter_map(|location| {
-            crate::immediate_side_label(location, parent)
-                .map(|label| (crate::side_label_to_number(&label), location.clone()))
-        })
-        .filter(|(number, _)| *number >= label)
-        .collect();
-    later.sort();
+    let prefix = format!("{parent}|");
     let mut mapping = BTreeMap::new();
-    for (number, location) in later {
-        let to = format!("{parent}|{}", crate::number_to_side_label(number + 1));
-        mapping.extend(shift(locations, &location, &to)?);
+    for location in locations {
+        let Some(tail) = location.strip_prefix(&prefix) else {
+            continue;
+        };
+        let side = tail.split_once('|').map_or(tail, |(side, _)| side);
+        if !crate::valid_side_label(side) {
+            continue;
+        }
+        let number = crate::side_label_to_number(side);
+        let (sibling, suffix) = location.split_at(prefix.len() + side.len());
+        if number < label || !locations.contains(sibling) {
+            continue;
+        }
+        let Some(old_parent) = crate::parent_location(location) else {
+            continue;
+        };
+        if !suffix.is_empty() && !locations.contains(&old_parent) {
+            bail!("missing parent `{old_parent}`");
+        }
+        let next = crate::number_to_side_label(number + 1);
+        mapping.insert(location.clone(), format!("{prefix}{next}{suffix}"));
     }
     Ok(mapping)
 }
@@ -179,29 +234,24 @@ pub(crate) fn insert_verification_lines(plan: &InsertPlan) -> Vec<String> {
 pub(crate) fn apply_insert_plan(
     conn: &mut Connection,
     plan: &InsertPlan,
-    card_type: CardType,
-    part: Option<&model::Part>,
-    term_name: Option<&str>,
+    meta: &crate::CreateMeta,
     text: &str,
 ) -> Result<crate::gate::Accepted> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let accepted = apply_insert_plan_tx(&tx, plan, card_type, part, term_name, text)?;
+    let accepted = apply_insert_plan_tx(&tx, plan, meta, text)?;
     tx.commit()?;
     Ok(accepted)
 }
 
-/// [`apply_insert_plan`] inside the caller's transaction, for an identified batch item: the mapping,
-/// the new Card and the refreshed Link index commit together or not at all.
+/// Apply one insert and finalize its Link index inside the caller's transaction.
 pub(crate) fn apply_insert_plan_tx(
     conn: &Connection,
     plan: &InsertPlan,
-    card_type: CardType,
-    part: Option<&model::Part>,
-    term_name: Option<&str>,
+    meta: &crate::CreateMeta,
     text: &str,
 ) -> Result<crate::gate::Accepted> {
     let mut changes = crate::link_index::Changes::default();
-    let accepted = apply_insert_plan_into(conn, plan, card_type, part, term_name, text, &mut changes)?;
+    let accepted = apply_insert_plan_into(conn, plan, meta, text, &mut changes)?;
     changes.finish(conn)?;
     Ok(accepted)
 }
@@ -211,17 +261,29 @@ pub(crate) fn apply_insert_plan_tx(
 pub(crate) fn apply_insert_plan_into(
     conn: &Connection,
     plan: &InsertPlan,
-    card_type: CardType,
-    part: Option<&model::Part>,
-    term_name: Option<&str>,
+    meta: &crate::CreateMeta,
     text: &str,
     changes: &mut crate::link_index::Changes,
 ) -> Result<crate::gate::Accepted> {
-    let workspace = crate::workspace::tree_workspace(conn, &plan.location)?;
+    crate::gate::validate_level_and_form(meta.level, meta.form)?;
+    let card_type = meta.card_type;
+    let part = meta.part.as_ref();
     let facet = part.map(|part| &part.facet);
     let emphasis = part.and_then(|part| part.emphasis);
+    let is_model_head = card_type == CardType::Model && facet.is_none();
+    if meta.level.is_some() && !is_model_head {
+        bail!(model::LEVEL_NEEDS_MODEL_CARD);
+    }
+    if meta.form.is_some() && !is_model_head {
+        bail!(crate::math::FORM_NEEDS_MODEL_CARD);
+    }
+    if meta.hub_level.is_some() && card_type != CardType::Hub {
+        bail!(crate::hub::LEVEL_NEEDS_HUB_CARD);
+    }
+    let term_name = meta.term.as_deref();
     crate::term::ensure_on_type(term_name, card_type)?;
     model::ensure_allowed(conn, None, card_type, facet, emphasis)?;
+    let workspace = crate::workspace::tree_workspace(conn, &plan.location)?;
     crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Mapping(&plan.mapping))?;
     crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::CreateAt(&plan.location))?;
     // The Card that will be stored: Links to Cards that move are rewritten first, so the check reads
@@ -244,21 +306,21 @@ pub(crate) fn apply_insert_plan_into(
     };
     let accepted = crate::gate::check_proposed(
         conn,
-        &crate::gate::Candidate::create(
+        &crate::gate::Candidate::create_with_meta(
             &plan.location,
             crate::gate::Kind::Regular,
             workspace,
             &text,
-            card_type,
-            part,
-        )
-        .with_term(term_name),
+            meta,
+        ),
     )?;
     let parsed = crate::parse_card_text(&text)?;
     let restatement = i64::from(crate::entry::is_restatement_entry(&parsed.body));
     conn.execute(
-        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, term_name, card_title, is_restatement)
-         VALUES(?1, NULL, 0, 0, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace,
+                           card_type, model_facet, model_emphasis, model_level, hub_level, math_form,
+                           term_name, card_title, is_restatement)
+         VALUES(?1, NULL, 0, 0, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         rusqlite::params![
             plan.location,
             text,
@@ -266,6 +328,9 @@ pub(crate) fn apply_insert_plan_into(
             card_type.id(),
             facet.map(model::Facet::id),
             emphasis.map(model::Emphasis::id),
+            meta.level.map(model::Level::id),
+            meta.hub_level.map(crate::hub::HubLevel::id),
+            meta.form.map(crate::math::MathForm::id),
             term_name,
             parsed.title,
             restatement
@@ -285,13 +350,42 @@ pub(crate) fn apply_insert_plan_into(
     Ok(accepted)
 }
 
-fn all_locations(conn: &Connection, involved: &[&str]) -> Result<BTreeSet<String>> {
-    let mut locations = crate::addresses(conn)?;
+pub(crate) struct TreeLocations {
+    /// Stored Card addresses, including tree roots.
+    pub(crate) filing: BTreeSet<String>,
+    /// Filing addresses and Secondary Coordinate paths that take up placement slots.
+    pub(crate) occupied: BTreeSet<String>,
+}
+
+/// Load filing addresses and all occupied paths in the Trees containing `involved`.
+pub(crate) fn tree_locations(conn: &Connection, involved: &[&str]) -> Result<TreeLocations> {
     let keys: BTreeSet<_> = involved.iter().map(|address| crate::tree_id(address)).collect();
+    // Read the indexed `key/` range (including `key/0`) and the two exact address forms.
+    let mut stmt = conn.prepare_cached(
+        "SELECT location FROM cards WHERE location >= ?1 || '/' AND location < ?1 || '0'
+         UNION ALL
+         SELECT location FROM cards WHERE location = ?1
+         UNION ALL
+         SELECT citation_key FROM cards WHERE citation_key = ?1",
+    )?;
+    let mut filing = BTreeSet::new();
+    let mut occupied = BTreeSet::new();
     for key in keys {
-        locations.extend(crate::coord::occupied_paths_in_tree(conn, key)?);
+        for row in stmt.query_map([key], |row| row.get::<_, String>(0))? {
+            filing.insert(row?);
+        }
+        occupied.extend(crate::coord::occupied_paths_in_tree(conn, key)?);
     }
-    Ok(locations)
+    occupied.extend(filing.iter().cloned());
+    Ok(TreeLocations { filing, occupied })
+}
+
+fn count_filing_link_rewrites(
+    conn: &Connection,
+    mapping: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let authored = crate::filing_link_mapping(conn, mapping)?;
+    crate::count_rewritten_links(conn, &authored)
 }
 
 /// `root` and every Location below it by parent Location, inside `locations`.
@@ -400,23 +494,24 @@ pub(crate) fn span_cards(
 
 /// Where `indent` puts a span starting at `at`: the next Side successor of the Card before it on
 /// its Direct chain (S4, #232).
-pub(crate) fn indent_target(locations: &BTreeSet<String>, at: &str) -> Result<Target> {
+pub(crate) fn indent_target(occupied: &BTreeSet<String>, at: &str) -> Result<Target> {
     let before = crate::parent_location(at)
         .filter(|_| crate::valid_positive_number(crate::last_segment(at)))
         .filter(|parent| crate::is_valid_regular_location(parent))
         .with_context(|| format!("nothing before `{at}` to indent under: it opens its chain"))?;
-    Ok(Target::To(format!("{before}|{}", next_side_label(locations, &before))))
+    let label = next_side_label(occupied, &before);
+    Ok(Target::To(format!("{before}|{label}")))
 }
 
 /// Where `outdent` puts a span that starts the Side branch `at`: right after the branch's parent,
 /// whose old Direct successor moves down (S4, #232).
-pub(crate) fn outdent_target(locations: &BTreeSet<String>, at: &str) -> Result<Target> {
+pub(crate) fn outdent_target(occupied: &BTreeSet<String>, at: &str) -> Result<Target> {
     if !crate::valid_side_label(crate::last_segment(at)) {
         bail!("`{at}` does not start a Side branch, so it has no parent to outdent beside");
     }
     let parent = crate::parent_location(at).context("a Side branch has a parent")?;
     let next = crate::direct_successor(&parent)?;
-    Ok(if locations.contains(&next) {
+    Ok(if occupied.contains(&next) {
         Target::Before(next)
     } else {
         Target::To(next)
@@ -458,14 +553,13 @@ pub(crate) fn span_plan(
     if !crate::is_valid_regular_location(destination) {
         bail!("invalid move location `{destination}`");
     }
-    crate::ensure_same_tree_kind_boundary(&card.address, destination)?;
-    crate::workspace::ensure_same_workspace(conn, &card.address, destination)?;
-    let locations = all_locations(conn, &[&card.address, destination])?;
-    let mapping = layout_with(&locations, &card.address, target, Detach::Span(through))?;
+    ensure_move_tree_boundary(conn, &card.address, destination)?;
+    let locations = tree_locations(conn, &[&card.address, destination])?;
+    let mapping = layout_with(&locations.occupied, &card.address, target, Detach::Span(through))?;
     if mapping.is_empty() {
         bail!("`{from}` is already there; nothing moves");
     }
-    let rewritten_links = crate::count_rewritten_links(conn, &mapping)?;
+    let rewritten_links = count_filing_link_rewrites(conn, &mapping)?;
     Ok(MovePlan {
         mapping,
         rewritten_links,
@@ -498,7 +592,7 @@ fn finished(locations: &BTreeSet<String>, moves: BTreeMap<String, String>) -> Re
 /// Put the immediate Side successors of `parent` in the listed order, each with its whole branch
 /// (S5, #233). The list names every current Side child exactly once.
 pub(crate) fn reorder_side(
-    locations: &BTreeSet<String>,
+    filing: &BTreeSet<String>,
     occupied: &BTreeSet<String>,
     parent: &str,
     order: &[String],
@@ -507,7 +601,7 @@ pub(crate) fn reorder_side(
         crate::parent_location(path).as_deref() == Some(parent)
             && crate::immediate_side_label(path, parent).is_some()
     };
-    let current = locations
+    let current = filing
         .iter()
         .filter(|location| is_side_child(location))
         .cloned()
@@ -538,7 +632,7 @@ pub(crate) fn reorder_side(
 /// Put the spans of the Direct chain after `parent` in the listed order, each Card with its Side
 /// successors (S5, #233). The spans cover the whole chain, each Card once.
 pub(crate) fn reorder_direct(
-    locations: &BTreeSet<String>,
+    filing: &BTreeSet<String>,
     occupied: &BTreeSet<String>,
     parent: &str,
     spans: &[(String, String)],
@@ -546,7 +640,7 @@ pub(crate) fn reorder_direct(
     let mut chain = Vec::new();
     let mut next = crate::direct_successor(parent)?;
     while occupied.contains(&next) {
-        if !locations.contains(&next) {
+        if !filing.contains(&next) {
             bail!("the Direct chain contains a Secondary Coordinate at `{next}`; use move_coordinate or reorder_coordinates");
         }
         chain.push(next.clone());
@@ -651,6 +745,9 @@ fn layout_with(
             (place, room)
         }
         Target::To(to) => {
+            if matches!(detach, Detach::Subtree) && moving.contains(to) {
+                bail!("cannot move a card into its own successors");
+            }
             let parent = crate::parent_location(to).context("move target has no parent")?;
             if moving.contains(&parent) {
                 bail!("cannot move a card into its own successors");

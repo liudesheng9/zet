@@ -11,8 +11,7 @@
     `-Take` ready Model units with the two-hour lease, and names only the models the block builds (skipped
     forms, `-Only`, and already-built models left out);
   - `brief`, `derive`, `review`, `split` and `close` each run their one compiler command and save its jobs;
-  - `fill` runs plan-status, the batch's one model-deps command, the defer of the models it releases, and the
-    fill, in one process;
+  - `fill` passes one manifest and its renewal claims to the compiler and rejects empty selections;
   - `finish` records the named units' checked completions in one command and reads the layer gate;
   - a failed tool command is one `ok:false` line, never a half-written step.
 #>
@@ -89,29 +88,44 @@ switch -Regex ($cmd) {
                 @{ address = 'Key/5|c'; title = '模型四'; group = 4; level = 'formal'; form = $null; parts = 2; issues = 1; faults = 1 }
             ) }
     }
-    '^model-deps' {
-        if ($env:MS_GARBLED_DEPS -eq '1' -and $flat -match ' -Units ') { Write-Output 'model-deps registered every model (abridged)'; exit 0 }
-        $null = $flat -match ' -Units (\S+)'; if ($Matches[1]) {
-            $list = $Matches[1]
-            $results = @($list.Split(',') | ForEach-Object {
-                    $i = $_.LastIndexOf(':'); $unit = $_.Substring(0, $i)
-                    $waiting = ($unit -eq 'models/g002-m0001@1')
-                    @{ unit = $unit; ok = $true; waiting = $waiting; state = $(if ($waiting) { 'registered' } else { 'claimed' }) }
-                })
-            Emit @{ schema_version = 1; kind = 'model_deps_batch'; units = $results.Count; results = $results }
-        }
-        Emit @{ ok = $true; unit = 'models/g002-m0001@1'; waiting = $true; refs = @(); state = 'registered' }
-    }
     '^model ' {
         if ($env:MS_FAIL -and $flat -match $env:MS_FAIL) { Write-Output "zt-digest model: the compiler refused"; exit 1 }
-        if ($flat -match '-Step plan-status') {
-            Emit @{ ok = $true; step = 'plan-status'; planned = 2; derive = $true; plans = @(
-                    @{ model = 'Key/2|c'; status = 'planned'; level = 'formal'; parts = 4; derivations = 1; notes = @(); summary = 's' },
-                    @{ model = 'Key/3|c'; status = 'planned'; level = 'concept'; parts = 2; derivations = 0 },
-                    @{ model = 'Key/5|c'; status = 'planned'; level = 'formal'; parts = 3; derivations = 2 }
-                ) }
+
+        if ($flat -match '-Step fill') {
+            if ($env:MS_GARBLED_FILL -eq '1') { Write-Output 'fill returned no readable batch'; exit 0 }
+            $batchPath = $Rest[([Array]::IndexOf($Rest, '-BatchesFile') + 1)]
+            $renewPath = $Rest[([Array]::IndexOf($Rest, '-RenewUnits') + 1)]
+            $batches = Get-Content -LiteralPath $batchPath -Raw | ConvertFrom-Json -NoEnumerate
+            $claims = Get-Content -LiteralPath $renewPath -Raw | ConvertFrom-Json -NoEnumerate
+            $expectedJobs = Join-Path (Split-Path $batchPath -Parent) 'jobs.m-Key_2_c.json'
+            if ($batches -isnot [Array] -or $batches.Count -ne 1 -or
+                ($batches[0].models -join ',') -ne 'Key/2|c,Key/3|c' -or
+                $claims -isnot [Array] -or ($claims.id -join ',') -ne 'models/g001-m0000@1,models/g002-m0001@1' -or
+                @($claims | Where-Object { $_.token -ne 1 }).Count) {
+                Write-Output 'incorrect fill selection or renewal claims'
+                exit 1
+            }
+            if ($batches[0].jobs_file -ne $expectedJobs) { Write-Output 'incorrect fill jobs_file'; exit 1 }
+            $result = @{
+                ok = $true; plans = 2; derive = $true; review = $true
+                statuses = 'Key/2|c:planned;Key/3|c:planned'; deferred = 'Key/3|c:waiting'
+                jobs = @(@{ id = 'j1'; files = @(); prompt = 'p' })
+            }
+            if ($env:MS_MIXED_FILL -eq '1') {
+                $result.ok = $false
+                $result.plans = 1
+                $result.failed = 'Key/3|c'
+                $result.statuses = 'Key/2|c:planned;Key/3|c:failed'
+                $result.deferred = ''
+                $result.jobs = @(@{ id = 'Key_2_c:f01'; files = @(); prompt = 'fill Key/2|c' })
+                @{
+                    ok = $false; step = 'fill'
+                    batches = @(@{ work = $batches[0].work; status = 'failed'; rc = 1; jobs_file = $batches[0].jobs_file; result = $result })
+                } | ConvertTo-Json -Compress -Depth 16
+                exit 1
+            }
+            Emit @{ ok = $true; step = 'fill'; batches = @(@{ work = $batches[0].work; status = 'ok'; result = $result }) }
         }
-        if ($flat -match '-Step defer') { Emit @{ ok = $true; step = 'defer'; models = @('Key/3|c') } }
         if ($flat -match '-Step report') { Emit @{ ok = $true; step = 'report'; models = @(@{ model = 'Key/2|c'; status = 'done'; parts = 4; faults = @{} }) } }
         if ($flat -match '-Step close') {
             if ($env:MS_CLOSE_JOBS -eq '1') { Emit @{ ok = $true; step = 'close'; jobs = @(@{ id = 'Key_2_c:f01+9'; continue = 'Key_2_c:f01'; files = @('D:\x\follow.md') }); faults = 1; unowned = @(); report = $null } }
@@ -173,14 +187,39 @@ $otherWork = Join-Path $out 'models\m-Key_3_c'
 $otherBrief = Step (@('-Step', 'brief', '-Work', $otherWork, '-Models', 'Key/3|c') + $common)
 Assert ($otherBrief.json -and $brief.json -and $otherBrief.json.file -ne $brief.json.file -and (Test-Path -LiteralPath $brief.json.file) -and (Test-Path -LiteralPath $otherBrief.json.file)) "brief: each batch saves its jobs in its own file, so a parallel batch never overwrites them ($($brief.json.file) / $($otherBrief.json.file))"
 
-# 3. fill: plan-status, one model-deps command, the defer, and the fill — in one step.
+
+# 3. Fill submits the explicit selection and its claims to one compiler invocation.
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
-$fill = Step (@('-Step', 'fill', '-Work', $work, '-Units', 'models/g001-m0000@1:1,models/g002-m0001@1:1,models/g003-m0002@1:1') + $common)
-$fillCalls = Get-Content -LiteralPath $calls -Raw
-Assert ($fill.json -and $fill.json.ok -eq $true -and $fill.json.plans -eq 3) "fill: the plans the architect wrote are read ($($fill.text))"
-Assert ($fill.json.deferred -eq '3|c:waiting' -and -not $fill.json.planned -and $fill.json.statuses -match '^2\|c:') 'fill: the model whose producer is not done is released to wait; the line names models without the book key (live run 2026-10-26: six full addresses overflowed it)'
-Assert ($fill.json.derive -eq $true -and $fill.json.jobs -eq 1) 'fill: the derivation plans are read from the plans, and the fill jobs are listed'
-Assert ($fillCalls -match 'model -Step plan-status ' -and $fillCalls -match 'model-deps -Out .* -Units models/g001-m0000@1:1,models/g002-m0001@1:1' -and $fillCalls -match 'model -Step defer -Work .* -Models Key/3\|c' -and $fillCalls -match 'model -Step apply -Work .* -MaxSentences 12 ') 'fill: plan-status, one model-deps command, the defer, then the fill — one process, one step'
+$fillArgs = @('-Step', 'fill', '-Work', $work, '-Models', 'Key/2|c,Key/3|c',
+    '-Units', 'models/g001-m0000@1:1,models/g002-m0001@1:1,models/g003-m0002@1:1') + $common
+$fill = Step $fillArgs
+$fillCalls = @(Get-Content -LiteralPath $calls)
+Assert ($fill.json -and $fill.json.ok -eq $true -and $fill.json.plans -eq 2) "fill: reads the compiler batch result ($($fill.text))"
+Assert ($fill.json.deferred -eq '3|c:waiting' -and $fill.json.statuses -eq '2|c:planned;3|c:planned') 'fill: carries short model addresses and the defer disposition'
+Assert ($fill.json.derive -eq $true -and $fill.json.review -eq $true -and $fill.json.jobs -eq 1 -and (Test-Path -LiteralPath $fill.json.file)) 'fill: publishes the compiler jobs and continuation flags'
+Assert ($fillCalls.Count -eq 1 -and $fillCalls[0] -match '^model -Step fill -Staging .* -BatchesFile .*fill-batches\..*\.json -RenewUnits .*fill-units\..*\.json -MaxSentences 12 ' -and $fillCalls[0] -notmatch ' -Work ') 'fill: one compiler call carries the batch manifest and claim file'
+
+# A5. A failed sibling leaves the clean model's job available to the writers.
+$env:MS_MIXED_FILL = '1'
+$mixedFill = Step $fillArgs
+$env:MS_MIXED_FILL = ''
+Assert ($mixedFill.code -eq 0 -and $mixedFill.json.ok -eq $true -and $mixedFill.json.partial -eq $true -and $mixedFill.json.jobs -eq 1) "mixed fill: the clean job survives a compiler exit of 1 ($($mixedFill.text))"
+Assert ($mixedFill.json.failed -eq 'Key/3|c' -and $mixedFill.json.statuses -eq '2|c:planned;3|c:failed') 'mixed fill: reports the failed sibling and both short statuses'
+$mixedJobs = $null
+if ($mixedFill.json.file -and (Test-Path -LiteralPath $mixedFill.json.file -PathType Leaf)) {
+    $mixedJobs = Get-Content -LiteralPath $mixedFill.json.file -Raw | ConvertFrom-Json -NoEnumerate
+}
+Assert ($mixedJobs -is [Array] -and $mixedJobs.Count -eq 1 -and $mixedJobs[0].id -eq 'Key_2_c:f01' -and $mixedJobs[0].prompt -eq 'fill Key/2|c') 'mixed fill: the reply file contains only the clean job'
+
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+foreach ($emptyModels in @(@(), @('-Models', ''), @('-Models', ' , '))) {
+    $badSelection = Step (@('-Step', 'fill', '-Work', $work) + $emptyModels + $common)
+    Assert ($badSelection.json.ok -eq $false -and $badSelection.json.error -match 'non-empty -Models' -and -not (Test-Path -LiteralPath $calls)) 'fill: missing or empty selection fails before the compiler runs'
+}
+
+# 4. Explain forwards the full selection supplied by the workflow, including resumed models.
+$explain = Step (@('-Step', 'explain', '-Work', $work, '-Models', 'Key/2|c,Key/4|c', '-Batch', '-SkipRenew') + $common)
+Assert ($explain.json.ok -eq $true -and (Get-Content -LiteralPath $calls -Raw) -match 'model -Step explain .* -Models Key/2\|c,Key/4\|c -Batch') 'explain: forwards both the admitted and resumed model'
 
 # 4. derive, review, split (with a need), close (its report), report: each is one command.
 $derive = Step (@('-Step', 'derive', '-Work', $work) + $common)
@@ -198,8 +237,7 @@ Assert ($close.json -and $close.json.ok -eq $true -and -not $close.json.jobs -an
 $report = Step (@('-Step', 'report', '-Work', $work) + $common)
 Assert ($report.json -and $report.json.ok -eq $true -and @($report.json.models).Count -eq 1) "report: one report per model of the batch ($($report.text))"
 
-# 5. a claim line that lost its units is read from the ledger; a model-deps batch line that did not come
-# back whole is decided per unit by the ledger.
+# 5. A claim line missing its units is read from the ledger. A garbled fill batch fails.
 $out2 = Join-Path $scratch 'out2'
 New-Item -ItemType Directory -Force $out2 | Out-Null
 $env:MS_RENAMED = '1'
@@ -207,13 +245,11 @@ $renamed = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owne
 $env:MS_RENAMED = ''
 Assert ($renamed.json -and $renamed.json.ok -eq $true -and $renamed.json.claimed -eq 1 -and $renamed.json.units -eq 1) "lost claim line: the held units come from the ledger ($($renamed.text))"
 Assert ((Get-Content -LiteralPath $calls -Raw) -match 'ledger status -Out .* -Held models block 1') 'lost claim line: the fallback is the ledger read by owner'
-$env:MS_GARBLED_DEPS = '1'
+$env:MS_GARBLED_FILL = '1'
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
-$garbled = Step (@('-Step', 'fill', '-Work', $work, '-Units', 'models/g001-m0000@1:1', '-Out', $out2, '-Tool', $tool))
-$env:MS_GARBLED_DEPS = ''
-$garbledCalls = Get-Content -LiteralPath $calls -Raw
-Assert ($garbled.json -and $garbled.json.ok -eq $true -and $garbled.json.jobs -eq 1) "garbled model-deps: the batch still fills ($($garbled.text))"
-Assert ($garbledCalls -match 'ledger status -Out .* -Units models/g001-m0000@1' -and $garbledCalls -match 'model-deps -Out .* -Model Key/2\|c -Token 1') 'garbled model-deps: the ledger decides the unit and only a claimed one registers on its own'
+$garbled = Step $fillArgs
+$env:MS_GARBLED_FILL = ''
+Assert ($garbled.json.ok -eq $false -and $garbled.json.step -eq 'fill' -and @(Get-Content -LiteralPath $calls).Count -eq 1) "garbled fill: one failed batch with no fallback calls ($($garbled.text))"
 
 # 6. finish: every named unit's checked completion in one command, then the gate.
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
@@ -227,10 +263,10 @@ $env:MS_FINISH_LOCK = ''
 Assert ($lockedFinish.json -and $lockedFinish.json.ok -eq $false -and $lockedFinish.json.code -eq 'card_locked' -and $lockedFinish.json.unit -eq 'models/g001-m0000@1' -and $lockedFinish.json.tree -eq 'Key' -and $lockedFinish.json.lock_id -eq 'lk-m1') "finish: a typed Lock from finish-batch stops with ok:false and refusal metadata ($($lockedFinish.text))"
 
 # 6. a step whose command fails is one ok:false line, never a half-written step.
-$env:MS_FAIL = 'plan-status'
-$bad = Step (@('-Step', 'fill', '-Work', $work, '-Units', 'models/g001-m0000@1:1') + $common)
+$env:MS_FAIL = '-Step fill'
+$bad = Step $fillArgs
 $env:MS_FAIL = ''
-Assert ($bad.json -and $bad.json.ok -eq $false -and $bad.json.step -eq 'plan-status') "fail: a failed command answers one ok:false line with its step ($($bad.text))"
+Assert ($bad.json -and $bad.json.ok -eq $false -and $bad.json.step -eq 'fill') "fail: a failed command answers one ok:false line with its step ($($bad.text))"
 
 # 7. no ready unit is an empty block, never an error; a failed listing is one failed step.
 $env:MS_NO_UNITS = '1'

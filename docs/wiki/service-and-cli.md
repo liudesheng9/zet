@@ -3,6 +3,7 @@ block: service-and-cli
 title: Service, CLI and storage
 paths:
   - "src/main.rs"
+  - "src/archive.rs"
   - "src/gate.rs"
   - "src/link_index.rs"
   - "src/tree_lock.rs"
@@ -28,11 +29,13 @@ paths:
   - "tests/fixtures/**"
   - "scripts/verify-release.ps1"
   - "scripts/release-live.ps1"
-synced: 2af6bdc72e0b
-updated: 2026-12-06
+synced: cbd3c82ebe3b
+updated: 2026-12-08
 ---
 
 # Service, CLI and storage
+
+Owner: Xingtong Chen
 
 ## Purpose
 
@@ -46,8 +49,9 @@ This block is the `zt` binary's front door and its storage base. It parses every
 
 | | |
 |---|---|
-| Entry points | `main()` / `run()` in `src/main.rs` (every `zt` command line); `zt __daemon <root>` (`cmd_daemon`, the service process); `zt __boot` (`cmd_boot`, run by `zt-boot`); `main()` in `src/bin/zt-boot.rs` (the sign-in command); `autostart::run` in `src/autostart.rs`; `dump::run` in `src/dump.rs`; `shutdown::watch` in `src/shutdown.rs` |
-| Key files | `src/main.rs` — dispatch, config, archive-root paths, daemon lifecycle, schema and migrations, Location helpers, Card storage helpers, shell commands, edit lock |
+| Entry points | `main()` / `run()` in `src/main.rs` (every `zt` command line); `zt __daemon <root> <run-id>` (`cmd_daemon`, the service process); `zt __boot` (`cmd_boot`, run by `zt-boot`); `main()` in `src/bin/zt-boot.rs` (the sign-in command); `autostart::run` in `src/autostart.rs`; `dump::run` in `src/dump.rs`; `shutdown::watch` in `src/shutdown.rs` |
+| Key files | `src/main.rs` — command dispatch, config, daemon lifecycle, shell command handlers, and editor orchestration |
+| | `src/archive.rs` — SQLite initialization and connections, archive paths, edit lock, Location rules, Card reads and writes, and structural write helpers |
 | | `src/tree_lock.rs` — the four Tree Lock tables, `zt_authored_fp`/`zt_tree_root` connection functions, the six triggers, plans, seals, integrity checks and the application gate |
 | | `src/shutdown.rs` — keeps the daemon alive until `zt down` or until Windows ends the session (hidden `ztDaemon` window) |
 | | `src/autostart.rs` — `zt autostart [on\|off]`, the HKCU Run key value, `autostart.log` |
@@ -72,11 +76,11 @@ This block is the `zt` binary's front door and its storage base. It parses every
 - `Write-gate stage` — the archive's rollout decision, `gate.stage` in `metadata`: `advisory` (the default) returns every quality diagnostic as advice and refuses none, while `enforce` lets the effective policy's `block` settings refuse a write. Mandatory envelope/Link/Access/Lock invariants refuse in both stages. A deliberate owner promotion, never a timer (design §17).
 - `Check refusal` — `gate::Refusal`, the `card_check` value: `error`, `address`, `blocking`, the clipped `faults` lines, the structured `diagnostics` (bounded `message`/`key`, `truncated` when clipped), `zt_check_version`, `policy_hash`, the human `message` and, in a real batch, the zero-based `item {index, tool, op_key}`. `gate::Incomplete` (`check_incomplete`) refuses a write whose policy, stage or context cannot be completed or is over the explicit target/ancestry budget.
 - `Config file` — `config.toml` in the config directory; holds only `archive_root=<path>`. Type `Config` in `src/main.rs`.
-- `Service` — the one daemon process (`zt __daemon <root>`) that keeps an archive "up" and runs the GUI. Commands that read or write Cards refuse with `service is not up` while it is down (`require_service_up`).
-- `Service record` — `zt.pid`, the daemon's pid. Its presence means "up"; removing it is how `zt down` stops the daemon (`service_path`, `owns_service`).
-- `Daemon lock` — an exclusive OS file lock on `zt.daemon.lock`, held for the daemon's whole life and released by the OS however the daemon ends (`daemon_alive`).
-- `Stale record` — a `zt.pid` whose daemon lock is free: the daemon ended without `zt down` (power cut, killed process). `clear_stale_service` removes it.
-- `Restart marker` — `zt.restart`, made with create-new by the one process that restarts a dead service (`RestartMarker`); ignored after 30 seconds (`RESTART_TIMEOUT`).
+- `Service` — `zt __daemon <root> <run-id>` serves one archive and hosts its GUI. `require_service_up` gates commands that access Cards.
+- `Service state` — `zt.service` describes the admitted run as `starting`, `ready`, `stopping`, or `failed`. `zt.pid` records the ready pid for compatibility.
+- `Lifecycle lock` — `zt.daemon.lifecycle.lock` orders admission, readiness, stop, and liveness probes. It is taken before Session registration whenever a transition needs both.
+- `Daemon lock` — `zt.daemon.lock` is the OS lifetime lock, held by the elected child through cleanup.
+- `Stale service` — a ready record with matching pid whose lifetime lock is available. `src/main.rs` clears the stale pid and GUI records before admitting a replacement.
 - `Session` — an interactive terminal view ([Terminal Session](session.md)); open Sessions are listed by pid in `zt.sessions` and counted by `session::session_count`. `zt down` refuses while any is open, and `zt del --all` refuses and holds the registration lock through its commit.
 - `Edit lock` — `zt.edit.lock`, made with create-new for every write (`acquire_edit_lock`, `EditLock` removes it on drop). Its holder writes `zt edit lock` and its pid into it and keeps the file's OS lock, which the system releases however the holder ends; the next writer removes a marked file whose OS lock is free (`remove_stale_edit_lock`) and takes the lock. A second writer gets `edit in progress`. The short-held `zt.edit.guard` OS lock orders creating, taking over, and removing the lock file.
 - `Edit conflict` — the only retryable edit-lock outcome: another holder's marked file (`EditConflict::Held`, with the pid or marker that could be observed of it), or the operating system's contention errors while opening, reading or removing the lock file (`EditConflict::Sharing`: Windows `ERROR_SHARING_VIOLATION`, os error 32, and the byte-range `ERROR_LOCK_VIOLATION`, os error 33, which is what a live holder's `LockFileEx` makes a reader or a remover hit). Every other failure is an `EditLockError::Fault`: access denied, a full disk, a lock file that is not UTF-8 text, and anything else. A fault fails at once instead of being waited out as a busy lock (R314).
@@ -86,7 +90,7 @@ This block is the `zt` binary's front door and its storage base. It parses every
 - `Active-run marker` — `zt.digest.run`, JSON `{schema_version, run_id, out, unit, pid, renewed, ttl_s}` written by ledger-aware `zt-digest` commands (`zt::renew_active_run`) and their claim heartbeats. The daemon's heartbeat reads it and appends one `daemon heartbeat:` line a minute while it is fresh; a killed run stops renewing it and it expires after `ttl_s` (300 s), so it never stays active indefinitely (R318).
 - `SystemEnd` — why Windows ended the daemon: `LogOff` or `Shutdown` (`src/shutdown.rs`).
 - `Login command` — the Run-key value `zt` that starts `zt-boot` at sign-in (`src/autostart.rs`).
-- `Card` (the storage row) — the private struct `Card` in `src/main.rs`: `row_id`, `address` (a Location or a Citation key), `citation_key`, `is_topic`, `is_lit`, `bibtex`, `text`, `workspace`, `card_type`, and the optional `facet`, `emphasis`, `level` (elaboration level), `hub_level`, `form` (Math form). `Card::level_id` gives a Model Card's or Hub Card's level as clients see it.
+- `Card` (the storage row) — the crate-private struct `Card` in `src/archive.rs` holds `row_id`, `address` (a Location, Citation key, or Handle), `citation_key`, `is_topic`, `is_lit`, `bibtex`, `text`, `workspace`, `card_type`, and the optional `facet`, `emphasis`, `level` (elaboration level), `hub_level`, and `form` (Math form). `Card::level_id` gives a Model Card's or Hub Card's level as clients see it.
 - `Location` — the address of a Topic or Regular Card, such as `1/0`, `1/2|c|4|b`, or `Smith2024/1|a`. The text before `/` is the tree id: a Topic number or a Citation key. Grammar in `is_valid_location` and friends.
 - `Citation key` — the address of a Literature Card, which is its own tree id; validated by `literature::validate_citation_key` (`^[A-Za-z][A-Za-z0-9_-]{0,127}$`, not a Windows reserved name such as `CON`).
 - `Tree root` — a Topic Card (`<n>/0`) or a Literature Card; `is_tree_root`.
@@ -98,7 +102,7 @@ This block is the `zt` binary's front door and its storage base. It parses every
 
 ## Architecture
 
-The binary is one crate. `src/main.rs` declares every module, so the crate root is also the shared library of storage helpers. Most other modules reach its private items with `crate::name` (or `use crate::*` in `src/session.rs`).
+The binary is one crate. `src/main.rs` dispatches commands, resolves configuration, manages the daemon, and coordinates shell workflows such as opening an editor and confirming a move. `src/archive.rs` is the storage kernel. It opens SQLite, initializes and migrates the schema, manages the edit lock, and implements Card and Location storage primitives and transactional mutations. `src/main.rs` re-exports the kernel with `pub(crate) use archive::*`, so shared callers still use `crate::open_existing_db`, `crate::load_card`, and the other crate-root helpers.
 
 ```mermaid
 flowchart TD
@@ -113,12 +117,12 @@ flowchart TD
     BOOT["zt-boot.exe"] -->|"zt __boot"| BOOTCMD["cmd_boot"]
     BOOTCMD --> LIFE
     BOOTCMD --> AUTOLOG["autostart::record_boot<br/>autostart.log"]
-    LIFE -->|spawn_daemon| DAEMON["zt __daemon root<br/>cmd_daemon"]
+    LIFE -->|spawn_daemon| DAEMON["zt __daemon root run-id<br/>cmd_daemon"]
     DAEMON --> GUI["gui::start / Running::stop"]
     DAEMON --> WATCH["shutdown::watch<br/>hidden ztDaemon window"]
-    LIFE --> DB["initialize_database<br/>schema + ensure_* migrations"]
-    SHELL --> STORE["Card storage helpers<br/>load_card, insert_card, update_card_text,<br/>delete_plan, move_plan, regenerate_reverse_links_tx"]
-    SHELL --> LOCK["acquire_edit_lock<br/>zt.edit.lock"]
+    DAEMON --> DB["archive.rs<br/>initialize_database and migrations"]
+    SHELL --> STORE["archive.rs<br/>Card reads and transactional writes"]
+    SHELL --> LOCK["archive.rs<br/>acquire_edit_lock, zt.edit.lock"]
     STORE --> SQL[("zt.sqlite3<br/>cards, metadata")]
     DB --> SQL
     RO --> SQL
@@ -133,19 +137,19 @@ flowchart TD
 |---|---|---|
 | Dispatcher | `src/main.rs` (`run`, `parse_*`) | Matches the whole argument list exactly; anything else is `unknown command`. |
 | Config | `src/main.rs` (`Config`, `config_file`) | Reads and writes `config.toml`. |
-| Lifecycle | `src/main.rs` (`start_service`, `start_service_at`, `spawn_daemon`, `cmd_daemon`, `cmd_down`, `is_service_up`, `is_service_recorded_up`, `restart_service`, `wait_for_service`, `daemon_alive`, `clear_stale_service`, `clear_stale_legacy_service`, `RestartMarker`) | Brings the daemon up and down and repairs a dead one. |
+| Lifecycle | `src/main.rs` (`DaemonState`, `service_view`, `start_service_at`, `cmd_daemon`, `stop_service`, `lock_lifecycle`, `lifetime_held`) | Admits one startup run, publishes its outcome, and serializes stop and stale-service recovery. |
 | Shutdown watcher | `src/shutdown.rs` | Blocks the daemon thread until the record is gone or Windows ends the session. |
-| Schema | `src/main.rs` (`initialize_database`, `cards_table`, `ensure_*`) | Creates and migrates the database. |
-| Storage helpers | `src/main.rs` (`open_db`, `load_card`, `load_cards`, `insert_card`, `insert_literature_card`, `create_topic`, `update_card_text`, `update_literature_text`, `update_literature_metadata`, `delete_plan`, `apply_delete_plan`, `move_plan`, `apply_move_plan`, `apply_location_mapping_tx`, `regenerate_reverse_links_tx`) | Every write path runs through these. |
+| Schema | `src/archive.rs` (`initialize_database`, `cards_table`, `ensure_*`) | Creates and migrates the database. |
+| Storage helpers | `src/archive.rs` (`open_db`, `load_card`, `load_cards`, `insert_card`, `insert_literature_card`, `create_topic`, `update_card_text`, `update_literature_text`, `update_literature_metadata`, `delete_plan`, `apply_delete_plan`, `apply_move_plan`, `apply_location_mapping_tx`, `regenerate_reverse_links_tx`) | Opens the archive, loads Cards, and applies Card writes and structural changes. |
 | Gate policy and write gate | `src/gate.rs` (`load`, `change`, `revision`, `summary_lines`, `table_lines`, `Outcome`, `PREFIX`, `STAGE_KEY`; S04: `Stage`, `current_stage`, `change_stage`, `Candidate`, `Kind`, `check_proposed`, `Accepted`, `Refusal`, `Incomplete`, `Facts`, `TermFacts`, `entry`, `gather`, `head_model`, `term_table`, `term_facts`, `category`, `public_diagnostic`) | The selected archive's `gate.<workspace>.<rule>` overrides and `gate.stage`, the effective `PolicySet` snapshot, the `zt config` output, and the one write-gate decision every authoring route calls inside its transaction. |
-| Location helpers | `src/main.rs` | Location grammar, tree membership, successor arithmetic. |
+| Location helpers | `src/archive.rs` | Location grammar, tree membership, successor arithmetic. |
 | Editor bridge | `src/main.rs` (`run_editor`, `run_editor_with_suffix`) | Opens `EDITOR` on a temp file. |
 | Dump | `src/dump.rs` | Builds and compresses the dump. |
 | Export | `src/export.rs` | Writes one tree as a portable folder. |
 | Autostart | `src/autostart.rs`, `src/bin/zt-boot.rs` | Sign-in start. |
 | Reply write | `src/reply.rs` (registered by `mod reply` in `src/main.rs`) | The GUI-only Owner write that answers an agent Card with one human Card; see [GUI](gui.md#reply-srcreplyrs). It owns no new table and no new command. |
 
-Control and data flow: a CLI process resolves the archive root from the config, checks the service (`require_service_up` also runs `ensure_markdown_cards`), takes the edit lock for a write, opens its own SQLite connection, and commits the authored change, derived Links and generated sections together. Ordinary writes finalize one source with `link_index::source_changed`; structural changes use `regenerate_reverse_links_tx`. The daemon itself does not serve Card writes from the CLI; it holds the daemon lock, keeps the record, and runs the GUI thread. Every CLI process and the GUI open the database directly.
+Control and data flow: a CLI process resolves the archive root from the config, checks the service (`require_service_up`), takes the edit lock for a write, opens its own SQLite connection, and commits the authored change, derived Links and generated sections together. Ordinary writes finalize one source with `link_index::source_changed`; structural changes use `regenerate_reverse_links_tx`. The daemon itself does not serve Card writes from the CLI; it holds the daemon lock, keeps the record, and runs the GUI thread. Every CLI process and the GUI open the database directly.
 
 ## Interfaces
 
@@ -174,7 +178,7 @@ Commands marked "up" call `require_service_up` and fail with `service is not up`
 | `zt version` | — | inline | `zt <CARGO_PKG_VERSION>` |
 | `zt version --json` | — | `cmd_version_json` | One JSON object naming this build's contracts apart from each other: `zt`, `checker` (the linked zt-check), `rule_version`, `diagnostic_schema`, `applicability_version`, `schema` (the Tree Lock generation this build installs and understands) and `capabilities` (`term_links`, `term_cards`). The frozen workflow build version is not a property of this binary: the installed registry lock names it. `tests/release_manifest.rs` and `scripts/verify-release.ps1` compare it with `docs/term-cards-links-and-check-gate-release-manifest.json` (S28, #170). |
 | `zt help` | — | `cmd_help` | Lifecycle and `scholar` lines always; Card commands only when the service is up (it calls `is_service_up`, which may restart a dead daemon). |
-| `zt up` | config | `cmd_up` → `start_service` | `service started pid: <pid>` or `service already running pid: <pid>`, then `gui: <url>` or `gui: not running (see <zt.log>)`. |
+| `zt up` | config | `cmd_up` → `start_service` | `service started pid: <pid>` or `service already running pid: <pid>`, then the GUI URL or a `gui: degraded (…)` report. A legacy daemon without a GUI record yields `gui: not running`. |
 | `zt down` | — | `cmd_down` | `service stopped` / `service already stopped`; fails `cannot stop service while N session(s) are open`. |
 | `zt status` | — | `cmd_status` | `state: up\|down`, `pid:`, `gui:` (when up), `archive_root:`, `sqlite:`, `revision:` (the archive's current revision), `daemon:` (the run record's version, start time and last heartbeat), `last_exit: abnormal …` while the latest run ended without a normal exit record, `cards:`, the `locks:` line, the `coordinates:` line (`coord::check`: `coordinates: ok`, or `coordinates: N fault(s)` and one `coordinate fault:` line each), `sessions:`, and on Windows `autostart: on\|off\|unknown (…)`. The `locks:` line is the active Lock scope and its one comparison (`tree_lock::scope` then `tree_lock::check`): `locks: 3 trees, 412 cards, 57 pinned targets; integrity ok`, or the concise diagnostic plus `faulted roots: <roots>` instead of the health claim, or `locks: unavailable (<reason>)` when the record cannot be read. It counts active Locks, their member snapshot rows and DISTINCT pinned target rows, and exits 0 even on a fault, because `--check-locks` is the command that fails. Calls `is_service_up`, so it restarts a dead daemon; `zt-digest`'s service resolution polls this output before archive work (R320). |
 | `zt status --check-locks` | config, lock | `cmd_status_check_locks` | The active Lock scope as its own `locks:` counts line, then the full Tree Lock integrity comparison with its evidence recorded once: `archive_root:`, `integrity: ok\|faulted`, `recorded: N new fault event(s)`, one `fault:` line per current fault (scope, kind, subject, detail, expected and found) and one `latched:` line per retained fault. Exit 1 on a current or latched fault of an active Lock, and on a run that cannot hold the edit lock or persist its evidence (`recording: failed`); a database it cannot read answers `integrity: unavailable (…)` and exit 1. Does not restart the service. (S06, #129; S08, #131.) |
@@ -194,7 +198,7 @@ Commands marked "up" call `require_service_up` and fail with `service is not up`
 | `zt config set gate.<workspace>.<rule> block\|advise\|off\|default` | config, archive | `cmd_config_set_gate` → `gate::change` | Validates the declared key and value, then writes or removes the `metadata` row under the edit lock and advances the archive revision; prints `gate.<workspace>.<rule>=<value>` (or `=default`). A refusal (unknown Workspace/rule/value, a mandatory invariant or rule, an alias, a graph rule set to `block`) changes no row and no revision. The service may be up; a repeated value writes nothing (S03, #145). |
 | `zt config set gate.stage advisory\|enforce\|default` | config, archive | `cmd_config_set_gate` → `gate::change_stage` | Validates and stores the rollout stage in the archive's `metadata` under the edit lock, advances the revision once, and prints `gate.stage=<value>` (or `=default`); `advisory` is the rollout default and `enforce` lets policy `block` settings refuse writes (S04, #146). |
 | `zt config set scope.topic_similarity <0..1>\|default` | config, archive | `cmd_config_set_topic_similarity` → `scope::set_topic_similarity` | Stores the Topic title rule's threshold (a number above 0 and at most 1) in the archive's `metadata` under the edit lock and prints `scope.topic_similarity=<value>`; `default` removes the row (threshold 1.0: equal title keys only). Another value is refused and writes nothing (#225). It is not a `gate.*` row, which the policy loader would refuse. |
-| `zt config set archive_root <path>` | service down | `cmd_config_set_archive_root` | Writes the config, prints `archive_root=<path>`; fails `cannot change archive_root while service is up`. |
+| `zt config set archive_root <path>` | service down | `cmd_config_set_archive_root` | Resolves the path to an absolute path, saves it, and prints `archive_root=<path>`; fails `cannot change archive_root while service is up`. |
 | `zt config set gui_search\|gui_ask\|gui_reply on\|off` | — | `cmd_config_set_feature` | Turns one reader feature off or on (S28, #121); prints `<key>=<on\|off>` and may run while the service is up, because the GUI reads the switch on every request. A value other than `on`/`off` is refused before the file is written. |
 | `zt t [--ws <workspace>] <title…>` | up, lock | `shell_create_topic` | Title words joined by spaces, must be one non-empty line; opens `EDITOR` on `topic_template(title)`; prints the new `<n>/0`. Default Workspace human. |
 | `zt l [--ws <workspace>]` | up, lock | `shell_create_literature` | `EDITOR` on a `.bib` buffer until it parses and its key is free (case-insensitively), then `EDITOR` on the Card text; prints the Citation key. |
@@ -205,7 +209,7 @@ Commands marked "up" call `require_service_up` and fail with `service is not up`
 | `zt del --all` | up, lock, no Session, no Lock | `shell_delete` → `DeleteCommand::All` | Prints `delete verification:` (`cards: N`, `next topic id: M -> 0`), asks for `delete all`, then prints `deleted: N cards; next topic id reset to 0` (S12, #135). |
 | `zt mv --at <location> [--alone] <new-location>` / `… --before <location>` | up, lock | `shell_move` → `place::move_plan` | Prints `move verification:`, asks for `move`, prints `moved: N` and each `old -> new`. |
 | `zt ins --at <location> [--type <type>] [--term <name>]` | up, lock | `shell_insert` → `place::insert_plan` | Prints the renumbering, asks for `insert`, then opens `EDITOR` with the same type/name options; prints the new Location. |
-| `zt __daemon <root>` | internal | `cmd_daemon` | The service process. |
+| `zt __daemon <root> <run-id>` | internal | `cmd_daemon` | The service process. |
 | `zt __boot` | internal | `cmd_boot` | `zt up` for sign-in, recorded in `autostart.log`. |
 
 Argument parsing (`src/main.rs`): `parse_workspace_option` takes one optional leading `--ws <human|agent>` (`Workspace::parse`); `parse_at` / `parse_target_at` accept exactly `--at <value>`; `parse_type_and_term` pulls the optional `--type <type>` and `--term <name>` out of an `n`, `b`, `e`, or `ins` command (once each, in any order) and leaves the other options in place; `parse_delete_args` parses the one delete selection — `--at <value> [--keep-root]` or `--all`, in any flag order, with exactly one selector and no repeated flag, and every other form fails `usage: zt del --at <target> [--keep-root] | zt del --all`; `parse_mv_args` accepts `--at <loc> [--alone] (<new-location> | --before <loc>)`; `parse_edit_args` accepts `--at` and `--part` once each, in any order. All of them fail before the editor opens; a new Card's type and name are validated there too. Shell-created Cards (`n`, `b`, `ins`) default to Idea Cards in the parent's Workspace, and with `--type`/`--term` they create the same sixth type the GUI and MCP do (S14, #161).
@@ -220,13 +224,13 @@ Argument parsing (`src/main.rs`): `parse_workspace_option` takes one optional le
 | other | `usage: zt autostart [on\|off]` |
 | non-Windows | every form fails `zt autostart is only available on Windows`. |
 
-The command line is `"<dir>\zt-boot.exe"`, plus ` --config-dir "<dir>"` (trailing slashes trimmed) when `ZT_CONFIG_DIR` is set (`login_command`).
+`src/autostart.rs` writes an absolute, quoted `zt-boot.exe` path and, when set, an absolute `--config-dir` argument. Windows quoting preserves trailing backslashes. Registration resolves a legacy relative `archive_root` against the current working directory and saves it for sign-in.
 
 `pub(crate)` items: `run(&[String]) -> Result<()>`, `status_line() -> Option<String>` (the `autostart:` line of `zt status`, `None` off Windows), `record_boot(&str) -> Result<()>` (appends `<seconds> <outcome>` to `autostart.log`, newlines replaced by spaces).
 
 ### `zt-boot` (`src/bin/zt-boot.rs`)
 
-A Windows-subsystem program (`windows_subsystem = "windows"`, so no console). It runs `zt __boot` from its own folder (`zt` + `EXE_SUFFIX`) with null stdio and `CREATE_NO_WINDOW`; with exactly `--config-dir <dir>` it sets `ZT_CONFIG_DIR=<dir>` for the child. It exits with the child's exit code (1 when the child cannot run).
+`src/bin/zt-boot.rs` resolves the optional `--config-dir` argument, then launches the sibling `zt __boot` with no console. It passes the absolute setting through `ZT_CONFIG_DIR` and logs launcher or child failures to `autostart-launch.log` in the config directory.
 
 ### `src/shutdown.rs`
 
@@ -240,14 +244,14 @@ A Windows-subsystem program (`windows_subsystem = "windows"`, so no console). It
 - `pub(crate) fn run(root: &Path, cards: &[DumpCard], next_topic_id: u64, locks: &serde_json::Value) -> Result<()>`: prompts on stdin and writes the dump, the versioned `locks.json` holding the caller's captured Lock export included. Errors: `no supported compression option detected; supported options: zip, tar.gz, tar.zst, 7z`, `invalid compression option`, `archive already exists: <path>`, `compression command for <fmt> failed with <status>`, `compression command for <fmt> did not write a <fmt> archive`. The module opens no database connection: it serializes and compresses what its caller read (R314).
 - `const MANIFEST: &str = "archive.json"`, `const LOCKS: &str = "locks.json"`: the two named payload entries beyond `mapping.json`, Card files, `.bib` files and artifacts.
 
-### Crate-root helpers other blocks call (`src/main.rs`)
+### Crate-root helpers other blocks call
 
 Archive and service:
 
 | Function | Contract |
 |---|---|
 | `require_archive_root() -> Result<PathBuf>` | The configured root, or the "not configured" error. |
-| `require_service_up() -> Result<PathBuf>` | Root when `is_service_up`; then runs `ensure_markdown_cards`. |
+| `require_service_up() -> Result<PathBuf>` | Returns the configured root when `is_service_up` succeeds. The elected daemon owns startup and migration. |
 | `config_file() -> Result<PathBuf>` | Path of `config.toml` (see Configuration). |
 | `db_path`, `log_path`, `service_path`, `sessions_path`, `sessions_lock_path`, `edit_lock_path`, `edit_guard_path`, `daemon_lock_path`, `restart_marker_path` | Archive-root file paths (see Data and storage). |
 | `log_event(root, event) -> Result<()>` | Appends `<unix-seconds> <event>` to `zt.log`. |
@@ -258,14 +262,15 @@ Archive and service:
 | `remove_stale_edit_lock(path) -> Result<StaleLock, EditLockError>` | `StaleLock::Removed` or `StaleLock::Held(EditConflict)`; reads the holder's marker before taking the file lock, so a live byte-range holder is reported as contention, and a file that is not UTF-8 text is a fault that keeps the file for its owner. |
 | `classify_lock_step(err, step, path, holder) -> EditLockError` | Maps one lock-file IO error to contention (os error 32/33, Windows only) or to a fault naming the file and the step. |
 | `initialize_database(root) -> Result<()>` | Schema + all migrations (also used by unit tests in other modules on a temp dir). |
-| `ensure_markdown_cards(root) -> Result<()>` | Runs on every `require_service_up` and GUI snapshot read. |
-| `open_db(root) -> Result<Connection>` | Plain connection to `zt.sqlite3`. |
+| `ensure_markdown_cards(root) -> Result<()>` | Probes an existing database for the Markdown format and current chart index. Delegates initialization or migration to `initialize_database` as needed. |
+| `open_db(root) -> Result<Connection>` | Uses SQLite’s default flags, which can create `zt.sqlite3`. Sets up the connection without running migrations. |
+| `open_existing_db(root) -> Result<Connection>` | Opens `zt.sqlite3` with read/write access and without SQLite’s `CREATE` flag. Registers Tree Lock SQL functions, enables foreign keys, and returns an error if the file is absent. |
 
 Card storage:
 
 | Function | Contract |
 |---|---|
-| `load_card(conn, target) -> Result<Card>` | By Location or Citation key (exact case); error `card \`<target>\` does not exist`. |
+| `load_card(conn, target) -> Result<Card>` | Loads a Card by exact Location, Citation key, or Handle. A Handle resolves to the live Card's current address through `card_handles` (`src/archive.rs`, `src/coord.rs`). |
 | `load_cards(conn) -> Result<Vec<Card>>` | Every row, ordered by address. |
 | `insert_card(conn, location, is_topic, workspace, card_type, part: Option<&model::Part>, text)` | Validates the Location, the Topic-is-Idea rule (`only Regular Cards can be Event, Finding, Model, or Hub Cards`), uniqueness, the tree's Workspace, `model::ensure_allowed`, and the text and its Links; inserts and regenerates Reverse links in one transaction. |
 | `create_topic(conn, workspace, text) -> Result<String>` | Inserts at `next_topic_location` and bumps `next_topic_id`. |
@@ -307,21 +312,18 @@ Location helpers (all pure except where a `conn` is taken):
 
 ### Start the service (`zt up`)
 
-1. `cmd_up` → `start_service`: read the root; if `zt.restart` is fresh, `wait_for_service` first (a second daemon would only wait for the daemon lock).
-2. `start_service_at`: create the root; `clear_stale_legacy_service` (a zt 0.7 record with no lock file is cleared when its pid is gone, via `session::process_exists`); `is_service_recorded_up` (clears a stale record without restarting). If up, return `service already running pid: <pid>` without touching the database.
-3. `initialize_database` (see "Open and migrate the database"), then create `zt.log` if missing.
-4. `spawn_daemon`: starts the current `zt` executable directly with separate `__daemon` and archive-path arguments. Windows uses `CreateProcessW` with `CREATE_NO_WINDOW` and handle inheritance disabled; other platforms use null stdio. `independent_service_flags` adds `CREATE_BREAKAWAY_FROM_JOB` only when an owned MCP's `ZT_MCP_OWNED_JOB=1` marker is present. Thus a stale-service restart from inside a contained MCP outlives that client's cleanup. Ordinary starts keep their existing flags. No shell or execution-policy override is required; the child pid is available immediately. The normal service-record readiness check still waits for daemon initialization.
-5. Poll for `zt.pid` every 20 ms for up to 15 s; fail `daemon did not start`. Print `service started pid: <pid>`, then `print_gui_line`.
+1. `zt up` resolves the archive root to an absolute path. Under the lifecycle lock, `start_service_at` returns a ready service, joins an in-flight startup, or admits one run.
+2. `spawn_daemon` starts the current executable with the root and a random run ID. Admission records the run ID, pid, and request time in `zt.service`. Windows uses `CREATE_NO_WINDOW` and disables handle inheritance. A process marked `ZT_MCP_OWNED_JOB=1` also uses `CREATE_BREAKAWAY_FROM_JOB`.
+3. `wait_for_start` polls for that run’s ready status or startup error, reports cancellation if superseded, and allows 15 seconds for the child to reach election. Once that run holds the lifetime lock, its startup can continue through a longer migration. `zt up` reports whether it started the service and gives the GUI outcome.
 
 ### The daemon (`cmd_daemon`)
 
-1. Open `zt.daemon.lock` and block on `lock()` (a daemon still stopping holds it a moment longer).
-2. `begin_daemon_run`: if `zt.daemon.run` is still there, the previous daemon ended without a normal exit record, so log `daemon abnormal exit: … exit_info=none cause=unknown` with every fact that record kept and retain it as `zt.daemon.last`; then write this run's record and log `daemon started pid=… version=… archive=… revision=…`. `install_daemon_panic_hook` logs `daemon panic: … message=… location=…` and marks the record as panicked before the default hook runs.
-3. `gui::start(root)`; on failure clear `zt.gui` and log `gui did not start: …`. The GUI comes up before the record, so an "up" service already names its GUI.
-4. Write `zt.pid` = own pid; create `zt.sessions` if missing (append mode, so a file a Session wrote meanwhile is not truncated). An isolated test host (`ZT_CONFIG_DIR` under the temp folder) may provoke the panic hook here with `ZT_DAEMON_TEST_FAULT=panic`.
-5. `start_daemon_heartbeat`: once a minute (`ZT_DAEMON_TEST_HEARTBEAT_MS` shortens it only for an isolated test), read `zt.digest.run`; while a digest command keeps it fresh, append one `daemon heartbeat: pid=… version=… archive=… revision=… run=… unit=… marker_age_s=…` line and refresh the run record's `last_heartbeat`. An absent or expired marker writes nothing.
-6. `shutdown::watch(|| owns_service(root, pid), |end| stop_for_system(root, pid, end))`. `owns_service` is true while `zt.pid` holds this pid.
-7. After `watch` returns: stop the GUI (`Running::stop` clears `zt.gui`, logs `gui stopped`); stop and join the heartbeat; `end_daemon_run` logs `daemon stopped pid=… version=… archive=… revision=… exit=normal reason=requested|system-logoff|system-shutdown uptime_s=…` and removes `zt.daemon.run` and `zt.daemon.last`; drop the lock.
+1. `elect_daemon` verifies the run ID and pid and takes the lifetime lock under the lifecycle lock. The elected child calls `initialize_database` and records any startup error for waiting callers.
+2. The child records the daemon run and checks for a prior abnormal exit. It starts the GUI and captures its URL or error. `publish_ready` rechecks the run under the lifecycle lock, opens `zt.sessions` in append mode to preserve existing registrations, and publishes the pid and ready state.
+3. `shutdown::watch` receives the run ID and pid via the `owns_service` and `stop_for_system` callbacks. The heartbeat records active digest runs in `zt.log` and updates `zt.daemon.run`.
+4. When the watcher returns, the daemon stops the GUI and heartbeat, records the exit, and clears its lifecycle state if still owned. The lifetime lock releases at exit.
+
+`src/archive.rs::initialize_database` holds the startup edit lock, checks SQLite integrity and coordinates archive and derived-index initialization. `src/link_index.rs` uses chart index version `2`, rebuilding chart targets with the shared scanner so comment and code examples drop out. The ordinary Link index has its own version marker.
 
 ### Edit-lock waits and failures
 
@@ -333,43 +335,22 @@ Location helpers (all pure except where a `conn` is taken):
 
 ### Stop the service (`zt down`)
 
-1. No root configured, or `is_service_recorded_up` false → `service already stopped`.
-2. `session::session_count > 0` → fail `cannot stop service while N session(s) are open`.
-3. Remove `zt.pid`, log `service stop requested`, print `service stopped`. The daemon notices within 250 ms and exits; `zt down` does not wait for it.
+1. Under the lifecycle lock, `stop_service` selects the starting or ready run. It clears a stale service or reports an already stopped service when appropriate.
+2. With the Session-registration lock held, it prunes the Session list and refuses while a Session is open.
+3. It marks the selected run `stopping` and clears the pid and GUI records. This cancels pending readiness publication. The daemon sees the stop and cleans up asynchronously.
 
 ### Windows ends the session (`src/shutdown.rs`)
 
 1. The daemon registers class `ztDaemon` and creates a hidden window `zt daemon <pid>` with a 250 ms timer; the timer destroys the window when `keep_running()` is false (the `zt down` path).
 2. `WM_QUERYENDSESSION` → answer 1 (never block a shutdown).
-3. `WM_ENDSESSION` with `wParam != 0` (once): `ENDSESSION_LOGOFF` in `lParam` → `LogOff`, else `Shutdown`; call `on_end` = `stop_for_system`, which removes `zt.pid` (if still owned), clears `zt.gui`, and logs `service stopped: <describe>`, without waiting for Sessions; then destroy the window. `wParam == 0` (a cancelled shutdown) changes nothing.
+3. `WM_ENDSESSION` with `wParam != 0` (once): `ENDSESSION_LOGOFF` in `lParam` → `LogOff`, else `Shutdown`; call `on_end` = `stop_for_system`, which marks its own run `stopping`, clears `zt.pid` and `zt.gui`, and logs `service stopped: <describe>`, without waiting for Sessions; then destroy the window. `wParam == 0` (a cancelled shutdown) changes nothing.
 4. `WM_DESTROY` posts quit; the message loop ends and `watch` returns `ENDED`.
-5. If the window cannot be created, `watch` falls back to polling; the daemon lock still covers the machine going down.
+5. If timer setup fails, `poll_window` uses a timed message wait and keeps dispatching session-end messages. If window creation fails, `watch` polls the daemon’s run ownership.
 
 ### Detect and restart a dead daemon (`is_service_up`)
 
-```mermaid
-flowchart TD
-    A["is_service_up(root)"] --> B{"zt.pid exists?"}
-    B -- no --> C{"zt.restart fresh?"}
-    C -- yes --> W["wait_for_service"]
-    C -- no --> DOWN["down"]
-    B -- yes --> D{"daemon_alive != Some(false)?"}
-    D -- yes --> UP["up"]
-    D -- no --> E{"RestartMarker::claim"}
-    E -- "taken by another" --> W
-    E -- claimed --> F{"zt.pid still there and lock still free?"}
-    F -- "record gone" --> DOWN
-    F -- "daemon alive now" --> UP
-    F -- "still stale" --> G["clear_stale_service<br/>(clears zt.gui, removes zt.pid, logs)"]
-    G -- "this process removed it" --> H["restart_service -> start_service_at<br/>logs restarted / did not restart"]
-    G -- "someone else removed it" --> W
-```
+`running_service` uses `start_service_at(root, false)` in `src/main.rs`. It joins a current startup or clears a stale ready record and admits one replacement under the lifecycle lock. A deliberately stopped archive stays down. The lifetime lock establishes liveness, with a pid probe for legacy records that predate the lock file. `zt status`, the Session, and the common service gate use this recovery path. The replacement logs the restart and retains the earlier run’s abnormal-exit evidence.
 
-- `daemon_alive` tries `try_lock` on `zt.daemon.lock`: `WouldBlock` → `Some(true)`; lock taken → `Some(false)` (released at once); no file or other error → `None`, which counts as alive.
-- `wait_for_service` polls every 50 ms up to `RESTART_TIMEOUT` (30 s) until a live record appears or the marker is gone.
-- `RestartMarker::claim` removes a marker older than 30 s, then create-new; its `Drop` removes it however the restart ends.
-- `is_service_up` is used by `require_service_up`, `zt status`, `zt help`, and the Session on every input line, so any of them restarts a dead service. `zt up`, `zt down`, and `zt config set` use `is_service_recorded_up` instead: they clear a stale record but never restart.
-- Logged lines: `service record of daemon <pid> cleared: the daemon ended without \`zt down\``, then `service restarted: daemon <pid> ended without \`zt down\`` or `service did not restart: <error>`. The restarted daemon adds its own `daemon abnormal exit: …` line and its start line, so one disappearance leaves exactly one restart and one abnormal record (R319).
 
 ### Sign-in start (`zt-boot` → `zt __boot`)
 
@@ -379,14 +360,14 @@ flowchart TD
 
 ### Open and migrate the database (`initialize_database`)
 
-1. Open `zt.sqlite3`; `PRAGMA quick_check` must return `ok`, else `SQLite database is corrupted: …` (a non-SQLite file fails here with `failed to run SQLite integrity check`; the file is not rewritten).
-2. If `cards` exists, read its columns. `[location, is_topic, text]` → fail `legacy cards schema detected; back up and manually migrate the database before starting this ZT version`. Any column list other than the nine known generations (7 base columns, then + `workspace`, `card_type`, `model_facet`, `model_emphasis`, `model_level`, `hub_level`, `math_form`, `term_name`) → fail `unsupported cards schema; database was not modified`.
+1. `initialize_database` in `src/archive.rs` takes `zt.edit.lock` and opens `zt.sqlite3`. It registers the Tree Lock SQL functions, enables foreign keys, checks the coordinate schema generation, and runs `PRAGMA quick_check`. Corruption or an unreadable database fails startup.
+2. If `cards` exists, read its columns. The legacy `[location, is_topic, text]` layout requires a manual migration. The recognized layouts range from the seven-column base to the current layout with `term_name`, `card_title`, and `is_restatement`. An unknown layout fails with `unsupported cards schema; database was not modified`.
 3. `CREATE TABLE IF NOT EXISTS cards` (`cards_table`), the `cards_citation_key_nocase` index, and `metadata`; set `journal_mode=WAL`.
 4. `tree_lock::check_generation` accepts the Tree Lock generation the archive declares: no `metadata.tree_lock_schema_version` (a first installation), generation `1` or `2` whose four lock tables still hold the columns this binary reads. Any other generation refuses with `unsupported Tree Lock schema version …; archive was not modified`, and a damaged supported table refuses with its unsupported column set — both **before** any repair or Card migration, so a generation this binary cannot interpret never has its archive migrated. A generation-1 archive is a supported one-step upgrade (S07, #149), not tampering.
 5. `tree_lock::canonical_protection` records which indexes and triggers are canonical right now, comparing a generation-1 archive with its own exact generation-1 statements (empty when no lock schema is installed). A Card rebuild below drops the triggers attached to `cards`; this set is how the boot tells that loss apart from outside tampering.
 6. Under the edit lock, `tree_lock::check_before_migration` validates the generation-1 protection exactly — a missing or altered old trigger refuses the upgrade instead of being silently repaired — then compares an existing promise and records new fault evidence before a migration can change Cards (S06, #129).
-7. Run, in order: `ensure_workspace_column`, `ensure_card_type_column`, `ensure_model_facet_column`, `ensure_open_model_parts`, `ensure_model_level_column`, `ensure_hub_cards`, `ensure_math_form_column`, `ensure_finding_cards`, `ensure_term_cards`; then `ensure_markdown_cards`. Each step checks for its own mark and returns at once when present, so each runs once per archive.
-8. Reopen the archive (`open_db`) and, under the edit lock, run three ordered steps: `tree_lock::restore_rebuilt_protection` re-creates with its exact statement every canonical index or trigger that was canonical in step 5 and is missing or altered now — the rebuilds' own loss, reinstalled after the final rename and before the comparison, so it is not recorded as fault evidence, while a trigger already missing before the rebuild keeps its recorded evidence; `tree_lock::backup_before_install` writes the one consistent `zt.sqlite3.pre-tree-lock-<s>.bak` when an archive that already existed is about to be installed (retained even if the installation then fails, and skipped by a retry that finds a same-named backup, which gets a `-1` suffix); then `tree_lock::startup_guard` scans, records and only after that repairs or installs the current generation `2` in its guarded transaction.
+7. Run the Card schema upgrades through `ensure_empirical_level`, then run `ensure_markdown_cards_on` and `link_index::ensure_on_conn` on the startup connection. Backfill title metadata and ensure the Literature type table before restoring Tree Lock protection.
+8. On the same startup connection, run three ordered steps: `tree_lock::restore_rebuilt_protection` re-creates with its exact statement every canonical index or trigger that was canonical in step 5 and is missing or altered now — the rebuilds' own loss, reinstalled after the final rename and before the comparison, so it is not recorded as fault evidence, while a trigger already missing before the rebuild keeps its recorded evidence; `tree_lock::backup_before_install` writes the one consistent `zt.sqlite3.pre-tree-lock-<s>.bak` when an archive that already existed is about to be installed (retained even if the installation then fails, and skipped by a retry that finds a same-named backup, which gets a `-1` suffix); then `tree_lock::startup_guard` scans, records and only after that repairs or installs the current generation `2` in its guarded transaction.
 
 | Step | Mark it checks | Change | Backup | Log line |
 |---|---|---|---|---|
@@ -399,13 +380,13 @@ flowchart TD
 | `ensure_math_form_column` | column `math_form` | `ADD COLUMN math_form … IN (<MathForm::ALL>)` | — | `added math forms; no model card states a unit yet` |
 | `ensure_finding_cards` | stored table SQL contains `'finding'` | Calls `ensure_math_form_column`, then rebuilds with today's table | `zt.sqlite3.pre-finding-cards-<s>.bak` | `added finding cards; no card is a finding card yet` |
 | `ensure_term_cards` | column `term_name` | Rebuilds with today's table (`term` in the CHECK, `term_name` and its CHECK); when the archive still declares generation 1, `tree_lock::upgrade_generation_tx` installs generation 2 in the same transaction. The earlier steps guarantee every copied column exists, so this is one transaction from the previous release | `zt.sqlite3.pre-term-cards-<s>.bak` | `added Term Cards; no card is a term card yet, and Lock generation 2 protects the new name` |
-| `ensure_markdown_cards` | `metadata.card_format = 'markdown'` | Converts pre-Markdown text with `card::from_legacy_text`, regenerates Reverse links, sets `card_format` | `zt.sqlite3.pre-markdown-<s>.bak` if any Card converts | `converting N cards to Markdown; backup <path>` |
+| `ensure_markdown_cards_on` | `metadata.card_format = 'markdown'` | Converts pre-Markdown text with `card::from_legacy_text`, regenerates Reverse links, sets `card_format` | `zt.sqlite3.pre-markdown-<s>.bak` if any Card converts | `converting N cards to Markdown; backup <path>` |
 
 Each rebuild runs `BEGIN IMMEDIATE; CREATE TABLE cards_<x> …; INSERT … SELECT <known columns>; DROP TABLE cards; ALTER TABLE … RENAME TO cards; CREATE UNIQUE INDEX …; COMMIT;` and issues `ROLLBACK` on error. Because a rebuild creates today's full table, later steps find their marks and do nothing: an old archive gets one rebuild backup, not one per step. Backups use `VACUUM INTO` (never a file copy of a live WAL database). The Tree Lock installation takes its own `zt.sqlite3.pre-tree-lock-<s>.bak` when the database file already existed, and only on the installation that writes the version marker.
 
 `ensure_term_cards` verifies before it commits: the stored `CardIdentityRow` list (every old column but `term_name`, in row order) is identical, `tree_lock::check` reports the same faults as before, `load_cards` reads every row back with no term name, and a generation-1 archive now declares generation 2. A failed check rolls the transaction back, so the backup is only for recovery from a later failure. The generation-2 update-guard trigger adds `NEW.term_name IS NOT OLD.term_name` to `lock_no_change`, and the migration installs it in the same transaction as the table widening (S07-AC04/AC07).
 
-`ensure_markdown_cards` itself first runs `ensure_workspace_column`, `ensure_card_type_column`, `ensure_model_facet_column`, `ensure_open_model_parts`, and `ensure_hub_cards` (not `ensure_math_form_column`, `ensure_finding_cards`, or `ensure_term_cards`).
+`ensure_markdown_cards` in `src/archive.rs` probes the existing file. When the chart index is ready and `card_format` is `markdown`, it returns without taking the edit lock. It delegates needed initialization to `initialize_database`. The service gate and the request projections in `src/read.rs` perform no migration. The admitted daemon runs migrations at startup.
 
 ### The write gate (S04, #146)
 
@@ -421,12 +402,21 @@ Every `get_cards` reply carries `check_contract`: the rule version, the diagnost
 
 ### Shell writes (`shell_*`)
 
-1. `require_service_up`, then `acquire_edit_lock` (held until the command returns, including while `EDITOR` is open).
-2. Load the anchor Card (`load_card`), compute the target Location (`direct_successor`, `next_side_successor`, `next_topic_location`, or the `place` plan).
-3. `run_editor` writes the template (`topic_template`, `regular_template`, `card::card_template`, or current text) to a temp file with suffix `.zt.md` (`.bib` for metadata), runs `EDITOR <path>`; a non-zero exit is "cancelled" and stores nothing; the temp file is removed.
-4. Validate the referenced targets and write in one transaction, ending with `link_index::source_changed`; print the address.
+The creation commands (`t`, `l`, `n`, `b`, and `ins`) in `src/main.rs` follow these steps.
+
+1. Check the service and command arguments. For successors and inserts, take a short preparation lock in `src/main.rs` to capture the anchor Card’s identity and filing and prepare the destination. A Topic number is allocated on save.
+2. For `ins`, show the prepared insertion plan. For `l`, open the BibTeX buffer and check the proposed Citation key before opening the Card text.
+3. Run `EDITOR` with the edit lock released. `run_editor` uses a `.zt.md` temporary file for Card text and `.bib` for BibTeX, and treats a nonzero exit as cancellation.
+4. Check the submitted artifact images and take the edit lock for save. Open the existing archive and revalidate the anchor or placement in the write transaction. `ins` checks the reviewed mapping, rewritten Links, and identities of the affected coordinates. `l` rechecks Citation-key uniqueness. The save commits the Card and its Link changes together, then prints the address.
 
 `zt l` loops on the `.bib` buffer, keeping the user's text on errors (`literature::parse_metadata` errors or `Literature Card \`<key>\` already exists`); the Card title always comes from the BibTeX title (`compose_card_text(&metadata.title, …)`), and client Reverse link text is dropped.
+
+### Interactive edits (`zt e` and Session `e`)
+
+`shell_edit` in `src/main.rs` and `execute_edit` in `src/session/command.rs` acquire `zt.edit.lock` to load the Card and capture its `card_id`, filing coordinate and authored fingerprint.
+They release the lock before opening `$EDITOR` or entering Session edit mode, so other writers can proceed.
+On save they reacquire the lock and open a `BEGIN IMMEDIATE` transaction. `EditorTarget::verify` checks that the Card still has the same identity, filing, address, Workspace, BibTeX and authored fingerprint. If the Card has changed, the save is refused and the user is asked to reopen it.
+Both paths ask for `move` confirmation with the edit lock released when a Literature Citation key changes. The save recomputes the rename plan in the write transaction and refuses if it differs from the one confirmed.
 
 ### Delete (`parse_delete_args` → `shell_delete` → `plan_delete` → `apply_delete_plan`)
 
@@ -457,12 +447,12 @@ Refuses Literature Cards (`Literature Card cannot be moved; edit metadata to cha
 
 ### Dump (`zt dp`)
 
-1. `cmd_dump`: `require_service_up`, edit lock (Sessions may be open), then **one captured read view** — the connection's read transaction — that gives every input of the dump: all Cards (with facet, emphasis, elaboration level, Math form and Hub level; Literature Cards must have BibTeX), `next_topic_id`, and `tree_lock::dump_export` (the archive identity, the revision and the Lock evidence). The transaction is rolled back before the prompt, so the archive is read once and the dump then only serializes it (R314, S13-AC01).
+1. After the service check, `dump_view` in `src/main.rs` uses one WAL read transaction to capture the Cards, `next_topic_id`, the archive identity and revision, Tree Lock evidence, and coordinate data. The capture takes no edit lock. The read transaction closes before the compression prompt, and `src/dump.rs` serializes the captured data.
 2. `detect_compression_options`: `compression_candidates(platform)` → `expand_with(…, locate_on_path)` (one candidate per executable of that name on PATH, in PATH order) → `detect_with(…, probe_candidate)` (first candidate per format whose probe archive carries the format signature, checked by `written_as`). None → fail before creating anything.
 3. Print `compression options:` / `  1. zip` …; read one line; only an exact listed number is accepted.
-4. Name everything from one timestamp: staging `dump/.tmp/zt-archive-<s>/`, archive `dump/zt-archive-<s><ext>`; fail if the archive exists.
-5. Write `mapping.json`, `archive.json`, `locks.json`, the Card files, the `.bib` files, and copy every artifact referenced by a Card body (`artifact::references`, `artifact::path`) into `artifacts/`.
-6. `compress` into `.zt-archive-<s>.partial<ext>` inside the staging folder; check `written_as` again; `DumpArtifacts::publish` copies it to the final path with create-new; `commit` removes staging and keeps the archive. On any failure `Drop` removes staging, an empty `.tmp`, and the archive only if this run created it.
+4. Use the timestamp for the archive name and stage each run in a private `TempDir` under `dump/.tmp/`. An existing destination is refused.
+5. Write `mapping.json`, `archive.json`, `locks.json`, `coordinates.json`, the Card files, and the `.bib` files. `src/dump.rs` uses `artifact::references` to collect valid digests from authored Markdown images and copies the available image files into `artifacts/`.
+6. Compress in the private staging directory and verify the format. `publish_archive` syncs the completed file and hard-links it to the final name. If another run already owns that name, publication fails and the existing archive stays intact. The temporary directory is cleaned up when its owner drops it.
 
 `locks.json` is written unconditionally, so a dump of an archive that holds no Lock still proves the archive was inspected for Locks.
 
@@ -487,8 +477,7 @@ Command plans (`command_plan`):
 
 ### Rules the code keeps
 
-- Exactly one daemon per archive: the daemon lock serializes daemons; `RestartMarker` serializes restarts.
-- The service is down only after `zt down` or a system end; both remove `zt.pid`.
+- The lifecycle lock admits one run at a time. The elected daemon holds the lifetime lock while it runs. `zt down` and a system end mark that run stopping.
 - Every Card write holds the edit lock. Ordinary creates and text/title edits update the changed source's Link occurrences and refresh only that Card and its old/new targets in the same transaction. Structural operations retain a full index/Reverse link rebuild, updating stored sections only when they differ. Card edit text and type/level/form changes commit together with one archive revision.
 - Argument errors are found before the editor opens or any lock-free side effect happens (tests check that the editor never runs).
 - Literature tree Cards never leave their tree; Topic tree Cards never enter one; Tree roots have no Side successors and cannot be moved.
@@ -513,7 +502,9 @@ A note is at most 500 Unicode scalar values and may not hold a NUL; an empty or 
 
 The writer gate's `State` keeps, besides the Lock rows and the pin targets, each promised row's own address (`member_address_by_row`), so `Change::Edit` names the member whose write the Lock stopped rather than another member of the same Lock (S05, #128).
 
-`tree_lock::startup_guard` runs once at the end of `initialize_database`, after every Card-table rebuild, and `tree_lock::check_before_migration` runs before them (S06, #129); `check_generation`, `canonical_protection`, `restore_rebuilt_protection` and `backup_before_install` are the S07 boot steps around them (see the next subsection). The guarded startup comparison is one transaction that first compares the promise and the protection catalog (see the next subsection), records every newly observed fault, and only then reinstalls protection: `install_or_repair` re-creates each missing or altered canonical index and trigger from its exact statement and validates the four tables' column sets, the indexes and the triggers; with no `metadata.tree_lock_schema_version` it installs the tables, indexes and six triggers and writes the current generation `2` last. A generation-1 archive that reaches this point refuses (`Tree Lock generation 1 was not upgraded by the Card migration`) instead of being silently repaired: its one validated upgrade belongs to the Term migration. An unsupported version, or a lock table whose column set was changed, is reported and refuses writable startup rather than being repaired, because fabricating a snapshot or a new seal would replace the owner's evidence. `initialize_database` and `open_db` both call `register_sql_functions`, which adds the deterministic `zt_authored_fp(text, bibtex, card_type, model_facet, model_emphasis, model_level, hub_level, math_form)` and `zt_tree_root(address)` wrappers to that connection; S07 adds a nine-argument term-aware `zt_authored_fp` beside the unchanged eight-argument form, so retained SQL keeps its old answer. The fingerprint wrapper shares `card::authored_fingerprint_framed` with the Rust baseline and aborts on an invalid stored enum; `zt_tree_root` returns the final Topic or Literature root address and SQL `NULL` for the internal `__moving__` placeholders. Registration installs no schema and runs no migration, so opening a connection never recurses into the writer lock.
+`Change::Filing` in `src/tree_lock.rs` checks the Card and both Home Tree roots from the filing change record in `src/coord.rs`. For a Connection Card that keeps its Handle when refiled, the Lock follows the Card's current Home. The filing gate queries Link pins by target row and Coordinate pins by Card identity. `Change::LinkRewrites` checks the Locked source rows whose authored Link targets would change. Coordinate seals, hosted occurrence pins and drift reviews are described in [First-class multi-coordinate Cards and Connection trees](coordinates.md).
+
+`tree_lock::startup_guard` runs once at the end of `initialize_database`, after every Card-table rebuild, and `tree_lock::check_before_migration` runs before them (S06, #129); `check_generation`, `canonical_protection`, `restore_rebuilt_protection` and `backup_before_install` are the S07 boot steps around them (see the next subsection). The guarded startup comparison is one transaction that first compares the promise and the protection catalog (see the next subsection), records every newly observed fault, and only then reinstalls protection: `install_or_repair` re-creates each missing or altered canonical index and trigger from its exact statement and validates the four tables' column sets, the indexes and the triggers; with no `metadata.tree_lock_schema_version` it installs the tables, indexes and six triggers and writes the current generation `2` last. A generation-1 archive that reaches this point refuses (`Tree Lock generation 1 was not upgraded by the Card migration`) instead of being silently repaired: its one validated upgrade belongs to the Term migration. An unsupported version, or a lock table whose column set was changed, is reported and refuses writable startup rather than being repaired, because fabricating a snapshot or a new seal would replace the owner's evidence. `initialize_database`, `open_db`, and `open_existing_db` call `register_sql_functions`, which adds the deterministic `zt_authored_fp(text, bibtex, card_type, model_facet, model_emphasis, model_level, hub_level, math_form)` and `zt_tree_root(address)` wrappers to that connection; S07 adds a nine-argument term-aware `zt_authored_fp` beside the unchanged eight-argument form, so retained SQL keeps its old answer. The fingerprint wrapper shares `card::authored_fingerprint_framed` with the Rust baseline and aborts on an invalid stored enum; `zt_tree_root` returns the final Topic or Literature root address and SQL `NULL` for the internal `__moving__` placeholders. Registration installs no schema and runs no migration, so opening a connection never recurses into the writer lock.
 
 The six triggers are the SQL backstop, not a second permission system: `lock_no_delete` and `lock_no_change` protect a member's row identity, address, Workspace, kind flags and authored bytes; `lock_no_insert` and `lock_no_move_in` compare the destination's Tree id with the active `locks.tree`; `lock_pin_no_delete` and `lock_pin_no_move` protect a pin's target. In generation 2 the update guard also includes `NEW.term_name IS NOT OLD.term_name`, so a name-only change is an authored change; generation 1 compares its own exact statement without that field and is never called tampered for it. A new Card's destination Tree id is the text before the first `/` (or the whole Citation key), which is the canonical `locks.tree` value, so an orphaned Lock blocks recreating its address. `lock_no_change` compares the authored part of the stored Markdown, meaning everything before the `<!-- zt:reverse-links -->` marker, plus every authored metadata column: a Reverse-link-only refresh keeps that prefix and passes, while any authored edit changes it. Because a generated refresh is not an authored change, `zt reindex` (a full rebuild of the derived `links` table plus its Reverse sections) and `zt status --check-links` stay available and exact while a tree is locked. `lock_pins` holds one row per distinct `(source_row, target_row)` pair: a repeated macro in one body deduplicates, while two members naming one target keep two rows, so a refusal can name both sources. The predicates use only built-in SQL on purpose. A trigger that called `zt_authored_fp` would fail to compile on an external connection that opened the database with a plain SQLite client, which would make every `cards` write from that client fail even on an archive with no Lock; the repo's own fixtures and maintenance tools rely on such writes. The registered SQL wrappers remain the shared fingerprint implementation for direct checks (§5.3: an external connection cannot rewrite a locked Card's text, and is not an alternate client of a Locked archive). Every trigger joins `locks` with `unlocked_at IS NULL`, so historical rows never protect a reused row number. A client that reaches a trigger message has missed the application gate; SQLite `RAISE(ABORT)` aborts the statement, so the caller must abandon its enclosing transaction.
 
@@ -553,6 +544,7 @@ Returning the gate to advice is a different rollback. `zt config set gate.stage 
 |---|---|---|
 | `config.toml` | `Config::save` | `archive_root=<path>`, `gui_search=on\|off`, `gui_ask=on\|off`, `gui_reply=on\|off` (`key=value` lines, not real TOML; `save` rewrites the lines it owns and keeps the rest) |
 | `autostart.log` | `autostart::record_boot` | `<unix-seconds> <outcome>` per sign-in |
+| `autostart-launch.log` | `src/bin/zt-boot.rs` | Launcher errors or an unsuccessful `zt __boot` result. |
 | `scholar-bridge.json`, `scholar-archive/` | [Scholar bridge](scholar-bridge.md) | pairing credential, cache |
 
 ```text
@@ -571,7 +563,8 @@ archive_root=D:\zt-archive
 | `zt.daemon.run` | `cmd_daemon` | This run's JSON record (`pid`, `version`, `archive_id`, `revision`, `started`, `last_heartbeat`, `panicked`); removed by a normal exit, so what is left is the evidence of a disappearance. |
 | `zt.daemon.last` | `begin_daemon_run` | The previous run's record while the latest exit was abnormal; `zt status` reports it, and the next normal exit removes it. |
 | `zt.digest.run` | `zt-digest` (`zt::renew_active_run`, claim heartbeats) | Active-run marker `{schema_version, run_id, out, unit, pid, renewed, ttl_s}` that the daemon's heartbeat reads; it expires after `ttl_s`. |
-| `zt.restart` | `RestartMarker` | Present only while one process restarts the service. |
+| `zt.service` | `DaemonState` in `src/main.rs` | State of the admitted run and its readiness, shutdown, or startup error. |
+| `zt.daemon.lifecycle.lock` | `lock_lifecycle` in `src/main.rs` | Serializes transitions and probes of the lifetime lock. |
 | `zt.sessions` | [Terminal Session](session.md) | Open Session pids, one per line, pruned by `session_count`. |
 | `zt.sessions.lock` | [Terminal Session](session.md) | Empty; its OS lock serializes every change to `zt.sessions`. |
 | `zt.edit.lock` | `acquire_edit_lock` | Present while a write is in progress: `zt edit lock`, then `pid <n>`; the holder keeps its OS lock. A marked file whose OS lock is free is stale. |
@@ -619,7 +612,7 @@ The derived `links` table has `(source, ord)` as its primary key, with `target` 
 
 Additional metadata keys are `links_index_version`, `chart_index_version`, `archive_id`, `archive_revision`, and diagnostic `link_write_stats`. The identity binds a future digest ledger to its archive. Revisions increase once per changing content/metadata transaction, including Session retyping; unchanged reindex, MCP edits, shell text saves and identical BibTeX saves leave the revision alone. Ordinary target validation queries only referenced addresses, preserving already Broken links while refusing newly introduced missing targets.
 
-`key TEXT PRIMARY KEY, value TEXT NOT NULL`. Keys: `next_topic_id` (decimal; when missing, `next_topic_id` falls back to the largest Topic number + 1), `card_format` (`markdown`), and `gui_spreads` ([GUI](gui.md), `src/spread.rs`).
+`key TEXT PRIMARY KEY, value TEXT NOT NULL`. `next_topic_id` in `src/archive.rs` reads the stored decimal as an unsigned integer and returns an error if it is corrupt. When the row is absent, it returns `0` only after confirming there is no Topic Card or current or retired Topic allocation evidence (`src/coord.rs`). Any such evidence makes the read fail. The first allocation uses Topic number `0` and upserts `'1'` in the allocation transaction. Other keys include `card_format` (`markdown`) and `gui_spreads` ([GUI](gui.md), `src/spread.rs`).
 
 The gate policy adds one `gate.<workspace>.<rule>` row per declared override (`gate.agent.R2`, `gate.human.R6`; `src/gate.rs`). A missing row means the checker's default; `zt config set … default` deletes it. These rows are the selected archive's own policy — never a process-global config entry and never a second database — and each real write or removal advances `archive_revision` by one, which is what a check-contract reader observes (S03, #145).
 
@@ -628,13 +621,13 @@ The gate policy adds one `gate.<workspace>.<rule>` row per declared override (`g
 `zt export <tree>` is the reading half of what a dump is the backup half of ([Portable export](../portable-export-proposal.md), #257).
 
 1. `parse_args` takes one tree and an optional `--out <folder>`, either way round; anything else, a bare `zt export` included, fails with the usage line, so no form exports the box.
-2. `require_service_up`, then one `Snapshot::read`: every Card belongs to one archive revision. It takes no edit lock, as `zt dp` does since #253. `tree_id` reads a tree id out of any address; a tree whose root does not exist is `tree \`x\` does not exist`.
-3. The folder is `--out`, or `<root>/export/<tree>-<seconds>` (`folder_name` keeps a Citation key file-safe). A folder that exists and holds anything is refused before any work. `export::run` parses and prints; `export::write` does the work and answers `Written`, so the GUI's `POST /api/export` shares it and hands in its cached Snapshot ([GUI](gui.md)).
-4. `collect` keeps the tree's Cards, puts them in `reading_order` (the order of `outline` in `layout.js`: a root's Direct run, under each Card the runs of its Side successors, with `side_label_to_number` ranking the letters, so `0/10` follows `0/9`), and renders each through `gui::Portable` ([GUI](gui.md)). `card_value` takes the fields the GUI reads from `Snapshot::summary` and adds `bibtex`, `text`, `html`, the Card's in-tree `hubs`, its `broken` Link targets, and `models`, the heads of the models of this tree it belongs to. Each model is stored once under its head, through `inside_model`, which keeps what the model points at and drops what other trees write about it (in-coming `neighbours`, `also`, `lent`), for the reason the generated sections stay behind. `authored_text` cuts the text at the Reverse marker line, because the generated sections name other trees' Cards.
+2. `require_service_up`, then one `Snapshot::read`. `CoordinateCapture` compares the Coordinate data with that Snapshot's archive revision and closes its read transaction before rendering. The export takes no edit lock. `tree_id` reads a tree ID from an address. The Tree root must exist. See [Portable Coordinate capture](coordinates.md#portable-coordinate-capture).
+3. The folder is `--out` or `<root>/export/<tree>-<seconds>`. `folder_name` keeps a Citation key file-safe. A nonempty destination is refused. `export::run` parses the CLI request and prints the result. The CLI and GUI share `export::write`, and `POST /api/export` supplies a fresh GUI Snapshot.
+4. `collect_coordinates` follows the captured outline for a unified Tree. The version 2 fallback uses `collect` and `reading_order`, following the root's Direct run and each Card's Side runs. Both render Cards through `gui::Portable` ([GUI](gui.md)). `card_value` combines the Card summary with `bibtex`, authored `text`, `html`, outbound Links, and in-tree hubs and model memberships. `models_value` stores each model under its head and uses `inside_model` to keep outgoing neighbours and filter incoming evidence to the package. `authored_text` cuts the text at the Reverse marker to omit generated sections that refer to other Trees.
 5. `artifacts` reads each figure the render gathered once, as base64; one the archive does not hold is counted, and the viewer says so on the Card.
-6. `publish` writes both files into `.<name>.partial` beside the destination and renames it into place. `Staging`'s `Drop` removes it on every failure, so no half export remains.
+6. For a new destination, `src/export.rs` stages both files privately beside it and renames the directory into place without replacing an existing path. For an existing empty directory, it publishes each staged file without replacing an existing file. If publishing `index.html` fails, it attempts to remove the `cards.json` this run published. An interruption between those publications can leave only `cards.json`.
 
-`cards.json` is format `zt-portable-export`, version 2: `tree {id, root, kind, workspace, title}`, `exported {at, zt, archive_revision}`, `cards` in reading order (`address, parent, edge, kind, title, type, facet, emphasis, level, form, head, excerpt, restatement, links, kinds, term_use_targets, term, term_role, term_list, bibtex, text, html`, and `models`, `model`, `hubs`, `broken` when a Card has them), `models {head: structure}`, `broken` (the `/api/broken` rows of this tree), `artifacts {sha256: {type, base64}}`, `charts {id: page}`, and `outside [{address, title, from}]`. It holds no archive root, row id, Lock fact or artifact source. Two exports at one revision differ only in `exported.at`.
+`cards.json` uses format `zt-portable-export`. Unified trees use version 4 with one entry per Coordinate in outline order and one body per live Card. The version 2 fallback uses filing order. Both carry `tree`, `exported`, `cards`, `models`, `broken`, `artifacts`, `charts`, and `outside`. Card records carry rendered HTML, authored text, `outbound`, and `ordinary_and_term` when a live target is cited in both forms. The viewer uses these fields to reconstruct its [Portable reads](gui.md#the-gui-in-a-portable-export-portablejs-portable-rulesjs-257).
 
 ### Dump layout (`src/dump.rs`)
 
@@ -701,8 +694,7 @@ bibtex: |+
 | `ZT_AUTOSTART_KEY` | env var | `Software\Microsoft\Windows\CurrentVersion\Run` | HKCU key for the login command (tests point it at a scratch key). |
 | `ZT_GUI_PORT` | env var, read by the daemon ([GUI](gui.md)) | 4717 | GUI port; `0` lets the system choose. The daemon inherits the environment of the `zt up` (or restarting) process. |
 | `PATH` | env var | — | Where `zt dp` finds compressors; every executable of a name is tried. |
-| `RESTART_TIMEOUT` | constant in `src/main.rs` | 30 s | Age after which a `zt.restart` is ignored; also the longest wait for a restart. |
-| Daemon start wait | constant in `start_service_at` | 15 s | How long `zt up` waits for `zt.pid`. |
+| `START_TIMEOUT`, `SERVICE_POLL` | constants in `src/main.rs` | 15 s, 20 ms | Startup wait budget and poll interval for the admitted run. |
 | Shutdown poll | constant in `src/shutdown.rs` | 250 ms | How fast the daemon notices `zt down`. |
 | `ZT_FAKE_TAR_ALWAYS_FAIL`, `ZT_FAKE_7Z_ALL_FAIL` | env vars, test fixtures only | unset | Make the fake compressors fail every call. |
 
@@ -820,8 +812,7 @@ Gaps:
 
 ### Decisions
 
-- **The service record is a file, liveness is a lock.** `zt.pid` says what should run; the OS-released `zt.daemon.lock` says whether it still runs. A dead daemon is detected without pid reuse problems, and any command repairs it. Reason: the daemon twice died silently with the Claude desktop app ([Service autostart design](../service-autostart-design.md)).
-- **`zt down` stops the daemon by removing `zt.pid`.** No signal or IPC is needed; the daemon polls every 250 ms. Only `zt down` and a system end keep the service down.
+- **Readiness belongs to one admitted run.** `zt.service` records the run ID and startup outcome. A stop invalidates the run before an in-flight daemon can publish readiness.
 - **Sign-in start through the HKCU Run key and a Windows-subsystem `zt-boot`.** No admin rights, visible in Task Manager, no console flash ([Service autostart design](../service-autostart-design.md)).
 - **Shutdown through a hidden window.** The daemon links user32 (through the clipboard crate), so Windows sends window messages, not console events; the daemon answers `WM_QUERYENDSESSION` with yes and does not wait for Sessions ([Service autostart design](../service-autostart-design.md)).
 - **The GUI lives in the daemon** and is up before the record is written, so an up service always names its GUI ([GUI](gui.md)).
@@ -835,14 +826,14 @@ Gaps:
 
 ### Pitfalls
 
-- **Upgrading the binary while the service is up does not migrate.** `zt up` returns `service already running` before `initialize_database`. Other commands run `ensure_markdown_cards`, which runs only some steps (not `ensure_math_form_column`, `ensure_finding_cards`, or `ensure_term_cards`). Run `zt down` and `zt up` after installing a new zt, or a missing column fails `load_cards` and a missing `'finding'`/`'term'` CHECK refuses those Cards. On Windows the running daemon also locks `zt.exe` (see the user's deploy notes).
+- **Restart the service after an upgrade.** `zt up` reuses a ready daemon. Use `zt down` followed by `zt up` so the newly elected daemon runs the schema startup path.
 - **A closed stdout pipe is not a failure.** A consumer that stops reading early (`zt status --check-links | Select-Object -Last 1`, `head`) closes the pipe while zt still prints; Rust's `println!` then panics on the broken write. `main` keeps the default panic hook for every other case and exits 0 for exactly that write (`failed printing to stdout` with OS error 32 or 232), so a pipeline sees the command's real result instead of `panicked` on stderr and exit 101. `tests/closed_stdout.rs` drives the real process boundary with no reader.
 - **A lock file without the marker is never taken over.** zt binaries from before the OS-locked edit lock write an empty `zt.edit.lock` and keep no OS lock, so such a file counts as held until it is removed by its holder or by hand. While an old `zt mcp` process still runs after an upgrade, both versions still exclude each other.
 - **Remove the lock file only under the guard.** `EditLock::drop` removes `zt.edit.lock` before it releases the file's OS lock, under `zt.edit.guard`; releasing first would let another process take the free file for stale and then lose its new lock file to the late removal.
-- **`zt dp` and `zt del` hold the edit lock while waiting for stdin.** A dump or delete prompt left open blocks the MCP server and the GUI (they wait only their `patience`); `zt del --all` also holds the Session-registration lock there, so a starting Session waits until the command ends.
+- **A delete prompt holds the edit lock.** `zt del --all` also holds the Session-registration lock. `zt dp` closes its database read before the compression prompt.
 - **`zt status` and `zt help` may start the service.** They call `is_service_up`, which restarts a daemon that ended without `zt down`. Only `zt up`, `zt down`, and `zt config set` never restart.
 - **`zt down` does not wait for the daemon to exit.** A `zt up` right after it starts a new daemon that blocks on the daemon lock until the old one releases it; `zt up` waits up to 15 s for the record.
-- **A daemon of zt 0.7 or earlier has no lock file**: `daemon_alive` returns `None`, which counts as alive everywhere except `clear_stale_legacy_service` in `zt up`.
+- **Legacy daemons may have only `zt.pid` and `zt.gui`.** `service_view` recognizes those records and uses a pid probe when the archive predates the lifetime-lock file.
 - **`config.toml` is not TOML.** It is `key=value` lines; values are not quoted. `Config::save` rewrites the four lines it owns (`archive_root` and the three GUI switches, in place or appended) and keeps every other line, comments included (test `config_set_rewrites_only_the_archive_root_line`). A key the `Config` holds no value for is dropped, so `archive_root` can still be unset.
 - **`EDITOR` is split on whitespace**, so an editor path with spaces needs a wrapper or a path without spaces.
 - **Structural changes are incremental (S1, #229).** Moves, inserts, Side placements, deletes and Citation-key renames gather the Cards they touch in one `link_index::Changes` (`resync` for a new or edited body, `drop_sources` before a delete, `renamed` after a Location mapping, `rewrote` for a rewritten source) and refresh them once in `finish`, which also writes `last_write` and advances the revision. The cost is the moved Cards and their Link neighbours, not the archive. In test builds `finish` asserts `link_index::check`, so every unit test that makes a structural write is also an oracle run; `link_index::tests::indexed_structural_writes_match_the_full_scan_path_step_by_step` compares the indexed path to the full-scan path byte for byte. A raw-SQL test fixture must index its Cards (`link_index::rebuild`) before a structural write. Full integrity checks and reindex stay global operations.
@@ -855,6 +846,11 @@ Gaps:
 - **Case:** a Citation key is unique case-insensitively but found case-sensitively; `[[deletelit]]` does not reach `DeleteLit`.
 
 ## Change history
+
+- `2026-12-08` — The service startup deadline applies to daemon election. The derived chart index has its own version and rebuilds against the shared target scanner.
+
+- `2026-12-08` — `src/main.rs` admits one daemon run and owns readiness and stop transitions. Daemon startup runs migrations in `src/archive.rs`, and request projections open the existing database. Windows sign-in uses absolute paths and shutdown continues polling if its timer fails. Shell saves revalidate after the editor closes. `src/dump.rs` and `src/export.rs` publish from private staging without replacing another output.
+- `2026-12-08` — Shell and Session `e` release the edit lock while the editor is open and verify the captured Card again in `BEGIN IMMEDIATE` before saving. The PTY test covers concurrent successor creation and refusal to overwrite a concurrent edit. The line Session tests cover writes during edit mode and stale lock recovery after a kill at delete confirmation.
 - `2026-12-06` — Digest deterministic acceleration (`D3`): add `card_title TEXT` and `is_restatement INTEGER` columns to `cards`, add idempotent `ensure_title_metadata_columns` migration (under `acquire_edit_lock` in a single `BEGIN IMMEDIATE` transaction covering `ALTER TABLE` + cursor-paginated `LIMIT 1024` backfill under active Tree Locks), extend `initialize_database`'s schema allowlist (`before_title_meta`, `mid_title_meta`), and maintain both columns across every Card `INSERT`/`UPDATE` path including `update_literature_metadata` (`src/main.rs`, `src/place.rs`, `src/ops.rs`, `src/batch.rs`, `src/connection.rs`). Covered by `read::tests::export_titles_populates_and_migrates_pre_parsed_title_and_restatement_columns`, `legacy_archive_with_locked_tree_migrates_title_metadata_cleanly`, and `edit_literature_metadata_updates_export_titles_across_reopen`.
 - `2026-11-26` — zt 0.70.0: `ops::delete_reviewed` binds a delete confirmation to the plan it showed: the plan answer carries `plan_hash` (SHA-256 over the deleted addresses and every plan line, the coordinate impact lines included) and a confirmation that passes it back applies only while the plan is still exactly that one (`stale plan` otherwise; old callers that pass no hash keep the old contract); `Outcome::Confirm` gained `plan_hash`. `Snapshot::trees` counts each tree's members in one pass over the Cards (before: one pass per tree root, which grows with the number of Connection trees). `zt export ~n` writes a mounted Card's own `workspace` when it differs from the tree's ([GUI](gui.md), [Multi-tree coordinates and Connection trees](coordinates.md)).
 - `2026-11-24` — zt 0.65.0: `initialize_database` ends with `coord::ensure_schema` (backup `zt.sqlite3.pre-coordinates-*.bak`, one transaction: coordinate tables, one live identity per Card, identity triggers, the writer fence on every table, `coordinates_schema_version` 1, `next_connection_id`) and `coord_lock::ensure_schema`; `open_db` turns `foreign_keys` on. `tree_id`, `is_tree_member`, `is_tree_root`, `load_card` (promoted handles; coordinates refused with a hint) and `target_exists` know Connection trees. Deletes call `coord::delete_hosts`/`delete_all_hosts` and `coord_lock::ensure_delete_allowed`; `apply_location_mapping_tx` calls `coord_lock::ensure_moves_allowed` and `coord::follow_anchor_moves`. `zt dp` writes `coordinates.json`; `zt export ~n` writes portable version 3.
@@ -931,7 +927,7 @@ Gaps:
 
 - `2026-10-16` — `Config::save` keeps the other lines of `config.toml` and changes only `archive_root`.
 - `2026-10-16` — `sessions_lock_path` (`zt.sessions.lock`); the daemon creates `zt.sessions` in append mode instead of an exists-then-write.
-- `2026-10-16` — The edit lock keeps an OS lock on `zt.edit.lock` with a marker, so a writer killed while holding it (for example a Session with its editor open) no longer blocks every later write; `zt.edit.guard` orders take-over and removal (test `a_killed_session_does_not_leave_its_edit_lock_holding_every_write`).
+- `2026-10-16` — The edit lock keeps an OS lock on `zt.edit.lock` with a marker. After a writer is killed while holding it, the next writer can reclaim the stale file under `zt.edit.guard`. The test `a_killed_session_does_not_leave_its_edit_lock_holding_every_write` kills a Session at its `del` confirmation prompt.
 - `2026-10-16` — `DeletePlan` holds the side compaction; `DeletePlan::compaction` keeps later Side successors in place when a breaking Link would land on a renamed one.
 - `2026-10-16` — Dumps keep Hub levels: `DumpCard::with_hub_level`, `archive.json` key `hub_levels` after `forms`.
 - `2026-10-16` `753bd7b` — Finding Cards (zt 0.20.0): `finding` in the `card_type` CHECK, `ensure_finding_cards` rebuild with a `pre-finding-cards` backup, dumps list `finding` in `types`.

@@ -5,13 +5,14 @@
 //! expected confirmation they only describe what would happen.
 
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::link::{LinkBody, LinkLifecycle};
+use crate::link::{LinkBody, LinkForm, LinkLifecycle};
 use crate::literature::LiteratureType;
 use crate::model::{Emphasis, Facet, Level, Part};
 pub(crate) use crate::place::Target;
@@ -19,7 +20,18 @@ pub(crate) use crate::place::Target;
 /// How long a change waits for another client's short write to finish.
 pub(crate) const EDIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 pub(crate) use crate::Access;
-use crate::{Card, CardType, Workspace};
+pub(crate) use crate::scope::CardId;
+use crate::link_index::Changes;
+use crate::scope::WriteScope;
+use crate::{Card, CardType, CreateMeta, Workspace};
+
+pub(crate) struct Write<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) access: Access,
+    pub(crate) tool: &'static str,
+    pub(crate) scope: &'a mut WriteScope,
+    pub(crate) made_here: &'a BTreeSet<CardId>,
+}
 
 /// The result of a change that may need a typed confirmation first.
 pub(crate) enum Outcome {
@@ -61,8 +73,7 @@ pub(crate) fn create_topic(
     crate::create_topic(&mut conn, workspace, text)
 }
 
-/// A create with no Term name; production routes use [`create_successor_with_term`], and the tests
-/// that predate Term Cards call this form.
+/// A create with no Term name, for tests.
 #[cfg(test)]
 pub(crate) fn create_successor(
     root: &Path,
@@ -76,8 +87,7 @@ pub(crate) fn create_successor(
     create_successor_with_term(root, access, kind, at, card_type, part, None, text)
 }
 
-/// The Side placement with a Term Card's exact name, for the tests: production routes reach
-/// [`create_side_before_tx_with_term`] through `write_card_tx` (S33, #182).
+/// The Side placement with a Term Card's exact name, for tests.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_side_before(
@@ -108,6 +118,7 @@ pub(crate) fn create_side_before(
 }
 
 /// The same create with a Term Card's exact name (S07, #149).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_successor_with_term(
     root: &Path,
@@ -119,19 +130,27 @@ pub(crate) fn create_successor_with_term(
     term_name: Option<&str>,
     text: &str,
 ) -> Result<(String, crate::gate::Accepted)> {
+    let meta = CreateMeta {
+        card_type,
+        part,
+        term: term_name.map(str::to_owned),
+        ..CreateMeta::default()
+    };
+    create_successor_with_meta(root, access, kind, at, &meta, text)
+}
+
+pub(crate) fn create_successor_with_meta(
+    root: &Path,
+    access: Access,
+    kind: Successor,
+    at: &str,
+    meta: &CreateMeta,
+    text: &str,
+) -> Result<(String, crate::gate::Accepted)> {
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "create_successor")?;
     let mut conn = crate::open_db(root)?;
-    let tx = conn.transaction()?;
-    let (address, accepted) = create_successor_tx_with_term(
-        &tx,
-        access,
-        kind,
-        at,
-        card_type,
-        part.as_ref(),
-        term_name,
-        text,
-    )?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (address, accepted) = create_successor_tx_with_meta(&tx, access, kind, at, meta, text)?;
     crate::link_index::source_changed(&tx, &address)?;
     tx.commit()?;
     Ok((address, accepted))
@@ -180,6 +199,23 @@ pub(crate) fn create_successor_tx_with_term(
     term_name: Option<&str>,
     text: &str,
 ) -> Result<(String, crate::gate::Accepted)> {
+    let meta = CreateMeta {
+        card_type,
+        part: part.cloned(),
+        term: term_name.map(str::to_owned),
+        ..CreateMeta::default()
+    };
+    create_successor_tx_with_meta(conn, access, kind, at, &meta, text)
+}
+
+pub(crate) fn create_successor_tx_with_meta(
+    conn: &Connection,
+    access: Access,
+    kind: Successor,
+    at: &str,
+    meta: &CreateMeta,
+    text: &str,
+) -> Result<(String, crate::gate::Accepted)> {
     let parent = crate::load_card(conn, at)?;
     access.ensure_writable(parent.workspace)?;
     let location = match kind {
@@ -195,24 +231,13 @@ pub(crate) fn create_successor_tx_with_term(
             crate::next_side_successor(conn, &parent.address, &BTreeSet::new())?
         }
     };
-    let accepted = crate::insert_card_tx_with_term(
-        conn,
-        &location,
-        false,
-        parent.workspace,
-        card_type,
-        part,
-        term_name,
-        text,
-    )?;
+    let accepted =
+        crate::insert_card_tx_with_meta(conn, &location, false, parent.workspace, meta, text)?;
     Ok((location, accepted))
 }
 
-/// Create one Card as an immediate Side successor of `at`, in the place of its Side child `before`:
-/// the new Card takes that Side label, and `before` and every later Side successor of `at` move one
-/// label on with their whole subtrees (S33, #182). Nothing moves down a Direct successor line, so a
-/// Term list keeps its rows as Side children in table order; the operation is identified, so a
-/// publication batch commits it with its receipt.
+/// Side placement with a Term name and otherwise default creation metadata.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_side_before_tx_with_term(
     conn: &Connection,
@@ -223,6 +248,43 @@ pub(crate) fn create_side_before_tx_with_term(
     part: Option<&Part>,
     term_name: Option<&str>,
     text: &str,
+) -> Result<(crate::place::InsertPlan, crate::gate::Accepted)> {
+    let meta = CreateMeta {
+        card_type,
+        part: part.cloned(),
+        term: term_name.map(str::to_owned),
+        ..CreateMeta::default()
+    };
+    create_side_before_tx_with_meta(conn, access, at, before, &meta, text, None)
+}
+
+pub(crate) fn create_side_before_tx_with_meta(
+    conn: &Connection,
+    access: Access,
+    at: &str,
+    before: &str,
+    meta: &CreateMeta,
+    text: &str,
+    changes: Option<&mut Changes>,
+) -> Result<(crate::place::InsertPlan, crate::gate::Accepted)> {
+    if let Some(changes) = changes {
+        return create_side_before_into_with_meta(conn, access, at, before, meta, text, changes);
+    }
+    let mut changes = Changes::default();
+    let result = create_side_before_into_with_meta(conn, access, at, before, meta, text, &mut changes)?;
+    changes.finish(conn)?;
+    Ok(result)
+}
+
+/// Place a Card in its Side sibling's slot and collect the shift in the caller's index changes.
+pub(crate) fn create_side_before_into_with_meta(
+    conn: &Connection,
+    access: Access,
+    at: &str,
+    before: &str,
+    meta: &CreateMeta,
+    text: &str,
+    changes: &mut Changes,
 ) -> Result<(crate::place::InsertPlan, crate::gate::Accepted)> {
     let parent = crate::load_card(conn, at)?;
     access.ensure_writable(parent.workspace)?;
@@ -236,8 +298,7 @@ pub(crate) fn create_side_before_tx_with_term(
     let plan = crate::place::insert_side_plan(conn, &sibling.address)?;
     // The shifted siblings rewrite the Links that cite them, as every other re-keying write does.
     access.ensure_link_rewrites_allowed(conn, &plan.mapping)?;
-    let accepted =
-        crate::place::apply_insert_plan_tx(conn, &plan, card_type, part, term_name, text)?;
+    let accepted = crate::place::apply_insert_plan_into(conn, &plan, meta, text, changes)?;
     Ok((plan, accepted))
 }
 
@@ -251,9 +312,13 @@ pub(crate) fn create_literature(
     text: &str,
 ) -> Result<(String, crate::gate::Accepted)> {
     access.ensure_writable(workspace)?;
+    let metadata = crate::literature::parse_metadata(bibtex)?;
+    let parsed = crate::parse_literature_edit_text(text)?;
+    let composed = crate::compose_card_text(&metadata.title, &parsed.body, "");
+    crate::artifact::require_present(root, &composed)?;
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "create_literature")?;
     let mut conn = crate::open_db(root)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (address, accepted) = create_literature_tx(&tx, access, workspace, bibtex, text, None)?;
     crate::link_index::source_changed(&tx, &address)?;
     tx.commit()?;
@@ -289,9 +354,24 @@ pub(crate) fn set_literature_type(
     at: &str,
     literature_type: LiteratureType,
 ) -> Result<Value> {
-    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "set_literature_type")?;
+    set_literature_type_scoped(root, access, at, literature_type, None)
+}
+
+pub(crate) fn set_literature_type_scoped(
+    root: &Path,
+    access: Access,
+    at: &str,
+    literature_type: LiteratureType,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    let tool = "set_literature_type";
+    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, tool)?;
     let mut conn = crate::open_db(root)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(scope) = scope {
+        scope.bind(&tx)?;
+        scope.check(&tx, tool, &json!({ "at": at }), &BTreeSet::new())?;
+    }
     let card = crate::load_card(&tx, at)?;
     access.ensure_writable(card.workspace)?;
     if !card.is_lit {
@@ -451,7 +531,7 @@ pub(crate) fn edit(
 ) -> Result<(String, crate::gate::Accepted)> {
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "edit")?;
     let mut conn = crate::open_db(root)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (address, changed, accepted) = edit_tx(&tx, access, at, text, change, base)?;
     if changed {
         crate::link_index::source_changed(&tx, &address)?;
@@ -475,14 +555,14 @@ pub(crate) fn edit_tx(
     crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Edit(card.row_id))?;
     let (card_type, facet, emphasis) = change.resolve(&card);
     let level = change.resolve_level(&card)?;
-    let hub_level = change.resolve_hub_level(&card)?;
     let form = change.resolve_form(&card)?;
+    crate::gate::validate_level_and_form(level, form)?;
+    let hub_level = change.resolve_hub_level(&card)?;
     let term_name = change.resolve_term(&card)?;
+    crate::term::ensure_on_type(term_name.as_deref(), card_type)?;
+    crate::card_type::ensure_allowed(&card, card_type)?;
+    crate::model::ensure_allowed(conn, Some(&card), card_type, facet.as_ref(), emphasis)?;
     let retyped = (card_type, &facet, emphasis) != (card.card_type, &card.facet, card.emphasis);
-    if retyped {
-        crate::card_type::ensure_allowed(&card, card_type)?;
-        crate::model::ensure_allowed(conn, Some(&card), card_type, facet.as_ref(), emphasis)?;
-    }
     let mut changed = retyped
         || level != card.level
         || hub_level != card.hub_level
@@ -521,36 +601,34 @@ pub(crate) fn edit_tx(
         )
         .with_term(term_name.as_deref()),
     )?;
-    if final_text != card.text {
+    let (card_title, is_restatement) = if final_text != card.text {
         let (card_title, is_restatement) = crate::card_title_meta(&final_text)?;
-        conn.execute(
-            "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3 WHERE row_id=?4",
-            rusqlite::params![final_text, card_title, is_restatement, card.row_id],
-        )?;
-    }
-    // A name that is being cleared goes first, so a type change in the same edit never leaves a
-    // name on a non-Term Card; the table's own check backs the same order.
-    if term_name.is_none() && card.term_name.is_some() {
-        crate::term::set_name(conn, card.row_id, None)?;
-    }
-    if retyped {
-        crate::model::set(conn, &card, card_type, facet.as_ref(), emphasis)?;
-    }
-    if term_name.is_some() && term_name != card.term_name {
-        crate::term::set_name(conn, card.row_id, term_name.as_deref())?;
-    }
-    if level != card.level {
-        let card = crate::load_card(conn, &card.address)?;
-        crate::model::set_level(conn, &card, level)?;
-    }
-    if hub_level != card.hub_level {
-        let card = crate::load_card(conn, &card.address)?;
-        crate::hub::set_level(conn, &card, hub_level)?;
-    }
-    if form != card.form {
-        let card = crate::load_card(conn, &card.address)?;
-        crate::math::set_form(conn, &card, form)?;
-    }
+        (Some(card_title), Some(is_restatement))
+    } else {
+        conn.query_row(
+            "SELECT card_title, is_restatement FROM cards WHERE row_id=?1",
+            [card.row_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+    };
+    conn.execute(
+        "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3, card_type=?4,
+            model_facet=?5, model_emphasis=?6, model_level=?7, hub_level=?8,
+            math_form=?9, term_name=?10 WHERE row_id=?11",
+        rusqlite::params![
+            final_text,
+            card_title,
+            is_restatement,
+            card_type.id(),
+            facet.as_ref().map(Facet::id),
+            emphasis.map(Emphasis::id),
+            level.map(Level::id),
+            hub_level.map(crate::hub::HubLevel::id),
+            form.map(crate::math::MathForm::id),
+            term_name,
+            card.row_id,
+        ],
+    )?;
     Ok((card.address, changed, accepted))
 }
 
@@ -564,9 +642,31 @@ pub(crate) fn edit_metadata(
     base: Option<&str>,
     confirm: Option<&str>,
 ) -> Result<Outcome> {
+    edit_metadata_scoped(root, access, at, bibtex, base, confirm, None)
+}
+
+pub(crate) fn edit_metadata_scoped(
+    root: &Path,
+    access: Access,
+    at: &str,
+    bibtex: &str,
+    base: Option<&str>,
+    confirm: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Outcome> {
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "edit_metadata")?;
     let mut conn = crate::open_db(root)?;
-    let card = unchanged_card(&conn, at, base)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let _rewrites = if let Some(scope) = scope {
+        let tool = "edit_literature_metadata";
+        scope.bind(&tx)?;
+        let guard = scope.rewrite_guard(tool);
+        scope.check(&tx, tool, &json!({ "at": at }), &BTreeSet::new())?;
+        Some(guard)
+    } else {
+        None
+    };
+    let card = unchanged_card(&tx, at, base)?;
     access.ensure_writable(card.workspace)?;
     if !card.is_lit {
         bail!("only Literature Cards have BibTeX metadata");
@@ -576,34 +676,41 @@ pub(crate) fn edit_metadata(
         .clone()
         .context("Literature Card is missing its Citation key")?;
     let metadata = crate::literature::parse_metadata(bibtex)?;
-    if metadata.citation_key != old_key {
+    let mapping = if metadata.citation_key != old_key {
         if metadata.citation_key.eq_ignore_ascii_case(&old_key)
-            || crate::citation_key_conflicts(&conn, &metadata.citation_key, card.row_id)?
+            || crate::citation_key_conflicts(&tx, &metadata.citation_key, card.row_id)?
         {
             bail!(
                 "Citation key `{}` conflicts with an existing Literature Card",
                 metadata.citation_key
             );
         }
-        let mapping = crate::citation_rename_mapping(&conn, &old_key, &metadata.citation_key)?;
-        access.ensure_link_rewrites_allowed(&conn, &mapping)?;
-        crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Mapping(&mapping))?;
+        let mapping = crate::citation_rename_mapping(&tx, &old_key, &metadata.citation_key)?;
+        access.ensure_link_rewrites_allowed(&tx, &mapping)?;
+        crate::tree_lock::ensure_unlocked(&tx, crate::tree_lock::Change::Mapping(&mapping))?;
         if confirm != Some("move") {
-            let lines = crate::citation_rename_lines(&conn, &old_key, &metadata.citation_key)?;
+            let lines = crate::citation_rename_lines_mapped(&tx, &mapping)?;
+            tx.rollback()?;
             return Ok(Outcome::Confirm {
                 plan_hash: None,
                 confirm: "move".to_string(),
                 lines,
             });
         }
-    }
-    let accepted = crate::update_literature_metadata(
-        &mut conn,
+        Some(mapping)
+    } else {
+        None
+    };
+    let accepted = crate::update_literature_metadata_tx_mapped(
+        &tx,
+        root,
         &card,
         &metadata.citation_key,
         bibtex,
         &metadata.title,
+        mapping.as_ref(),
     )?;
+    tx.commit()?;
     let mut value = json!({ "address": metadata.citation_key });
     accepted.attach(&mut value);
     Ok(Outcome::Done(value))
@@ -621,11 +728,7 @@ pub(crate) fn delete(
     delete_reviewed(root, access, at, into, confirm, None)
 }
 
-/// Delete as [`delete`], with the plan bound to what it showed: the plan answer carries
-/// `plan_hash`, a hash of its lines and of every Card it deletes, and a confirmation that passes it
-/// back applies only while the plan is still exactly that one. A Card added to a tree between the
-/// preview and the confirmation (docs/connection-trees-free-proposal.md §6, Astra round 1) makes the
-/// confirmation stale instead of deleting more than the owner saw.
+/// Delete a Card subtree or a whole tree, with an optional hash from the reviewed plan.
 pub(crate) fn delete_reviewed(
     root: &Path,
     access: Access,
@@ -634,41 +737,27 @@ pub(crate) fn delete_reviewed(
     confirm: Option<&str>,
     plan_hash: Option<&str>,
 ) -> Result<Outcome> {
-    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "delete")?;
-    let mut conn = crate::open_db(root)?;
-    let card = crate::load_card(&conn, at)?;
-    access.ensure_writable(card.workspace)?;
-    let mut plan = crate::delete_plan(&conn, at)?;
-    if let Some(into) = into {
-        plan = plan.into(&conn, into)?;
-        access.ensure_link_rewrites_allowed(&conn, &plan.repoint_mapping())?;
-    }
-    access.ensure_link_rewrites_allowed(&conn, &plan.compaction())?;
-    crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Delete(&plan))?;
-    crate::coord_lock::ensure_delete_allowed(&conn, &plan.delete_set)?;
-    let mut lines = crate::delete_verification_lines(&plan);
-    lines.extend(crate::coord::delete_impact_lines(&conn, &plan.delete_set, plan.kept_root().map(|(root, _)| root))?);
-    let mut bound = lines.clone();
-    bound.extend(crate::coord::delete_state(&conn, &plan.delete_set)?);
-    let hash = delete_plan_hash(&plan.delete_set, &bound);
-    if confirm != Some(plan.confirmation.as_str()) {
-        return Ok(Outcome::Confirm {
-            confirm: plan.confirmation.clone(),
-            lines,
-            plan_hash: Some(hash),
-        });
-    }
-    if plan_hash.is_some_and(|given| given != hash) {
-        bail!("stale plan: what this delete removes changed since the plan was shown; ask for the plan again");
-    }
-    let result = crate::apply_delete_plan(&mut conn, plan)?;
-    let next = crate::parent_location(at)
-        .filter(|parent| crate::target_exists(&conn, parent).unwrap_or(false));
-    Ok(Outcome::Done(json!({
-        "deleted": result.deleted_count,
-        "moved": result.moved,
-        "address": next,
-    })))
+    delete_reviewed_scoped(root, access, at, into, confirm, plan_hash, None)
+}
+
+pub(crate) fn delete_reviewed_scoped(
+    root: &Path,
+    access: Access,
+    at: &str,
+    into: Option<&str>,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Outcome> {
+    run_tree_write(
+        root,
+        access,
+        TreeWrite::Delete,
+        &json!({ "at": at, "into": into }),
+        confirm,
+        plan_hash,
+        scope,
+    )
 }
 
 /// Delete a single Card inside the Coordinate writer's transaction. Tree deletion uses
@@ -679,6 +768,25 @@ pub(crate) fn delete_identity_tx(
     args: &Value,
     confirm: &mut dyn FnMut(&str, &[String], &Value) -> Result<Option<Value>>,
 ) -> Result<Value> {
+    delete_identity_tx_scoped(conn, access, args, confirm, None)
+}
+
+pub(crate) fn delete_identity_tx_scoped(
+    conn: &Connection,
+    access: Access,
+    args: &Value,
+    confirm: &mut dyn FnMut(&str, &[String], &Value) -> Result<Option<Value>>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    let _rewrites = if let Some(scope) = scope {
+        let tool = "delete_card";
+        scope.bind(conn)?;
+        let guard = scope.rewrite_guard(tool);
+        scope.check(conn, tool, args, &BTreeSet::new())?;
+        Some(guard)
+    } else {
+        None
+    };
     let card_id = args["card_id"].as_str().context("delete_card requires a card_id")?;
     let (card, identity) = crate::connection::live_card(conn, card_id)?;
     access.ensure_writable(identity.live_owner_workspace()?)?;
@@ -687,22 +795,9 @@ pub(crate) fn delete_identity_tx(
         bail!("`{}` defines a tree; pass its address as `at` to delete the tree explicitly, or empty the tree to keep its root", card.address);
     }
     let delete_set = BTreeSet::from([card.address.clone()]);
-    let inbound = if crate::link_index::ready(conn) {
-        let mut inbound = BTreeSet::new();
-        for spelling in crate::coord::spellings(conn, &card.address)? {
-            for source in crate::link_index::rewrite_sources(conn, [&spelling])? {
-                if source != card.address {
-                    inbound.insert((source, spelling.clone()));
-                }
-            }
-        }
-        inbound.into_iter().collect()
-    } else {
-        crate::links_into(conn, &delete_set)?
-    };
     let mut plan = crate::DeletePlan {
         scope: crate::DeleteScope::Subtree,
-        inbound,
+        inbound: crate::delete_inbound(conn, &delete_set)?,
         delete_set,
         confirmation: "delete".to_string(),
         into: None,
@@ -718,11 +813,13 @@ pub(crate) fn delete_identity_tx(
         }
     }
     let repoint = plan.repoint_mapping();
+    crate::scope::ensure_rewrites_allowed(conn, &repoint, &plan.delete_set)?;
     access.ensure_link_rewrites_allowed(conn, &repoint)?;
     crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Delete(&plan))?;
     crate::coord_lock::ensure_delete_allowed(conn, &plan.delete_set)?;
+    let retired_ids = [identity.card_id.as_str()];
     let mut lines = crate::delete_verification_lines(&plan);
-    let state = crate::coord::delete_state(conn, &plan.delete_set)?;
+    let state = crate::coord::delete_state_for(conn, &plan.delete_set, None, None)?;
     let crate::connection::IdentityDeleteCoordinates {
         filing_moves: mapping,
         removed,
@@ -730,6 +827,7 @@ pub(crate) fn delete_identity_tx(
         gloss_review: review,
         missing_gloss,
     } = crate::connection::remove_coordinates_for_identity_delete(conn, access, &identity, args)?;
+    crate::scope::ensure_rewrites_allowed(conn, &mapping, &plan.delete_set)?;
     lines.push(format!("remove {} Coordinate(s) from the owner Workspace", removed.len()));
     let mut missing_coordinates = Vec::new();
     for row in missing {
@@ -743,40 +841,99 @@ pub(crate) fn delete_identity_tx(
     }
     crate::connection::append_filing_changes(&mut lines, &mapping);
     crate::connection::append_gloss_review(&mut lines, &review);
-    let effects = json!({"card_ids": [card_id], "removed_coordinates": removed, "coordinates_removed": removed, "filing_moves": mapping,
+    let effects = json!({"card_ids": retired_ids, "removed_coordinates": removed, "coordinates_removed": removed, "filing_moves": mapping,
         "missing_coordinates": missing_coordinates,
-        "gloss_review": review, "delete_state": delete_plan_hash(&plan.delete_set, &state)});
-    if let Some(preview) = confirm(&plan.confirmation, &lines, &effects)? {
-        return Ok(preview);
-    }
+        "gloss_review": review, "delete_state": delete_identity_state_hash(&plan.delete_set, &state)});
     if would_capture_link {
+        if let Some(preview) = confirm(&plan.confirmation, &lines, &effects)? {
+            return Ok(preview);
+        }
         bail!("a surviving Card would take over a Link to the deleted Card; pass `into` and review the new plan");
     }
-    crate::connection::require_gloss_decisions(&missing_gloss)?;
-    let mut changes = crate::link_index::Changes::default();
-    if !repoint.is_empty() {
-        let sources = if crate::link_index::ready(conn) {
-            crate::link_index::rewrite_sources(conn, repoint.keys())?.iter()
-                .map(|source| crate::load_card(conn, source)).collect::<Result<Vec<_>>>()?
-        } else {
-            crate::load_cards(conn)?
-        };
-        for source in sources {
-            if plan.delete_set.contains(&source.address) {
-                continue;
+    let mut changes = Changes::default();
+    let mut rewrites: BTreeMap<_, _> = mapping
+        .iter()
+        .filter(|(old, _)| !crate::coord::is_handle(old))
+        .map(|(old, new)| (old.clone(), new.clone()))
+        .collect();
+    let mut rewrite_sources = BTreeSet::new();
+    if plan.into.is_some() {
+        rewrite_sources = crate::scope::rewrite_sources(conn, &rewrites)?;
+        rewrite_sources.extend(plan.inbound.iter().map(|(source, _)| source.clone()));
+        rewrite_sources.retain(|at| !plan.delete_set.contains(at));
+    }
+    let captured = rewrite_sources
+        .iter()
+        .map(|at| {
+            let source = crate::load_card(conn, at)?;
+            if !access.can_write(source.workspace) {
+                bail!(
+                    "this change would rewrite Links in {} workspace Card `{}`, which is read-only for AI agents",
+                    source.workspace.id(),
+                    source.address,
+                );
             }
-            let text = crate::replace_link_locations(&source.text, &repoint)?;
-            if text != source.text {
-                conn.execute("UPDATE cards SET text = ?2 WHERE row_id = ?1", rusqlite::params![source.row_id, text])?;
-                changes.resync(conn, &source.address)?;
-            }
-        }
+            let id = crate::coord::card_id_of_row(conn, source.row_id)?;
+            let parsed = crate::parse_card_text(&source.text)?;
+            Ok((id, source, parsed))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Filing validates the remaining index rows. Check Locks against the full index first and
+    // rebuild the captured rows from their original bodies after both kinds of rewrite.
+    if !captured.is_empty() {
+        crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::LinkRewrites(&rewrites))?;
     }
     changes.drop_sources(conn, &plan.delete_set)?;
     conn.execute("DELETE FROM cards WHERE row_id = ?1", [card.row_id])?;
+    if !captured.is_empty() {
+        // Keep the filing check's Broken-link protection for other links in a captured source.
+        if crate::link_index::ready(conn) {
+            for new in mapping.values() {
+                if !mapping.contains_key(new)
+                    && !repoint.contains_key(new)
+                    && crate::coord::canonical(conn, new)?.is_none()
+                    && !crate::link_index::rewrite_sources(conn, [new])?.is_disjoint(&rewrite_sources)
+                {
+                    bail!("the new filing address `{new}` would capture an existing Broken link");
+                }
+            }
+        }
+        changes.drop_sources(conn, &rewrite_sources)?;
+    }
     crate::connection::check_filing_mapping(conn, access, &mapping)?;
     crate::spread::follow(conn, &BTreeMap::new(), &plan.delete_set)?;
     crate::connection::write_filing_mapping(conn, &mapping, &mut changes)?;
+
+    if let Some(into) = &plan.into {
+        let target = mapping.get(into).unwrap_or(into);
+        let redirects_term = captured.iter().any(|(_, _, parsed)| {
+            LinkBody::for_rendering(&parsed.body)
+                .occurrences()
+                .iter()
+                .any(|link| link.form == LinkForm::Term && repoint.contains_key(link.target))
+        });
+        if redirects_term && !crate::term::is_head(conn, target)? {
+            bail!("Term link target `{target}` is not a Term head");
+        }
+        rewrites.extend(repoint.keys().map(|old| (old.clone(), target.clone())));
+        for (id, source, parsed) in captured {
+            let address = crate::coord::address_of_card_id(conn, &id)?
+                .with_context(|| format!("rewrite source `{}` lost its filing address", source.address))?;
+            let body = crate::link::rewrite_body(&parsed.body, &rewrites)?;
+            crate::link_index::validate(conn, &body, Some(&parsed.body))?;
+            let text = crate::compose_card_text(&parsed.title, &body, &parsed.reverse);
+            let (title, restatement) = crate::card_title_meta(&text)?;
+            conn.execute(
+                "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3 WHERE row_id=?4",
+                rusqlite::params![text, title, restatement, source.row_id],
+            )?;
+            changes.resync(conn, &address)?;
+        }
+    }
+    if let Some(preview) = confirm(&plan.confirmation, &lines, &effects)? {
+        return Ok(preview);
+    }
+    crate::connection::require_gloss_decisions(&missing_gloss)?;
     changes.finish(conn)?;
     Ok(json!({"applied": true, "changed": true, "card_id": card_id,
         "deleted": 1, "removed": removed, "removed_coordinates": removed,
@@ -784,6 +941,7 @@ pub(crate) fn delete_identity_tx(
 }
 
 /// Move a Regular Card inside its Workspace: with its successors, or alone.
+#[cfg(test)]
 pub(crate) fn move_card(
     root: &Path,
     access: Access,
@@ -792,35 +950,44 @@ pub(crate) fn move_card(
     alone: bool,
     confirm: Option<&str>,
 ) -> Result<Outcome> {
-    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "move_card")?;
-    let mut conn = crate::open_db(root)?;
-    let card = crate::load_card(&conn, at)?;
-    access.ensure_writable(card.workspace)?;
-    let plan = crate::place::move_plan(&conn, at, target, alone)?;
-    access.ensure_link_rewrites_allowed(&conn, &plan.mapping)?;
-    crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Mapping(&plan.mapping))?;
-    if confirm != Some("move") {
-        return Ok(Outcome::Confirm {
-            plan_hash: None,
-            confirm: "move".to_string(),
-            lines: crate::move_verification_lines(&plan),
-        });
-    }
-    crate::apply_move_plan(&mut conn, &plan)?;
-    let address = plan
-        .mapping
-        .get(at)
-        .cloned()
-        .unwrap_or_else(|| at.to_string());
-    Ok(Outcome::Done(
-        json!({ "address": address, "moved": plan.mapping }),
-    ))
+    move_card_reviewed(root, access, at, target, alone, confirm, None)
 }
 
-/// One span, outline, reorder or relink operation as a single tool (S4 #232, S5 #233). The plan is
-/// the operation itself, run in a transaction that rolls back, so the plan a caller confirms is
-/// exactly what applies; the confirmed call runs it again and commits. `relink` renames and deletes
-/// nothing, so it applies at once.
+pub(crate) fn move_card_reviewed(
+    root: &Path,
+    access: Access,
+    at: &str,
+    target: &Target,
+    alone: bool,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+) -> Result<Outcome> {
+    move_card_scoped(root, access, at, target, alone, confirm, plan_hash, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn move_card_scoped(
+    root: &Path,
+    access: Access,
+    at: &str,
+    target: &Target,
+    alone: bool,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Outcome> {
+    let mut args = json!({ "at": at, "alone": alone });
+    match target {
+        Target::To(to) => args["to"] = json!(to),
+        Target::Before(before) => args["before"] = json!(before),
+    }
+    run_tree_write(
+        root, access, TreeWrite::Move, &args, confirm, plan_hash, scope,
+    )
+}
+
+/// Run one structural tool with the legacy word-only confirmation interface.
+#[cfg(test)]
 pub(crate) fn tree_tool(
     root: &Path,
     access: Access,
@@ -828,40 +995,184 @@ pub(crate) fn tree_tool(
     args: &Value,
     confirm: Option<&str>,
 ) -> Result<Outcome> {
-    // The service log names the operation; its label must outlive the call.
-    let label = crate::tree_ops::TOOLS
-        .iter()
-        .find(|name| **name == tool)
-        .copied()
-        .unwrap_or("tree_tool");
-    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, label)?;
-    let mut conn = crate::open_db(root)?;
-    let tx = conn.transaction()?;
-    let mut changes = crate::link_index::Changes::default();
-    let applied = crate::tree_ops::apply_tx(root, &tx, access, tool, args, &mut changes)?;
-    if let Some(word) = crate::tree_ops::confirmation(tool)
+    tree_tool_scoped(root, access, tool, args, confirm, None, None)
+}
+
+pub(crate) fn tree_tool_scoped(
+    root: &Path,
+    access: Access,
+    tool: &str,
+    args: &Value,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Outcome> {
+    run_tree_write(
+        root, access, TreeWrite::Tool(tool), args, confirm, plan_hash, scope,
+    )
+}
+
+enum TreeWrite<'a> {
+    Delete,
+    Move,
+    Insert,
+    Tool(&'a str),
+}
+
+/// The preview stages the same write as confirmation, then rolls back before publishing the plan.
+fn run_tree_write(
+    root: &Path,
+    access: Access,
+    operation: TreeWrite<'_>,
+    args: &Value,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Outcome> {
+    let tool = match operation {
+        TreeWrite::Delete => "delete_card",
+        TreeWrite::Move => "move_card",
+        TreeWrite::Insert => "insert_card",
+        TreeWrite::Tool(tool) => crate::tree_ops::TOOLS
+            .into_iter()
+            .find(|name| *name == tool)
+            .with_context(|| format!("`{tool}` is not a tree operation"))?,
+    };
+    let scoped = scope.is_some();
+    let mut open = WriteScope::default();
+    let write = Write {
+        root,
+        access,
+        tool,
+        scope: match scope {
+            Some(scope) => scope,
+            None => &mut open,
+        },
+        made_here: &BTreeSet::new(),
+    };
+    let _lock = crate::acquire_edit_lock_within(write.root, EDIT_PATIENCE, write.tool)?;
+    let mut conn = crate::open_db(write.root)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let _rewrites = if scoped {
+        write.scope.bind(&tx)?;
+        let guard = write.scope.rewrite_guard(write.tool);
+        write.scope.check(&tx, write.tool, args, write.made_here)?;
+        Some(guard)
+    } else {
+        None
+    };
+    let archive = crate::tree_lock::archive_identity(&tx)?;
+    let revision = crate::link_index::revision(&tx)?;
+    let mut changes = Changes::default();
+    let applied = crate::tree_ops::apply_tx(
+        write.root,
+        &tx,
+        write.access,
+        write.tool,
+        args,
+        &mut changes,
+    )?;
+    let hash = tree_plan_hash(&archive, revision, write.tool, args, &applied)?;
+    if plan_hash.is_some_and(|given| given != hash) {
+        bail!("stale plan: the archive or request changed since the plan was shown; ask for the plan again");
+    }
+    if applied.changed {
+        changes.finish(&tx)?;
+    }
+    if let Some(word) = applied.confirmation.as_deref()
         && confirm != Some(word)
     {
+        crate::coord::verify_deferred_fks_in_preview(&tx)?;
         tx.rollback()?;
         return Ok(Outcome::Confirm {
-            plan_hash: None,
-            confirm: word.to_string(),
+            plan_hash: Some(hash),
+            confirm: word.to_owned(),
             lines: applied.lines,
         });
     }
-    changes.finish(&tx)?;
+    let created = if scoped && applied.created.is_some() {
+        Some(crate::coord::card_id_of(&tx, &applied.address)?)
+    } else {
+        None
+    };
     tx.commit()?;
-    let mut value = json!({
-        "address": applied.address,
-        "moved": applied.mapping,
-        "deleted": applied.deleted,
-        "link_macros_rewritten": applied.rewritten,
-    });
-    if crate::tree_ops::confirmation(tool).is_none() {
+    write.scope.record(created);
+
+    let mut value = match operation {
+        TreeWrite::Delete => json!({
+            "deleted": applied.deleted.len(),
+            "moved": applied.mapping,
+            "address": applied.surviving_parent,
+        }),
+        TreeWrite::Move | TreeWrite::Insert => json!({
+            "address": applied.address,
+            "moved": applied.mapping,
+        }),
+        TreeWrite::Tool(_) => json!({
+            "address": applied.address,
+            "moved": applied.mapping,
+            "deleted": applied.deleted,
+            "link_macros_rewritten": applied.rewritten,
+        }),
+    };
+    if matches!(operation, TreeWrite::Tool(_)) && applied.confirmation.is_none() {
         value["plan"] = json!(applied.lines);
     }
-    applied.accepted.attach(&mut value);
+    if matches!(operation, TreeWrite::Tool(_) | TreeWrite::Insert) {
+        applied.accepted.attach(&mut value);
+    }
     Ok(Outcome::Done(value))
+}
+
+fn tree_plan_hash(
+    archive: &str,
+    revision: u64,
+    tool: &str,
+    args: &Value,
+    applied: &crate::tree_ops::Applied,
+) -> Result<String> {
+    let mut request = args.clone();
+    let fields = request
+        .as_object_mut()
+        .context("tool arguments must be an object")?;
+    for field in ["confirm", "plan_hash", "op_key", "expected_revision", "preview"] {
+        fields.remove(field);
+    }
+    let mut breaks = applied.breaks.clone();
+    breaks.sort();
+    // Only stable effects bind the plan. Display lines and preview allocations are transient.
+    let mut plan = json!({
+        "v": 1,
+        "archive": archive,
+        "revision": revision,
+        "tool": tool,
+        "request": normalize_line_endings(request),
+        "word": applied.confirmation,
+        "address": applied.address,
+        "parent": applied.surviving_parent,
+        "moved": applied.mapping,
+        "deleted": applied.deleted,
+        "created_at": applied.created.as_ref().map(|_| &applied.address),
+        "rewritten": applied.rewritten,
+        "breaks": breaks,
+        "delete_state": applied.delete_state_hash,
+    });
+    plan.sort_all_objects();
+    Ok(format!("{:x}", Sha256::digest(plan.to_string().as_bytes())))
+}
+
+fn normalize_line_endings(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace("\r\n", "\n")),
+        Value::Array(items) => Value::Array(items.into_iter().map(normalize_line_endings).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key, normalize_line_endings(value)))
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// Insert a new Card at the place of the Regular Card `before`, which moves
@@ -869,6 +1180,7 @@ pub(crate) fn tree_tool(
 /// `text` name today's addresses.
 ///
 /// The insert with a Term Card's exact name (S07, #149).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_card_with_term(
     root: &Path,
@@ -880,40 +1192,575 @@ pub(crate) fn insert_card_with_term(
     text: &str,
     confirm: Option<&str>,
 ) -> Result<Outcome> {
-    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "insert_card")?;
-    let mut conn = crate::open_db(root)?;
-    let card = crate::load_card(&conn, before)?;
-    access.ensure_writable(card.workspace)?;
-    crate::term::ensure_on_type(term_name, card_type)?;
-    let plan = crate::place::insert_plan(&conn, before)?;
-    access.ensure_link_rewrites_allowed(&conn, &plan.mapping)?;
-    crate::model::ensure_allowed(
-        &conn,
-        None,
+    let meta = CreateMeta {
         card_type,
-        part.as_ref().map(|part| &part.facet),
-        part.as_ref().and_then(|part| part.emphasis),
-    )?;
-    crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::Mapping(&plan.mapping))?;
-    crate::tree_lock::ensure_unlocked(&conn, crate::tree_lock::Change::CreateAt(&plan.location))?;
-    if confirm != Some("insert") {
-        return Ok(Outcome::Confirm {
-            plan_hash: None,
-            confirm: "insert".to_string(),
-            lines: crate::place::insert_verification_lines(&plan),
-        });
+        part,
+        term: term_name.map(str::to_owned),
+        ..CreateMeta::default()
+    };
+    insert_card_with_meta(root, access, before, &meta, text, confirm)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_card_with_meta(
+    root: &Path,
+    access: Access,
+    before: &str,
+    meta: &CreateMeta,
+    text: &str,
+    confirm: Option<&str>,
+) -> Result<Outcome> {
+    insert_card_reviewed(root, access, before, meta, text, confirm, None)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_card_reviewed(
+    root: &Path,
+    access: Access,
+    before: &str,
+    meta: &CreateMeta,
+    text: &str,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+) -> Result<Outcome> {
+    insert_card_reviewed_with_meta(root, access, before, meta, text, confirm, plan_hash, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_card_scoped(
+    root: &Path,
+    access: Access,
+    before: &str,
+    meta: &CreateMeta,
+    text: &str,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Outcome> {
+    insert_card_reviewed_with_meta(root, access, before, meta, text, confirm, plan_hash, scope)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_card_reviewed_with_meta(
+    root: &Path,
+    access: Access,
+    before: &str,
+    meta: &CreateMeta,
+    text: &str,
+    confirm: Option<&str>,
+    plan_hash: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Outcome> {
+    let args = json!({
+        "before": before,
+        "type": meta.card_type.id(),
+        "facet": meta.part.as_ref().map(|part| part.facet.id()),
+        "emphasis": meta.part.as_ref().and_then(|part| part.emphasis).map(Emphasis::id),
+        "level": meta.level.map(Level::id),
+        "hub_level": meta.hub_level.map(crate::hub::HubLevel::id),
+        "form": meta.form.map(crate::math::MathForm::id),
+        "term": meta.term,
+        "text": text,
+    });
+    run_tree_write(
+        root, access, TreeWrite::Insert, &args, confirm, plan_hash, scope,
+    )
+}
+
+pub(crate) fn write_card_as(
+    root: &Path,
+    conn: &Connection,
+    access: Access,
+    name: &str,
+    args: &Value,
+) -> Result<(Value, bool)> {
+    write_card_as_into(root, conn, access, name, args, None)
+}
+
+/// Use the caller's Link-index accumulator for Side placements that shift existing Cards.
+pub(crate) fn write_card_as_into(
+    root: &Path,
+    conn: &Connection,
+    access: Access,
+    name: &str,
+    args: &Value,
+    changes: Option<&mut Changes>,
+) -> Result<(Value, bool)> {
+    if name == "edit_card" {
+        if args.get("base_fingerprint").is_some()
+            || args.get("base_receipt").is_some()
+            || args.get("owned_paragraph").is_some()
+        {
+            bail!(
+                "base_fingerprint, base_receipt and owned_paragraph are only available within apply_batch; single edit_card keeps its raw base guard"
+            );
+        }
+        let at = string_arg(args, "at")?;
+        let card = crate::load_card(conn, &at)?;
+        access.ensure_writable(card.workspace)?;
+        let (level, hub_level) = parse_level_arg(args.get("level"))?;
+        let change = TypeChange {
+            card_type: optional_card_type(args)?,
+            facet: optional_facet(args)?,
+            emphasis: optional_emphasis(args)?,
+            level,
+            hub_level,
+            form: optional_form(args)?,
+            term: optional_term(args)?,
+        };
+        let parsed = crate::parse_card_text(&card.text)?;
+        let text_given = ["text", "title", "body"]
+            .iter()
+            .any(|name| args.get(name).is_some());
+        let text = match args.get("text").and_then(Value::as_str) {
+            _ if !change.is_empty() && !text_given => None,
+            Some(text) => Some(text.to_string()),
+            None => {
+                if card.is_lit && args.get("title").is_some() {
+                    bail!(
+                        "a Literature Card takes its title from BibTeX; change it with edit_literature_metadata"
+                    );
+                }
+                let title = if args.get("title").is_some() {
+                    title_arg(args)?
+                } else {
+                    parsed.title
+                };
+                let body = if args.get("body").is_some() {
+                    optional_string(args, "body")?
+                } else {
+                    parsed.body
+                };
+                Some(crate::compose_card_text(&title, &body, ""))
+            }
+        };
+        if let Some(text) = &text {
+            crate::artifact::require_present(root, text)?;
+        }
+        let (address, changed, accepted) = edit_tx(
+            conn,
+            access,
+            &at,
+            text.as_deref(),
+            change,
+            args.get("base").and_then(Value::as_str),
+        )?;
+        return Ok((accepted.value(&address), changed));
     }
-    let accepted = crate::place::apply_insert_plan(
-        &mut conn,
-        &plan,
+    if name == "create_literature" {
+        if optional_term(args)?.flatten().is_some() {
+            bail!(crate::term::NAME_NEEDS_TERM_CARD);
+        }
+        let body = optional_string(args, "body")?;
+        let bibtex = string_arg(args, "bibtex")?;
+        let metadata = crate::literature::parse_metadata(&bibtex)?;
+        let parsed = crate::parse_literature_edit_text(&body)?;
+        let composed_text = crate::compose_card_text(&metadata.title, &parsed.body, "");
+        crate::artifact::require_present(root, &composed_text)?;
+        let workspace = requested_workspace(args)?;
+        let (address, accepted) = create_literature_tx(
+            conn,
+            access,
+            workspace,
+            &bibtex,
+            &body,
+            literature_type_arg(args)?,
+        )?;
+        let mut value = json!({"address":address,"workspace":workspace.id()});
+        accepted.attach(&mut value);
+        return Ok((value, true));
+    }
+    let text = crate::compose_card_text(&title_arg(args)?, &optional_string(args, "body")?, "");
+    crate::artifact::require_present(root, &text)?;
+    let accepted;
+    let mut result = match name {
+        "create_topic" => {
+            if optional_term(args)?.flatten().is_some() {
+                bail!(crate::term::NAME_NEEDS_TERM_CARD);
+            }
+            let workspace = requested_workspace(args)?;
+            // D7: an agent Topic never repeats another agent Topic's title, in any scope.
+            if access == crate::Access::Agent {
+                crate::scope::check_topic_title(conn, &title_arg(args)?)?;
+            }
+            let (address, checked) = create_topic_tx(conn, access, workspace, &text)?;
+            accepted = checked;
+            json!({"address":address,"workspace":workspace.id()})
+        }
+        "create_successor" => {
+            let kind = successor_kind(args)?;
+            let before = optional_string(args, "before")?;
+            if !before.is_empty() && kind != Successor::Side {
+                bail!(
+                    "`before` files a Side successor in the place of that sibling; pass kind `side`"
+                );
+            }
+            let meta = create_meta_arg(args)?;
+            let at = string_arg(args, "at")?;
+            let (address, checked, moved) = if before.is_empty() {
+                let (address, checked) =
+                    create_successor_tx_with_meta(conn, access, kind, &at, &meta, &text)?;
+                (address, checked, None)
+            } else {
+                let (plan, checked) = create_side_before_tx_with_meta(
+                    conn, access, &at, &before, &meta, &text, changes,
+                )?;
+                (plan.location.clone(), checked, Some(plan))
+            };
+            accepted = checked;
+            let mut result = json!({
+                "address": address,
+                "type": meta.card_type.id(),
+                "facet": meta.part.as_ref().map(|part| part.facet.id()),
+                "emphasis": meta.part.as_ref().and_then(|part| part.emphasis).map(Emphasis::id),
+                "level": meta.level.map(Level::id).or(meta.hub_level.map(crate::hub::HubLevel::id)),
+                "form": meta.form.map(crate::math::MathForm::id),
+            });
+            if let Some(plan) = moved {
+                // After the shift, the destinations identify which moved Coordinates are Filings.
+                let inverse = plan.mapping.into_iter().map(|(old, new)| (new, old)).collect();
+                let filing: BTreeMap<_, _> = crate::filing_link_mapping(conn, &inverse)?
+                    .into_iter()
+                    .map(|(new, old)| (old, new))
+                    .collect();
+                result["moved"] = json!(filing);
+                result["rewritten_links"] = json!(plan.rewritten_links);
+            }
+            result
+        }
+        other => bail!("unsupported batch tool `{other}`"),
+    };
+    accepted.attach(&mut result);
+    Ok((result, true))
+}
+
+/// Read the final metadata and authored text of an `insert_card` request.
+pub(crate) fn insert_request(root: &Path, args: &Value) -> Result<(CreateMeta, String)> {
+    let meta = create_meta_arg(args)?;
+    let text = if args.get("title").is_none() && args.get("text").is_some() {
+        string_arg(args, "text")?
+    } else {
+        crate::compose_card_text(&title_arg(args)?, &optional_string(args, "body")?, "")
+    };
+    crate::artifact::require_present(root, &text)?;
+    Ok((meta, text))
+}
+
+fn create_meta_arg(args: &Value) -> Result<CreateMeta> {
+    let (part, card_type) = successor_part_type(args)?;
+    let (level, hub_level) = parse_level_arg(args.get("level"))?;
+    Ok(CreateMeta {
         card_type,
-        part.as_ref(),
-        term_name,
-        text,
+        part,
+        level: level.flatten(),
+        hub_level: optional_hub_level(args)?.or(hub_level.flatten()),
+        form: optional_form(args)?.flatten(),
+        term: term_for_type(args, card_type)?,
+    })
+}
+
+fn optional_hub_level(args: &Value) -> Result<Option<crate::hub::HubLevel>> {
+    let value = optional_string(args, "hub_level")?;
+    if value.is_empty() {
+        return Ok(None);
+    }
+    crate::hub::HubLevel::parse(&value).map(Some)
+}
+
+pub(crate) fn successor_kind(args: &Value) -> Result<Successor> {
+    match optional_string(args, "kind")?.as_str() {
+        "" | "direct" => Ok(Successor::Direct),
+        "side" => Ok(Successor::Side),
+        other => bail!("unknown successor kind `{other}`; expected direct or side"),
+    }
+}
+
+pub(crate) fn successor_part_type(args: &Value) -> Result<(Option<crate::model::Part>, CardType)> {
+    let part = crate::model::Part::from_args(
+        optional_facet(args)?.flatten(),
+        optional_emphasis(args)?.flatten(),
     )?;
-    let mut value = json!({ "address": plan.location, "moved": plan.mapping });
-    accepted.attach(&mut value);
-    Ok(Outcome::Done(value))
+    let card_type = match (optional_card_type(args)?, &part) {
+        (Some(t), Some(_)) if t != CardType::Model => {
+            bail!("only Model Cards can have a Model facet")
+        }
+        (_, Some(_)) => CardType::Model,
+        (t, None) => t.unwrap_or_default(),
+    };
+    Ok((part, card_type))
+}
+
+/// Canonical explicit creation defaults use the ordinary MCP argument parsers.
+/// Edit omissions remain omissions: an omitted field leaves stored content alone.
+pub(crate) fn canonical_write_args(name: &str, args: &Value) -> Result<Value> {
+    let mut canonical = args.clone();
+    canonical
+        .as_object()
+        .context("item arguments must be an object")?;
+    match name {
+        "create_topic" | "create_literature" => {
+            if optional_term(args)?.flatten().is_some() {
+                bail!(crate::term::NAME_NEEDS_TERM_CARD);
+            }
+            literature_type_arg(args)?;
+            canonical["workspace"] = json!(requested_workspace(args)?.id());
+            canonical["body"] = json!(optional_string(args, "body")?);
+            if name == "create_topic" {
+                canonical["title"] = json!(title_arg(args)?);
+            }
+        }
+        "create_successor" => {
+            let (part, card_type) = successor_part_type(args)?;
+            canonical["kind"] = json!(if successor_kind(args)? == Successor::Side {
+                "side"
+            } else {
+                "direct"
+            });
+            canonical["type"] = json!(card_type.id());
+            canonical["facet"] = json!(part.as_ref().map(|p| p.facet.id()));
+            canonical["emphasis"] = json!(part.and_then(|p| p.emphasis).map(Emphasis::id));
+            // The exact Term name is part of the request identity: two creates that differ only in
+            // the name are different requests, never a replay of one another (S07, #149).
+            canonical["term"] = json!(term_for_type(args, card_type)?);
+            canonical_create_levels(args, &mut canonical, true)?;
+            canonical["title"] = json!(title_arg(args)?);
+            canonical["body"] = json!(optional_string(args, "body")?);
+            // A named Side sibling is part of the request identity; an omitted one stays absent, so
+            // a receipt written before `before` existed keeps its exact hash (S33, #182).
+            if canonical.get("before").is_some() {
+                canonical["before"] = json!(optional_string(args, "before")?);
+            }
+        }
+        "edit_card" => {
+            if let Some(value) = args.get("base_fingerprint").and_then(Value::as_str) {
+                canonical["base_fingerprint"] = json!(value.to_ascii_lowercase());
+            }
+            // A present term field is canonicalized; an absent one stays absent, because omission on
+            // an edit preserves the stored name.
+            if canonical.get("term").is_some() {
+                canonical["term"] = json!(optional_term(args)?.flatten());
+            }
+            if let Some(spec) = canonical
+                .get_mut("owned_paragraph")
+                .and_then(Value::as_object_mut)
+            {
+                spec.entry("replaces_receipt").or_insert(Value::Null);
+                if spec.get("adopt_legacy").is_none_or(Value::is_null) {
+                    spec.insert("adopt_legacy".into(), json!(false));
+                }
+            }
+        }
+        // Tree operations (S3, #231): the request identity names every field the operation reads.
+        "move_card" => {
+            canonical["at"] = json!(string_arg(args, "at")?);
+            if args.get("to").is_some_and(|to| !to.is_null()) {
+                bail!(
+                    "a batch names a destination by a Card: pass `after`, `side_of` or `before` instead of `to`"
+                );
+            }
+            let named: Vec<_> = ["after", "side_of", "before"]
+                .into_iter()
+                .filter(|name| args.get(*name).is_some_and(|v| !v.is_null()))
+                .collect();
+            if named.len() != 1 {
+                bail!("move_card in a batch takes exactly one of `after`, `side_of` or `before`");
+            }
+            canonical[named[0]] = json!(string_arg(args, named[0])?);
+            canonical["alone"] = json!(optional_bool(args, "alone")?);
+        }
+        "insert_card" => {
+            canonical["before"] = json!(string_arg(args, "before")?);
+            let (part, card_type) = successor_part_type(args)?;
+            canonical["type"] = json!(card_type.id());
+            canonical["facet"] = json!(part.as_ref().map(|p| p.facet.id()));
+            canonical["emphasis"] = json!(part.and_then(|p| p.emphasis).map(Emphasis::id));
+            canonical["term"] = json!(term_for_type(args, card_type)?);
+            canonical_create_levels(args, &mut canonical, false)?;
+            canonical["title"] = json!(title_arg(args)?);
+            canonical["body"] = json!(optional_string(args, "body")?);
+        }
+        "delete_card" => {
+            if args.get("at").is_none_or(Value::is_null)
+                && args.get("card_id").is_some_and(Value::is_string)
+            {
+                bail!("delete_card in apply_batch takes `at`; call delete_card directly to use `card_id`");
+            }
+            canonical["at"] = json!(string_arg(args, "at")?);
+            let into = optional_string(args, "into")?;
+            canonical["into"] = json!((!into.is_empty()).then_some(into));
+        }
+        // Span, outline, reorder and relink items (S4 #232, S5 #233): an omitted `through` is the
+        // span of one Card, so it is written out; lists keep their order.
+        "move_span" | "delete_span" => {
+            let from = string_arg(args, "from")?;
+            let through = optional_string(args, "through")?;
+            canonical["through"] = json!(if through.is_empty() { from.clone() } else { through });
+            canonical["from"] = json!(from);
+            if name == "move_span" {
+                let named: Vec<_> = ["after", "side_of", "before"]
+                    .into_iter()
+                    .filter(|key| args.get(*key).is_some_and(|v| !v.is_null()))
+                    .collect();
+                if named.len() != 1 {
+                    bail!("move_span takes exactly one of `after`, `side_of` or `before`");
+                }
+                canonical[named[0]] = json!(string_arg(args, named[0])?);
+            } else {
+                let into = optional_string(args, "into")?;
+                canonical["into"] = json!((!into.is_empty()).then_some(into));
+            }
+        }
+        "indent" | "outdent" => {
+            let at = string_arg(args, "at")?;
+            let through = optional_string(args, "through")?;
+            canonical["through"] = json!(if through.is_empty() { at.clone() } else { through });
+            canonical["at"] = json!(at);
+        }
+        "reorder" => {
+            canonical["parent"] = json!(string_arg(args, "parent")?);
+            if args.get("side").is_some() == args.get("direct").is_some() {
+                bail!("reorder takes exactly one of `side` or `direct`");
+            }
+        }
+        "relink" => {
+            canonical["from"] = json!(string_arg(args, "from")?);
+            canonical["to"] = json!(string_arg(args, "to")?);
+            if args.get("sources").is_none() {
+                canonical["sources"] = Value::Null;
+            }
+        }
+        other => bail!("unsupported batch tool `{other}`"),
+    }
+    if crate::tree_ops::is_structural(name) {
+        canonical.as_object_mut().expect("an object").remove("confirm");
+    }
+    Ok(canonical)
+}
+
+fn canonical_create_levels(args: &Value, canonical: &mut Value, defaults: bool) -> Result<()> {
+    // Preserve the hashes of older inserts that omitted these fields.
+    if defaults || args.get("level").is_some() {
+        let (level, hub_level) = parse_level_arg(args.get("level"))?;
+        canonical["level"] = json!(level.flatten().map(Level::id)
+            .or(hub_level.flatten().map(crate::hub::HubLevel::id)));
+    }
+    if args.get("hub_level").is_some() {
+        canonical["hub_level"] = json!(optional_hub_level(args)?.map(crate::hub::HubLevel::id));
+    }
+    if defaults || args.get("form").is_some() {
+        canonical["form"] = json!(optional_form(args)?.flatten().map(crate::math::MathForm::id));
+    }
+    Ok(())
+}
+
+pub(crate) fn optional_bool(args: &Value, name: &str) -> Result<bool> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => bail!("argument `{name}` must be a boolean"),
+    }
+}
+
+pub(crate) fn string_arg(args: &Value, name: &str) -> Result<String> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .with_context(|| format!("missing string argument `{name}`"))
+}
+
+pub(crate) fn literature_type_arg(args: &Value) -> Result<Option<LiteratureType>> {
+    match args.get("literature_type") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => LiteratureType::parse(value).map(Some),
+        Some(_) => bail!("argument `literature_type` must be a string"),
+    }
+}
+
+pub(crate) fn optional_string(args: &Value, name: &str) -> Result<String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => bail!("argument `{name}` must be a string"),
+    }
+}
+
+pub(crate) fn title_arg(args: &Value) -> Result<String> {
+    let title = string_arg(args, "title")?;
+    let title = title.trim();
+    if title.is_empty() || title.contains(['\n', '\r']) {
+        bail!("title must be non-empty single-line text");
+    }
+    Ok(title.to_string())
+}
+
+pub(crate) fn optional_workspace(args: &Value) -> Result<Option<Workspace>> {
+    match args.get("workspace") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value == "all" => Ok(None),
+        Some(Value::String(value)) => Workspace::parse(value).map(Some),
+        Some(_) => bail!("argument `workspace` must be a string"),
+    }
+}
+
+/// New trees go to the agent Workspace; naming another one is refused.
+/// The Workspace a create names, without deciding Access: the batch path serves the owner too, and
+/// its writers check Access themselves (S6 #234).
+pub(crate) fn requested_workspace(args: &Value) -> Result<Workspace> {
+    Ok(optional_workspace(args)?.unwrap_or(Workspace::Agent))
+}
+
+pub(crate) fn optional_card_type(args: &Value) -> Result<Option<CardType>> {
+    match args.get("type") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => CardType::parse(value).map(Some),
+        Some(_) => bail!("argument `type` must be a string"),
+    }
+}
+
+/// The Term name field: absent preserves, null or a trimmed-empty string clears, a string sets.
+pub(crate) fn optional_term(args: &Value) -> Result<Option<Option<String>>> {
+    crate::term::parse_field(args.get("term"))
+}
+
+/// A Term name is only valid on a Term Card; a create request that names one on another type is an
+/// invalid field, not a silent typo (S07, #149).
+pub(crate) fn term_for_type(args: &Value, card_type: CardType) -> Result<Option<String>> {
+    let term = optional_term(args)?.flatten();
+    crate::term::ensure_on_type(term.as_deref(), card_type)?;
+    Ok(term)
+}
+
+/// `None` when absent; `Some(None)` for null, an empty string, or `none`,
+/// which clears a Math form.
+pub(crate) fn optional_form(args: &Value) -> Result<Option<Option<crate::math::MathForm>>> {
+    match args.get("form") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(value)) => crate::math::parse_optional_form(value).map(Some),
+        Some(_) => bail!("argument `form` must be a string"),
+    }
+}
+
+/// `None` when absent; `Some(None)` for an empty string or `none`, which
+/// clears a facet.
+pub(crate) fn optional_facet(args: &Value) -> Result<Option<Option<Facet>>> {
+    match args.get("facet") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(value)) => crate::model::parse_optional(value).map(Some),
+        Some(_) => bail!("argument `facet` must be a string"),
+    }
+}
+
+/// `None` when absent; `Some(None)` for an empty string, `none`, or
+/// `regular`, which clears an emphasis.
+pub(crate) fn optional_emphasis(args: &Value) -> Result<Option<Option<Emphasis>>> {
+    match args.get("emphasis") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(value)) => crate::model::parse_optional_emphasis(value).map(Some),
+        Some(_) => bail!("argument `emphasis` must be a string"),
+    }
 }
 
 fn unchanged_card(conn: &Connection, at: &str, base: Option<&str>) -> Result<Card> {
@@ -959,9 +1806,10 @@ pub(crate) struct Snapshot {
     /// address, made on the first ask (S13, #156; design 15.2). A quiet Term link in the reader
     /// offers this row's meaning, so the answer comes from the same read as the Cards.
     term_meanings: OnceLock<BTreeMap<String, String>>,
-    /// Every Card's serialized summary with each tree's members and fingerprint, made on the first
-    /// ask (#243): the GUI's graph and tree answers and its per-tree fingerprints all read it, so a
-    /// Snapshot kept across requests builds each summary once.
+    /// Model part membership, indexed on the first lookup and ordered with the home model first.
+    model_heads: OnceLock<BTreeMap<String, Vec<String>>>,
+    /// Every Card's serialized summary with each tree's members and fingerprint, built lazily for
+    /// the graph and overview (#243). Tree answers reuse it when available.
     summaries: OnceLock<Summaries>,
     /// The declared Literature types of the same read, by Card row.
     literature_types: BTreeMap<i64, LiteratureType>,
@@ -1018,8 +1866,7 @@ pub(crate) struct Lexical {
 
 impl Snapshot {
     pub(crate) fn read(root: &Path) -> Result<Self> {
-        crate::ensure_markdown_cards(root)?;
-        let conn = crate::open_db(root)?;
+        let conn = crate::open_existing_db(root)?;
         Self::load(&conn)
     }
 
@@ -1094,11 +1941,12 @@ impl Snapshot {
         revision: u64,
         aliases: BTreeMap<String, String>,
     ) -> Result<Self> {
-        let lifecycle = crate::link_lifecycle_from_cards(&cards)?.with_aliases(aliases.clone());
         let mut parsed = BTreeMap::new();
         for card in &cards {
             parsed.insert(card.address.clone(), crate::parse_card_text(&card.text)?);
         }
+        let lifecycle =
+            crate::link_lifecycle_from_parsed(&cards, &parsed)?.with_aliases(aliases.clone());
         let by_address: BTreeMap<String, Card> = cards
             .iter()
             .map(|card| (card.address.clone(), card.clone()))
@@ -1152,6 +2000,7 @@ impl Snapshot {
             folded: OnceLock::new(),
             fingerprint: OnceLock::new(),
             term_meanings: OnceLock::new(),
+            model_heads: OnceLock::new(),
             summaries: OnceLock::new(),
             literature_types: BTreeMap::new(),
         })
@@ -1257,34 +2106,40 @@ impl Snapshot {
         let Some(parsed) = self.parsed.get(address) else {
             return Vec::new();
         };
-        let mut seen = BTreeSet::new();
-        LinkBody::parse(&parsed.body)
-            .map(|body| {
-                body.occurrences()
-                    .iter()
-                    // A promoted Card cited by its permanent handle is the Card at its address.
-                    .filter(|occurrence| seen.insert(self.canonical(occurrence.target).to_string()))
-                    .map(|occurrence| {
-                        let target = self.canonical(occurrence.target);
-                        let exists = self.by_address.contains_key(target);
-                        let mut value = json!({
-                            "address": target,
-                            "title": self.title(target),
-                            "workspace": self.workspace(target).map(Workspace::id),
-                            "broken": !exists,
-                        });
-                        // A Term use names the authored word beside its target, so an editor can
-                        // tell it from an ordinary reasoned citation of the same Term Card
-                        // (S14, #161; design 15.1).
-                        if occurrence.form == crate::link::LinkForm::Term {
-                            value["kind"] = json!("term");
-                            value["label"] = json!(occurrence.label);
-                        }
-                        value
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Ok(body) = LinkBody::parse(&parsed.body) else {
+            return Vec::new();
+        };
+        self.outbound_from_parsed(&body)
+    }
+
+    fn outbound_from_parsed(&self, body: &LinkBody<'_>) -> Vec<Value> {
+        let mut positions = BTreeMap::<&str, (usize, crate::link::LinkForm)>::new();
+        let mut rows: Vec<Value> = Vec::new();
+        for occurrence in body.occurrences() {
+            let target = self.canonical(occurrence.target);
+            let form = occurrence.form;
+            if let Some(&(position, first_form)) = positions.get(target) {
+                if form != first_form {
+                    rows[position]["ordinary_and_term"] = json!(true);
+                }
+                continue;
+            }
+            positions.insert(target, (rows.len(), form));
+            let term = form == crate::link::LinkForm::Term;
+            let mut value = json!({
+                "address": target,
+                "title": self.title(target),
+                "workspace": self.workspace(target).map(Workspace::id),
+                "broken": !self.by_address.contains_key(target),
+                "form": if term { "term" } else { "ordinary" },
+            });
+            if term {
+                value["kind"] = json!("term");
+                value["label"] = json!(occurrence.label);
+            }
+            rows.push(value);
+        }
+        rows
     }
 
     /// Every Card's serialized summary and each tree's fingerprint, built once (#243).
@@ -1328,34 +2183,59 @@ impl Snapshot {
         })
     }
 
+    /// The serialized summaries of one filing tree, in Snapshot order.
+    pub(crate) fn tree_cards_raw(&self, tree: &str) -> Option<String> {
+        if let Some(summaries) = self.summaries.get() {
+            return summaries.tree_cards(tree);
+        }
+        let parts: Vec<String> = self
+            .cards
+            .iter()
+            .filter(|card| self.filing_tree(card) == tree)
+            .map(|card| self.summary(card).to_string())
+            .collect();
+        (!parts.is_empty()).then(|| format!("[{}]", parts.join(",")))
+    }
+
     pub(crate) fn summary(&self, card: &Card) -> Value {
         let parent = crate::parent_location(&card.address);
-        let links = self
-            .outbound(&card.address)
-            .into_iter()
-            .filter(|link| link["broken"] == false)
-            .filter_map(|link| link["address"].as_str().map(str::to_string))
+        let body = &self.parsed[&card.address].body;
+        let link_body = LinkBody::parse(body).ok();
+        let outbound = link_body
+            .as_ref()
+            .map_or_else(Vec::new, |links| self.outbound_from_parsed(links));
+        let live_links = outbound.iter().filter(|link| link["broken"] == false);
+        let ordinary_and_term = live_links.clone()
+            .filter(|link| link["ordinary_and_term"] == true)
+            .filter_map(|link| link["address"].as_str())
             .collect::<Vec<_>>();
+        let links = live_links
+            .filter_map(|link| link["address"].as_str())
+            .collect::<Vec<_>>();
+        let live_targets: BTreeSet<&str> = links.iter().copied().collect();
         // What each Link says, where its words announce a relation; a plain reference is left out.
         // A Term use is no reasoning kind either (S16, #158; design 10.2): it is reported apart, so
         // a graph reader can still tell the edge and hide it by default.
         let mut kinds = serde_json::Map::new();
         let mut term_use_targets = Vec::new();
         let mut seen_term = BTreeSet::new();
-        for mut read in crate::model::read_links(&self.parsed[&card.address].body, str::to_string) {
+        let link_kinds = link_body
+            .iter()
+            .flat_map(|links| crate::model::read_link_kinds_from_parsed(body, links));
+        for (target, kind, form) in link_kinds {
             // A Link may name its target by a handle; the summary speaks in today's addresses.
-            read.target = self.canonical(&read.target).to_string();
-            if !links.contains(&read.target) {
+            let target = self.canonical(target);
+            if !live_targets.contains(target) {
                 continue;
             }
-            if read.kind.is_term() {
-                if seen_term.insert(read.target.clone()) {
-                    term_use_targets.push(read.target);
+            if form == LinkForm::Term {
+                if seen_term.insert(target) {
+                    term_use_targets.push(target);
                 }
-            } else if read.kind.names_a_relation() {
+            } else if kind.names_a_relation() {
                 kinds
-                    .entry(read.target)
-                    .or_insert_with(|| Value::String(read.kind.id().to_string()));
+                    .entry(target.to_string())
+                    .or_insert_with(|| Value::String(kind.id().to_string()));
             }
         }
         let mut value = json!({
@@ -1372,8 +2252,8 @@ impl Snapshot {
             "head": self.model_head(card),
             "edge": edge(card),
             "parent": parent,
-            "excerpt": excerpt(&self.parsed[&card.address].body),
-            "restatement": crate::entry::is_restatement_entry(&self.parsed[&card.address].body),
+            "excerpt": excerpt(body),
+            "restatement": crate::entry::is_restatement_entry(body),
             "links": links,
             "kinds": kinds,
             "term_use_targets": term_use_targets,
@@ -1381,6 +2261,9 @@ impl Snapshot {
         });
         if let Some(literature_type) = self.literature_type(card) {
             value["literature_type"] = json!(literature_type);
+        }
+        if !ordinary_and_term.is_empty() {
+            value["ordinary_and_term"] = json!(ordinary_and_term);
         }
         // Only a Term Card carries its exact name and a computed Term role and list, so every
         // other Card keeps its existing summary shape (S14, #161; design 15.1).
@@ -1465,9 +2348,7 @@ impl Snapshot {
     /// an argument.
     pub(crate) fn model_head(&self, card: &Card) -> Option<String> {
         card.facet.as_ref()?;
-        crate::model::heads(&card.address, &self.by_address, &self.reverse_inbound)
-            .into_iter()
-            .next()
+        self.model_heads_at(&card.address).first().cloned()
     }
 
     /// The structure of the model a Card belongs to: its Model Card, its
@@ -1475,18 +2356,46 @@ impl Snapshot {
     /// Links with Cards outside it. Membership, relations, and neighbours read ordinary Links
     /// only, so a Term use never joins, relates, or reaches around a model (S16, #158).
     pub(crate) fn model(&self, address: &str) -> Option<Value> {
-        crate::model::structure(address, &self.by_address, &self.parsed, &self.reverse_inbound)
+        self.model_in(address, None)
     }
 
     /// The model a Card belongs to, read as a member of `prefer` when it is one: the GUI keeps the
     /// model the reader came from when it opens a part that model shares with others.
     pub(crate) fn model_in(&self, address: &str, prefer: Option<&str>) -> Option<Value> {
-        crate::model::structure_in(address, prefer, &self.by_address, &self.parsed, &self.reverse_inbound)
+        crate::model::structure_in_with(
+            self.canonical(address),
+            prefer.map(|head| self.canonical(head)),
+            &self.by_address,
+            &self.parsed,
+            &self.reverse_inbound,
+            &|target| self.canonical(target).to_string(),
+        )
     }
 
     /// The models a Card belongs to, its home model first.
     pub(crate) fn model_heads(&self, address: &str) -> Vec<String> {
-        crate::model::heads(address, &self.by_address, &self.reverse_inbound)
+        self.model_heads_at(address).to_vec()
+    }
+
+    fn model_heads_at(&self, address: &str) -> &[String] {
+        let canon = self.canonical(address);
+        let Some(card) = self.by_address.get(canon) else {
+            return &[];
+        };
+        if card.card_type != CardType::Model || canon.starts_with('~') {
+            return &[];
+        }
+        if card.facet.is_none() {
+            return std::slice::from_ref(&card.address);
+        }
+        self.model_heads
+            .get_or_init(|| {
+                crate::model::heads_index_with(&self.by_address, &self.parsed, &|target| {
+                    self.canonical(target).to_string()
+                })
+            })
+            .get(canon)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The direct child Side successors of a Regular Card.
@@ -2065,6 +2974,216 @@ The model"
         temp
     }
 
+    #[test]
+    fn snapshot_read_leaves_a_missing_database_missing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        assert!(Snapshot::read(temp.path()).is_err());
+        assert!(!crate::db_path(temp.path()).exists());
+    }
+
+    #[test]
+    fn snapshot_read_does_not_initialize_a_bare_database() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = crate::db_path(temp.path());
+        let conn = Connection::open(&path).expect("create bare database");
+        conn.execute_batch("CREATE TABLE fixture (id INTEGER)")
+            .expect("write fixture");
+        drop(conn);
+        let original = std::fs::read(&path).expect("read fixture bytes");
+        assert!(Snapshot::read(temp.path()).is_err());
+        assert_eq!(std::fs::read(&path).expect("read database"), original);
+    }
+
+    #[test]
+    fn tree_cards_raw_leaves_whole_archive_summaries_lazy() {
+        let temp = archive();
+        let root = temp.path();
+        let owner = Access::Owner;
+        create_topic(root, owner, Workspace::Human, "# First tree\n").unwrap();
+        create_topic(root, owner, Workspace::Human, "# Second tree\n").unwrap();
+        create_successor(root, owner, Successor::Direct, "0/0", CardType::Idea, None, "# Child\n")
+            .unwrap();
+
+        let snapshot = Snapshot::read(root).unwrap();
+        let cold = snapshot.tree_cards_raw("0").unwrap();
+        assert!(snapshot.tree_cards_raw("9").is_none());
+        assert!(snapshot.summaries.get().is_none());
+
+        let cards: Vec<Value> = serde_json::from_str(&cold).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0]["address"], "0/0");
+        assert_eq!(cards[1]["address"], "0/1");
+
+        assert_eq!(snapshot.summaries().tree_cards("0").as_deref(), Some(cold.as_str()));
+        assert_eq!(snapshot.tree_cards_raw("0"), Some(cold));
+    }
+
+    #[test]
+    fn insert_previews_hash_stable_effects_and_accept_word_only_confirmation() {
+        let temp = archive();
+        let root = temp.path();
+        let owner = Access::Owner;
+        create_topic(root, owner, Workspace::Agent, "# 书\n").unwrap();
+        let (before, _) = create_successor(
+            root, owner, Successor::Direct, "0/0", CardType::Idea, None, "# 原卡\n",
+        )
+        .unwrap();
+        let meta = CreateMeta {
+            card_type: CardType::Model,
+            level: Some(Level::Formal),
+            form: Some(crate::math::MathForm::Definition),
+            ..CreateMeta::default()
+        };
+        let insert = |text: &str, confirm: Option<&str>, plan_hash: Option<&str>| {
+            insert_card_reviewed_with_meta(root, owner, &before, &meta, text, confirm, plan_hash, None)
+        };
+        let text = "# 新卡\n\n这里给出定义。\n";
+        let preview = insert(text, None, None).unwrap().into_value();
+        assert_eq!(preview["confirm"], "insert");
+        let hash = preview["plan_hash"].as_str().expect("plan hash");
+        assert_eq!(hash.len(), 64);
+        for equivalent in [text.to_string(), text.replace('\n', "\r\n")] {
+            let next = insert(&equivalent, None, None).unwrap().into_value();
+            assert_eq!(next["plan_hash"], hash);
+        }
+        assert!(text_of(root, &before).starts_with("# 原卡\n"));
+
+        let error = insert("# 改过的请求\n", Some("insert"), Some(hash))
+            .err()
+            .expect("the hash binds the request");
+        assert!(error.to_string().contains("stale plan"), "{error:#}");
+        edit(root, owner, &before, Some("# 改过的原卡\n"), TypeChange::default(), None).unwrap();
+        let error = insert(text, Some("insert"), Some(hash))
+            .err()
+            .expect("the hash binds the archive revision");
+        assert!(error.to_string().contains("stale plan"), "{error:#}");
+
+        let Outcome::Done(result) = insert(text, Some("insert"), None).unwrap() else {
+            panic!("word-only confirmation should apply the insert");
+        };
+        assert_eq!(result["address"], before);
+        assert_eq!(result["moved"][before.as_str()], "0/2");
+        let conn = crate::open_db(root).unwrap();
+        let inserted = crate::load_card(&conn, &before).unwrap();
+        assert_eq!(inserted.level, meta.level);
+        assert_eq!(inserted.form, meta.form);
+        assert!(crate::load_card(&conn, "0/2").unwrap().text.starts_with("# 改过的原卡\n"));
+    }
+
+    #[test]
+    fn edit_tx_refuses_legacy_hybrids_until_one_field_is_repaired() {
+        let temp = archive();
+        let root = temp.path();
+        let owner = Access::Owner;
+        create_topic(root, owner, Workspace::Agent, "# 书\n").unwrap();
+        for at in ["0/0", "0/1"] {
+            create_successor(root, owner, Successor::Direct, at, CardType::Model, None, "# 模型\n")
+                .unwrap();
+        }
+        let mut conn = crate::open_db(root).unwrap();
+        assert_eq!(crate::gate::current_stage(&conn).unwrap(), crate::gate::Stage::Advisory);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        tx.execute("UPDATE cards SET model_level='empirical', math_form='definition' WHERE card_type='model'", [])
+            .unwrap();
+        for text in [None, Some("# 新标题\n")] {
+            let error = edit_tx(&tx, owner, "0/1", text, TypeChange::default(), None)
+                .err()
+                .expect("a hybrid must be refused even in Advisory");
+            assert_eq!(error.to_string(), "an empirical Model Card cannot have a Math form");
+        }
+        let clear_form = TypeChange { form: Some(None), ..TypeChange::default() };
+        let formal = TypeChange { level: Some(Some(Level::Formal)), ..TypeChange::default() };
+        assert!(edit_tx(&tx, owner, "0/1", None, clear_form, None).unwrap().1);
+        assert!(edit_tx(&tx, owner, "0/2", None, formal, None).unwrap().1);
+        tx.commit().unwrap();
+
+        let empirical = crate::load_card(&conn, "0/1").unwrap();
+        assert_eq!((empirical.level, empirical.form), (Some(Level::Empirical), None));
+        let form = crate::load_card(&conn, "0/2").unwrap();
+        assert_eq!((form.level, form.form), (Some(Level::Formal), Some(crate::math::MathForm::Definition)));
+    }
+
+    #[test]
+    fn identity_delete_refuses_term_redirects_to_non_heads_with_or_without_indexes() {
+        for indexed in [true, false] {
+            let temp = archive();
+            let root = temp.path();
+            let owner = Access::Owner;
+            create_topic(root, owner, Workspace::Agent, "# 书\n").unwrap();
+            let (target, _) = create_successor(
+                root, owner, Successor::Direct, "0/0", CardType::Idea, None, "# 普通卡\n",
+            )
+            .unwrap();
+            let (list, _) = create_successor(
+                root, owner, Successor::Side, &target, CardType::Term, None, "# 术语表\n",
+            )
+            .unwrap();
+            let (head, _) = create_successor_with_term(
+                root, owner, Successor::Side, &list, CardType::Term, None, Some("词"), "# 词\n\n术语：词\n",
+            )
+            .unwrap();
+            let term_use = format!("[[词@{head}]]");
+            let (source, _) = create_successor(
+                root, owner, Successor::Direct, &target, CardType::Idea, None,
+                &format!("# 用词\n\n见{term_use}。\n"),
+            )
+            .unwrap();
+            let mut conn = crate::open_db(root).unwrap();
+            if !indexed {
+                conn.execute_batch(
+                    "DROP TABLE links; DROP TABLE chart_links;
+                     DELETE FROM metadata WHERE key IN ('links_index_version','chart_index_version');",
+                )
+                .unwrap();
+            }
+            assert_eq!(crate::link_index::ready(&conn), indexed);
+            let card_id = crate::coord::card_id_of(&conn, &head).unwrap();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let error = delete_identity_tx(
+                &tx, owner, &json!({ "card_id": card_id, "into": target }), &mut |_, _, _| Ok(None),
+            )
+            .expect_err("a Term use requires a Term head");
+            assert_eq!(error.to_string(), format!("Term link target `{target}` is not a Term head"));
+            tx.rollback().unwrap();
+            assert!(crate::term::is_head(&conn, &head).unwrap());
+            assert!(crate::load_card(&conn, &source).unwrap().text.contains(&term_use));
+        }
+    }
+
+    #[test]
+    fn identity_delete_redirects_chart_targets_through_filing_compaction() {
+        let temp = archive();
+        let root = temp.path();
+        let owner = Access::Owner;
+        create_topic(root, owner, Workspace::Agent, "# 书\n").unwrap();
+        for (parent, text) in [("0/0", "# 删除\n"), ("0/1", "# 保留\n")] {
+            create_successor(root, owner, Successor::Direct, parent, CardType::Idea, None, text)
+                .unwrap();
+        }
+        let (chart_root, _) = create_topic(root, owner, Workspace::Agent, "# 图表\n").unwrap();
+        let chart = "# 图\n\n```chart\n<div data-zt=\"0/1\">甲</div>\n<div data-zt=\"0/2\">乙</div>\n```\n";
+        let (source, _) = create_successor(
+            root, owner, Successor::Direct, &chart_root, CardType::Idea, None, chart,
+        )
+        .unwrap();
+        let mut conn = crate::open_db(root).unwrap();
+        let removed = crate::coord::card_id_of(&conn, "0/1").unwrap();
+        let survivor = crate::coord::card_id_of(&conn, "0/2").unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let value = delete_identity_tx(
+            &tx, owner, &json!({ "card_id": removed, "into": "0/2" }), &mut |_, _, _| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(value["moved"]["0/2"], "0/1");
+        tx.commit().unwrap();
+
+        assert_eq!(crate::coord::card_id_of(&conn, "0/1").unwrap(), survivor);
+        let text = crate::load_card(&conn, &source).unwrap().text;
+        assert_eq!(text.matches("data-zt=\"0/1\"").count(), 2);
+        assert!(!text.contains("data-zt=\"0/2\""));
+        assert_eq!(crate::link_index::check(&conn).unwrap()["ok"], true);
+    }
+
     fn type_of(root: &Path, at: &str) -> CardType {
         let conn = crate::open_db(root).expect("open database");
         crate::load_card(&conn, at).expect("card").card_type
@@ -2188,6 +3307,47 @@ The model"
         assert!(format!("{error:#}").contains("locked tree"), "{error:#}");
         assert_eq!(text_of(root, "0/1|a"), before, "the sibling stayed exactly where it was");
         assert!(text_of(root, "0/1|b").contains("# 乙\n"), "the later sibling stayed");
+    }
+
+    #[test]
+    fn snapshot_models_resolve_promoted_handle_imports() {
+        let temp = archive();
+        let root = temp.path();
+        let conn = crate::open_existing_db(root).unwrap();
+        for (address, kind, facet, text) in [
+            ("3/0", "idea", None, "# Lender Tree\n"),
+            ("3/1", "model", None, "# Lender\n"),
+            ("3/1|a", "model", Some("设定"), "# Imported Part\n\nBody.\n"),
+            ("4/0", "idea", None, "# Borrower Tree\n"),
+            ("4/1", "model", None, "# Borrower\n\n**引入**\n\n- 单卡 [[~7#4]]\n"),
+        ] {
+            conn.execute(
+                "INSERT INTO cards(location, is_topic, is_lit, text, workspace, card_type, model_facet)
+                 VALUES(?1, ?2, 0, ?3, 'agent', ?4, ?5)",
+                rusqlite::params![address, address.ends_with("/0"), text, kind, facet],
+            ).unwrap();
+        }
+        crate::coord::sync_raw_seeded_cards_for_test(&conn).unwrap();
+        for (handle, address, sequence) in [("~7#4", "3/1|a", 4), ("~7#5", "4/1", 5)] {
+            let card_id = crate::coord::card_id_of(&conn, address).unwrap();
+            conn.execute(
+                "INSERT INTO card_handles(handle, card_id, origin_tree_id, local_seq)
+                 VALUES(?1, ?2, '~7', ?3)",
+                rusqlite::params![handle, card_id, sequence],
+            ).unwrap();
+        }
+        crate::link_index::sync_source(&conn, "4/1").unwrap();
+
+        let snapshot = Snapshot::read(root).unwrap();
+        let borrowed = snapshot.model("~7#5").unwrap();
+        let indexed = crate::read::model(root, "4/1").unwrap();
+        assert_eq!(borrowed["imports"], indexed["imports"]);
+        assert_eq!(borrowed["imports"][0]["members"], json!(["3/1|a"]));
+        assert_eq!(borrowed["build"]["import_target"], json!([]));
+        assert_eq!(snapshot.model_heads("~7#4"), ["3/1", "4/1"]);
+        let preferred = snapshot.model_in("~7#4", Some("~7#5")).unwrap();
+        assert_eq!(preferred["head"]["address"], "4/1");
+        assert_eq!(preferred["imports"], borrowed["imports"]);
     }
 
     #[test]
@@ -2975,18 +4135,15 @@ The model"
     }
 }
 
-/// The hash a delete plan binds its confirmation to: every Card it deletes, every line it shows, and
-/// the state behind them (`coord::delete_state`: the deleted texts and every station and connection
-/// the delete removes or leaves missing).
-fn delete_plan_hash(delete_set: &BTreeSet<String>, lines: &[String]) -> String {
-    use sha2::{Digest, Sha256};
+/// Bind an identity delete to its Cards and the Coordinate state recorded before removal.
+fn delete_identity_state_hash(delete_set: &BTreeSet<String>, state: &[String]) -> String {
     let mut hasher = Sha256::new();
     for address in delete_set {
         hasher.update(address.as_bytes());
         hasher.update([0]);
     }
     hasher.update([1]);
-    for line in lines {
+    for line in state {
         hasher.update(line.as_bytes());
         hasher.update([0]);
     }

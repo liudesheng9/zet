@@ -413,27 +413,29 @@ struct Subtree {
     title: String,
 }
 
-/// One stored Term use of one head: the source Card, the label it wrote, and its occurrences.
+/// One source Card's uses of one head, with authored labels in body order.
 struct Use {
     source: String,
     source_title: String,
     target: String,
-    label: Option<String>,
+    labels: Vec<String>,
     count: u64,
 }
 
-/// The authored label of the first Term use of `target` in one body: the shared lexical scan gives
-/// the label and the address, so this reader never splits `label@address` on its own (S10-AC06).
-fn label_of(body: &str, target: &str) -> Option<String> {
+/// The shared lexical scan provides each authored Term label and its target (S10-AC06).
+fn labels_by_target(body: &str) -> BTreeMap<String, Vec<String>> {
+    let mut labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for occurrence in crate::link::LinkBody::for_rendering(body).occurrences() {
-        if occurrence.form != crate::link::LinkForm::Term || occurrence.target != target {
-            continue;
-        }
-        if let Some(label) = occurrence.label.filter(|label| !label.is_empty()) {
-            return Some(label.to_string());
+        if occurrence.form == crate::link::LinkForm::Term
+            && let Some(label) = occurrence.label.filter(|label| !label.is_empty())
+        {
+            labels
+                .entry(occurrence.target.to_string())
+                .or_default()
+                .push(label.to_string());
         }
     }
-    None
+    labels
 }
 
 /// The computed structure of one Term list (S08, #150; design 9.2-9.3): the rows of its table,
@@ -632,16 +634,17 @@ pub(crate) fn structure(conn: &Connection, at: &str) -> Result<Value> {
 
     // The parts each head continues, and the Term uses of each head.
     let mut head_values = Vec::new();
-    let mut head_uses: Vec<(String, Vec<Use>)> = Vec::new();
+    let mut head_uses: Vec<Vec<Use>> = Vec::new();
+    let mut source_labels = BTreeMap::new();
     for (address, name) in &heads {
         let parts_of = parts
             .iter()
             .filter(|(_, _, head)| head == address)
             .map(|(part, _, _)| part.clone())
             .collect::<Vec<_>>();
-        let uses = uses_of(conn, address)?;
+        let uses = uses_of(conn, address, &mut source_labels)?;
         let total = uses.iter().map(|use_row| use_row.count).sum::<u64>();
-        head_uses.push((address.clone(), uses));
+        head_uses.push(uses);
         head_values.push(json!({
             "address": address,
             "term": name,
@@ -680,19 +683,17 @@ pub(crate) fn structure(conn: &Connection, at: &str) -> Result<Value> {
     let tree = crate::tree_id(&list.address);
     let mut use_values = Vec::new();
     let mut use_total = 0u64;
-    for ((head, name), (_, uses)) in heads.iter().zip(&head_uses) {
+    for ((head, name), uses) in heads.iter().zip(&head_uses) {
         for use_row in uses {
             use_total += use_row.count;
             use_values.push(json!({
                 "source": use_row.source,
                 "source_title": use_row.source_title,
                 "target": use_row.target,
-                "label": use_row.label,
+                "label": use_row.labels.first(),
                 "count": use_row.count,
             }));
-            if let Some(label) = use_row.label.as_deref()
-                && label != name
-            {
+            for label in use_row.labels.iter().filter(|label| *label != name) {
                 faults.push((
                     5,
                     format!("{} {head}", use_row.source),
@@ -710,46 +711,52 @@ pub(crate) fn structure(conn: &Connection, at: &str) -> Result<Value> {
     }
     // The Term-link faults of this list's own tree: a Term use whose target is missing or is not a
     // head. A foreign book's bad target is that book's debt, not this list's.
-    let mut statement =
-        conn.prepare("SELECT source, target FROM links WHERE kind = 'term' ORDER BY source, ord")?;
+    let mut statement = conn.prepare(
+        "SELECT source, target, COUNT(*) FROM links WHERE kind = 'term'
+         GROUP BY source, target ORDER BY source, MIN(ord)",
+    )?;
     let occurrences = statement
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
-    let mut bodies: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for (source, target) in occurrences {
+    for (source, target, count) in occurrences {
         if !crate::is_tree_member(&source, tree) {
             continue;
         }
         if head_of(conn, &target)?.is_some() {
             continue;
         }
-        if !bodies.contains_key(&source) {
+        if !source_labels.contains_key(&source) {
             let card = crate::load_card(conn, &source)?;
-            let parsed = crate::parse_card_text(&card.text)?;
-            bodies.insert(source.clone(), (parsed.title, parsed.body));
+            source_labels.insert(source.clone(), SourceLabels::parse(&card.text)?);
         }
-        let (title, body) = &bodies[&source];
-        let label = label_of(body, &target);
+        let labels = &source_labels[&source];
+        let target_labels = labels.by_target.get(&target).map_or(&[][..], Vec::as_slice);
         let reason = if stored(conn, &target)?.is_none() {
             "missing"
         } else {
             "not_head"
         };
-        faults.push((
-            6,
-            format!("{source} {target}"),
-            json!({
-                "fault": "term_link_target",
-                "source": source,
-                "source_title": title,
-                "target": target,
-                "label": label,
-                "reason": reason,
-            }),
-        ));
+        for occurrence in 0..count {
+            faults.push((
+                6,
+                format!("{source} {target}"),
+                json!({
+                    "fault": "term_link_target",
+                    "source": source,
+                    "source_title": labels.title,
+                    "target": target,
+                    "label": target_labels.get(occurrence),
+                    "reason": reason,
+                }),
+            ));
+        }
     }
 
     let duplicates = zt_check::text::term_row_duplicates(&parsed.body)
@@ -855,8 +862,27 @@ fn table_shape_faults(body: &str, faults: &mut Vec<(u8, String, Value)>) {
 }
 
 
+struct SourceLabels {
+    title: String,
+    by_target: BTreeMap<String, Vec<String>>,
+}
+
+impl SourceLabels {
+    fn parse(text: &str) -> Result<Self> {
+        let parsed = crate::parse_card_text(text)?;
+        Ok(Self {
+            title: parsed.title,
+            by_target: labels_by_target(&parsed.body),
+        })
+    }
+}
+
 /// The stored Term uses of one head, one row per source Card with its occurrence count.
-fn uses_of(conn: &Connection, target: &str) -> Result<Vec<Use>> {
+fn uses_of(
+    conn: &Connection,
+    target: &str,
+    source_labels: &mut BTreeMap<String, SourceLabels>,
+) -> Result<Vec<Use>> {
     let mut statement = conn.prepare_cached(
         "SELECT l.source, c.text, COUNT(*) FROM links l
          JOIN cards c ON c.location = l.source OR c.citation_key = l.source
@@ -874,12 +900,17 @@ fn uses_of(conn: &Connection, target: &str) -> Result<Vec<Use>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut uses = Vec::new();
     for (source, text, count) in rows {
-        let parsed = crate::parse_card_text(&text)?;
+        let labels = match source_labels.entry(source.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(SourceLabels::parse(&text)?)
+            }
+        };
         uses.push(Use {
             source,
-            source_title: parsed.title,
+            source_title: labels.title.clone(),
             target: target.to_string(),
-            label: label_of(&parsed.body, target),
+            labels: labels.by_target.get(target).cloned().unwrap_or_default(),
             count: count as u64,
         });
     }
@@ -891,6 +922,49 @@ fn uses_of(conn: &Connection, target: &str) -> Result<Vec<Use>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn structure_checks_every_authored_label_and_displays_the_first() -> Result<()> {
+        use crate::ops::{self, Successor};
+        use crate::{Access, Workspace};
+
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        crate::initialize_database(root)?;
+        let owner = Access::Owner;
+        let (topic, _) = ops::create_topic(root, owner, Workspace::Agent, "# 概念\n")?;
+        let (list, _) = ops::create_successor(
+            root, owner, Successor::Direct, &topic, CardType::Term, None, "# 术语表\n",
+        )?;
+        let (head, _) = ops::create_successor_with_term(
+            root, owner, Successor::Side, &list, CardType::Term, None, Some("均衡"), "# 均衡\n",
+        )?;
+        let (source, _) = ops::create_successor(
+            root,
+            owner,
+            Successor::Direct,
+            &list,
+            CardType::Idea,
+            None,
+            &format!("# 使用者\n\n[[均衡@{head}]]、[[平衡@{head}]]、[[稳定@{head}]]。\n"),
+        )?;
+
+        let conn = crate::open_db(root)?;
+        let value = structure(&conn, &list)?;
+        assert_eq!(
+            value["uses"],
+            json!([{"source": source, "source_title": "使用者", "target": head, "label": "均衡", "count": 3}]),
+        );
+        let wrong = value["faults"]
+            .as_array()
+            .expect("faults")
+            .iter()
+            .filter(|fault| fault["fault"] == "term_label_mismatch")
+            .map(|fault| fault["label"].as_str().expect("label"))
+            .collect::<Vec<_>>();
+        assert_eq!(wrong, ["平衡", "稳定"]);
+        Ok(())
+    }
 
     #[test]
     fn a_name_is_trimmed_and_an_empty_one_means_no_name() {

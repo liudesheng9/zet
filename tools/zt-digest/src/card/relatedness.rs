@@ -160,39 +160,40 @@ impl Relatedness {
         (model, total)
     }
 
-    /// Every other id that shares a term with `id`, most similar first.
-    fn rank(&self, id: &str) -> Vec<String> {
-        let Some(vector) = self.vectors.get(id) else { return Vec::new() };
-        self.score(vector, usize::MAX, |other| other == id)
-    }
-
-    /// One weighted vector scored against every other document, most similar first.
-    fn score(&self, vector: &[(String, f64)], top: usize, exclude: impl Fn(&str) -> bool) -> Vec<String> {
-        self.score_scored(vector, top, exclude).into_iter().map(|(k, _)| k).collect()
-    }
-
     /// One weighted vector scored against every other document, with each score.
     fn score_scored(&self, vector: &[(String, f64)], top: usize, exclude: impl Fn(&str) -> bool) -> Vec<(String, f64)> {
-        let mut scores: Vec<(String, f64)> = Vec::new();
-        let mut at: HashMap<String, usize> = HashMap::new();
+        let mut scores: Vec<(&str, f64, usize)> = Vec::new();
+        let mut at: HashMap<&str, Option<usize>> = HashMap::new();
         for (term, weight) in vector {
             for other in self.postings.get(term).into_iter().flatten() {
                 let add = weight * self.lookup.get(other).and_then(|lookup| lookup.get(term)).copied().unwrap_or(0.0);
-                if add == 0.0 || exclude(other) {
+                if add == 0.0 {
                     continue;
                 }
-                match at.get(other) {
-                    Some(&i) => scores[i].1 += add,
-                    None => {
-                        at.insert(other.clone(), scores.len());
-                        scores.push((other.clone(), add));
+                let position = at.entry(other.as_str()).or_insert_with(|| {
+                    if exclude(other) {
+                        return None;
                     }
+                    let order = scores.len();
+                    scores.push((other.as_str(), 0.0, order));
+                    Some(order)
+                });
+                if let Some(i) = *position {
+                    scores[i].1 += add;
                 }
             }
         }
-        // OrderByDescending: stable.
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scores.into_iter().take(top).collect()
+        // Carry the original stable sort's encounter order through partial selection.
+        let compare = |a: &(&str, f64, usize), b: &(&str, f64, usize)| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.2.cmp(&b.2))
+        };
+        if top < scores.len() {
+            scores.select_nth_unstable_by(top, compare);
+            scores.truncate(top);
+        }
+        scores.sort_unstable_by(compare);
+        scores.into_iter().map(|(id, score, _)| (id.to_owned(), score)).collect()
     }
 
     /// The documents most similar to one text that is not itself a document: the same weighted
@@ -227,17 +228,10 @@ impl Relatedness {
 
     /// `Find-Related`: the `top` ids most similar to `id`, without those `exclude` refuses.
     pub fn find(&self, id: &str, top: usize, exclude: impl Fn(&str) -> bool) -> Vec<String> {
-        let mut found = Vec::new();
-        for other in self.rank(id) {
-            if exclude(&other) {
-                continue;
-            }
-            found.push(other);
-            if found.len() >= top {
-                break;
-            }
-        }
-        found
+        let Some(vector) = self.vectors.get(id) else { return Vec::new() };
+        // The original take loop returned the first eligible match even for a zero limit.
+        self.score_scored(vector, top.max(1), |other| other == id || exclude(other))
+            .into_iter().map(|(other, _)| other).collect()
     }
 
     /// The documents that share at least one term with `text`, most shared terms first. A corpus

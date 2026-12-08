@@ -5,12 +5,16 @@
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+
+use crate::link::{LinkBody, LinkForm};
+use crate::model::RelationKind;
 
 type Row = (String, i64, String, Option<String>);
 const INDEX_VERSION: &str = "1";
-const CHART_INDEX_VERSION: &str = "1";
+// The derived chart index must drop targets in comments and literal code on upgrade.
+const CHART_INDEX_VERSION: &str = "2";
 
 pub(crate) fn ready(conn: &Connection) -> bool {
     matches!(conn.query_row("SELECT value FROM metadata WHERE key='links_index_version'", [], |r| r.get::<_, String>(0)), Ok(v) if v == INDEX_VERSION)
@@ -18,8 +22,8 @@ pub(crate) fn ready(conn: &Connection) -> bool {
 
 /// The chart index (`chart_links`) sits beside the Link index: one row per (source, Card address a
 /// chart in the source names). A chart's click target is no Link (no Reverse link, no relation, no
-/// broken-Link count), so it keeps its own table; a rename re-keys it and rewrites the charts it
-/// names, so a figure never points at the Card that took a moved Card's address (2026-11-13).
+/// broken-Link count), so it keeps its own table. A rename rewrites chart targets and rebuilds
+/// the affected chart rows from Card bodies.
 pub(crate) fn charts_ready(conn: &Connection) -> bool {
     ready(conn)
         && matches!(conn.query_row("SELECT value FROM metadata WHERE key='chart_index_version'", [], |r| r.get::<_, String>(0)), Ok(v) if v == CHART_INDEX_VERSION)
@@ -44,6 +48,14 @@ fn write_chart_rows(conn: &Connection, at: &str, targets: &BTreeSet<String>) -> 
     let mut insert = conn.prepare_cached("INSERT INTO chart_links(source,target) VALUES(?1,?2)")?;
     for target in targets {
         insert.execute(params![at, target])?;
+    }
+    Ok(())
+}
+
+fn sync_chart_source(conn: &Connection, card: &crate::Card) -> Result<()> {
+    let targets = chart_rows(card)?;
+    if chart_source_rows(conn, &card.address)? != targets {
+        write_chart_rows(conn, &card.address, &targets)?;
     }
     Ok(())
 }
@@ -95,41 +107,39 @@ pub(crate) fn bump_revision(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn indexed_kind(kind: RelationKind, form: LinkForm) -> Option<&'static str> {
+    // A Term use is its own kind, so readers can build the Term-uses section from these rows.
+    match form {
+        LinkForm::Term => Some("term"),
+        LinkForm::Ordinary => kind.names_a_relation().then(|| kind.id()),
+    }
+}
+
 fn rows(card: &crate::Card) -> Result<Vec<Row>> {
     let parsed =
         crate::parse_card_text(&card.text).with_context(|| format!("Card `{}`", card.address))?;
-    let body = crate::link::LinkBody::parse(&parsed.body)
-        .with_context(|| format!("Card `{}`", card.address))?;
-    let reads = crate::model::read_links(&parsed.body, str::to_string);
-    debug_assert_eq!(
-        body.occurrences().len(),
-        reads.len(),
-        "one LinkRead per occurrence"
-    );
-    Ok(body
-        .occurrences()
-        .iter()
-        .zip(reads)
+    if !parsed.body.contains("[[") && !parsed.body.contains("]]") {
+        return Ok(Vec::new());
+    }
+    let links = LinkBody::parse(&parsed.body).with_context(|| format!("Card `{}`", card.address))?;
+    Ok(crate::model::read_link_kinds_from_parsed(&parsed.body, &links)
         .enumerate()
-        .map(|(ord, (occurrence, read))| {
-            // A Term use is its own kind, so a reader can tell it from a reasoning Link (design
-            // 10.3, S11 builds its Term-uses section on this row).
-            let kind = match occurrence.form {
-                crate::link::LinkForm::Term => Some("term".to_string()),
-                crate::link::LinkForm::Ordinary => {
-                    read.kind.names_a_relation().then(|| read.kind.id().to_string())
-                }
-            };
-            (card.address.clone(), ord as i64, occurrence.target.to_string(), kind)
+        .map(|(ord, (target, kind, form))| {
+            (
+                card.address.clone(),
+                ord as i64,
+                target.to_string(),
+                indexed_kind(kind, form).map(str::to_string),
+            )
         })
         .collect())
 }
 
-pub(crate) fn ensure(root: &Path, conn: &mut Connection) -> Result<()> {
+/// Install the indexes on the connection owned by archive startup, under its edit lock.
+pub(crate) fn ensure_on_conn(root: &Path, conn: &mut Connection) -> Result<()> {
     if charts_ready(conn) {
         return Ok(());
     }
-    let _lock = crate::acquire_edit_lock_within(root, std::time::Duration::from_secs(20), "reindex")?;
     if ready(conn) {
         return ensure_charts(conn);
     }
@@ -233,17 +243,17 @@ pub(crate) fn sync_source(conn: &Connection, at: &str) -> Result<()> {
     sync_sources(conn, &BTreeSet::from([at.to_string()]))
 }
 
-/// Re-key one index table's rows through `mapping`, as sources and as targets. Two steps through a
+/// Re-key Link rows through `mapping`, as sources and as targets. Two steps through a
 /// marked value, so a chain (`3/2 -> 3/3`, `3/3 -> 3/4`) never maps a row twice and never meets the
 /// key of a row still waiting to move.
-fn rekey(conn: &Connection, table: &str, mapping: &BTreeMap<String, String>) -> Result<()> {
+fn rekey(conn: &Connection, mapping: &BTreeMap<String, String>) -> Result<()> {
     for (old, new) in mapping {
         conn.execute(
-            &format!("UPDATE {table} SET source=char(1)||?2 WHERE source=?1"),
+            "UPDATE links SET source=char(1)||?2 WHERE source=?1",
             params![old, new],
         )?;
         conn.execute(
-            &format!("UPDATE {table} SET target=char(1)||?2 WHERE target=?1"),
+            "UPDATE links SET target=char(1)||?2 WHERE target=?1",
             params![old, new],
         )?;
     }
@@ -251,11 +261,11 @@ fn rekey(conn: &Connection, table: &str, mapping: &BTreeMap<String, String>) -> 
     // archive's size on every rename.
     for new in mapping.values() {
         conn.execute(
-            &format!("UPDATE {table} SET source=?1 WHERE source=char(1)||?1"),
+            "UPDATE links SET source=?1 WHERE source=char(1)||?1",
             params![new],
         )?;
         conn.execute(
-            &format!("UPDATE {table} SET target=?1 WHERE target=char(1)||?1"),
+            "UPDATE links SET target=?1 WHERE target=char(1)||?1",
             params![new],
         )?;
     }
@@ -280,12 +290,14 @@ pub(crate) fn sync_sources(conn: &Connection, sources: &BTreeSet<String>) -> Res
 /// touches and their Link neighbours, not the archive (S1, #229). Addresses are current: each
 /// rename maps the ones gathered before it. On an archive without the index, `finish` falls back to
 /// the full regeneration.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Changes {
     /// Cards whose generated Reverse link or Term use sections may change.
     affected: BTreeSet<String>,
     /// Sources whose index rows were re-read, re-keyed or dropped.
     sources: BTreeSet<String>,
+    /// Sources whose chart rows still need to be checked against their stored bodies.
+    rewritten_chart_sources: BTreeSet<String>,
 }
 
 impl Changes {
@@ -311,18 +323,17 @@ impl Changes {
             }
         }
         if charts_ready(conn) {
-            let new = chart_rows(&card)?;
-            if chart_source_rows(conn, at)? != new {
-                write_chart_rows(conn, at, &new)?;
-            }
+            sync_chart_source(conn, &card)?;
+            self.rewritten_chart_sources.remove(at);
         }
         Ok(())
     }
 
-    /// A Card whose body the write rewrote in place (its rows already re-keyed): refresh it.
+    /// Refresh a rewritten Card and verify its chart rows against its stored body.
     pub(crate) fn rewrote(&mut self, at: &str) {
         self.affected.insert(at.to_string());
         self.sources.insert(at.to_string());
+        self.rewritten_chart_sources.insert(at.to_string());
     }
 
     /// Drop the rows of the Cards about to be deleted; the Cards they linked need a refresh.
@@ -338,6 +349,7 @@ impl Changes {
                 conn.execute("DELETE FROM chart_links WHERE source=?1", [at])?;
             }
             self.sources.insert(at.clone());
+            self.rewritten_chart_sources.remove(at);
         }
         Ok(())
     }
@@ -352,6 +364,7 @@ impl Changes {
         let through = |at: &String| mapping.get(at).cloned().unwrap_or_else(|| at.clone());
         self.affected = self.affected.iter().map(through).collect();
         self.sources = self.sources.iter().map(through).collect();
+        self.rewritten_chart_sources = self.rewritten_chart_sources.iter().map(through).collect();
         for old in mapping.keys() {
             for row in source_rows(conn, old)? {
                 self.affected.insert(through(&row.2));
@@ -359,17 +372,39 @@ impl Changes {
         }
         self.affected.extend(mapping.values().cloned());
         self.sources.extend(mapping.values().cloned());
-        rekey(conn, "links", mapping)?;
         if charts_ready(conn) {
-            rekey(conn, "chart_links", mapping)?;
+            let rewritten: BTreeSet<_> = rewrite_sources(conn, mapping.keys())?
+                .iter()
+                .map(through)
+                .collect();
+            // Clear every old source first so swaps and chains cannot erase rebuilt rows.
+            for old in mapping.keys() {
+                conn.execute("DELETE FROM chart_links WHERE source=?1", [old])?;
+            }
+            let moved: BTreeSet<_> = mapping.values().cloned().collect();
+            for at in moved.union(&rewritten) {
+                let mut card = crate::load_card(conn, at)?;
+                // The caller stores this rewrite next. Index it here so subsequent operations
+                // in the same transaction can already find the chart's new targets.
+                if rewritten.contains(at) {
+                    card.text = crate::replace_link_locations(&card.text, mapping)?;
+                }
+                sync_chart_source(conn, &card)?;
+            }
         }
-        Ok(())
+        rekey(conn, mapping)
     }
 
     /// Refresh the gathered Cards once and advance the archive revision.
     pub(crate) fn finish(self, conn: &Connection) -> Result<()> {
         if !ready(conn) {
-            return crate::regenerate_reverse_links_tx(conn);
+            crate::regenerate_reverse_links_tx(conn)?;
+            return bump_revision(conn);
+        }
+        if charts_ready(conn) {
+            for at in &self.rewritten_chart_sources {
+                sync_chart_source(conn, &crate::load_card(conn, at)?)?;
+            }
         }
         let changed = refresh_reverse(conn, &self.affected)?;
         write_stats(conn, self.sources.len(), self.affected.len(), changed)?;
@@ -544,66 +579,118 @@ fn optional_card(conn: &Connection, at: &str) -> Result<Option<crate::Card>> {
     }
 }
 
+fn row_fields(row: &Row) -> (&str, i64, &str, Option<&str>) {
+    (row.0.as_str(), row.1, row.2.as_str(), row.3.as_deref())
+}
+
+/// The exact bytes `with_reverse_section` would replace, after the envelope was validated.
+fn stored_reverse(text: &str) -> Option<&str> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == crate::card::REVERSE_MARKER {
+            return line.ends_with('\n').then(|| &text[offset..]);
+        }
+    }
+    None
+}
+
 /// Compare every indexed occurrence and stored generated section to a fresh parse.
 pub(crate) fn check(conn: &Connection) -> Result<Value> {
     if !ready(conn) {
         bail!("Link index is not initialized; run a compatible `zt up` migration");
     }
     let cards = crate::load_cards(conn)?;
-    let mut expected = cards
+    let aliases = crate::coord::aliases(conn)?;
+    let addresses: HashMap<&str, usize> = cards
         .iter()
-        .map(rows)
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    expected.sort();
+        .enumerate()
+        .map(|(index, card)| (card.address.as_str(), index))
+        .collect();
+    let mut titles = Vec::with_capacity(cards.len());
+    let mut reverse = vec![(Vec::new(), Vec::new()); cards.len()];
+    let check_charts = charts_ready(conn);
+    let mut charts = BTreeSet::new();
     let mut stmt = conn.prepare("SELECT source,ord,target,kind FROM links ORDER BY source,ord")?;
-    let mut actual = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    actual.sort();
-    let reverse = crate::link_lifecycle_from_cards(&cards)?
-        .with_aliases(crate::coord::aliases(conn)?)
-        .reverse_sections()?;
-    let mut faults = Vec::new();
-    if charts_ready(conn) {
-        let mut want = BTreeSet::new();
-        for card in &cards {
-            for target in chart_rows(card)? {
-                want.insert((card.address.clone(), target));
+    let mut actual = stmt.query_map([], |r| -> rusqlite::Result<Row> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })?;
+    let mut next_actual = actual.next().transpose()?;
+    let (mut expected_count, mut actual_count) = (0_usize, 0_usize);
+    let (mut first_missing, mut first_unexpected) = (None, None);
+    // load_cards orders by stored address and the parser emits ascending ordinals. Merge this
+    // stream with the index scan to retain the first difference on each side in tuple order.
+    for (source, card) in cards.iter().enumerate() {
+        let address = card.address.as_str();
+        let parsed = crate::parse_card_text(&card.text).with_context(|| format!("Card `{address}`"))?;
+        let links = LinkBody::parse(&parsed.body).with_context(|| format!("Card `{address}`"))?;
+        for (ord, (target, kind, form)) in
+            crate::model::read_link_kinds_from_parsed(&parsed.body, &links).enumerate()
+        {
+            let expected = (address, ord as i64, target, indexed_kind(kind, form));
+            expected_count += 1;
+            while next_actual.as_ref().is_some_and(|row| row_fields(row) < expected) {
+                first_unexpected = first_unexpected.or(next_actual);
+                actual_count += 1;
+                next_actual = actual.next().transpose()?;
+            }
+            if next_actual.as_ref().is_some_and(|row| row_fields(row) == expected) {
+                actual_count += 1;
+                next_actual = actual.next().transpose()?;
+            } else {
+                first_missing.get_or_insert_with(|| json!(expected));
+            }
+
+            if let Some(&target) = addresses.get(target).or_else(|| {
+                aliases.get(target).and_then(|address| addresses.get(address.as_str()))
+            }) {
+                let (ordinary, terms) = &mut reverse[target];
+                let sources = if form == LinkForm::Term { terms } else { ordinary };
+                // Each bucket is already in address order. Repeated macros and aliases from
+                // this source collapse within their form, including uses of non-head targets.
+                if sources.last() != Some(&source) {
+                    sources.push(source);
+                }
             }
         }
+        if check_charts {
+            for target in crate::link::chart_targets(&parsed.body) {
+                charts.insert((card.address.clone(), target));
+            }
+        }
+        titles.push(parsed.title);
+    }
+    while let Some(row) = next_actual {
+        first_unexpected = first_unexpected.or(Some(row));
+        actual_count += 1;
+        next_actual = actual.next().transpose()?;
+    }
+    let mut faults = Vec::new();
+    if check_charts {
         let mut stmt = conn.prepare("SELECT source,target FROM chart_links")?;
         let have = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        if want != have {
-            faults.push(json!({"kind":"charts","expected":want.len(),"actual":have.len(),
-                "first_missing":want.difference(&have).next(),
-                "first_unexpected":have.difference(&want).next()}));
+        if charts != have {
+            faults.push(json!({"kind":"charts","expected":charts.len(),"actual":have.len(),
+                "first_missing":charts.difference(&have).next(),
+                "first_unexpected":have.difference(&charts).next()}));
         }
     }
-    if expected != actual {
-        let expected_set: BTreeSet<_> = expected.iter().collect();
-        let actual_set: BTreeSet<_> = actual.iter().collect();
+    if first_missing.is_some() || first_unexpected.is_some() {
         faults.push(
-            json!({"kind":"occurrences","expected":expected.len(),"actual":actual.len(),
-            "first_missing":expected_set.difference(&actual_set).next(),
-            "first_unexpected":actual_set.difference(&expected_set).next()}),
+            json!({"kind":"occurrences","expected":expected_count,"actual":actual_count,
+            "first_missing":first_missing,"first_unexpected":first_unexpected}),
         );
     }
-    for c in &cards {
-        let expected_text = crate::card::with_reverse_section(&c.text, &reverse[&c.address])?;
-        if c.text != expected_text {
-            faults.push(json!({"kind":"reverse","address":c.address}));
+    let source = |index: usize| (cards[index].address.as_str(), titles[index].as_str());
+    for (card, (ordinary, terms)) in cards.iter().zip(reverse) {
+        let section = crate::card::reverse_section(
+            ordinary.into_iter().map(source),
+            terms.into_iter().map(source),
+        );
+        if stored_reverse(&card.text) != Some(section.as_str()) {
+            faults.push(json!({"kind":"reverse","address":card.address}));
         }
     }
     let stats: Option<String> = conn
@@ -617,13 +704,13 @@ pub(crate) fn check(conn: &Connection) -> Result<Value> {
         .map(|s| serde_json::from_str::<Value>(&s))
         .transpose()?;
     Ok(
-        json!({"ok":faults.is_empty(),"cards":cards.len(),"links":actual.len(),"archive_revision":revision(conn)?,"faults":faults,"last_write":stats}),
+        json!({"ok":faults.is_empty(),"cards":cards.len(),"links":actual_count,"archive_revision":revision(conn)?,"faults":faults,"last_write":stats}),
     )
 }
 
 pub(crate) fn command(reindex: bool) -> Result<()> {
     let root = crate::require_archive_root()?;
-    let mut conn = crate::open_db(&root)?;
+    let mut conn = crate::open_existing_db(&root)?;
     if reindex {
         let _lock = crate::acquire_edit_lock_within(&root, std::time::Duration::from_secs(20), "migrate")?;
         if !ready(&conn) {
@@ -943,9 +1030,15 @@ mod tests {
             let temp = archive(indexed);
             let root = temp.path();
             seed(root);
-            let text = "# 图\n\n模型的图。\n\n```chart\n<div data-zt=\"0/4|a\">四甲</div><svg><g data-zt=\"1/1|a|a\"><text>词</text></g></svg><p>[[0/2|b]]</p>\n```\n";
+            let (chart_target, _) = ops::create_successor(
+                root, OWNER, Successor::Side, "1/1", CardType::Idea, None, &card("图的目标", &[]),
+            )
+            .unwrap();
+            let text = format!(
+                "# 图\n\n模型的图。\n\n```chart\n<div data-zt=\"0/4|a\">四甲</div><svg><g data-zt=\"{chart_target}\"><text>目标</text></g></svg><p>[[0/2|b]]</p>\n```\n"
+            );
             let (figure, _) =
-                ops::create_successor(root, OWNER, Successor::Side, "1/2", CardType::Idea, None, text).unwrap();
+                ops::create_successor(root, OWNER, Successor::Side, "1/2", CardType::Idea, None, &text).unwrap();
             let body = || {
                 let conn = crate::open_db(root).unwrap();
                 crate::parse_card_text(&crate::load_card(&conn, &figure).unwrap().text).unwrap().body
@@ -967,7 +1060,7 @@ mod tests {
             assert_ne!(four, "0/4|a", "the Card moved");
             assert!(moved.contains(&format!("data-zt=\"{four}\">四甲")), "indexed {indexed}: {moved}");
             assert!(moved.contains(&format!("<p>[[{two}]]</p>")), "indexed {indexed}: {moved}");
-            confirmed(|confirm| ops::delete(root, OWNER, "1/1|a|a", Some("1/1"), confirm)).unwrap();
+            confirmed(|confirm| ops::delete(root, OWNER, &chart_target, Some("1/1"), confirm)).unwrap();
             let deleted = body();
             assert!(deleted.contains("<g data-zt=\"1/1\">"), "indexed {indexed}: {deleted}");
             if indexed {
@@ -1040,6 +1133,14 @@ mod tests {
         let temp = archive(true);
         let root = temp.path();
         seed(root);
+        let (delete_target, _) = ops::create_successor(
+            root, OWNER, Successor::Side, "1/1", CardType::Idea, None, &card("待删除", &[]),
+        )
+        .unwrap();
+        ops::create_successor(
+            root, OWNER, Successor::Side, "1/2", CardType::Idea, None, &card("引用", &[&delete_target]),
+        )
+        .unwrap();
         let reads = || crate::CARD_TEXT_READS.with(|count| count.get());
         let before = reads();
         let conn = crate::open_db(root).unwrap();
@@ -1072,7 +1173,7 @@ mod tests {
             .unwrap();
         });
         count("delete into", &|| {
-            confirmed(|confirm| ops::delete(root, OWNER, "1/1|a|a", Some("1/1"), confirm)).unwrap();
+            confirmed(|confirm| ops::delete(root, OWNER, &delete_target, Some("1/1"), confirm)).unwrap();
         });
         count("Citation key rename", &|| {
             confirmed(|confirm| {

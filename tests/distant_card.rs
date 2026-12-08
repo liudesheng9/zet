@@ -546,7 +546,7 @@ fn one_explained_distant_card_serves_the_reader_and_the_table_without_a_write() 
         "current": "distant-slot",
         "spreads": [{ "id": "distant-slot", "name": "Distant", "cards": [{ "at": other, "x": 10, "y": 10 }] }],
     });
-    let kept = gui.post("/api/spreads", &spread);
+    let kept = gui.post("/api/spreads", &json!({ "base": after["spreads"], "doc": spread }));
     assert_eq!(kept["spreads"][0]["cards"][0]["at"], json!(other));
     assert_eq!(
         gui.get("/api/graph"),
@@ -615,10 +615,12 @@ fn one_explained_distant_card_serves_the_reader_and_the_table_without_a_write() 
     // the one `/api/reply` re-checks, so the suggestion can be answered without opening it first.
     let reply = gui.post("/api/reply", &json!({
         "at": other,
+        "card_id": candidate["card_id"],
         "base": candidate["authored_fingerprint"],
         "text": format!("# 另一个说法\n\n印证 [[{other}]]：同一机制在另一本书里也成立。\n"),
     }));
     assert_eq!(reply["saved"], json!(true), "{reply}");
+    assert_eq!(reply["target"]["card_id"], candidate["card_id"]);
     assert_eq!(reply["kind"], json!("illustrates"), "{reply}");
     assert_eq!(reply["target"]["address"], json!(other));
     assert!(reply["address"].is_string(), "the reply was filed: {reply}");

@@ -32,8 +32,14 @@ function Gate([string]$layer, [string]$text, [int]$code) {
     Assert ($LASTEXITCODE -eq $code -and ($lines -join ' ').Contains($text)) "gate $layer is exit $code and says $text [$($lines -join ' ')]"
     return $lines[-1] | ConvertFrom-Json -AsHashtable
 }
-function Save-Json($path, $value) { [IO.File]::WriteAllText($path, ($value | ConvertTo-Json -Depth 30), $utf8) }
+function Save-Json($path, $value) { [IO.File]::WriteAllText($path, (ConvertTo-Json -InputObject $value -Depth 30), $utf8) }
 function State($work) { Get-Content -LiteralPath (Join-Path $work 'state.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
+function Write-ReviewVerdicts($work, $model) {
+    foreach ($pending in (State $work).pending_reviews | Where-Object { $_.model -eq $model }) {
+        $verdicts = @($pending.addresses | ForEach-Object { @{ address = $_; verdict = 'ok' } })
+        Save-Json $pending.output $verdicts
+    }
+}
 function Receipts([string]$database) {
     $query = @'
 const {DatabaseSync}=require('node:sqlite');const path=require('node:path');
@@ -77,15 +83,17 @@ try {
     $step = { param($s, [string[]]$more = @()) Run-Digest (@('model', '-Step', $s, '-Work', $work, '-Staging', $out) + $more) }
     $null = & $step 'brief' @('-Models', $formal)
     $plan = [ordered]@{
-        model = $formal; level = 'formal'; card = '问题、机制、结论'
-        symbols = @(, @('$L$', '清算价值'), , @('$P$', '还款额')); terms = @(, @('清算', '卖资产', '变卖资产'))
+        model = $formal; level = 'formal'; claim_objects = @('choice-optimum'); card = '问题、机制、结论'
+        symbols = @(@('$w$', '企业家财富', 'S'), @('$K$', '项目成本', 'S'), @('$L$', '清算价值', 'S'), @('$P$', '还款额', 'S'), @('$y_1$', '第一期收益', 'D2'), @('$f$', '折现因子', 'D2'), @('$y_2$', '第二期收益', 'D2')); terms = @(, @('清算', '卖资产、变卖资产'))
         parts = @(
             [ordered]@{ id = 'S'; line = 'main'; facet = '设定'; emphasis = 'core'; title = '设定：企业家、项目与清算价值'; spec = '参与者与时点'; src = @('sections/s01.md:2-3') },
-            [ordered]@{ id = 'A'; line = 'main'; facet = '假设'; title = '假设：投资者只认清算价值'; spec = '假设'; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:2-2') }
-            [ordered]@{ id = 'D1'; line = 'main'; derive = $true; facet = '推导：还款上限'; title = '推导：还款不超过清算价值'; from = '(5.5)'; to = '$$P\le L$$'; steps = 2; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:4-4') }
-            [ordered]@{ id = 'D2'; line = 'main'; derive = $true; facet = '推导：融资条件'; title = '推导：项目价值要超过成本'; from = '(5.10)'; to = '$$y_1+fy_2>K$$'; steps = 2; rests = @(, @('D1', '用到 (5.5)')); src = @('sections/s01.md:5-5') }
-            [ordered]@{ id = 'D3'; line = 'main'; derive = $true; facet = '推导：净资产条件'; title = '推导：净资产要为正'; from = '(5.10)'; to = '$$K-w\le L$$'; steps = 2; rests = @(, @('D2', '用到 (5.10)')); src = @('sections/s01.md:5-5') }
-            [ordered]@{ id = 'P'; line = 'main'; facet = '命题'; emphasis = 'core'; title = '命题：清算价值够大才能融资'; spec = '命题'; rests = @(, @('D3', '用到净资产条件')); src = @('sections/s01.md:5-5') }
+            [ordered]@{ id = 'N'; line = 'side'; of = 'S'; facet = '符号表与读法'; title = '符号表与读法'; spec = '符号与用语'; src = @('sections/s01.md:2-3') },
+            [ordered]@{ id = 'A'; line = 'side'; of = 'S'; facet = '假设'; title = '假设：投资者只认清算价值'; spec = '假设'; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:2-2') },
+            [ordered]@{ id = 'C1'; line = 'main'; facet = '第 1 章：融资条件'; title = '第 1 章：清算价值决定能否融资'; spec = '融资条件'; rests = @(, @('A', '用到模型前提')); src = @('sections/s01.md:4-5') },
+            [ordered]@{ id = 'P'; line = 'side'; of = 'C1'; facet = '结果：融资条件'; emphasis = 'core'; title = '结果：清算价值够大才能融资'; spec = '融资条件'; source_kind = 'unnumbered'; logical_force = 'necessary'; justifications = @([ordered]@{ force = 'proof'; location = 'local'; ref = 'D1' }); src = @('sections/s01.md:5-5') },
+            [ordered]@{ id = 'D1'; line = 'side'; of = 'P'; derive = $true; facet = '推导：还款上限'; title = '推导：还款不超过清算价值'; from = '(5.5)'; to = '$$P\le L$$'; steps = 2; rests = @(, @('S', '用到 $L$')); src = @('sections/s01.md:4-4') },
+            [ordered]@{ id = 'D2'; line = 'side'; after = 'D1'; derive = $true; facet = '推导：融资条件'; title = '推导：项目价值要超过成本'; from = '(5.10)'; to = '$$y_1+fy_2>K$$'; steps = 2; rests = @(, @('D1', '用到 (5.5)')); src = @('sections/s01.md:5-5') },
+            [ordered]@{ id = 'D3'; line = 'side'; after = 'D2'; derive = $true; facet = '推导：净资产条件'; title = '推导：净资产要为正'; from = '(5.10)'; to = '$$K-w\le L$$'; steps = 2; rests = @(, @('D2', '用到 (5.10)')); src = @('sections/s01.md:5-5') }
         )
         explain = @([ordered]@{
             chain = @('D1', 'D2', 'D3'); route = '先求还款上限，再代入参与约束，最后看净资产条件。'
@@ -102,19 +110,21 @@ try {
     $ids = $state.models[$formal].ids
     $setting = $ids['S']; $assumption = $ids['A']; $cap = $ids['D1']; $condition = $ids['D2']; $net = $ids['D3']; $proposition = $ids['P']
     $headCard = Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $formal } })
-    $structure = ([regex]'(?s)\*\*结构\*\*.*$').Match($headCard.body).Value
     Invoke-Zt @(
-        @{ tool = 'edit_card'; arguments = @{ at = $formal; body = "问题：企业能否融到 `$K-w`$？机制：清算价值决定还款上限。结论：清算价值够大才能融资。`n`n来源：第一章，(5.5)–(5.10)。`n`n$structure" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $setting; body = '企业家有财富 $w$，项目需要 $K$，清算价值为 $L$。' } },
-        @{ tool = 'edit_card'; arguments = @{ at = $assumption; body = "投资者只认清算价值。依赖 [[$setting]]：用到 `$L`$。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $formal; body = ($headCard.body -replace '(?m)^问题：[^\r\n]*', '问题：企业能否融到所需的资金？').Replace('待写（核心参与者、作用域与求解判据）。', '企业家用清算所得担保贷款，投资者比较可回收金额与融资缺口。') } },
+        @{ tool = 'edit_card'; arguments = @{ at = $setting; body = "**起点**`n- 原始设定：一期项目。`n`n**设定**`n企业家有财富 `$w`$，项目需要 `$K`$，清算价值为 `$L`$。还款记为 `$P`$。`n`n**直觉**`n- 是什么：企业家用项目价值作抵押。`n- 为什么需要：抵押价值约束投资者可收回的金额。`n- 怎样进入模型：清算价值决定还款上限。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $ids['N']; body = "**怎样读卡片上的记号**`n字母表示同一项目的货币金额。`n`n| 符号 | 含义 | 首次出现 |`n| --- | --- | --- |`n| `$w`$ | 企业家财富 | [[$($ids['S'])]] |`n| `$K`$ | 项目成本 | [[$($ids['S'])]] |`n| `$L`$ | 清算价值 | [[$($ids['S'])]] |`n| `$P`$ | 还款额 | [[$($ids['S'])]] |`n| `$y_1`$ | 第一期收益 | [[$($ids['D2'])]] |`n| `$f`$ | 折现因子 | [[$($ids['D2'])]] |`n| `$y_2`$ | 第二期收益 | [[$($ids['D2'])]] |`n`n**统一用语**`n`n| 术语 | 不用 |`n| --- | --- |`n| 清算 | 卖资产、变卖资产 |" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $assumption; body = "**起点**`n- 依赖 [[$setting]]：用到项目的清算价值。`n`n**假设**`n违约时投资者最多收回 `$L`$。`n`n**直觉**`n- 是什么：违约后的回收额有上限。`n- 为什么需要：投资者按可回收金额放款。`n- 怎样进入模型：用清算价值限制可承诺的还款。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $ids['C1']; body = "**直觉**`n投资者从项目清算所得收回贷款，因此企业可承诺的还款额决定能否覆盖融资缺口。`n`n**主要结果**`n- 参照 [[$proposition]]：融资条件。`n`n**承上启下**`n依赖 [[$assumption]]：确定投资者的回收金额。" } },
         @{ tool = 'edit_card'; arguments = @{ at = $cap; body = "**起点**`n- 依赖 [[$setting]] 的结果：清算价值为 `$L`$。`n`n**步骤**`n1. 还款不超过清算价值。`n`n**结果**`n`$`$P\le L`$`$" } },
         @{ tool = 'edit_card'; arguments = @{ at = $condition; body = "**起点**`n- 依赖上一步 [[$cap]] 的结果：还款不超过清算价值。`n`n**步骤**`n1. 项目的价值超过成本。`n`n**结果**`n`$`$y_1+fy_2>K`$`$" } },
         @{ tool = 'edit_card'; arguments = @{ at = $net; body = "**起点**`n- 依赖上一步 [[$condition]] 的结果：项目价值超过成本。`n`n**步骤**`n1. 企业家自己的财富也要够。`n`n**结果**`n`$`$K-w\le L`$`$" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $proposition; body = "清算价值够大，项目才能融资。依赖 [[$net]] 的结果。`n`n来源：第一章，(5.10)。" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $proposition; body = "**陈述**`n- 出处与力度：未编号，力度：necessary。`n- 条件与作用域：项目用清算所得担保。`n清算价值必须覆盖企业的融资缺口。`n`n**为什么**`n违约时投资者只能从清算所得中收回贷款。`n`n**依据**`n- 局部证明：见 [[$cap]]。`n`n来源：[[ExplainBook]] §1" } }
     ) | Out-Null
     $null = & $step 'report'
     $null = & $step 'derive'
     $null = & $step 'review'
+    Write-ReviewVerdicts $work $formal
     $formalClaim = (Run-Digest @('ledger', 'next', '-Out', $out, '-Layer', 'models', '-Take', '1', '-Owner', 'model-manager')).units | Where-Object { $_.inputs.header -eq $formal } | Select-Object -First 1
     $key = $formalClaim.id -replace '^models/', '' -replace '@1$', ''
     $built = Run-Digest @('model-finish', '-Out', $out, '-Model', $formal, '-Token', "$($formalClaim.token)")
@@ -138,11 +148,13 @@ try {
     $plainStep = { param($s, [string[]]$more = @()) Run-Digest (@('model', '-Step', $s, '-Work', $plainWork, '-Staging', $out) + $more) }
     $null = & $plainStep 'brief' @('-Models', $plain)
     $plainPlan = [ordered]@{
-        model = $plain; level = 'formal'; card = '问题、机制、结论'
-        symbols = @(, @('$y_1$', '项目第一期的收益')); terms = @(, @('参与', '加入', '进场'))
+        model = $plain; level = 'formal'; claim_objects = @('choice-optimum'); card = '问题、机制、结论'
+        symbols = @(@('$y_1$', '项目第一期收益', 'S')); terms = @(, @('参与', '加入、进场'))
         parts = @(
             [ordered]@{ id = 'S'; line = 'main'; facet = '设定'; emphasis = 'core'; title = '设定：投资者与项目的价值'; spec = '参与者与时点'; src = @('sections/s01.md:2') },
-            [ordered]@{ id = 'P'; line = 'main'; facet = '命题'; emphasis = 'core'; title = '命题：价值超过成本才参与'; spec = '命题'; rests = @(, @('S', '用到价值')); src = @('sections/s01.md:2-2') }
+            [ordered]@{ id = 'N'; line = 'side'; of = 'S'; facet = '符号表与读法'; title = '符号表与读法'; spec = '符号与用语'; src = @('sections/s01.md:2-2') },
+            [ordered]@{ id = 'C1'; line = 'main'; facet = '第 1 章：融资条件'; title = '第 1 章：清算价值决定能否融资'; spec = '融资条件'; rests = @(, @('S', '用到模型前提')); src = @('sections/s01.md:2-2') },
+            [ordered]@{ id = 'P'; line = 'side'; of = 'C1'; facet = '结果：融资条件'; emphasis = 'core'; title = '结果：价值超过成本才参与'; spec = '融资条件'; source_kind = 'unnumbered'; logical_force = 'necessary'; justifications = @([ordered]@{ force = 'omitted'; location = 'local' }); rests = @(, @('S', '用到模型前提')); src = @('sections/s01.md:2-2') }
         )
     }
     Save-Json (Join-Path $plainDir 'plan.json') $plainPlan
@@ -150,13 +162,16 @@ try {
     $plainState = State $plainWork
     $plainIds = $plainState.models[$plain].ids
     $plainHead = Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $plain } })
-    $plainStructure = ([regex]'(?s)\*\*结构\*\*.*$').Match($plainHead.body).Value
     Invoke-Zt @(
-        @{ tool = 'edit_card'; arguments = @{ at = $plain; body = "问题：投资者什么时候参与？机制：项目价值与成本比较。结论：价值超过成本时参与。`n`n来源：第一章，(5.10)。`n`n$plainStructure" } },
-        @{ tool = 'edit_card'; arguments = @{ at = $plainIds['S']; body = '投资者按项目价值决定是否参与。' } },
-        @{ tool = 'edit_card'; arguments = @{ at = $plainIds['P']; body = "项目价值超过成本时投资者参与。依赖 [[$($plainIds['S'])]].`n`n来源：第一章，(5.10)。" } }
+        @{ tool = 'edit_card'; arguments = @{ at = $plain; body = ($plainHead.body -replace '(?m)^问题：[^\r\n]*', '问题：投资者什么时候参与？').Replace('待写（核心参与者、作用域与求解判据）。', '投资者比较项目收益与成本。') } },
+        @{ tool = 'edit_card'; arguments = @{ at = $plainIds['S']; body = "**起点**`n- 原始设定：投资者承担项目成本。`n`n**设定**`n项目的第一期收益为 `$y_1`$。`n`n**直觉**`n- 是什么：投资者比较项目收益和成本。`n- 为什么需要：收益须补偿投资成本。`n- 怎样进入模型：比较结果决定投资者是否参与。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $plainIds['N']; body = "**怎样读卡片上的记号**`n字母表示同一项目的货币金额。`n`n| 符号 | 含义 | 首次出现 |`n| --- | --- | --- |`n| `$y_1`$ | 项目第一期收益 | [[$($plainIds['S'])]] |`n`n**统一用语**`n`n| 术语 | 不用 |`n| --- | --- |`n| 参与 | 加入、进场 |" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $plainIds['C1']; body = "**直觉**`n投资者先比较项目创造的收入与投入成本，再据此决定是否参与项目。`n`n**主要结果**`n- 参照 [[$($plainIds['P'])]]：融资条件。`n`n**承上启下**`n依赖 [[$($plainIds['S'])]]：确定投资者的回收金额。" } },
+        @{ tool = 'edit_card'; arguments = @{ at = $plainIds['P']; body = "**陈述**`n- 出处与力度：未编号，力度：necessary。`n- 条件与作用域：项目用清算所得担保。`n项目价值必须超过成本，投资者才参与。`n`n**为什么**`n项目回报必须覆盖投资者承担的成本。依赖 [[$($plainIds['S'])]]：用到模型前提。`n`n**依据**`n- 原文未证：正文直接给出这一条件。`n`n来源：[[ExplainBook]] §1" } }
     ) | Out-Null
     $null = & $plainStep 'report'
+    $null = & $plainStep 'review'
+    Write-ReviewVerdicts $plainWork $plain
     $plainClaim = (Run-Digest @('ledger', 'next', '-Out', $out, '-Layer', 'models', '-Take', '1', '-Owner', 'model-manager')).units | Where-Object { $_.inputs.header -eq $plain } | Select-Object -First 1
     $plainDone = Run-Digest @('model-finish', '-Out', $out, '-Model', $plain, '-Token', "$($plainClaim.token)")
     Assert ($plainDone.complete -and $plainDone.explanation.status -eq 'none' -and $plainDone.explanation.reason -eq 'no_derivations' -and $plainDone.explanation.applicable -eq $true) 'a formal model with no Derivation part records an explicit no-derivation no-op'
@@ -257,7 +272,7 @@ try {
     $partialLines = @(& $Digest $finish 2>&1)
     $partial = ($partialLines -join ' ')
     Assert ($LASTEXITCODE -ne 0 -and $partial.Contains('1 of 3')) 'only the unfinished part keeps the Explain unit open'
-    Assert (-not $partial.Contains($cap) -and -not $partial.Contains($net) -and $partial.Contains($condition)) 'the resumed refusal names only the unfinished part'
+    Assert (-not $partial.Contains("$cap (") -and -not $partial.Contains("$net (") -and $partial.Contains("$condition (")) 'the resumed refusal names only the unfinished part'
     Save-Json $secondJob.out @(@{ address = $condition; idea = '把上限代入参与约束，得到融资条件。'; notes = @{}; meaning = '项目价值超过成本时投资者参与。' })
     $null = & $xstep 'explain-apply'
     $conditionWritten = Invoke-Zt @(@{ tool = 'get_card'; arguments = @{ at = $condition } })
@@ -286,7 +301,7 @@ try {
     Assert ($checkOnly.explanation.status -eq 'explained' -and $checkOnly.explanation.derivations -eq 3 -and $checkOnly.explanation.explained -eq 3) 'the preview records all three checked Derivation parts'
     Assert (@($checkOnly.explanation.parts).Count -eq 3 -and @($checkOnly.explanation.chains).Count -eq 1 -and @($checkOnly.explanation.chains[0].parts).Count -eq 3) 'the completion enumerates the actual parts and the chain of the checked model'
     Assert (@($checkOnly.explanation.positions).Count -eq 3 -and @($checkOnly.card_fingerprints.Keys).Count -eq 3 -and $checkOnly.explanation.check.count -eq 0) 'the completion retains the chain positions, the changed fingerprints and a clean explanation check'
-    Assert ($checkOnly.build.unit -eq $built.unit -and $checkOnly.build.complete -and $checkOnly.build.parts -eq 6 -and $checkOnly.build.plan_hash -eq $built.plan_hash) 'the build completion stays a separate recorded fact beside the explanation completion'
+    Assert ($checkOnly.build.unit -eq $built.unit -and $checkOnly.build.complete -and $checkOnly.build.parts -eq 8 -and $checkOnly.build.plan_hash -eq $built.plan_hash) 'the build completion stays a separate recorded fact beside the explanation completion'
     $key2 = $unit -replace '^explain/', '' -replace '@1$', ''
     Assert (-not (Test-Path (Join-Path $out "explain-completion-$key2.json"))) 'the preview publishes no evidence'
 

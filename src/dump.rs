@@ -500,72 +500,54 @@ fn require_detected_options(options: Vec<Candidate>) -> Result<Vec<Candidate>> {
     Ok(options)
 }
 
-struct DumpArtifacts {
-    staging: PathBuf,
-    archive: PathBuf,
-    archive_owned: bool,
-    keep_archive: bool,
-}
+/// The shared staging root can be removed only after its private TempDirs have dropped.
+struct DumpStagingRoot(PathBuf);
 
-impl DumpArtifacts {
-    fn new(staging: PathBuf, archive: PathBuf) -> Self {
-        Self {
-            staging,
-            archive,
-            archive_owned: false,
-            keep_archive: false,
-        }
-    }
+impl DumpStagingRoot {
+    fn tempdir(&self) -> Result<tempfile::TempDir> {
+        let create = || {
+            fs::create_dir_all(&self.0)?;
+            #[cfg(unix)]
+            let tempdir = {
+                use std::os::unix::fs::PermissionsExt;
 
-    fn publish(&mut self, partial: &Path) -> Result<()> {
-        let mut source = fs::File::open(partial)
-            .with_context(|| format!("failed to open {}", partial.display()))?;
-        let mut destination = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&self.archive)
-            .with_context(|| format!("archive already exists: {}", self.archive.display()))?;
-        self.archive_owned = true;
-        io::copy(&mut source, &mut destination)
-            .with_context(|| format!("failed to write {}", self.archive.display()))?;
-        destination.flush()?;
-        destination.sync_all()?;
-        Ok(())
-    }
-
-    fn remove_staging(&self) -> Result<()> {
-        if self.staging.exists() {
-            fs::remove_dir_all(&self.staging)
-                .with_context(|| format!("failed to remove {}", self.staging.display()))?;
-        }
-        self.remove_empty_staging_root();
-        Ok(())
-    }
-
-    fn remove_empty_staging_root(&self) {
-        let Some(parent) = self.staging.parent() else {
-            return;
+                tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir_in(&self.0)
+            };
+            #[cfg(not(unix))]
+            let tempdir = tempfile::TempDir::new_in(&self.0);
+            tempdir
         };
-        if parent.file_name().is_some_and(|name| name == ".tmp") {
-            fs::remove_dir(parent).ok();
+        match create() {
+            // Another dump may have removed the empty root just before new_in.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => create(),
+            result => result,
         }
-    }
-
-    fn commit(mut self) -> Result<()> {
-        self.remove_staging()?;
-        self.keep_archive = true;
-        Ok(())
+        .with_context(|| format!("failed to create staging in {}", self.0.display()))
     }
 }
 
-impl Drop for DumpArtifacts {
+impl Drop for DumpStagingRoot {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.staging).ok();
-        self.remove_empty_staging_root();
-        if self.archive_owned && !self.keep_archive {
-            fs::remove_file(&self.archive).ok();
-        }
+        fs::remove_dir(&self.0).ok();
     }
+}
+
+fn publish_archive(partial: &Path, archive: &Path) -> Result<()> {
+    // The compressor has exited and closed its output. Sync and close our handle before linking it.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(partial)
+        .and_then(|file| file.sync_all())
+        .with_context(|| format!("failed to sync {}", partial.display()))?;
+    fs::hard_link(partial, archive).with_context(|| {
+        if archive.symlink_metadata().is_ok() {
+            format!("archive already exists: {}", archive.display())
+        } else {
+            format!("failed to publish archive: {}", archive.display())
+        }
+    })
 }
 
 pub(crate) fn run(
@@ -598,15 +580,16 @@ pub(crate) fn run(
         .as_secs();
     let archive_name = format!("zt-archive-{timestamp}");
     let dump_root = root.join("dump");
-    let staging = dump_root.join(".tmp").join(&archive_name);
     let archive_path = dump_root.join(format!("{archive_name}{}", selected.format.extension()));
-    if archive_path.exists() {
+    if archive_path.symlink_metadata().is_ok() {
         bail!("archive already exists: {}", archive_path.display());
     }
 
-    fs::create_dir_all(&staging)
+    let staging_root = DumpStagingRoot(dump_root.join(".tmp"));
+    let scratch = staging_root.tempdir()?;
+    let staging = scratch.path().join(&archive_name);
+    fs::create_dir(&staging)
         .with_context(|| format!("failed to create {}", staging.display()))?;
-    let mut artifacts = DumpArtifacts::new(staging.clone(), archive_path.clone());
     let payload = build_payload(cards)?;
     fs::write(
         staging.join("mapping.json"),
@@ -654,16 +637,11 @@ pub(crate) fn run(
             .with_context(|| format!("failed to copy {}", source.display()))?;
         entries.push(format!("{archive_name}/artifacts/{name}"));
     }
-    let partial_archive = staging.join(format!(
+    let partial_archive = scratch.path().join(format!(
         ".{archive_name}.partial{}",
         selected.format.extension()
     ));
-    compress(
-        &selected,
-        staging.parent().context("dump staging parent is missing")?,
-        &entries,
-        &partial_archive,
-    )?;
+    compress(&selected, scratch.path(), &entries, &partial_archive)?;
     if !written_as(&partial_archive, selected.format) {
         bail!(
             "compression command for {} did not write a {} archive",
@@ -671,8 +649,7 @@ pub(crate) fn run(
             selected.format.name()
         );
     }
-    artifacts.publish(&partial_archive)?;
-    artifacts.commit()?;
+    publish_archive(&partial_archive, &archive_path)?;
 
     println!("dumped {} cards to {}", cards.len(), archive_path.display());
     Ok(())
@@ -912,6 +889,8 @@ fn execute_plan(
         return Ok(());
     };
 
+    let output = fs::File::create(archive_path)
+        .with_context(|| format!("failed to create {}", archive_path.display()))?;
     let mut tar_child = command_from_spec(&tar)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -922,8 +901,6 @@ fn execute_plan(
         .stdout
         .take()
         .context("failed to capture tar output")?;
-    let output = fs::File::create(archive_path)
-        .with_context(|| format!("failed to create {}", archive_path.display()))?;
     let compression = command_from_spec(&compressor)
         .stdin(Stdio::from(tar_stdout))
         .stdout(Stdio::from(output))
@@ -1363,43 +1340,53 @@ mod tests {
     }
 
     #[test]
-    fn artifact_guard_cleans_failures_and_keeps_only_committed_archive() {
+    fn private_staging_cleans_up_without_removing_the_published_archive() {
         let temp = tempfile::tempdir().unwrap();
-        let failed_staging = temp.path().join("failed-staging");
-        let failed_partial = failed_staging.join("partial.zip");
-        let failed_archive = temp.path().join("failed.zip");
-        fs::create_dir_all(&failed_staging).unwrap();
-        fs::write(&failed_partial, b"partial").unwrap();
-        let mut failed = DumpArtifacts::new(failed_staging.clone(), failed_archive.clone());
-        failed.publish(&failed_partial).unwrap();
-        drop(failed);
-        assert!(!failed_staging.exists());
-        assert!(!failed_archive.exists());
+        let staging_root = temp.path().join(".tmp");
+        let archive = temp.path().join("zt-archive-1.zip");
+        {
+            let failed_root = DumpStagingRoot(staging_root.clone());
+            let failed = failed_root.tempdir().unwrap();
+            let complete_root = DumpStagingRoot(staging_root.clone());
+            let complete = complete_root.tempdir().unwrap();
+            assert_ne!(failed.path(), complete.path());
+            let failed_path = failed.path().to_path_buf();
+            fs::write(failed.path().join("partial.zip"), b"partial").unwrap();
+            let partial = complete.path().join("partial.zip");
+            fs::write(&partial, b"complete").unwrap();
 
-        let complete_staging = temp.path().join("complete-staging");
-        let complete_partial = complete_staging.join("partial.zip");
-        let complete_archive = temp.path().join("complete.zip");
-        fs::create_dir_all(&complete_staging).unwrap();
-        fs::write(&complete_partial, b"complete").unwrap();
-        let mut complete = DumpArtifacts::new(complete_staging.clone(), complete_archive.clone());
-        complete.publish(&complete_partial).unwrap();
-        complete.commit().unwrap();
-        assert!(!complete_staging.exists());
-        assert_eq!(fs::read(complete_archive).unwrap(), b"complete");
+            drop(failed);
+            drop(failed_root);
+            assert!(!failed_path.exists());
+            assert!(!archive.exists());
+            publish_archive(&partial, &archive).unwrap();
+        }
+        assert!(!staging_root.exists());
+        assert_eq!(fs::read(archive).unwrap(), b"complete");
     }
 
     #[test]
-    fn artifact_guard_never_removes_an_unowned_destination() {
+    fn publication_refuses_existing_files_and_directories() {
         let temp = tempfile::tempdir().unwrap();
-        let staging = temp.path().join("staging");
+        let staging_root = temp.path().join(".tmp");
         let archive = temp.path().join("existing.zip");
-        fs::create_dir_all(&staging).unwrap();
-        fs::write(&archive, b"someone else's archive").unwrap();
+        let directory = temp.path().join("directory.zip");
+        {
+            let staging_root = DumpStagingRoot(staging_root.clone());
+            let staging = staging_root.tempdir().unwrap();
+            let partial = staging.path().join("partial.zip");
+            fs::write(&partial, b"complete").unwrap();
 
-        drop(DumpArtifacts::new(staging.clone(), archive.clone()));
-
-        assert!(!staging.exists());
+            fs::write(&archive, b"someone else's archive").unwrap();
+            fs::create_dir(&directory).unwrap();
+            for path in [&archive, &directory] {
+                let error = publish_archive(&partial, path).unwrap_err();
+                assert!(error.to_string().contains("archive already exists"));
+            }
+        }
+        assert!(!staging_root.exists());
         assert_eq!(fs::read(archive).unwrap(), b"someone else's archive");
+        assert!(fs::read_dir(directory).unwrap().next().is_none());
     }
 
     #[test]

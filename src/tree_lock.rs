@@ -2123,6 +2123,8 @@ pub(crate) enum Change<'a> {
     DeleteAll,
     /// Move or rename every old address to its final new address.
     Mapping(&'a BTreeMap<String, String>),
+    /// Change which Coordinate or Tree a Card is filed in, even if its address stays the same.
+    Filing(&'a [crate::coord::FilingChange]),
     /// Rewrite Link macros only, with no address change.
     LinkRewrites(&'a BTreeMap<String, String>),
 }
@@ -2224,6 +2226,7 @@ fn check_change(conn: &Connection, state: &State, change: Change<'_>) -> Result<
             check_change(conn, state, Change::LinkRewrites(&repoint))?;
         }
         Change::Mapping(mapping) => check_mapping(conn, state, mapping)?,
+        Change::Filing(changes) => check_filing(conn, state, changes)?,
         Change::LinkRewrites(mapping) => check_link_rewrites(conn, state, mapping)?,
         Change::DeleteAll => {
             if !state.roots.is_empty() {
@@ -2316,6 +2319,95 @@ fn check_mapping(
     check_change(conn, state, Change::LinkRewrites(mapping))
 }
 
+fn check_filing(
+    conn: &Connection,
+    state: &State,
+    changes: &[crate::coord::FilingChange],
+) -> Result<()> {
+    if changes.is_empty() || state.roots.is_empty() {
+        return Ok(());
+    }
+    let mut card = conn.prepare_cached(
+        "SELECT c.row_id, COALESCE(c.location, c.citation_key)
+         FROM card_identity i JOIN cards c ON c.row_id = i.card_row
+         WHERE i.card_id = ?1 AND i.status = 'live'",
+    )?;
+    // Link pins name a Card row and an authored source. Coordinate pins name a Card identity.
+    let mut pin_query = conn.prepare_cached(
+        "SELECT p.lock_id, l.root_address, m.address
+         FROM lock_pins p JOIN locks l ON l.lock_id = p.lock_id
+         LEFT JOIN lock_members m ON m.lock_id = p.lock_id AND m.row_id = p.source_row
+         WHERE p.target_row = ?1 AND l.unlocked_at IS NULL
+         UNION ALL
+         SELECT DISTINCT p.lock_id, l.root_address, NULL
+         FROM lock_placement_pins p JOIN locks l ON l.lock_id = p.lock_id
+         WHERE p.card_id = ?2 AND l.unlocked_at IS NULL",
+    )?;
+    let mut members = Vec::new();
+    let mut pinned = Vec::new();
+    let mut destinations = Vec::new();
+    for change in changes {
+        let (row_id, address): (i64, String) = card
+            .query_row([&change.card_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .with_context(|| format!("Filing change requires a live Card `{}`", change.card_id))?;
+        if let Some(blocker) = member_blocker(state, row_id) {
+            members.push((address, blocker));
+            continue;
+        }
+        let mut pins = pin_query
+            .query_map(params![row_id, change.card_id], |row| {
+                Ok(PinSource {
+                    lock_id: row.get(0)?,
+                    tree: row.get(1)?,
+                    sources: row.get::<_, Option<String>>(2)?.into_iter().collect(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let old_root = change.old_home_tree.root_address();
+        let new_root = change.new_home_tree.root_address();
+        if old_root != new_root
+            && let Some(&lock_id) = state.roots.get(&old_root)
+        {
+            pins.push(PinSource {
+                lock_id,
+                tree: old_root,
+                sources: Vec::new(),
+            });
+        }
+        if !pins.is_empty() {
+            pinned.push((address.clone(), pins));
+        }
+        if let Some(&lock_id) = state.roots.get(&new_root) {
+            destinations.push((
+                address,
+                Blocker {
+                    lock_id,
+                    tree: new_root,
+                },
+            ));
+        }
+    }
+    if !members.is_empty() {
+        return Err(anyhow::Error::new(Refusal::by_blockers(
+            Reason::Move,
+            members,
+        )));
+    }
+    if !pinned.is_empty() {
+        return Err(anyhow::Error::new(Refusal::by_pins(
+            Reason::PinnedMove,
+            pinned,
+        )));
+    }
+    if !destinations.is_empty() {
+        return Err(anyhow::Error::new(Refusal::by_blockers(
+            Reason::MoveInside,
+            destinations,
+        )));
+    }
+    Ok(())
+}
+
 /// The row of the Card at an address (a Location or a Citation key), if any.
 fn row_at(conn: &Connection, address: &str) -> Result<Option<i64>> {
     Ok(conn
@@ -2329,6 +2421,8 @@ fn row_at(conn: &Connection, address: &str) -> Result<Option<i64>> {
 
 /// A rewritten macro in a locked source would change that source's authored body, so it is refused
 /// even when the source itself does not move. Every locked source the rewrite would touch is named.
+/// A Link pin's source is protected when its literal target is rewritten. Coordinate pins protect
+/// the Filing change itself and do not restrict a rewrite in an unlocked source.
 fn check_link_rewrites(
     conn: &Connection,
     state: &State,
@@ -4615,6 +4709,152 @@ mod tests {
         );
     }
 
+    fn filing_change(conn: &Connection, address: &str, new_home: &str) -> crate::coord::FilingChange {
+        let card_id = crate::coord::card_id_of_row(conn, row_of(conn, address)).expect("Card id");
+        let identity = crate::coord::identity(conn, &card_id)
+            .expect("read identity")
+            .expect("identity");
+        let old_filing_coord_id = identity.filing_coord_id.expect("Filing Coordinate id");
+        let filing = crate::coord::coordinate(conn, &old_filing_coord_id)
+            .expect("read Coordinate")
+            .expect("Filing Coordinate");
+        crate::coord::FilingChange {
+            card_id,
+            old_filing_coord_id,
+            new_filing_coord_id: crate::coord::new_uuid().expect("replacement Coordinate id"),
+            old_home_tree: crate::coord::tree_by_id(conn, &filing.tree_id)
+                .expect("read old Home Tree")
+                .expect("old Home Tree"),
+            new_home_tree: crate::coord::tree_by_public_key(conn, crate::tree_id(new_home))
+                .expect("read new Home Tree")
+                .expect("new Home Tree"),
+        }
+    }
+
+    fn filing_refusal(conn: &Connection, change: crate::coord::FilingChange) -> Refusal {
+        ensure_unlocked(conn, Change::Filing(&[change]))
+            .expect_err("Filing change is locked")
+            .downcast::<Refusal>()
+            .expect("typed Filing refusal")
+    }
+
+    #[test]
+    fn filing_checks_members_and_both_home_trees() {
+        let (_temp, mut conn) = archive();
+        let locked = topic_tree(&mut conn);
+        let unlocked = topic_tree(&mut conn);
+        let member = first_address(&locked);
+        let other = first_address(&unlocked);
+        lock_rows(&mut conn, &locked);
+
+        let outgoing = filing_change(&conn, &member, &unlocked);
+        let refusal = filing_refusal(&conn, outgoing.clone());
+        assert_eq!(refusal.reason, Reason::Move);
+        assert_eq!(refusal.cards, [member.clone()]);
+        assert_eq!(refusal.trees, [locked.clone()]);
+
+        let incoming = filing_change(&conn, &other, &locked);
+        let refusal = filing_refusal(&conn, incoming);
+        assert_eq!(refusal.reason, Reason::MoveInside);
+        assert_eq!(refusal.cards, [other]);
+        assert_eq!(refusal.trees, [locked.clone()]);
+
+        // Isolate the Home Tree check from the recorded member snapshot.
+        conn.execute(
+            "DELETE FROM lock_members WHERE row_id = ?1",
+            [row_of(&conn, &member)],
+        )
+        .expect("remove test member");
+        assert_eq!(filing_refusal(&conn, outgoing).reason, Reason::PinnedMove);
+        let within = filing_change(&conn, &member, &locked);
+        assert_eq!(filing_refusal(&conn, within).reason, Reason::MoveInside);
+    }
+
+    #[test]
+    fn filing_checks_link_pins_and_literal_rewrites_check_the_locked_source() {
+        let (_temp, mut conn) = archive();
+        let home = topic_tree(&mut conn);
+        let address = first_address(&home);
+        let locked = topic_tree(&mut conn);
+        let source = crate::load_card(&conn, &side_address(&locked)).expect("source");
+        crate::update_card_text(
+            &mut conn,
+            &source,
+            &card_text("Side", &format!("[[{address}]]")),
+        )
+        .expect("write Link");
+        lock_rows(&mut conn, &locked);
+
+        let refusal = filing_refusal(&conn, filing_change(&conn, &address, &home));
+        assert_eq!(refusal.reason, Reason::PinnedMove);
+        assert_eq!(refusal.cards, [address.clone()]);
+        assert_eq!(refusal.sources, [source.address.clone()]);
+        assert_eq!(refusal.trees, [locked]);
+
+        let rewrites = BTreeMap::from([(address, "3/1".to_string())]);
+        let refusal = ensure_unlocked(&conn, Change::LinkRewrites(&rewrites))
+            .expect_err("literal Link rewrite touches the locked source")
+            .downcast::<Refusal>()
+            .expect("typed Link rewrite refusal");
+        assert_eq!(refusal.reason, Reason::Edit);
+        assert_eq!(refusal.cards, [source.address]);
+    }
+
+    #[test]
+    fn filing_checks_coordinate_pins_without_refusing_unlocked_link_rewrites() {
+        let (_temp, mut conn) = archive();
+        let home = topic_tree(&mut conn);
+        let locked = topic_tree(&mut conn);
+        let address = first_address(&home);
+        let change = filing_change(&conn, &address, &home);
+        let host_id = crate::coord::card_id_of_row(&conn, row_of(&conn, &first_address(&locked)))
+            .expect("host Card id");
+        conn.execute(
+            "INSERT INTO coordinates(coord_id, tree_id, host_workspace, card_id, parent_coord_id, edge, slot)
+             SELECT ?1, tree_id, host_workspace, ?2, coord_id, 'side', 2
+             FROM coordinates WHERE card_id = ?3",
+            params![
+                crate::coord::new_uuid().expect("Secondary Coordinate id"),
+                change.card_id,
+                host_id,
+            ],
+        )
+        .expect("add Secondary Coordinate in the tree to lock");
+        lock_rows(&mut conn, &locked);
+
+        let refusal = filing_refusal(&conn, change);
+        assert_eq!(refusal.reason, Reason::PinnedMove);
+        assert_eq!(refusal.cards, [address.clone()]);
+        assert_eq!(refusal.trees, [locked]);
+        assert!(refusal.sources.is_empty());
+
+        // The target's own Topic already contains an unlocked source linking to it.
+        let rewrites = BTreeMap::from([(address, "3/1".to_string())]);
+        ensure_unlocked(&conn, Change::LinkRewrites(&rewrites))
+            .expect("rewrite in an unlocked source");
+    }
+
+    #[test]
+    fn filing_recognizes_the_connection_root_as_a_home_lock() {
+        let (temp, mut conn) = archive();
+        let home = topic_tree(&mut conn);
+        let created = crate::connection::run(
+            temp.path(),
+            crate::Access::Owner,
+            "create_connection_tree",
+            &json!({"title": "Locked Connection tree"}),
+        )
+        .expect("create Connection tree");
+        let root = created["tree"].as_str().expect("Connection root");
+        let address = first_address(&home);
+        lock_rows(&mut conn, root);
+
+        let refusal = filing_refusal(&conn, filing_change(&conn, &address, root));
+        assert_eq!(refusal.reason, Reason::MoveInside);
+        assert_eq!(refusal.cards, [address]);
+        assert_eq!(refusal.trees, [root.to_string()]);
+    }
+
     #[test]
     fn a_delete_plan_is_refused_when_it_names_a_member_or_a_pinned_target() {
         let (_temp, mut conn) = archive();
@@ -5526,7 +5766,7 @@ mod tests {
     /// and the two explicit check points reachable from the shell and the panel.
     #[test]
     fn the_boot_sequence_keeps_each_integrity_check_where_it_belongs() {
-        let source = include_str!("main.rs");
+        let source = include_str!("archive.rs");
         let boot = source
             .split("fn initialize_database")
             .nth(1)
@@ -5539,7 +5779,7 @@ mod tests {
             .find("ensure_workspace_column(&conn, root)")
             .expect("the first Card migration");
         let rebuild = boot
-            .find("ensure_markdown_cards(root)")
+            .find("ensure_markdown_cards_on(&mut conn, root)")
             .expect("the Card rebuild");
         let guarded = boot
             .find("tree_lock::startup_guard")
@@ -5580,7 +5820,7 @@ mod tests {
             "the consistent backup is taken before the guarded installation"
         );
         assert!(
-            source.contains("cmd == \"status\" && flag == \"--check-locks\""),
+            include_str!("main.rs").contains("cmd == \"status\" && flag == \"--check-locks\""),
             "`zt status --check-locks` reaches the full comparison"
         );
         let gui = include_str!("gui.rs");
@@ -6514,10 +6754,9 @@ mod tests {
         files
     }
 
-    /// R050/S07-AC03: every connection that can write the archive is opened by the one opener that
-    /// registers the SQL wrappers, or by the bootstrap path that registers them itself; a read-only
-    /// diagnostic says so in its flags. A forgotten opener could write a Card whose trigger has no
-    /// fingerprint function.
+    /// R050/S07-AC03: every connection that can write the archive registers the SQL wrappers;
+    /// a read-only diagnostic says so in its flags. A forgotten opener could write a Card whose
+    /// trigger has no fingerprint function.
     #[test]
     fn every_connection_that_can_write_is_opened_by_the_registered_opener() {
         let files = source_files();
@@ -6527,7 +6766,7 @@ mod tests {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("unknown.rs");
-            if name == "main.rs" {
+            if name == "archive.rs" {
                 continue;
             }
             let production = text.split("#[cfg(test)]").next().unwrap_or(text);
@@ -6545,24 +6784,45 @@ mod tests {
                 path.display()
             );
         }
-        let main = include_str!("main.rs");
+        let archive = include_str!("archive.rs");
         assert_eq!(
-            main.matches("Connection::open(").count(),
+            archive.matches("Connection::open(").count(),
             2,
-            "only `open_db` and `initialize_database` open the archive directly"
+            "only `open_db` and `initialize_database` use the default SQLite flags"
+        );
+        assert_eq!(
+            archive.matches("Connection::open_with_flags(").count(),
+            1,
+            "only `open_existing_db` uses explicit SQLite flags in the archive module"
         );
         // Opening a connection registers the wrappers and does nothing else: no schema, no
         // migration, no writer lock, so opening never recurses into it.
-        let open_db = function_body(main, "fn open_db(root: &Path)");
-        assert!(
-            open_db.contains("tree_lock::register_sql_functions"),
-            "the one opener registers the SQL wrappers"
-        );
-        for forbidden in ["CREATE", "ALTER", "VACUUM", "acquire_edit_lock", "ensure_"] {
+        let open_db = function_body(archive, "fn open_db(root: &Path)");
+        let open_existing = function_body(archive, "fn open_existing_db(root: &Path)");
+        assert!(open_db.contains("Connection::open("));
+        assert!(open_existing.contains("Connection::open_with_flags("));
+        for flag in ["SQLITE_OPEN_READ_WRITE", "SQLITE_OPEN_URI", "SQLITE_OPEN_NO_MUTEX"] {
             assert!(
-                !open_db.contains(forbidden),
-                "opening a connection must not run `{forbidden}`: {open_db}"
+                open_existing.contains(flag),
+                "the existing archive opener needs `{flag}`"
             );
+        }
+        for opener in [&open_db, &open_existing] {
+            assert!(opener.contains("tree_lock::register_sql_functions"));
+            assert!(opener.contains("pragma_update(None, \"foreign_keys\", \"ON\")"));
+            for forbidden in [
+                "CREATE",
+                "ALTER",
+                "VACUUM",
+                "acquire_edit_lock",
+                "ensure_",
+                "initialize_database",
+            ] {
+                assert!(
+                    !opener.contains(forbidden),
+                    "opening a connection must not run `{forbidden}`: {opener}"
+                );
+            }
         }
         let register = function_body(include_str!("tree_lock.rs"), "fn register_sql_functions");
         for forbidden in ["acquire_edit_lock", "execute", "execute_batch", "transaction"] {
@@ -6572,7 +6832,8 @@ mod tests {
             );
         }
         // The bootstrap path registers the wrappers before a Card migration can reach a trigger.
-        let boot = function_body(main, "fn initialize_database(root: &Path)");
+        let boot = function_body(archive, "fn initialize_database(root: &Path)");
+        assert!(boot.contains("Connection::open("));
         let registered = boot
             .find("tree_lock::register_sql_functions")
             .expect("the bootstrap registers the wrappers");
@@ -6583,8 +6844,11 @@ mod tests {
             registered < first_migration,
             "the wrappers are registered before a Card migration runs"
         );
-        assert!(function_body(main, "fn card_counts").contains("open_db(root)"));
-        assert!(function_body(main, "fn archive_facts").contains("SQLITE_OPEN_READ_ONLY"));
+        assert!(function_body(archive, "fn card_counts").contains("open_db(root)"));
+        assert!(
+            function_body(include_str!("main.rs"), "fn archive_facts")
+                .contains("SQLITE_OPEN_READ_ONLY")
+        );
     }
 
     /// The trusted authored-representation reseal of design §14.2, as a test-only fixture: this

@@ -290,6 +290,7 @@ struct Candidate {
 /// own population can be larger, so its reviewable claims are selected from the title catalogue and
 /// bounded there, with the omitted count recorded in the evidence (§12.2).
 fn read_cards_file(path: &str, staging: &str) -> Result<Vec<String>> {
+    crate::ledger::drain_pending_if_any(Path::new(staging))?;
     let mut text = String::new();
     let source = if path.trim().is_empty() {
         for name in ps::child_files(staging, "owned-g", ".txt") {

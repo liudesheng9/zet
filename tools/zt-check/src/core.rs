@@ -16,7 +16,7 @@ use crate::text::{
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 // The rules.
 pattern!(SEMICOLON, r"[；;]");
@@ -582,7 +582,7 @@ pub struct Check {
     pub(crate) require_explain: bool,
     pub(crate) level: String,
     /// The Workspace title context I6 compares with; empty means one tree only.
-    context: TitleContext,
+    context: Arc<TitleContext>,
     terms: Terms,
     /// Every term the table keeps (its left column, rows without a rejected word too), longest first.
     kept: Vec<String>,
@@ -598,7 +598,7 @@ impl Check {
             limits,
             require_explain,
             level: level.to_string(),
-            context: TitleContext::default(),
+            context: Arc::default(),
             terms: Vec::new(),
             kept: Vec::new(),
             shared: Vec::new(),
@@ -607,7 +607,11 @@ impl Check {
     }
 
     /// The Workspace title context from the mode's bulk reader, or a bundle's context.
-    pub fn with_context(mut self, context: TitleContext) -> Self {
+    pub fn with_context(self, context: TitleContext) -> Self {
+        self.with_shared_context(Arc::new(context))
+    }
+
+    pub(crate) fn with_shared_context(mut self, context: Arc<TitleContext>) -> Self {
         self.context = context;
         self
     }
@@ -1909,6 +1913,7 @@ impl Check {
     /// is advice: it never merges, deletes, or edits either Card.
     fn similar_titles(&self, cards: &[&Value], faults: &mut Faults) {
         let mut checked: Vec<TitleRow> = Vec::new();
+        let mut checked_at = HashMap::new();
         for card in cards {
             if !ps_eq(&text(prop(card, "category")), "idea") {
                 continue;
@@ -1917,37 +1922,40 @@ impl Check {
             if address.is_empty() {
                 continue;
             }
-            let row = TitleRow {
+            if let std::collections::hash_map::Entry::Vacant(entry) = checked_at.entry(key(&address)) {
+                entry.insert(checked.len());
+            } else {
+                continue;
+            }
+            checked.push(TitleRow {
                 address,
                 title: text(prop(card, "title")),
                 workspace: text(prop(card, "workspace")),
                 restatement: false,
-            };
-            if checked.iter().any(|known| key(&known.address) == key(&row.address)) {
-                continue;
-            }
-            checked.push(row);
+            });
         }
         if checked.is_empty() {
             return;
         }
         // The context rows, then the checked rows: a checked Card is its own row.
-        let mut rows = self.context.titles.clone();
+        let mut rows: Vec<&TitleRow> = self.context.titles.iter().collect();
+        let mut row_at = HashMap::with_capacity(rows.len() + checked.len());
+        for (at, row) in rows.iter().enumerate() {
+            row_at.entry(key(&row.address)).or_insert(at);
+        }
         for row in &checked {
-            match rows.iter_mut().find(|known| key(&known.address) == key(&row.address)) {
-                Some(known) => *known = row.clone(),
-                None => rows.push(row.clone()),
+            match row_at.get(&key(&row.address)) {
+                Some(&at) => rows[at] = row,
+                None => rows.push(row),
             }
         }
-        let checked_at: HashMap<String, usize> =
-            checked.iter().enumerate().map(|(index, row)| (key(&row.address), index)).collect();
-        let row_at: HashMap<String, usize> =
-            rows.iter().enumerate().map(|(index, row)| (key(&row.address), index)).collect();
         let mut index: HashMap<String, Vec<usize>> = HashMap::new();
         let mut titles: Vec<HashSet<String>> = Vec::with_capacity(rows.len());
         // A title of one character has no bigram; it can still be an exact copy.
         let mut single: Vec<usize> = Vec::new();
         for (at, row) in rows.iter().enumerate() {
+            // The overlay replaces the first matching row. The later lookup uses the last.
+            row_at.insert(key(&row.address), at);
             let grams = bigrams(&row.title);
             if grams.is_empty() {
                 single.push(at);
@@ -1999,7 +2007,7 @@ impl Check {
                 candidates.extend(single.iter().copied());
             }
             for other_at in candidates {
-                let other = &rows[other_at];
+                let other = rows[other_at];
                 if other.restatement {
                     continue;
                 }
@@ -2328,30 +2336,37 @@ impl Check {
             .filter(|card| !is_literature_note(card))
             .collect::<Vec<_>>();
         self.similar_titles(&idea_titles, faults);
-        let events = layer
+        let mut events_by_year: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut events = Vec::new();
+        for card in layer
             .iter()
             .filter(|card| ps_eq(&text(prop(card, "category")), "event"))
-            .map(|card| {
-                let title = text(prop(card, "title"));
-                let year = YEAR
-                    .captures(&title)
-                    .map(|caps| caps[1].to_string())
-                    .unwrap_or_default();
-                (text(prop(card, "address")), year, bigrams(&title))
-            })
-            .collect::<Vec<_>>();
-        for i in 0..events.len() {
-            for j in i + 1..events.len() {
-                if !events[i].1.is_empty()
-                    && ps_eq(&events[i].1, &events[j].1)
-                    && similarity(&events[i].2, &events[j].2) >= 0.5
-                {
+        {
+            let title = text(prop(card, "title"));
+            let Some(year) = YEAR.find(&title) else {
+                continue;
+            };
+            let year = year.as_str().to_owned();
+            let peers = events_by_year.entry(year.clone()).or_default();
+            peers.push(events.len());
+            events.push((
+                text(prop(card, "address")),
+                year,
+                bigrams(&title),
+                peers.len(),
+            ));
+        }
+        // Visit earlier Cards in input order and compare them only with later Cards in their year.
+        for (address, year, title, next) in &events {
+            for &later in &events_by_year[year][*next..] {
+                let (later_address, _, later_title, _) = &events[later];
+                if similarity(title, later_title) >= 0.5 {
                     faults.add(
-                        &events[j].0,
+                        later_address,
                         "E5",
                         "same_event",
-                        &format!("[[{}]]|{}", events[i].0, events[i].1),
-                        &format!("the same event as [[{}]]?", events[i].0),
+                        &format!("[[{address}]]|{year}"),
+                        &format!("the same event as [[{address}]]?"),
                     );
                 }
             }
@@ -3672,6 +3687,33 @@ mod tests {
                 "5/5 I6 (advisory) a title very similar to [[5/4]]",
                 "5/3 E5 (advisory) the same event as [[5/2]]?",
                 "faults: 15",
+            ]
+        );
+    }
+
+    #[test]
+    fn event_duplicates_compare_only_same_year_in_input_order() {
+        let cards = json!([
+            {"address": "5/1", "category": "event", "title": "2001 年议会通过全国铁路改革法"},
+            {"address": "5/2", "category": "event", "title": "1999 年议会通过全国铁路改革法"},
+            {"address": "5/3", "category": "event", "title": "议会通过全国铁路改革法"},
+            {"address": "5/4", "category": "event", "title": "1999 年议会通过全国铁路改革法"},
+            {"address": "5/5", "category": "event", "title": "2001 年议会通过全国铁路改革法"},
+            {"address": "5/6", "category": "event", "title": "2001 年议会通过全国铁路改革法"}
+        ]);
+        let lines = run_json(&cards, "", Limits::default(), false, "");
+        let duplicates = lines
+            .iter()
+            .filter(|line| line.contains(" E5 "))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            duplicates,
+            [
+                "5/5 E5 (advisory) the same event as [[5/1]]?",
+                "5/6 E5 (advisory) the same event as [[5/1]]?",
+                "5/4 E5 (advisory) the same event as [[5/2]]?",
+                "5/6 E5 (advisory) the same event as [[5/5]]?",
             ]
         );
     }

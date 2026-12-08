@@ -31,10 +31,11 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 
 use crate::hub::{
-    RegisterRow, register_part_rows, register_part_targets, register_row_faults, register_rows,
+    RegisterInputs, RegisterPartFault, RegisterRow, register_entry_key, register_part_targets,
+    register_row_faults, register_rows,
 };
 use crate::ops::Snapshot;
 use crate::{CardType, Workspace};
@@ -98,22 +99,6 @@ pub(crate) fn bounds() -> Value {
         "entry_limit_default": ENTRY_LIMIT_DEFAULT,
         "entry_limit_max": ENTRY_LIMIT_MAX,
     })
-}
-
-/// Whether two rows name the same Cards: the one row an interrupted publication wrote twice
-/// (§8.5, D189). The order of a term's destinations is display order, so the same Cards in another
-/// order are the same entry, exactly as `mark_ambiguous_terms` reads a label.
-fn same_targets(a: &Entry, b: &Entry) -> bool {
-    let addresses = |entry: &Entry| {
-        let mut addresses = entry
-            .targets
-            .iter()
-            .map(|target| target.address.clone())
-            .collect::<Vec<_>>();
-        addresses.sort();
-        addresses
-    };
-    addresses(a) == addresses(b)
 }
 
 /// The two search orders (D198, D275): the existing plain lexical order and the entry-first order.
@@ -266,11 +251,17 @@ impl View {
         bodies: &BTreeMap<String, String>,
         restatement_sections: &BTreeMap<String, Vec<String>>,
     ) -> Self {
-        let body = snapshot
-            .parsed
-            .get(register)
-            .map(|parsed| parsed.body.clone())
-            .unwrap_or_default();
+        let inputs = RegisterInputs::new(snapshot, register);
+        Self::from_inputs(snapshot, register, &inputs, bodies, restatement_sections)
+    }
+
+    fn from_inputs(
+        snapshot: &Snapshot,
+        register: &str,
+        inputs: &RegisterInputs<'_>,
+        bodies: &BTreeMap<String, String>,
+        restatement_sections: &BTreeMap<String, Vec<String>>,
+    ) -> Self {
         let mut view = Self {
             register: register.to_string(),
             entries: Vec::new(),
@@ -280,11 +271,11 @@ impl View {
             restatements: Vec::new(),
             duplicates: Vec::new(),
         };
-        view.add_rows(snapshot, register, None, &body, bodies);
-        view.read_parts(snapshot, register, &body, bodies);
-        view.read_unlisted_parts(snapshot, register, &body, bodies);
+        view.add_rows(snapshot, register, None, &inputs.rows, bodies);
+        view.read_parts(snapshot, inputs, bodies);
+        view.read_unlisted_parts(snapshot, inputs, bodies);
         view.read_restatements(snapshot, restatement_sections);
-        view.deduplicate();
+        view.deduplicate(snapshot);
         view.mark_ambiguous_terms();
         view
     }
@@ -293,23 +284,27 @@ impl View {
     /// the view already serves under the same term with the same Cards is served once and named in
     /// `duplicates`, so nothing is counted twice; the same term with other Cards stays two entries
     /// and is one `ambiguous` fault, so a contradictory target is never silently dropped (AC08).
-    fn deduplicate(&mut self) {
+    fn deduplicate(&mut self, snapshot: &Snapshot) {
+        let mut by_key: HashMap<(String, Vec<String>), usize> = HashMap::new();
         let mut served: Vec<Entry> = Vec::new();
         for entry in std::mem::take(&mut self.entries) {
-            match served
-                .iter()
-                .find(|seen| seen.term == entry.term)
-                .filter(|seen| same_targets(seen, &entry))
-            {
-                Some(seen) => self.duplicates.push(json!({
-                    "term": entry.term,
-                    "card": entry.card,
-                    "part": entry.part,
-                    "line": entry.line,
-                    "served_by": seen.card,
-                    "served_line": seen.line,
-                })),
-                None => served.push(entry),
+            let targets = entry.targets.iter().map(|target| target.address.as_str());
+            match by_key.entry(register_entry_key(snapshot, &entry.term, targets)) {
+                hash_map::Entry::Occupied(known) => {
+                    let seen = &served[*known.get()];
+                    self.duplicates.push(json!({
+                        "term": entry.term,
+                        "card": entry.card,
+                        "part": entry.part,
+                        "line": entry.line,
+                        "served_by": seen.card,
+                        "served_line": seen.line,
+                    }));
+                }
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(served.len());
+                    served.push(entry);
+                }
             }
         }
         self.entries = served;
@@ -326,17 +321,7 @@ impl View {
         }
         let mut faults = Vec::new();
         for (term, indices) in by_term {
-            let mut distinct = BTreeSet::new();
-            for index in &indices {
-                let mut targets = self.entries[*index]
-                    .targets
-                    .iter()
-                    .map(|target| target.address.clone())
-                    .collect::<Vec<_>>();
-                targets.sort();
-                distinct.insert(targets);
-            }
-            if distinct.len() < 2 {
+            if indices.len() < 2 {
                 continue;
             }
             faults.push(json!({
@@ -373,22 +358,22 @@ impl View {
         snapshot: &Snapshot,
         card: &str,
         part: Option<&str>,
-        body: &str,
+        rows: &[RegisterRow],
         bodies: &BTreeMap<String, String>,
     ) {
-        let exists = |address: &str| snapshot.by_address.contains_key(address);
-        for row in register_rows(body) {
-            let mut faults = register_row_faults(&row, &exists);
+        let exists = |address: &str| snapshot.by_address.contains_key(snapshot.canonical(address));
+        for row in rows {
+            let mut faults = register_row_faults(row, &exists);
             for fault in &mut faults {
                 fault["card"] = json!(card);
             }
             self.faults.extend(faults.clone());
             // A row that names no term or no address, or more than three, is reported and is
             // not an entry: retrieval must not invent an entry (D297, D289).
-            if row.term.is_empty() || row.targets.is_empty() || row.targets.len() > 3 {
+            if !row.has_entry() {
                 continue;
             }
-            let entry = self.entry(snapshot, &row, card, part, bodies, faults);
+            let entry = self.entry(snapshot, row, card, part, bodies, faults);
             for target in &entry.targets {
                 if target.exists {
                     let terms = self.terms_by_card.entry(target.address.clone()).or_default();
@@ -410,11 +395,9 @@ impl View {
         bodies: &BTreeMap<String, String>,
         faults: Vec<Value>,
     ) -> Entry {
-        let mut seen = BTreeSet::new();
         let targets = row
-            .targets
-            .iter()
-            .filter(|address| seen.insert((*address).clone()))
+            .entry_targets(snapshot)
+            .into_iter()
             .map(|address| target(snapshot, address, bodies))
             .collect();
         Entry {
@@ -433,24 +416,24 @@ impl View {
     fn read_unlisted_parts(
         &mut self,
         snapshot: &Snapshot,
-        register: &str,
-        body: &str,
+        inputs: &RegisterInputs<'_>,
         bodies: &BTreeMap<String, String>,
     ) {
-        let declared = register_part_rows(body)
-            .into_iter()
-            .filter_map(|row| row.address)
+        let register = &self.register;
+        let declared = inputs
+            .declared_parts()
+            .map(|card| card.address.as_str())
             .collect::<BTreeSet<_>>();
-        for address in crate::hub::register_side_successors(snapshot, register) {
-            if declared.contains(&address) {
+        for address in inputs.side_successors() {
+            if declared.contains(address.as_str()) {
                 continue;
             }
             let part_body = bodies
                 .get(&address)
-                .cloned()
-                .or_else(|| snapshot.parsed.get(&address).map(|parsed| parsed.body.clone()))
-                .unwrap_or_default();
-            if crate::hub::register_rows(&part_body).is_empty() {
+                .map(String::as_str)
+                .or_else(|| snapshot.parsed.get(&address).map(|parsed| parsed.body.as_str()))
+                .unwrap_or("");
+            if register_rows(part_body).is_empty() {
                 continue;
             }
             self.faults.push(json!({
@@ -473,20 +456,18 @@ impl View {
     }
 
     /// The declared `词条分册` parts: their identity is the root's Links plus their place as
-    /// immediate Side successors of the register (§8.4). A missing, misplaced, nested, or Hub
-    /// part is reported and its rows are not accepted. The accepted label a part was planned with
-    /// travels with it; a declaration without one is reported, because the accepted grouping is
-    /// then no longer visible in the register (D177, D184).
+    /// immediate filing Side successors of type Idea (§8.4). Invalid declarations are reported,
+    /// including declarations missing their accepted range label (D177, D184).
     fn read_parts(
         &mut self,
         snapshot: &Snapshot,
-        register: &str,
-        body: &str,
+        inputs: &RegisterInputs<'_>,
         bodies: &BTreeMap<String, String>,
     ) {
         let mut declared = BTreeSet::new();
-        for row in register_part_rows(body) {
-            let Some(address) = row.address else {
+        for row in &inputs.parts {
+            let register = &self.register;
+            let Some(address) = row.address.as_deref() else {
                 self.faults.push(json!({
                     "fault": "part-label",
                     "detail": format!(
@@ -509,7 +490,7 @@ impl View {
                     "part": address,
                 }));
             }
-            if !declared.insert(address.clone()) {
+            if !declared.insert(snapshot.canonical(address)) {
                 self.faults.push(json!({
                     "fault": "part-duplicate",
                     "detail": format!("[[{address}]] is declared twice under 词条分册"),
@@ -517,35 +498,46 @@ impl View {
                 }));
                 continue;
             }
-            let Some(card) = snapshot.by_address.get(&address) else {
-                self.faults.push(json!({
-                    "fault": "part-missing",
-                    "detail": format!("[[{address}]] is declared under 词条分册 but does not exist"),
-                    "card": register,
-                }));
-                self.parts.push(json!({"label": row.label, "address": address, "title": null, "exists": false, "place": "missing", "entries": 0}));
-                continue;
+            let card = match inputs.part_card(address) {
+                Ok(card) => card,
+                Err(reason) => {
+                    let (fault, place, detail, exists) = match reason {
+                        RegisterPartFault::Missing => (
+                            "part-missing", "missing",
+                            format!("[[{address}]] is declared under 词条分册 but does not exist"),
+                            false,
+                        ),
+                        RegisterPartFault::WrongType(CardType::Hub) => (
+                            "part-hub", "hub",
+                            format!("[[{address}]] is a Hub Card; a register part is an ordinary Idea Card"),
+                            true,
+                        ),
+                        RegisterPartFault::WrongType(kind) => (
+                            "part-type", "type",
+                            format!("[[{address}]] has type {}; a register part must be an Idea Card", kind.id()),
+                            true,
+                        ),
+                        RegisterPartFault::WrongPlace => (
+                            "part-place", "moved",
+                            format!("[[{address}]] is declared under 词条分册 but is not an immediate Side successor of [[{register}]]"),
+                            true,
+                        ),
+                    };
+                    self.faults.push(json!({"fault": fault, "detail": detail, "card": register}));
+                    self.parts.push(json!({
+                        "label": row.label,
+                        "address": address,
+                        "title": exists.then(|| snapshot.title(snapshot.canonical(address))),
+                        "exists": exists,
+                        "place": place,
+                        "entries": 0,
+                    }));
+                    continue;
+                }
             };
-            if card.card_type == crate::CardType::Hub {
-                self.faults.push(json!({
-                    "fault": "part-hub",
-                    "detail": format!("[[{address}]] is a Hub Card; a register part is an ordinary Idea Card"),
-                    "card": register,
-                }));
-                self.parts.push(json!({"label": row.label, "address": address, "title": snapshot.title(&address), "exists": true, "place": "hub", "entries": 0}));
-                continue;
-            }
-            if crate::parent_location(&address).as_deref() != Some(register) {
-                self.faults.push(json!({
-                    "fault": "part-place",
-                    "detail": format!("[[{address}]] is declared under 词条分册 but is not an immediate Side successor of [[{register}]]"),
-                    "card": register,
-                }));
-                self.parts.push(json!({"label": row.label, "address": address, "title": snapshot.title(&address), "exists": true, "place": "moved", "entries": 0}));
-                continue;
-            }
-            let part_body = bodies.get(&address).cloned().unwrap_or_default();
-            if !register_part_targets(&part_body).is_empty() {
+            let address = card.address.as_str();
+            let part_body = bodies.get(address).map_or("", String::as_str);
+            if !register_part_targets(part_body).is_empty() {
                 self.faults.push(json!({
                     "fault": "part-nested",
                     "detail": format!("[[{address}]] declares parts of its own; parts cannot contain parts"),
@@ -553,11 +545,11 @@ impl View {
                 }));
             }
             let before = self.entries.len();
-            self.add_rows(snapshot, &address, Some(&address), &part_body, bodies);
+            self.add_rows(snapshot, address, Some(address), &register_rows(part_body), bodies);
             self.parts.push(json!({
                 "label": row.label,
                 "address": address,
-                "title": snapshot.title(&address),
+                "title": snapshot.title(address),
                 "exists": true,
                 "place": "ok",
                 "entries": self.entries.len() - before,
@@ -575,11 +567,8 @@ impl View {
         snapshot: &Snapshot,
         sections: &BTreeMap<String, Vec<String>>,
     ) {
-        let parts: BTreeSet<&str> = self
-            .parts
-            .iter()
-            .filter_map(|part| part["address"].as_str())
-            .collect();
+        let navigation = self.navigation();
+        let parts = navigation.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let (confirmed, faults) = restatement_rows(snapshot, sections, &parts);
         self.faults.extend(faults);
         self.restatements = confirmed;
@@ -601,6 +590,7 @@ impl View {
         address: &str,
         body: &str,
     ) -> Vec<String> {
+        let address = snapshot.canonical(address);
         let mut terms = self
             .terms_by_card
             .get(address)
@@ -611,17 +601,18 @@ impl View {
         };
         if card.card_type == CardType::Hub
             || crate::is_tree_root(card)
-            || self.navigation(snapshot).contains(address)
+            || self.navigation().contains(address)
         {
             return terms;
         }
         let mut accepted: Vec<&str> = Vec::new();
+        let mut seen = HashSet::new();
         for entry in &self.entries {
             if !entry.complete() {
                 continue;
             }
             let label = entry.term.trim();
-            if !label.is_empty() && !accepted.contains(&label) {
+            if !label.is_empty() && seen.insert(label) {
                 accepted.push(label);
             }
         }
@@ -642,19 +633,13 @@ impl View {
     /// The Cards of this register's own navigation: the register, its declared parts, and every
     /// immediate Side successor that holds term rows (a part an interrupted publication left
     /// undeclared). They are ways in, never substance.
-    fn navigation(&self, snapshot: &Snapshot) -> BTreeSet<String> {
-        let mut navigation = BTreeSet::new();
-        navigation.insert(self.register.clone());
-        for part in &self.parts {
-            if let Some(address) = part["address"].as_str() {
-                navigation.insert(address.to_string());
-            }
-        }
-        navigation.extend(crate::hub::register_side_successors(
-            snapshot,
-            &self.register,
-        ));
-        navigation
+    fn navigation(&self) -> BTreeSet<String> {
+        self.parts
+            .iter()
+            .filter(|part| matches!(part["place"].as_str(), Some("ok" | "unlisted")))
+            .filter_map(|part| part["address"].as_str().map(str::to_string))
+            .chain(std::iter::once(self.register.clone()))
+            .collect()
     }
 
     /// The flattened, paged entry view. `entry_offset` and `entry_limit` page the entries;
@@ -944,10 +929,13 @@ impl Query {
     /// spacing (and case), so `学习 曲线` still names the label `学习曲线` and `学 习` the label
     /// `学习`; an exact label beats a prefix, which beats a partial hit.
     fn quality(&self, label: &str) -> Option<Quality> {
+        self.quality_of_key(&compact(&fold(label)))
+    }
+
+    fn quality_of_key(&self, label: &str) -> Option<Quality> {
         if self.is_empty() {
             return None;
         }
-        let label = compact(&fold(label));
         if !self
             .terms
             .iter()
@@ -1113,9 +1101,8 @@ fn register_parts(snapshot: &Snapshot) -> BTreeSet<String> {
         if card.hub_level != Some(crate::hub::HubLevel::Register) {
             continue;
         }
-        if let Some(parsed) = snapshot.parsed.get(&card.address) {
-            parts.extend(crate::hub::register_part_targets(&parsed.body));
-        }
+        let inputs = RegisterInputs::new(snapshot, &card.address);
+        parts.extend(inputs.declared_parts().map(|part| part.address.clone()));
     }
     parts
 }
@@ -1692,6 +1679,7 @@ fn term_candidates(
     candidates: &mut Vec<Candidate>,
 ) -> Scan {
     let mut scan = Scan::default();
+    let mut by_key = HashMap::new();
     'views: for view in &registers.views {
         for entry in &view.entries {
             if scan.count >= SEARCH_TERM_MAX {
@@ -1702,7 +1690,15 @@ fn term_candidates(
             if !entry.complete() {
                 continue;
             }
-            let Some(quality) = query.quality(&entry.term) else {
+            let key = compact(&fold(&entry.term));
+            let quality = match by_key.entry(key) {
+                hash_map::Entry::Occupied(known) => *known.get(),
+                hash_map::Entry::Vacant(slot) => {
+                    let quality = query.quality_of_key(slot.key());
+                    *slot.insert(quality)
+                }
+            };
+            let Some(quality) = quality else {
                 continue;
             };
             let targets = entry
@@ -1898,11 +1894,18 @@ fn lexical_candidates(
 /// The one register of a Workspace as an entry view, or none: the same discovery `registers` uses.
 /// A Workspace with two registers answers none, so the evidence never chooses between them
 /// (D299). `hub` reads it for the accepted terms that justify `one-book` advice (§8.2, D166).
-pub(crate) fn register_of(snapshot: &Snapshot, workspace: Workspace) -> Option<View> {
+pub(crate) fn register_of(
+    snapshot: &Snapshot,
+    workspace: Workspace,
+    bodies: Option<&BTreeMap<String, String>>,
+) -> Option<View> {
     // Restatement entries are search's own evidence (`fold_groups`), not part of this read.
     let sections = BTreeMap::new();
     match register_addresses(snapshot, workspace).as_slice() {
-        [at] => Some(read_view(snapshot, at, &sections)),
+        [at] => Some(match bodies {
+            Some(bodies) => View::read(snapshot, at, bodies, &sections),
+            None => read_view(snapshot, at, &sections),
+        }),
         _ => None,
     }
 }
@@ -2056,7 +2059,11 @@ impl Exclusions {
 /// a read projection over the supplied Snapshot: no model runs, no Link is walked, nothing is
 /// written — opening, laying, or replying writes no Link, and no viewing telemetry is recorded
 /// (S19-AC04, S19-AC06). The same read always gives the same Card; nothing rotates.
-pub(crate) fn distant(snapshot: &Snapshot, args: &DistantArgs) -> Result<Value> {
+pub(crate) fn distant(
+    snapshot: &Snapshot,
+    args: &DistantArgs,
+    card_id_of_row: impl FnOnce(i64) -> Result<String>,
+) -> Result<Value> {
     let focus = snapshot
         .by_address
         .get(args.at.trim())
@@ -2141,7 +2148,7 @@ pub(crate) fn distant(snapshot: &Snapshot, args: &DistantArgs) -> Result<Value> 
         excluded.add(Some(source.clone()), "linked");
     }
     if let Some(view) = &view {
-        for at in view.navigation(snapshot) {
+        for at in view.navigation() {
             excluded.add(Some(at), "navigation");
         }
     }
@@ -2178,10 +2185,11 @@ pub(crate) fn distant(snapshot: &Snapshot, args: &DistantArgs) -> Result<Value> 
     }
     let mut entries = 0usize;
     if let Some(view) = &view {
+        let terms = terms.iter().map(String::as_str).collect::<HashSet<_>>();
         let mut seq = 0usize;
         for entry in &view.entries {
             entries += 1;
-            if !entry.complete() || !terms.iter().any(|term| term == &entry.term) {
+            if !entry.complete() || !terms.contains(entry.term.as_str()) {
                 continue;
             }
             for target in &entry.targets {
@@ -2274,7 +2282,7 @@ pub(crate) fn distant(snapshot: &Snapshot, args: &DistantArgs) -> Result<Value> 
 
     let chosen = choose(offers, &focus_sources, &mut excluded);
     let candidate = match &chosen {
-        Some(offer) => Some(candidate_json(snapshot, offer, &focus_sources)?),
+        Some(offer) => Some(candidate_json(snapshot, offer, &focus_sources, card_id_of_row)?),
         None => None,
     };
     let register = match (&view, registers.as_slice()) {
@@ -2409,7 +2417,12 @@ fn statement_noun(snapshot: &Snapshot, address: &str) -> String {
 
 /// One candidate as the slot shows it: the Card, the evidence, and one line of explanation. It
 /// never claims a relation: a shared term is a way in, not a proven Link (D254, S19-AC01).
-fn candidate_json(snapshot: &Snapshot, offer: &Offer, focus_sources: &[String]) -> Result<Value> {
+fn candidate_json(
+    snapshot: &Snapshot,
+    offer: &Offer,
+    focus_sources: &[String],
+    card_id_of_row: impl FnOnce(i64) -> Result<String>,
+) -> Result<Value> {
     let card = snapshot
         .by_address
         .get(&offer.address)
@@ -2417,6 +2430,7 @@ fn candidate_json(snapshot: &Snapshot, offer: &Offer, focus_sources: &[String]) 
     let tree = crate::tree_id(&offer.address);
     Ok(json!({
         "address": card.address,
+        "card_id": card_id_of_row(card.row_id)?,
         "title": snapshot.title(&card.address),
         "workspace": card.workspace.id(),
         "tree": tree,
@@ -2545,22 +2559,16 @@ fn registers(snapshot: &Snapshot, sections: &BTreeMap<String, Vec<String>>) -> R
 /// bodies the projection carries, and its Workspace's confirmed restatement entries. The sections
 /// are supplied because search already scanned the archive for them (D209).
 fn read_view(snapshot: &Snapshot, register: &str, sections: &BTreeMap<String, Vec<String>>) -> View {
-    let body = snapshot
-        .parsed
-        .get(register)
-        .map(|parsed| parsed.body.clone())
-        .unwrap_or_default();
-    let mut wanted = BTreeSet::new();
-    for row in register_rows(&body) {
-        wanted.extend(row.targets);
-    }
-    for part in register_part_targets(&body) {
-        wanted.insert(part);
-    }
+    let inputs = RegisterInputs::new(snapshot, register);
     let mut bodies = BTreeMap::new();
-    for address in wanted {
+    for address in inputs.body_addresses() {
         if let Some(parsed) = snapshot.parsed.get(&address) {
-            bodies.insert(address.clone(), parsed.body.clone());
+            bodies.insert(address, parsed.body.clone());
+        }
+    }
+    for address in inputs.part_target_addresses(&bodies) {
+        if let Some(parsed) = snapshot.parsed.get(&address) {
+            bodies.insert(address, parsed.body.clone());
         }
     }
     // A register reports the entries of its own Workspace: an entry that names a Card of the other
@@ -2571,11 +2579,10 @@ fn read_view(snapshot: &Snapshot, register: &str, sections: &BTreeMap<String, Ve
         .filter(|(card, _)| snapshot.workspace(card) == workspace)
         .map(|(card, links)| (card.clone(), links.clone()))
         .collect::<BTreeMap<_, _>>();
-    View::read(snapshot, register, &bodies, &own)
+    View::from_inputs(snapshot, register, &inputs, &bodies, &own)
 }
 
 fn target(snapshot: &Snapshot, address: &str, bodies: &BTreeMap<String, String>) -> Target {
-    let tree = crate::tree_id(address).to_string();
     let Some(card) = snapshot.by_address.get(address) else {
         return Target {
             address: address.to_string(),
@@ -2584,7 +2591,7 @@ fn target(snapshot: &Snapshot, address: &str, bodies: &BTreeMap<String, String>)
             card_type: None,
             facet: None,
             workspace: None,
-            tree,
+            tree: crate::tree_id(address).to_string(),
             body: None,
             body_chars: 0,
             body_lines: 0,
@@ -2600,7 +2607,7 @@ fn target(snapshot: &Snapshot, address: &str, bodies: &BTreeMap<String, String>)
         card_type: Some(card.card_type.id()),
         facet: card.facet.as_ref().map(|facet| crate::model::Facet::id(facet).to_string()),
         workspace: Some(card.workspace.id()),
-        tree,
+        tree: snapshot.filing_tree(card).to_string(),
         body: Some(kept),
         body_chars: body.chars().count(),
         body_lines: body.lines().count(),
@@ -2669,11 +2676,11 @@ fn prose(body: &str) -> String {
 
 /// The accepted term labels as one matcher: a Card's title or prose states a term when the whole
 /// label occurs in it. Case is folded and the label's own spacing is kept, so `学习（个体行为）` is
-/// never widened into the bare word `学习`. The labels are grouped by their first character, so one
-/// Card's text is walked once instead of once per term.
+/// never widened into the bare word `学习`. Labels are indexed by their first two characters
+/// (or their only character), so a Card's text is walked once instead of once per term.
 struct TermIndex {
     folded: Vec<String>,
-    by_first: std::collections::HashMap<char, Vec<usize>>,
+    by_prefix: HashMap<(char, Option<char>), Vec<usize>>,
 }
 
 impl TermIndex {
@@ -2682,33 +2689,49 @@ impl TermIndex {
             .iter()
             .map(|label| label.to_lowercase())
             .collect::<Vec<_>>();
-        let mut by_first: std::collections::HashMap<char, Vec<usize>> =
-            std::collections::HashMap::new();
+        let mut by_prefix: HashMap<(char, Option<char>), Vec<usize>> = HashMap::new();
         for (index, label) in folded.iter().enumerate() {
-            if let Some(first) = label.chars().next() {
-                by_first.entry(first).or_default().push(index);
+            let mut chars = label.chars();
+            if let Some(first) = chars.next() {
+                by_prefix.entry((first, chars.next())).or_default().push(index);
             }
         }
-        Self { folded, by_first }
+        Self { folded, by_prefix }
+    }
+
+    fn for_each_match(&self, folded: &str, mut found: impl FnMut(usize, usize)) {
+        let mut chars = folded.char_indices().enumerate().peekable();
+        while let Some((position, (byte, first))) = chars.next() {
+            let second = chars.peek().map(|&(_, (_, second))| second);
+            for index in self
+                .by_prefix
+                .get(&(first, None))
+                .into_iter()
+                .chain(second.and_then(|second| self.by_prefix.get(&(first, Some(second)))))
+                .flatten()
+            {
+                if folded[byte..].starts_with(self.folded[*index].as_str()) {
+                    found(*index, position);
+                }
+            }
+        }
+    }
+
+    fn first_positions(&self, folded: &str) -> Vec<Option<usize>> {
+        let mut positions = vec![None; self.folded.len()];
+        self.for_each_match(folded, |index, position| {
+            positions[index].get_or_insert(position);
+        });
+        positions
     }
 
     /// The positions of the accepted labels the title or prose states, in label order.
     fn occurrences(&self, title: &str, body: &str) -> Vec<usize> {
-        let mut text = String::with_capacity(title.len() + body.len());
-        text.push_str(&title.to_lowercase());
-        text.push('\n');
-        text.push_str(&prose(body).to_lowercase());
+        let text = format!("{title}\n{}", prose(body)).to_lowercase();
         let mut found = BTreeSet::new();
-        for (at, ch) in text.char_indices() {
-            let Some(candidates) = self.by_first.get(&ch) else {
-                continue;
-            };
-            for index in candidates {
-                if text[at..].starts_with(self.folded[*index].as_str()) {
-                    found.insert(*index);
-                }
-            }
-        }
+        self.for_each_match(&text, |index, _| {
+            found.insert(index);
+        });
         found.into_iter().collect()
     }
 }
@@ -2938,7 +2961,6 @@ fn folded_question(question: &str) -> String {
 /// One accepted label of the supplied registers and the rows that write it, in register order.
 struct AcceptedLabel {
     label: String,
-    folded: String,
     /// The label's place among the supplied rows, so a tie is broken by the register's own order.
     order: usize,
     origins: Vec<Value>,
@@ -2957,6 +2979,7 @@ fn scoped_base(label: &str) -> Option<&str> {
 /// row's term with the Cards it names. An incomplete row is no evidence (D297).
 fn accepted_labels(views: &[View]) -> Vec<AcceptedLabel> {
     let mut labels: Vec<AcceptedLabel> = Vec::new();
+    let mut by_label: HashMap<&str, usize> = HashMap::new();
     let mut order = 0usize;
     for view in views {
         for entry in view.entries.iter().filter(|entry| entry.complete()) {
@@ -2970,26 +2993,28 @@ fn accepted_labels(views: &[View]) -> Vec<AcceptedLabel> {
                 .targets
                 .iter()
                 .filter(|target| target.exists)
-                .map(|target| target.address.clone())
-                .collect::<Vec<_>>();
-            match labels.iter_mut().find(|known| known.label == label) {
-                Some(known) => {
+                .map(|target| target.address.clone());
+            match by_label.entry(label) {
+                hash_map::Entry::Occupied(slot) => {
+                    let known = &mut labels[*slot.get()];
                     known.origins.push(origin);
-                    for target in targets {
-                        if !known.targets.contains(&target) {
-                            known.targets.push(target);
-                        }
-                    }
+                    known.targets.extend(targets);
                 }
-                None => labels.push(AcceptedLabel {
-                    label: label.to_string(),
-                    folded: label.to_lowercase(),
-                    order,
-                    origins: vec![origin],
-                    targets,
-                }),
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(labels.len());
+                    labels.push(AcceptedLabel {
+                        label: label.to_string(),
+                        order,
+                        origins: vec![origin],
+                        targets: targets.collect(),
+                    });
+                }
             }
         }
+    }
+    for label in &mut labels {
+        let mut seen = HashSet::new();
+        label.targets.retain(|target| seen.insert(target.clone()));
     }
     labels
 }
@@ -3006,57 +3031,55 @@ fn accepted_labels(views: &[View]) -> Vec<AcceptedLabel> {
 /// - the labels are ordered by first occurrence, then by the order the register writes them.
 fn question_terms(views: &[View], folded: &str) -> (Vec<QuestionTerm>, Vec<String>) {
     let labels = accepted_labels(views);
-    let position = |folded_label: &str| {
-        folded
-            .find(folded_label)
-            .map(|byte| folded[..byte].chars().count())
-    };
+    let names = labels.iter().map(|label| label.label.as_str()).collect::<Vec<_>>();
+    let index = TermIndex::new(&names);
+    let direct = index.first_positions(folded);
+    let mut matched = direct.clone();
     // Direct occurrences, before the sense expansion: a label contained in a longer one the
     // question also states is not a second concept.
-    let mut direct = labels
-        .iter()
-        .enumerate()
-        .filter_map(|(index, label)| position(&label.folded).map(|at| (index, at)))
-        .collect::<Vec<_>>();
-    let all = direct.clone();
-    direct.retain(|(index, _)| {
-        !all.iter().any(|(other, _)| {
-            other != index
-                && labels[*other].folded != labels[*index].folded
-                && labels[*other].folded.contains(&labels[*index].folded)
-        })
-    });
-    let mut matched = direct.clone();
+    for (longer, _) in direct.iter().enumerate().filter(|(_, at)| at.is_some()) {
+        index.for_each_match(&index.folded[longer], |shorter, _| {
+            if index.folded[shorter].len() < index.folded[longer].len() {
+                matched[shorter] = None;
+            }
+        });
+    }
+
+    let mut by_base: HashMap<&str, usize> = HashMap::new();
+    let mut scoped: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (label, name) in names.iter().enumerate() {
+        let Some(base) = scoped_base(name) else {
+            continue;
+        };
+        let base_index = *by_base.entry(base).or_insert_with(|| {
+            scoped.push((base, Vec::new()));
+            scoped.len() - 1
+        });
+        scoped[base_index].1.push(label);
+    }
     let mut ambiguous = Vec::new();
     // The senses of every bare base the question states, when it states none of them in full.
-    for label in &labels {
-        let Some(base) = scoped_base(&label.label) else {
+    let bases = scoped.iter().map(|(base, _)| *base).collect::<Vec<_>>();
+    let base_positions = TermIndex::new(&bases).first_positions(folded);
+    for ((base, senses), position) in scoped.into_iter().zip(base_positions) {
+        let Some(base_at) = position else {
             continue;
         };
-        let folded_base = base.to_lowercase();
-        let Some(base_at) = position(&folded_base) else {
-            continue;
-        };
-        let senses = labels
-            .iter()
-            .enumerate()
-            .filter(|(_, sense)| scoped_base(&sense.label) == Some(base))
-            .collect::<Vec<_>>();
-        let stated = senses
-            .iter()
-            .any(|(_, sense)| position(&sense.folded).is_some());
-        if stated {
+        if senses.iter().any(|&label| direct[label].is_some()) {
             continue;
         }
-        for (index, _) in &senses {
-            if !matched.iter().any(|(known, _)| known == index) {
-                matched.push((*index, base_at));
-            }
+        for &label in &senses {
+            matched[label].get_or_insert(base_at);
         }
-        if senses.len() > 1 && !ambiguous.iter().any(|term| term == base) {
+        if senses.len() > 1 {
             ambiguous.push(base.to_string());
         }
     }
+    let mut matched = matched
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, at)| at.map(|at| (index, at)))
+        .collect::<Vec<_>>();
     matched.sort_by_key(|(index, at)| (*at, labels[*index].order));
     let terms = matched
         .into_iter()
@@ -3077,27 +3100,13 @@ fn question_terms(views: &[View], folded: &str) -> (Vec<QuestionTerm>, Vec<Strin
 /// shared pair is too little evidence to justify a Card (D212, S15-AC03).
 const FALLBACK_BIGRAM_MIN: usize = 2;
 
-/// The characters a bigram overlap compares: case-folded letters and digits. Whitespace and
-/// punctuation carry no meaning of their own in a question, so they are left out of both sides.
-fn overlap_text(text: &str) -> String {
+/// Character bigrams of case-folded letters and digits, skipping whitespace and punctuation.
+fn bigrams(text: &str) -> impl Iterator<Item = (char, char)> + '_ {
+    let mut previous = None;
     text.chars()
         .filter(|ch| ch.is_alphanumeric())
         .flat_map(char::to_lowercase)
-        .collect()
-}
-
-/// The distinct character bigrams of one text, in first-occurrence order.
-fn bigrams(text: &str) -> Vec<(char, char)> {
-    let folded = overlap_text(text);
-    let chars = folded.chars().collect::<Vec<_>>();
-    let mut pairs = Vec::new();
-    for window in chars.windows(2) {
-        let pair = (window[0], window[1]);
-        if !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
-    pairs
+        .filter_map(move |ch| previous.replace(ch).map(|left| (left, ch)))
 }
 
 /// Whether a Card belongs to the question's Workspace filter (`all` keeps both Workspaces).
@@ -3109,21 +3118,19 @@ fn workspace_kept(snapshot: &Snapshot, workspace: Option<Workspace>, address: &s
 /// substantive Cards whose title or model name shares at least [`FALLBACK_BIGRAM_MIN`] character
 /// bigrams with the question, best overlap first, then in natural address order. Hubs, tree roots
 /// and the register's own navigation are ways in, never entries, so they never seed a question; the
-/// Workspace filter applies here as it does to an entry row's targets.
+/// Workspace filter applies here as it does to an entry row's targets. Return the bounded seeds
+/// and the total number of matches.
 fn fallback_seeds(
     snapshot: &Snapshot,
-    views: &[View],
+    navigation: &BTreeSet<String>,
     question: &str,
     workspace: Option<Workspace>,
-) -> Vec<(String, usize)> {
-    let asked = bigrams(question);
+) -> (Vec<(String, usize)>, usize) {
+    let asked = bigrams(question).collect::<HashSet<_>>();
     if asked.len() < FALLBACK_BIGRAM_MIN {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    let navigation = views
-        .iter()
-        .flat_map(|view| view.navigation(snapshot))
-        .collect::<BTreeSet<String>>();
+    let mut matched = Vec::new();
     let mut seeds = snapshot
         .cards
         .iter()
@@ -3133,20 +3140,33 @@ fn fallback_seeds(
         .filter(|card| workspace_kept(snapshot, workspace, &card.address))
         .filter_map(|card| {
             let title = &snapshot.parsed.get(&card.address)?.title;
-            let score = bigrams(title)
-                .into_iter()
-                .filter(|pair| asked.contains(pair))
-                .count();
-            (score >= FALLBACK_BIGRAM_MIN).then(|| (card.address.clone(), score))
+            matched.clear();
+            for pair in bigrams(title) {
+                if asked.contains(&pair) && !matched.contains(&pair) {
+                    matched.push(pair);
+                }
+            }
+            let score = matched.len();
+            (score >= FALLBACK_BIGRAM_MIN).then_some((card.address.as_str(), score))
         })
         .collect::<Vec<_>>();
-    seeds.sort_by(|left, right| {
+    let compare = |left: &(&str, usize), right: &(&str, usize)| {
         right
             .1
             .cmp(&left.1)
-            .then_with(|| crate::model::address_order(&left.0, &right.0))
-    });
-    seeds
+            .then_with(|| crate::model::address_order(left.0, right.0))
+    };
+    let total = seeds.len();
+    if total > ASK_SEED_MAX {
+        seeds.select_nth_unstable_by(ASK_SEED_MAX, compare);
+        seeds.truncate(ASK_SEED_MAX);
+    }
+    seeds.sort_by(compare);
+    let seeds = seeds
+        .into_iter()
+        .map(|(at, score)| (at.to_owned(), score))
+        .collect();
+    (seeds, total)
 }
 
 /// The archived display name of a question: the Spread schema's name limit is 80 characters, so
@@ -3382,8 +3402,8 @@ impl Walk {
 /// How many accepted terms one Card's own title and prose state: the lexical evidence that orders a
 /// frontier, so a Card that states the question's terms is walked before one that a Link merely
 /// arrived at.
-fn term_hits(snapshot: &Snapshot, labels: &[&str], address: &str) -> usize {
-    if labels.is_empty() {
+fn term_hits(snapshot: &Snapshot, index: &TermIndex, address: &str) -> usize {
+    if index.folded.is_empty() {
         return 0;
     }
     let Some(card) = snapshot.by_address.get(address) else {
@@ -3393,11 +3413,7 @@ fn term_hits(snapshot: &Snapshot, labels: &[&str], address: &str) -> usize {
         .parsed
         .get(address)
         .map_or("", |parsed| parsed.body.as_str());
-    let text = format!("{}\n{}", snapshot.title(address), prose(body)).to_lowercase();
-    labels
-        .iter()
-        .filter(|label| text.contains(label.to_lowercase().as_str()))
-        .count()
+    index.occurrences(&snapshot.title(address), body).len()
         + usize::from(card.card_type == CardType::Model)
 }
 
@@ -3409,13 +3425,10 @@ fn term_hits(snapshot: &Snapshot, labels: &[&str], address: &str) -> usize {
 fn walk(
     snapshot: &Snapshot,
     views: &[View],
+    navigation: &BTreeSet<String>,
     seeds: &[Seed],
     workspace: Option<Workspace>,
 ) -> Walk {
-    let navigation = views
-        .iter()
-        .flat_map(|view| view.navigation(snapshot))
-        .collect::<BTreeSet<String>>();
     let labels = views
         .iter()
         .flat_map(|view| view.entries.iter())
@@ -3423,6 +3436,7 @@ fn walk(
         .map(|entry| entry.term.trim())
         .filter(|label| !label.is_empty())
         .collect::<Vec<_>>();
+    let term_index = TermIndex::new(&labels);
     let mut read: BTreeMap<String, LinkScan> = BTreeMap::new();
     let mut walk = Walk::default();
     let mut visited: BTreeSet<String> = BTreeSet::new();
@@ -3435,7 +3449,7 @@ fn walk(
             origin: seed.origin.clone(),
             via_hub: seed.via_hub.clone(),
             term_index: seed.term_index,
-            lexical: term_hits(snapshot, &labels, &seed.address),
+            lexical: term_hits(snapshot, &term_index, &seed.address),
             bigrams: seed.bigrams,
             depth: 0,
             path: Vec::new(),
@@ -3496,7 +3510,7 @@ fn walk(
                     walk.skip("workspace");
                     continue;
                 }
-                let Some(role) = role_of(snapshot, &navigation, &neighbour) else {
+                let Some(role) = role_of(snapshot, navigation, &neighbour) else {
                     walk.skip("broken");
                     continue;
                 };
@@ -3519,7 +3533,7 @@ fn walk(
                 };
                 let mut path = node.path.clone();
                 path.push(step(from, to, direction, &link));
-                let lexical = term_hits(snapshot, &labels, &neighbour);
+                let lexical = term_hits(snapshot, &term_index, &neighbour);
                 walk.reached.push(Reached {
                     address: neighbour,
                     seed: node.seed.clone(),
@@ -3682,24 +3696,26 @@ pub(crate) fn gather(snapshot: &Snapshot, args: &AskArgs, revision: u64, identit
     // a Structure Card are ways in, so neither becomes an entry (D216, S15-AC04).
     let navigation = views
         .iter()
-        .flat_map(|view| view.navigation(snapshot))
+        .flat_map(View::navigation)
         .collect::<BTreeSet<String>>();
     let mut seeds: Vec<Seed> = Vec::new();
+    let mut seeded = HashMap::new();
     let mut excluded: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let push = |seeds: &mut Vec<Seed>, address: String, term: Option<String>, origin: Value| {
-        if seeds.iter().any(|seed| seed.address == address) {
-            return;
+    let mut push = |seed: Seed| {
+        if let hash_map::Entry::Vacant(slot) = seeded.entry(seed.address.clone()) {
+            slot.insert(());
+            seeds.push(seed);
         }
-        seeds.push(Seed {
-            address,
-            term,
-            origin,
-            bigrams: 0,
-            term_index: 0,
-            via_hub: None,
-        });
     };
     for (term_index, term) in terms.iter().enumerate() {
+        let seed = |address, via_hub| Seed {
+            address,
+            term: Some(term.term.clone()),
+            origin: term.origins.first().cloned().unwrap_or(Value::Null),
+            bigrams: 0,
+            term_index,
+            via_hub,
+        };
         for target in &term.targets {
             if !workspace_kept(snapshot, args.workspace, target) {
                 *excluded.entry("workspace").or_insert(0) += 1;
@@ -3714,25 +3730,20 @@ pub(crate) fn gather(snapshot: &Snapshot, args: &AskArgs, revision: u64, identit
                     let body = snapshot
                         .parsed
                         .get(target)
-                        .map_or(String::new(), |parsed| parsed.body.clone());
-                    for line in crate::hub::parse_body(&body).lines {
-                        if role_of(snapshot, &navigation, &line.target) == Some(Role::Substantive) {
-                            let address = line.target.clone();
-                            push(&mut seeds, address, Some(term.term.clone()), term.origins.first().cloned().unwrap_or(Value::Null));
-                            if let Some(seed) = seeds.last_mut() {
-                                seed.via_hub = Some(target.clone());
-                                seed.term_index = term_index;
-                            }
-                        } else {
+                        .map_or("", |parsed| parsed.body.as_str());
+                    for line in crate::hub::parse_body(body).lines {
+                        let member = snapshot.canonical(&line.target);
+                        if role_of(snapshot, &navigation, member) != Some(Role::Substantive) {
                             *excluded.entry("hub_member").or_insert(0) += 1;
+                        } else if !workspace_kept(snapshot, args.workspace, member) {
+                            *excluded.entry("workspace").or_insert(0) += 1;
+                        } else {
+                            push(seed(member.to_string(), Some(target.clone())));
                         }
                     }
                 }
                 Role::Substantive => {
-                    push(&mut seeds, target.clone(), Some(term.term.clone()), term.origins.first().cloned().unwrap_or(Value::Null));
-                    if let Some(seed) = seeds.last_mut() {
-                        seed.term_index = term_index;
-                    }
+                    push(seed(target.clone(), None));
                 }
                 other => *excluded.entry(other.excluded()).or_insert(0) += 1,
             }
@@ -3741,8 +3752,9 @@ pub(crate) fn gather(snapshot: &Snapshot, args: &AskArgs, revision: u64, identit
     // No accepted label matches the question: a small deterministic bigram overlap against titles
     // and model names seeds it instead, with a low-confidence explanation (D212, S15-AC03).
     let mut fallback = Value::Null;
-    if terms.is_empty() {
-        let candidates = fallback_seeds(snapshot, &views, &args.question, args.workspace);
+    let seeds_total = if terms.is_empty() {
+        let (candidates, total) =
+            fallback_seeds(snapshot, &navigation, &args.question, args.workspace);
         fallback = json!({
             "kind": "bigram",
             "confidence": "low",
@@ -3750,15 +3762,11 @@ pub(crate) fn gather(snapshot: &Snapshot, args: &AskArgs, revision: u64, identit
             "explanation": "No accepted register term matches the question. These Cards share character bigrams with its title only, so the match is low confidence; reformulate the question or name the term you mean.",
             "matched": candidates
                 .iter()
-                .take(ASK_SEED_MAX)
                 .map(|(address, score)| json!({"at": address, "bigrams": score}))
                 .collect::<Vec<_>>(),
         });
         for (address, score) in candidates {
-            if seeds.iter().any(|seed| seed.address == address) {
-                continue;
-            }
-            seeds.push(Seed {
+            push(Seed {
                 address,
                 term: None,
                 origin: Value::Null,
@@ -3767,11 +3775,13 @@ pub(crate) fn gather(snapshot: &Snapshot, args: &AskArgs, revision: u64, identit
                 via_hub: None,
             });
         }
-    }
-    let seeds_total = seeds.len();
+        total
+    } else {
+        seeds.len()
+    };
     seeds.truncate(ASK_SEED_MAX);
 
-    let mut walk = walk(snapshot, &views, &seeds, args.workspace);
+    let mut walk = walk(snapshot, &views, &navigation, &seeds, args.workspace);
     for (why, count) in excluded {
         *walk.excluded.entry(why).or_insert(0) += count;
     }
@@ -4022,6 +4032,9 @@ mod tests {
 
     #[test]
     fn an_equivalent_row_is_served_once_and_a_contradiction_stays_two_entries() {
+        let (temp, _) = archive(&[], &[], &[], "");
+        let mut snapshot = Snapshot::read(temp.path()).expect("snapshot");
+        snapshot.aliases.insert("~7#4".to_string(), "8/2".to_string());
         let mut view = View {
             register: "2/1".to_string(),
             entries: vec![
@@ -4033,7 +4046,11 @@ mod tests {
                 entry("学习", "3/1", Some("3/1"), 3, &["7/1"]),
                 // The same Cards in another order are the same entry: served once, not a fault.
                 entry("投资", "2/1", None, 5, &["8/1", "8/2"]),
-                entry("投资", "3/1", Some("3/1"), 4, &["8/2", "8/1"]),
+                entry("投资", "3/1", Some("3/1"), 4, &["~7#4", "8/1", "8/2"]),
+                // A duplicate can also match the second sense of a repeated label.
+                entry("学习", "3/1", Some("3/1"), 5, &["7/1"]),
+                entry("Growth", "2/1", None, 6, &["8/1"]),
+                entry("growth", "2/1", None, 7, &["8/1"]),
             ],
             faults: Vec::new(),
             parts: Vec::new(),
@@ -4041,10 +4058,10 @@ mod tests {
             restatements: Vec::new(),
             duplicates: Vec::new(),
         };
-        view.deduplicate();
+        view.deduplicate(&snapshot);
         view.mark_ambiguous_terms();
-        assert_eq!(view.entries.len(), 4, "the two leftover rows are served once");
-        assert_eq!(view.duplicates.len(), 2);
+        assert_eq!(view.entries.len(), 6);
+        assert_eq!(view.duplicates.len(), 3);
         assert_eq!(view.duplicates[0]["term"], json!("均衡"));
         assert_eq!(view.duplicates[0]["card"], json!("3/1"));
         assert_eq!(view.duplicates[0]["served_by"], json!("2/1"));
@@ -4054,6 +4071,11 @@ mod tests {
             json!("投资"),
             "the same Cards in another order are one entry: {:?}",
             view.duplicates
+        );
+        assert_eq!(view.duplicates[2]["served_line"], json!(3));
+        assert_eq!(
+            view.entries[3].targets.iter().map(|target| target.address.as_str()).collect::<Vec<_>>(),
+            ["8/1", "8/2"],
         );
         let conflicting = view
             .faults
@@ -4260,6 +4282,143 @@ mod tests {
         .expect("edit");
     }
 
+    #[test]
+    fn register_target_tree_follows_the_filing_coordinate_after_refile() -> Result<()> {
+        let (temp, register) = archive(&[], &[], &[], "");
+        let root = temp.path();
+        let run = |tool: &str, args: Value| {
+            crate::connection::run(root, crate::Access::Owner, tool, &args)
+        };
+        let origin = run(
+            "create_connection_tree",
+            json!({"title": "Origin", "workspace": "agent"}),
+        )?;
+        let home = run(
+            "create_connection_tree",
+            json!({"title": "Home", "workspace": "agent"}),
+        )?;
+        let origin_tree = origin["tree"].as_str().expect("origin tree");
+        let home_tree = home["tree"].as_str().expect("home tree");
+        let card = run(
+            "create_connection_card",
+            json!({
+                "tree": origin_tree,
+                "parent_coord": format!("{origin_tree}/0"),
+                "title": "Native",
+                "body": "Claim.",
+            }),
+        )?;
+        let handle = card["address"].as_str().expect("permanent handle");
+        let placed = run(
+            "add_coordinate",
+            json!({
+                "tree": home_tree,
+                "parent_coord_id": home["root_placement_id"],
+                "edge": "direct",
+                "target_at": handle,
+            }),
+        )?;
+        let mut args = json!({"at": handle, "to_coord_id": placed["coord_id"]});
+        let plan = run("refile_card", args.clone())?;
+        assert_eq!(plan["applied"], false);
+        for field in ["confirm", "expected_revision", "plan_hash"] {
+            args[field] = plan[field].clone();
+        }
+        let refiled = run("refile_card", args)?;
+        assert_eq!(refiled["applied"], true);
+        assert_eq!(refiled["address"], handle);
+        edit(root, &register, &format!("# Index\n\n## 词条\n- Native：[[{handle}]]\n"));
+
+        let sections = BTreeMap::new();
+        let snapshot = Snapshot::read(root)?;
+        let view = read_view(&snapshot, &register, &sections);
+        assert_eq!(view.entries[0].targets[0].address, handle);
+        assert_eq!(view.entries[0].targets[0].tree, home_tree);
+
+        let without_filing_metadata = snapshot.with_filing_trees(BTreeMap::new());
+        let view = read_view(&without_filing_metadata, &register, &sections);
+        assert_eq!(view.entries[0].targets[0].tree, origin_tree);
+        Ok(())
+    }
+
+    #[test]
+    fn a_register_hub_seeds_only_members_in_the_requested_workspace() {
+        let (temp, _) = archive(
+            &[],
+            &[("bookA", "# Agent claim\n\nIndependent agent evidence.\n")],
+            &[(
+                "bookA/1",
+                crate::ops::Successor::Side,
+                CardType::Hub,
+                "# Hub\n",
+            )],
+            "## 词条\n- Topic label：[[bookA/1|a]]\n",
+        );
+        let (human, _) = crate::ops::create_topic(
+            temp.path(),
+            crate::Access::Owner,
+            Workspace::Human,
+            "# Human claim\n\nIndependent human evidence.\n",
+        )
+        .expect("human Topic");
+        edit(
+            temp.path(),
+            "bookA/1|a",
+            &format!("# Hub\n\n- [[{human}]]: Human member.\n- [[bookA/1]]: Agent member.\n"),
+        );
+        let snapshot = Snapshot::read(temp.path()).expect("snapshot");
+        let mut args =
+            AskArgs::from_args(&json!({"question": "Topic label", "workspace": "agent"}))
+                .expect("question");
+        let value = gather(&snapshot, &args, 1, &json!({}));
+        assert_eq!(value["held"], "bookA/1", "{value}");
+        assert_eq!(value["counts"]["seeds"], 1, "{value}");
+        assert_eq!(value["excluded"]["workspace"], 1, "{value}");
+        assert_eq!(value["cards"].as_array().unwrap().len(), 1, "{value}");
+        assert_eq!(value["cards"][0]["workspace"], "agent");
+        assert_eq!(value["cards"][0]["via_hub"], "bookA/1|a");
+        assert_eq!(value["spread"]["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(value["spread"]["cards"][0]["at"], "bookA/1");
+
+        args.workspace = None;
+        let all = gather(&snapshot, &args, 1, &json!({}));
+        assert_eq!(all["held"], human.as_str(), "{all}");
+        assert_eq!(all["counts"]["seeds"], 2, "{all}");
+    }
+
+    #[test]
+    fn a_duplicate_hub_member_does_not_change_existing_seed_provenance() {
+        let (temp, register) = archive(
+            &[],
+            &[
+                ("bookA", "# First\n\nThe first claim.\n"),
+                ("bookB", "# Second\n\nThe second claim.\n"),
+            ],
+            &[(
+                "bookA/1",
+                crate::ops::Successor::Side,
+                CardType::Hub,
+                "# Hub\n\n- [[bookA/1]]: member.\n",
+            )],
+            "## 词条\n- Direct entry：[[bookA/1]] [[bookB/1]]\n- Listed entry：[[bookA/1|a]]\n",
+        );
+        let snapshot = Snapshot::read(temp.path()).expect("snapshot");
+        let args = AskArgs::from_args(&json!({"question": "Direct entry and listed entry"}))
+            .expect("question");
+        let value = gather(&snapshot, &args, 1, &json!({}));
+        let cards = value["cards"].as_array().expect("cards");
+        assert_eq!(value["matched_terms"], json!(["Direct entry", "Listed entry"]));
+        assert_eq!(cards.len(), 2, "{value}");
+        for (card, address) in cards.iter().zip(["bookA/1", "bookB/1"]) {
+            assert_eq!(card["at"], json!(address));
+            assert_eq!(card["seed"], json!(address));
+            assert_eq!(card["term"], json!("Direct entry"));
+            assert_eq!(card["origin"]["card"], json!(register));
+            assert_eq!(card["origin"]["line"], json!(2));
+            assert_eq!(card["via_hub"], Value::Null);
+        }
+    }
+
     /// Delete one Card, taking the confirmation word the plan returned.
     fn delete(root: &std::path::Path, at: &str) {
         let confirm = match crate::ops::delete(root, crate::Access::Owner, at, None, None)
@@ -4278,8 +4437,13 @@ mod tests {
         .expect("delete");
     }
 
-    fn distant_at(snapshot: &Snapshot, at: &str) -> Value {
-        distant(snapshot, &DistantArgs::new(at)).expect("a distant read")
+    fn distant(root: &std::path::Path, snapshot: &Snapshot, args: &DistantArgs) -> Result<Value> {
+        let conn = crate::open_db(root)?;
+        super::distant(snapshot, args, |row| crate::coord::card_id_of_row(&conn, row))
+    }
+
+    fn distant_at(root: &std::path::Path, snapshot: &Snapshot, at: &str) -> Value {
+        distant(root, snapshot, &DistantArgs::new(at)).expect("a distant read")
     }
 
     #[test]
@@ -4294,9 +4458,11 @@ mod tests {
             "## 词条\n- 多重均衡：[[bookB/1]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         let candidate = &value["candidate"];
         assert_eq!(candidate["address"], json!("bookB/1"), "{value}");
+        let conn = crate::open_db(temp.path()).expect("archive");
+        assert_eq!(candidate["card_id"], json!(crate::coord::card_id_of(&conn, "bookB/1").unwrap()));
         assert_eq!(candidate["title"], json!("多重均衡的另一种说法"));
         assert_eq!(candidate["workspace"], json!("agent"));
         assert_eq!(candidate["tree"], json!("bookB"));
@@ -4355,7 +4521,7 @@ mod tests {
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
         // The filing neighbour is offered first, but it is the focus's own Side successor.
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"]["address"], json!("bookB/1"), "{value}");
         assert_eq!(value["excluded"]["focus"], json!(1));
         assert_eq!(
@@ -4370,7 +4536,7 @@ mod tests {
             table: vec!["bookB/1".to_string(), " bookB/1 ".to_string()],
             reports: Vec::new(),
         };
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"], Value::Null, "{value}");
         assert_eq!(value["excluded"]["table"], json!(1), "one Card, listed twice");
         assert_eq!(value["scanned"]["table"], json!(1));
@@ -4417,7 +4583,7 @@ mod tests {
         );
         delete(temp.path(), "bookC/1");
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"]["address"], json!("bookB/1"), "{value}");
         assert_eq!(
             value["excluded"]["linked"],
@@ -4434,7 +4600,7 @@ mod tests {
             table: vec!["bookB/1".to_string()],
             reports: Vec::new(),
         };
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"], Value::Null, "{value}");
     }
 
@@ -4467,7 +4633,7 @@ mod tests {
             "## 词条\n- 多重均衡：[[bookC/1]] [[bookC/2]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(
             value["candidate"]["address"],
             json!("bookC/2"),
@@ -4484,7 +4650,7 @@ mod tests {
             table: vec!["bookC/2".to_string()],
             reports: Vec::new(),
         };
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(
             value["candidate"], Value::Null,
             "only the same statement is left: {value}"
@@ -4531,7 +4697,7 @@ mod tests {
             ),
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"], Value::Null, "{value}");
         assert_eq!(
             value["excluded"]["navigation"],
@@ -4564,7 +4730,7 @@ mod tests {
             "## 词条\n- 多重均衡：[[bookB/1]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"]["address"], json!("bookB/1"), "{value}");
         assert_eq!(
             value["candidate"]["evidence"]["sources"],
@@ -4595,7 +4761,7 @@ mod tests {
             "## 词条\n- 多重均衡：[[bookB/1]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "0/1");
+        let value = distant_at(temp.path(), &snapshot, "0/1");
         assert_eq!(value["candidate"], Value::Null, "{value}");
         assert_eq!(value["focus"]["terms"], json!(["多重均衡"]));
         assert_eq!(value["focus"]["sources"], json!([]));
@@ -4628,7 +4794,7 @@ mod tests {
             "## 词条\n- 多重均衡：[[bookA/1|a|1]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"], Value::Null, "{value}");
         assert_eq!(value["excluded"]["same_source"], json!(1), "{value}");
     }
@@ -4661,7 +4827,7 @@ mod tests {
             target: "bookB/1".to_string(),
             relation: Some("contrasts".to_string()),
         }];
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"]["source"], json!("bridge_report"), "{value}");
         assert_eq!(value["candidate"]["address"], json!("bookB/1"));
         assert_eq!(value["candidate"]["report"]["proposal"], json!("b003"));
@@ -4677,7 +4843,7 @@ mod tests {
             target: "bookB/9".to_string(),
             relation: Some("contrasts".to_string()),
         }];
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"]["source"], json!("register_term"), "{value}");
         assert_eq!(value["excluded"]["stale_report"], json!(1), "{value}");
         // A report target already on the Table or already reached by a Link is no suggestion.
@@ -4689,7 +4855,7 @@ mod tests {
             target: "bookB/1".to_string(),
             relation: None,
         }];
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"], Value::Null, "{value}");
 
         // A model head of another book with the same scoped model name is the third source.
@@ -4719,7 +4885,7 @@ mod tests {
             "## 词条\n- 学习（个体行为）：[[bookA/1|a]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"]["address"], json!("bookB/1|a"), "{value}");
         assert_eq!(value["candidate"]["source"], json!("model_name"));
         assert_eq!(value["candidate"]["term"], json!("学习（个体行为）"));
@@ -4769,7 +4935,7 @@ mod tests {
         ];
         // The first proposal names a Card already on the Table: the second current one answers.
         args.table = vec!["bookB/1".to_string()];
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"]["address"], json!("bookC/1"), "{value}");
         assert_eq!(value["candidate"]["report"]["proposal"], json!("b002"));
         assert_eq!(
@@ -4780,12 +4946,12 @@ mod tests {
         // A proposal whose target is gone is skipped as stale, and the next one answers.
         args.table.clear();
         args.reports[0].target = "bookZ/9".to_string();
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"]["address"], json!("bookC/1"), "{value}");
         assert_eq!(value["excluded"]["stale_report"], json!(1));
         // No current proposal left: the term evidence answers, never an invented report target.
         args.reports[1].target = "bookZ/8".to_string();
-        let value = distant(&snapshot, &args).expect("a distant read");
+        let value = distant(temp.path(), &snapshot, &args).expect("a distant read");
         assert_eq!(value["candidate"]["source"], json!("register_term"), "{value}");
         assert_eq!(value["excluded"]["stale_report"], json!(2));
     }
@@ -4817,15 +4983,15 @@ mod tests {
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
         assert_eq!(
-            distant_at(&snapshot, "bookA/1"),
-            distant_at(&snapshot, "bookA/1"),
+            distant_at(temp.path(), &snapshot, "bookA/1"),
+            distant_at(temp.path(), &snapshot, "bookA/1"),
             "the same read gives the same Card: it never rotates"
         );
         // The focus states only 多重均衡, so the 学习 entry is no evidence.
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["scanned"]["offers"], json!(1), "{value}");
         // A Card with no accepted term it states has no distant Card at all.
-        let value = distant_at(&snapshot, "bookC/1");
+        let value = distant_at(temp.path(), &snapshot, "bookC/1");
         assert_eq!(value["candidate"], Value::Null, "{value}");
         assert_eq!(value["focus"]["terms"], json!([]));
         // Evidence that disappears leaves the slot empty, never a substitute.
@@ -4835,11 +5001,11 @@ mod tests {
             "# 无关的陈述\n\n这一张卡不谈那个术语。\n\n来源：[[bookA]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("a fresh read");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"], Value::Null, "{value}");
         assert_eq!(value["focus"]["terms"], json!([]));
         // A Card that does not exist is an error, not an empty slot.
-        let error = distant(&snapshot, &DistantArgs::new("bookZ/9")).expect_err("no such Card");
+        let error = distant(temp.path(), &snapshot, &DistantArgs::new("bookZ/9")).expect_err("no such Card");
         assert_eq!(error.to_string(), "card `bookZ/9` does not exist");
     }
 
@@ -4863,7 +5029,7 @@ mod tests {
             "## 词条\n- 多重均衡：[[bookB/1]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["candidate"], Value::Null, "{value}");
         assert_eq!(
             value["focus"]["terms"],
@@ -4878,7 +5044,7 @@ mod tests {
             "# 一张提到别处的卡\n\n多重均衡来自策略互补。\n\n来源：[[bookA]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("a fresh read");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(value["focus"]["terms"], json!(["多重均衡"]), "{value}");
         assert_eq!(value["candidate"]["address"], json!("bookB/1"), "{value}");
     }
@@ -4901,7 +5067,7 @@ mod tests {
             "## 词条\n- 学习：[[bookB/1]]\n- 学习：[[bookC/1]]\n",
         );
         let snapshot = Snapshot::read(temp.path()).expect("snapshot");
-        let value = distant_at(&snapshot, "bookA/1");
+        let value = distant_at(temp.path(), &snapshot, "bookA/1");
         assert_eq!(
             value["candidate"], Value::Null,
             "the label names two senses: {value}"

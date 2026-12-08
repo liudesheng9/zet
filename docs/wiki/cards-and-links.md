@@ -14,11 +14,13 @@ paths:
   - "tests/card_types.rs"
   - "tests/term_links.rs"
   - "tests/term_lifecycle.rs"
-synced: 19a227d2b486
-updated: 2026-11-03
+synced: cbd3c82ebe3b
+updated: 2026-12-08
 ---
 
 # Cards, Workspaces and Links
+
+Owner: Xingtong Chen
 
 ## Purpose
 
@@ -53,13 +55,13 @@ This block holds the core vocabulary of ZT's card archive: what a Card's stored 
 - `Term content template` — the authored text of a named Term Card (S09, #152; design 11). A head opens with `术语：`, optional `原文：`, `不用：`, `类别：`, `首次定义：`, and the optional `自动链接：否`/`自动链接理由：` pair, then the fixed section order `释义`, `书中的说法`, `数学定义`, `等价形式`, `推导：…`, `极限与特例`, `例子`, `直觉`, `区别`, `常见误读`, `在本书中的作用`, and ends with `来源：[[book]] locator`. A part (a continuation) starts with `类别：` and `续：[[head]]`, carries only its continuation sections, keeps the same stored term name, and is titled `推导（续 k/n）：…`. The head lines are authored metadata, not prose: the language rules skip them, and T1/T2 read them.
 - `Automatic-link opt-out` — `自动链接：否` plus a nonempty `自动链接理由：…` on a head records that the term must stay unlinked; absence means enabled, a reason without the off line decides nothing, and only `否` is a recognized value (design 9.4, R0231). The list's four-column table gains no column or comment.
 - `Term continuation marker` — `（续见下卡）`, the line that ends a derivation chunk that is not the derivation's last Card. The renderer writes it when it partitions at a whole-step boundary, and T5 accepts it in place of the final `结果：` line; it never stands for truncated content.
-- `Regular Card` / `Tree root` — a Tree root is a Topic Card (`is_topic`) or a Literature Card (`is_lit`); `crate::is_tree_root` in `src/main.rs`. Only Regular Cards may have a type other than `idea`.
+- `Regular Card` / `Tree root` — the defining root of a Topic, Literature, or Connection tree is an Idea Card (`crate::is_tree_root`, `src/card_type.rs`). A Regular Card files at a non-root Coordinate. A Regular Card filed in a Connection tree may be an Idea, Event, or Finding Card.
 - `Literature Card` — the root of a Literature tree; its address is its Citation key and its title comes from BibTeX. `LiteratureMetadata { citation_key, title }` in `src/literature.rs`.
 - `Citation key` — the BibTeX entry key, matching `^[A-Za-z][A-Za-z0-9_-]{0,127}$`, never a Windows reserved filename stem, never a valid Location (it has no `/` and starts with a letter). Case-significant for lookup and Links; unique case-insensitively (enforced in `src/main.rs`).
-- `Workspace` — `Workspace::{Human, Agent}` in `src/workspace.rs`, stored as `human` / `agent`. Every tree belongs to one Workspace, read from its Tree root.
+- `Workspace` — `Workspace::{Human, Agent}` in `src/workspace.rs`, stored as `human` / `agent`. The owner Workspace holds the Card's Filing Coordinate. A Secondary Coordinate can stand in a different host Workspace, subject to the host Tree's admission rules (`src/coord.rs`, `src/connection.rs`).
 - `Access` — `Access::{Owner, Agent}` in `src/workspace.rs`: which Workspaces a client may change. Owner (Session, GUI, shell) changes both; Agent (the MCP server) changes only the agent Workspace.
-- `Zone` — the Topic zone and Literature zone of a Workspace; `WorkspaceCounts { topic_trees, literature_trees, cards }` counts their trees.
-- `Link` — a `[[target]]` macro in a Card body whose target is a Location or a Citation key. One occurrence is `LinkOccurrence { target, label, form, macro_range, target_range, label_range }` (`zt_check::text`, re-exported by `src/link.rs`); a Term link's `form` is `LinkForm::Term` and carries its `label` and `label_range`.
+- `Zone` — the Topic, Literature, or Connection grouping of a Workspace's trees.
+- `Link` — a `[[target]]` macro in a Card body. An ordinary target is a Location, Citation key, or Handle such as `~7#4`. A Term target is a Regular Location. One occurrence is `LinkOccurrence { target, label, form, macro_range, target_range, label_range }` (`zt_check::text`, re-exported by `src/link.rs`). A Term link's `form` is `LinkForm::Term` and carries its `label` and `label_range`. A `place:<coord_id>` Markdown bookmark takes the reader to a specific occurrence.
 - `Broken link` — a Link whose target Card does not exist; `BrokenLink { source_address, source_title, target, source_line }` and `LinkStatus::Broken` in `src/link.rs`.
 - `Link lifecycle` — `LinkLifecycle`: the set of Card snapshots (`CardSnapshot { address, title, body }`) against which Links are classified, validated, and turned into Reverse links and Broken links.
 
@@ -99,8 +101,9 @@ flowchart LR
     views --> ws
 ```
 
-- `src/card.rs` knows only the text format. It does not know Links: the Reverse link section is passed in as a string.
-- `src/link.rs` adds the root's meaning to the checker's lexical scan. `zt_check::text::parse_links` / `link_occurrences` own the macro shape, the Term label grammar, the code-span/fence exclusion, and the math-literal rule; `src/link.rs` validates the target grammar (an ordinary Link is a Location or a Citation key, a Term link is a Regular Location only), checks a new Term target is a head, and derives Reverse and Broken links. It calls back into `crate::is_valid_location`, `crate::is_valid_regular_location` (Location grammar, `src/main.rs`) and `literature::validate_citation_key`, and calls `card::reverse_section` to format Reverse links. It never touches SQLite: callers load `CardSnapshot`s (address, title, body) with `link_lifecycle` / `link_lifecycle_from_cards` in `src/main.rs`.
+- `src/card.rs` uses `split_card_text` from `tools/zt-check/src/text.rs` for the title, authored body, and generated Reverse links. It requires a nonempty heading for stored Cards and accepts an optional heading on a Literature edit.
+- `src/link.rs` adds application rules to the checker's lexical scan. `zt_check::text::parse_links` and `link_occurrences` own the macro shape, the Term label grammar, the code-span/fence exclusion, and the math-literal rule. `src/link.rs` validates target syntax with `coord::is_card_address` and `is_valid_regular_location`, checks that a new Term target is a head, and derives Reverse and Broken links. Write validation consults `coord::secondary_coordinate_at` for paths with the syntax of filing addresses. The lifecycle works from Card snapshots and Handle aliases.
+- When refreshing Reverse links, `src/link_index.rs` asks `coord::spellings` for the stored address and its live Handle aliases. In `src/coord.rs` the Card's exact Location and Citation key predicates use the separate address indexes.
 - `src/workspace.rs` reads Tree roots with `crate::load_card` and, for agent Access, scans every Card with `crate::load_cards`, `crate::parse_card_text`, and `LinkBody`.
 - `src/card_type.rs` checks one rule with `crate::is_tree_root`; the per-type field rules (facet, emphasis, level, form, hub level) live in `src/model.rs`, `src/math.rs`, and `src/hub.rs`.
 - `src/literature.rs` is standalone apart from `nom-bibtex`.
@@ -171,7 +174,7 @@ The rules for each type:
 | `resolve_list` | `fn(&Connection, at) -> Result<Card>` | The list a `get_terms {at}` names: the Card itself, the nearest list on its placement chain, or the one Term list of a tree root's tree. Errors name a card that does not exist, a Card that is neither a list nor under one, a tree with no list, and a tree with several lists (all addresses listed, none selected). |
 | `structure` | `fn(&Connection, at) -> Result<Value>` | The whole read: `rows`, `row_duplicates`, `heads`, `parts`, `unfiled`, `uses`, `faults` (the seven placement/coverage faults plus the T8 `extra_column` and `hidden_comment`; a T8 coverage fault carries its `rule`), `coverage`, and `complete`. See [MCP server](mcp-server.md#get_terms) for the reply. |
 | `is_head` | `fn(&Connection, at) -> Result<bool>` | Whether an address is a Term head right now: a named Term Card that is an immediate Side successor of a list. The one role a new Term use may name (S10, #151); a list, part, another type, or a missing Card answers `false`. |
-| `facts::label_of` | `fn(body, target) -> Option<String>` | The authored label of the first Term use of `target` in one body, read from the shared `LinkOccurrence` (`form`, `label`, `target`); it never splits `@` itself. |
+| `labels_by_target` | `fn(body) -> BTreeMap<String, Vec<String>>` | Collects authored Term-use labels in body order from the shared Link scan. `term::structure` parses each source once per request and uses the first label for the grouped `uses` row. It reports label mismatches and invalid targets by occurrence. |
 
 The seven faults (design 9.2) plus the two T8 table-shape faults (S09, #152), reported, never refused:
 
@@ -260,16 +263,22 @@ Title normalization (`normalize_title`): grouping braces `{` `}` are removed; an
 
 1. `literature::parse_metadata(bibtex)` gives the Citation key and title (`ops::create_literature`, `shell_create_literature`, Session `l`, GUI create).
 2. The client's text is parsed with `parse_literature_edit_text`; only its body is kept. The text becomes `compose_card_text(metadata.title, body, "")`.
-3. `insert_literature_card` (`src/main.rs`) validates the key again, refuses a key that exists case-insensitively (``Literature Card `<k>` already exists``), validates Links, inserts the row with `is_lit = 1`, the raw BibTeX, the Workspace, and type `idea`, and regenerates Reverse links.
+3. `insert_literature_card` (`src/archive.rs`) validates the key again, refuses a key that exists case-insensitively (``Literature Card `<k>` already exists``), validates Links, inserts the row with `is_lit = 1`, the raw BibTeX, the Workspace, and type `idea`, and regenerates Reverse links.
 4. A text edit (`update_literature_text`) re-parses the stored BibTeX and always replaces the title with the BibTeX title.
 5. A metadata edit (`ops::edit_metadata`, `update_literature_metadata`) with a new entry key renames the tree: `citation_rename_mapping` maps `Old -> New` and each `Old/<suffix> -> New/<suffix>`; a new key equal to the old one ignoring case, or used by another Card, is refused; agent Access runs `ensure_link_rewrites_allowed`; the client must confirm with `move`; the row, `apply_location_mapping_tx` (which rewrites Links with `LinkBody::rewrite_targets`), and Reverse links change in one transaction.
 
+### Authored artifact images
+
+`src/artifact.rs` reads Markdown image destinations in the authored Card text, up to the generated Reverse marker. It requires a stored image named by exactly 64 lowercase ASCII hexadecimal digits. The `artifact:` destination identifies image bytes. It creates no Card Link, Reverse link, or Tree Lock pin. See [Scholar bridge](scholar-bridge.md).
+
 ### Link recognition (`zt_check::text::parse_links`)
+
+Chart click targets follow moves through `src/link.rs::chart_target_ranges`. The shared `zt_check::text::chart_attribute_target_ranges` identifies quoted `data-zt` attributes outside comments and ordinary code examples. The Link module also recognizes eligible bracket targets inside chart fences. Chart targets use the separate derived chart index in `src/link_index.rs`.
 
 1. `zt_check::text::code_ranges` finds code: `scan_code` walks lines; a line with up to 3 spaces of indent and a run of 3 or more `` ` `` or `~` opens a fence; a line with the same character, a run at least as long, and nothing else closes it; an unclosed fence runs to the end of the text. In the prose between fences, `inline_code_ranges` pairs backtick runs of equal length; an unmatched run is literal text.
 2. The scanner finds each `[[`. If it lies in a code range, scanning jumps to the end of that range. Otherwise the macro is the text up to the next `]]`. A content with `@` is a `Term` form (split at the first `@` into label and target); otherwise it is `Ordinary`.
 3. A Term-like macro whose `[[` lies in an inline (`$…$`) or display (`$$…$$`) math range is literal and is skipped, so it is no occurrence; an ordinary macro in math stays an ordinary Link. A `$` inside a code span opens no math.
-4. Strict mode refuses a missing `]]`, a Term label that is empty, longer than 40 scalar values or on more than one line, a second `@`, and (in `src/link.rs`) a target outside the root grammar: an ordinary target must be a valid Location or Citation key, a Term target a Regular Location. After the last Link, any `]]` outside code is refused.
+4. Strict mode refuses a missing `]]`, a Term label that is empty, longer than 40 scalar values or on more than one line, a second `@`, and a target outside the grammar in `src/link.rs`. An ordinary target must have the syntax of a Location, Citation key, or Handle. A Term target requires a Regular Location. After the last Link, any `]]` outside code is refused.
 5. Tolerant mode (`for_rendering`) keeps malformed targets and labels (classified Broken later) and stops at a `[[` with no `]]`.
 
 ### Reverse links
@@ -301,7 +310,7 @@ stateDiagram-v2
 1. A new Topic or Literature Card names the Workspace of its new tree.
 2. `insert_card` (`src/main.rs`) refuses a Regular Card whose Workspace differs from `tree_workspace(location)`: ``card `<l>` belongs to the <a> workspace, not the <b> workspace``. `ops::create_successor` always passes the parent's Workspace.
 3. `move_plan` (`src/main.rs`) and `place.rs` call `ensure_same_workspace` for every client, so no Card moves between Workspaces. Literature tree Cards also cannot leave their tree, and Topic tree Cards cannot enter a Literature tree (`ensure_same_tree_kind_boundary`, `src/main.rs`).
-4. Links may cross Workspaces freely; addresses are unique across both.
+4. Links may cross Workspaces freely. Card citation addresses are unique across both. The Workspace of a Secondary Coordinate comes from its host Tree (`src/connection.rs`).
 5. Agent Access may delete an agent Card that a human Card links to (the human Card gets a Broken link), but may not make a change that would rewrite a human Card's body.
 
 ### Rules the code keeps
@@ -357,7 +366,7 @@ The Literature type does not sit in `cards`. `literature_types` holds one row pe
 
 `literature::ensure_type_table` creates the table and the trigger `literature_type_forget`, which removes the row when its Literature Card is deleted. A Literature Card with no row reads as `others`. The row key survives a Citation-key rename. The side table also lets a binary that predates it keep opening the archive, because `initialize_database` refuses an unknown `cards` column list. `Snapshot::literature_type` reads the type for summaries and tree rows.
 
-The table definition and its migrations are in `cards_table`, `ensure_card_type_column`, `ensure_workspace_column`, `ensure_finding_cards`, and `ensure_markdown_cards` in `src/main.rs` ([Service, CLI and storage](service-and-cli.md)). `metadata.card_format = 'markdown'` records that `from_legacy_text` has run.
+The table definition and its migrations are in `cards_table`, `ensure_card_type_column`, `ensure_workspace_column`, `ensure_finding_cards`, and `ensure_markdown_cards_on` in `src/archive.rs` ([Service, CLI and storage](service-and-cli.md)). `metadata.card_format = 'markdown'` records that `from_legacy_text` has run.
 
 ### Authored identity and a Lock (`card::authored_fingerprint`)
 
@@ -509,6 +518,12 @@ Gaps: no unit test drives `Access::ensure_link_rewrites_allowed`, `tree_workspac
 - **Stale test message.** In `tests/card_types.rs`, the assertion message "the schema accepts only the three Card types" predates Finding and Hub Cards; the check itself (refusing `fact`) is still right.
 
 ## Change history
+
+- `2026-12-08` — The shared chart attribute scanner keeps commented target examples out of chart Link indexing and rewriting.
+
+- `2026-12-08` — `src/card.rs` shares the Card envelope parser with the checker. `src/term.rs` reuses the source's parsed labels across a Term list read and preserves occurrence-level faults.
+- `2026-12-08` — P04 uses indexed exact-address predicates for live Handle alias lookup in `coord::spellings`.
+- `2026-12-08` — `src/artifact.rs` recognizes artifact references in authored Markdown image destinations, including images in Card headings.
 - `2026-11-24` — zt 0.65.0: `LinkBody::parse` accepts a handle (`[[~7]]`, `[[~7#4]]`) and refuses a coordinate (`~7/2`, `3/2+1`) or `place:` with a hint; `LinkLifecycle::with_aliases` and `Snapshot::from_cards_aliased` let a promoted handle reach its Card; `link_index::source_rekeyed` re-keys a promoted Card as a source only, and `refresh_reverse` reads every spelling of a target.
 - `2026-11-13` — zt 0.63.0: a chart's click targets follow their Cards. `link::chart_target_ranges` reads every `data-zt` value outside a non-chart fence and every `[[…]]` inside a chart fence; `link::rewrite_body` rewrites them after the Links, and `replace_link_locations` and the batch translation use it. `link_index::rewrite_sources` adds the Cards whose charts name a renamed Card (the new chart index, [Service and storage](service-and-cli.md)) to the Link sources, for `apply_location_mapping_tx`, the delete re-point, `ensure_link_rewrites_allowed` and the Lock gate's `check_link_rewrites`; the full-scan paths parse the charts too. Cause: zt-literature-organize moved models after zt-model-illustrate drew them, and their figures kept the old addresses. Tests: `link::tests::a_move_rewrites_the_card_addresses_a_chart_names`, `link_index::tests::chart_targets_follow_their_cards_through_moves_and_deletes`, `link_index::tests::a_move_that_would_rewrite_a_chart_in_a_locked_card_is_refused`.
 - `2026-11-05` — zt 0.58.0: the Literature type. `literature::LiteratureType`, the `literature_types` side table, and `ops::set_literature_type`, which every client calls. It writes nothing when the type is the same, and a change moves the archive revision. A dump records every type in `archive.json` under `literature_types`. Tests: `tests/literature_types.rs`.

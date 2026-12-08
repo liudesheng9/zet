@@ -25,6 +25,7 @@ use crate::ps;
 use crate::calls;
 use crate::check::Check;
 use crate::coverage;
+use crate::ledger::{add_manifest_owned, set_manifest_source};
 use crate::util;
 use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
@@ -449,28 +450,14 @@ fn under_anchor(address: &str, anchors: &[String]) -> bool {
 }
 
 fn owned_lines(path: &str, book: &str) -> Result<Vec<String>> {
-    Ok(file_lines(path)?
-        .into_iter()
+    Ok(crate::ledger::read_manifest_text(path)?
+        .lines()
         .map(|line| line.trim().to_string())
         .filter(|at| {
             !at.is_empty()
                 && (book.is_empty() || at == book || at.strip_prefix(book).is_some_and(|rest| rest.starts_with('/')))
         })
         .collect())
-}
-
-/// The files of a folder matching `prefix*.txt`, in name order (Get-ChildItem -Filter).
-fn matching_files(dir: &str, prefix: &str) -> Vec<String> {
-    let mut found: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.to_lowercase().starts_with(prefix) && n.to_lowercase().ends_with(".txt"))
-        .collect();
-    found.sort_by_key(|n| n.to_uppercase());
-    found.into_iter().map(|n| join_path(dir, &n)).collect()
 }
 
 /// The folder of the PowerShell scripts: ZT_DIGEST_SCRIPTS, else this repository's scripts\book-digest.
@@ -505,18 +492,31 @@ fn unique_temp(prefix: &str) -> String {
     std::env::temp_dir().join(name).to_string_lossy().into_owned()
 }
 
-/// Attach each catalogue Card's outgoing Links (and their kinds) from the box's Link list. The
+/// Attach each catalogue Card's outgoing Links (and their kinds) from the scoped Link list. The
 /// catalogue holds the Literature trees only (docs/literature-only-digest-design.md), so a Link
 /// from or to a Topic-tree Card is skipped; any other Card missing from it is an incomplete read.
-fn attach_book_links(metadata: &mut [Value], positions: &BTreeMap<String, usize>, graph: &Value) -> Result<()> {
+fn attach_book_links(
+    metadata: &mut [Value],
+    positions: &BTreeMap<String, usize>,
+    graph: &Value,
+) -> Result<HashMap<String, String>> {
     for card in metadata.iter_mut() {
         card["links"] = json!([]);
         card["kinds"] = json!({});
     }
+    let mut aliases = HashMap::new();
     let topic = zt_check::mcp::scope::is_topic_address;
     for link in graph["links"].as_array().context("incomplete book relationship list")? {
-        let source = link["source"].as_str().context("incomplete book Link source")?;
-        let target = link["target"].as_str().context("incomplete book Link target")?;
+        let source = link["source_address"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| link["source"].as_str())
+            .context("incomplete book Link source")?;
+        let target = link["target_address"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| link["target"].as_str())
+            .context("incomplete book Link target")?;
         if topic(source) || topic(target) {
             continue;
         }
@@ -526,13 +526,16 @@ fn attach_book_links(metadata: &mut [Value], positions: &BTreeMap<String, usize>
             if !positions.contains_key(target) {
                 bail!("incomplete book relationship target catalogue `{target}`");
             }
+            if let Some(authored) = link["target"].as_str().filter(|authored| *authored != target) {
+                aliases.insert(authored.to_owned(), target.to_owned());
+            }
             metadata[source_index]["links"].as_array_mut().unwrap().push(json!(target));
             if let Some(kind) = link["kind"].as_str() {
                 metadata[source_index]["kinds"][target] = json!(kind);
             }
         }
     }
-    Ok(())
+    Ok(aliases)
 }
 
 impl Compiler {
@@ -786,10 +789,8 @@ impl Compiler {
             }
             addresses.insert(format!("{book}/{n}"));
             let path = join_path(&staging, &format!("owned-g{n:02}.txt"));
-            if !Path::new(&path).is_file() {
-                bail!("incomplete group input: missing owned manifest `{path}`");
-            }
-            addresses.extend(owned_lines(&path, &book)?);
+            addresses.extend(owned_lines(&path, &book)
+                .with_context(|| format!("incomplete group input: owned manifest `{path}`"))?);
         }
         Ok(addresses.into_iter().collect())
     }
@@ -810,7 +811,7 @@ impl Compiler {
     fn invoke_scoped_audit_once(&mut self, dir: &str, group_only: bool) -> Result<AuditView> {
         let book = field(&self.state, "book");
         let revision = self.zt()?.cards(&[], "text")?.archive_revision;
-        let details = crate::snapshot::read_literature_trees(self.zt()?)?;
+        let mut details = crate::snapshot::read_literature_trees(self.zt()?)?;
         if details
             .iter()
             .any(|tree| tree["archive_revision"].as_u64() != Some(revision))
@@ -825,47 +826,33 @@ impl Compiler {
             bail!("no agent Literature tree `{book}`");
         }
         let mut metadata: Vec<Value> = details
-            .iter()
-            .flat_map(|tree| ps_items(&tree["cards"]))
+            .iter_mut()
+            .filter_map(|tree| tree["cards"].as_array_mut())
+            .flat_map(std::mem::take)
             .collect();
         let positions: BTreeMap<String, usize> = metadata
             .iter()
             .enumerate()
             .map(|(i, card)| (field(card, "address"), i))
             .collect();
-        if !group_only {
-            let graph = self
-                .zt()?
-                .call("list_links", json!({}))
-                .context("incomplete book relationship read")?;
-            attach_book_links(&mut metadata, &positions, &graph)?;
-        }
-        let catalogue_index = audit::book_of::book_index(&details, &metadata);
+        let catalogue_index = (!group_only).then(|| audit::book_of::book_index(&details, &metadata));
         let mut declared = BTreeSet::new();
         let addresses: Vec<String> = if group_only {
             self.group_addresses()?
         } else {
+            let catalogue_index = catalogue_index.as_ref().unwrap();
             let staging = field(&self.state, "staging");
             if !staging.is_empty() {
-                let files = std::fs::read_dir(&staging)
+                let files = crate::ledger::list_manifest_files(Path::new(&staging), "owned-g")
                     .with_context(|| format!("incomplete ownership staging `{staging}`"))?;
                 // A group a settled adoption closed names Cards the reorganized tree moved.
                 let closed = closed_groups(&staging);
-                for entry in files {
-                    let entry = entry
-                        .with_context(|| format!("incomplete ownership staging `{staging}`"))?;
-                    let name = entry.file_name().to_string_lossy().to_lowercase();
-                    if !name.starts_with("owned-g") || !name.ends_with(".txt") {
-                        continue;
-                    }
+                for path in files {
+                    let name = path.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
                     if name.trim_start_matches("owned-g").trim_end_matches(".txt").parse::<i64>().is_ok_and(|n| closed.contains(&n)) {
                         continue;
                     }
-                    if !entry.file_type()?.is_file() {
-                        bail!("owned manifest is not a file: {}", entry.path().display());
-                    }
-                    let path = entry.path().to_string_lossy().into_owned();
-                    declared.extend(owned_lines(&path, &self.book_key())?);
+                    declared.extend(owned_lines(&path.to_string_lossy(), &self.book_key())?);
                 }
             }
             let mut selected = declared.clone();
@@ -879,6 +866,18 @@ impl Compiler {
                     .map(|card| field(card, "address")),
             );
             selected.into_iter().collect()
+        };
+        let aliases = if !group_only {
+            let graph = self
+                .zt()?
+                .list_links_for(&addresses, Some(revision))
+                .context("incomplete book relationship read")?;
+            if graph["archive_revision"].as_u64().is_some_and(|found| found != revision) {
+                bail!("incomplete book relationship read: changing read view");
+            }
+            attach_book_links(&mut metadata, &positions, &graph)?
+        } else {
+            HashMap::new()
         };
         let selected: BTreeSet<String> = addresses.iter().cloned().collect();
         let owned = self.zt()?.cards(&addresses, "text")?;
@@ -923,7 +922,7 @@ impl Compiler {
                 required.insert(at.clone());
             }
         }
-        if !group_only {
+        if let Some(catalogue_index) = &catalogue_index {
             for card in &metadata {
                 if catalogue_index
                     .category
@@ -958,30 +957,42 @@ impl Compiler {
                 rows.insert(at, metadata[position].clone());
             }
         }
-        let graph: Vec<Value> = metadata
-            .iter()
-            .map(|metadata| {
-                let mut card = rows
-                    .get(&field(metadata, "address"))
-                    .unwrap_or(metadata)
-                    .clone();
-                card["parent"] = card["parent_address"].clone();
-                card
-            })
+        let literature: HashSet<_> = details.iter()
+            .filter(|tree| field(tree, "kind") == "literature")
+            .map(|tree| field(tree, "tree"))
+            .filter(|tree| !group_only || tree == &book)
             .collect();
-        let index = audit::book_of::book_index(&details, &graph);
+        let mut anchors = HashMap::new();
+        for card in &metadata {
+            let tree = field(card, "tree");
+            if literature.contains(&tree)
+                && field(card, "address").split_once('/').is_some_and(|(_, slot)| {
+                    !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                *anchors.entry(tree).or_default() += 1;
+            }
+        }
+        for card in rows.values_mut() {
+            card["parent"] = card["parent_address"].clone();
+        }
         let mut inbound: HashMap<String, Vec<String>> = HashMap::new();
         let mut kinded: HashMap<String, i64> = HashMap::new();
         if !group_only {
-            for card in &graph {
+            for card in &metadata {
+                let Some(links) = card["links"].as_array().filter(|links| !links.is_empty()) else {
+                    continue;
+                };
                 let source = field(card, "address");
-                let category = index
-                    .category
-                    .get(&source)
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                let kinds = ps::keys(&card["kinds"]);
-                for target in ps::select_unique(ps_items(&card["links"]).iter().map(s)) {
+                // The scoped relationship rows locate the targets. The text view carries
+                // their authored reasoning kinds, keyed by the spelling used in the body.
+                let source_card = rows.get(&source).unwrap_or(card);
+                let category = zt_check::graph::category(source_card, &literature, &anchors);
+                let kinds: Vec<_> = ps::keys(&source_card["kinds"])
+                    .into_iter()
+                    .map(|target| aliases.get(&target).cloned().unwrap_or(target))
+                    .collect();
+                for target in ps::select_unique(links.iter().map(s)) {
                     if !selected.contains(&target) {
                         continue;
                     }
@@ -999,11 +1010,8 @@ impl Compiler {
         let mut entries = Vec::new();
         let mut by = HashMap::new();
         for (at, mut card) in rows {
-            let category = index
-                .category
-                .get(&at)
-                .cloned()
-                .context("incomplete group category metadata")?;
+            anyhow::ensure!(positions.contains_key(&at), "incomplete group category metadata");
+            let category = zt_check::graph::category(&card, &literature, &anchors);
             let primary = selected.contains(&at);
             card["category"] = json!(if primary {
                 category.as_str()
@@ -1013,15 +1021,23 @@ impl Compiler {
             card["book"] = if primary {
                 json!(book)
             } else {
-                json!(index.book_of.get(&at))
+                json!(if let Some(index) = &catalogue_index {
+                    index.book_of.get(&at).map(String::as_str)
+                } else {
+                    (field(&card, "workspace") == "agent" && field(&card, "tree") == book)
+                        .then_some(book.as_str())
+                })
             };
-            card["parent"] = card["parent_address"].clone();
             card["kinds"] = json!(ps::keys(&card["kinds"]));
             if !group_only {
                 card["inbound"] = json!(inbound.get(&at).cloned().unwrap_or_default());
                 card["inbound_kinded"] = json!(kinded.get(&at).copied().unwrap_or(0));
             }
-            if primary && is_in(&category, WRITABLE) || (primary && self.p.model_review && category == "model") {
+            if primary
+                && (is_in(&category, WRITABLE)
+                    || (!group_only && is_in(&category, &["event", "finding"]))
+                    || (self.p.model_review && category == "model"))
+            {
                 entries.push(card.clone());
             }
             by.insert(ci(&at), cards.len());
@@ -1204,14 +1220,7 @@ impl Compiler {
         if staging.is_empty() {
             return Ok(());
         }
-        for file in matching_files(&staging, "owned-g") {
-            let lines: Vec<String> = file_lines(&file)?.iter().map(|l| l.trim().to_string()).collect();
-            if is_in(from, &lines) {
-                util::append_text(&file, &format!("{new}\n"))?;
-                return Ok(());
-            }
-        }
-        Ok(())
+        add_manifest_owned(Path::new(&staging), from, new)
     }
 
     /// The book's Citation key: the plan's option, else the retained state's. A step run alone
@@ -1248,7 +1257,7 @@ impl Compiler {
         let Some(path) = self.src_log(n) else {
             return Ok(());
         };
-        util::append_text(&path, &format!("{address}\t{span}\n"))
+        set_manifest_source(&path, address, span)
     }
 
     /// Replace a Card's record in its group's source log with a usable line range (#187).
@@ -1259,10 +1268,7 @@ impl Compiler {
         let Some(path) = self.src_log(n) else {
             return Ok(());
         };
-        let mut lines: Vec<String> = if Path::new(&path).is_file() { file_lines(&path)? } else { Vec::new() };
-        lines.retain(|line| line.split_once('\t').is_none_or(|(at, _)| !eq(at.trim(), address)));
-        lines.push(format!("{address}\t{span}"));
-        util::write_text(&path, &format!("{}\n", lines.join("\n")))?;
+        set_manifest_source(&path, address, span)?;
         self.state["src"][address] = json!(span);
         Ok(())
     }
@@ -1592,14 +1598,14 @@ impl Compiler {
         if staging.is_empty() {
             return Ok(groups);
         }
-        for name in ps::child_files(staging, "owned-g", ".txt") {
+        for path in crate::ledger::list_manifest_files(Path::new(staging), "owned-g")? {
+            let name = path.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
             let number: i64 = name
                 .trim_start_matches("owned-g")
                 .trim_end_matches(".txt")
                 .parse()
                 .unwrap_or(0);
-            let path = join_path(staging, &name);
-            for at in owned_lines(&path, &self.book_key())? {
+            for at in owned_lines(&path.to_string_lossy(), &self.book_key())? {
                 groups.insert(ci(&at), number);
             }
         }
@@ -1863,8 +1869,8 @@ impl Compiler {
             owned = Some(set);
         }
         if !p.staging.is_empty() {
-            for file in matching_files(&p.staging, "src-g") {
-                for line in file_lines(&file)? {
+            for file in crate::ledger::list_manifest_files(Path::new(&p.staging), "src-g")? {
+                for line in crate::ledger::read_manifest_text(&file.to_string_lossy())?.lines() {
                     if let Some((at, src)) = line.split_once('\t')
                         && !src.trim().is_empty()
                     {
@@ -3393,9 +3399,11 @@ mod tests {
         let graph = json!({"links": [
             {"source": "3/1", "target": "Book2020/1", "broken": false},
             {"source": "Book2020/1|a", "target": "3/1", "broken": false, "kind": "rests-on"},
-            {"source": "Book2020/1|a", "target": "Book2020/1", "broken": false, "kind": "rests-on"}
+            {"source": "source-handle", "source_address": "Book2020/1|a",
+             "target": "target-handle", "target_address": "Book2020/1", "broken": false, "kind": "rests-on"}
         ]});
-        attach_book_links(&mut metadata, &positions, &graph).unwrap();
+        let aliases = attach_book_links(&mut metadata, &positions, &graph).unwrap();
+        assert_eq!(aliases["target-handle"], "Book2020/1");
         assert_eq!(metadata[1]["links"], json!(["Book2020/1"]));
         assert_eq!(metadata[1]["kinds"], json!({"Book2020/1": "rests-on"}));
         assert_eq!(metadata[0]["links"], json!([]));

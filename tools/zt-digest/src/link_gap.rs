@@ -47,7 +47,7 @@ pub(crate) fn is_book_place(target: &str) -> bool {
     BOOK_PLACE.is_match(target)
 }
 
-/// The archive-wide facts the classification needs: every authored Link, both registers, the
+/// The archive facts the classification needs: inbound authored Links, both registers, the
 /// Literature trees, and the anchor count per tree.
 pub(crate) struct Archive {
     pub links: Vec<(String, String)>,
@@ -117,7 +117,7 @@ impl Archive {
         }
     }
 
-    /// The archive-wide facts of one read: every authored Link, both registers, and the title
+    /// The archive facts of one read: the supplied Links, both registers, and the title
     /// catalogue that classifies anchors and Literature trees.
     pub(crate) fn from_views(
         trees: &[Value],
@@ -126,13 +126,22 @@ impl Archive {
     ) -> Result<Archive> {
         let mut links = Vec::new();
         for row in ps::ps_items(&links_view["links"]) {
-            let (source, target) = (s(&row["source"]), s(&row["target"]));
+            let source = row["source_address"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| row["source"].as_str())
+                .unwrap_or_default();
+            let target = row["target_address"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| row["target"].as_str())
+                .unwrap_or_default();
             // A Link from or to a Topic tree is idea-grow's; it closes no gap of a Literature Card.
-            if zt_check::mcp::scope::is_topic_address(&source) || zt_check::mcp::scope::is_topic_address(&target) {
+            if zt_check::mcp::scope::is_topic_address(source) || zt_check::mcp::scope::is_topic_address(target) {
                 continue;
             }
             if !source.is_empty() && !target.is_empty() {
-                links.push((source, target));
+                links.push((source.to_owned(), target.to_owned()));
             }
         }
         let mut register = HashSet::new();
@@ -163,7 +172,7 @@ impl Archive {
             if eq(&s(&tree["kind"]), "literature") {
                 literature.insert(s(&tree["tree"]));
             }
-            for card in ps::ps_items(&tree["cards"]) {
+            for card in tree["cards"].as_array().into_iter().flatten() {
                 let address = s(&card["address"]);
                 if is_book_place(&address) && address.contains('/') {
                     *anchors.entry(s(&tree["tree"])).or_default() += 1;
@@ -442,8 +451,7 @@ pub(crate) fn position_paragraphs(body: &str) -> Vec<String> {
         .collect()
 }
 
-/// The one archive read: the owned Cards' text facts, every authored Link, both registers, and the
-/// The one archive read: the owned Cards' text facts, every authored Link, both registers, and the
+/// The one archive read: the owned Cards' text facts and inbound Links, both registers, and the
 /// title catalogue that classifies anchors and Literature trees. A changing view reads the whole set
 /// again (util::CHANGING_VIEW_WAITS) and is refused only after the last wait: the read is pure, so it
 /// is safe inside a step that holds a claim (liu2026managing beside haeckl2026dont, 2026-11-11).
@@ -457,6 +465,7 @@ pub(crate) fn read(zt: &mut Zt, book: &str, addresses: &[String]) -> Result<Fact
 }
 
 fn read_once(zt: &mut Zt, book: &str, addresses: &[String]) -> Result<Facts> {
+    // The title export is filtered to Literature on the server.
     let trees = crate::snapshot::read_literature_trees(zt)?;
     let revision = trees
         .first()
@@ -466,11 +475,10 @@ fn read_once(zt: &mut Zt, book: &str, addresses: &[String]) -> Result<Facts> {
     if read.archive_revision != revision {
         bail!("incomplete gap read: changing view between titles and Card bodies");
     }
-    let mut cards = BTreeMap::new();
-    for card in &read.cards {
-        cards.insert(ps::key(&s(&card["address"])), card.clone());
-    }
-    let links_view = zt.call("list_links", json!({}))?;
+    let cards = read.cards.into_iter()
+        .map(|card| (ps::key(&s(&card["address"])), card))
+        .collect();
+    let links_view = zt.list_links_for(addresses, Some(revision))?;
     let mut register_views = Vec::new();
     for workspace in ["agent", "human"] {
         register_views.push(zt.call(
@@ -602,14 +610,14 @@ mod tests {
         assert_eq!(gaps[0].gaps.len(), 1);
         assert_eq!(gaps[0].gaps[0].at, "K/1|a");
         assert_eq!(gaps[0].gaps[0].reasons, vec![ORPHAN.to_string()]);
-        // The same Card with an authored inbound Link from another Card is not an orphan.
-        let read = facts(
-            vec![
-                anchor("在全书中的位置：承接 [[0/1]]。"),
-                idea("K/1|a", "K/1", "依赖 [[0/1]] 的成本论证。", json!({"12/1": "rests-on"})),
-            ],
-            vec![("K/1", "K/1|a")],
-        );
+        // A Link authored through a Handle still reaches the Card's filing address.
+        let mut read = read;
+        let graph = json!({"links": [{
+            "source": "source-handle", "source_address": "K/1",
+            "target": "target-handle", "target_address": "K/1|a"
+        }]});
+        read.links = Archive::from_views(&[], &graph, &[]).unwrap().links;
+        assert_eq!(read.links, vec![("K/1".to_string(), "K/1|a".to_string())]);
         let gaps = classify(&read, &[group(&["K/1", "K/1|a"], "K/1")]).unwrap();
         assert!(gaps[0].is_empty());
     }

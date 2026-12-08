@@ -31,6 +31,7 @@ mod text;
 
 use crate::args::Args;
 use crate::calls;
+use crate::ledger::edit_manifests_locked;
 use crate::model::{read_calls, read_one};
 use crate::ps::{self, CiMap, NL, eq, field, is_in, join, pipe, s, truthy};
 use crate::util;
@@ -341,19 +342,29 @@ pub(crate) fn exercise_faults(projection: &Value, cards_of: &dyn Fn(&str) -> Vec
             .collect::<Vec<_>>()
             .join("\n")
     };
-    // Twelve characters of a passage after its own lead-in (a label, `提示：`, `（解：`).
+    // Twelve characters of a passage after its own lead-in (a label, `提示：`, `（解：`, or bracketed `\[提示：...]`).
     let opening_full = |text: &str| -> String {
         let t = squeeze(text);
-        let t = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
-        let after_punct = t.trim_start_matches(['。', '.', '；', ';', '，', ',']);
-        let t = if after_punct.starts_with("提示") || after_punct.starts_with("Hint") { after_punct } else { t };
-        t.trim_start_matches("提示").trim_start_matches("Hint").trim_start_matches(['：', ':', '（', '(']).trim_start_matches("解").trim_start_matches(['：', ':']).to_string()
+        let t = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '*');
+        let after_punct = t.trim_start_matches(['。', '.', '；', ';', '，', ',', '[', '【', '（', '(']);
+        let has_hint = after_punct.starts_with("提示") || after_punct.starts_with("Hint");
+        let bracketed_hint = has_hint && (t.starts_with('[') || t.starts_with('【'));
+        let t = if has_hint { after_punct } else { t };
+        let res = t
+            .trim_start_matches("提示")
+            .trim_start_matches("Hint")
+            .trim_start_matches(['：', ':', '（', '('])
+            .trim_start_matches("解")
+            .trim_start_matches(['：', ':']);
+        let res = if bracketed_hint { res.trim_end_matches([']', '】']) } else { res };
+        res.to_string()
     };
     let opening = |text: &str| -> String { opening_full(text).chars().take(12).collect() };
     let title_label = |title: &str| -> Option<String> {
-        let t = title.trim_start_matches("习题").trim();
+        let t = title.trim();
+        let t = t.strip_prefix("习题").or_else(|| t.strip_prefix("问题")).unwrap_or(t).trim();
         let end = t.find(['：', ':'])?;
-        let label = &t[..end];
+        let label = t[..end].trim_end_matches('*');
         (!label.is_empty() && label.chars().all(|c| c.is_ascii_digit() || c == '.')).then(|| label.trim_end_matches('.').to_string())
     };
     let card_source_spans = |card: &Value| -> Vec<(String, usize, usize)> {
@@ -1554,7 +1565,8 @@ impl Compiler {
         }
         if self.p.apply && !pending_theories.is_empty() {
             let keyed: Vec<(String, Value)> = pending_theories.iter().map(|(_, k, c)| (k.clone(), c.clone())).collect();
-            let receipts = calls::invoke_identified_keys(self.zt()?, &keyed)?;
+            // Theory allocation uses the receipt's address directly and requires strict readback.
+            let receipts = calls::invoke_identified_keys_with_chunk_cb(self.zt()?, &keyed, |_, _| Ok(()))?;
             for ((pos, _, _), receipt) in pending_theories.into_iter().zip(receipts.into_iter()) {
                 let address = field(&receipt["result"], "address");
                 if let Some(map) = theories[pos].as_object_mut() {
@@ -1827,16 +1839,41 @@ impl Compiler {
     }
 
     fn step_boundary(&mut self) -> Result<()> {
+        let index = read_math_artifact(&join(&self.work, "index.json"))?;
+        let allocation = read_math_artifact(&self.units_file())?;
+        let faults = math_denominator_faults(index.as_ref(), allocation.as_ref(), true);
+        if let Some((rule, fault)) = faults.first() {
+            anyhow::bail!("{rule}: {fault}");
+        }
+        let index = index.as_ref().context("the boundary statement index is missing")?;
+        let sections = prepared_sections(&self.p.staging, &self.manifest)?;
+        if let Some(fault) = math_source_fault(&index["projection"], &sections) {
+            anyhow::bail!("M19: {fault}");
+        }
+        let allocation = allocation.as_ref().context("the boundary allocation is missing")?;
+        let units = pipe(&allocation["units"]);
+        let mut addresses = std::collections::HashSet::new();
+        if units.iter().any(|unit| {
+            let address = field(unit, "address");
+            address.is_empty() || !addresses.insert(ps::key(&address))
+        }) {
+            anyhow::bail!("M0: the boundary denominator has missing or duplicate unit addresses");
+        }
         let bw = self.boundary_work();
         std::fs::create_dir_all(join(&bw, "out"))?;
         let mut todo: Vec<(Value, Value, Vec<String>)> = Vec::new();
         let mut unbuilt = 0usize;
         let forms: Vec<&str> = std::iter::once("definition").chain(RESULTS.iter().copied()).collect();
-        for u in self.unit_addresses()? {
+        for u in units.into_iter().cloned() {
             if !is_in(&field(&u, "form"), &forms) {
                 continue;
             }
             let model = self.get(&u["address"], "get_model")?;
+            if model["head"]["address"] != u["address"]
+                || !model["parts"].is_array() || !model["math"].is_object()
+            {
+                anyhow::bail!("M0: an incomplete Model read for boundary unit {}", field(&u, "address"));
+            }
             if !boundary_ready(&model) {
                 unbuilt += 1;
                 continue;
@@ -2956,8 +2993,7 @@ pub(crate) fn skeleton_op_key(
 }
 
 /// Deterministically rebuilds `owned-gNN.txt` and `src-gNN.txt` from settled `made` addresses and
-/// `units` metadata (`util::write_atomic`), deduplicating entries while keeping any existing
-/// non-unit lines verbatim (`A17`).
+/// `units` metadata, deduplicating entries while keeping existing non-unit records (`A17`).
 pub(crate) fn reconcile_skeleton_group_logs(
     staging: &str,
     groups: &[Value],
@@ -2968,6 +3004,7 @@ pub(crate) fn reconcile_skeleton_group_logs(
         .iter()
         .filter_map(|u| made.get(&field(u, "id")).and_then(Value::as_str).map(str::to_string))
         .collect();
+    let mut group_logs = Vec::new();
     for g in groups {
         let n = ps::int(&g["n"])?;
         let gid = format!("g{}", ps::d2(n));
@@ -2984,18 +3021,27 @@ pub(crate) fn reconcile_skeleton_group_logs(
             })
             .collect();
         let owned_path = join(staging, &format!("owned-{gid}.txt"));
-        if !unit_rows.is_empty() || ps::exists(&owned_path) {
+        let src_path = join(staging, &format!("src-{gid}.txt"));
+        group_logs.push((owned_path, src_path, unit_rows));
+    }
+
+    type Update<'a> = (&'a str, Box<dyn FnOnce(&str) -> Result<Option<String>> + 'a>);
+    let mut updates: Vec<Update<'_>> = Vec::new();
+    for (owned_path, src_path, unit_rows) in &group_logs {
+        let all_unit_addrs = &all_unit_addrs;
+        updates.push((owned_path, Box::new(move |text| {
+            if text.is_empty() && unit_rows.is_empty() {
+                return Ok(None);
+            }
             let mut out_lines: Vec<String> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            if ps::exists(&owned_path) {
-                for line in util::read_text(&owned_path)?.lines() {
-                    let addr = line.trim();
-                    if !addr.is_empty() && !all_unit_addrs.contains(addr) && seen.insert(addr.to_string()) {
-                        out_lines.push(addr.to_string());
-                    }
+            for line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
+                let addr = line.trim();
+                if !addr.is_empty() && !all_unit_addrs.contains(addr) && seen.insert(addr.to_string()) {
+                    out_lines.push(addr.to_string());
                 }
             }
-            for (addr, _) in &unit_rows {
+            for (addr, _) in unit_rows {
                 if seen.insert(addr.clone()) {
                     out_lines.push(addr.clone());
                 }
@@ -3005,32 +3051,32 @@ pub(crate) fn reconcile_skeleton_group_logs(
             } else {
                 format!("{}\n", out_lines.join("\n"))
             };
-            util::write_atomic(&owned_path, &body)?;
-        }
-        let src_path = join(staging, &format!("src-{gid}.txt"));
-        if !unit_rows.is_empty() || ps::exists(&src_path) {
+            Ok(Some(body))
+        })));
+        updates.push((src_path, Box::new(move |text| {
+            if text.is_empty() && unit_rows.is_empty() {
+                return Ok(None);
+            }
             let mut src_lines: Vec<String> = Vec::new();
             let mut seen_src: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
             let mut seen_raw: std::collections::HashSet<String> = std::collections::HashSet::new();
-            if ps::exists(&src_path) {
-                for line in util::read_text(&src_path)?.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
+            for line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((addr, src)) = trimmed.split_once('\t') {
+                    let addr = addr.trim();
+                    if !all_unit_addrs.contains(addr)
+                        && seen_src.insert((addr.to_string(), src.trim().to_string()))
+                    {
+                        src_lines.push(format!("{addr}\t{}", src.trim()));
                     }
-                    if let Some((addr, src)) = trimmed.split_once('\t') {
-                        let addr = addr.trim();
-                        if !all_unit_addrs.contains(addr)
-                            && seen_src.insert((addr.to_string(), src.trim().to_string()))
-                        {
-                            src_lines.push(format!("{addr}\t{}", src.trim()));
-                        }
-                    } else if !all_unit_addrs.contains(trimmed) && seen_raw.insert(line.to_string()) {
-                        src_lines.push(line.to_string());
-                    }
+                } else if !all_unit_addrs.contains(trimmed) && seen_raw.insert(line.to_string()) {
+                    src_lines.push(line.to_string());
                 }
             }
-            for (addr, src) in &unit_rows {
+            for (addr, src) in unit_rows {
                 if seen_src.insert((addr.clone(), src.clone())) {
                     src_lines.push(format!("{addr}\t{src}"));
                 }
@@ -3040,10 +3086,10 @@ pub(crate) fn reconcile_skeleton_group_logs(
             } else {
                 format!("{}\n", src_lines.join("\n"))
             };
-            util::write_atomic(&src_path, &body)?;
-        }
+            Ok(Some(body))
+        })));
     }
-    Ok(())
+    edit_manifests_locked(updates)
 }
 
 /// The skeleton heads a crashed allocation wrote but never recorded: a typed Model Card whose body
@@ -3131,6 +3177,120 @@ pub(crate) fn missing_units(allocation: &Value, heads: &[Value]) -> Vec<String> 
     out
 }
 
+fn read_math_artifact(path: &str) -> Result<Option<Value>> {
+    Path::new(path).is_file().then(|| read_json(path)).transpose()
+}
+
+/// Bind the unit denominator to the settled source projection before inspecting present heads.
+fn math_denominator_faults(
+    index: Option<&Value>,
+    allocation: Option<&Value>,
+    math_required: bool,
+) -> Vec<(&'static str, String)> {
+    let mut faults = Vec::new();
+    if !math_required && index.is_none() && allocation.is_none() {
+        return faults;
+    }
+    if index.is_none() {
+        faults.push(("M0", "the settled statement projection math/index.json is missing".into()));
+    }
+    if allocation.is_none() {
+        faults.push(("M0", "the frozen allocation math/units.json is missing".into()));
+    }
+    let Some(index) = index else { return faults };
+    let projection = &index["projection"];
+    if projection["complete"] == false || index["complete"] == false {
+        faults.push(("M19", "the statement index marks its source projection incomplete".into()));
+    }
+    let (Some(objects), Some(leaves), Some(projection_faults)) = (
+        projection["objects"].as_array(),
+        projection["leaves"].as_array(),
+        projection["faults"].as_array(),
+    ) else {
+        faults.push(("M19", "the statement index has an incomplete source projection".into()));
+        return faults;
+    };
+    let hash = source_projection_hash(projection);
+    if index["projection_hash"].as_str() != Some(hash.as_str())
+        || projection["hash"].as_str() != Some(hash.as_str())
+    {
+        faults.push(("M19", "the statement index does not match its source projection hash".into()));
+    }
+    for fault in projection_faults {
+        faults.push(("M19", format!("{}: {}", field(fault, "code"), field(fault, "detail"))));
+    }
+    let mut object_ids = std::collections::HashSet::new();
+    let mut expected = std::collections::BTreeMap::new();
+    for object in objects {
+        let id = field(object, "id");
+        if id.is_empty() || !object_ids.insert(id.clone()) {
+            faults.push(("M19", format!("invalid or duplicate projected object id: {id}")));
+        }
+        if field(object, "destination") == format!("unit:{id}") {
+            expected.insert(id, field(object, "kind"));
+        }
+    }
+    let mut leaf_ids = std::collections::HashSet::new();
+    for leaf in leaves {
+        let id = field(leaf, "id");
+        if id.is_empty() || !leaf_ids.insert(id.clone()) {
+            faults.push(("M19", format!("invalid or duplicate projected leaf id: {id}")));
+        }
+        if field(leaf, "obligation") == "write"
+            && (!object_ids.contains(&field(leaf, "object_id")) || field(leaf, "destination").is_empty())
+        {
+            faults.push(("M19", format!("leaf {id} has no primary owner")));
+        }
+    }
+    if let Some(allocation) = allocation
+        && allocation["index_hash"].as_str() != Some(hash.as_str())
+    {
+        faults.push(("M0", "the allocation math/units.json was made from another statement index".into()));
+    }
+    for (name, artifact) in [("math/index.json", index)].into_iter()
+        .chain(allocation.map(|allocation| ("math/units.json", allocation)))
+    {
+        if artifact["complete"] == false {
+            faults.push(("M0", format!("{name} marks its unit denominator incomplete")));
+        }
+        let Some(units) = artifact["units"].as_array() else {
+            faults.push(("M0", format!("{name} has no unit denominator")));
+            continue;
+        };
+        let mut seen = std::collections::HashSet::new();
+        for unit in units {
+            let id = field(unit, "object_id");
+            let form = field(unit, "form");
+            if form.is_empty() || expected.get(&id) != Some(&form) || !seen.insert(id.clone()) {
+                faults.push(("M0", format!("{name} has an unexpected, duplicate, or mismatched unit {id}")));
+            }
+        }
+        for id in expected.keys().filter(|id| !seen.contains(*id)) {
+            faults.push(("M0", format!("the projection's unit {id} is missing from {name}")));
+        }
+    }
+    faults
+}
+
+/// Join the projection's source denominator to the actual staged sections, including leaves
+/// whose text has no Model Card to count.
+fn math_source_fault(projection: &Value, sections: &[index::Section]) -> Option<String> {
+    let hashes: Map<String, Value> = sections.iter().map(|section| {
+        (section.file.clone(), json!(crate::canon::sha256_hex(section.lines.join("\n").as_bytes())))
+    }).collect();
+    if projection["source"]["sections"].as_object() != Some(&hashes) {
+        return Some("the source projection does not cover the prepared section texts".into());
+    }
+    let projected: std::collections::HashSet<&str> = pipe(&projection["leaves"])
+        .into_iter()
+        .filter_map(|leaf| leaf["leaf"].as_str())
+        .collect();
+    sections.iter()
+        .flat_map(|section| source::leaves(&section.file, &section.lines))
+        .find(|leaf| !projected.contains(leaf.id.as_str()))
+        .map(|leaf| format!("the source projection has no coverage for leaf {}", leaf.id))
+}
+
 /// The M1–M18 report of one book: every indexed unit and Theory Card with the rules it
 /// breaks, without writing anything. `math -Step check` writes it; the ledger's
 /// `math-check` compares the same read against the retained audit (R241).
@@ -3153,30 +3313,46 @@ pub(crate) fn check_value(zt: &mut Zt, key: &str, staging: &str) -> Result<Value
         let mut add = |rule: &str, address: Value, text: Value| {
             faults.push(obj(vec![("rule", json!(rule)), ("address", address), ("text", text)]));
         };
-        // M0: every indexed unit of the frozen allocation is a unit head of the tree now.
-        let allocation_path = join(&join(staging, "math"), "units.json");
-        if Path::new(&allocation_path).is_file() {
-            let allocation = read_json(&allocation_path)?;
-            for gap in missing_units(&allocation, &heads) {
-                add("M0", json!(key), json!(format!("the indexed unit {gap} is not a unit of the tree")));
-            }
-            // P1a: the denominator is the settled projection, not the allocation: a unit the
-            // allocation leaves out is missing too, and an allocation from another index counts nothing.
-            let index_path = join(&join(staging, "math"), "index.json");
-            if Path::new(&index_path).is_file() {
-                let index = read_json(&index_path)?;
-                if allocation["index_hash"] != index["projection_hash"] {
-                    add("M0", json!(key), json!("the allocation math/units.json was made from another statement index"));
-                }
-                // M19 (P1a): every leaf that owes a claim has exactly one primary owner in the settled projection.
-                for f in ps::list(&index["projection"]["faults"]) {
-                    add("M19", json!(key), json!(format!("{}: {}", field(f, "code"), field(f, "detail"))));
-                }
-                for l in ps::list(&index["projection"]["leaves"]) {
-                    if field(l, "obligation") == "write" && !l["destination"].is_string() {
-                        add("M19", json!(key), json!(format!("leaf {} has no primary owner", field(l, "id"))));
+        if !tree["cards"].is_array() || tree["complete"] == false {
+            add("M0", json!(key), json!("the tree read has an incomplete Card denominator"));
+        }
+        let manifest = read_math_artifact(&join(staging, "manifest.json"))?;
+        let type_is_math = pipe(&tree["cards"]).iter().any(|card| card["literature_type"] == "mathematics");
+        let math_required = type_is_math || !heads.is_empty()
+            || manifest.as_ref().is_some_and(|manifest| manifest["run_contract"]["variant"] == "math");
+        let work = join(staging, "math");
+        let allocation = read_math_artifact(&join(&work, "units.json"))?;
+        let index = read_math_artifact(&join(&work, "index.json"))?;
+        for (rule, fault) in math_denominator_faults(index.as_ref(), allocation.as_ref(), math_required) {
+            add(rule, json!(key), json!(fault));
+        }
+        let sections = match (&index, &manifest) {
+            (Some(index), Some(manifest)) if manifest["groups"].is_array() => {
+                match prepared_sections(staging, manifest) {
+                    Ok(sections) => {
+                        if let Some(fault) = math_source_fault(&index["projection"], &sections) {
+                            add("M19", json!(key), json!(fault));
+                        }
+                        sections
+                    }
+                    Err(error) => {
+                        add("M19", json!(key), json!(format!("incomplete prepared source: {error}")));
+                        Vec::new()
                     }
                 }
+            }
+            (Some(_), _) if math_required => {
+                add("M19", json!(key), json!("the prepared section denominator is missing from manifest.json"));
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        // M0: every indexed unit of the frozen allocation is a unit head of the tree now.
+        if let Some(allocation) = &allocation {
+            for gap in missing_units(allocation, &heads) {
+                add("M0", json!(key), json!(format!("the indexed unit {gap} is not a unit of the tree")));
+            }
+            if let Some(index) = &index {
                 // M21 (P1a): every exercise has one faithful Card in its chapter's exercise group.
                 // Each chapter's own exercise group, read once with bodies (and optional retained src spans).
                 let cards_book_src = {
@@ -3187,45 +3363,66 @@ pub(crate) fn check_value(zt: &mut Zt, key: &str, staging: &str) -> Result<Value
                         Map::new()
                     }
                 };
+                let manifest_groups = manifest.as_ref().map(|m| pipe(&m["groups"])).unwrap_or_default();
                 let mut by_chapter: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
-                for c in ps::list(&allocation["chapters"]).into_iter().filter(|c| c["exercise_group"].is_number()) {
-                    let g = field(c, "exercise_group");
+                for c in ps::list(&allocation["chapters"]) {
+                    let chapter_id = field(c, "chapter_id");
+                    let mut grp_nums: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+                    if let Some(n) = c["exercise_group"].as_i64() {
+                        grp_nums.insert(n);
+                    }
+                    for g in ps::list(&c["exercise_groups"]) {
+                        if let Some(n) = g.as_i64() {
+                            grp_nums.insert(n);
+                        }
+                    }
+                    for o in ps::list(&index["projection"]["objects"]) {
+                        if field(o, "kind") == "exercise" && field(&o["key"], "chapter") == chapter_id {
+                            for sp in ps::list(&o["statement"]) {
+                                let sec = field(sp, "section");
+                                for mg in &manifest_groups {
+                                    if let Some(n) = mg["n"].as_i64()
+                                        && pipe(&mg["sections"]).into_iter().any(|x| eq(&s(x), &sec))
+                                    {
+                                        grp_nums.insert(n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if grp_nums.is_empty() {
+                        continue;
+                    }
                     let in_set: Vec<String> = pipe(&tree["cards"])
                         .into_iter()
                         .map(|x| field(x, "address"))
-                        .filter(|a| *a == format!("{key}/{g}") || a.starts_with(&format!("{key}/{g}|")))
+                        .filter(|a| grp_nums.iter().any(|g| *a == format!("{key}/{g}") || a.starts_with(&format!("{key}/{g}|"))))
                         .collect();
                     let mut cards: Vec<Value> = Vec::new();
-                    for chunk in in_set.chunks(100) {
-                        let reply = zt.call("get_cards", json!({ "addresses": chunk, "view": "text" }))?;
-                        for item in ps::list(&reply["cards"]) {
-                            let mut card = item.clone();
-                            let addr = field(&card, "address");
-                            if card.get("src").is_none_or(|v| !truthy(v))
-                                && let Some(src_val) = cards_book_src.get(&addr)
-                            {
-                                card["src"] = src_val.clone();
+                    match zt.cards(&in_set, "text") {
+                        Ok(read) if tree["archive_revision"].as_u64().is_none_or(|rev| rev == read.archive_revision) => {
+                            for mut card in read.cards {
+                                let addr = field(&card, "address");
+                                if card.get("src").is_none_or(|v| !truthy(v))
+                                    && let Some(src_val) = cards_book_src.get(&addr)
+                                {
+                                    card["src"] = src_val.clone();
+                                }
+                                cards.push(card);
                             }
-                            cards.push(card);
                         }
+                        Ok(_) => add("M21", json!(key), json!(format!("exercise Card read for {chapter_id} changed archive revision"))),
+                        Err(error) => add("M21", json!(key), json!(format!("incomplete exercise Card read for {chapter_id}: {error}"))),
                     }
-                    by_chapter.insert(field(c, "chapter_id"), cards);
+                    by_chapter.insert(chapter_id, cards);
                 }
-                let lines = |file: &str| ps::read_lines(&join(staging, &format!("sections\\{file}"))).unwrap_or_default();
+                let lines = |file: &str| sections.iter().find(|section| section.file == file)
+                    .map(|section| section.lines.clone()).unwrap_or_default();
                 let cards_of = |chapter: &str| by_chapter.get(chapter).cloned().unwrap_or_default();
                 for f in exercise_faults(&index["projection"], &cards_of, &lines) {
                     add("M21", json!(key), json!(f));
                 }
-                let allocated: Vec<String> = pipe(&allocation["units"]).into_iter().map(|u| field(u, "object_id")).collect();
-                for o in ps::list(&index["projection"]["objects"]) {
-                    let id = field(o, "id");
-                    if field(o, "destination") == format!("unit:{id}") && !allocated.iter().any(|a| a == &id) {
-                        add("M0", json!(key), json!(format!("the projection's unit {id} has no allocation")));
-                    }
-                }
             }
-        } else {
-            add("M0", json!(key), json!("the frozen allocation math/units.json is missing"));
         }
         for (i, head) in heads.iter().enumerate() {
             let model = models.get(i).cloned().unwrap_or(Value::Null);
@@ -3234,6 +3431,13 @@ pub(crate) fn check_value(zt: &mut Zt, key: &str, staging: &str) -> Result<Value
             let card = read_one(zt, "get_card", json!({ "at": address }))?;
             let body = field(&card, "body");
             let at = || json!(address);
+            if model["head"]["address"].as_str() != Some(address.as_str())
+                || !model["parts"].is_array() || !model["math"].is_object()
+                || !card["body"].is_string()
+            {
+                add("M0", at(), json!("the math Model or Card read is incomplete"));
+                continue;
+            }
             if eq(&form, "theory") {
                 for f in pipe(&model["math"]["faults"]) {
                     add("M17", at(), f["fix"].clone());
@@ -3550,6 +3754,28 @@ mod tests {
         let of = |cards: Vec<Value>| move |chapter: &str| if chapter == "ch1" { cards.clone() } else { Vec::new() };
         let f = exercise_faults(&projection, &of(good.clone()), &lines);
         assert!(f.is_empty(), "{f:?}");
+
+        // Bracketed hints (long & <12-char short), 问题 headings, and starred problems (* 6.) pass M21.
+        let p_proj = json!({"objects": [
+            {"id": "ch1:exercise:7.1", "kind": "exercise", "key": {"chapter": "ch1", "label": "7.1"}, "statement": [{"section": "s18.md", "line": 1, "end": 1}]},
+            {"id": "ch1:exercise:7.1:hint", "kind": "hint", "destination": "exercise:ch1:exercise:7.1", "statement": [{"section": "s18.md", "line": 2, "end": 2}]},
+            {"id": "ch1:exercise:7.6", "kind": "exercise", "key": {"chapter": "ch1", "label": "7.6"}, "statement": [{"section": "s18.md", "line": 3, "end": 3}]},
+            {"id": "ch1:exercise:7.6:hint", "kind": "hint", "destination": "exercise:ch1:exercise:7.6", "statement": [{"section": "s18.md", "line": 4, "end": 4}]}
+        ]});
+        let p_lines = |_: &str| {
+            vec![
+                "1. 给定无理数 x，证明存在无穷多组互素整数 p, q。".to_string(),
+                r"\[提示：利用引理 1.1。]".to_string(),
+                "* 6. 选择公理与良序原理等价，这一事实可由下面推出。".to_string(),
+                r"\[提示：考虑集合 E 的所有子集上的一切良序所构成的集族。]".to_string(),
+            ]
+        };
+        let p_good = vec![
+            json!({"address": "K/18|a", "title": "问题 7.1：有理逼近", "body": "**题目**：给定无理数 x，证明存在无穷多组互素整数 p, q。\n\n**提示**：利用引理 1.1。"}),
+            json!({"address": "K/18|a|5", "title": "问题 7.6*：选择公理", "body": "**题目**：选择公理与良序原理等价，这一事实可由下面推出。\n\n**提示**：考虑集合 E 的所有子集上的一切良序所构成的集族。"}),
+        ];
+        let pf = exercise_faults(&p_proj, &|ch| if ch == "ch1" { p_good.clone() } else { Vec::new() }, &p_lines);
+        assert!(pf.is_empty(), "{pf:?}");
         let bad = vec![
             json!({"address": "K/8|a|1", "title": "1.19：两定点距离之比", "body": "**题目**：设 a 与 b 属于 k 维空间，求球心。\n\n**答案**：c 是某个点。"}),
             json!({"address": "K/8|a|2", "title": "1.2：12 不是平方", "body": "**题目**：证明不存在平方等于十二的有理数。\n\n**答案**：自己解出的答案。"}),
@@ -3732,6 +3958,56 @@ mod tests {
         assert_eq!(missing_units(&shared, &[head("k/5|a", "theorem")]), vec!["定理「b」 [[k/5|a]] (shares its head)".to_string()]);
         let formless = json!({"units":[{"id":"定理「a」","address":"k/5|a","form":""}]});
         assert_eq!(missing_units(&formless, &[head("k/5|a", "theorem")]).len(), 1, "an allocation without a form names no unit (Astra round 7)");
+    }
+
+    #[test]
+    fn math_denominator_requires_a_bound_projection_and_every_allocated_unit() {
+        let projection = |objects: Value| {
+            let mut value = json!({"objects": objects, "leaves": [], "faults": []});
+            value["hash"] = json!(source_projection_hash(&value));
+            value
+        };
+        let mut index = json!({"projection": projection(json!([])), "units": []});
+        index["projection_hash"] = index["projection"]["hash"].clone();
+        let mut allocation = json!({"index_hash": index["projection_hash"], "units": []});
+        assert!(math_denominator_faults(None, None, false).is_empty());
+        assert_eq!(math_denominator_faults(None, None, true).len(), 2);
+        assert_eq!(math_denominator_faults(None, Some(&allocation), false)[0].0, "M0");
+        assert_eq!(math_denominator_faults(Some(&index), None, true)[0].0, "M0");
+        assert!(math_denominator_faults(Some(&index), Some(&allocation), true).is_empty());
+
+        allocation["index_hash"] = json!("another-index");
+        assert_eq!(math_denominator_faults(Some(&index), Some(&allocation), true)[0].0, "M0");
+        index["projection"]["leaves"] = Value::Null;
+        assert_eq!(math_denominator_faults(Some(&index), Some(&allocation), true)[0].0, "M19");
+
+        index["projection"] = projection(json!([{"id":"ch1:theorem:1","destination":"unit:ch1:theorem:1","kind":"theorem"}]));
+        index["projection_hash"] = index["projection"]["hash"].clone();
+        index["units"] = json!([{"object_id":"ch1:theorem:1","form":"theorem"}]);
+        allocation["index_hash"] = index["projection_hash"].clone();
+        let faults = math_denominator_faults(Some(&index), Some(&allocation), true);
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0].0, "M0");
+        assert!(faults[0].1.contains("missing from math/units.json"));
+        allocation["units"] = index["units"].clone();
+        assert!(math_denominator_faults(Some(&index), Some(&allocation), true).is_empty());
+        allocation["units"].as_array_mut().unwrap().push(index["units"][0].clone());
+        assert_eq!(math_denominator_faults(Some(&index), Some(&allocation), true)[0].0, "M0");
+    }
+
+    #[test]
+    fn math_coverage_requires_the_prepared_sections_and_their_leaves() {
+        let sections = vec![index::Section {
+            file: "s01.md".into(), group: 1, chapter: "chapter".into(), lines: vec!["A result.".into()],
+        }];
+        let hash = crate::canon::sha256_hex(b"A result.");
+        let mut projection = json!({"source": {"sections": {"s01.md": hash}}, "leaves": []});
+        assert!(math_source_fault(&projection, &sections).unwrap().contains("no coverage"));
+        let leaf = &source::leaves(&sections[0].file, &sections[0].lines)[0];
+        projection["leaves"] = json!([{"leaf": leaf.id}]);
+        assert!(math_source_fault(&projection, &sections).is_none());
+        projection["source"]["sections"]["s01.md"] = json!("different text");
+        assert!(math_source_fault(&projection, &sections).unwrap().contains("section texts"));
     }
 
     #[test]

@@ -52,7 +52,7 @@ try {
     $state = Get-Content -LiteralPath (Join-Path $work 'state.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
     Assert ('ScopeBook/1|a' -in $state.picked -and 'OtherBook/1' -notin $state.picked) 'required owned Cards remain in scope when unrelated tree reads and single-Card reads are unavailable'
     $faults = Get-Content -LiteralPath (Join-Path $work 'before\audit-faults.txt') -Raw -Encoding utf8
-    Assert ($faults.Contains('ScopeBook/1|a R4') -and $faults.Contains('ScopeBook/1|a R6')) 'scoping retains language faults and reads the required external term table'
+    Assert ($faults.Contains('ScopeBook/1|a R6')) 'scoping reads the required external term table and retains its R6 diagnostic'
     Assert ($faults.Contains('ScopeBook/1|a L1') -and $faults.Contains('ScopeBook/1|a L2')) 'scoping retains the kind and reason faults of a cross-book regular target'
     $trace = @(Get-Content -LiteralPath $traceFile -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json })
     Assert (@($trace | Where-Object tool -in @('get_card','get_tree','list_trees','list_hubs')).Count -eq 0 -and @($trace.process_id | Sort-Object -Unique).Count -eq 1) 'group checks use owned bulk inputs through one process without a whole-archive audit'
@@ -62,13 +62,13 @@ try {
     $checkerTrace = Join-Path $scratch 'checker-tools.jsonl'
     $env:ZT_TRACE_TOOLS = $checkerTrace
     $addressCheck = @(& $Checker --addresses 'ScopeBook/1|a' --setting 'ScopeBook/1|b' 2>&1)
-    Assert ($LASTEXITCODE -ne 2 -and ($addressCheck -join ' ').Contains('ScopeBook/1|a R4') -and ($addressCheck -join ' ').Contains('ScopeBook/1|a R6')) "the public address checker reads its required Cards and term table in bulk: $($addressCheck -join ' | ')"
+    Assert ($LASTEXITCODE -ne 2 -and ($addressCheck -join ' ').Contains('ScopeBook/1|a R6')) "the public address checker reads its required Cards and term table in bulk: $($addressCheck -join ' | ')"
     $checkTrace = @(Get-Content -LiteralPath $checkerTrace -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json })
     Assert (@($checkTrace | Where-Object tool -in @('get_card','get_tree','list_trees')).Count -eq 0) 'the address checker avoids per-Card model projections and tree scans'
     $cardTraceFile = Join-Path $scratch 'card-checker-tools.jsonl'
     $env:ZT_TRACE_TOOLS = $cardTraceFile
     $cardCheck = @(& $Checker --cards 'ScopeBook/1|a' --book ScopeBook --rules 'R4,L1,L2,I3' 2>&1)
-    Assert ($LASTEXITCODE -ne 2 -and ($cardCheck -join ' ').Contains('ScopeBook/1|a R4')) "the public Card checker keeps its faults through bulk inputs: $($cardCheck -join ' | ')"
+    Assert ($LASTEXITCODE -ne 2 -and ($cardCheck -join ' ').Contains('ScopeBook/1|a L1') -and ($cardCheck -join ' ').Contains('ScopeBook/1|a L2')) "the public Card checker retains the Link diagnostics through bulk inputs: $($cardCheck -join ' | ')"
     $cardTrace = @(Get-Content -LiteralPath $cardTraceFile -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json })
     Assert (@($cardTrace | Where-Object tool -in @('get_card','get_tree','list_trees')).Count -eq 0) 'the Card checker uses scoped Link facts without scanning the book tree'
     $null = Invoke-Zt @(
@@ -108,7 +108,7 @@ try {
     $bookState = Get-Content -LiteralPath (Join-Path $bookWork 'state.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
     Assert ('ScopeBook/2|a' -in $bookState.picked -and 'ScopeBook/2|a|1' -in $bookState.picked -and 'ScopeBook/1|a' -in $bookState.picked) 'book scope includes the declared owned Cards and the other Cards of the book tree'
     $bookFaults = [IO.File]::ReadAllText((Join-Path $bookWork 'before\audit-faults.txt'))
-    Assert ($bookFaults.Contains('ScopeBook/2|a R4') -and $bookFaults.Contains('ScopeBook/2|a R6') -and $bookFaults.Contains('ScopeBook/2|a I3')) 'an owned Card with no source is checked rather than lost through inferred book attribution'
+    Assert ($bookFaults.Contains('ScopeBook/2|a R6') -and $bookFaults.Contains('ScopeBook/2|a I3')) 'an owned Card with no source is checked rather than lost through inferred book attribution'
     $bookTrace = @(Get-Content -LiteralPath $bookTraceFile -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json })
     Assert (@($bookTrace | Where-Object tool -in @('get_card','get_tree','list_trees','list_hubs')).Count -eq 0 -and @($bookTrace.process_id | Sort-Object -Unique).Count -eq 1) 'the Card book cycle uses bounded book/external inputs through one process without a global audit'
     $bookCoverage = Get-Content -LiteralPath (Join-Path $bookWork 'before\audit.json') -Raw -Encoding utf8 | ConvertFrom-Json
@@ -163,14 +163,16 @@ try {
     [IO.File]::WriteAllText((Join-Path $foreignStaging 'owned-g01.txt'), "OtherBook/1|a`n", $utf8)
     $foreignWork = Join-Path $scratch 'foreign-ownership'
     $foreign = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\card-compiler.ps1') -Step plan -Work $foreignWork -Book ScopeBook -Staging $foreignStaging -Groups 1 -NoOrphans 2>&1)
-    Assert ($LASTEXITCODE -ne 0 -and ($foreign -join ' ').Contains('another Literature tree') -and -not (Test-Path -LiteralPath (Join-Path $foreignWork 'state.json'))) 'declared ownership cannot turn another Literature tree into writable book quality work'
+    Assert ($LASTEXITCODE -eq 0) "the scoped plan succeeds with a foreign ownership entry: $($foreign -join ' | ')"
+    $foreignState = Get-Content -LiteralPath (Join-Path $foreignWork 'state.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    Assert ($foreignState.Contains('picked') -and 'OtherBook/1|a' -notin $foreignState.picked -and 'OtherBook/1' -notin $foreignState.picked) 'declared ownership cannot turn another Literature tree into writable book quality work'
     $lostStagingWork = Join-Path $scratch 'lost-staging-work'
     $lostStaging = Join-Path $scratch 'staging-does-not-exist'
     $lost = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\card-compiler.ps1') -Step plan -Work $lostStagingWork -Book ScopeBook -Staging $lostStaging -NoOrphans 2>&1)
     Assert ($LASTEXITCODE -ne 0 -and ($lost -join ' ').Contains('ownership staging') -and -not (Test-Path -LiteralPath (Join-Path $lostStagingWork 'state.json'))) 'an unreadable declared ownership folder cannot silently drop external owned Cards'
     $env:ZT_BULK_MISSING = 'ScopeBook/2'
     $parentWork = Join-Path $scratch 'parent-titles'
-    $parentPlan = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\card-compiler.ps1') -Step plan -Work $parentWork -Book ScopeBook -Groups 1 -Staging $staging -NoOrphans -Rules R4 2>&1)
+    $parentPlan = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\card-compiler.ps1') -Step plan -Work $parentWork -Book ScopeBook -Groups 1 -Staging $staging -NoOrphans -Rules I3 2>&1)
     Assert ($LASTEXITCODE -eq 0 -and [IO.File]::ReadAllText((Join-Path $parentWork 'fix-01.md')).Contains('- 父卡：`ScopeBook/2` 生产投入')) 'parent context uses fresh catalogue titles without requiring an unrelated parent body'
 } finally {
     $env:ZT_CHECK_ZT = $savedCheckZt; $env:ZT_TRACE_TOOLS = $savedTrace

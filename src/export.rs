@@ -14,10 +14,13 @@
 //! the page derives both lists from `links` and `term_use_targets` inside the tree. For the same
 //! reason a model keeps only what points out of the tree, never what points in from other trees.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -84,14 +87,12 @@ pub(crate) fn write(
         root.join("export")
             .join(format!("{}-{seconds}", folder_name(&tree)))
     });
-    if folder.exists() && fs::read_dir(&folder)?.next().is_some() {
-        bail!("{} already exists and is not empty", folder.display());
-    }
+    let existing_empty = existing_empty_folder(&folder)?;
 
     let export = collect_tree(root, snapshot, &tree, &root_address, seconds)?;
     let viewer = portable_viewer();
     let cards = serde_json::to_vec(&export.document)?;
-    publish(&folder, &cards, viewer.as_bytes())?;
+    publish(&folder, existing_empty, &cards, viewer.as_bytes())?;
     Ok(Written {
         tree,
         folder,
@@ -126,6 +127,42 @@ struct Export {
     missing: usize,
 }
 
+/// Owned coordinate data from the same archive revision as the export's Card Snapshot.
+struct CoordinateCapture {
+    shape: TreeShape,
+    identities: BTreeMap<String, coord::Identity>,
+    edges: Vec<crate::connection::Edge>,
+}
+
+impl CoordinateCapture {
+    fn read(db: &rusqlite::Connection, snapshot: &Snapshot, tree_key: &str) -> Result<Option<Self>> {
+        let tx = db.unchecked_transaction()?;
+        ensure!(
+            crate::link_index::revision(&tx)? == snapshot.revision(),
+            "the archive changed while the export was read; export again"
+        );
+        let capture = if coord::installed(&tx) || tree_key.starts_with('~') {
+            let tree = coord::resolve_any_tree(&tx, tree_key)?;
+            let shape = coord::load_tree_shape(&tx, &tree)?;
+            let mut identities = BTreeMap::new();
+            for row in shape.by_id.values() {
+                if let Entry::Vacant(entry) = identities.entry(row.card_id.clone()) {
+                    entry.insert(
+                        coord::identity(&tx, &row.card_id)?
+                            .context("Coordinate names an unknown Card")?,
+                    );
+                }
+            }
+            let edges = crate::connection::edges_of_tree(&tx, &tree.tree_id)?;
+            Some(Self { shape, identities, edges })
+        } else {
+            None
+        };
+        tx.rollback()?;
+        Ok(capture)
+    }
+}
+
 fn collect_tree(
     root: &Path,
     snapshot: &Snapshot,
@@ -133,27 +170,11 @@ fn collect_tree(
     root_address: &str,
     seconds: u64,
 ) -> Result<Export> {
-    let db = crate::open_db(root)?;
-    let read = db.unchecked_transaction()?;
-    if crate::link_index::revision(&read)? != snapshot.revision() {
-        bail!("the archive changed while the export was read; export again");
+    let capture = CoordinateCapture::read(&crate::open_existing_db(root)?, snapshot, tree_key)?;
+    match capture {
+        Some(capture) => collect_coordinates(root, snapshot, &capture, seconds),
+        None => collect(root, snapshot, tree_key, root_address, seconds),
     }
-    if coord::installed(&read) || tree_key.starts_with('~') {
-        let tree = coord::resolve_any_tree(&read, tree_key)?;
-        let shape = coord::load_tree_shape(&read, &tree)?;
-        let mut identities = BTreeMap::new();
-        for row in shape.by_id.values() {
-            if let Entry::Vacant(entry) = identities.entry(row.card_id.as_str()) {
-                entry.insert(
-                    coord::identity(&read, &row.card_id)?
-                        .context("Coordinate names an unknown Card")?,
-                );
-            }
-        }
-        return collect_coordinates(root, snapshot, &read, &shape, &identities, seconds);
-    }
-    read.rollback()?;
-    collect(root, snapshot, tree_key, root_address, seconds)
 }
 
 fn collect(
@@ -174,19 +195,20 @@ fn collect(
     let mut outside: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut heads = BTreeSet::new();
     let inside = |at: &str| crate::tree_id(at) == tree;
+    let local = BTreeMap::new();
+    let local_by_path = BTreeMap::new();
+    let hubs = crate::hub::hub_index(snapshot);
     for card in &ordered {
-        let (value, targets) = card_value(snapshot, card, &portable, &inside, &mut heads);
+        let (value, targets) = card_value(
+            snapshot, card, &portable, &inside, &mut heads, &local, &local_by_path, &hubs,
+        );
         for target in targets {
             outside.entry(target).or_default().push(card.address.clone());
         }
         cards.push(value);
     }
     let models = models_value(snapshot, heads, &inside);
-    let broken: Vec<Value> = snapshot
-        .broken(None)?
-        .into_iter()
-        .filter(|row| row["source"].as_str().is_some_and(|source| crate::tree_id(source) == tree))
-        .collect();
+    let broken = broken_links(snapshot, members);
     let (charts, figures) = portable.gathered();
     let (mut artifacts, missing) = artifacts(root, &figures);
     add_explanations(root, &mut artifacts);
@@ -231,6 +253,9 @@ fn card_value(
     portable: &Portable,
     inside: &impl Fn(&str) -> bool,
     heads: &mut BTreeSet<String>,
+    local: &BTreeMap<&str, String>,
+    local_by_path: &BTreeMap<&str, &str>,
+    hub_index: &crate::hub::HubIndex,
 ) -> (Value, Vec<String>) {
     let summary = snapshot.summary(card);
     let targets = summary["links"]
@@ -268,24 +293,67 @@ fn card_value(
             value.insert("models".to_string(), json!(own));
         }
     }
-    let hubs: Vec<Value> = crate::hub::hubs_of(snapshot, &card.address)
+    let hubs: Vec<&Value> = hub_index
+        .get(snapshot.canonical(&card.address))
         .into_iter()
+        .flatten()
         .filter(|hub| hub["address"].as_str().is_some_and(inside))
         .collect();
     if !hubs.is_empty() {
         value.insert("hubs".to_string(), json!(hubs));
     }
-    let broken = broken_targets(snapshot, &card.address);
+    let outbound = snapshot.outbound(&card.address);
+    let broken: Vec<&str> = outbound
+        .iter()
+        .filter(|link| link["broken"] == true)
+        .filter_map(|link| link["address"].as_str())
+        .collect();
     if !broken.is_empty() {
         value.insert("broken".to_string(), json!(broken));
     }
+    let ordinary_and_term: Vec<&str> = outbound
+        .iter()
+        .filter(|link| link["broken"] == false && link["ordinary_and_term"] == true)
+        .filter_map(|link| link["address"].as_str())
+        .collect();
+    if !ordinary_and_term.is_empty() {
+        value.insert("ordinary_and_term".to_string(), json!(ordinary_and_term));
+    }
+    value.insert("outbound".to_string(), json!(outbound));
     value.insert("bibtex".to_string(), json!(card.bibtex));
-    value.insert("text".to_string(), json!(authored_text(&card.text)));
-    value.insert(
-        "html".to_string(),
-        json!(portable.render(&snapshot.parsed[&card.address].body, snapshot)),
-    );
+    let text = remap_bookmarks(authored_text(&card.text), local, local_by_path);
+    value.insert("text".to_string(), json!(text));
+    let body = snapshot.parsed[&card.address].body.as_str();
+    let rendered_body = remap_bookmarks(body, local, local_by_path);
+    if rendered_body.as_ref() != body {
+        value.insert("excerpt".to_string(), json!(ops::excerpt(&rendered_body)));
+    }
+    value.insert("html".to_string(), json!(portable.render(&rendered_body, snapshot)));
     (Value::Object(value), targets)
+}
+
+/// Report the selected sources in Snapshot order, resolving against the whole archive.
+fn broken_links<'a>(snapshot: &Snapshot, sources: impl IntoIterator<Item = &'a Card>) -> Vec<Value> {
+    let mut broken = Vec::new();
+    for card in sources {
+        // Snapshot construction has already validated the authored Link bodies.
+        let parsed = &snapshot.parsed[&card.address];
+        for link in snapshot.lifecycle.classify_for_rendering(&parsed.body) {
+            let Some(reason) = link.reason else {
+                continue;
+            };
+            broken.push(json!({
+                "source": card.address,
+                "title": parsed.title,
+                "workspace": snapshot.workspace(&card.address).map(Workspace::id),
+                "target": link.target,
+                "label": link.label,
+                "reason": reason.id(),
+                "line": crate::link::line_around(&parsed.body, link.macro_range.start),
+            }));
+        }
+    }
+    broken
 }
 
 fn models_value(
@@ -320,16 +388,6 @@ fn inside_model(mut model: Value, inside: &impl Fn(&str) -> bool) -> Value {
         lent.retain(|row| inside(&row["model"]));
     }
     model
-}
-
-/// The Link targets of one Card that name no Card at all.
-fn broken_targets(snapshot: &Snapshot, address: &str) -> Vec<String> {
-    snapshot
-        .outbound(address)
-        .into_iter()
-        .filter(|link| link["broken"] == true)
-        .filter_map(|link| link["address"].as_str().map(str::to_string))
-        .collect()
 }
 
 /// The Card text up to the generated sections: the Reverse links and the Term uses behind the
@@ -458,40 +516,159 @@ fn timestamp(root: &Path, seconds: u64) -> Result<String> {
     Ok(at)
 }
 
-/// Write both files into a staging folder beside the destination and rename it into place, so a
-/// failure leaves no half export. An existing destination is known to be empty.
-fn publish(folder: &Path, cards: &[u8], viewer: &[u8]) -> Result<()> {
+fn existing_empty_folder(folder: &Path) -> Result<bool> {
+    match fs::read_dir(folder) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                bail!("{} already exists and is not empty", folder.display());
+            }
+            if !folder.symlink_metadata()?.is_dir() {
+                bail!("{} is not a directory", folder.display());
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn publish(folder: &Path, existing_empty: bool, cards: &[u8], viewer: &[u8]) -> Result<()> {
+    if existing_empty {
+        let stage = |contents: &[u8]| -> io::Result<tempfile::NamedTempFile> {
+            let mut file = tempfile::NamedTempFile::new_in(folder)?;
+            file.write_all(contents)?;
+            Ok(file)
+        };
+        return publish_files(folder, stage(cards)?, stage(viewer)?);
+    }
+
     let name = folder
         .file_name()
-        .with_context(|| format!("{} names no folder", folder.display()))?
-        .to_string_lossy()
-        .to_string();
-    let parent = match folder.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    fs::create_dir_all(&parent)
+        .with_context(|| format!("{} names no folder", folder.display()))?;
+    let parent = folder
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
         .with_context(|| format!("cannot create {}", parent.display()))?;
-    let staging = Staging(parent.join(format!(".{name}.partial")));
-    fs::create_dir(&staging.0)
-        .with_context(|| format!("cannot create {}", staging.0.display()))?;
-    fs::write(staging.0.join(CARDS_FILE), cards)?;
-    fs::write(staging.0.join(VIEWER_FILE), viewer)?;
-    if folder.exists() {
-        fs::remove_dir(folder)?;
+    let parent = parent.canonicalize()?;
+    #[cfg(unix)]
+    let staging = {
+        use std::os::unix::fs::PermissionsExt;
+
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&parent)?
+    };
+    #[cfg(not(unix))]
+    let staging = tempfile::TempDir::new_in(&parent)?;
+    let staged_folder = staging.path().join("export");
+    fs::create_dir(&staged_folder)?;
+    fs::write(staged_folder.join(CARDS_FILE), cards)?;
+    fs::write(staged_folder.join(VIEWER_FILE), viewer)?;
+    rename_noreplace(&staged_folder, &parent.join(name))
+        .with_context(|| format!("cannot move the export into {}", folder.display()))
+}
+
+/// For an existing empty directory, publishing `cards.json` grants ownership of the rollback.
+/// A crash between the two publications can leave `cards.json` visible without `index.html`.
+fn publish_files(
+    folder: &Path,
+    cards: tempfile::NamedTempFile,
+    viewer: tempfile::NamedTempFile,
+) -> Result<()> {
+    let cards_path = folder.join(CARDS_FILE);
+    let viewer_path = folder.join(VIEWER_FILE);
+    let published_cards = cards
+        .persist_noclobber(&cards_path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("cannot publish {}", cards_path.display()))?;
+    if let Err(error) = viewer.persist_noclobber(&viewer_path) {
+        drop(published_cards);
+        let error = anyhow::Error::from(error.error)
+            .context(format!("cannot publish {}", viewer_path.display()));
+        if let Err(cleanup) = fs::remove_file(&cards_path) {
+            if cleanup.kind() != io::ErrorKind::NotFound {
+                return Err(error.context(format!(
+                    "cannot remove {} after failed export: {cleanup}",
+                    cards_path.display()
+                )));
+            }
+        }
+        return Err(error);
     }
-    fs::rename(&staging.0, folder)
-        .with_context(|| format!("cannot move the export into {}", folder.display()))?;
     Ok(())
 }
 
-/// Removes the staging folder on every path; after the rename it is already gone.
-struct Staging(PathBuf);
+#[cfg(windows)]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
 
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     }
+
+    let mut from: Vec<_> = from.as_os_str().encode_wide().collect();
+    let mut to: Vec<_> = to.as_os_str().encode_wide().collect();
+    if from.contains(&0) || to.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"));
+    }
+    from.push(0);
+    to.push(0);
+    // SAFETY: Both buffers are NUL-terminated and live through the call. Zero flags request an
+    // exclusive move within the volume.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        #[cfg(target_os = "linux")]
+        fn renameat2(
+            from_dir: c_int,
+            from: *const c_char,
+            to_dir: c_int,
+            to: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+        #[cfg(target_os = "macos")]
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let result = {
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: c_uint = 1;
+        // SAFETY: Both pointers are to live NUL-terminated paths.
+        unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) }
+    };
+    #[cfg(target_os = "macos")]
+    let result = {
+        const RENAME_EXCL: c_uint = 4;
+        // SAFETY: Both pointers are to live NUL-terminated paths.
+        unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) }
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+fn rename_noreplace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "exclusive directory rename is unavailable on this platform",
+    ))
 }
 
 #[cfg(test)]
@@ -515,17 +692,218 @@ mod tests {
         assert_eq!(folder_name("Smith2024"), "Smith2024");
         assert_eq!(folder_name("a:b/c"), "a-b-c");
     }
+
+    const COORD_ID: &str = "a88ba8fb-a515-410d-ac48-4a962671feaa";
+
+    #[test]
+    fn bookmarks_remap_captured_ids_and_paths() {
+        let local = BTreeMap::from([(COORD_ID, "s2".to_owned())]);
+        let local_by_path = BTreeMap::from([("0/1", "s2"), ("~7#2", "s3")]);
+        for (source, expected) in [
+            ("[jump](place:0/1)", "[jump](place:s2)"),
+            ("[jump](#/place/a88ba8fb-a515-410d-ac48-4a962671feaa)", "[jump](#/place/s2)"),
+            ("[jump](#/place/0%2F1)", "[jump](#/place/s2)"),
+            ("[jump](place:%7e7%232)", "[jump](place:s3)"),
+            ("[jump](place:0/9)", "[jump](place:0/9)"),
+        ] {
+            assert_eq!(remap_bookmarks(source, &local, &local_by_path), expected);
+        }
+    }
+
+    #[test]
+    fn bookmark_remapping_edits_only_link_destinations() {
+        let local = BTreeMap::from([(COORD_ID, "s2".to_owned())]);
+        let local_by_path = BTreeMap::from([("0/1", "s2")]);
+        let prose = format!("Plain place:{COORD_ID} and #/place/0/1.");
+        let label = format!("place:{COORD_ID} and 0/1");
+        let title = format!("place:{COORD_ID} and #/place/0/1");
+        let source = format!(
+            "{prose}\n\n[{label}](place:0/1 \"{title}\") and [ref][station].\n\n\
+             [station]: <#/place/{COORD_ID}> \"{title}\"\n"
+        );
+        let expected = format!(
+            "{prose}\n\n[{label}](place:s2 \"{title}\") and [ref][station].\n\n\
+             [station]: <#/place/s2> \"{title}\"\n"
+        );
+        assert_eq!(remap_bookmarks(&source, &local, &local_by_path), expected);
+    }
+
+    #[test]
+    fn bookmark_remapping_handles_entity_encoded_prefixes() {
+        let local = BTreeMap::from([(COORD_ID, "s2".to_owned())]);
+        let local_by_path = BTreeMap::new();
+        for (source, expected) in [
+            (
+                format!("[station](place&#58;{COORD_ID})"),
+                "[station](place:s2)",
+            ),
+            (
+                format!("[ref][r]\n\n[r]: place&#58;{COORD_ID}"),
+                "[ref][r]\n\n[r]: place:s2",
+            ),
+            (
+                format!(r#"[station](<place&#58;{COORD_ID}> "title")"#),
+                r#"[station](<place:s2> "title")"#,
+            ),
+        ] {
+            assert_eq!(remap_bookmarks(&source, &local, &local_by_path), expected);
+        }
+    }
+
+    #[test]
+    fn bookmark_remapping_handles_escaped_side_paths() {
+        let local = BTreeMap::new();
+        let local_by_path = BTreeMap::from([("0/1|a", "s2")]);
+        for (source, expected) in [
+            (r"[jump](place:0/1\|a)", "[jump](place:s2)"),
+            (r"[jump](#/place/0/1\|a)", "[jump](#/place/s2)"),
+            ("[ref][1]\n\n[1]: #/place/0/1\\|a", "[ref][1]\n\n[1]: #/place/s2"),
+            ("> [jump](\n> place:0/1\\|a)\n", "> [jump](\n> place:s2)\n"),
+            (
+                r#"[jump [there] \] 0/1\|a](<#/place/0/1\|a> "0/1\|a")"#,
+                r#"[jump [there] \] 0/1\|a](<#/place/s2> "0/1\|a")"#,
+            ),
+        ] {
+            assert_eq!(remap_bookmarks(source, &local, &local_by_path), expected);
+        }
+    }
+
+    #[test]
+    fn coordinate_capture_checks_the_snapshot_revision_and_releases_its_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        let (address, _) = ops::create_topic(
+            root,
+            crate::Access::Agent,
+            Workspace::Agent,
+            "# Capture\n\nA topic.\n",
+        )
+        .unwrap();
+        let tree = crate::tree_id(&address);
+        let stale = Snapshot::read(root).unwrap();
+        let db = crate::open_existing_db(root).unwrap();
+        crate::link_index::bump_revision(&db).unwrap();
+
+        let error = CoordinateCapture::read(&db, &stale, tree).err().expect("stale capture refused");
+        assert_eq!(error.to_string(), "the archive changed while the export was read; export again");
+        assert!(db.is_autocommit(), "a refused capture releases its reader");
+
+        let fresh = Snapshot::read(root).unwrap();
+        let capture = CoordinateCapture::read(&db, &fresh, tree).unwrap().expect("coordinate tree");
+        assert!(db.is_autocommit(), "a successful capture releases its reader");
+        assert_eq!(capture.shape.tree.root_address(), address);
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    #[test]
+    fn an_absent_destination_receives_a_complete_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("nested").join("export");
+        let existing_empty = existing_empty_folder(&folder).unwrap();
+        assert!(!existing_empty);
+        publish(&folder, existing_empty, b"cards", b"viewer").unwrap();
+
+        assert_eq!(fs::read(folder.join(CARDS_FILE)).unwrap(), b"cards");
+        assert_eq!(fs::read(folder.join(VIEWER_FILE)).unwrap(), b"viewer");
+        assert_eq!(fs::read_dir(folder.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+    #[test]
+    fn an_absent_destination_refuses_files_and_directories_created_by_a_racer() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        let directory = temp.path().join("directory");
+        assert!(!existing_empty_folder(&file).unwrap());
+        assert!(!existing_empty_folder(&directory).unwrap());
+        fs::write(&file, b"foreign").unwrap();
+        fs::create_dir(&directory).unwrap();
+
+        assert!(publish(&file, false, b"cards", b"viewer").is_err());
+        assert!(publish(&directory, false, b"cards", b"viewer").is_err());
+        assert_eq!(fs::read(file).unwrap(), b"foreign");
+        assert!(fs::read_dir(directory).unwrap().next().is_none());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_existing_empty_dot_destination_can_be_published() {
+        const CHILD: &str = "ZT_TEST_EXPORT_DOT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (_, out) = parse_args(&["Test2026".into(), "--out".into(), ".".into()]).unwrap();
+            let folder = out.unwrap();
+            assert!(folder.file_name().is_none());
+            let existing_empty = existing_empty_folder(&folder).unwrap();
+            assert!(existing_empty);
+            publish(&folder, existing_empty, b"cards", b"viewer").unwrap();
+            return;
+        }
+
+        // Give this test its own working directory so it can run alongside other tests.
+        let temp = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(temp.path())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "export::tests::an_existing_empty_dot_destination_can_be_published",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(fs::read(temp.path().join(CARDS_FILE)).unwrap(), b"cards");
+        assert_eq!(fs::read(temp.path().join(VIEWER_FILE)).unwrap(), b"viewer");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_existing_empty_destination_has_one_publisher() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        // Both exporters observe an empty directory before either starts publishing.
+        let winner = existing_empty_folder(folder).unwrap();
+        let loser = existing_empty_folder(folder).unwrap();
+        assert!(winner && loser);
+        publish(folder, winner, b"winner's cards", b"winner's viewer").unwrap();
+        fs::write(folder.join("keep.txt"), b"foreign").unwrap();
+        let error = publish(folder, loser, b"loser's cards", b"loser's viewer").unwrap_err();
+
+        assert!(error.to_string().starts_with("cannot publish"));
+        assert!(error.to_string().ends_with(CARDS_FILE));
+        assert_eq!(fs::read(folder.join(CARDS_FILE)).unwrap(), b"winner's cards");
+        assert_eq!(fs::read(folder.join(VIEWER_FILE)).unwrap(), b"winner's viewer");
+        assert_eq!(fs::read(folder.join("keep.txt")).unwrap(), b"foreign");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_viewer_collision_rolls_back_only_the_cards_this_attempt_published() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let existing_empty = existing_empty_folder(folder).unwrap();
+        assert!(existing_empty);
+        fs::write(folder.join(VIEWER_FILE), b"foreign viewer").unwrap();
+        fs::write(folder.join("keep.txt"), b"foreign file").unwrap();
+        let error = publish(folder, existing_empty, b"cards", b"viewer").unwrap_err();
+
+        assert!(error.to_string().starts_with("cannot publish"));
+        assert!(error.to_string().ends_with(VIEWER_FILE));
+        assert!(!folder.join(CARDS_FILE).exists());
+        assert_eq!(fs::read(folder.join(VIEWER_FILE)).unwrap(), b"foreign viewer");
+        assert_eq!(fs::read(folder.join("keep.txt")).unwrap(), b"foreign file");
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 2);
+    }
 }
 
 /// Portable v4 carries one row per Coordinate and one body per live Card (§8.9).
 fn collect_coordinates(
     root: &Path,
     snapshot: &Snapshot,
-    read: &rusqlite::Connection,
-    shape: &TreeShape,
-    identities: &BTreeMap<&str, coord::Identity>,
+    capture: &CoordinateCapture,
     seconds: u64,
 ) -> Result<Export> {
+    let CoordinateCapture { shape, identities, edges } = capture;
     let tree = &shape.tree;
     let is_connection = tree.role == TreeRole::Connection;
     let handle = tree.handle();
@@ -534,6 +912,11 @@ fn collect_coordinates(
         .iter()
         .enumerate()
         .map(|(i, id)| (id.as_str(), format!("s{}", i + 1)))
+        .collect();
+    let local_by_path: BTreeMap<&str, &str> = shape
+        .order
+        .iter()
+        .map(|id| (shape.coord[id].as_str(), local[id.as_str()].as_str()))
         .collect();
     let mut included = Vec::new();
     let mut included_set = BTreeSet::new();
@@ -558,7 +941,7 @@ fn collect_coordinates(
             "edge": p.edge.id(),
             "slot": p.slot,
             "parent": p.parent_coord_id.as_deref().map(|parent| &local[parent]),
-            "gloss": p.gloss.as_deref().map(|gloss| remap_bookmarks(gloss, &local)),
+            "gloss": p.gloss.as_deref().map(|gloss| remap_bookmarks(gloss, &local, &local_by_path)),
             "is_filing": is_filing,
             "address": identity.last_address,
             "home_workspace": identity.owner_workspace.map(Workspace::id),
@@ -589,8 +972,8 @@ fn collect_coordinates(
         }
         coordinates.push(coordinate);
     }
-    let connections: Vec<Value> = crate::connection::edges_of_tree(read, &tree.tree_id)?
-        .into_iter()
+    let connections: Vec<Value> = edges
+        .iter()
         .map(|e| {
             let from = local.get(e.from.as_str()).context("Connection source is outside its tree")?;
             let to = local.get(e.to.as_str()).context("Connection target is outside its tree")?;
@@ -600,7 +983,7 @@ fn collect_coordinates(
                 "direction": if e.directed { "directed" } else { "neutral" },
                 "relation_label": e.label,
                 "relation_kind": e.kind,
-                "note": e.note.as_deref().map(|note| remap_bookmarks(note, &local)),
+                "note": e.note.as_deref().map(|note| remap_bookmarks(note, &local, &local_by_path)),
                 "state": "in-package local assertion",
                 "provenance": format!("In this tree · {handle}"),
             }))
@@ -612,8 +995,12 @@ fn collect_coordinates(
     let mut authored = Vec::new();
     let mut heads = BTreeSet::new();
     let inside = |at: &str| included_set.contains(at);
+    let hubs = crate::hub::hub_index(snapshot);
     for card in &included {
-        let (mut value, targets) = card_value(snapshot, card, &portable, &inside, &mut heads);
+        let (mut value, targets) = card_value(
+            snapshot, card, &portable, &inside, &mut heads, &local, &local_by_path, &hubs,
+        );
+        // Search and card reads inherit the host Workspace only for Cards owned there.
         if card.workspace != tree.workspace {
             value["workspace"] = json!(card.workspace.id());
         }
@@ -635,23 +1022,13 @@ fn collect_coordinates(
                 }));
             }
         }
-        for field in ["text", "html", "excerpt"] {
-            if let Some(text) = value[field].as_str() {
-                value[field] = json!(remap_bookmarks(text, &local));
-            }
-        }
         cards.push(value);
     }
     let models = models_value(snapshot, heads, &inside);
-    let broken: Vec<Value> = snapshot
-        .broken(None)?
-        .into_iter()
-        .filter(|row| row["source"].as_str().is_some_and(|source| included_set.contains(source)))
-        .map(|mut row| {
-            row["state"] = json!("broken in archive");
-            row
-        })
-        .collect();
+    let mut broken = broken_links(snapshot, snapshot.cards.iter().filter(|card| inside(&card.address)));
+    for row in &mut broken {
+        row["state"] = json!("broken in archive");
+    }
     let (charts, figures) = portable.gathered();
     let (mut artifacts, missing) = artifacts(root, &figures);
     add_explanations(root, &mut artifacts);
@@ -698,31 +1075,155 @@ fn collect_coordinates(
     Ok(Export { document, cards: included.len(), outside: outside_count, missing })
 }
 
-/// Rewrite authored bookmarks and their rendered routes using the same package-local IDs.
-fn remap_bookmarks(text: &str, local: &BTreeMap<&str, String>) -> String {
+/// Use the parser's source ranges to edit the URL alone, preserving labels and titles.
+/// Reference uses follow the rewritten definitions.
+fn remap_bookmarks<'a>(
+    text: &'a str,
+    local: &BTreeMap<&str, String>,
+    local_by_path: &BTreeMap<&str, &str>,
+) -> Cow<'a, str> {
+    if local.is_empty() && local_by_path.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_MATH;
+    let parser = Parser::new_ext(text, options).into_offset_iter();
+    let mut replacements = BTreeMap::new();
+    let mut record = |dest: &CowStr<'_>, span: std::ops::Range<usize>, slot: Option<&str>| {
+        let url: &str = dest.as_ref();
+        let (prefix, rest) = if let Some(rest) = url.strip_prefix("place:") {
+            ("place:", rest)
+        } else if let Some(rest) = url.strip_prefix("#/place/") {
+            ("#/place/", rest)
+        } else {
+            return;
+        };
+        let Some(key) = decode_bookmark_suffix(rest) else { return };
+        let Some(station) = local
+            .get(key.as_ref())
+            .map(String::as_str)
+            .or_else(|| local_by_path.get(key.as_ref()).copied())
+        else {
+            return;
+        };
+        let raw_url = match dest {
+            CowStr::Borrowed(url) => *url,
+            _ => match slot.and_then(bookmark_destination_token) {
+                Some(raw_url) => raw_url,
+                None => return,
+            },
+        };
+        // The destination token excludes angle brackets and surrounding parentheses.
+        let Some(start) = (raw_url.as_ptr() as usize).checked_sub(text.as_ptr() as usize) else {
+            return;
+        };
+        let end = start + raw_url.len();
+        if start >= span.start && end <= span.end {
+            if raw_url.starts_with(prefix) {
+                replacements.insert(start + prefix.len(), (end, Cow::Borrowed(station)));
+            } else {
+                replacements.insert(start, (end, Cow::Owned(format!("{prefix}{station}"))));
+            }
+        }
+    };
+    for (_, definition) in parser.reference_definitions().iter() {
+        let slot = match &definition.dest {
+            CowStr::Borrowed(_) => None,
+            _ => reference_bookmark_slot(&text[definition.span.clone()]),
+        };
+        record(&definition.dest, definition.span.clone(), slot);
+    }
+    let mut pending_inline = Vec::new();
+    let mut previous_end = 0;
+    for (event, span) in parser {
+        match event {
+            Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url, .. })
+                if !matches!(dest_url, CowStr::Borrowed(_)) =>
+            {
+                // An inline link's children cover the label, including any nested or escaped
+                // brackets. An empty label ends just after its opening bracket.
+                previous_end = span.start + 1;
+                pending_inline.push((span, dest_url));
+                continue;
+            }
+            Event::End(TagEnd::Link)
+                if pending_inline.last().is_some_and(|(open_span, _)| open_span == &span) =>
+            {
+                let (_, dest_url) = pending_inline.pop().unwrap();
+                let slot = text
+                    .get(previous_end..span.end)
+                    .and_then(|tail| after_bookmark_spacing(tail).strip_prefix("]("));
+                record(&dest_url, span.clone(), slot);
+            }
+            Event::Start(Tag::Link {
+                link_type: LinkType::Inline | LinkType::Autolink,
+                dest_url,
+                ..
+            }) => record(&dest_url, span.clone(), text.get(span.clone())),
+            _ => {}
+        }
+        previous_end = span.end;
+    }
+    if replacements.is_empty() {
+        return Cow::Borrowed(text);
+    }
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
-    for (start, prefix) in text.match_indices("place") {
-        let sep = start + prefix.len();
-        let after = &text[sep..];
-        let before = &text[..start];
-        let bookmark = after.starts_with(':')
-            && !before.ends_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
-        let route = after.starts_with('/') && before.ends_with("#/");
-        if !bookmark && !route {
-            continue;
-        }
-        let id_start = sep + 1;
-        let tail = &text[id_start..];
-        let len = tail
-            .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_')
-            .unwrap_or(tail.len());
-        if let Some(station) = local.get(&tail[..len]) {
-            output.push_str(&text[copied..id_start]);
-            output.push_str(station);
-            copied = id_start + len;
-        }
+    for (start, (end, replacement)) in replacements {
+        output.push_str(&text[copied..start]);
+        output.push_str(&replacement);
+        copied = end;
     }
     output.push_str(&text[copied..]);
-    output
+    Cow::Owned(output)
+}
+
+fn reference_bookmark_slot(source: &str) -> Option<&str> {
+    let label = source.strip_prefix('[')?;
+    let mut chars = label.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            ']' => return label[index + 1..].strip_prefix(':'),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn bookmark_destination_token(slot: &str) -> Option<&str> {
+    let slot = after_bookmark_spacing(slot);
+    if let Some(wrapped) = slot.strip_prefix('<') {
+        wrapped.split_once('>').map(|(url, _)| url)
+    } else {
+        slot.split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ')' | '>')).next()
+    }
+}
+
+fn after_bookmark_spacing(source: &str) -> &str {
+    // The parser skips block quote markers when the destination continues on a new line.
+    source.trim_start_matches(|ch: char| ch.is_ascii_whitespace() || ch == '>')
+}
+
+fn decode_bookmark_suffix(text: &str) -> Option<Cow<'_, str>> {
+    if !text.contains('%') {
+        return Some(Cow::Borrowed(text));
+    }
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            decoded.push((high * 16 + low) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8(decoded).ok().map(Cow::Owned)
 }

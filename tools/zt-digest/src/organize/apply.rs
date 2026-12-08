@@ -4,8 +4,9 @@
 //! A merge moves the first Card of the dropped Topic (`<n>/1`, with every Card after it) to the
 //! next free Side successor slot of `under` (a Card of the kept Topic; default `<keep>/1`), then
 //! deletes the emptied Topic root. A move puts one Card with its successors under `under` the
-//! same way. Each write is one call through the helper with -Moves <Work>\moves.jsonl; every
-//! later address is translated through the `moved` maps zt returns, so a decision written before
+//! same way. Prepared runs save an identified write before committing it. Other runs use the
+//! helper with -Moves <Work>\moves.jsonl. Every later address is translated through the
+//! `moved` maps zt returns, so a decision written before
 //! the first move still names the right Card. It refuses a decision that names a Literature tree
 //! Card, a Model Card or part, a Hub Card, or a Topic that is not the agent's, and a drop root
 //! that still holds Cards after its move. `notes` are not applied here (the workflow hands them
@@ -26,13 +27,16 @@
 use super::common::{Lazy, prop, pstr};
 use crate::args::Args;
 use crate::calls;
+use crate::canon;
+use crate::ledger::CommitRelocation;
 use crate::lockcheck;
 use crate::ps::{self, CiMap, eq, field};
 use crate::util;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::LazyLock;
 
 static ROOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\d+/0$").unwrap());
@@ -136,6 +140,103 @@ struct Withheld {
     refusal: Value,
 }
 
+impl Withheld {
+    fn to_json(&self) -> Value {
+        json!({
+            "decision": self.decision, "address": self.address, "tree": self.tree,
+            "owns": self.owns, "refusal": self.refusal,
+        })
+    }
+
+    fn from_json(value: &Value) -> Result<Self> {
+        let text = |key: &str| -> Result<String> {
+            value[key].as_str().map(str::to_owned)
+                .with_context(|| format!("invalid Organize progress: withheld {key}"))
+        };
+        Ok(Self {
+            decision: text("decision")?,
+            address: text("address")?,
+            tree: text("tree")?,
+            owns: serde_json::from_value(value["owns"].clone())?,
+            refusal: value["refusal"].clone(),
+        })
+    }
+}
+
+struct MergeCheckpoint<'a> {
+    path: &'a str,
+    value: &'a mut Value,
+    step: usize,
+}
+
+enum WriteOutcome {
+    Applied(Option<String>),
+    Refused(Value),
+}
+
+fn write_op_key(run: &str, step: usize, tool: &str) -> Result<String> {
+    ensure!(
+        !run.is_empty() && run.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'),
+        "invalid Organize operation ID"
+    );
+    let sub = match tool {
+        "move_card" => "move",
+        "delete_card" => "delete",
+        _ => anyhow::bail!("unsupported Organize write: {tool}"),
+    };
+    Ok(format!("{run}/organize/1/step_{step}/{sub}_0"))
+}
+
+fn write_item(saved: &MergeCheckpoint<'_>, tool: &str, arguments: Value) -> Result<Value> {
+    let run = saved.value["op_id"].as_str().context("missing Organize operation ID")?;
+    let key = write_op_key(run, saved.step, tool)?;
+    Ok(json!({"op_key": key, "client_ref": "0", "tool": tool, "arguments": arguments}))
+}
+
+fn write_receipt<'a>(reply: &'a Value, item: &Value) -> Result<&'a Value> {
+    reply["results"].as_array().filter(|rows| rows.len() == 1)
+        .and_then(|rows| rows.first())
+        .filter(|row| row["op_key"] == item["op_key"] && row["client_ref"] == "0"
+            && row["replayed"].is_boolean() && row["result"].is_object())
+        .context("Organize write returned no matching receipt")
+}
+
+fn primary_move<'a>(item: &'a Value, result: &'a Value) -> Result<Option<(&'a str, &'a str)>> {
+    if item["tool"] != "move_card" {
+        return Ok(None);
+    }
+    let at = item["arguments"]["at"].as_str().context("missing Organize move source")?;
+    let to = result["address"].as_str().filter(|at| !at.is_empty())
+        .context("missing Organize move destination in receipt")?;
+    Ok(Some((at, to)))
+}
+
+fn step_moves(
+    mut moved: BTreeMap<String, String>, primary_move: Option<(&str, &str)>,
+) -> BTreeMap<String, String> {
+    if let Some((old, new)) = primary_move {
+        moved.entry(old.to_owned()).or_insert_with(|| new.to_owned());
+    }
+    moved.retain(|old, new| !eq(old, new));
+    moved
+}
+
+fn checkpoint_relocations(checkpoint: &Value, moves: &BTreeMap<String, String>) -> Result<Vec<CommitRelocation>> {
+    if let Some(steps) = checkpoint.get("commit_relocations") {
+        let mut steps = steps.as_array().context("invalid Organize checkpoint commit relocations")?
+            .iter().map(CommitRelocation::from_json).collect::<Result<Vec<_>>>()?;
+        steps.retain(|step| !step.moves.is_empty());
+        return Ok(steps);
+    }
+    if moves.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The legacy aggregate revision cannot identify when each move committed.
+    Ok(vec![CommitRelocation {
+        moves: moves.clone(), archive_revision: None,
+    }])
+}
+
 struct Organizer {
     work: String,
     dry_run: bool,
@@ -175,6 +276,57 @@ impl Organizer {
         }
     }
 
+    fn moved(&self) -> Map<String, Value> {
+        self.map.iter().map(|(old, new)| (old.clone(), json!(new))).collect()
+    }
+
+    fn save_progress(
+        &self, checkpoint: &mut Value, path: &str, completed_steps: usize, merge_move_done: bool,
+    ) -> Result<()> {
+        checkpoint["completed_steps"] = json!(completed_steps);
+        checkpoint["merge_move_done"] = json!(merge_move_done);
+        if !merge_move_done {
+            checkpoint["merge_moved_to"] = Value::Null;
+        }
+        checkpoint["moved"] = Value::Object(self.moved());
+        checkpoint["done"] = json!(self.done);
+        checkpoint["refused"] = json!(self.refused);
+        checkpoint["blocked"] = json!(self.blocked);
+        checkpoint["preview"] = json!(self.preview);
+        checkpoint["withheld"] = Value::Array(self.withheld.iter().map(Withheld::to_json).collect());
+        checkpoint["stopped"] = json!(self.stopped);
+        util::write_atomic(path, &ps::json_pretty(checkpoint))
+    }
+
+    fn save_merge_move(&self, saved: &mut MergeCheckpoint<'_>, to: &Value) -> Result<()> {
+        saved.value["merge_moved_to"] = to.clone();
+        self.save_progress(saved.value, saved.path, saved.step, true)
+    }
+
+    fn restore_progress(&mut self, checkpoint: &Value) -> Result<usize> {
+        // Earlier checkpoints recorded only the operation ID and its opening archive view.
+        let Some(count) = checkpoint.get("completed_steps") else {
+            return Ok(0);
+        };
+        let completed_steps = serde_json::from_value(count.clone())
+            .context("invalid Organize completed step count")?;
+        let moved: BTreeMap<String, String> = serde_json::from_value(checkpoint["moved"].clone())
+            .context("invalid Organize progress move map")?;
+        for (old, new) in moved {
+            self.map.insert(&old, new);
+        }
+        let rows = |key: &str| -> Result<&Vec<Value>> {
+            checkpoint[key].as_array().with_context(|| format!("invalid Organize progress: {key}"))
+        };
+        self.done = rows("done")?.clone();
+        self.refused = rows("refused")?.clone();
+        self.blocked = rows("blocked")?.clone();
+        self.preview = rows("preview")?.clone();
+        self.withheld = rows("withheld")?.iter().map(Withheld::from_json).collect::<Result<_>>()?;
+        self.stopped = checkpoint.get("stopped").filter(|value| !value.is_null()).cloned();
+        Ok(completed_steps)
+    }
+
     /// `Get-Card`: the Card, or None when it cannot be read.
     fn get_card(&mut self, at: &str) -> Option<Value> {
         if let Some(hit) = self.cards.get(at) {
@@ -193,22 +345,26 @@ impl Organizer {
 
     /// The Cards of one tree, read once. Every row's Lock and pin facts are kept with the read, so
     /// a member or a pinned target is known without another call.
-    fn tree_cards(&mut self, tree: &str) -> Vec<Value> {
+    fn tree_cards(&mut self, tree: &str) -> Result<Vec<Value>> {
+        self.tree_cards_with(tree, |zt| {
+            super::common::read_first(zt.get()?, "get_tree", json!({"tree": tree}))
+        })
+    }
+
+    fn tree_cards_with(
+        &mut self, tree: &str, read: impl FnOnce(&mut Lazy) -> Result<Value>,
+    ) -> Result<Vec<Value>> {
         if let Some(hit) = self.trees.get(tree) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
-        let cards: Vec<Value> = match self.zt.get() {
-            Ok(zt) => match super::common::read_first(zt, "get_tree", json!({ "tree": tree })) {
-                Ok(value) => ps::each(prop(&value, "cards")).into_iter().cloned().collect(),
-                Err(_) => Vec::new(),
-            },
-            Err(_) => Vec::new(),
-        };
-        for card in &cards {
+        let value = read(&mut self.zt).with_context(|| format!("read Organize tree `{tree}`"))?;
+        let cards = prop(&value, "cards").as_array()
+            .with_context(|| format!("Organize tree `{tree}` has no cards array"))?;
+        for card in cards {
             self.facts.insert(pstr(card, "address"), lockcheck::facts_in(card));
         }
         self.trees.insert(tree.to_string(), cards.clone());
-        cards
+        Ok(cards.clone())
     }
 
     /// One Card's Lock and pin facts.
@@ -228,18 +384,18 @@ impl Organizer {
     }
 
     /// The next free Side successor slot of `under`: this tool's own destination.
-    fn destination(&mut self, under: &str) -> String {
+    fn destination(&mut self, under: &str) -> Result<String> {
         let tree = lockcheck::tree_id(under);
-        let addresses: Vec<String> = self.tree_cards(&tree).iter().map(|card| pstr(card, "address")).collect();
-        free_side(under, &addresses)
+        let addresses: Vec<String> = self.tree_cards(&tree)?.iter().map(|card| pstr(card, "address")).collect();
+        Ok(free_side(under, &addresses))
     }
 
     /// The complete mapping of moving `at` to `to`: `at` lands at `to` and each of its successors
     /// keeps its path from the moved root (a Direct successor is the next number or `|1`, a Side
     /// successor keeps its label), exactly as the archive's own move plan renames them.
-    fn move_mapping(&mut self, at: &str, to: &str) -> Map<String, Value> {
+    fn move_mapping(&mut self, at: &str, to: &str) -> Result<Map<String, Value>> {
         let tree = lockcheck::tree_id(at);
-        let rows = self.tree_cards(&tree);
+        let rows = self.tree_cards(&tree)?;
         let mut mapping = Map::new();
         mapping.insert(at.to_string(), Value::String(to.to_string()));
         let mut queue = vec![(at.to_string(), to.to_string())];
@@ -261,7 +417,7 @@ impl Organizer {
                 queue.push((address, new));
             }
         }
-        mapping
+        Ok(mapping)
     }
 
     /// One read-only plan call: the archive answers the plan or its typed `card_locked` refusal.
@@ -278,43 +434,216 @@ impl Organizer {
         Ok(Check::Ok(done.first().and_then(|entry| entry.value.clone()).unwrap_or(Value::Null)))
     }
 
-    /// Sends one write batch. `Ok(None)` when it committed; `Ok(Some(refusal))` when a Lock
-    /// appeared after the plan and the archive refused it; `Err` for any other failure.
-    fn write(&mut self, calls: Vec<Value>) -> Result<Option<Value>> {
+    fn plan_move(
+        &mut self, at: &str, under: &str, checkpoint: Option<&MergeCheckpoint<'_>>,
+    ) -> Result<(Value, Check)> {
+        let mut effect = json!({"at": at, "under": under, "to": null, "mapping": {}});
+        let check = if let Some(saved) = checkpoint {
+            let item = write_item(saved, "move_card", json!({"at": at, "side_of": under}))?;
+            match self.apply_batch(json!({"preview": true, "items": [item]})) {
+                Ok(Ok(plan)) => {
+                    ensure!(plan["complete"] == true, "incomplete Organize move preview");
+                    let row = write_receipt(&plan, &item)?;
+                    let receipt = &row["result"];
+                    let mapping = if row["replayed"] == true { &receipt["moved"] } else { &plan["plan"]["moved"] };
+                    let to = mapping[at].as_str().or_else(|| receipt["address"].as_str())
+                        .filter(|to| !to.is_empty()).context("Organize move preview has no destination")?;
+                    effect["to"] = json!(to);
+                    effect["mapping"] = mapping.clone();
+                    let lines = plan["plan"].get("plan").filter(|lines| !lines.is_null()).unwrap_or(&receipt["plan"]);
+                    Check::Ok(json!({"lines": lines}))
+                }
+                Ok(Err(refusal)) => Check::Blocked(refusal),
+                Err(error) => Check::Refused(format!("the move: {error:#}")),
+            }
+        } else {
+            let to = self.destination(under)?;
+            effect["mapping"] = Value::Object(self.move_mapping(at, &to)?);
+            effect["to"] = json!(to);
+            self.plan_call("move_card", json!({"at": at, "to": to}), "the move")?
+        };
+        if let Check::Ok(plan) = &check {
+            effect["lines"] = plan["lines"].clone();
+        }
+        Ok((effect, check))
+    }
+
+    fn check_write_preview(&mut self, item: &Value, plan: &Value) -> Result<Option<Value>> {
+        self.check_write_preview_with(item, plan, |zt, tree| {
+            super::common::read_first(zt.get()?, "get_tree_coordinates", json!({
+                "tree": tree, "limit": 2, "include_connections": false,
+            }))
+        })
+    }
+
+    fn check_write_preview_with(
+        &mut self, item: &Value, plan: &Value,
+        read_coordinates: impl FnOnce(&mut Lazy, &str) -> Result<Value>,
+    ) -> Result<Option<Value>> {
+        ensure!(plan["complete"] == true, "incomplete Organize write preview");
+        let row = write_receipt(plan, item)?;
+        let replayed = row["replayed"] == true;
+        let effects = if replayed { &row["result"] } else { &plan["plan"] };
+        if item["tool"] == "delete_card" {
+            let at = item["arguments"]["at"].as_str().context("missing Organize delete address")?;
+            let deleted = &effects["deleted"];
+            ensure!(
+                deleted.as_array().is_some_and(|cards| {
+                    matches!(cards.as_slice(), [card] if card.as_str().is_some_and(|address| eq(address, at)))
+                }),
+                "Organize root deletion for `{at}` would delete additional or mismatched Cards: {}",
+                util::compact(deleted)
+            );
+            if !replayed {
+                let tree = lockcheck::tree_id(at);
+                let reply = read_coordinates(&mut self.zt, &tree)?;
+                let revision = plan["archive_revision"].as_u64();
+                ensure!(
+                    revision.is_some() && reply["archive_revision"].as_u64() == revision,
+                    "read_view_changed: Organize delete coordinate check for `{at}`"
+                );
+                ensure!(
+                    !reply["next_cursor"].as_str().is_some_and(|cursor| !cursor.is_empty())
+                        && reply["coordinates"].as_array().is_some_and(|rows| {
+                            matches!(rows.as_slice(), [row] if row["coord"].as_str().is_some_and(|coord| eq(coord, at)))
+                        }),
+                    "Organize root deletion for `{at}` found hosted or secondary Coordinates at that revision"
+                );
+            }
+        }
+        if !replayed {
+            let moved = serde_json::from_value(effects["moved"].clone())
+                .context("invalid Organize preview move map")?;
+            let primary = primary_move(item, &row["result"])?;
+            let net_count = self.composed_moves(&step_moves(moved, primary)).iter().filter(|(old, new)| old != new).count();
+            if net_count > 2000 {
+                return Ok(Some(json!({
+                    "error": "move_limit",
+                    "message": "Organize move map exceeds the 2000-Card ledger limit; publish committed moves before continuing"
+                })));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the committed move destination or a refusal that stops the run.
+    fn write(
+        &mut self, call: Value, primary_move: Option<(&str, &str)>,
+        side_of: Option<&str>, checkpoint: Option<&mut MergeCheckpoint<'_>>,
+    ) -> Result<WriteOutcome> {
+        if let Some(saved) = checkpoint {
+            let tool = call["tool"].as_str().context("missing Organize write tool")?;
+            let mut arguments = call["arguments"].as_object().context("invalid Organize write arguments")?.clone();
+            arguments.remove("confirm");
+            if tool == "move_card" {
+                let under = side_of.context("missing Organize Side successor parent")?;
+                arguments.remove("to");
+                arguments.insert("side_of".into(), json!(under));
+            }
+            let items = [write_item(saved, tool, Value::Object(arguments))?];
+            let plan = match self.apply_batch(json!({"preview": true, "items": items}))? {
+                Ok(plan) => plan,
+                Err(refusal) => return Ok(WriteOutcome::Refused(refusal)),
+            };
+            if let Some(refusal) = self.check_write_preview(&items[0], &plan)? {
+                return Ok(WriteOutcome::Refused(refusal));
+            }
+            let confirm = plan["plan_hash"].as_str().filter(|hash| !hash.is_empty())
+                .context("Organize write preview has no plan hash")?;
+            let request = json!({"items": items, "confirm": confirm});
+            // Save the exact request and confirmation before committing. The archive
+            // accepts that confirmation again for a replay of the committed receipt.
+            let merge_move_done = saved.value["merge_move_done"] == true;
+            saved.value["pending_write"] = request.clone();
+            self.save_progress(saved.value, saved.path, saved.step, merge_move_done)?;
+            let outcome = self.commit_write(&request, saved.value)?;
+            saved.value["pending_write"] = Value::Null;
+            return Ok(outcome);
+        }
+
         let moves_file = ps::join(&self.work, "moves.jsonl");
         if ps::exists(&moves_file) {
             std::fs::remove_file(&moves_file)?;
         }
         let mut options = calls::Options::new();
         options.moves = moves_file.clone();
-        let (_, failure) = calls::run(self.zt.get()?, &calls, &mut options)?;
+        let (_, failure) = calls::run(self.zt.get()?, &[call], &mut options)?;
         if let Some(failure) = failure {
             match failure.refusal.clone().filter(is_lock) {
-                Some(refusal) => return Ok(Some(refusal)),
+                Some(refusal) => return Ok(WriteOutcome::Refused(refusal)),
                 None => anyhow::bail!("zt: {}", failure.lines().first().cloned().unwrap_or_default()),
             }
         }
+        // One write call returns at most one simultaneous move map.
+        let mut moved = BTreeMap::new();
         if ps::exists(&moves_file) {
             for line in ps::read_lines(&moves_file)? {
                 let entry = ps::parse_json(&line)?;
-                let Some(moved) = entry["moved"].as_object() else { continue };
-                // A later rename of an address the map already holds updates that entry too.
-                for old in self.map.keys() {
-                    let now = self.map.get(&old).cloned().unwrap_or_default();
-                    if let Some(to) = moved.get(&now) {
-                        self.map.insert(&old, ps::s(to));
-                    }
-                }
-                for (k, v) in moved {
-                    self.map.insert(k, ps::s(v));
+                if let Some(mapping) = entry["moved"].as_object() {
+                    moved.extend(mapping.iter().map(|(old, new)| (old.clone(), ps::s(new))));
                 }
             }
+        }
+        self.compose_write_moves(&step_moves(moved, primary_move));
+        Ok(WriteOutcome::Applied(primary_move.map(|(_, to)| to.to_owned())))
+    }
+
+    fn apply_batch(&mut self, request: Value) -> Result<std::result::Result<Value, Value>> {
+        let raw = self.zt.get()?.request("apply_batch", request)?;
+        match calls::identified_batch_reply(raw, "Organize batch reply is not JSON") {
+            Ok(reply) => Ok(Ok(reply)),
+            Err(error) => match lockcheck::stopped_refusal(&error).filter(is_lock) {
+                Some(refusal) => Ok(Err(refusal)),
+                None => Err(error),
+            },
+        }
+    }
+
+    fn commit_write(&mut self, request: &Value, checkpoint: &mut Value) -> Result<WriteOutcome> {
+        let items = request["items"].as_array().context("missing Organize write items")?;
+        let [item] = items.as_slice() else { anyhow::bail!("expected one Organize write item") };
+        ensure!(item["op_key"].is_string(), "missing Organize write key");
+        ensure!(
+            request["confirm"].as_str().is_some_and(|hash| !hash.is_empty()),
+            "missing Organize write confirmation"
+        );
+        let reply = match self.apply_batch(request.clone())? {
+            Ok(reply) => reply,
+            Err(refusal) => return Ok(WriteOutcome::Refused(refusal)),
+        };
+        let receipt = write_receipt(&reply, item)?;
+        self.accept_write_receipt(item, &receipt["result"], checkpoint)
+    }
+
+    fn accept_write_receipt(&mut self, item: &Value, result: &Value, checkpoint: &mut Value) -> Result<WriteOutcome> {
+        let moved = serde_json::from_value(result["moved"].clone())
+            .context("invalid Organize receipt move map")?;
+        let primary_move = primary_move(item, result)?;
+        let moved = step_moves(moved, primary_move);
+        self.compose_write_moves(&moved);
+        if !moved.is_empty() {
+            let steps = checkpoint["commit_relocations"].as_array_mut().context("missing Organize commit relocations")?;
+            let step = CommitRelocation { moves: moved, archive_revision: result["archive_revision"].as_u64() };
+            steps.push(step.to_json());
+        }
+        Ok(WriteOutcome::Applied(primary_move.map(|(_, to)| to.to_owned())))
+    }
+
+    fn composed_moves(&self, moved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut accumulated: BTreeMap<String, String> =
+            self.map.iter().map(|(old, new)| (old.clone(), new.clone())).collect();
+        crate::ledger::compose_moves(&mut accumulated, moved);
+        accumulated
+    }
+
+    fn compose_write_moves(&mut self, moved: &BTreeMap<String, String>) {
+        for (old, new) in self.composed_moves(moved) {
+            self.map.insert(&old, new);
         }
         // The commit changed addresses and bodies: every read taken for the plan is stale.
         self.cards.clear();
         self.trees.clear();
         self.facts.clear();
-        Ok(None)
     }
 
     fn refuse(&mut self, decision: &str, address: &str, reason: String) {
@@ -413,9 +742,24 @@ impl Organizer {
         Check::Ok(effect)
     }
 
-    fn merge(&mut self, m: &Value) {
+    fn merge(&mut self, m: &Value, mut checkpoint: Option<MergeCheckpoint<'_>>) -> Result<()> {
         let drop = get_now(&self.map, &field(m, "drop"));
         let keep = get_now(&self.map, &field(m, "keep"));
+        if let Some(saved) = checkpoint.as_ref()
+            && saved.value["merge_move_done"] == true
+        {
+            ensure!(
+                saved.value["completed_steps"].as_u64() == Some(saved.step as u64),
+                "Organize merge checkpoint does not match the current step"
+            );
+            let preview = self.preview.last()
+                .filter(|p| p["decision"] == "merge" && p["drop"] == drop && p["keep"] == keep)
+                .context("Organize checkpoint has no matching merge preview")?;
+            let move_target = saved.value["merge_moved_to"].as_str()
+                .or_else(|| preview["move"]["to"].as_str()).filter(|to| !to.is_empty())
+                .context("Organize checkpoint has no merge move destination")?.to_owned();
+            return self.finish_merge(m, &drop, &keep, json!(move_target), checkpoint.as_mut());
+        }
         let mut why: Option<String> = None;
         if !ROOT.is_match(&drop) || !ROOT.is_match(&keep) {
             why = Some("drop and keep must be Topic roots (<n>/0)".into());
@@ -439,12 +783,12 @@ impl Organizer {
         }
         if let Some(why) = why {
             self.refuse("merge", &drop, why);
-            return;
+            return Ok(());
         }
         let first = ROOT_END.replace(&drop, "/1").into_owned();
         if let Some(depends_on) = self.dependent_of(&[drop.clone(), keep.clone()]) {
             self.block_dependent("merge", &drop, depends_on);
-            return;
+            return Ok(());
         }
         let tree = lockcheck::tree_id(&drop);
         let mut effect = json!({ "decision": "merge", "drop": drop, "keep": keep, "under": under });
@@ -453,29 +797,27 @@ impl Organizer {
         //    merge before any write.
         let mut move_target = Value::Null;
         if self.get_card(&first).is_some() {
-            let to = self.destination(&under);
-            let mapping = self.move_mapping(&first, &to);
-            match self.plan_call("move_card", json!({ "at": first, "to": to }), "the move") {
-                Ok(Check::Blocked(refusal)) => {
+            match self.plan_move(&first, &under, checkpoint.as_ref()) {
+                Ok((move_effect, Check::Blocked(refusal))) => {
+                    let mut owns = vec![drop.clone()];
+                    owns.extend(move_effect["to"].as_str().map(str::to_owned));
                     effect["step"] = json!("move");
-                    effect["move"] = json!({ "at": first, "under": under, "to": to, "mapping": mapping });
-                    self.block("merge", &drop, refusal, effect, &tree, vec![drop.clone(), to]);
-                    return;
+                    effect["move"] = move_effect;
+                    self.block("merge", &drop, refusal, effect, &tree, owns);
+                    return Ok(());
                 }
-                Ok(Check::Refused(reason)) => {
+                Ok((_, Check::Refused(reason))) => {
                     self.refuse("merge", &drop, reason);
-                    return;
+                    return Ok(());
                 }
-                Ok(Check::Ok(plan)) => {
-                    effect["move"] = json!({
-                        "at": first, "under": under, "to": to, "mapping": mapping,
-                        "lines": plan["lines"].clone(),
-                    });
-                    move_target = Value::String(to);
+                Ok((move_effect, Check::Ok(_))) => {
+                    move_target = move_effect["to"].clone();
+                    effect["move"] = move_effect;
                 }
+                Err(error) if checkpoint.is_some() => return Err(error),
                 Err(error) => {
                     self.refuse("merge", &drop, format!("{error:#}"));
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -486,11 +828,11 @@ impl Organizer {
                 effect["step"] = json!("delete");
                 effect["delete"] = json!({ "at": drop, "into": keep, "repointed_in": [], "side_compaction": [] });
                 self.block("merge", &drop, refusal, effect, &tree, vec![drop.clone(), keep.clone()]);
-                return;
+                return Ok(());
             }
             Check::Refused(reason) => {
                 self.refuse("merge", &drop, reason);
-                return;
+                return Ok(());
             }
             Check::Ok(effect_delete) => effect_delete,
         };
@@ -498,45 +840,77 @@ impl Organizer {
         self.preview.push(effect.clone());
         if self.dry_run {
             self.done.push(json!({ "decision": "merge", "drop": drop, "keep": keep, "moved_to": move_target, "reason": field(m, "reason") }));
-            return;
+            return Ok(());
         }
         // 3. Apply in order: the move, then the emptied root.
         if let Some(to) = move_target.as_str() {
-            match self.write(vec![json!({ "tool": "move_card", "arguments": { "at": first, "to": to, "confirm": "move" } })]) {
-                Ok(None) => {}
-                Ok(Some(refusal)) => {
-                    self.stop("merge", &drop, "move", refusal);
-                    return;
+            match self.write(
+                json!({ "tool": "move_card", "arguments": { "at": first, "to": to, "confirm": "move" } }),
+                Some((&first, to)), Some(&under), checkpoint.as_mut(),
+            ) {
+                Ok(WriteOutcome::Applied(to)) => {
+                    move_target = json!(to.context("Organize merge move returned no destination")?);
+                    if let Some(saved) = checkpoint.as_mut() {
+                        self.save_merge_move(saved, &move_target)?;
+                    }
                 }
+                Ok(WriteOutcome::Refused(refusal)) => {
+                    self.stop("merge", &drop, "move", refusal);
+                    return Ok(());
+                }
+                Err(error) if checkpoint.is_some() => return Err(error),
                 Err(error) => {
                     self.refuse("merge", &drop, format!("{error:#}"));
-                    return;
+                    return Ok(());
                 }
             }
-            if !self.map.contains(&first) {
-                self.map.insert(&first, to.to_string());
-            }
         }
-        let left = self.tree_cards(&tree).iter().filter(|c| !eq(&pstr(c, "address"), &drop)).count();
-        if left > 0 {
-            self.refuse("merge", &drop, format!("the dropped Topic still holds {left} Cards; its root stays"));
-            return;
-        }
-        match self.write(vec![json!({ "tool": "delete_card", "arguments": { "at": drop, "into": keep, "confirm": drop } })]) {
-            Ok(None) => {}
-            Ok(Some(refusal)) => {
-                self.stop("merge", &drop, "delete", refusal);
-                return;
-            }
+        self.finish_merge(m, &drop, &keep, move_target, checkpoint.as_mut())
+    }
+
+    fn finish_merge(
+        &mut self, m: &Value, drop: &str, keep: &str, move_target: Value,
+        checkpoint: Option<&mut MergeCheckpoint<'_>>,
+    ) -> Result<()> {
+        let tree = lockcheck::tree_id(drop);
+        let prepared = checkpoint.is_some();
+        let cards = match self.tree_cards(&tree) {
+            Ok(cards) => cards,
+            Err(error) if prepared => return Err(error),
             Err(error) => {
-                self.refuse("merge", &drop, format!("{error:#}"));
-                return;
+                self.refuse("merge", drop, format!("{error:#}"));
+                return Ok(());
+            }
+        };
+        let left = cards.iter().filter(|c| !eq(&pstr(c, "address"), drop)).count();
+        if left > 0 {
+            self.refuse("merge", drop, format!("the dropped Topic still holds {left} Cards; its root stays"));
+            return Ok(());
+        }
+        match self.write(
+            json!({ "tool": "delete_card", "arguments": { "at": drop, "into": keep, "confirm": drop } }),
+            None, None, checkpoint,
+        ) {
+            Ok(WriteOutcome::Applied(_)) => {}
+            Ok(WriteOutcome::Refused(refusal)) => {
+                self.stop("merge", drop, "delete", refusal);
+                return Ok(());
+            }
+            Err(error) if prepared => return Err(error),
+            Err(error) => {
+                self.refuse("merge", drop, format!("{error:#}"));
+                return Ok(());
             }
         }
+        self.record_merge(m, drop, keep, move_target);
+        Ok(())
+    }
+
+    fn record_merge(&mut self, m: &Value, drop: &str, keep: &str, move_target: Value) {
         self.done.push(json!({ "decision": "merge", "drop": drop, "keep": keep, "moved_to": move_target, "reason": field(m, "reason") }));
     }
 
-    fn movement(&mut self, m: &Value) {
+    fn movement(&mut self, m: &Value, checkpoint: Option<&mut MergeCheckpoint<'_>>) -> Result<()> {
         let at = get_now(&self.map, &field(m, "at"));
         let under = get_now(&self.map, &field(m, "under"));
         let card = self.get_card(&at);
@@ -552,54 +926,109 @@ impl Organizer {
         }
         if let Some(why) = why {
             self.refuse("move", &at, why);
-            return;
+            return Ok(());
         }
         if let Some(depends_on) = self.dependent_of(&[at.clone()]) {
             self.block_dependent("move", &at, depends_on);
-            return;
+            return Ok(());
         }
-        let to = self.destination(&under);
-        let mapping = self.move_mapping(&at, &to);
-        let mut effect = json!({
-            "decision": "move", "at": at, "under": under, "to": to,
-            "mapping": mapping, "side_compaction": [],
-        });
-        match self.plan_call("move_card", json!({ "at": at, "to": to }), "the move") {
-            Ok(Check::Blocked(refusal)) => {
-                effect["step"] = json!("move");
-                self.block("move", &at, refusal.clone(), effect, "", vec![at.clone(), to.clone()]);
-                return;
-            }
-            Ok(Check::Refused(reason)) => {
-                self.refuse("move", &at, reason);
-                return;
-            }
-            Ok(Check::Ok(plan)) => effect["lines"] = plan["lines"].clone(),
+        let prepared = checkpoint.is_some();
+        let (mut effect, check) = match self.plan_move(&at, &under, checkpoint.as_deref()) {
+            Ok(plan) => plan,
+            Err(error) if prepared => return Err(error),
             Err(error) => {
                 self.refuse("move", &at, format!("{error:#}"));
-                return;
+                return Ok(());
             }
+        };
+        effect["decision"] = json!("move");
+        effect["side_compaction"] = json!([]);
+        let to = field(&effect, "to");
+        match check {
+            Check::Blocked(refusal) => {
+                let mut owns = vec![at.clone()];
+                owns.extend(effect["to"].as_str().map(str::to_owned));
+                effect["step"] = json!("move");
+                self.block("move", &at, refusal, effect, "", owns);
+                return Ok(());
+            }
+            Check::Refused(reason) => {
+                self.refuse("move", &at, reason);
+                return Ok(());
+            }
+            Check::Ok(_) => {}
         }
         self.preview.push(effect);
         if self.dry_run {
             self.done.push(json!({ "decision": "move", "at": at, "to": to, "reason": field(m, "reason") }));
-            return;
+            return Ok(());
         }
-        match self.write(vec![json!({ "tool": "move_card", "arguments": { "at": at, "to": to, "confirm": "move" } })]) {
-            Ok(None) => {}
-            Ok(Some(refusal)) => {
+        let to = match self.write(
+            json!({ "tool": "move_card", "arguments": { "at": at, "to": to, "confirm": "move" } }),
+            Some((&at, &to)), Some(&under), checkpoint,
+        ) {
+            Ok(WriteOutcome::Applied(to)) => to.context("Organize move returned no destination")?,
+            Ok(WriteOutcome::Refused(refusal)) => {
                 self.stop("move", &at, "move", refusal);
-                return;
+                return Ok(());
             }
+            Err(error) if prepared => return Err(error),
             Err(error) => {
                 self.refuse("move", &at, format!("{error:#}"));
-                return;
+                return Ok(());
+            }
+        };
+        self.done.push(json!({ "decision": "move", "at": at, "to": to, "reason": field(m, "reason") }));
+        Ok(())
+    }
+
+    fn resume_write(&mut self, m: &Value, is_merge: bool, saved: &mut MergeCheckpoint<'_>) -> Result<()> {
+        let request = saved.value["pending_write"].clone();
+        let item = &request["items"][0];
+        let tool = item["tool"].as_str().context("missing pending Organize write tool")?;
+        let run = saved.value["op_id"].as_str().context("missing Organize operation ID")?;
+        let key = write_op_key(run, saved.step, tool)?;
+        ensure!(
+            item["op_key"].as_str() == Some(key.as_str()) && (is_merge || tool == "move_card"),
+            "pending Organize write does not match the current decision"
+        );
+        let kind = if is_merge { "merge" } else { "move" };
+        let preview = self.preview.last().filter(|p| p["decision"] == kind)
+            .context("pending Organize write has no matching preview")?;
+        let address = field(preview, address_key(kind));
+        let keep = field(preview, "keep");
+        let merge_target = saved.value.get("merge_moved_to").filter(|to| to.is_string())
+            .unwrap_or(&preview["move"]["to"]).clone();
+        let outcome = match self.apply_batch(json!({"preview": true, "items": request["items"]}))? {
+            Ok(plan) => match self.check_write_preview(item, &plan)? {
+                Some(refusal) => WriteOutcome::Refused(refusal),
+                // Retain the saved confirmation. Only a committed replay can use it
+                // after the archive revision has changed.
+                None => self.commit_write(&request, saved.value)?,
+            },
+            Err(refusal) => WriteOutcome::Refused(refusal),
+        };
+        saved.value["pending_write"] = Value::Null;
+        match outcome {
+            WriteOutcome::Refused(refusal) => {
+                let sub = if tool == "delete_card" { "delete" } else { "move" };
+                self.stop(kind, &address, sub, refusal);
+            }
+            WriteOutcome::Applied(_) if tool == "delete_card" => {
+                self.record_merge(m, &address, &keep, merge_target);
+            }
+            WriteOutcome::Applied(to) => {
+                let to = to.context("Organize resumed move returned no destination")?;
+                if is_merge {
+                    let to = json!(to);
+                    self.save_merge_move(saved, &to)?;
+                    self.finish_merge(m, &address, &keep, to, Some(saved))?;
+                } else {
+                    self.done.push(json!({"decision": "move", "at": address, "to": to, "reason": field(m, "reason")}));
+                }
             }
         }
-        if !self.map.contains(&at) {
-            self.map.insert(&at, to.clone());
-        }
-        self.done.push(json!({ "decision": "move", "at": at, "to": to, "reason": field(m, "reason") }));
+        Ok(())
     }
 
     /// A Lock that appeared after the plan stops the affected write and every later decision: the
@@ -654,26 +1083,183 @@ fn is_lock(refusal: &Value) -> bool {
     crate::lockcheck::is_planning_stop(refusal)
 }
 
+fn finish_apply(
+    work: &str,
+    staging: &Path,
+    zt: &mut Lazy,
+    mut checkpoint: Value,
+    pending_path: Option<&str>,
+) -> Result<i32> {
+    let op_id = checkpoint["op_id"].as_str().filter(|id| !id.is_empty());
+    let result = &checkpoint["result"];
+    let mut moves = BTreeMap::new();
+    for (old, new) in result["moved"].as_object().context("missing Organize move map")? {
+        let new = new.as_str().context("invalid Organize move target")?;
+        if !eq(old, new) {
+            moves.insert(old.clone(), new.to_owned());
+        }
+    }
+    let manifests = if result["dry_run"] == true {
+        Vec::new()
+    } else if let Some(op_id) = op_id {
+        let steps = checkpoint_relocations(&checkpoint, &moves)?;
+        if steps.is_empty() && moves.is_empty() {
+            Vec::new()
+        } else {
+            // Manual ledger relocation can replay this payload with applied.json and its op_id.
+            let out = staging.to_string_lossy();
+            let relocation = crate::ledger::record_commit_moves_with_op_revisions(
+                &out, zt.get()?, &moves, &steps, Some(op_id),
+            )?.context("Organize ledger disappeared before recording moves")?;
+            let manifests = if relocation["reused"] == true && result["manifests"].is_array() {
+                &result["manifests"]
+            } else {
+                &relocation["manifests"]
+            };
+            ps::pipe(manifests).into_iter().map(ps::s).collect()
+        }
+    } else if !moves.is_empty() {
+        crate::ledger::relocate_manifests(staging, &moves)?
+    } else {
+        Vec::new()
+    };
+    if op_id.is_some() {
+        checkpoint["result"]["moved"] = json!(moves);
+    }
+    checkpoint["result"]["manifests"] = json!(manifests);
+    if let Some(path) = pending_path {
+        // Keep the result of the first relocation when replay has no files left to rewrite.
+        util::write_atomic(path, &ps::json_pretty(&checkpoint))?;
+    }
+    if checkpoint["translated_decisions"].is_object() {
+        let path = ps::join(work, "decisions.json");
+        let current = super::common::read_json(&path)?;
+        let translated = &checkpoint["translated_decisions"];
+        if &current != translated {
+            ensure!(
+                checkpoint["decisions_sha256"].as_str() == Some(canon::hash_value(&current).as_str()),
+                "Organize decisions changed before publishing the translated notes"
+            );
+            util::write_atomic(&path, &ps::json_pretty(translated))?;
+        }
+    }
+    util::write_atomic(ps::join(work, "applied.json"), &ps::json_pretty(&checkpoint["result"]))?;
+    if let Some(path) = pending_path {
+        std::fs::remove_file(path)?;
+    }
+    let stopped = &checkpoint["result"]["stopped"];
+    if !stopped.is_null() {
+        return lockcheck::stop("organize", &stopped["refusal"]);
+    }
+    util::print_line(&ps::json_compact(&checkpoint["summary"]))?;
+    Ok(0)
+}
+
 pub fn cli(argv: &[String]) -> Result<i32> {
     let names = ["Work"];
     let a = Args::parse(&util::bind_positional(argv, &names)?, &names, &["DryRun", "Open"])?;
     let work = super::common::mandatory(&a, "Work")?;
     let dry_run = a.flag("DryRun");
     let decisions_file = ps::join(&work, "decisions.json");
-    let mut decisions = super::common::read_json(&decisions_file)?;
     let mut o = Organizer::new(work.clone(), dry_run);
-
-    for m in ps::pipe(&decisions["merges"]).into_iter().cloned().collect::<Vec<_>>() {
-        if o.stopped.is_some() {
-            break;
+    let staging = Path::new(&work).parent()
+        .filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let pending_path = ps::join(&work, "apply-pending.json");
+    let has_ledger = !dry_run && staging.join("ledger.sqlite3").try_exists()?;
+    let _run_lock = if has_ledger {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(ps::join(&work, "apply.lock"))?;
+        lock.try_lock().context("Organize apply is already running for this work folder")?;
+        Some(lock)
+    } else {
+        None
+    };
+    let mut decisions = super::common::read_json(&decisions_file)?;
+    let pending = !dry_run && Path::new(&pending_path).try_exists()?;
+    ensure!(!pending || has_ledger, "Organize checkpoint requires its staging ledger");
+    let prepared = has_ledger
+        && (pending || ps::ps_count(&decisions["merges"]) > 0 || ps::ps_count(&decisions["moves"]) > 0);
+    let decisions_hash = canon::hash_value(&decisions);
+    let mut checkpoint = json!({"decisions_sha256": decisions_hash, "commit_relocations": []});
+    let mut completed_steps = 0;
+    if prepared {
+        crate::ledger::recover_manifests(staging)?;
+        let archive = o.zt.get()?.archive_view()?;
+        if pending {
+            checkpoint = super::common::read_json(&pending_path)?;
+            ensure!(
+                checkpoint["op_id"].as_str().is_some_and(|id| !id.is_empty()),
+                "Organize checkpoint has no operation ID"
+            );
+            ensure!(
+                checkpoint["archive_identity"].is_null()
+                    || checkpoint["archive_identity"] == archive["archive_identity"],
+                "Organize checkpoint belongs to a different archive"
+            );
+            if checkpoint["result"].is_object() {
+                return finish_apply(&work, staging, &mut o.zt, checkpoint, Some(&pending_path));
+            }
+            ensure!(
+                checkpoint["decisions_sha256"] == decisions_hash,
+                "Organize decisions changed since the pending apply started"
+            );
+            completed_steps = o.restore_progress(&checkpoint)?;
+            if checkpoint.get("commit_relocations").is_none() {
+                let moves = o.map.iter().filter(|(old, new)| !eq(old, new))
+                    .map(|(old, new)| (old.clone(), new.clone())).collect();
+                let steps = checkpoint_relocations(&checkpoint, &moves)?;
+                checkpoint["commit_relocations"] = Value::Array(steps.iter().map(CommitRelocation::to_json).collect());
+            }
+            checkpoint["archive_identity"] = archive["archive_identity"].clone();
+        } else {
+            let canonical_work = std::fs::canonicalize(&work)?;
+            let op_id = canon::hash_value(&json!([
+                "organize-apply", canonical_work.to_string_lossy(), decisions_hash,
+                archive["archive_identity"], archive["archive_revision"]
+            ]));
+            checkpoint["op_id"] = json!(op_id);
+            checkpoint["archive_identity"] = archive["archive_identity"].clone();
+            checkpoint["archive_revision"] = archive["archive_revision"].clone();
+            o.save_progress(&mut checkpoint, &pending_path, 0, false)?;
         }
-        o.merge(&m);
     }
-    for m in ps::pipe(&decisions["moves"]).into_iter().cloned().collect::<Vec<_>>() {
+
+    let mut steps = ps::pipe(&decisions["merges"]);
+    let merge_count = steps.len();
+    steps.extend(ps::pipe(&decisions["moves"]));
+    ensure!(completed_steps <= steps.len(), "Organize progress exceeds the decision count");
+    ensure!(
+        checkpoint["merge_move_done"] != true || completed_steps < merge_count,
+        "Organize checkpoint has a saved move outside the merge steps"
+    );
+    ensure!(
+        checkpoint["pending_write"].is_null() || (prepared && completed_steps < steps.len()),
+        "Organize checkpoint has a pending write outside the decision list"
+    );
+    for (index, decision) in steps.into_iter().enumerate().skip(completed_steps) {
         if o.stopped.is_some() {
             break;
         }
-        o.movement(&m);
+        let mut saved = prepared.then_some(MergeCheckpoint {
+            path: &pending_path, value: &mut checkpoint, step: index,
+        });
+        // Reuse the accepted request before looking up any addresses it may have changed.
+        if let Some(saved) = saved.as_mut().filter(|saved| !saved.value["pending_write"].is_null()) {
+            o.resume_write(decision, index < merge_count, saved)?;
+        } else if index < merge_count {
+            o.merge(decision, saved)?;
+        } else {
+            o.movement(decision, saved.as_mut())?;
+        }
+        if prepared {
+            // Count every processed decision, including refusals and merges that
+            // moved Cards before their root deletion was refused.
+            o.save_progress(&mut checkpoint, &pending_path, index + 1, false)?;
+        }
     }
     // The notes name Cards by the addresses Opus read: translate them, so the card cycle finds them.
     let mut translated = 0;
@@ -693,37 +1279,23 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             Some(one) => translate(one),
             None => {}
         }
-        util::write_text(&decisions_file, &ps::json_pretty(&decisions))?;
-    }
-    let mut moved = Map::new();
-    for (k, v) in o.map.iter() {
-        moved.insert(k.clone(), Value::String(v.clone()));
-    }
-    // The staging manifests that name owned Cards (owned-gNN.txt, src-gNN.txt) follow the moves, so a later card
-    // cycle reads every owned Card by its present address. On grossman2002integration trial 11 a moved Topic Card kept
-    // its old address there and the notes cycle stopped at "incomplete Card read". The ledger's recorded outputs keep
-    // the addresses their completions were checked at.
-    let manifests = if !dry_run && !o.map.is_empty() {
-        let mapping: BTreeMap<String, String> = o.map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        match std::path::Path::new(&work).parent() {
-            Some(staging) => crate::ledger::relocate_manifests(staging, &mapping)?,
-            None => Vec::new(),
+        if translated > 0 {
+            checkpoint["translated_decisions"] = decisions.clone();
         }
-    } else {
-        Vec::new()
-    };
+    }
+    let moved = o.moved();
     let count = |what: &str| o.done.iter().filter(|d| eq(&field(d, "decision"), what)).count();
     let complete = o.stopped.is_none() && o.blocked.is_empty();
     // S10 (docs/workflow-simplicity-proposal.md): the decider's product is read from its file, never from its
     // answer: the count of notes (whether the notes cycle runs) and whether the thesis is there.
-    let summary = json!({
+    checkpoint["summary"] = json!({
         "merges": count("merge"), "moves": count("move"),
         "refused": o.refused.len(), "blocked": o.blocked.len(),
         "renamed": o.map.len(), "complete": complete,
         "notes": ps::ps_count(&decisions["notes"]),
         "thesis": !field(&decisions, "thesis").trim().is_empty(),
     });
-    let result = json!({
+    checkpoint["result"] = json!({
         "schema_version": 1,
         "dry_run": dry_run,
         "complete": complete,
@@ -734,19 +1306,216 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         "stopped": o.stopped,
         "moved": moved,
         "notes_translated": translated,
-        "manifests": manifests,
     });
-    util::write_text(ps::join(&work, "applied.json"), &ps::json_pretty(&result))?;
-    if let Some(stopped) = o.stopped.clone() {
-        return lockcheck::stop("organize", &stopped["refusal"]);
+    if prepared {
+        let op_id = checkpoint["op_id"].clone();
+        checkpoint["result"]["op_id"] = op_id;
+        // Publish the exact move map before touching the ledger. A retry uses this
+        // map and its pre-mutation ID even if the archive revision has advanced.
+        util::write_atomic(&pending_path, &ps::json_pretty(&checkpoint))?;
     }
-    util::print_line(&ps::json_compact(&summary))?;
-    Ok(0)
+    finish_apply(
+        &work, staging, &mut o.zt, checkpoint, prepared.then_some(pending_path.as_str()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_tree_read_does_not_cache_an_empty_tree() {
+        let mut organizer = Organizer::new(String::new(), false);
+        let error = organizer.tree_cards_with("15", |_| anyhow::bail!("transient tree read"))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("transient tree read"));
+        assert!(!organizer.trees.contains_key("15"));
+        let cards = json!([{"address": "15/0"}, {"address": "15/2"}]);
+        let found = organizer.tree_cards_with("15", |_| Ok(json!({"cards": cards}))).unwrap();
+        assert_eq!(found, cards.as_array().unwrap().clone());
+    }
+
+    #[test]
+    fn delete_preview_must_name_only_the_empty_root() {
+        let mut organizer = Organizer::new(String::new(), false);
+        let item = json!({"op_key": "run/organize/1/step_0/delete_0",
+            "tool": "delete_card", "arguments": {"at": "15/0"}});
+        let mut plan = json!({
+            "complete": true, "archive_revision": 7,
+            "plan": {"deleted": ["15/0", "15/2"], "moved": {}},
+            "results": [{"op_key": item["op_key"], "client_ref": "0", "replayed": false, "result": {}}]
+        });
+        let error = organizer.check_write_preview_with(&item, &plan, |_, _| {
+            panic!("overbroad deletion should be refused before the coordinate read")
+        }).unwrap_err();
+        assert!(error.to_string().contains("15/2"));
+        plan["plan"]["deleted"] = json!(["15/0"]);
+        let clean = json!({"archive_revision": 7, "coordinates": [{"coord": "15/0"}]});
+        assert!(organizer.check_write_preview_with(&item, &plan, |_, tree| {
+            assert_eq!(tree, "15");
+            Ok(clean.clone())
+        }).unwrap().is_none());
+        for reply in [
+            json!({"archive_revision": 7, "coordinates": [
+                {"coord": "15/0"}, {"coord": "15/1", "role": "secondary"}
+            ]}),
+            json!({"archive_revision": 7, "coordinates": [{"coord": "15/0"}], "next_cursor": "more"}),
+        ] {
+            let error = organizer.check_write_preview_with(&item, &plan, |_, _| Ok(reply)).unwrap_err();
+            assert!(error.to_string().contains("found hosted or secondary Coordinates"));
+        }
+        let mut stale = clean;
+        stale["archive_revision"] = json!(8);
+        let error = organizer.check_write_preview_with(&item, &plan, |_, _| Ok(stale)).unwrap_err();
+        assert!(error.to_string().contains("read_view_changed"));
+
+        plan["results"][0]["replayed"] = json!(true);
+        plan["results"][0]["result"]["deleted"] = json!(["15/0", "15/2"]);
+        let no_live_read = |_: &mut Lazy, _: &str| -> Result<Value> {
+            panic!("a replay should use its receipt only")
+        };
+        assert!(organizer.check_write_preview_with(&item, &plan, no_live_read).is_err());
+        plan["results"][0]["result"]["deleted"] = json!(["15/0"]);
+        assert!(organizer.check_write_preview_with(&item, &plan, no_live_read).unwrap().is_none());
+    }
+
+    #[test]
+    fn preview_stops_before_exceeding_the_cumulative_move_limit() {
+        let mut organizer = Organizer::new(String::new(), false);
+        for n in 1..=2000 {
+            organizer.map.insert(&format!("15/{n}"), format!("12/{n}"));
+        }
+        let item = json!({"op_key": "run/organize/1/step_0/move_0",
+            "tool": "move_card", "arguments": {"at": "13/1", "side_of": "14/1"}});
+        let mut plan = json!({
+            "complete": true,
+            "plan": {"moved": {"13/1": "14/1|a"}},
+            "results": [{"op_key": item["op_key"], "client_ref": "0", "replayed": false,
+                "result": {"address": "14/1|a"}}]
+        });
+        let refusal = organizer.check_write_preview(&item, &plan).unwrap().unwrap();
+        assert_eq!(refusal["error"], "move_limit");
+        assert_eq!(organizer.map.len(), 2000);
+        plan["plan"]["moved"]["12/1"] = json!("15/1");
+        assert!(organizer.check_write_preview(&item, &plan).unwrap().is_none());
+        plan["plan"]["moved"] = json!({"13/1": "14/1|a"});
+        plan["results"][0]["replayed"] = json!(true);
+        plan["results"][0]["result"]["moved"] = json!({"13/1": "14/1|a"});
+        assert!(organizer.check_write_preview(&item, &plan).unwrap().is_none());
+    }
+
+    #[test]
+    fn organize_write_keys_are_stable_and_distinguish_merge_phases() {
+        assert_eq!(write_op_key("run-abc", 3, "move_card").unwrap(), "run-abc/organize/1/step_3/move_0");
+        assert_eq!(write_op_key("run-abc", 3, "delete_card").unwrap(), "run-abc/organize/1/step_3/delete_0");
+        assert_ne!(write_op_key("run-abc", 3, "move_card").unwrap(), write_op_key("run-abc", 4, "move_card").unwrap());
+        assert!(write_op_key("run/abc", 3, "move_card").is_err());
+    }
+
+    #[test]
+    fn legacy_checkpoint_does_not_assign_its_aggregate_revision_to_moves() {
+        let checkpoint = json!({"relocation_revision": 12});
+        let moves = BTreeMap::from([("A".into(), "B".into())]);
+        let steps = checkpoint_relocations(&checkpoint, &moves).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].moves, moves);
+        assert_eq!(steps[0].archive_revision, None);
+    }
+
+    #[test]
+    fn checkpoint_preserves_each_committed_move_map_and_revision() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().to_string_lossy();
+        let path = ps::join(&folder, "apply-pending.json");
+        let mut organizer = Organizer::new(folder.to_string(), false);
+        let mut checkpoint = json!({"commit_relocations": [], "relocation_revision": 99});
+        let move_item = json!({"tool":"move_card", "arguments":{"at":"A"}});
+        let move_result = json!({"address":"B", "moved":{"same":"same"}, "archive_revision":10});
+        organizer.accept_write_receipt(&move_item, &move_result, &mut checkpoint).unwrap();
+        let delete_item = json!({"tool":"delete_card"});
+        organizer.accept_write_receipt(&delete_item, &json!({"moved":{}, "archive_revision":11}), &mut checkpoint).unwrap();
+        organizer.accept_write_receipt(&delete_item, &json!({"moved":{"X":"Y"}, "archive_revision":12}), &mut checkpoint).unwrap();
+        organizer.accept_write_receipt(&delete_item, &json!({"moved":{"P":"Q"}}), &mut checkpoint).unwrap();
+        organizer.save_progress(&mut checkpoint, &path, 3, false).unwrap();
+
+        let saved = super::super::common::read_json(&path).unwrap();
+        let moves = serde_json::from_value(saved["moved"].clone()).unwrap();
+        let steps = checkpoint_relocations(&saved, &moves).unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].moves, BTreeMap::from([("A".into(), "B".into())]));
+        assert_eq!(steps[0].archive_revision, Some(10));
+        assert_eq!(steps[1].moves, BTreeMap::from([("X".into(), "Y".into())]));
+        assert_eq!(steps[1].archive_revision, Some(12));
+        assert_eq!(steps[2].moves, BTreeMap::from([("P".into(), "Q".into())]));
+        assert_eq!(steps[2].archive_revision, None);
+    }
+
+    #[test]
+    fn resume_keeps_the_completed_steps_and_move_map() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().to_string_lossy();
+        let path = ps::join(&folder, "apply-pending.json");
+        let mut original = Organizer::new(folder.to_string(), false);
+        original.map.insert("15/1", "12/1|a".to_owned());
+        original.done.push(json!({"decision": "merge", "drop": "15/0"}));
+        original.refuse("move", "14/1", "missing Card".to_owned());
+        original.block(
+            "move", "13/1", json!({"error": "card_locked"}), json!({}), "", vec!["13/1".to_owned()],
+        );
+        original.preview.push(json!({"decision": "merge", "drop": "15/0"}));
+        let mut checkpoint = json!({"op_id": "same-op", "archive_revision": 10});
+        original.save_progress(&mut checkpoint, &path, 3, false).unwrap();
+
+        let saved = super::super::common::read_json(&path).unwrap();
+        let mut resumed = Organizer::new(folder.to_string(), false);
+        assert_eq!(resumed.restore_progress(&saved).unwrap(), 3);
+        assert_eq!(saved["op_id"], "same-op");
+        assert_eq!(get_now(&resumed.map, "15/1|b"), "12/1|a|b");
+        assert_eq!(resumed.done, original.done);
+        assert_eq!(resumed.refused, original.refused);
+        assert_eq!(resumed.blocked, original.blocked);
+        assert_eq!(resumed.preview, original.preview);
+        assert!(resumed.dependent_of(&["13/1|a".to_owned()]).is_some());
+    }
+
+    #[test]
+    fn resume_checks_the_root_without_repeating_a_saved_merge_move() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().to_string_lossy();
+        let path = ps::join(&folder, "apply-pending.json");
+        let decision = json!({"drop": "15/0", "keep": "12/0"});
+        let mut original = Organizer::new(folder.to_string(), false);
+        original.map.insert("15/1", "12/1|a".to_owned());
+        original.preview.push(json!({
+            "decision": "merge", "drop": "15/0", "keep": "12/0", "move": {"to": "12/1|a"}
+        }));
+        let mut checkpoint = json!({"op_id": "same-op"});
+        original.save_progress(&mut checkpoint, &path, 2, true).unwrap();
+
+        let mut saved = super::super::common::read_json(&path).unwrap();
+        let mut resumed = Organizer::new(folder.to_string(), false);
+        let step = resumed.restore_progress(&saved).unwrap();
+        assert_eq!(step, 2);
+        assert_eq!(saved["merge_move_done"], true);
+        resumed.cards.insert("15/0".into(), None);
+        resumed.cards.insert("12/0".into(), None);
+        resumed.trees.insert("15".into(), vec![json!({"address": "15/2"})]);
+
+        resumed.merge(&decision, Some(MergeCheckpoint { path: &path, value: &mut saved, step })).unwrap();
+        assert_eq!(get_now(&resumed.map, "15/1"), "12/1|a");
+        let reason = "the dropped Topic still holds 1 Cards; its root stays";
+        assert_eq!(
+            resumed.preview,
+            [
+                original.preview[0].clone(),
+                json!({"decision": "merge", "drop": "15/0", "refused": reason}),
+            ]
+        );
+        assert_eq!(resumed.refused[0]["reason"], reason);
+        resumed.save_progress(&mut saved, &path, step + 1, false).unwrap();
+        assert_eq!(saved["merge_move_done"], false);
+        assert_eq!(saved["completed_steps"], 3);
+    }
 
     #[test]
     fn addresses_follow_the_renames_longest_first() {

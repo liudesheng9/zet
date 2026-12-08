@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 param([string]$Zt = '', [string]$Digest = $env:ZT_DIGEST)
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
@@ -30,9 +30,9 @@ try {
     [IO.File]::WriteAllText($source,"# 导论`n`n融资约束影响生产选择。`n`n# 参考`n未选择。",$utf8)
     $prepared = @(& $Digest prepare -Source $source -Out $out -CitationKey SchemaBook -BibTeX '@book{SchemaBook,title={Schema book}}' -StartHeading '导论' -EndHeading '参考' -MinUnitChars 1 -NoFigures -Variant econ -Apply 2>&1)
     if ($LASTEXITCODE) { throw "prepare failed: $($prepared -join ' ')" }
-    Mutate 'PRAGMA user_version=2'
+    Mutate 'PRAGMA user_version=3'
     Refuses 'incompatible ledger schema'
-    Mutate 'PRAGMA user_version=1'
+    Mutate 'PRAGMA user_version=2'
     Mutate 'DROP INDEX units_ready'
     Refuses 'ledger index mismatch'
     Mutate 'CREATE INDEX units_ready ON units(layer,state,retry_after)'

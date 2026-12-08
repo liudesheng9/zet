@@ -16,6 +16,87 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
+pub const REVERSE_MARKER: &str = "<!-- zt:reverse-links -->";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TitleMode {
+    RequireNonEmpty,
+    Optional,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CardEnvelope {
+    pub title: String,
+    pub body: String,
+    pub reverse: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnvelopeError {
+    NonUniqueMarker,
+    MissingHeading,
+    EmptyTitle,
+}
+
+impl std::fmt::Display for EnvelopeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonUniqueMarker => write!(f, "card text must contain at most one {REVERSE_MARKER} line"),
+            Self::MissingHeading => f.write_str("card text must start with a `# Title` heading"),
+            Self::EmptyTitle => f.write_str("card title cannot be empty"),
+        }
+    }
+}
+
+impl std::error::Error for EnvelopeError {}
+
+/// Split stored Card text into its heading, authored body, and generated Reverse links.
+pub fn split_card_text(text: &str, mode: TitleMode) -> Result<CardEnvelope, EnvelopeError> {
+    let lines: Vec<_> = text.lines().collect();
+    let mut markers = lines.iter().enumerate().filter_map(|(index, line)| {
+        (line.trim() == REVERSE_MARKER).then_some(index)
+    });
+    let marker = markers.next();
+    if markers.next().is_some() {
+        return Err(EnvelopeError::NonUniqueMarker);
+    }
+    let authored = &lines[..marker.unwrap_or(lines.len())];
+    let first = authored.iter().position(|line| !line.trim().is_empty());
+    let heading = first.and_then(|index| title_from_heading(authored[index]).map(|title| (index, title)));
+    let (title, body) = match heading {
+        Some((_, title)) if mode == TitleMode::RequireNonEmpty && title.is_empty() => {
+            return Err(EnvelopeError::EmptyTitle);
+        }
+        Some((index, title)) => (title, &authored[index + 1..]),
+        None if mode == TitleMode::RequireNonEmpty => return Err(EnvelopeError::MissingHeading),
+        None => (String::new(), authored),
+    };
+    Ok(CardEnvelope {
+        title,
+        body: trim_blank_lines(body).join("\n"),
+        reverse: marker
+            .map(|index| trim_blank_lines(&lines[index + 1..]).join("\n"))
+            .unwrap_or_default(),
+    })
+}
+
+fn title_from_heading(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("# ").or_else(|| (line == "#").then_some(""))?;
+    let rest = rest.trim();
+    let closing = rest.trim_end_matches('#');
+    Some(if closing.is_empty() || closing.ends_with(' ') {
+        closing.trim().to_string()
+    } else {
+        rest.to_string()
+    })
+}
+
+fn trim_blank_lines<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
+    let start = lines.iter().position(|line| !line.trim().is_empty()).unwrap_or(lines.len());
+    let end = lines.iter().rposition(|line| !line.trim().is_empty()).map_or(start, |index| index + 1);
+    &lines[start..end]
+}
+
 /// One compiled pattern: a rule or a text shape, built once per process.
 macro_rules! pattern {
     ($name:ident, $pattern:expr) => {
@@ -886,8 +967,8 @@ pub fn strip_term_links(text: &str) -> String {
 fn scan_links(text: &str, strict: bool) -> Result<Vec<LinkOccurrence<'_>>, LinkFaultAt> {
     let code = code_ranges(text);
     let math = math_ranges_in(text, &code);
-    let in_code = |index: usize| code.iter().find(|range| range.contains(&index));
-    let in_math = |index: usize| math.iter().any(|range| range.contains(&index));
+    let in_code = |index| range_at(&code, index);
+    let in_math = |index| range_at(&math, index).is_some();
     let mut occurrences = Vec::new();
     let mut offset = 0;
     while let Some(start_relative) = text[offset..].find("[[") {
@@ -990,6 +1071,13 @@ fn scan_links(text: &str, strict: bool) -> Result<Vec<LinkOccurrence<'_>>, LinkF
     Ok(occurrences)
 }
 
+/// These scanners produce sorted, disjoint ranges, so their ends are sorted as well.
+fn range_at(ranges: &[Range<usize>], index: usize) -> Option<&Range<usize>> {
+    ranges
+        .get(ranges.partition_point(|range| range.end <= index))
+        .filter(|range| range.contains(&index))
+}
+
 /// Byte ranges of fenced code blocks and inline code spans in Markdown text. Analysis of either
 /// needs them: they are literal, so no Link macro or term match lives there.
 pub fn code_ranges(text: &str) -> Vec<Range<usize>> {
@@ -1026,7 +1114,7 @@ fn is_escaped(bytes: &[u8], index: usize) -> bool {
 /// [`math_ranges`] over an already-computed code set, so one scan can share its code ranges.
 fn math_ranges_in(text: &str, code: &[Range<usize>]) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
-    let in_code = |index: usize| code.iter().any(|range| range.contains(&index));
+    let in_code = |index| range_at(code, index).is_some();
     let mut ranges = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
@@ -1297,6 +1385,26 @@ pattern!(
     r"(?:[A-Za-z0-9]{1,12}|[\)\]\}])(?:_|\^)\{[A-Za-z0-9,+\-\s\\\.=\(\)'′*]+\}"
 );
 pattern!(HTML_COMMENT, r"<!--[\s\S]*?-->");
+
+pattern!(CHART_TAG, r#"(?s)<!--.*?-->|<[a-zA-Z][\w:-]*(?:[^<>"']|"[^"]*"|'[^']*')*>"#);
+pattern!(CHART_ATTR, r#"\s+([^\s=<>/'"]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|[^\s>]+))?"#);
+
+/// Quoted `data-zt` values in HTML tags, excluding comments and text inside another attribute.
+/// The caller decides where Markdown permits a chart target.
+pub fn chart_attribute_target_ranges(body: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    CHART_TAG
+        .find_iter(body)
+        .filter(|tag| !tag.as_str().starts_with("<!--"))
+        .flat_map(|tag| {
+            CHART_ATTR.captures_iter(tag.as_str()).filter_map(move |attr| {
+                if &attr[1] != "data-zt" {
+                    return None;
+                }
+                let target = attr.get(2).or_else(|| attr.get(3))?;
+                (!target.is_empty()).then(|| tag.start() + target.start()..tag.start() + target.end())
+            })
+        })
+}
 
 /// Strip Markdown link destinations `[label](dest)` while preserving visible `label` text.
 fn strip_markdown_link_dests(text: &str) -> String {
@@ -1708,6 +1816,44 @@ pub fn title_similarity(a: &str, b: &str) -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn card_envelope_separates_authored_and_reverse_text() {
+        let text = format!(
+            "\r\n# A Title ###\r\n\r\n  Body mentions {REVERSE_MARKER} inline.  \r\n\t\r\n  {REVERSE_MARKER}\r\n\r\n  Reverse  \r\n\r\n"
+        );
+        let card = split_card_text(&text, TitleMode::RequireNonEmpty).unwrap();
+        assert_eq!(card.title, "A Title");
+        assert_eq!(card.body, format!("  Body mentions {REVERSE_MARKER} inline.  "));
+        assert_eq!(card.reverse, "  Reverse  ");
+        assert_eq!(split_card_text("# C#", TitleMode::Optional).unwrap().title, "C#");
+    }
+
+    #[test]
+    fn card_envelope_applies_title_modes_and_marker_errors() {
+        for (text, error, message) in [
+            ("  # Indented\nBody", EnvelopeError::MissingHeading, "card text must start with a `# Title` heading"),
+            ("# ###\nBody", EnvelopeError::EmptyTitle, "card title cannot be empty"),
+        ] {
+            assert_eq!(split_card_text(text, TitleMode::RequireNonEmpty), Err(error));
+            assert_eq!(error.to_string(), message);
+        }
+        let headingless = "  # Indented\nBody";
+        let card = split_card_text(headingless, TitleMode::Optional).unwrap();
+        assert!(card.title.is_empty());
+        assert_eq!(card.body, headingless);
+        let card = split_card_text("#\n\nBody", TitleMode::Optional).unwrap();
+        assert!(card.title.is_empty());
+        assert_eq!(card.body, "Body");
+        let repeated = format!("# Title\n{REVERSE_MARKER}\n  {REVERSE_MARKER}  \n");
+        for mode in [TitleMode::RequireNonEmpty, TitleMode::Optional] {
+            assert_eq!(split_card_text(&repeated, mode), Err(EnvelopeError::NonUniqueMarker));
+        }
+        assert_eq!(
+            EnvelopeError::NonUniqueMarker.to_string(),
+            "card text must contain at most one <!-- zt:reverse-links --> line"
+        );
+    }
+
     /// Multi-tree coordinates: a Connection handle or coordinate (`~7`, `~7#4`, `~7/2`) is no book.
     #[test]
     fn connection_handles_and_coordinates_are_no_books() {
@@ -1828,6 +1974,17 @@ mod tests {
     /// Term use, while an ordinary Link there keeps the interpretation it always had.
     #[test]
     fn term_macros_inside_math_and_code_are_literal_and_ordinary_links_are_unchanged() {
+        for code in [
+            "`[[0/1]] [[均衡@2/1|a]]`",
+            "```text\n[[0/1]] [[均衡@2/1|a]]\n```",
+            "~~~\n[[0/1]] [[均衡@2/1|a]]\n~~~",
+        ] {
+            assert!(link_occurrences(code).is_empty(), "{code:?}");
+        }
+        let display = link_occurrences("$$[[0/1]] [[均衡@2/1|a]]$$");
+        assert_eq!(display.len(), 1);
+        assert_eq!(display[0].target, "0/1");
+        assert_eq!(display[0].form, LinkForm::Ordinary);
         for text in [
             "$[[均衡@2/1|a]]$",
             "$$[[均衡@2/1|a]]$$",

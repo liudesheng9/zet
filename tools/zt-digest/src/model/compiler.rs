@@ -11,6 +11,8 @@
 //!                   [-MaxSteps 6] [-MaxExplainSentences 16] [-MaxExplainChars 600] [-MaxParts 0]
 //!                   [-BriefDoc f] [-FillDoc f] [-ReviewDoc f] [-Job <id>] [-File <file>]
 //!
+//!   zt-digest model -Step fill -Staging <folder> -BatchesFile <file> -RenewUnits <file>
+//!
 //! One batch shares the work folder -Work: state.json and one folder per model
 //! (<slug>: the address with / \ | replaced by _). Every step prints compact
 //! JSON last, except validate and explain-check, which print fault lines and
@@ -40,7 +42,6 @@ macro_rules! pattern {
 
 pattern!(SLUG, r"[\\/|]");
 pattern!(OTHER_REF, r"(?i)^(.+)#(.+)$");
-pattern!(DIRECT_SLOT, r"(?i)^(.*[/|])(\d+)$");
 pattern!(OK_LINE, r"(?i)^\d+ ok (.+)$");
 pattern!(ERROR_LINE, r"(?i)^\d+ error (.*)$");
 pattern!(SETTING_OR_PREMISES, r"(?i)设定|前提|premises");
@@ -83,6 +84,7 @@ fn track_renames(renamed: &mut BTreeMap<String, String>, map: &Map<String, Value
 }
 
 /// Where a Card the plan named stands now.
+#[cfg(test)]
 fn current_address(renamed: &BTreeMap<String, String>, at: &str) -> String {
     renamed.get(at).cloned().unwrap_or_else(|| at.to_string())
 }
@@ -139,6 +141,14 @@ struct BatchSpec {
     jobs_file: String,
 }
 
+pub(crate) struct FillPermit {
+    pub(crate) model: String,
+    pub(crate) unit: String,
+    pub(crate) token: i64,
+    pub(crate) work_dir: String,
+    pub(crate) plan_sha256: String,
+}
+
 #[derive(Clone)]
 struct Docs {
     brief: String,
@@ -169,7 +179,6 @@ struct Compiler {
     plans: HashMap<String, Value>,
     /// Every Card this run renumbered: its address when the run began → its address now. A plan names
     /// the Cards it merges by their addresses at planning time (ebrill2001modern pilot 2026-11-09).
-    renamed: BTreeMap<String, String>,
     /// Multi-batch mode suppresses per-batch stdout and captures the last JSON object here.
     silent_out: bool,
     last_out: Option<Value>,
@@ -594,6 +603,12 @@ fn cli_inner(
         &["Changed", "Rebuild", "Report", "IndependentReview", "Batch", "StrictAudit"],
     )?;
     let step = a.choice("Step", &STEPS)?;
+    if a.has("Models")
+        && matches!(step.as_str(), "apply" | "defer" | "fill")
+        && a.str("Models").split(',').all(|m| m.trim().is_empty())
+    {
+        bail!("-Step {step} requires a non-empty selection when -Models is supplied");
+    }
     let has_batches = a.has("BatchesFile");
     if has_batches && a.has("Work") {
         bail!("-Work and -BatchesFile are mutually exclusive");
@@ -727,7 +742,6 @@ fn new_compiler_with_state(
         figures: None,
         source_report: None,
         plans: HashMap::new(),
-        renamed: BTreeMap::new(),
         silent_out,
         last_out: None,
         brief_cache: None,
@@ -831,7 +845,7 @@ fn validate_batches_manifest(
                 bail!("-BatchesFile entry {idx} `models` must be an array or comma-separated string");
             }
         }
-        if matches!(step, "brief" | "explain") && model_vec.is_empty() {
+        if (matches!(step, "brief" | "fill" | "explain") || obj.contains_key("models")) && model_vec.is_empty() {
             bail!("-BatchesFile entry {idx} ({work}) requires a non-empty `models` list for -Step {step}");
         }
         let state_path = ps::join(&work, "state.json");
@@ -926,6 +940,9 @@ fn run_batches(
 ) -> Result<i32> {
     let (key, specs) = validate_batches_manifest(&base_p.step, &base_p.staging, batches_file)?;
     if specs.is_empty() {
+        if base_p.step == "fill" {
+            bail!("fill requires at least one batch in -BatchesFile");
+        }
         util::print_line(&ps::json_compact(&json!({
             "ok": true,
             "step": base_p.step,
@@ -955,27 +972,31 @@ fn run_batches(
             // Bind every unit in -RenewUnits against the ledger's frozen `inputs_json` (refuse mismatches).
             let conn = crate::ledger::connect(&p.out.join("ledger.sqlite3"), false)?;
             for (uid, _) in &pairs {
-                if let Ok((layer, raw_inp)) = conn.query_row(
+                let row = conn.query_row(
                     "SELECT layer, inputs_json FROM units WHERE id=?1",
                     [uid],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                ) {
-                    if is_fill && layer != "models" {
-                        anyhow::bail!("-RenewUnits entry `{uid}` belongs to ledger layer `{layer}`, not `models`");
+                );
+                let (layer, raw_inp) = match row {
+                    Ok(row) => row,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if is_fill && layer != "models" {
+                    bail!("-RenewUnits entry `{uid}` belongs to ledger layer `{layer}`, not `models`");
+                }
+                let inputs: Value = serde_json::from_str(&raw_inp)?;
+                let db_model = inputs.get("header").or_else(|| inputs.get("model"))
+                    .and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty());
+                if let Some(db_model) = db_model {
+                    if let Some(json_model) = unit_to_model.get(uid)
+                        && !ps::eq(json_model, db_model)
+                    {
+                        bail!("-RenewUnits entry `{uid}` claims model `{json_model}` but ledger records `{db_model}`");
                     }
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw_inp) {
-                        let db_model = v.get("header").or_else(|| v.get("model")).and_then(Value::as_str).unwrap_or("").trim();
-                        if !db_model.is_empty() {
-                            if let Some(json_model) = unit_to_model.get(uid)
-                                && !ps::eq(json_model, db_model)
-                            {
-                                anyhow::bail!(
-                                    "-RenewUnits entry `{uid}` claims model `{json_model}` but ledger records `{db_model}`"
-                                );
-                            }
-                            unit_to_model.insert(uid.clone(), db_model.to_string());
-                        }
-                    }
+                    unit_to_model.insert(uid.clone(), db_model.to_string());
+                } else if is_fill {
+                    bail!("-RenewUnits entry `{uid}` has no frozen model address");
                 }
             }
             let res = if is_fill {
@@ -988,8 +1009,11 @@ fn run_batches(
                 if let Some(m) = unit_to_model.get(&uid) {
                     let low = m.to_ascii_lowercase();
                     renewed_models.insert(low.clone());
-                    if let Some(&tok) = token_by_unit.get(uid.as_str()) {
-                        model_claims.insert(low, (uid, tok));
+                    if let Some(&tok) = token_by_unit.get(uid.as_str())
+                        && model_claims.insert(low, (uid.clone(), tok)).is_some()
+                        && is_fill
+                    {
+                        bail!("more than one renewed unit claims model `{m}`");
                     }
                 }
             }
@@ -1020,16 +1044,12 @@ fn run_batches(
     let mut unlocked_view: Option<(Value, u64)> = None;
 
     for (idx, spec) in specs.iter().enumerate() {
-        let mut p = Params {
+        let p = Params {
             work: spec.work.clone(),
             models: if !spec.models.is_empty() { spec.models.clone() } else { base_p.models.clone() },
             need: if !spec.need.is_empty() { spec.need.clone() } else { base_p.need.clone() },
             ..base_p.clone()
         };
-        if !spec.models.is_empty() {
-            p.models = spec.models.clone();
-        }
-
         // Compute effective models of this batch (`spec.models` / `base_p.models` / `state.order`) before execution.
         let mut batch_models: Vec<String> = p
             .models
@@ -1039,7 +1059,7 @@ fn run_batches(
             .map(str::to_string)
             .collect();
         let st_path = ps::join(&spec.work, "state.json");
-        if ps::exists(&st_path)
+        if !is_fill && ps::exists(&st_path)
             && let Ok(st) = util::read_json(&st_path)
         {
             for m in list(&st["order"]).into_iter().map(s).filter(|m| !m.is_empty()) {
@@ -1335,10 +1355,15 @@ fn run_batches(
                     util::print_line(&ps::json_compact(&out))?;
                     return Ok(crate::lockcheck::LOCKED_EXIT);
                 }
-                if is_transport_fault(&err) {
+                if is_transport_fault(&err) || err.is::<MergeLedgerFailure>() {
+                    let (status, reason) = if err.is::<MergeLedgerFailure>() {
+                        ("merge_ledger_failed", "merge_ledger")
+                    } else {
+                        ("transport_fault", "transport")
+                    };
                     batch_results.push(json!({
                         "work": spec.work,
-                        "status": "transport_fault",
+                        "status": status,
                         "error": format!("{err:#}"),
                     }));
                     for rem in &specs[idx + 1..] {
@@ -1347,7 +1372,7 @@ fn run_batches(
                     let out = json!({
                         "ok": false,
                         "step": base_p.step,
-                        "stop_reason": "transport",
+                        "stop_reason": reason,
                         "error": format!("{err:#}"),
                         "renew": renew_summary,
                         "batches": batch_results,
@@ -1409,7 +1434,7 @@ fn run_fill_batch(
 
     // Stage 1: read-only plan-status (includes BOM, formal plan_faults, cross_plan_ownership_faults).
     let status_out = run_fresh(
-        Params { step: "plan-status".to_string(), models: String::new(), ..p.clone() },
+        Params { step: "plan-status".to_string(), ..p.clone() },
         taken_zt,
         &|c| {
             c.step_plan_status()?;
@@ -1431,210 +1456,300 @@ fn run_fill_batch(
         )?;
     }
 
-    let wanted: Vec<String> = COMMA
-        .split(&p.models)
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
-        .collect();
-    let in_scope = |m: &str| wanted.is_empty() || wanted.iter().any(|w| ps::eq(w, m));
 
-    let planned_rows: Vec<&Value> = plans
-        .iter()
-        .filter(|row| row["status"] == json!("planned") && in_scope(&s(&row["model"])))
-        .collect();
-    let plan_failed: Vec<String> = plans
-        .iter()
-        .filter(|row| row["status"] == json!("failed") && in_scope(&s(&row["model"])))
+    let wanted = p.models.split(',').map(str::trim).filter(|m| !m.is_empty()).collect::<Vec<_>>();
+    let permits = fill_permits(&wanted, &status_out, &p.work, model_claims)?;
+    let plan_failed: Vec<String> = plans.iter()
+        .filter(|row| row["status"] == "failed")
         .map(|row| s(&row["model"]))
         .collect();
+    let mut blocked: HashSet<String> = plans.iter()
+        .filter(|row| row["status"] != "planned")
+        .map(|row| s(&row["model"]).to_ascii_lowercase())
+        .collect();
+    let mut producers = HashMap::new();
+    for permit in &permits {
+        let path = ps::join(&permit.work_dir, "plan.json");
+        let bytes = std::fs::read(&path)?;
+        if crate::canon::sha256_hex(&bytes) != permit.plan_sha256 {
+            bail!("{}: plan changed after plan-status", permit.model);
+        }
+        let plan: Value = serde_json::from_slice(&bytes)?;
+        let model = permit.model.to_ascii_lowercase();
+        if plan["status"] == "skip" {
+            blocked.insert(model.clone());
+        }
+        let refs = crate::ledger::plan_cross_refs(&plan)?;
+        let edges = refs.iter().map(String::as_str).chain(list(&plan["imports"]).into_iter().filter_map(Value::as_str))
+            .map(|r| r.split('#').next().unwrap_or("").trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty() && r != &model)
+            .collect();
+        producers.insert(model, edges);
+    }
+    propagate_fill_blocks(&producers, &mut blocked);
 
-    // Stage 2: model-deps across claimed planned units (fail closed on missing claim, missing row, ok != true, or error).
-    let mut planned_targets: Vec<(String, i64, String)> = Vec::new();
-    let mut claim_failed: Vec<String> = Vec::new();
-    for row in &planned_rows {
-        let model = s(&row["model"]);
-        if let Some((uid, tok)) = model_claims.get(&model.to_ascii_lowercase()) {
-            planned_targets.push((uid.clone(), *tok, model));
-        } else if !model.is_empty() && !claim_failed.iter().any(|x| ps::eq(x, &model)) {
-            claim_failed.push(model);
-        }
-    }
-    // Transitive dependents of in-batch `plan_failed` siblings (`take`/`of`/`rests` + `imports`)
-    // must be treated as unavailable producers so model_deps_batch_excluding returns them to `registered`
-    // (`waiting: true`) and step_defer sets their plans aside before apply.
-    let mut blocked_in_batch: HashSet<String> = plan_failed.iter().map(|m| m.to_ascii_lowercase()).collect();
-    let mut import_only_waits: Vec<String> = Vec::new();
-    if !blocked_in_batch.is_empty() {
-        let mut parsed_planned: Vec<(String, Value)> = Vec::new();
-        for row in &planned_rows {
-            let model = s(&row["model"]);
-            let plan_path = ps::join(&ps::join(&p.work, &slug_of(&model)), "plan.json");
-            if let Ok(plan_val) = util::read_json(&plan_path) {
-                parsed_planned.push((model, plan_val));
-            }
-        }
-        loop {
-            let mut added = false;
-            for (model, plan_val) in &parsed_planned {
-                let low = model.to_ascii_lowercase();
-                if blocked_in_batch.contains(&low) {
-                    continue;
-                }
-                let ref_hits = crate::ledger::plan_cross_refs(plan_val)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .any(|r| {
-                        r.split_once('#')
-                            .is_some_and(|(other, _)| blocked_in_batch.contains(&other.to_ascii_lowercase()))
-                    });
-                let import_hits = list(&plan_val["imports"]).into_iter().any(|imp| {
-                    let target = s(imp).split('#').next().unwrap_or("").trim().to_ascii_lowercase();
-                    !target.is_empty() && blocked_in_batch.contains(&target)
-                });
-                if ref_hits || import_hits {
-                    blocked_in_batch.insert(low);
-                    if import_hits && !ref_hits {
-                        import_only_waits.push(model.clone());
-                    }
-                    added = true;
-                }
-            }
-            if !added {
-                break;
-            }
-        }
-    }
-
-    let mut deferred: Vec<(String, &'static str)> = Vec::new();
-    if !planned_targets.is_empty() {
-        let pairs: Vec<(String, i64)> = planned_targets.iter().map(|(u, t, _)| (u.clone(), *t)).collect();
-        let mut zt = match taken_zt.take() {
-            Some(client) => client,
-            None => crate::zt::start()?,
-        };
-        let deps_res = crate::ledger::finish_batch::model_deps_batch_excluding(prep, &mut zt, &pairs, &blocked_in_batch);
-        *taken_zt = Some(zt);
-        let deps = deps_res?;
-        let mut by_unit: HashMap<String, &Value> = HashMap::new();
-        for row in list(&deps["results"]) {
-            let uid = s(&row["unit"]);
-            if !uid.is_empty() {
-                by_unit.insert(uid, row);
-            }
-        }
-        for (uid, _, model) in &planned_targets {
-            let reason = match by_unit.get(uid) {
-                None => Some("refused"),
-                Some(row) if row["ok"] == json!(true) && row["waiting"] == json!(true) => Some("waiting"),
-                Some(row) if row["ok"] != json!(true) || row["error"].as_str().is_some_and(|e| !e.is_empty()) => Some("refused"),
-                Some(_) => None,
-            };
-            if let Some(why) = reason
-                && !deferred.iter().any(|(m, _)| ps::eq(m, model))
-            {
-                deferred.push((model.clone(), why));
-            }
-        }
-    }
-    for model in import_only_waits {
-        if !claim_failed.iter().any(|x| ps::eq(x, &model))
-            && !deferred.iter().any(|(m, _)| ps::eq(m, &model))
+    // The explicit ledger API reads state beside each plan. Give it the eligible producers;
+    // the authoritative compiler state stays in the batch folder and receives only checked refs.
+    let staging = std::fs::canonicalize(&p.staging)?;
+    let batch_state = util::read_json(&ps::join(&p.work, "state.json"))?;
+    let mut order = permits.iter().map(|permit| permit.model.clone()).collect::<Vec<_>>();
+    for model in list(&batch_state["order"]).into_iter().map(s) {
+        let entry = &batch_state["models"][&model];
+        if !wanted.iter().any(|w| ps::eq(w, &model))
+            && entry["resumed"] == true
+            && ps::is_in(&s(&entry["status"]), &["built", "derived", "reviewed"])
+            && entry["ids"].as_object().is_some_and(|ids| !ids.is_empty())
         {
-            deferred.push((model, "waiting"));
+            let plan = ps::join(&ps::join(&p.work, &slug_of(&model)), "plan.json");
+            if Compiler::file_hash(&plan).ok().is_some_and(|hash| entry["plan_hash"].as_str() == Some(hash.as_str())) {
+                order.push(model);
+            }
         }
     }
+    let ledger_state = ps::json_pretty(&json!({"order": order, "models": {}}));
+    for permit in &permits {
+        let dir = std::fs::canonicalize(&permit.work_dir)?;
+        if !dir.starts_with(&staging) || dir.file_name().and_then(|n| n.to_str()) != Some(slug_of(&permit.model).as_str()) {
+            bail!("model work directory is outside its staging scope: {}", permit.work_dir);
+        }
+        util::write_atomic(ps::join(&permit.work_dir, "state.json"), &ledger_state)?;
+    }
 
-    // Stage 3: defer released/waiting/refused models BEFORE reloading Compiler for apply (A11).
+    let mut deferred = BTreeMap::new();
+    let mut pending: Vec<&FillPermit> = permits.iter().collect();
+    while !pending.is_empty() {
+        let targets = pending.iter().map(|permit| {
+            (permit.unit.clone(), permit.token, Some(permit.work_dir.as_str()))
+        }).collect::<Vec<_>>();
+        let deps = crate::ledger::finish_batch::model_deps_batch_with_work(
+            prep, taken_zt.as_mut().context("fill batch has no ZT client")?, &targets, &blocked,
+        )?;
+        let results = deps["results"].as_array().context("model-deps reply has no results array")?;
+        let expected_units: HashSet<&str> = targets.iter().map(|(unit, _, _)| unit.as_str()).collect();
+        let mut by_unit = HashMap::new();
+        for row in results {
+            let unit = row["unit"].as_str().context("model-deps row has no unit")?;
+            if !expected_units.contains(unit) || by_unit.insert(unit, row).is_some() {
+                bail!("unexpected or repeated model-deps result for `{unit}`");
+            }
+        }
+        for permit in pending {
+            let row = by_unit.get(permit.unit.as_str()).copied().unwrap_or(&Value::Null);
+            let model = permit.model.to_ascii_lowercase();
+            let blocked_by_producer = producers[&model].iter().any(|other| blocked.contains(other));
+            if !fill_admitted(permit, row) || blocked_by_producer {
+                let waiting = row["ok"] == true && row["waiting"] == true
+                    || blocked_by_producer && fill_admitted(permit, row);
+                deferred.insert(permit.model.clone(), if waiting { "waiting" } else { "refused" });
+            }
+        }
+        let checked_blocked = blocked.clone();
+        blocked.extend(deferred.keys().map(|m| m.to_ascii_lowercase()));
+        propagate_fill_blocks(&producers, &mut blocked);
+        // A newly refused producer invalidates earlier admissions of its dependents.
+        // Give the ledger the expanded exclusion set before setting those plans aside.
+        pending = permits.iter().filter(|permit| {
+            let model = permit.model.to_ascii_lowercase();
+            blocked.contains(&model) && !checked_blocked.contains(&model)
+                && !deferred.contains_key(&permit.model)
+        }).collect();
+    }
     if !deferred.is_empty() {
-        let deferred_csv = deferred.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>().join(",");
+        let models = deferred.keys().cloned().collect::<Vec<_>>().join(",");
         run_fresh(
-            Params { step: "defer".to_string(), models: deferred_csv, ..p.clone() },
+            Params { step: "defer".to_string(), models, ..p.clone() },
             taken_zt,
             &|c| {
                 c.step_defer()?;
-                Ok(c.last_out.take().unwrap_or_else(|| json!({})))
+                Ok(c.last_out.take().unwrap_or(Value::Null))
             },
         )?;
     }
 
-    let go_rows: Vec<&Value> = planned_rows
-        .iter()
-        .copied()
-        .filter(|row| {
-            let m = s(&row["model"]);
-            !claim_failed.iter().any(|x| ps::eq(x, &m))
-                && !deferred.iter().any(|(d, _)| ps::eq(d, &m))
-        })
+    let admitted: Vec<FillPermit> = permits.into_iter()
+        .filter(|permit| !deferred.contains_key(&permit.model))
         .collect();
-    let go_models: Vec<String> = go_rows.iter().map(|row| s(&row["model"])).collect();
-    let planned_hashes: HashMap<String, String> = go_rows
-        .iter()
-        .filter_map(|row| {
-            let m = s(&row["model"]).to_ascii_lowercase();
-            let h = s(&row["plan_hash"]);
-            (!m.is_empty() && !h.is_empty()).then_some((m, h))
-        })
-        .collect();
-    let derive = go_rows.iter().any(|p| p["derivations"].as_u64().unwrap_or(0) > 0);
-    let review = go_rows.iter().any(|p| {
-        p["review"] == json!(true)
-            || ps::eq(&s(&p["level"]), "empirical")
-            || (ps::eq(&s(&p["level"]), "formal") && p["math_unit"] != json!(true))
-    });
-
-    // Stage 4: reload fresh Compiler from disk AFTER model_deps_batch & defer (preserving refs/producer, A11)
-    // and restrict step_apply_only to surviving conflict-free `go_models` (A13), bound to `planned_hashes`.
-    let (jobs, apply_failed) = if go_models.is_empty() {
-        (Vec::new(), Vec::new())
+    let applied = if admitted.is_empty() {
+        json!({"models": [], "jobs": []})
     } else {
-        let apply_out = run_fresh(
-            Params { step: "apply".to_string(), models: go_models.join(","), ..p.clone() },
+        run_fresh(
+            Params { step: "apply".to_string(), ..p.clone() },
             taken_zt,
-            &|c| {
-                c.step_apply_only(Some(&go_models), Some(&planned_hashes))?;
-                Ok(c.last_out.take().unwrap_or_else(|| json!({})))
-            },
-        )?;
-        let jobs = list(&apply_out["jobs"]).into_iter().cloned().collect::<Vec<_>>();
-        let failed = list(&apply_out["models"])
-            .into_iter()
-            .filter(|m| m["status"] == json!("failed"))
-            .map(|m| s(&m["model"]))
-            .collect::<Vec<_>>();
-        (jobs, failed)
+            &|c| c.apply_fill(&admitted),
+        )?
     };
-
-    let mut failed_models: Vec<String> = Vec::new();
-    for m in plan_failed.into_iter().chain(claim_failed).chain(apply_failed) {
-        if !m.is_empty() && !failed_models.iter().any(|x| ps::eq(x, &m)) {
-            failed_models.push(m);
-        }
-    }
-    let deferred_str = deferred
-        .iter()
-        .map(|(m, why)| format!("{m}:{why}"))
-        .collect::<Vec<_>>()
-        .join(";");
-    let statuses_str = plans
-        .iter()
-        .map(|row| format!("{}:{}", s(&row["model"]), s(&row["status"])))
-        .collect::<Vec<_>>()
-        .join(",");
-    let ok = failed_models.is_empty();
-    let mut out = json!({
-        "ok": ok,
-        "step": "fill",
-        "plans": plans.len(),
-        "derive": derive,
-        "review": review,
-        "deferred": deferred_str,
-        "statuses": statuses_str,
-        "jobs": jobs,
+    let built = |model: &Value| list(&applied["models"]).iter().any(|row| {
+        row["model"] == *model && row["status"] == "built"
     });
-    if !failed_models.is_empty() {
-        out["failed"] = json!(failed_models.join(","));
+    let derive = plans.iter().any(|p| built(&p["model"]) && p["derivations"].as_u64().unwrap_or(0) > 0);
+    let review = plans.iter().any(|p| built(&p["model"]) && p["review"] == true);
+    let mut failed = plan_failed;
+    failed.extend(list(&applied["models"]).into_iter()
+        .filter(|row| row["status"] == "failed").map(|row| s(&row["model"])));
+    let statuses = plans.iter().map(|row| {
+        let model = s(&row["model"]);
+        let status = if built(&row["model"]) || deferred.contains_key(&model) {
+            "planned"
+        } else if failed.contains(&model) {
+            "failed"
+        } else {
+            "skipped"
+        };
+        format!("{model}:{status}")
+    }).collect::<Vec<_>>().join(";");
+    let deferred = deferred.iter().map(|(m, why)| format!("{m}:{why}")).collect::<Vec<_>>().join(";");
+    // A failed sibling remains visible in the status rows; successful builds still need writers.
+    let ok = failed.is_empty();
+    Ok((if ok { 0 } else { 1 }, json!({
+        "ok": ok, "step": "fill", "plans": plans.len(), "derive": derive, "review": review,
+        "deferred": deferred, "statuses": statuses, "failed": failed.join(","),
+        "jobs": applied["jobs"], "models": applied["models"],
+    })))
+}
+
+fn fill_permits(
+    wanted: &[&str],
+    status: &Value,
+    work_dir: &str,
+    claims: &HashMap<String, (String, i64)>,
+) -> Result<Vec<FillPermit>> {
+    if wanted.is_empty() || work_dir.trim().is_empty() || status["ok"] != true {
+        bail!("fill requires an explicit model selection, work directory and a successful plan-status reply");
     }
-    Ok((if ok { 0 } else { 1 }, out))
+    let plans = status["plans"].as_array().context("plan-status has no plans array")?;
+    if plans.len() != wanted.len() {
+        bail!("fill selection and plan-status disagree");
+    }
+    let mut seen = HashSet::new();
+    let mut units = HashSet::new();
+    let mut permits = Vec::new();
+    let mut row_faults = 0u64;
+    for row in plans {
+        let model = row["model"].as_str().context("plan-status row has no model")?;
+        let key = model.to_ascii_lowercase();
+        if !wanted.iter().any(|w| ps::eq(w, model)) || !seen.insert(key.clone()) {
+            bail!("invalid plan-status row for `{model}`");
+        }
+        let (unit, token) = claims.get(&key).filter(|(unit, token)| !unit.is_empty() && *token > 0)
+            .with_context(|| format!("fill has no valid renewed claim for `{model}`"))?;
+        if !units.insert(unit.as_str()) {
+            bail!("fill claim `{unit}` covers more than one model");
+        }
+        let faults = row["faults"].as_u64().with_context(|| format!("missing fault count for `{model}`"))?;
+        row_faults = row_faults.checked_add(faults).context("plan-status fault count overflow")?;
+        match row["status"].as_str() {
+            Some("skipped" | "failed") => continue,
+            Some("planned") if faults == 0 => {}
+            Some("planned") => bail!("plan-status reports faults for fill permit `{model}`"),
+            _ => bail!("missing or unknown plan-status for `{model}`"),
+        }
+        let plan_sha256 = row["plan_hash"].as_str().filter(|hash| !hash.trim().is_empty())
+            .with_context(|| format!("fill has no plan hash for `{model}`"))?;
+        permits.push(FillPermit {
+            model: model.to_string(), unit: unit.clone(), token: *token,
+            work_dir: ps::join(work_dir, &slug_of(model)), plan_sha256: plan_sha256.to_string(),
+        });
+    }
+    if status["planned"].as_u64() != Some(permits.len() as u64) {
+        bail!("planned models and fill permits disagree");
+    }
+    if status["faults"].as_u64() != Some(row_faults) {
+        bail!("plan-status aggregate faults disagrees with per-model faults");
+    }
+    Ok(permits)
+}
+
+fn tree_card_addresses(tree: &Value) -> Result<HashSet<String>> {
+    if tree["complete"] != true {
+        bail!("get_tree reply is incomplete");
+    }
+    tree["cards"].as_array().context("get_tree reply has no cards array")?.iter()
+        .map(|card| card["address"].as_str().filter(|a| !a.is_empty()).map(str::to_owned)
+            .context("get_tree row has no Card address"))
+        .collect()
+}
+
+fn filing_address_for_id<'a>(card: &'a Value, card_id: &str, tree: &str) -> Option<&'a str> {
+    if card["card_id"].as_str() != Some(card_id) || card["status"] != "live" {
+        return None;
+    }
+    card["coordinates"].as_array()?.iter().find_map(|coord| {
+        if coord["status"] != "live"
+            || !coord["tree"].as_str().is_some_and(|name| ps::eq(name, tree))
+            || !coord["is_filing"].as_bool().unwrap_or(coord["kind"] == "filing")
+        {
+            return None;
+        }
+        let address = if tree.starts_with('~') {
+            // A native Card's editable handle differs from its navigation path.
+            coord["home_address"].as_str()
+        } else {
+            coord["coord"].as_str()
+        };
+        address.filter(|at| !at.is_empty())
+    })
+}
+
+fn receipt_moves(receipt: &Value) -> Result<BTreeMap<String, String>> {
+    if receipt["moved"].is_null() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_value(receipt["moved"].clone()).context("invalid part receipt move map")
+}
+
+fn merge_receipt_moves(op: &Value, receipt: &Value) -> Result<BTreeMap<String, String>> {
+    let from = op["call"]["arguments"]["at"].as_str().context("merge is missing the source address")?;
+    let target = op["call"]["arguments"]["into"].as_str().context("merge is missing the target address")?;
+    if !list(&receipt["deleted"]).iter().any(|address| address.as_str() == Some(from)) {
+        bail!("merge receipt did not delete {from}");
+    }
+    let mut all_moves = receipt_moves(receipt)?;
+    // All keys name pre-write addresses. Resolve the target once in this receipt's view,
+    // so a retry after further renumbering publishes the same relocation payload.
+    let into = all_moves.get(target).map_or(target, String::as_str).to_owned();
+    all_moves.insert(from.to_owned(), into);
+    Ok(all_moves)
+}
+
+fn part_op_requests(key: &str, op: &Value) -> Result<Vec<(String, Value)>> {
+    let mut call = op["call"].as_object().context("part operation has no saved request")?.clone();
+    let mut requests = Vec::new();
+    if let Some(guard) = call.remove("anchor_guard") {
+        requests.push((format!("{key}-anchor"), guard));
+    }
+    requests.push((key.to_string(), Value::Object(call)));
+    Ok(requests)
+}
+
+#[derive(Debug)]
+struct MergeLedgerFailure;
+
+impl std::fmt::Display for MergeLedgerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("record model address changes in the run ledger")
+    }
+}
+
+fn fill_admitted(permit: &FillPermit, row: &Value) -> bool {
+    row["unit"].as_str() == Some(permit.unit.as_str())
+        && row["ok"].as_bool() == Some(true)
+        && row["waiting"].as_bool() == Some(false)
+        && row["state"].as_str() == Some("claimed")
+        && !permit.plan_sha256.trim().is_empty()
+        && row["plan_hash"].as_str() == Some(permit.plan_sha256.as_str())
+        && (row["error"].is_null() || row["error"].as_str() == Some(""))
+}
+
+fn propagate_fill_blocks(producers: &HashMap<String, Vec<String>>, blocked: &mut HashSet<String>) {
+    loop {
+        let waiting = producers.iter()
+            .filter(|(model, edges)| !blocked.contains(*model) && edges.iter().any(|other| blocked.contains(other)))
+            .map(|(model, _)| model.clone()).collect::<Vec<_>>();
+        if waiting.is_empty() {
+            break;
+        }
+        blocked.extend(waiting);
+    }
 }
 
 impl Compiler {
@@ -2196,9 +2311,13 @@ impl Compiler {
     /// `Update-Moved`: part ids and job addresses follow a moved map.
     fn update_moved(&mut self, map: &Value) {
         let Some(map) = map.as_object().filter(|m| !m.is_empty()) else { return };
-        track_renames(&mut self.renamed, map);
         if let Some(models) = self.state["models"].as_object_mut() {
             for m in models.values_mut() {
+                if m["building"] == true {
+                    let mut renames = serde_json::from_value(m["build_renames"].clone()).unwrap_or_default();
+                    track_renames(&mut renames, map);
+                    m["build_renames"] = json!(renames);
+                }
                 if let Some(ids) = m["ids"].as_object_mut() {
                     for value in ids.values_mut() {
                         let a = s(value);
@@ -2532,36 +2651,230 @@ impl Compiler {
 
     // --- Locations ------------------------------------------------------------------------------
 
-    fn direct_slot(address: &str) -> Result<String> {
-        if let Some(c) = DIRECT_SLOT.captures(address) {
-            let n = ps::int(&Value::String(c[2].to_string()))?;
-            return Ok(format!("{}{}", &c[1], n + 1));
-        }
-        Ok(format!("{address}|1"))
-    }
 
     fn tree_addresses(&mut self, address: &str) -> Result<HashSet<String>> {
-        let tree = address.split('/').next().unwrap_or_default().to_string();
+        let tree = address.split('/').next().unwrap_or_default();
         let answer = self.reads(&[("get_tree", json!({ "tree": tree }))])?;
-        let cards = answer.first().map(|t| t["cards"].clone()).unwrap_or(Value::Null);
-        Ok(list(&cards).iter().map(|c| s(&c["address"])).collect())
-    }
-
-    fn free_side(parent: &str, set: &HashSet<String>) -> Result<String> {
-        for c in 'a'..='z' {
-            let slot = format!("{parent}|{c}");
-            if !set.contains(&slot) {
-                return Ok(slot);
-            }
-        }
-        bail!("no free side slot under {parent}")
+        tree_card_addresses(answer.first().unwrap_or(&Value::Null))
+            .with_context(|| format!("read addresses of tree {tree}"))
     }
 
     fn has_successors(address: &str, set: &HashSet<String>) -> Result<bool> {
-        if set.contains(&Self::direct_slot(address)?) {
-            return Ok(true);
+        let next = address.rsplit_once(['/', '|']).and_then(|(parent, slot)| {
+            let slot = slot.parse::<u64>().ok()?.checked_add(1)?;
+            let separator = if address[parent.len()..].starts_with('/') { '/' } else { '|' };
+            Some(format!("{parent}{separator}{slot}"))
+        });
+        let child = format!("{address}|");
+        Ok(next.is_some_and(|next| set.contains(&next)) || set.iter().any(|a| a.starts_with(&child)))
+    }
+
+    /// The batch checks the anchor's identity at its address before writing the part.
+    /// insert_card takes a literal `before`; only move_card accepts `after` in a batch.
+    fn create_part_call(&mut self, mut fields: Value, relation: &str, anchor: &str) -> Result<Value> {
+        if anchor.is_empty() {
+            bail!("model part placement has no anchor");
         }
-        Ok(set.iter().any(|a| a.starts_with(&format!("{address}|"))))
+        let mut anchor_guard = Value::Null;
+        let before = match relation {
+            "before" => Some(anchor.to_string()),
+            "after" => {
+                let card = self.card(&json!(anchor))?;
+                if card["address"].as_str() != Some(anchor) {
+                    bail!("could not read placement anchor {anchor}");
+                }
+                let card_id = card["card_id"].as_str().filter(|id| !id.is_empty())
+                    .context("placement anchor has no Card id")?;
+                anchor_guard = json!({
+                    "tool": "edit_card",
+                    "arguments": {
+                        "at": anchor, "card_id": card_id,
+                        "base_fingerprint": calls::authored_fingerprint(&card),
+                    },
+                });
+                match card.get("direct") {
+                    Some(Value::Null) => None,
+                    Some(next) => Some(next["address"].as_str().filter(|a| !a.is_empty())
+                        .context("invalid Direct successor in get_card")?.to_string()),
+                    None => bail!("get_card omitted the Direct successor of {anchor}"),
+                }
+            }
+            "side_of" => None,
+            _ => bail!("unknown model part placement {relation}"),
+        };
+        let mut call = if let Some(before) = before {
+            fields["before"] = json!(before);
+            json!({"tool": "insert_card", "arguments": fields})
+        } else {
+            fields["at"] = json!(anchor);
+            fields["kind"] = json!(if relation == "side_of" { "side" } else { "direct" });
+            json!({"tool": "create_successor", "arguments": fields})
+        };
+        if !anchor_guard.is_null() {
+            call["anchor_guard"] = anchor_guard;
+        }
+        Ok(call)
+    }
+
+    fn build_address(&self, model: &str, original: &str) -> String {
+        if self.m(model)["building"] == true {
+            if let Some(address) = self.m(model)["build_renames"][original].as_str() {
+                return address.to_string();
+            }
+        }
+        original.to_string()
+    }
+
+    fn part_op_key(&self, model: &str, plan_hash: &str, kind: &str, id: &str) -> String {
+        let scope = self.run_folder();
+        let scope = if scope.is_empty() { &self.p.work } else { &scope };
+        format!(
+            "model-{}/{}/1/{}/{}",
+            crate::canon::sha256_hex(norm_fs_key(scope).as_bytes()),
+            crate::canon::sha256_hex(model.to_ascii_lowercase().as_bytes()),
+            kind,
+            crate::canon::hash_value(&json!([plan_hash, id])),
+        )
+    }
+
+    /// The exact request is saved before it can reach the archive. Replaying it by key returns
+    /// the receipt for a committed write, even if the original reply never reached the compiler.
+    fn write_part_op(&mut self, model: &str, key: &str, id: &str, call: Value) -> Result<String> {
+        if self.m(model)["ops"][key].is_null() {
+            let m = self.m_mut(model);
+            if m["ids"][id].is_null() {
+                m["ids"][id] = Value::Null;
+            }
+            m["ops"][key] = json!({"part_id": id, "call": call});
+            self.save_state()?;
+        }
+        self.finish_part_op(model, key)
+    }
+
+    fn finish_part_op(&mut self, model: &str, key: &str) -> Result<String> {
+        let op = self.m(model)["ops"][key].clone();
+        let id = op["part_id"].as_str().context("part operation has no planned ID")?;
+        if op["complete"] == true {
+            let card_id = op["card_id"].as_str().context("completed part operation lacks a Card id")?;
+            return self.receipt_card_address(model, card_id);
+        }
+        let receipt = self.part_op_receipt(model, key, &op)?;
+        let card_id = receipt["card_id"].as_str().filter(|id| !id.is_empty())
+            .context("part operation receipt has no Card id")?;
+        let all_moves = receipt_moves(&receipt).context(MergeLedgerFailure)?;
+        self.record_part_moves(key, &all_moves, receipt["archive_revision"].as_u64())
+            .context(MergeLedgerFailure)?;
+        let address = self.receipt_card_address(model, card_id)?;
+        self.update_moved(&json!(all_moves));
+        let m = self.m_mut(model);
+        m["ids"][id] = json!(address);
+        m["ops"][key]["card_id"] = json!(card_id);
+        m["ops"][key]["address"] = json!(address);
+        m["ops"][key]["complete"] = json!(true);
+        self.save_state()?;
+        Ok(address)
+    }
+
+    fn part_op_receipt(&mut self, model: &str, key: &str, op: &Value) -> Result<Value> {
+        if !op["receipt"].is_null() {
+            return Ok(op["receipt"].clone());
+        }
+        let requests = part_op_requests(key, op)?;
+        // Replayed guard edits assert the old anchor, which may legitimately have changed
+        // since placement. Use the saved placement receipt and verify its Card by identity.
+        let replay = if requests.len() > 1 {
+            self.preview_part_replay(key, &requests)?
+        } else {
+            None
+        };
+        let receipt = if let Some(receipt) = replay {
+            receipt
+        } else if requests.len() == 1 && requests[0].1["tool"] == "delete_card" {
+            let args = &requests[0].1["arguments"];
+            let from = args["at"].as_str().context("merge is missing the source address")?;
+            let into = args["into"].as_str().context("merge is missing the target address")?;
+            calls::invoke_identified_single_delete(
+                self.zt()?, key, from, into, op["source_id"].as_str(), op["target_id"].as_str(),
+            )?
+        } else {
+            let rows = calls::invoke_identified_keys(self.zt()?, &requests)?;
+            rows.last().filter(|r| r["op_key"].as_str() == Some(key) && r["result"].is_object())
+                .context("part write returned no matching operation receipt")?["result"].clone()
+        };
+        self.m_mut(model)["ops"][key]["receipt"] = receipt.clone();
+        self.save_state()?;
+        Ok(receipt)
+    }
+
+    fn preview_part_replay(&mut self, key: &str, requests: &[(String, Value)]) -> Result<Option<Value>> {
+        let items = requests.iter().enumerate().map(|(i, (op_key, call))| {
+            json!({
+                "op_key": op_key, "client_ref": i.to_string(),
+                "tool": call["tool"], "arguments": call["arguments"],
+            })
+        }).collect::<Vec<_>>();
+        let reply = self.zt()?.call("apply_batch", json!({"preview": true, "items": items}))?;
+        for row in list(&reply["refusals"]) {
+            let refusal = &row["refusal"];
+            if crate::lockcheck::is_planning_stop(refusal) {
+                return Err(crate::lockcheck::Stopped(refusal.clone()).into());
+            }
+        }
+        if reply["preview"] != true || reply["applied"] != false || reply["complete"] != true {
+            bail!("part preview refused {key}: {}", util::compact(&reply["refusals"]));
+        }
+        let row = reply["results"].as_array().filter(|rows| rows.len() == requests.len())
+            .and_then(|rows| rows.last())
+            .filter(|row| row["op_key"].as_str() == Some(key) && row["replayed"].is_boolean() && row["result"].is_object())
+            .context("part preview returned no matching operation result")?;
+        Ok((row["replayed"] == true).then(|| row["result"].clone()))
+    }
+
+    fn saved_part_replay(&mut self, key: &str, op: &Value) -> Result<Option<Value>> {
+        if !op["receipt"].is_null() {
+            return Ok(Some(op["receipt"].clone()));
+        }
+        self.preview_part_replay(key, &part_op_requests(key, op)?)
+    }
+
+    fn finish_merge_receipt(&mut self, model: &str, key: &str, op: &Value, receipt: &Value) -> Result<()> {
+        let all_moves = merge_receipt_moves(op, receipt).context(MergeLedgerFailure)?;
+        self.record_part_moves(key, &all_moves, receipt["archive_revision"].as_u64())
+            .context(MergeLedgerFailure)?;
+        let target_id = op["target_id"].as_str().context("merge is missing the target Card id")?;
+        self.receipt_card_address(model, target_id)?;
+        self.update_moved(&json!(all_moves));
+        let op = &mut self.m_mut(model)["ops"][key];
+        op["receipt"] = receipt.clone();
+        op["complete"] = json!(true);
+        self.save_state()
+    }
+
+    fn record_part_moves(
+        &mut self, key: &str, all_moves: &BTreeMap<String, String>, commit_revision: Option<u64>,
+    ) -> Result<()> {
+        let staging = self.run_folder();
+        if !staging.is_empty() && !all_moves.is_empty() {
+            // Keep existing archive keys replayable. Their full length exceeds the ledger's
+            // 200-byte limit, so name the relocation by a stable hash of the archive key.
+            let op_key = format!("model-{}", crate::canon::sha256_hex(key.as_bytes()));
+            crate::ledger::record_moves_with_op_revision(
+                &staging, self.zt()?, all_moves, Some(&op_key), commit_revision,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn receipt_card_address(&mut self, model: &str, card_id: &str) -> Result<String> {
+        let tree = if model.starts_with('~') {
+            model.split(['#', '/']).next().unwrap_or_default()
+        } else {
+            model.split('/').next().unwrap_or_default()
+        };
+        let card = self.zt()?.call("list_coordinates", json!({"card_id": card_id}))?;
+        filing_address_for_id(&card, card_id, tree)
+            .map(str::to_owned)
+            .with_context(|| format!("no live filing coordinate for Card {card_id} in the tree of {model}"))
     }
 
     // --- plans ----------------------------------------------------------------------------------
@@ -2736,7 +3049,7 @@ impl Compiler {
                     ));
                 }
             }
-            if truthy(&p["existing"]) && !members.contains(&s(&p["existing"])) {
+            if truthy(&p["existing"]) && !members.contains(&self.build_address(model, &s(&p["existing"]))) {
                 faults.push(format!("{id}: existing {} is not a part of this model", s(&p["existing"])));
             }
         }
@@ -2812,12 +3125,12 @@ impl Compiler {
         let mut listed: HashSet<String> = HashSet::new();
         for p in &parts {
             if truthy(&p["existing"]) {
-                listed.insert(s(&p["existing"]));
+                listed.insert(self.build_address(model, &s(&p["existing"])));
             }
         }
         for m in list(&plan["merge"]) {
             if truthy(&m["from"]) {
-                listed.insert(s(&m["from"]));
+                listed.insert(self.build_address(model, &s(&m["from"])));
             }
         }
         // An interrupted build that already wrote `plan_hash` and allocated own new part(s)
@@ -2847,7 +3160,8 @@ impl Compiler {
         }
         let current_main: Vec<String> =
             pipe(&structure["build"]["order"]).into_iter().filter(|o| ps::eq(&s(&o["line"]), "main")).map(|o| s(&o["address"])).collect();
-        let kept_main: Vec<String> = main.iter().filter(|p| truthy(&p["existing"])).map(|p| s(&p["existing"])).collect();
+        let kept_main: Vec<String> = main.iter().filter(|p| truthy(&p["existing"]))
+            .map(|p| self.build_address(model, &s(&p["existing"]))).collect();
         let in_order: Vec<String> = current_main.iter().filter(|a| ps::is_in(a, &kept_main)).cloned().collect();
         if !ps::eq(&in_order.join(","), &kept_main.join(",")) {
             faults.push(format!("kept main-line parts must stay in their order: {}", in_order.join(", ")));
@@ -2866,7 +3180,20 @@ impl Compiler {
         }
         if !list(&plan["merge"]).is_empty() {
             let tree = self.tree_addresses(model)?;
-            faults.extend(Self::merge_faults(plan, &tree)?);
+            let mut merge_plan = plan.clone();
+            if let Some(merges) = merge_plan["merge"].as_array_mut() {
+                let plan_hash = s(&self.m(model)["plan_hash"]);
+                merges.retain_mut(|merge| {
+                    let original = s(&merge["from"]);
+                    let key = self.part_op_key(model, &plan_hash, "merge-cleanup", &original);
+                    if self.m(model)["building"] == true && !self.m(model)["ops"][&key].is_null() {
+                        return false;
+                    }
+                    merge["from"] = json!(self.build_address(model, &original));
+                    true
+                });
+            }
+            faults.extend(Self::merge_faults(&merge_plan, &tree)?);
         }
         faults.extend(Self::take_faults(plan));
         // Level 3: the empirical plan schema (docs/empirical-models-proposal.md §8.3).
@@ -2953,7 +3280,9 @@ impl Compiler {
         let mut faults = Vec::new();
         for m in list(&plan["merge"]) {
             let from = s(&m["from"]);
-            if !from.is_empty() && Self::has_successors(&from, tree)? {
+            if !tree.contains(&from) {
+                faults.push(format!("merge from {from}: the source is missing from the tree"));
+            } else if Self::has_successors(&from, tree)? {
                 faults.push(format!(
                     "merge from {from}: it has successors, so it cannot be deleted; list it with existing (refill: true to rewrite it) instead"
                 ));
@@ -3923,7 +4252,9 @@ impl Compiler {
         match res {
             Ok(built) => Ok(built),
             Err(error) => {
-                if crate::lockcheck::stopped_refusal(&error).is_some() || is_transport_fault(&error) {
+                if crate::lockcheck::stopped_refusal(&error).is_some() || is_transport_fault(&error)
+                    || error.is::<MergeLedgerFailure>()
+                {
                     return Err(error);
                 }
                 let m = self.m_mut(model);
@@ -3935,17 +4266,123 @@ impl Compiler {
     }
 
     fn step_apply(&mut self) -> Result<()> {
-        self.step_apply_only(None, None)
+        let models = self.model_list();
+        self.step_apply_only((!models.is_empty()).then_some(models.as_slice()), None)
+    }
+
+    fn apply_fill(&mut self, permits: &[FillPermit]) -> Result<Value> {
+        let order = self.order();
+        let mut models = HashSet::new();
+        let mut units = HashSet::new();
+        for permit in permits {
+            if permit.work_dir != self.dir(&permit.model) || permit.token <= 0 || permit.unit.is_empty()
+                || permit.plan_sha256.trim().is_empty()
+                || !order.iter().any(|m| ps::eq(m, &permit.model))
+                || !units.insert(permit.unit.as_str())
+                || !models.insert(permit.model.to_ascii_lowercase())
+            {
+                bail!("invalid fill permit for `{}`", permit.model);
+            }
+        }
+        for permit in permits {
+            let state = util::read_json(&ps::join(&permit.work_dir, "state.json"))?;
+            let refs = &state["models"][&permit.model]["refs"];
+            for reference in refs.as_object().into_iter().flat_map(|refs| refs.values()) {
+                let producer = reference["model"].as_str().context("model-deps ref has no producer")?;
+                let part = reference["part"].as_str().context("model-deps ref has no part")?;
+                let address = reference["address"].as_str().filter(|a| !a.is_empty())
+                    .context("model-deps ref has no resolved address")?;
+                self.m_mut(producer)["ids"][part] = json!(address);
+            }
+            self.m_mut(&permit.model)["refs"] = refs.clone();
+        }
+        // Validate the whole admitted set before the first archive write. A preview can
+        // discover a lost receipt from an earlier attempt without committing a pending write.
+        let state = self.state.clone();
+        let checked = permits.iter().map(|permit| {
+            let review = self.preflight_fill_plan(permit)?;
+            Ok((permit.model.to_ascii_lowercase(), (permit.plan_sha256.as_str(), review)))
+        }).collect::<Result<HashMap<_, _>>>();
+        self.state = state;
+        let checked = checked?;
+        let models = permits.iter().map(|p| p.model.clone()).collect::<Vec<_>>();
+        self.step_apply_only(Some(&models), Some(&checked))?;
+        self.last_out.take().context("fill apply produced no result")
+    }
+
+    fn preflight_fill_plan(&mut self, permit: &FillPermit) -> Result<Value> {
+        let model = &permit.model;
+        let path = ps::join(&permit.work_dir, "plan.json");
+        let bytes = std::fs::read(&path).with_context(|| format!("read fill plan for {model}"))?;
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || crate::canon::sha256_hex(&bytes) != permit.plan_sha256 {
+            bail!("fill plan for {model} changed after plan-status or has a UTF-8 BOM");
+        }
+        let status = s(&self.m(model)["status"]);
+        let same_plan = self.m(model)["plan_hash"].as_str() == Some(permit.plan_sha256.as_str());
+        if ps::eq(&status, "built") {
+            if !same_plan || self.m(model)["fill_jobs"].as_array().is_none_or(Vec::is_empty) {
+                bail!("built model {model} has a changed plan or missing saved fill jobs");
+            }
+            return Ok(Value::Null);
+        }
+        if !ps::is_in(&status, &["brief", "planned", "failed"])
+            || (self.m(model)["building"] == true && !same_plan)
+        {
+            bail!("fill permit for {model} no longer has an eligible plan");
+        }
+        let plan: Value = serde_json::from_slice(&bytes).with_context(|| format!("{path} is not valid JSON"))?;
+        if same_plan {
+            self.preflight_build_replays(model, &plan, &permit.plan_sha256)?;
+        }
+        let structure = self.model_of(&json!(model))?;
+        let mut faults = self.test_plan(&plan, &structure, model)?;
+        faults.extend(self.record_source_faults(&plan, &path));
+        let (review, review_faults) = self.source_review(&plan, model, &path);
+        faults.extend(review_faults);
+        if !faults.is_empty() {
+            bail!("fill plan faults for {model}: {}", faults.join("; "));
+        }
+        Ok(review)
+    }
+
+    fn preflight_build_replays(&mut self, model: &str, plan: &Value, plan_hash: &str) -> Result<()> {
+        let placements = list(&plan["parts"]).into_iter().map(|p| ("build-place", s(&p["id"])));
+        let merges = list(&plan["merge"]).into_iter().map(|m| ("merge-cleanup", s(&m["from"])));
+        for (step, id) in placements.chain(merges) {
+            let key = self.part_op_key(model, plan_hash, step, &id);
+            let op = self.m(model)["ops"][&key].clone();
+            if op.is_null() || op["complete"] == true {
+                continue;
+            }
+            let receipt = self.saved_part_replay(&key, &op)?;
+            let Some(receipt) = receipt else { continue };
+            if step == "merge-cleanup" {
+                self.update_moved(&json!(merge_receipt_moves(&op, &receipt)?));
+            } else {
+                let card_id = receipt["card_id"].as_str().filter(|id| !id.is_empty())
+                    .context("part operation receipt has no Card id")?;
+                let address = self.receipt_card_address(model, card_id)?;
+                self.update_moved(&receipt["moved"]);
+                self.m_mut(model)["ids"][&id] = json!(address);
+            }
+        }
+        Ok(())
     }
 
     fn step_apply_only(
         &mut self,
         filter: Option<&[String]>,
-        expected_hashes: Option<&HashMap<String, String>>,
+        fill_plans: Option<&HashMap<String, (&str, Value)>>,
     ) -> Result<()> {
         let mut jobs = Vec::new();
         let mut models = Vec::new();
-        for model in self.order() {
+        let order = self.order();
+        if let Some(allowed) = filter
+            && (allowed.is_empty() || allowed.iter().any(|m| !order.iter().any(|o| ps::eq(o, m))))
+        {
+            bail!("apply requires a non-empty selection of models in this batch");
+        }
+        for model in order {
             if let Some(allowed) = filter
                 && !allowed.iter().any(|wanted| ps::eq(wanted, &model))
             {
@@ -3953,10 +4390,9 @@ impl Compiler {
             }
             let plan_path = ps::join(&self.dir(&model), "plan.json");
             let status = s(&self.m(&model)["status"]);
-            let exp_hash = expected_hashes
-                .and_then(|map| map.get(&model.to_ascii_lowercase()))
-                .map(String::as_str);
-            if filter.is_some() && ps::eq(&status, "built") {
+            let fill_plan = fill_plans.and_then(|map| map.get(&model.to_ascii_lowercase()));
+            let exp_hash = fill_plan.map(|(hash, _)| *hash);
+            if fill_plans.is_some() && ps::eq(&status, "built") {
                 if !ps::exists(&plan_path) {
                     let m = self.m_mut(&model);
                     m["status"] = json!("failed");
@@ -3989,15 +4425,18 @@ impl Compiler {
                 models.push(json!({ "model": model, "status": "built", "error": Value::Null }));
                 continue;
             }
-            let eligible_status = if filter.is_some() {
+            let eligible_status = if fill_plans.is_some() {
                 ps::is_in(&status, &["brief", "planned", "failed"])
             } else {
                 ps::is_in(&status, &["brief", "planned"])
             };
             if !ps::exists(&plan_path) || !eligible_status {
+                if fill_plans.is_some() {
+                    bail!("fill permit for `{model}` no longer has an eligible plan");
+                }
                 continue;
             }
-            let res = self.build_model(&model, exp_hash);
+            let res = self.build_model(&model, exp_hash, fill_plan.map(|(_, review)| review));
             jobs.extend(self.handle_apply_result(&model, res)?);
             let m = self.m(&model);
             models.push(json!({ "model": model, "status": m["status"], "error": m["error"] }));
@@ -4007,9 +4446,56 @@ impl Compiler {
         self.out_last(&json!({ "jobs": jobs, "models": models }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn place_build_part(
+        &mut self, model: &str, plan_hash: &str, part: &Value, plan: &Value, formal_model: bool,
+        relation: &str, anchor: &str,
+    ) -> Result<()> {
+        let id = s(&part["id"]);
+        let key = self.part_op_key(model, plan_hash, "build-place", &id);
+        if anchor.is_empty() {
+            bail!("model part {id} has no placement anchor");
+        }
+        let moved = truthy(&part["move"]);
+        let call = if moved {
+            let at = self.id_address(model, &id);
+            if at.is_empty() {
+                bail!("model part {id} has no source address");
+            }
+            let mut args = json!({"at": at});
+            args[relation] = json!(anchor);
+            if ps::eq(&line_of(part), "main") {
+                let tree = self.tree_addresses(&at)?;
+                args["alone"] = json!(!tree.iter().any(|a| a.starts_with(&format!("{at}|"))));
+            }
+            json!({"tool": "move_card", "arguments": args})
+        } else {
+            let body = if formal_model {
+                super::formal::initial_skeleton(part, plan)
+            } else {
+                "待写".to_string()
+            };
+            let mut fields = json!({
+                "title": part["title"], "facet": part["facet"], "type": "model", "body": body,
+            });
+            if truthy(&part["emphasis"]) {
+                fields["emphasis"] = part["emphasis"].clone();
+            } else if derives(part) && !ps::eq(&line_of(part), "off") {
+                fields["emphasis"] = json!("aside");
+            }
+            self.create_part_call(fields, relation, anchor)?
+        };
+        let address = self.write_part_op(model, &key, &id, call)?;
+        if moved {
+            let m = self.m_mut(model);
+            m["moved"] = plus(&m["moved"], [json!(format!("{} -> {address}", s(&part["move"])))]);
+        }
+        Ok(())
+    }
+
     /// `Build-Model`: validates the plan, builds the skeleton, writes setting.md,
     /// and returns the round-1 fill jobs.
-    fn build_model(&mut self, model: &str, expected_plan_hash: Option<&str>) -> Result<Vec<Value>> {
+    fn build_model(&mut self, model: &str, expected_plan_hash: Option<&str>, fill_review: Option<&Value>) -> Result<Vec<Value>> {
         let dir = self.dir(model);
         let plan_path = ps::join(&dir, "plan.json");
         let plan_bytes = std::fs::read(&plan_path)?;
@@ -4031,6 +4517,35 @@ impl Compiler {
         }
         let plan: Value = serde_json::from_slice(&plan_bytes)
             .with_context(|| format!("{plan_path} is not valid JSON"))?;
+        let same_plan = self.m(model)["plan_hash"].as_str() == Some(plan_hash.as_str());
+        if self.m(model)["building"] == true && !same_plan {
+            bail!("plan changed during an interrupted model build");
+        }
+        if same_plan {
+            // A committed merge may already have shifted the placements below. Apply its
+            // historical map before refreshing the IDs of those placements by identity.
+            for merge in list(&plan["merge"]) {
+                let key = self.part_op_key(model, &plan_hash, "merge-cleanup", &s(&merge["from"]));
+                let op = self.m(model)["ops"][&key].clone();
+                if !op.is_null() && op["complete"] != true
+                    && let Some(receipt) = self.saved_part_replay(&key, &op)?
+                {
+                    self.finish_merge_receipt(model, &key, &op, &receipt)?;
+                }
+            }
+            let mut ops = list(&plan["parts"]).into_iter().filter_map(|part| {
+                let id = s(&part["id"]);
+                let key = self.part_op_key(model, &plan_hash, "build-place", &id);
+                let op = &self.m(model)["ops"][&key];
+                (!op.is_null()).then_some((op["complete"] == true, id, key))
+            }).collect::<Vec<_>>();
+            // Reconcile the pending write's move map before resolving any completed Card identity.
+            ops.sort_by_key(|(complete, _, _)| *complete);
+            for (_, id, key) in ops {
+                let at = self.finish_part_op(model, &key)?;
+                self.m_mut(model)["ids"][&id] = json!(at);
+            }
+        }
         let st = self.model_of(&json!(model))?;
         let faults = self.test_plan(&plan, &st, model)?;
         if !faults.is_empty() {
@@ -4042,22 +4557,27 @@ impl Compiler {
         // An accepted plan's source observations are recorded here too, so a run whose architect
         // skipped `validate` still keeps them.
         let plan_path = plan_path.clone();
-        let source_faults = self.record_source_faults(&plan, &plan_path);
-        if !source_faults.is_empty() {
-            let m = self.m_mut(model);
-            m["status"] = json!("failed");
-            m["error"] = json!(format!("source faults: {}", source_faults.join("; ")));
-            return Ok(Vec::new());
-        }
         // R247: the accepted plan's source review is recorded beside the plan, and a written part
         // this build cannot account for keeps the model unbuilt.
-        let (reviewed, review_faults) = self.source_review(&plan, model, &plan_path);
-        if !review_faults.is_empty() {
-            let m = self.m_mut(model);
-            m["status"] = json!("failed");
-            m["error"] = json!(format!("source review: {}", review_faults.join("; ")));
-            return Ok(Vec::new());
-        }
+        let reviewed = if let Some(review) = fill_review {
+            review.clone()
+        } else {
+            let source_faults = self.record_source_faults(&plan, &plan_path);
+            if !source_faults.is_empty() {
+                let m = self.m_mut(model);
+                m["status"] = json!("failed");
+                m["error"] = json!(format!("source faults: {}", source_faults.join("; ")));
+                return Ok(Vec::new());
+            }
+            let (review, review_faults) = self.source_review(&plan, model, &plan_path);
+            if !review_faults.is_empty() {
+                let m = self.m_mut(model);
+                m["status"] = json!("failed");
+                m["error"] = json!(format!("source review: {}", review_faults.join("; ")));
+                return Ok(Vec::new());
+            }
+            review
+        };
         self.m_mut(model)["source_review"] = reviewed.clone();
         self.record_step(model, "source_review", reviewed);
         if ps::eq(&s(&plan["status"]), "skip") && !plan["status"].is_null() {
@@ -4065,8 +4585,14 @@ impl Compiler {
             return Ok(Vec::new());
         }
         // The accepted plan's identity: a later completion verifier binds its own evidence to it.
+        if !same_plan {
+            let m = self.m_mut(model);
+            m["build_renames"] = json!({});
+            m["merge_sources"] = json!({});
+        }
+        self.m_mut(model)["moved"] = json!([]);
         self.m_mut(model)["plan_hash"] = json!(plan_hash);
-        self.m_mut(model)["plan_hash"] = json!(plan_hash);
+        self.m_mut(model)["building"] = json!(true);
         self.m_mut(model)["plan"] = json!({"path":plan_path,"sha256":plan_hash});
         self.record_step(model, "plan", json!({"plan":plan_path,"plan_hash":plan_hash,"faults":0,"level":plan["level"]}));
         self.m_mut(model)["level"] = plan["level"].clone();
@@ -4093,29 +4619,39 @@ impl Compiler {
         }
         // Preserve already-allocated live archive addresses on retry so an interrupted build does
         // not orphan Cards and allocate duplicates (Astra H8).
-        let prev_ids = self.m(model)["ids"].as_object().cloned().unwrap_or_default();
-        let live_addrs = self.tree_addresses(model).unwrap_or_default();
+        let prev_ids = if same_plan { self.m(model)["ids"].as_object().cloned().unwrap_or_default() } else { Map::new() };
+        let live_addrs = self.tree_addresses(model)?;
         let own_prefix = format!("{}|", model.to_lowercase());
-        let mut reused_new: HashSet<String> = HashSet::new();
+        let mut reused: HashSet<String> = HashSet::new();
         let mut ids = Map::new();
         let mut titles = Map::new();
         let mut facets = Map::new();
         for p in &parts {
             let id = s(&p["id"]);
             let r = ref_of(p);
-            if r != "new" {
-                // A take of another model's part (`X#A`) is stored as the real address: the
-                // dependent's part map must name Cards, not unresolved references (R233).
-                let address = self.resolve(&Value::String(s(&p[r])), model)?;
-                ids.insert(id.clone(), json!(address));
-            } else if let Some(prev_addr) = prev_ids.get(&id).map(s).filter(|a| !a.is_empty())
-                && prev_addr.to_lowercase().starts_with(&own_prefix)
-                && live_addrs.contains(&prev_addr)
+            let key = self.part_op_key(model, &plan_hash, "build-place", &id);
+            let placed = same_plan && self.m(model)["ops"][&key]["complete"] == true;
+            if let Some(prev_addr) = prev_ids.get(&id).and_then(Value::as_str)
+                && (placed || (r == "new" && prev_addr.to_lowercase().starts_with(&own_prefix)))
+                && live_addrs.contains(prev_addr)
             {
                 ids.insert(id.clone(), json!(prev_addr));
-                reused_new.insert(id.clone());
+                if r == "move" {
+                    let moved = json!(format!("{} -> {prev_addr}", s(&p["move"])));
+                    let m = self.m_mut(model);
+                    m["moved"] = plus(&m["moved"], [moved]);
+                }
+                reused.insert(id.clone());
+            } else if r != "new" {
+                let address = self.resolve(&Value::String(s(&p[r])), model)?;
+                let address = if r == "take" && s(&p[r]).contains('#') { address } else {
+                    self.build_address(model, &address)
+                };
+                ids.insert(id.clone(), json!(address));
+            } else {
+                ids.insert(id.clone(), Value::Null);
             }
-            let was = if truthy(&p["existing"]) { known.get(&s(&p["existing"])).cloned() } else { None };
+            let was = ids.get(&id).and_then(Value::as_str).and_then(|a| known.get(a));
             let pick = |field: &str| {
                 if truthy(&p[field]) {
                     p[field].clone()
@@ -4134,9 +4670,17 @@ impl Compiler {
             m["titles"] = Value::Object(titles);
             m["facets"] = Value::Object(facets);
         }
+        self.save_state()?;
         // Material of merged parts goes into the job of the part that takes it in.
         for mg in list(&plan["merge"]) {
-            let card = self.card(&mg["from"])?;
+            let original = s(&mg["from"]);
+            let mut card = self.m(model)["merge_sources"][&original].clone();
+            if card.is_null() {
+                let from = self.build_address(model, &original);
+                let live = self.card(&json!(from))?;
+                card = json!({"title": live["title"], "body": live["body"]});
+                self.m_mut(model)["merge_sources"][&original] = card.clone();
+            }
             if let Some(into) = parts.iter_mut().find(|p| !p["id"].is_null() && ps::eq(&s(&p["id"]), &s(&mg["into"])) && !mg["into"].is_null())
             {
                 let merged = format!("[[{}]] {}\n{}", s(&mg["from"]), s(&card["title"]), s(&card["body"]));
@@ -4144,6 +4688,7 @@ impl Compiler {
                 into["old"] = json!(joined);
             }
         }
+        self.save_state()?;
         let defer_formal_level = formal_model && !list(&st["parts"]).is_empty();
         let mut edit = json!({ "at": model });
         if !defer_formal_level {
@@ -4162,216 +4707,83 @@ impl Compiler {
         // Main line, in build order. A new part goes before the next kept part, or after the last one.
         let main: Vec<usize> = (0..parts.len()).filter(|&i| ps::eq(&line_of(&parts[i]), "main")).collect();
         let mut previous: Option<usize> = None;
-        for k in 0..main.len() {
-            let p = parts[main[k]].clone();
-            let id = s(&p["id"]);
-            if truthy(&p["existing"]) || reused_new.contains(&id) {
-                previous = Some(main[k]);
-                continue;
-            }
-            let anchor = main[k + 1..].iter().find(|&&i| truthy(&parts[i]["existing"])).map(|&i| s(&parts[i]["id"]));
-            let anchor_address = anchor.map(|a| self.m(model)["ids"][&a].clone()).unwrap_or(Value::Null);
-            let init_body = if formal_model {
-                super::formal::initial_skeleton(&p, &plan)
-            } else {
-                "待写".to_string()
-            };
-            let mut fields = Map::new();
-            fields.insert("title".into(), p["title"].clone());
-            fields.insert("facet".into(), p["facet"].clone());
-            fields.insert("type".into(), json!("model"));
-            fields.insert("body".into(), json!(init_body));
-            if truthy(&p["emphasis"]) {
-                fields.insert("emphasis".into(), p["emphasis"].clone());
-            } else if derives(&p) {
-                fields.insert("emphasis".into(), json!("aside"));
-            }
-            if truthy(&p["move"]) {
-                let mut target = Map::new();
-                if truthy(&anchor_address) {
-                    target.insert("before".into(), anchor_address.clone());
+        for (k, &index) in main.iter().enumerate() {
+            let part = &parts[index];
+            let id = s(&part["id"]);
+            if !truthy(&part["existing"]) && !reused.contains(&id) {
+                let anchor = main[k + 1..].iter().find(|&&i| truthy(&parts[i]["existing"]));
+                let (relation, anchor) = if let Some(&kept) = anchor {
+                    ("before", self.id_address(model, &s(&parts[kept]["id"])))
                 } else if let Some(prev) = previous {
-                    let at = self.id_address(model, &s(&parts[prev]["id"]));
-                    target.insert("to".into(), json!(Self::direct_slot(&at)?));
+                    ("after", self.id_address(model, &s(&parts[prev]["id"])))
                 } else {
-                    let set = self.tree_addresses(model)?;
-                    target.insert("to".into(), json!(Self::free_side(model, &set)?));
-                }
-                let at = self.id_address(model, &id);
-                let set = self.tree_addresses(&at)?;
-                let alone = !set.iter().any(|a| a.starts_with(&format!("{at}|")));
-                target.insert("at".into(), self.m(model)["ids"][&id].clone());
-                target.insert("alone".into(), json!(alone));
-                target.insert("confirm".into(), json!("move"));
-                self.write(vec![json!({ "tool": "move_card", "arguments": target })])?;
-                let moved = format!("{} -> {}", s(&p["move"]), self.id_address(model, &id));
-                let m = self.m_mut(model);
-                m["moved"] = plus(&m["moved"], [json!(moved)]);
-            } else if truthy(&anchor_address) {
-                let mut args = fields.clone();
-                args.insert("before".into(), anchor_address);
-                args.insert("confirm".into(), json!("insert"));
-                let address = self.write(vec![json!({ "tool": "insert_card", "arguments": args })])?.into_iter().next();
-                self.m_mut(model)["ids"][&id] = json!(address);
-                self.save_state()?;
-            } else if let Some(prev) = previous {
-                let mut args = fields.clone();
-                args.insert("at".into(), self.m(model)["ids"][&s(&parts[prev]["id"])].clone());
-                args.insert("kind".into(), json!("direct"));
-                let address = self.write(vec![json!({ "tool": "create_successor", "arguments": args })])?.into_iter().next();
-                self.m_mut(model)["ids"][&id] = json!(address);
-                self.save_state()?;
-            } else {
-                let mut args = fields.clone();
-                args.insert("at".into(), json!(model));
-                args.insert("kind".into(), json!("side"));
-                let address = self.write(vec![json!({ "tool": "create_successor", "arguments": args })])?.into_iter().next();
-                self.m_mut(model)["ids"][&id] = json!(address);
-                self.save_state()?;
+                    ("side_of", model.to_string())
+                };
+                self.place_build_part(model, &plan_hash, part, &plan, formal_model, relation, &anchor)?;
             }
-            previous = Some(main[k]);
+            previous = Some(index);
         }
-        // Side parts beside their step (topologically ordered so `of` and `after` parents exist
-        // before children; §8.5 Invariants 1 & 2), then off parts beside the Model Card.
+        // Side parts follow their placement dependencies before off parts are filed at the head.
         let side_order = super::formal::side_placement_order(&parts)
             .map_err(|stuck| anyhow::anyhow!("placement cycle in side parts: {}", stuck.join(", ")))?;
         for i in side_order {
-            let p = parts[i].clone();
-            let id = s(&p["id"]);
-            if truthy(&p["existing"]) || reused_new.contains(&id) {
+            let part = &parts[i];
+            if truthy(&part["existing"]) || reused.contains(&s(&part["id"])) {
                 continue;
             }
-            let init_body = if formal_model {
-                super::formal::initial_skeleton(&p, &plan)
+            let (relation, anchor) = if formal_model && truthy(&part["after"]) {
+                ("after", self.resolve(&part["after"], model)?)
             } else {
-                "待写".to_string()
+                ("side_of", self.resolve(&part["of"], model)?)
             };
-            if formal_model && truthy(&p["after"]) {
-                let prev_addr = self.resolve(&p["after"], model)?;
-                if truthy(&p["move"]) {
-                    let to = Self::direct_slot(&prev_addr)?;
-                    let at = self.m(model)["ids"][&id].clone();
-                    self.write(vec![json!({ "tool": "move_card", "arguments": { "at": at, "to": to, "confirm": "move" } })])?;
-                    let moved = format!("{} -> {}", s(&p["move"]), self.id_address(model, &id));
-                    let m = self.m_mut(model);
-                    m["moved"] = plus(&m["moved"], [json!(moved)]);
-                    continue;
-                }
-                let mut fields = Map::new();
-                fields.insert("title".into(), p["title"].clone());
-                fields.insert("facet".into(), p["facet"].clone());
-                fields.insert("type".into(), json!("model"));
-                fields.insert("body".into(), json!(init_body));
-                if truthy(&p["emphasis"]) {
-                    fields.insert("emphasis".into(), p["emphasis"].clone());
-                } else if derives(&p) {
-                    fields.insert("emphasis".into(), json!("aside"));
-                }
-                let slot = Self::direct_slot(&prev_addr)?;
-                let set = self.tree_addresses(model)?;
-                let address = if set.contains(&slot) {
-                    fields.insert("before".into(), json!(slot));
-                    fields.insert("confirm".into(), json!("insert"));
-                    self.write(vec![json!({ "tool": "insert_card", "arguments": fields })])?.into_iter().next()
-                } else {
-                    fields.insert("at".into(), json!(prev_addr));
-                    fields.insert("kind".into(), json!("direct"));
-                    self.write(vec![json!({ "tool": "create_successor", "arguments": fields })])?.into_iter().next()
-                };
-                self.m_mut(model)["ids"][&id] = json!(address);
-                self.save_state()?;
-                continue;
-            }
-            let parent = self.resolve(&p["of"], model)?;
-            if truthy(&p["move"]) {
-                let set = self.tree_addresses(model)?;
-                let to = Self::free_side(&parent, &set)?;
-                let at = self.m(model)["ids"][&id].clone();
-                self.write(vec![json!({ "tool": "move_card", "arguments": { "at": at, "to": to, "confirm": "move" } })])?;
-                let moved = format!("{} -> {}", s(&p["move"]), self.id_address(model, &id));
-                let m = self.m_mut(model);
-                m["moved"] = plus(&m["moved"], [json!(moved)]);
-                continue;
-            }
-            let mut fields = Map::new();
-            fields.insert("at".into(), json!(parent));
-            fields.insert("kind".into(), json!("side"));
-            fields.insert("title".into(), p["title"].clone());
-            fields.insert("facet".into(), p["facet"].clone());
-            fields.insert("type".into(), json!("model"));
-            fields.insert("body".into(), json!(init_body));
-            if truthy(&p["emphasis"]) {
-                fields.insert("emphasis".into(), p["emphasis"].clone());
-            } else if derives(&p) {
-                fields.insert("emphasis".into(), json!("aside"));
-            }
-            let address = self.write(vec![json!({ "tool": "create_successor", "arguments": fields })])?.into_iter().next();
-            self.m_mut(model)["ids"][&id] = json!(address);
-            self.save_state()?;
+            self.place_build_part(model, &plan_hash, part, &plan, formal_model, relation, &anchor)?;
         }
-        // Off parts beside the Model Card.
-        for i in 0..parts.len() {
-            let p = parts[i].clone();
-            if !ps::eq(&line_of(&p), "off") {
-                continue;
+        for part in &parts {
+            if ps::eq(&line_of(part), "off") && !truthy(&part["existing"]) && !reused.contains(&s(&part["id"])) {
+                self.place_build_part(model, &plan_hash, part, &plan, formal_model, "side_of", model)?;
             }
-            let id = s(&p["id"]);
-            if truthy(&p["existing"]) || reused_new.contains(&id) {
-                continue;
-            }
-            if truthy(&p["move"]) {
-                let set = self.tree_addresses(model)?;
-                let to = Self::free_side(model, &set)?;
-                let at = self.m(model)["ids"][&id].clone();
-                self.write(vec![json!({ "tool": "move_card", "arguments": { "at": at, "to": to, "confirm": "move" } })])?;
-                let moved = format!("{} -> {}", s(&p["move"]), self.id_address(model, &id));
-                let m = self.m_mut(model);
-                m["moved"] = plus(&m["moved"], [json!(moved)]);
-                continue;
-            }
-            let init_body = if formal_model {
-                super::formal::initial_skeleton(&p, &plan)
-            } else {
-                "待写".to_string()
-            };
-            let mut fields = Map::new();
-            fields.insert("at".into(), json!(model));
-            fields.insert("kind".into(), json!("side"));
-            fields.insert("title".into(), p["title"].clone());
-            fields.insert("facet".into(), p["facet"].clone());
-            fields.insert("type".into(), json!("model"));
-            fields.insert("body".into(), json!(init_body));
-            if truthy(&p["emphasis"]) {
-                fields.insert("emphasis".into(), p["emphasis"].clone());
-            }
-            let address = self.write(vec![json!({ "tool": "create_successor", "arguments": fields })])?.into_iter().next();
-            self.m_mut(model)["ids"][&id] = json!(address);
-            self.save_state()?;
         }
         // Merged parts: only a part without successors can go (a delete takes its successors with it).
         for mg in list(&plan["merge"]) {
-            // The plan names the Card where it stood when planned; an insert before it renumbered it.
-            let from = current_address(&self.renamed, &s(&mg["from"]));
+            let original = s(&mg["from"]);
+            let key = self.part_op_key(model, &plan_hash, "merge-cleanup", &original);
+            if self.m(model)["ops"][&key]["complete"] == true {
+                continue;
+            }
+            let op = &self.m(model)["ops"][&key];
+            let from = op["call"]["arguments"]["at"].as_str().map(str::to_owned)
+                .unwrap_or_else(|| self.build_address(model, &original));
             let set = self.tree_addresses(model)?;
+            if !set.contains(&from) {
+                bail!("merge source {from} is missing from the tree of {model}");
+            }
             if Self::has_successors(&from, &set)? {
                 let note = format!("not merged: {from} has successors");
                 let m = self.m_mut(model);
                 m["notes"] = plus(&m["notes"], [json!(note)]);
                 continue;
             }
-            let into = self.resolve(&mg["into"], model)?;
-            self.write(vec![json!({ "tool": "delete_card", "arguments": { "at": from, "into": into, "confirm": "delete" } })])?;
-            // The run ledger follows the merge, so its receipts never name a Card that is gone
-            // (becker2025division-appendix, 2026-11-10: `24|a|18` merged into `24|a|b` stopped the Link preparation).
-            if !self.p.staging.is_empty() {
-                let moves: std::collections::BTreeMap<String, String> = [(from.clone(), into.clone())].into();
-                let staging = self.p.staging.clone();
-                if let Err(error) = crate::ledger::record_moves(&staging, self.zt()?, &moves) {
-                    let note = format!("merge {from} into {into} not recorded in the run ledger: {error}");
-                    let m = self.m_mut(model);
-                    m["notes"] = plus(&m["notes"], [json!(note)]);
+            if self.m(model)["ops"][&key].is_null() {
+                let source = self.card(&json!(from))?;
+                if source["address"].as_str() != Some(from.as_str()) {
+                    bail!("could not read merge source {from}");
                 }
+                let source_id = source["card_id"].as_str().filter(|id| !id.is_empty())
+                    .context("merge source has no Card id")?;
+                let into = self.resolve(&mg["into"], model)?;
+                let target = self.card(&json!(into))?;
+                let target_id = target["card_id"].as_str().filter(|id| !id.is_empty())
+                    .context("merge target has no Card id")?;
+                self.m_mut(model)["ops"][&key] = json!({
+                    "part_id": mg["into"], "source_id": source_id, "target_id": target_id,
+                    "call": {"tool": "delete_card", "arguments": {"at": from, "into": into}},
+                });
+                self.save_state()?;
             }
+            let op = self.m(model)["ops"][&key].clone();
+            let receipt = self.part_op_receipt(model, &key, &op)?;
+            // The run ledger follows the merge, so its receipts never name a Card that is gone.
+            self.finish_merge_receipt(model, &key, &op, &receipt)?;
         }
         // A refilled part loses its body to the skeleton: keep the old body for the job that rewrites it.
         self.m_mut(model)["old"] = json!({});
@@ -4519,6 +4931,7 @@ impl Compiler {
             "apply",
             json!({"plan_hash":plan_hash,"parts":parts.len(),"fill":fill_addresses,"jobs":jobs.len(),"faults":0}),
         );
+        self.m_mut(model)["building"] = json!(false);
         Ok(jobs)
     }
 
@@ -4908,40 +5321,52 @@ impl Compiler {
         let is_side = orig_part
             .as_ref()
             .is_some_and(|p| ps::eq(&line_of(p), "side"));
-        let address = self.m(model)["ids"][id].clone();
-        let own_addr_initial = s(&address);
-        let card = self.card(&address)?;
-        let derive = truthy(&card["facet"]) && ps::starts_with(&s(&card["facet"]), "推导");
-        let fin = if derive { text::result_of(&s(&card["body"])) } else { String::new() };
-        let main = strings(&Value::Array(list(&self.m(model)["main"]).into_iter().cloned().collect()));
-        let main_index = ps::index_of(&main, id);
-        let next = if main_index >= 0 && ((main_index + 1) as usize) < main.len() {
-            Some(main[(main_index + 1) as usize].clone())
-        } else if is_side {
-            // Side-branch middle-of-branch continuation: find the part occupying `direct_slot(own_addr)`.
-            let direct = Self::direct_slot(&own_addr_initial)?;
-            ps::keys(&self.m(model)["ids"])
-                .into_iter()
-                .find(|cand| ps::eq(&s(&self.m(model)["ids"][cand]), &direct))
-        } else {
-            None
-        };
-        if !truthy(&self.m(model)["added"]) {
-            self.m_mut(model)["added"] = json!({});
+
+        let at = self.id_address(model, id);
+        let card = self.card(&json!(at))?;
+        if at.is_empty() || card["address"].as_str() != Some(at.as_str()) {
+            bail!("could not read split source {model}#{id}");
         }
+        let derive = truthy(&card["facet"]) && ps::starts_with(&s(&card["facet"]), "推导");
+        let main = strings(&self.m(model)["main"]);
+        let main_index = ps::index_of(&main, id);
+        let plan_hash = Self::file_hash(&ps::join(&self.dir(model), "plan.json"))?;
+        let request = json!({"plan_sha256": plan_hash, "count": count, "cuts": cuts, "reason": reason});
+        if self.m(model)["pending_splits"][id].is_null() {
+            let next = if main_index >= 0 {
+                main.get((main_index + 1) as usize).cloned()
+            } else if is_side {
+                let direct = s(&card["direct"]["address"]);
+                ps::keys(&self.m(model)["ids"]).into_iter()
+                    .find(|cand| !direct.is_empty() && ps::eq(&self.id_address(model, cand), &direct))
+            } else {
+                None
+            };
+            let base = id.split_once('~').map(|(base, _)| base).unwrap_or(id);
+            let ids = (2..).map(|n| format!("{base}~{n}"))
+                .filter(|new_id| self.m(model)["ids"].get(new_id.as_str()).is_none())
+                .take((count - 1) as usize).collect::<Vec<_>>();
+            let fin = if derive { text::result_of(&s(&card["body"])) } else { String::new() };
+            self.m_mut(model)["pending_splits"][id] = json!({
+                "request": request, "ids": ids, "next": next, "final_result": fin,
+            });
+            self.save_state()?;
+        }
+        let pending = self.m(model)["pending_splits"][id].clone();
+        if pending["request"] != request {
+            bail!("split request changed during an interrupted split of {model}#{id}");
+        }
+        let new = strings(&pending["ids"]);
+        if new.len() != (count - 1) as usize {
+            bail!("interrupted split of {model}#{id} has missing planned IDs");
+        }
+        let next = pending["next"].as_str();
+        let fin = s(&pending["final_result"]);
         let cuts: Vec<Value> = cuts.iter().filter(|c| !c.is_null()).cloned().collect();
         let cut = |i: i64| if i >= 0 { cuts.get(i as usize).cloned().unwrap_or(Value::Null) } else { Value::Null };
-        let mut new: Vec<String> = Vec::new();
         let mut prev_id = id.to_string();
-        let base_id = id.split_once('~').map(|(b, _)| b).unwrap_or(id);
-        let mut next_suffix = 2i64;
-        for k in 2..=count {
-            // Allocate an unused suffix `{base}~{n}` so repeated splits never overwrite an existing piece (Astra #8).
-            while !self.m(model)["ids"][format!("{base_id}~{next_suffix}")].is_null() {
-                next_suffix += 1;
-            }
-            let new_id = format!("{base_id}~{next_suffix}");
-            next_suffix += 1;
+        for (index, new_id) in new.iter().enumerate() {
+            let k = index as i64 + 2;
             let mut facet = format!("{}（{k}/{count}）", s(&card["facet"]));
             if ps::len16(&facet) > 32 {
                 facet = ps::cut16(&facet, 32);
@@ -4963,28 +5388,21 @@ impl Compiler {
             if truthy(&card["emphasis"]) {
                 fields.insert("emphasis".into(), card["emphasis"].clone());
             }
-            let address = if let Some(next) = &next {
-                let mut args = fields.clone();
-                args.insert("before".into(), self.m(model)["ids"][next].clone());
-                args.insert("confirm".into(), json!("insert"));
-                self.write(vec![json!({ "tool": "insert_card", "arguments": args })])?.into_iter().next()
+
+            let key = self.part_op_key(model, &plan_hash, "split-place", new_id);
+            let address = if !self.m(model)["ops"][&key].is_null() {
+                self.finish_part_op(model, &key)?
             } else {
-                let at = self.id_address(model, &prev_id);
-                let slot = Self::direct_slot(&at)?;
-                let set = self.tree_addresses(model)?;
-                let mut args = fields.clone();
-                if set.contains(&slot) {
-                    args.insert("before".into(), json!(slot));
-                    args.insert("confirm".into(), json!("insert"));
-                    self.write(vec![json!({ "tool": "insert_card", "arguments": args })])?.into_iter().next()
+                let (relation, anchor) = if let Some(next) = next {
+                    ("before", self.id_address(model, next))
                 } else {
-                    args.insert("at".into(), json!(at));
-                    args.insert("kind".into(), json!("direct"));
-                    self.write(vec![json!({ "tool": "create_successor", "arguments": args })])?.into_iter().next()
-                }
+                    ("after", self.id_address(model, &prev_id))
+                };
+                let call = self.create_part_call(Value::Object(fields), relation, &anchor)?;
+                self.write_part_op(model, &key, new_id, call)?
             };
-            self.m_mut(model)["ids"][&new_id] = json!(address);
-            self.m_mut(model)["titles"][&new_id] = json!(title);
+            self.m_mut(model)["ids"][new_id.as_str()] = json!(address);
+            self.m_mut(model)["titles"][new_id.as_str()] = json!(title);
             let from = if truthy(&cut(k - 2)) { s(&cut(k - 2)) } else { "（上一张卡选定的中间结论）".into() };
             let to = if k == count {
                 fin.clone()
@@ -5016,13 +5434,12 @@ impl Compiler {
             if is_side {
                 added_entry["after"] = json!(prev_id);
             }
-            self.m_mut(model)["added"][&new_id] = added_entry;
+            self.m_mut(model)["added"][new_id.as_str()] = added_entry;
             // Persist the new ID and any renamed addresses immediately after archive allocation (Astra #2).
             self.save_state()?;
             self.edits(vec![json!({ "tool": "edit_card", "arguments": { "at": address, "body": start } })])?;
-            new.push(new_id.clone());
             prev_id = new_id.clone();
-            if main_index >= 0 {
+            if main_index >= 0 && !main.contains(new_id) {
                 let mut list_now: Vec<Value> = list(&self.m(model)["main"]).into_iter().cloned().collect();
                 let at = (main_index + k - 1) as usize;
                 if at > list_now.len() {
@@ -5031,7 +5448,7 @@ impl Compiler {
                 list_now.insert(at, json!(new_id));
                 self.m_mut(model)["main"] = Value::Array(list_now);
             }
-            if derive {
+            if derive && !strings(&self.m(model)["derive"]).contains(new_id) {
                 let m = self.m_mut(model);
                 m["derive"] = plus(&m["derive"], [json!(new_id)]);
             }
@@ -5070,7 +5487,7 @@ impl Compiler {
                     if self.plan_part(model, &cand_id)?.is_some_and(|p| truthy(&p["take"])) {
                         continue;
                     }
-                    let is_next = next.as_ref().is_some_and(|n| ps::eq(n, &cand_id));
+                    let is_next = next.is_some_and(|n| ps::eq(n, &cand_id));
                     let cand_at = self.m(model)["ids"][&cand_id].clone();
                     if let Ok(cand_card) = self.card(&cand_at) {
                         let cues: &[&str] = if is_next { &premise_cues } else { &dep_cues };
@@ -5107,6 +5524,10 @@ impl Compiler {
         if let Some(at) = at {
             let added: Vec<String> = new
                 .iter()
+                .filter(|n| {
+                    let link = format!("[[{}]]", self.id_address(model, n));
+                    !lines.iter().any(|line| LIST_ITEM.is_match(line) && line.contains(&link))
+                })
                 .map(|n| {
                     let a = &self.m(model)["added"][n];
                     format!("- {} [[{}]]：{}", s(&a["facet"]), self.id_address(model, n), s(&a["title"]))
@@ -5116,18 +5537,21 @@ impl Compiler {
             edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": lines.join("\n") } }));
         }
         self.edits(edits)?;
-        {
+        if pending["finished"] != true {
             let m = self.m_mut(model);
             m["split"] = json!(ps::int(&m["split"]).unwrap_or(0) + 1);
+            m["pending_splits"][id]["finished"] = json!(true);
         }
         self.record_step(model, "split", json!({"id":id,"parts":count,"added":new.len()}));
         let mut again = vec![json!(format!("{model}#{id}"))];
         again.extend(new.iter().map(|n| json!(format!("{model}#{n}"))));
-        self.state["rereview"] = plus(&self.state["rereview"], again);
+        let rereview = strings(&self.state["rereview"]);
+        self.state["rereview"] = plus(&self.state["rereview"], again.into_iter().filter(|v| !rereview.contains(&s(v))));
         // the job that wrote the part continues with the new parts
         let job = self.find_job(model, id);
         if let Some(job) = &job {
-            let ids = plus(&self.state["jobs"][job]["ids"], new.iter().map(|n| json!(n)));
+            let previous = strings(&self.state["jobs"][job]["ids"]);
+            let ids = plus(&self.state["jobs"][job]["ids"], new.iter().filter(|n| !previous.contains(n)).map(|n| json!(n)));
             let mut addresses = Vec::new();
             for i in pipe(&ids) {
                 addresses.push(json!(self.resolve(i, model)?));
@@ -5537,6 +5961,9 @@ impl Compiler {
         self.refresh_shared()?;
         let jobs = self.follow_jobs(&follow)?;
         self.consume_reviews(&consumed);
+        for model in &seen {
+            self.m_mut(model)["pending_splits"] = json!({});
+        }
         self.save_state()?;
         self.out_last(&json!({ "ok": true, "jobs": jobs, "orphans": orphans }))?;
         Ok(0)
@@ -5556,6 +5983,9 @@ impl Compiler {
     /// them had been released to wait: they would have been written without a claim and built again later.
     fn step_defer(&mut self) -> Result<()> {
         let wanted = self.model_list();
+        if wanted.is_empty() {
+            bail!("defer requires a non-empty -Models selection");
+        }
         let deferred = defer_models(&mut self.state, &wanted);
         for model in &deferred {
             let plan = ps::join(&self.dir(model), "plan.json");
@@ -5582,7 +6012,11 @@ impl Compiler {
         let mut formal_plans: Vec<(String, Value)> = Vec::new();
         let folder = self.run_folder();
         let staging = (!folder.is_empty()).then_some(folder.as_str());
+        let wanted = self.model_list();
         for model in self.order() {
+            if !wanted.is_empty() && !wanted.iter().any(|w| ps::eq(w, &model)) {
+                continue;
+            }
             let path = ps::join(&self.dir(&model), "plan.json");
             let status = s(&self.m(&model)["status"]);
             if ps::exists(&path) {
@@ -7841,6 +8275,132 @@ mod tests {
         assert!(super::has_utf8_bom(bom.to_str().unwrap()));
     }
 
+
+    #[test]
+    fn fill_requires_one_claim_and_hash_for_each_selected_plan() {
+        let model = "K/2|a";
+        let status = json!({
+            "ok": true, "faults": 0, "planned": 1,
+            "plans": [{"model": model, "status": "planned", "faults": 0, "plan_hash": "sha"}],
+        });
+        let claims = std::collections::HashMap::from([(model.to_ascii_lowercase(), ("models/a@1".to_string(), 7))]);
+        let permits = super::fill_permits(&[model], &status, "work", &claims).unwrap();
+        assert_eq!(permits.len(), 1);
+        assert_eq!(permits[0].model, model);
+        assert_eq!(permits[0].work_dir, crate::ps::join("work", "K_2_a"));
+        assert_eq!(permits[0].token, 7);
+        assert!(super::fill_permits(&[], &status, "work", &claims).is_err());
+        assert!(super::fill_permits(&["K/3|a"], &status, "work", &claims).is_err());
+        assert!(super::fill_permits(&[model, "K/3|a"], &status, "work", &claims).is_err());
+        assert!(super::fill_permits(&[model], &status, "", &claims).is_err());
+        assert!(super::fill_permits(&[model], &status, "work", &Default::default()).is_err());
+
+        for (field, bad) in [("faults", json!(1)), ("planned", json!(0))] {
+            let mut invalid = status.clone();
+            invalid[field] = bad;
+            assert!(super::fill_permits(&[model], &invalid, "work", &claims).is_err());
+        }
+        for (field, bad) in [("faults", json!(1)), ("plan_hash", json!(""))] {
+            let mut invalid = status.clone();
+            invalid["plans"][0][field] = bad;
+            assert!(super::fill_permits(&[model], &invalid, "work", &claims).is_err());
+        }
+
+        let mut claims = claims;
+        claims.insert("k/3|a".to_owned(), ("models/b@1".to_owned(), 8));
+        let mut status = status;
+        status["plans"].as_array_mut().unwrap().push(json!({
+            "model": "K/3|a", "status": "failed", "faults": 1,
+        }));
+        status["faults"] = json!(1);
+        let permits = super::fill_permits(&[model, "K/3|a"], &status, "work", &claims).unwrap();
+        assert_eq!(permits.len(), 1);
+        assert_eq!(permits[0].model, model);
+    }
+
+    #[test]
+    fn ledger_admission_is_bound_to_the_claimed_state_and_exact_plan() {
+        let permit = super::FillPermit {
+            model: "K/2|a".into(), unit: "models/a@1".into(), token: 7,
+            work_dir: "work".into(), plan_sha256: "sha".into(),
+        };
+        let proof = json!({
+            "unit": permit.unit, "ok": true, "waiting": false, "state": "claimed", "plan_hash": "sha",
+        });
+        assert!(super::fill_admitted(&permit, &proof));
+        for (field, bad) in [
+            ("unit", json!("models/b@1")), ("ok", json!(false)), ("waiting", json!(true)),
+            ("waiting", json!(null)), ("state", json!("registered")), ("state", json!("unknown")),
+            ("state", json!(null)), ("plan_hash", json!("")), ("plan_hash", json!("other")),
+            ("error", json!("refused")),
+        ] {
+            let mut invalid = proof.clone();
+            invalid[field] = bad;
+            assert!(!super::fill_admitted(&permit, &invalid), "{invalid}");
+        }
+        assert!(!super::fill_admitted(&permit, &serde_json::Value::Null));
+    }
+
+    #[test]
+    fn blocked_fill_producers_stop_their_transitive_consumers() {
+        let producers = std::collections::HashMap::from([
+            ("k/3|a".into(), vec!["k/2|a".into()]),
+            ("k/4|a".into(), vec!["k/3|a".into()]),
+            ("k/5|a".into(), vec!["k/9|a".into()]),
+        ]);
+        let mut blocked = std::collections::HashSet::from(["k/2|a".into()]);
+        super::propagate_fill_blocks(&producers, &mut blocked);
+        assert_eq!(blocked, std::collections::HashSet::from(["k/2|a".into(), "k/3|a".into(), "k/4|a".into()]));
+    }
+
+    #[test]
+    fn malformed_tree_reads_cannot_authorize_placement() {
+        for reply in [
+            json!(null),
+            json!({"cards": []}),
+            json!({"complete": false, "cards": []}),
+            json!({"complete": true, "cards": {}}),
+            json!({"complete": true, "cards": [{}]}),
+        ] {
+            assert!(super::tree_card_addresses(&reply).is_err(), "{reply}");
+        }
+        let tree = json!({"complete": true, "cards": [
+            {"address": "K/2"}, {"address": "K/3"}, {"address": "K/2|a|1"}, {"address": "K/2|a|2"}
+        ]});
+        let addresses = super::tree_card_addresses(&tree).unwrap();
+        assert!(super::Compiler::has_successors("K/2", &addresses).unwrap());
+        assert!(super::Compiler::has_successors("K/2|a|1", &addresses).unwrap());
+        assert!(!super::Compiler::has_successors("K/2|a|2", &addresses).unwrap());
+    }
+
+    #[test]
+    fn a_receipt_follows_the_live_filing_coordinate_in_the_model_tree() {
+        let mut card = json!({
+            "card_id": "written", "status": "live", "home": "K/2|a|2",
+            "coordinates": [
+                {"coord": "K/2|a|1", "status": "live", "tree": "K", "is_filing": false},
+                {"coord": "K/2|a|2", "status": "live", "tree": "K", "is_filing": true},
+            ],
+        });
+        assert_eq!(super::filing_address_for_id(&card, "written", "K"), Some("K/2|a|2"));
+        assert_eq!(super::filing_address_for_id(&card, "missing", "K"), None);
+        card["coordinates"][1]["tree"] = json!("Other");
+        assert_eq!(super::filing_address_for_id(&card, "written", "K"), None);
+    }
+
+    #[test]
+    fn merge_receipt_redirects_to_the_target_after_collateral_moves() {
+        let op = json!({"call": {"arguments": {"at": "K/2|b", "into": "K/2|c"}}});
+        let receipt = json!({
+            "deleted": ["K/2|b"], "moved": {"K/2|c": "K/2|b", "K/2|d": "K/2|c"}
+        });
+        let moves = super::merge_receipt_moves(&op, &receipt).unwrap();
+        assert_eq!(moves.len(), 3);
+        assert_eq!(moves["K/2|b"], "K/2|b");
+        assert_eq!(moves["K/2|c"], "K/2|b");
+        assert_eq!(moves["K/2|d"], "K/2|c");
+    }
+
     #[test]
     fn validate_batches_manifest_checks_duplicates_overlap_and_required_models() {
         let dir = tempfile::tempdir().unwrap();
@@ -7891,6 +8451,13 @@ mod tests {
         ])).unwrap()).unwrap();
         let err = super::validate_batches_manifest("brief", staging.to_str().unwrap(), mf.to_str().unwrap()).err().unwrap().to_string();
         assert!(err.contains("requires a non-empty `models`"), "{err}");
+
+        for empty in [json!([]), json!(" , "), json!(null)] {
+            std::fs::write(&mf, json!([{"work": w1, "models": empty}]).to_string()).unwrap();
+            let err = super::validate_batches_manifest("fill", staging.to_str().unwrap(), mf.to_str().unwrap())
+                .err().unwrap().to_string();
+            assert!(err.contains("requires a non-empty `models`"), "{err}");
+        }
 
         // Valid manifest
         std::fs::write(&mf, serde_json::to_string(&json!([
@@ -8115,7 +8682,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_apply_result_propagates_transport_and_stopped_without_marking_failed() {
+    fn handle_apply_result_propagates_fatal_errors_without_marking_failed() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         let staging = dir.path().join("staging");
@@ -8142,6 +8709,11 @@ mod tests {
             cause: "closed".into(),
         });
         assert!(c.handle_apply_result("K/1|a", Err(tf_err)).is_err());
+        assert_eq!(c.m("K/1|a")["status"], "planned");
+
+        let ledger_error = anyhow::anyhow!("ledger unavailable").context(super::MergeLedgerFailure);
+        let error = c.handle_apply_result("K/1|a", Err(ledger_error)).unwrap_err();
+        assert!(error.is::<super::MergeLedgerFailure>());
         assert_eq!(c.m("K/1|a")["status"], "planned");
 
         let soft_err = anyhow::anyhow!("bad plan syntax");

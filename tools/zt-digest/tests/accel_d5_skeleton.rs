@@ -565,6 +565,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
       const frm = item.arguments.form || null;
       const cardObj = {{
         address: addr,
+        card_id: `mock-${{addr}}`,
         workspace: 'agent',
         title: item.arguments.title,
         body: item.arguments.body,
@@ -594,7 +595,9 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
   if (tool === 'get_cards' && Array.isArray(args.addresses) && args.addresses.some(a => created.has(a))) {{
     const cards = args.addresses.map(a => created.get(a)).filter(Boolean);
     if (cards.length === args.addresses.length) {{
-      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ cards, missing: [], complete: true, archive_revision: 999 }}) }}] }} }}) + '\n');
+      const metaReply = await ask({{ jsonrpc: '2.0', id: `meta-${{msg.id}}`, method: 'tools/call', params: {{ name: 'get_cards', arguments: {{ addresses: [], view: 'text' }} }} }});
+      const meta = JSON.parse(metaReply.result.content[0].text);
+      process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', id: msg.id, result: {{ content: [{{ type: 'text', text: JSON.stringify({{ cards, missing: [], complete: true, archive_revision: meta.archive_revision, archive_identity: meta.archive_identity }}) }}] }} }}) + '\n');
       return;
     }}
   }}

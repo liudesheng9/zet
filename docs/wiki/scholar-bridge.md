@@ -11,13 +11,15 @@ updated: 2026-10-17
 
 # Scholar Archive bridge and artifacts
 
+Owner: Xingtong Chen
+
 ## Purpose
 
 This block is ZET's half of the **Scholar Archive bridge**: the authenticated, read-only connection to the user's separate local Scholar Archive (`http://127.0.0.1:8765`). It pairs ZET with the archive and keeps the issued credential, signs every request and verifies every answer with HMAC-SHA256, and gives the rest of ZET typed calls for the archive's read tools, read-only SQL, documents, figures, and exports (`src/scholar.rs`). It also holds the **Artifact** store (`src/artifact.rs`): the content-addressed images that a Card shows with `![caption](artifact:<sha256>)`, kept once in `<archive_root>/artifacts/` so a Card never breaks when the Scholar Archive moves or drops its copy. It exists so that the human (through `zt scholar` and the GUI) and agents (through `zt mcp`) can read a paper's metadata, text, and figures from the Scholar Archive and put figures and Document links into Cards, with one narrow write: an explanation file beside an image.
 
-**Owns:** pairing and the credential file `scholar-bridge.json`; the `ZET-SCHOLAR-BRIDGE-1` request and answer signatures; the seven bridge actions (`hello`, `call`, `sql`, `file`, `artifact`, `export`, `explanations`) and the read-tool allow-list `READ_TOOLS`; automatic pairing, re-pairing, and starting of the archive server; ZET's document and export cache (`<config dir>/scholar-archive/`); the `zt scholar` command; the artifact store (`artifacts/<sha256>.<ext>` plus `<sha256>.json`), format sniffing, and finding the `artifact:` addresses in a Card body; Document link parsing and Markdown (`scholar:<file_id>`); `keep_artifact` and `keep_figures`.
+**Owns:** pairing and the credential file `scholar-bridge.json`; the `ZET-SCHOLAR-BRIDGE-1` request and answer signatures; the seven bridge actions (`hello`, `call`, `sql`, `file`, `artifact`, `export`, `explanations`) and the read-tool allow-list `READ_TOOLS`; automatic pairing, re-pairing, and starting of the archive server; the archive-scoped document cache (`<archive_root>/scholar-cache/`) and config-scoped export cache (`<config dir>/scholar-archive/exports/`); the `zt scholar` command; the artifact store (`artifacts/<sha256>.<ext>` plus `<sha256>.json`), format sniffing, and finding the `artifact:` addresses in a Card body; Document link parsing and Markdown (`scholar:<file_id>`); `keep_artifact` and `keep_figures`.
 
-**Does not own:** the `scholar_archive_*` MCP tool definitions, their argument handling, and the MCP refusal of Cards that show an absent artifact (call sites in `src/mcp.rs`, see [MCP server](mcp-server.md)); rendering of figures and Document links in Cards, the `/artifact/`, `/api/scholar/*` and `/scholar/*` routes, the figure picker, and the Markdown reading page (`src/gui.rs`, `src/gui/document.rs`, `src/gui/app.js`, see [GUI](gui.md)); `zt dp`, which copies the artifacts its Cards show, the config file, `archive_root`, and the service (`src/dump.rs`, `src/main.rs`, see [Service, CLI and storage](service-and-cli.md)); the book-digest scripts that call `zt scholar keep-figures`, `file`, and `sql` (`scripts/book-digest/figures.ps1`, `scripts/book-digest/attach-figures.ps1`, see [Digest scripts](digest-scripts.md)); the Scholar Archive's own connector (`archive/bridge.py` in the Scholar Archive repository).
+**Does not own:** the `scholar_archive_*` MCP tool definitions, their argument handling, and the MCP refusal of Cards that show an absent artifact (call sites in `src/ops.rs`, see [MCP server](mcp-server.md)); rendering of figures and Document links in Cards, the `/artifact/`, `/api/scholar/*` and `/scholar/*` routes, the figure picker, and the Markdown reading page (`src/gui.rs`, `src/gui/document.rs`, `src/gui/app.js`, see [GUI](gui.md)); `zt dp`, which copies the artifacts its Cards show, the config file, `archive_root`, and the service (`src/dump.rs`, `src/main.rs`, see [Service, CLI and storage](service-and-cli.md)); the book-digest scripts that call `zt scholar keep-figures`, `file`, and `sql` (`scripts/book-digest/figures.ps1`, `scripts/book-digest/attach-figures.ps1`, see [Digest scripts](digest-scripts.md)); the Scholar Archive's own connector (`archive/bridge.py` in the Scholar Archive repository).
 
 ## At a glance
 
@@ -26,7 +28,7 @@ This block is ZET's half of the **Scholar Archive bridge**: the authenticated, r
 | Entry points | `scholar::run_cli` (the `zt scholar ...` command, dispatched from `src/main.rs`); `scholar::Bridge::connect` and its methods `hello`, `call`, `sql`, `file`, `artifact`, `export`, `document`; `scholar::keep_artifact`, `scholar::keep_figures`; `scholar::document_target`, `scholar::document_markdown`, `scholar::export_path`, `scholar::READ_TOOLS`, `scholar::DOCUMENT_SCHEME`; `scholar::pair`, `scholar::unpair`; `artifact::store`, `read`, `path`, `source`, `sniff`, `references`, `missing`, `require_present`, `is_digest`, `sha256_hex`, `SCHEME` |
 | Key files | `src/scholar.rs` — credential, signing, the `Bridge` client, figure and document helpers, the `zt scholar` command, unit tests with the known-answer vectors; `src/artifact.rs` — the content-addressed artifact store and the `artifact:` address scanner, with unit tests; `tests/scholar_bridge.rs` — end-to-end tests against a fake signing archive and a fake `scholar-archive` command; `docs/scholar-archive-bridge-design.md` — the protocol specification shared with Scholar Archive |
 | Depends on | [Service, CLI and storage](service-and-cli.md) (`crate::config_file`, `crate::require_archive_root`); the external Scholar Archive server (`POST /bridge/v1/{action}`, `GET /api/status`) and its `scholar-archive` command (`bridge pair`, `bridge revoke`, `start`); crates `hmac` 0.12, `sha2` 0.10, `ureq` 2.12 (no default features: plain HTTP only), `getrandom` 0.4, `serde_json`, `anyhow` (`Cargo.toml`) |
-| Used by | [MCP server](mcp-server.md) (`src/mcp.rs`: the six `scholar_archive_*` tools and `artifact::require_present` on every Card write); [GUI](gui.md) (`src/gui.rs`, `src/gui/document.rs`: artifact serving, figure picker, Document links, reading page); [Service, CLI and storage](service-and-cli.md) (`src/main.rs` routes `zt scholar`; `src/dump.rs` copies artifacts into `zt dp` archives); [Digest scripts](digest-scripts.md) (through the `zt scholar` command) |
+| Used by | [MCP server](mcp-server.md) (`src/mcp.rs`: the six `scholar_archive_*` tools and text validation through `src/ops.rs`); [GUI](gui.md) (`src/gui.rs`, `src/gui/document.rs`: artifact serving, figure picker, Document links, reading page); [Service, CLI and storage](service-and-cli.md) (`src/main.rs` routes `zt scholar`; `src/dump.rs` copies artifacts into `zt dp` archives); [Digest scripts](digest-scripts.md) (through the `zt scholar` command) |
 | Tests | `src/scholar.rs` (`mod tests`), `src/artifact.rs` (`mod tests`), `tests/scholar_bridge.rs` |
 
 ## Concepts
@@ -67,7 +69,7 @@ flowchart TD
     B --> CMD["scholar-archive command: bridge pair, revoke, start"]
     B --> SIG["sign / verify (HMAC-SHA256)"]
     B -->|"POST /bridge/v1/action"| SA[("Scholar Archive server")]
-    B --> CACHE["ZET cache: scholar-archive/files, exports"]
+    B --> CACHE["ZET document cache and config-scoped exports"]
     AS --> AF[("archive_root/artifacts/")]
     GUIR["src/gui.rs /artifact/<sha>, render"] --> AR["artifact::read, path, source"]
     MCPW["src/mcp.rs card writes"] --> RP["artifact::require_present"]
@@ -98,7 +100,7 @@ On Windows, `run_archive_command(["start"])` has a narrow independent-service pa
 | `zt scholar file <file-id> [--out <path>]` | `Bridge::file`; default destination is the cache | `FileCopy::summary()`: `{ file_id, name, relative_path, path, bytes, sha256 }` |
 | `zt scholar figures <work-id>` | `call("list_work_artifacts", { work_id })` | one line per artifact: number, `•` when shown, availability, caption, file id, path |
 | `zt scholar figure <file-id> <path> [--caption <text>]` | `keep_artifact` into `require_archive_root()` | the `keep_artifact` JSON (below) |
-| `zt scholar keep-figures <markdown-file-id> [--min-bytes <n>] [--out <path>]` | `keep_figures` into `require_archive_root()`; options in any order, in pairs | the `keep_figures` JSON, or with `--out` a file plus the line `<n> figures kept (<m> skipped) -> <path>` |
+| `zt scholar keep-figures <markdown-file-id> [--min-bytes <n>] [--out <path>]` | `keep_figures` into `require_archive_root()`; options in any order, in pairs | the `keep_figures` JSON, or with `--out` a file plus the line `<n> figures kept (<m> skipped, <k> failed) -> <path>` |
 | `zt scholar export [--scholar <id>] [--format json\|csv\|bibtex] [--view profile\|combined] [--out <path>]` | `Bridge::export`; defaults `json`, `profile` | the export bytes to stdout (lossy UTF-8), or with `--out` a file plus `<path> (<n> bytes)` |
 
 Any other shape fails with the usage line `expected \`zt scholar [status|pair [--rotate]|unpair|tools|call <tool> [<json>]|sql <sql>|file <id> [--out <path>]|figures <work-id>|figure <file-id> <path>|keep-figures <file-id>|export ...]\``. `figure` and `keep-figures` need `archive_root` configured but not the service up.
@@ -115,10 +117,10 @@ All are `pub(crate)`.
 | `Bridge::hello` | `fn hello(&mut self) -> Result<Value>` | `{ bridge, read_only, archive_uuid, database, generation, tools: [{ name, description, inputSchema }] }` | request errors, invalid JSON |
 | `Bridge::call` | `fn call(&mut self, tool: &str, arguments: &Value) -> Result<Value>` | the `result` field of `{ tool, result }` | `` `<tool>` is not a Scholar Archive read tool; the bridge offers: ... `` before sending, when `tool` is not in `READ_TOOLS` |
 | `Bridge::sql` | `fn sql(&mut self, sql: &str, params: &Value, limit: u64, database: &str) -> Result<Value>` | `{ columns, rows, truncated }`; BLOBs as `{ "base64": ... }` | the archive refuses writes, `ATTACH`, other pragmas (`Scholar Archive: <error>: <detail>`) |
-| `Bridge::file` | `fn file(&mut self, file_id: u64, out: Option<&Path>) -> Result<FileCopy>` | writes the bytes to `out` or to `<cache>/files/<file_id>/<name>` | `document <id> arrived damaged: its SHA-256 does not match` |
+| `Bridge::file` | `fn file(&mut self, file_id: u64, out: Option<&Path>) -> Result<FileCopy>` | streams and verifies a document, then publishes to `out` or to the archive’s content-addressed `scholar-cache/` | fails on a missing or mismatched digest, a missing or invalid signature, or a body above the size limit |
 | `Bridge::artifact` | `fn artifact(&mut self, file_id: u64, path: &str) -> Result<(Vec<u8>, String)>` | the image bytes and their SHA-256 hex; stores nothing | `artifact <path> arrived damaged: ...` |
 | `Bridge::export` | `fn export(&mut self, scholar_id: Option<u64>, format: &str, view: &str) -> Result<Answer>` | the raw answer; the caller writes the bytes | request errors |
-| `Bridge::document` | `fn document(&mut self, file_id: u64) -> Result<Document>` | a cached copy when its size matches `work_files.size_bytes`, else a fresh `file` fetch | `Scholar Archive has no document <id>`; `... is not present` |
+| `Bridge::document` | `fn document(&mut self, file_id: u64) -> Result<Document>` | checks file metadata, then downloads and verifies the current document into the archive’s cache | `Scholar Archive has no document <id>` or `... is not present` |
 | `Answer` | `struct Answer { pub body: Vec<u8>, headers }`; `json()`, `header(name)` (case-insensitive) | — | `the archive answered with invalid JSON` |
 | `FileCopy` | `struct { file_id, name, relative_path, path, sha256, bytes }`; `text(limit) -> Option<&str>`, `summary() -> Value` | `text` decodes `.md`, `.markdown`, `.txt` up to `limit` bytes when valid UTF-8 | — |
 | `Document` | `struct { file_id, kind, name, relative_path, path }` | — | — |
@@ -132,7 +134,7 @@ All are `pub(crate)`.
 | Item | Signature | Returns / effect |
 |---|---|---|
 | `keep_artifact` | `fn keep_artifact(bridge: &mut Bridge, root: &Path, file_id: u64, path: &str, caption: Option<&str>) -> Result<Value>` | calls `list_work_artifacts { file_id }` for the caption and `work_id`, fetches with `Bridge::artifact`, stores with `artifact::store`; returns `{ sha256, address, markdown, caption, work_id, file_id, path, media_type, bytes }`, where `path` is the local stored file |
-| `keep_figures` | `fn keep_figures(bridge: &mut Bridge, root: &Path, file_id: u64, min_bytes: u64) -> Result<Value>` | stores every listed artifact of one Markdown in reading order, skipping those with an empty path, `availability != "present"`, or `size_bytes < min_bytes`; returns `{ work_id, file_id, figures: [{ number, name, path, caption, captions, sha256, markdown, bytes }], skipped }` |
+| `keep_figures` | `fn keep_figures(bridge: &mut Bridge, root: &Path, file_id: u64, min_bytes: u64) -> Result<Value>` | returns `{ work_id, file_id, complete, figures, skipped, failed }`. Successful entries follow the listing order and carry the digest, image Markdown, stored path and available explanation. `failed` entries contain `path` and `error`. |
 | `DOCUMENT_SCHEME` | `const DOCUMENT_SCHEME: &str = "scholar:"` | — |
 | `document_target` | `fn document_target(dest: &str) -> Option<(u64, Option<&str>)>` | the file id (1 to 18 digits, greater than 0) and a fragment kept only when it is 1 to 64 characters of `[A-Za-z0-9=._-&]`; any other fragment is dropped, not refused |
 | `document_markdown` | `fn document_markdown(label: &str, file_id: u64) -> String` | `[label](scholar:<id>)` with newlines turned to spaces and `[`/`]` to `(`/`)` |
@@ -153,9 +155,9 @@ All are `pub(crate)`; `root` is the archive root.
 | `read` | `fn read(root: &Path, digest: &str) -> Option<(Vec<u8>, &'static str)>` | the bytes and media type, only when the bytes sniff as an image and hash back to `digest` |
 | `store` | `fn store(root: &Path, bytes: &[u8], source: &Value) -> Result<String>` | writes `<digest>.<ext>` once (temp file then rename) and always rewrites `<digest>.json`; returns the digest. Error: `an artifact must be a PNG, JPEG, GIF, WebP, SVG, or BMP image` |
 | `source` | `fn source(root: &Path, digest: &str) -> Option<Value>` | the `source` field of `<digest>.json` |
-| `references` | `fn references(body: &str) -> Vec<String>` | every distinct digest that follows `artifact:` anywhere in the text, in order of first appearance |
-| `missing` | `fn missing(root: &Path, body: &str) -> Vec<String>` | the referenced digests with no stored file |
-| `require_present` | `fn require_present(root: &Path, text: &str) -> Result<()>` | error naming the first missing digest: `the Card shows artifact:<sha>, which this archive does not hold; take it from the Scholar Archive with scholar_archive_artifact first and paste the \`markdown\` it returns` |
+| `references` | `fn references(body: &str) -> Vec<String>` | distinct valid digests from authored Markdown image destinations, in first appearance order |
+| `missing` | `fn missing(root: &Path, body: &str) -> Vec<String>` | distinct malformed suffixes or valid digests with no stored image |
+| `require_present` | `fn require_present(root: &Path, text: &str) -> Result<()>` | reports the first malformed or missing artifact image. A digest must use exactly 64 lowercase ASCII hex digits. An absent image error names `scholar_archive_artifact`. |
 
 ### MCP tools that use this block (defined in `src/mcp.rs`)
 
@@ -164,25 +166,26 @@ All are `pub(crate)`; `root` is the archive root.
 | `scholar_archive_status` | `hello`, `call("archive_status")`; returns `{ connected, url, read_only, archive_uuid, database, tools, status }` | no |
 | `scholar_archive_read` | `Bridge::call(tool, arguments)`; `tool` is an enum of `READ_TOOLS`; `arguments` must be an object | no |
 | `scholar_archive_sql` | `Bridge::sql(sql, params or [], limit or 500, database or "archive")` | no |
-| `scholar_archive_file` | `Bridge::file(file_id, None)`; adds `link` (`document_markdown`) and `text` when `FileCopy::text(max_text_bytes or 1000000)` decodes | no |
+| `scholar_archive_file` | `Bridge::file(file_id, None)`; adds `link` (`document_markdown`) and `text` when `FileCopy::text(max_text_bytes or 1000000)` decodes | configured archive root required for the cache |
 | `scholar_archive_artifact` | `keep_artifact` into the service's archive root; `readOnlyHint` false (it writes ZET's store) | yes |
 | `scholar_archive_export` | `Bridge::export`, writes to `export_path`, adds `text` when the export is at most 1000000 bytes | no |
 
-Every MCP Card write (`create_topic`, `create_literature`, `create_successor`, `edit_card`, `insert_card`) calls `artifact::require_present` on the new text first (`src/mcp.rs`).
+`src/ops.rs` validates submitted MCP Card text with `artifact::require_present`. The shell, Session, and GUI also validate Card text on their save paths in `src/main.rs`, `src/session/command.rs`, `src/gui.rs`, and `src/reply.rs`.
 
 ### GUI routes that use this block (defined in `src/gui.rs` and `src/gui/document.rs`)
 
 | Route | Calls |
 |---|---|
 | `GET /artifact/<sha256>` | `artifact::read`; answers with `Cache-Control: max-age=31536000, immutable` and a sandbox CSP (`respond_artifact`), or 404 `artifact not in this archive` |
-| `GET /api/artifact?sha=` | `artifact::path`, `artifact::source`; returns `{ sha256, held, source, in_document }`, where `in_document` is `/scholar/file/<file_id>#fig-<stem>` |
+| `GET /api/artifact?sha=` | `artifact::path` and `artifact::source` supply `{sha256, held, source, in_document}`. The source document link uses `document::figure_anchor` in `src/gui/document.rs`, with `fig-` followed by the full archive-relative image path encoded in lowercase hexadecimal. |
 | `GET /api/scholar/works?q=` | `Bridge::sql` over `works` with a Markdown `work_files` row, 40 at most |
 | `GET /api/scholar/artifacts?work_id=` | `Bridge::call("list_work_artifacts", { work_id })` |
 | `GET /api/scholar/files?work_id=` | `Bridge::sql` over present `pdf`/`markdown` `work_files`, each with `document_markdown`; only shown files when the Work shows any |
 | `POST /api/scholar/preview` `{ file_id, path }` | `Bridge::artifact`, returned as a `data:` URL; nothing is kept |
 | `POST /api/scholar/artifact` `{ file_id, path, caption? }` | `keep_artifact` into the GUI's archive root |
-| `GET /scholar/file/<id>` | `Bridge::document` on a thread of its own; a PDF inline, a Markdown document as a reading page |
-| `GET /scholar/figure/<file_id>?path=` | `Bridge::artifact` on a thread of its own; image bytes, `private, max-age=86400` |
+| `GET /scholar/file/<id>` | `Bridge::document` on a `DocumentPool` worker. Sends a PDF inline or prepares a Markdown reading page. |
+| `GET /scholar/figure/<file_id>?path=` | `Bridge::artifact` on a `DocumentPool` worker. Returns image bytes with `private, max-age=86400`. |
+| `GET /scholar/explanation/<file_id>?path=<path>&sha=<sha>` | `Bridge::explanation` on a `DocumentPool` worker. Returns the explanation for the specified image bytes, or null. |
 | Card rendering | `artifact::SCHEME` images become `figure_html` (`<img src="/artifact/<sha>">`); `DOCUMENT_SCHEME` links become `document_link_open` via `document_target` |
 
 ### Wire protocol
@@ -204,11 +207,11 @@ Request headers set by `Bridge::send`: `Content-Type: application/json`, `X-Zet-
 2. `send` builds the target `/bridge/v1/<action>`, the current Unix time, and a fresh 16-byte `nonce` from `getrandom`.
 3. `canonical_request("POST", target, timestamp, nonce, body)` gives `ZET-SCHOLAR-BRIDGE-1\nPOST\n<target>\n<timestamp>\n<nonce>\n<sha256 hex of body>`; `sign` decodes the hex secret to 32 key bytes and computes HMAC-SHA256.
 4. `send` posts with the six headers. A transport error is `Failure::Offline`; an HTTP error status is not an error at this point (`ureq::Error::Status` gives back the response).
-5. It copies all headers, reads at most `MAX_ANSWER_BYTES` (600 MiB) of the body.
+5. `Answer::read` reads through the 600 MiB cap and rejects an oversized response. The document path applies the same cap while streaming to a temporary file.
 6. HTTP 401 becomes `Failure::NotPaired(detail)` **before** any signature check, using the JSON `detail` or `unauthorized`.
-7. For every other status it checks `X-Zet-Bridge-Signature` against `canonical_response(nonce, status, body)` = `ZET-SCHOLAR-BRIDGE-1 RESPONSE\n<nonce>\n<status>\n<sha256 hex of body>`, with `verify` (constant-time compare over the hex). A mismatch or a missing header is `the answer from <url> is not signed by the paired Scholar Archive; refusing it`.
+7. For every other status it checks `X-Zet-Bridge-Signature` against `canonical_response(nonce, status, digest)` = `ZET-SCHOLAR-BRIDGE-1 RESPONSE\n<nonce>\n<status>\n<sha256 hex of body>`, with `verify` (constant-time compare over the hex). A mismatch or a missing header is `the answer from <url> is not signed by the paired Scholar Archive; refusing it`.
 8. A verified non-2xx status becomes `Scholar Archive: <error>: <detail>` from the JSON body, or `HTTP <status>`.
-9. Back in `request`: the first `Offline` runs `scholar-archive start` (unless `ZT_SCHOLAR_NO_START` is set) and `wait_until_up` polls `GET <url>/api/status` every 500 ms for up to 30 s, then retries. The first `NotPaired` runs `pair(false)`, reloads the credential, and retries. A second `Offline` is `Scholar Archive is not reachable: <reason>`; a second `NotPaired` is `Scholar Archive refused ZET's bridge credential: <reason>`; `Other` returns at once.
+9. Back in `request`: the first `Offline` runs `scholar-archive start` (unless `ZT_SCHOLAR_NO_START` is set) and `wait_until_up` polls `GET <url>/api/status` for up to 30 s, with each probe capped at one second or the remaining time, then retries. The first `NotPaired` runs `pair(false)`, reloads the credential, and retries. A second `Offline` is `Scholar Archive is not reachable: <reason>`; a second `NotPaired` is `Scholar Archive refused ZET's bridge credential: <reason>`; `Other` returns at once.
 
 ```mermaid
 sequenceDiagram
@@ -234,10 +237,10 @@ sequenceDiagram
 
 ### Fetching a document (`Bridge::file`, `Bridge::document`)
 
-1. `file` sends `{ file_id }`, hashes the body, and compares it with `X-Zet-Bridge-File-Sha256`.
+1. `download_file` streams the response into a temporary file and hashes the bytes as they arrive. It requires `X-Zet-Bridge-File-Sha256` to match and verifies `X-Zet-Bridge-Signature` against the nonce, response status, and computed digest.
 2. It decodes `X-Zet-Bridge-File-Path` and `X-Zet-Bridge-File-Name` with `base64_url_decode` (accepts URL-safe and standard alphabets, stops at `=`). A name that is empty, `.`, `..`, or contains `/` or `\` is replaced by `file-<id>`.
-3. It writes the bytes to `out`, or to `<config dir>/scholar-archive/files/<file_id>/<name>`, creating folders.
-4. `document` (used by the GUI) first runs `SELECT relative_path, kind, size_bytes, availability FROM work_files WHERE id = ?1` through `sql`. It refuses a missing row or `availability != 'present'`. It derives `name` from the last segment of `relative_path` and uses the cached file when it exists with exactly `size_bytes`; otherwise it calls `file(file_id, None)`.
+3. Only after verification does `download_file` publish the staged file at `out` or at `<archive_root>/scholar-cache/<sha256-of-bridge-url>/files/<file_id>/<sha256-of-bytes>`. A failed verification leaves an existing output intact.
+4. `document` checks the `work_files` row and requires `availability = present`. It fetches the current signed bytes even when an earlier copy has the same size. The GUI path keeps the verified file on disk without retaining a second copy of its bytes in memory.
 
 ### Figure explanations
 
@@ -252,7 +255,7 @@ The bridge's one write is the action `explanations`, on the owner's decision of 
 3. `artifact::store(root, bytes, source)` with `source = { scholar_archive: <url>, work_id, file_id, path, caption }`.
 4. The caption is the given one, else the listed one, else empty; the answer carries `markdown` from `figure_markdown`.
 
-`keep_figures` repeats steps 2–3 for every listed item that passes its filters; the first fetch or store error stops the whole run (earlier figures stay stored).
+`keep_figures` skips unavailable images, empty paths, and entries below `min_bytes`. It records individual fetch and store errors in `failed` and continues to the next image. `complete` is true when `skipped` is zero and `failed` is empty.
 
 ### Storing and reading an artifact (`artifact::store`, `artifact::read`)
 
@@ -287,16 +290,17 @@ The bridge's one write is the action `explanations`, on the owner's decision of 
 }
 ```
 
-### Document and export cache: `<config dir>/scholar-archive/`
+### Document and export caches
 
 ```text
-scholar-archive/
-  files/<file_id>/<name>                 # verified copies from Bridge::file (and Bridge::document)
+<archive_root>/scholar-cache/
+  <sha256-of-bridge-url>/files/<file_id>/<sha256-of-bytes>
+<config dir>/scholar-archive/
   exports/scholar-archive-all.json       # export_path(None, "json")
   exports/scholar-archive-scholar-7.bib  # export_path(Some(7), "bibtex")
 ```
 
-Nothing prunes this cache. A cached document is reused by `Bridge::document` only while its size equals the archive's `work_files.size_bytes`.
+Both caches keep their files. Document downloads resolve the current bytes through the signed bridge before publishing into the cache.
 
 ### Artifact store: `<archive_root>/artifacts/`
 
@@ -334,7 +338,7 @@ See the [paper's Markdown](scholar:3) and the [PDF, page 12](scholar:85#page=12)
 
 ### Garbage handling
 
-None exists. An artifact belongs to no Card (`CONTEXT.md`): deleting or editing every Card that shows it leaves the image and its record in `artifacts/`. No code counts references or removes unreferenced artifacts, and no command lists them. The one consumer that follows references is `zt dp` (`src/dump.rs`): it collects `artifact::references` over the dumped Cards, copies each held `<digest>.<ext>` (not the `.json` record) into `artifacts/` inside the dump, and silently skips digests ZET does not hold. Stray `.<digest>.tmp` files from an interrupted store are not cleaned either; the next `store` of the same bytes overwrites the temp file.
+Artifacts belong to the archive. Editing or deleting a Card leaves the image and source record in `artifacts/`. `zt dp` uses `artifact::references` to copy held images from authored Markdown into the dump. It skips absent files and copies only image bytes. The next store of the same bytes can replace a stray `.<digest>.tmp` left by an interrupted write.
 
 ### Wire format
 
@@ -362,12 +366,12 @@ With the secret `"11" * 32` these sign to `4147ee46...445127` and `f05b90ff...e9
 
 | Name | Where | Default | Effect |
 |---|---|---|---|
-| `ZT_CONFIG_DIR` | env var (read by `config_file` in `src/main.rs`) | `%APPDATA%\zt` on Windows | folder of `scholar-bridge.json` and of the `scholar-archive/` cache |
+| `ZT_CONFIG_DIR` | env var (read by `config_file` in `src/main.rs`) | `%APPDATA%\zt` on Windows | folder of `scholar-bridge.json` and of the Scholar Archive export cache |
 | `ZT_SCHOLAR_ARCHIVE` | env var (`archive_command`) | `%LOCALAPPDATA%\ScholarArchive\bin\scholar-archive.cmd` on Windows, `scholar-archive` elsewhere | the program run for `bridge pair`, `bridge revoke`, and `start`; tests point it at a fake script |
 | `ZT_SCHOLAR_NO_START` | env var (`Bridge::request`), any value | unset | when set, ZET never runs `scholar-archive start` on a transport error; it fails at once with `Scholar Archive is not reachable` |
 | `url` | `scholar-bridge.json` (issued by the archive) | `http://127.0.0.1:8765` when absent | the archive server; must start with `http://127.0.0.1:` or `http://localhost:`; a trailing `/` is removed |
-| `archive_root` | `config.toml` (`zt config set archive_root <path>`) | none | where `artifacts/` lives; `zt scholar figure` and `keep-figures` fail without it |
-| Constants | `src/scholar.rs` | `PROTOCOL = "ZET-SCHOLAR-BRIDGE-1"`, `CLIENT = "zet"`, `MAX_ANSWER_BYTES = 600 MiB`, connect timeout 5 s, request timeout 600 s, start wait 30 s at 500 ms | compiled in |
+| `archive_root` | `config.toml` (`zt config set archive_root <path>`) | none | holds `artifacts/` and `scholar-cache/`. A default document download needs this setting. `zt scholar file --out` can write directly to a caller-supplied destination. |
+| Constants | `src/scholar.rs` | `PROTOCOL = "ZET-SCHOLAR-BRIDGE-1"`, `CLIENT = "zet"`, `MAX_ANSWER_BYTES = 600 MiB`, connect timeout 5 s, request timeout 600 s, start wait 30 s with probes capped at one second | compiled in |
 
 ## Usage
 
@@ -378,7 +382,7 @@ zt scholar                                    # connect (pair and start as neede
 zt scholar tools
 zt scholar call list_works '{"query":"democracy","limit":5}'
 zt scholar sql --limit 10 "SELECT id, title, year FROM works WHERE doi IS NOT NULL"
-zt scholar file 22                            # into <config dir>/scholar-archive/files/22/
+zt scholar file 22                            # into <archive root>/scholar-cache/
 zt scholar figures 42                         # a Work's figures: number, caption, file id, path
 zt scholar figure 22 nber/w1_mineru/images/a1.jpg --caption "Figure 1"
 zt scholar keep-figures 83 --min-bytes 3000 --out figs.json
@@ -444,7 +448,7 @@ What they cover:
 
 The integration tests set `ZT_CONFIG_DIR` to a temp folder, `ZT_SCHOLAR_ARCHIVE` to a generated `.cmd` (Windows) or `sh` script that prints the credential only for `bridge pair`, and `ZT_SCHOLAR_NO_START=1`. The `FakeArchive` checks request signatures like the real one and answers `hello`, `call`, `sql`, `file`, and `artifact`.
 
-Gaps: no test of the re-pair path after a 401, of the server-start path and `wait_until_up`, of `unpair`, of `export` and `export_path`, of `keep_figures` and its filters, of `Bridge::document` and its size-based cache, of a damaged `X-Zet-Bridge-File-Sha256`, of the 600 MiB answer limit, or of timestamp or nonce handling (those checks live in the archive). The GUI routes are tested in [GUI](gui.md) only for rendering (`src/gui.rs`, `src/gui/document.rs`).
+`src/scholar.rs` covers signatures and hashes on streamed document downloads, separate archive cache roots, bounded retries on stalled readiness probes, and figure batches with partial results. `tests/scholar_bridge.rs` exercises the CLI through a fake archive.
 
 ## Decisions and pitfalls
 
@@ -456,16 +460,15 @@ Gaps: no test of the re-pair path after a 401, of the server-start path and `wai
 - **Local only.** The credential URL must be `127.0.0.1` or `localhost`, and `ureq` is built without TLS; the trust boundary is the Windows user profile (design doc, "Trust boundary").
 - **Automatic connection.** First use pairs; a 401 re-pairs once; a transport error starts the server once. The user never runs a setup step (design doc, "Running automatically").
 - **Artifacts by content, kept by ZET.** A Card depends only on ZET's own copy, named by SHA-256, so the archive may move, rename, or drop its file (design doc, "Artifacts"; `CONTEXT.md`, "Artifact"). Documents are the opposite: a Document link keeps no copy in the archive and is fetched on demand into the cache (`CONTEXT.md`, "Document link").
-- **Agents may show only held artifacts.** The MCP server refuses Card text that names an absent artifact, and the error tells the agent which tool to call (`artifact::require_present`).
+- **Card artifact images require a valid digest and a stored file.** `artifact::require_present` supplies the refusal and tells MCP callers how to fetch an absent image.
 
 ### Pitfalls
 
 - **The 401 path is not authenticated.** `send` turns any HTTP 401 into `NotPaired` before checking the signature, so any program answering on the archive's port with 401 makes ZET run `scholar-archive bridge pair` once. No data is trusted from it, but it does cost a pairing run.
-- **A truncated answer looks like a forgery.** `MAX_ANSWER_BYTES` (600 MiB) truncates silently with `take`; the body hash then fails and the error says `not signed by the paired Scholar Archive`, not "too large".
+- **Oversized responses fail before publication.** `Answer::read` and `download_file` report the 600 MiB limit explicitly.
 - **The GUI's `/api/scholar/*` calls block the GUI.** They run on the single `zt-gui` request thread (`src/gui.rs`), so a stopped archive (start plus up to 30 s wait) or a slow answer (600 s timeout) holds up every other GUI request. Only `/scholar/file/` and `/scholar/figure/` run on a thread of their own (`src/gui/document.rs`).
-- **The document cache can serve a stale copy.** `Bridge::document` trusts a cached file whose size equals `work_files.size_bytes`; a changed document of the same size is not refetched.
-- **Two names for one cached document.** `Bridge::file` names the cache file from the `X-Zet-Bridge-File-Name` header, while `Bridge::document` looks it up by the last segment of `relative_path`. If they differ, `document` misses its cache and refetches every time.
-- **`artifact::references` scans text, not Markdown.** Any `artifact:` followed by 64 lowercase hex characters counts, also inside a code block, in prose, or as the first 64 characters of a longer hex string. Such text makes `require_present` refuse an MCP write.
+- **The document cache filename is a digest.** Use `FileCopy::name` or `Document::name` for display. Files under `scholar-cache/` can have no extension.
+- **Artifact image recognition follows authored Markdown.** `src/artifact.rs` parses image destinations before the generated Reverse marker. Literal examples in code and prose, ordinary Markdown links, and generated text are outside that scan. The full image destination suffix must match the digest grammar.
 - **`artifact::path` does not verify.** It only checks that a file exists; `require_present`, `missing`, `/api/artifact` (`held`), and `zt dp` accept a damaged file. Only `artifact::read` (and so the `/artifact/` route) checks the hash.
 - **The source record keeps only the last source.** `store` rewrites `<digest>.json` on every store, so the record names the most recent Work and path that gave these bytes, not the first. The `.json` write is not atomic, unlike the image write.
 - **Nothing collects garbage.** Artifacts and cached documents and exports stay forever (see "Garbage handling").
@@ -476,6 +479,8 @@ Gaps: no test of the re-pair path after a 401, of the server-start path and `wai
 - **Run the tests with `ZT_GUI_PORT=0`.** The figure test runs `zt up`; without it a test daemon could take the live GUI port 4717 (`tests/scholar_bridge.rs` sets it).
 
 ## Change history
+
+- `2026-12-08` — `src/scholar.rs` bounds readiness probes, verifies streamed documents before publication, and reports partial figure batches. `src/artifact.rs` validates authored Markdown image destinations.
 
 - `2026-11-05` — zt 0.59.0, figure explanations (`docs/figure-explanation-design.md`): the bridge's one write `explanations`, `Bridge::save_explanations`, `Bridge::explanation`, `current_explanation`, `zt scholar explain-save`; `keep_figures` answers `stored` and `explanation`; read tool `get_artifact_explanation`.
 - `2026-10-17` — Preserve a shared archive service started from a contained MCP client without inherited capture handles. The isolated lifecycle test uses a spaced/apostrophe batch path, confirms service survival and verifies that an unsigned fixture response still fails.

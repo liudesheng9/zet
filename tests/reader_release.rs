@@ -320,10 +320,11 @@ fn each_switch_gates_only_its_own_route_and_the_reader_stays_usable() {
     // Reply off: only Reply's route refuses; Ask still reaches its own checks.
     home.set_switch("gui_ask", "on").success();
     home.set_switch("gui_reply", "off").success();
+    let card = gui.card(&first);
     let (status, body) = gui.post_with(
         "/api/reply",
         &gui.token,
-        &json!({ "at": first, "base": "a1", "text": "印证 [[x]] 的话。" }),
+        &json!({ "at": first, "card_id": card["card_id"], "base": "a1", "text": "印证 [[x]] 的话。" }),
     );
     assert_eq!(status, 409, "reply answered {status}: {body}");
     assert_eq!(body["disabled"], json!("gui_reply"));
@@ -344,18 +345,17 @@ fn each_switch_gates_only_its_own_route_and_the_reader_stays_usable() {
     assert_eq!(gui.get(&format!("/api/tree?id={tree}"))["cards"].as_array().map(Vec::len), Some(3));
     assert!(gui.get("/api/graph")["nodes"].as_array().is_some_and(|nodes| nodes.len() >= 3));
     assert!(gui.get("/api/broken")["broken"].is_array());
-    let saved = gui.post(
-        "/api/spreads",
-        &json!({
-            "current": "s1",
-            "spreads": [{
-                "id": "s1",
-                "name": "开关 Spread",
-                "question": "开关关掉之后这张桌子还在吗？",
-                "cards": [{ "at": first, "x": 10, "y": 20 }],
-            }],
-        }),
-    );
+    let base = gui.get("/api/spreads");
+    let doc = json!({
+        "current": "s1",
+        "spreads": [{
+            "id": "s1",
+            "name": "开关 Spread",
+            "question": "开关关掉之后这张桌子还在吗？",
+            "cards": [{ "at": first, "x": 10, "y": 20 }],
+        }],
+    });
+    let saved = gui.post("/api/spreads", &json!({ "base": base, "doc": doc }));
     assert_eq!(saved["spreads"][0]["name"], json!("开关 Spread"));
     let kept = gui.get("/api/spreads");
     assert_eq!(kept["current"], json!("s1"));
@@ -366,7 +366,7 @@ fn each_switch_gates_only_its_own_route_and_the_reader_stays_usable() {
     for (path, key, body) in [
         ("/api/search?q=x", "gui_search", Value::Null),
         ("/api/ask", "gui_ask", json!({ "question": "开关测试" })),
-        ("/api/reply", "gui_reply", json!({ "at": first, "base": "a1", "text": "x" })),
+        ("/api/reply", "gui_reply", json!({ "at": first, "card_id": card["card_id"], "base": "a1", "text": "x" })),
     ] {
         let (status, answer) = if body.is_null() {
             gui.get_with(path, &gui.token)

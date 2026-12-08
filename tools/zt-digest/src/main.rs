@@ -271,13 +271,15 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
             Ok(2)
         }
     };
-    // A pure-read step whose read set saw the archive revision change reads it again (util::CHANGING_VIEW_WAITS).
-    let result = util::retry_changing_view(
-        util::rereads_on_changing_view(tool, rest),
-        &util::CHANGING_VIEW_WAITS,
-        |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)),
-        dispatch,
-    );
+    // Share the retry waits between dispatch and its read helpers, including reads inside write steps.
+    let result = util::RetryBudget::with(&util::CHANGING_VIEW_WAITS, || {
+        util::retry_changing_view(
+            util::rereads_on_changing_view(tool, rest),
+            &util::CHANGING_VIEW_WAITS,
+            |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)),
+            dispatch,
+        )
+    });
     match result {
         Ok(code) => code,
         Err(error) => {

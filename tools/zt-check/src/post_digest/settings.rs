@@ -3,6 +3,7 @@
 //!
 //! Mirrors `skills/zt-model-settings/scripts/check-settings.mjs`.
 
+use crate::formal::split_table_cells;
 use crate::mcp::Zt;
 use crate::post_digest::charts::find_assumption_citations;
 use anyhow::{Context, Result, bail};
@@ -189,40 +190,6 @@ fn strip_list_prefix(line: &str) -> (&str, bool) {
     (trimmed, false)
 }
 
-fn split_table_cells(line: &str) -> Vec<String> {
-    let t = line.trim();
-    let t = t.strip_prefix('|').unwrap_or(t);
-    let inner = t.strip_suffix('|').unwrap_or(t);
-    let bytes = inner.as_bytes();
-    let mut cells = Vec::new();
-    let mut start = 0usize;
-    let mut in_link = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !in_link && bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
-            i += 2;
-            continue;
-        }
-        if !in_link && bytes[i] == b'[' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            in_link = true;
-            i += 2;
-            continue;
-        }
-        if in_link && bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b']' {
-            in_link = false;
-            i += 2;
-            continue;
-        }
-        if !in_link && bytes[i] == b'|' {
-            cells.push(inner[start..i].trim().to_string());
-            start = i + 1;
-        }
-        i += 1;
-    }
-    cells.push(inner[start..].trim().to_string());
-    cells
-}
-
 fn split_top(tex: &str) -> Vec<String> {
     let mut out = vec![String::new()];
     let mut depth: i32 = 0;
@@ -308,7 +275,7 @@ pub fn notation_rows(body: &str) -> Vec<NotationRow> {
             continue;
         }
         let mut symbols = Vec::new();
-        for cap in INLINE_DOLLAR_RE.captures_iter(&cells[0]) {
+        for cap in INLINE_DOLLAR_RE.captures_iter(cells[0]) {
             let tex = cap.get(1).map_or("", |m| m.as_str());
             for part in split_top(tex) {
                 let sym = compact_tex_symbol(&part);
@@ -318,7 +285,7 @@ pub fn notation_rows(body: &str) -> Vec<NotationRow> {
             }
         }
         let has_third_col = cells.len() >= 3;
-        let first_cell = if has_third_col { cells[2].as_str() } else { "" };
+        let first_cell = cells.get(2).copied().unwrap_or_default();
         let link = LINK_PLAIN_RE
             .captures(first_cell)
             .and_then(|c| c.get(1).map(|m| m.as_str().trim().to_string()));

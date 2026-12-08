@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::Path;
 
@@ -315,8 +315,8 @@ pub fn writes_cards(tool: &str, argv: &[String]) -> bool {
         // `skeleton -Step apply` without -Apply is the read-only draft precheck.
         return false;
     }
-    if tool.eq_ignore_ascii_case("model") && matches!(step.as_str(), "close" | "report") {
-        // `model -Step close` runs `refresh_shared()` and `-Step report` runs `complete_structures()`.
+    if tool.eq_ignore_ascii_case("model") && matches!(step.as_str(), "fill" | "close" | "report") {
+        // `fill` writes model parts, `close` runs `refresh_shared()`, and `report` runs `complete_structures()`.
         return true;
     }
     apply
@@ -487,7 +487,33 @@ pub fn is_changing_view(error: &anyhow::Error) -> bool {
         || text.contains("the archive changed while")
 }
 
-/// Runs `step` and reruns it after each wait of `waits` while it fails with a changing view.
+thread_local! {
+    static RETRY_WAITS: Cell<Option<&'static [u64]>> = const { Cell::new(None) };
+}
+
+/// Shares one changing-view wait schedule across all reads in a dispatch on this thread.
+pub(crate) struct RetryBudget(());
+
+impl RetryBudget {
+    pub(crate) fn with<T>(waits: &'static [u64], run: impl FnOnce() -> T) -> T {
+        let _guard = RETRY_WAITS.with(|remaining| {
+            if remaining.get().is_some() {
+                return None;
+            }
+            remaining.set(Some(waits));
+            Some(Self(()))
+        });
+        run()
+    }
+}
+
+impl Drop for RetryBudget {
+    fn drop(&mut self) {
+        RETRY_WAITS.with(|remaining| remaining.set(None));
+    }
+}
+
+/// Runs `step` again after a changing view, using the active budget or the local `waits`.
 /// A step that writes Cards is never rerun: only a read-only step's whole read set is repeated.
 pub fn retry_changing_view<T>(
     read_only: bool,
@@ -495,16 +521,21 @@ pub fn retry_changing_view<T>(
     mut sleep: impl FnMut(u64),
     mut step: impl FnMut() -> Result<T>,
 ) -> Result<T> {
-    let mut tries = waits.iter();
+    let mut tries = waits.iter().copied();
     loop {
         match step() {
-            Err(error) if read_only && is_changing_view(&error) => match tries.next() {
-                Some(&wait) => {
-                    emit_err(&format!("changing view; reading again in {wait} s: {error:#}"));
-                    sleep(wait);
-                }
-                None => return Err(error),
-            },
+            Err(error) if read_only && is_changing_view(&error) => {
+                let wait = RETRY_WAITS.with(|remaining| match remaining.get() {
+                    Some(waits) => waits.split_first().map(|(&wait, rest)| {
+                        remaining.set(Some(rest));
+                        wait
+                    }),
+                    None => tries.next(),
+                });
+                let Some(wait) = wait else { return Err(error) };
+                emit_err(&format!("changing view; reading again in {wait} s: {error:#}"));
+                sleep(wait);
+            }
             other => return other,
         }
     }
@@ -581,7 +612,7 @@ mod tests {
         assert!(!writes_cards("skeleton", &argv(&["-Step", "apply", "-Work", "D:\\w"])));
         assert!(writes_cards("skeleton", &argv(&["-Step", "apply", "-Work", "D:\\w", "-Apply"])));
         // Every write step of the model and math compilers.
-        for step in ["apply", "explain-apply", "notation-apply", "boundary-apply", "proof-apply", "theory-apply", "resume", "split", "close", "report"] {
+        for step in ["apply", "explain-apply", "notation-apply", "boundary-apply", "proof-apply", "theory-apply", "resume", "split", "fill", "close", "report"] {
             assert!(writes_cards("model", &argv(&["-Step", step])), "{step}");
         }
         assert!(writes_cards("model", &argv(&["-Step:close"])));
@@ -658,6 +689,53 @@ mod tests {
         });
         assert!(is_changing_view(&got.unwrap_err()));
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn nested_retries_stop_when_the_shared_budget_runs_out() {
+        let mut inner_waits = Vec::new();
+        let mut outer_waits = Vec::new();
+        let mut dispatches = 0;
+        let mut reads = 0;
+        let got: Result<()> = RetryBudget::with(&[1, 2, 3], || {
+            retry_changing_view(true, &[10, 20, 30], |s| outer_waits.push(s), || {
+                dispatches += 1;
+                retry_changing_view(true, &[10, 20, 30], |s| inner_waits.push(s), || {
+                    reads += 1;
+                    anyhow::bail!("changing view")
+                })
+            })
+        });
+        assert!(is_changing_view(&got.unwrap_err()));
+        assert_eq!(inner_waits, [1, 2, 3]);
+        assert!(outer_waits.is_empty());
+        assert_eq!((dispatches, reads), (1, 4));
+    }
+
+    #[test]
+    fn retries_at_both_levels_spend_the_same_budget() {
+        let mut inner_waits = Vec::new();
+        let mut outer_waits = Vec::new();
+        let got: Result<()> = RetryBudget::with(&[1, 2], || {
+            retry_changing_view(true, &[], |s| outer_waits.push(s), || {
+                let mut first = true;
+                retry_changing_view(true, &[], |s| inner_waits.push(s), || {
+                    if std::mem::take(&mut first) {
+                        anyhow::bail!("changing view while reading")
+                    }
+                    Ok(())
+                })?;
+                anyhow::bail!("changing view across reads")
+            })
+        });
+        assert_eq!(got.unwrap_err().to_string(), "changing view while reading");
+        assert_eq!(inner_waits, [1]);
+        assert_eq!(outer_waits, [2]);
+        let mut local_waits = Vec::new();
+        let _: Result<()> = retry_changing_view(true, &[3], |s| local_waits.push(s), || {
+            anyhow::bail!("changing view")
+        });
+        assert_eq!(local_waits, [3]);
     }
 
     #[test]

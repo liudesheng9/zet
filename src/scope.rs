@@ -16,12 +16,18 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use zt_check::scope::{literature_violation, similarity, title_key};
 
+use crate::CardType;
+use crate::coord::{self, TreeRole};
+
+pub(crate) type CardId = String;
+
 thread_local! {
     /// The tool a Literature-scoped connection is running on this thread, while it runs.
     static LITERATURE_TOOL: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// While alive, the Link rewrites of the running tool are checked against the Literature scope.
+#[must_use = "hold the guard while the writer checks and applies its rewrites"]
 pub(crate) struct RewriteGuard(Option<String>);
 
 impl Drop for RewriteGuard {
@@ -31,62 +37,93 @@ impl Drop for RewriteGuard {
     }
 }
 
-/// A move, rename, insert or delete under the Literature scope rewrites no Connection-tree Card's
-/// body. Every writer that re-keys Cards checks its real mapping here, inside its own plan, so a
-/// sibling renumbered by a compaction counts and an unchanged key does not. Links by permanent
-/// handle are never rewritten and never refused.
-pub(crate) fn ensure_no_connection_rewrite(conn: &Connection, mapping: &BTreeMap<String, String>) -> Result<()> {
+/// Check a rename mapping against the active Literature scope. A source that itself moves still
+/// survives and can have its body rewritten.
+pub(crate) fn ensure_no_connection_rewrite(
+    conn: &Connection,
+    mapping: &BTreeMap<String, String>,
+) -> Result<()> {
+    ensure_rewrites_allowed(conn, mapping, &BTreeSet::new())
+}
+
+/// Check surviving rewrite sources against the active Literature scope inside the writer.
+pub(crate) fn ensure_rewrites_allowed(
+    conn: &Connection,
+    mapping: &BTreeMap<String, String>,
+    deleted: &BTreeSet<String>,
+) -> Result<()> {
     let Some(tool) = LITERATURE_TOOL.with(|tool| tool.borrow().clone()) else {
         return Ok(());
     };
-    if mapping.iter().all(|(old, new)| old == new) {
-        return Ok(());
-    }
-    let sources: Vec<String> = if crate::link_index::ready(conn) {
-        crate::link_index::rewrite_sources(conn, mapping.keys())?.into_iter().filter(|s| s.starts_with('~')).collect()
-    } else {
-        let mut found = Vec::new();
-        let mut stmt = conn.prepare("SELECT location, text FROM cards WHERE location GLOB '~*'")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (location, text) = row?;
-            let parsed = crate::parse_card_text(&text)?;
-            if crate::link::LinkBody::parse(&parsed.body)?.rewrite_targets(mapping).count > 0
-                || crate::link::rewrite_chart_targets(&parsed.body, mapping).count > 0
-            {
-                found.push(location);
-            }
-        }
-        found
-    };
-    if let Some(source) = sources.into_iter().find(|s| !mapping.contains_key(s)) {
-        let at = mapping.keys().next().cloned().unwrap_or_default();
-        return Err(anyhow::Error::new(Refusal {
-            tool,
-            at,
-            scope: Kind::Literature.id(),
-            reason: "connection_tree",
-            message: format!("this connection writes only Literature trees: the change would rewrite Links in the Connection-tree Card `{source}`"),
-            item: None,
-        }));
+    let sources = rewrite_sources(conn, mapping)?;
+    for source in sources.difference(deleted) {
+        ensure_literature_rewrite_source(conn, &tool, source)?;
     }
     Ok(())
 }
 
+/// Ordinary Links, Term uses and chart targets that a mapping changes, across all trees.
+pub(crate) fn rewrite_sources(
+    conn: &Connection,
+    mapping: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>> {
+    let changed = |target: &str| mapping.get(target).is_some_and(|new| new.as_str() != target);
+    let targets: Vec<_> = mapping.keys().filter(|target| changed(target.as_str())).collect();
+    if targets.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    if crate::link_index::ready(conn) {
+        return crate::link_index::rewrite_sources(conn, targets);
+    }
+    let mut sources = BTreeSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT coalesce(location, citation_key), text FROM cards
+         WHERE instr(text, '[[') > 0 OR instr(text, 'data-zt') > 0",
+    )?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (address, text) = row?;
+        let parsed = crate::parse_card_text(&text)?;
+        if crate::link::LinkBody::parse(&parsed.body)?
+            .occurrences()
+            .iter()
+            .any(|occurrence| changed(occurrence.target))
+            || crate::link::chart_targets(&parsed.body).iter().any(|target| changed(target))
+        {
+            sources.insert(address);
+        }
+    }
+    Ok(sources)
+}
+
+fn ensure_literature_rewrite_source(conn: &Connection, tool: &str, source: &str) -> Result<()> {
+    let (reason, description) = match TreeRole::of_address(source) {
+        TreeRole::Topic => ("topic_tree", "Topic-tree Card"),
+        TreeRole::Connection => ("connection_tree", "Connection-tree Card"),
+        TreeRole::Literature if stored_hub(conn, source)? => ("hub", "Hub Card"),
+        TreeRole::Literature => return Ok(()),
+    };
+    Err(anyhow::Error::new(Refusal {
+        tool: tool.to_string(),
+        at: source.to_string(),
+        scope: Kind::Literature.id(),
+        reason,
+        message: format!("this connection writes only Literature trees: the change would rewrite Links in the {description} `{source}`"),
+        item: None,
+    }))
+}
+
 /// A Literature-scoped delete cannot remove owned occurrences inside a Topic or Connection tree.
 pub(crate) fn ensure_literature_host_allowed(
-    role: crate::coord::TreeRole,
+    role: TreeRole,
     public_key: &str,
 ) -> Result<()> {
     let Some(tool) = LITERATURE_TOOL.with(|tool| tool.borrow().clone()) else {
         return Ok(());
     };
-    if role == crate::coord::TreeRole::Literature {
-        return Ok(());
-    }
-    let reason = if role == crate::coord::TreeRole::Connection {
-        "connection_tree"
-    } else {
-        "topic_tree"
+    let reason = match role {
+        TreeRole::Literature => return Ok(()),
+        TreeRole::Connection => "connection_tree",
+        TreeRole::Topic => "topic_tree",
     };
     Err(anyhow::Error::new(Refusal {
         tool,
@@ -146,15 +183,26 @@ impl Kind {
 pub(crate) struct WriteScope {
     kind: Kind,
     /// `None`: no allow list. `Some`: only these Cards, and the Cards this connection made.
-    allow: Option<BTreeSet<String>>,
+    allow: Option<BTreeSet<CardId>>,
     /// Earlier Cards that may take one new Side successor, never an edit (S06, #103).
-    beneath: BTreeSet<String>,
-    made: BTreeSet<String>,
+    beneath: BTreeSet<CardId>,
+    made: BTreeSet<CardId>,
+    archive_id: Option<String>,
+    declared_allow: Option<BTreeSet<String>>,
+    declared_beneath: Option<BTreeSet<String>>,
 }
 
 impl Default for WriteScope {
     fn default() -> Self {
-        Self { kind: Kind::Open, allow: None, beneath: BTreeSet::new(), made: BTreeSet::new() }
+        Self {
+            kind: Kind::Open,
+            allow: None,
+            beneath: BTreeSet::new(),
+            made: BTreeSet::new(),
+            archive_id: None,
+            declared_allow: None,
+            declared_beneath: None,
+        }
     }
 }
 
@@ -178,8 +226,11 @@ impl WriteScope {
                         other => bail!("unknown Write scope `{other}`; expected literature or open"),
                     }
                 }
-                "--allow" => scope.allow = Some(read_list(value()?)?),
-                "--beneath" => scope.beneath = read_list(value()?)?,
+                "--allow" => {
+                    scope.declared_allow = Some(read_list(value()?)?);
+                    scope.allow = Some(BTreeSet::new());
+                }
+                "--beneath" => scope.declared_beneath = Some(read_list(value()?)?),
                 other => bail!(
                     "unknown `zt mcp` argument `{other}`; expected --scope literature|open, --allow <file>, --beneath <file>"
                 ),
@@ -188,18 +239,53 @@ impl WriteScope {
         Ok(scope)
     }
 
-    /// Why this write is outside the scope, or Ok. `made_here` holds the Cards the current request
-    /// made before this item (an `apply_batch`), which count as this connection's own.
+    pub(crate) fn has_declarations(&self) -> bool {
+        self.declared_allow.is_some() || self.declared_beneath.is_some()
+    }
+
+    /// Bind the declared names once, using one archive read view at connection startup.
+    pub(crate) fn bind(&mut self, conn: &Connection) -> Result<()> {
+        let archive_id = crate::tree_lock::archive_identity(conn)?;
+        if let Some(bound) = &self.archive_id {
+            if bound != &archive_id {
+                bail!("the Write scope is bound to a different archive");
+            }
+            return Ok(());
+        }
+        if archive_id == "unidentified" {
+            bail!("cannot bind the Write scope without an archive identity");
+        }
+        let allow = self.declared_allow.as_ref()
+            .map(|names| resolve_list(conn, names))
+            .transpose()?;
+        let beneath = self.declared_beneath.as_ref()
+            .map(|names| resolve_list(conn, names))
+            .transpose()?;
+        self.allow = allow;
+        self.beneath = beneath.unwrap_or_default();
+        self.archive_id = Some(archive_id);
+        self.declared_allow = None;
+        self.declared_beneath = None;
+        Ok(())
+    }
+
+    /// Check a write against this scope inside its transaction. `made_here` contains the Card IDs
+    /// created by earlier items in this batch.
     pub(crate) fn check(
         &self,
         conn: &Connection,
         tool: &str,
         args: &Value,
-        made_here: &BTreeSet<String>,
+        made_here: &BTreeSet<CardId>,
     ) -> Result<()> {
-        if crate::connection::is_write_tool(tool)
-            && (tool != "delete_card" || args.get("card_id").is_some_and(|id| !id.is_null()))
-        {
+        if let Some(bound) = &self.archive_id {
+            if bound != &crate::tree_lock::archive_identity(conn)? {
+                bail!("the Write scope is bound to a different archive");
+            }
+        } else if self.has_declarations() {
+            bail!("bind the Write scope to the archive before checking a write");
+        }
+        if crate::connection::is_write_tool(tool) {
             let at = ["at", "coord_id", "placement_id", "card_id", "host", "tree", "connection_id", "source_tree", "anchor_at"]
                 .iter()
                 .find_map(|field| args.get(*field).and_then(Value::as_str))
@@ -221,13 +307,17 @@ impl WriteScope {
                 ));
             }
         }
-        let mut normalized = None;
         if self.kind == Kind::Literature {
             let mut targets = args.clone();
             for field in ["at", "before", "into", "from", "through", "after", "side_of", "parent",
                 "to", "coord_id", "placement_id", "target_coord_id", "to_coord_id"] {
-                let Some(named) = args.get(field).and_then(Value::as_str) else { continue };
+                let Some(named) = args.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
                 targets[field] = json!(self.literature_target(conn, tool, named)?);
+            }
+            if tool == "delete_card" && let Some(id) = args.get("card_id").and_then(Value::as_str) {
+                let address = coord::address_of_card_id(conn, id)?
+                    .with_context(|| format!("Card identity `{id}` is retired or does not exist"))?;
+                targets["at"] = json!(self.literature_target(conn, tool, &address)?);
             }
             for field in ["side", "sources", "direct"] {
                 let Some(items) = targets.get_mut(field).and_then(Value::as_array_mut) else { continue };
@@ -247,21 +337,20 @@ impl WriteScope {
                 }
             }
             self.check_literature(conn, tool, &targets)?;
-            normalized = Some(targets);
         }
         if let Some(allowed) = &self.allow {
-            self.check_allowed(tool, normalized.as_ref().unwrap_or(args), allowed, made_here)?;
+            self.check_allowed(conn, tool, args, allowed, made_here)?;
         }
         Ok(())
     }
 
     fn literature_target(&self, conn: &Connection, tool: &str, named: &str) -> Result<String> {
         let (address, _) = crate::read::read_address(conn, named)?;
-        if crate::coord::is_handle(named) || address.starts_with('~') {
+        if coord::is_handle(named) || TreeRole::of_address(&address) == TreeRole::Connection {
             return Err(self.refuse(tool, named, "connection_tree",
                 format!("this connection writes only Literature trees: `{named}` is a Connection-tree Card")));
         }
-        if address != named && crate::coord::TreeRole::of_address(&address) == crate::coord::TreeRole::Topic {
+        if address != named && TreeRole::of_address(&address) == TreeRole::Topic {
             return Err(self.refuse(tool, named, "topic_tree", format!(
                 "this connection writes only Literature trees: `{named}` is the Topic-tree Card `{address}`",
             )));
@@ -269,15 +358,16 @@ impl WriteScope {
         Ok(address)
     }
 
-    /// Check the Link rewrites of `tool` against this scope until the guard drops.
+    /// Check `tool`'s rewrites and identity-delete hosts until the guard drops. Create it inside
+    /// the writer's transaction and keep it alive through the operation, or through one batch item.
     pub(crate) fn rewrite_guard(&self, tool: &str) -> RewriteGuard {
         let now = (self.kind == Kind::Literature).then(|| tool.to_string());
         RewriteGuard(LITERATURE_TOOL.with(|current| current.replace(now)))
     }
 
-    /// Records the Cards a committed request made, so later requests of this connection may grow them.
-    pub(crate) fn record<I: IntoIterator<Item = String>>(&mut self, addresses: I) {
-        self.made.extend(addresses);
+    /// Record the Card IDs a committed request made, so later requests may grow them.
+    pub(crate) fn record(&mut self, card_ids: impl IntoIterator<Item = CardId>) {
+        self.made.extend(card_ids);
     }
 
     fn refuse(&self, tool: &str, at: &str, reason: &'static str, message: String) -> anyhow::Error {
@@ -295,13 +385,11 @@ impl WriteScope {
         if let Some(violation) = literature_violation(tool, args) {
             return Err(self.refuse(tool, &violation.at, violation.reason, violation.message));
         }
-        // The span, outline, reorder and relink tools name Cards in fields the shared rule does not
-        // read (S4 #232, S5 #233): each of them, and each source a relink would rewrite, stays in a
-        // Literature tree.
+        // The span, outline, reorder and relink tools have address fields beyond the shared rule.
         if matches!(tool, "move_span" | "delete_span" | "indent" | "outdent" | "reorder" | "relink") {
             let mut named = Vec::new();
             for field in ["from", "through", "after", "side_of", "before", "into", "parent", "to", "at"] {
-                if let Some(at) = args.get(field).and_then(Value::as_str) {
+                if let Some(at) = args.get(field).and_then(Value::as_str).filter(|at| !at.is_empty()) {
                     named.push(at.to_string());
                 }
             }
@@ -316,13 +404,6 @@ impl WriteScope {
                     }
                 }
             }
-            if tool == "relink"
-                && args.get("sources").is_none()
-                && let Some(from) = args.get("from").and_then(Value::as_str)
-                && crate::link_index::ready(conn)
-            {
-                named.extend(crate::link_index::sources_linking(conn, [&from.to_string()])?);
-            }
             if let Some(topic) = named
                 .iter()
                 .find(|at| !crate::is_literature_tree_id(crate::tree_id(at)))
@@ -335,8 +416,23 @@ impl WriteScope {
                 ));
             }
         }
+        if tool == "relink" {
+            if let Some(sources) = args.get("sources").and_then(Value::as_array) {
+                for source in sources.iter().filter_map(Value::as_str) {
+                    ensure_literature_rewrite_source(conn, tool, source)?;
+                }
+            } else if args.get("sources").is_none_or(Value::is_null)
+                && let Some(from) = args.get("from").and_then(Value::as_str)
+                && let Some(to) = args.get("to").and_then(Value::as_str)
+            {
+                let mapping = BTreeMap::from([(from.to_string(), to.to_string())]);
+                for source in rewrite_sources(conn, &mapping)? {
+                    ensure_literature_rewrite_source(conn, tool, &source)?;
+                }
+            }
+        }
         let at = args.get("at").and_then(Value::as_str).unwrap_or_default();
-        if self.names_hub(conn, tool, at)? {
+        if matches!(tool, "edit_card" | "move_card" | "delete_card") && !at.is_empty() && stored_hub(conn, at)? {
             return Err(self.refuse(
                 tool,
                 at,
@@ -347,29 +443,19 @@ impl WriteScope {
         }
         Ok(())
     }
-    /// Whether the Card a change names (not a new Card's parent) is a Hub Card.
-    fn names_hub(&self, conn: &Connection, tool: &str, at: &str) -> Result<bool> {
-        if !matches!(tool, "edit_card" | "move_card" | "delete_card") || at.is_empty() {
-            return Ok(false);
-        }
-        let card_type: Option<String> = conn
-            .query_row(
-                "SELECT card_type FROM cards WHERE location = ?1 OR citation_key = ?1",
-                [at],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(card_type.as_deref() == Some("hub"))
-    }
 
     fn check_allowed(
         &self,
+        conn: &Connection,
         tool: &str,
         args: &Value,
-        allowed: &BTreeSet<String>,
-        made_here: &BTreeSet<String>,
+        allowed: &BTreeSet<CardId>,
+        made_here: &BTreeSet<CardId>,
     ) -> Result<()> {
-        let at = args.get("at").and_then(Value::as_str).unwrap_or_default();
+        let target = args.get("at").and_then(Value::as_str);
+        let at = target
+            .or_else(|| args.get("card_id").and_then(Value::as_str))
+            .unwrap_or_default();
         if STRUCTURAL.contains(&tool) {
             return Err(self.refuse(
                 tool,
@@ -390,22 +476,24 @@ impl WriteScope {
         if !matches!(tool, "create_successor" | "edit_card") {
             return Ok(());
         }
-        let own = allowed.contains(at) || self.made.contains(at) || made_here.contains(at);
-        if own {
-            return Ok(());
-        }
-        if self.beneath.contains(at) {
-            if tool == "create_successor" && args["kind"].as_str() == Some("side") {
+        // These two writers consume `at`. Other destination fields belong to structural tools.
+        if let Some(target) = target && let Some(id) = resolve_card_id(conn, target)? {
+            if allowed.contains(&id) || self.made.contains(&id) || made_here.contains(&id) {
                 return Ok(());
             }
-            return Err(self.refuse(
-                tool,
-                at,
-                "beside_only",
-                format!(
-                    "file a new Card beside `{at}` only as a Side successor; the earlier Card and its Direct chain are not this connection's"
-                ),
-            ));
+            if self.beneath.contains(&id) {
+                if tool == "create_successor" && args["kind"].as_str() == Some("side") {
+                    return Ok(());
+                }
+                return Err(self.refuse(
+                    tool,
+                    at,
+                    "beside_only",
+                    format!(
+                        "file a new Card beside `{at}` only as a Side successor; the earlier Card and its Direct chain are not this connection's"
+                    ),
+                ));
+            }
         }
         Err(self.refuse(
             tool,
@@ -416,7 +504,35 @@ impl WriteScope {
     }
 }
 
-/// One address per line; blank lines are ignored.
+fn stored_hub(conn: &Connection, address: &str) -> Result<bool> {
+    let card_type: Option<String> = conn
+        .prepare_cached("SELECT card_type FROM cards WHERE location = ?1 OR citation_key = ?1")?
+        .query_row([address], |row| row.get(0))
+        .optional()?;
+    Ok(card_type.as_deref().and_then(|value| CardType::parse(value).ok()) == Some(CardType::Hub))
+}
+
+/// Resolve a filing address, Citation key, permanent handle, or live Card ID.
+fn resolve_card_id(conn: &Connection, name: &str) -> Result<Option<CardId>> {
+    if let Some(address) = coord::canonical(conn, name)? {
+        let id = conn.prepare_cached(
+            "SELECT i.card_id FROM cards c JOIN card_identity i ON i.card_row = c.row_id
+             WHERE (c.location = ?1 OR c.citation_key = ?1) AND i.status = 'live'",
+        )?.query_row([address], |row| row.get(0)).optional()?;
+        return Ok(id);
+    }
+    Ok(coord::address_of_card_id(conn, name)?.map(|_| name.to_string()))
+}
+
+fn resolve_list(conn: &Connection, names: &BTreeSet<String>) -> Result<BTreeSet<CardId>> {
+    let mut resolved = BTreeSet::new();
+    for name in names {
+        resolved.extend(resolve_card_id(conn, name)?);
+    }
+    Ok(resolved)
+}
+
+/// One declared Card name per line. Ignore blank lines.
 fn read_list(path: &str) -> Result<BTreeSet<String>> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read the Write scope list `{path}`"))?;
@@ -571,4 +687,70 @@ pub(crate) fn set_topic_similarity(conn: &Connection, value: &str) -> Result<Str
         [SIMILARITY_KEY, &number.to_string()],
     )?;
     Ok(format!("{SIMILARITY_KEY}={number}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_grants_follow_live_ids_and_missing_names_stay_unlisted() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO metadata VALUES ('archive_id', 'archive');
+             CREATE TABLE cards(row_id INTEGER PRIMARY KEY, location TEXT, citation_key TEXT);
+             CREATE TABLE card_identity(card_id TEXT PRIMARY KEY, card_row INTEGER, status TEXT);
+             INSERT INTO cards VALUES (1, '0/1', NULL), (2, '0/2', NULL);
+             INSERT INTO card_identity VALUES ('first', 1, 'live'), ('second', 2, 'live');",
+        )?;
+        let mut scope = WriteScope {
+            allow: Some(BTreeSet::new()),
+            declared_allow: Some(BTreeSet::from(["0/3".to_string()])),
+            declared_beneath: Some(BTreeSet::from(["0/1".to_string()])),
+            ..WriteScope::default()
+        };
+        scope.bind(&conn)?;
+        assert_eq!(scope.allow, Some(BTreeSet::new()));
+        conn.execute_batch(
+            "UPDATE cards SET location = '0/3' WHERE row_id = 1;
+             UPDATE cards SET location = '0/1' WHERE row_id = 2;",
+        )?;
+        scope.bind(&conn)?;
+        let none = BTreeSet::new();
+        let beside = json!({"at": "0/3", "kind": "side"});
+        scope.check(&conn, "create_successor", &beside, &none)?;
+        let refusal = scope.check(&conn, "edit_card", &beside, &none)
+            .expect_err("an address missing at bind time grants nothing after a move");
+        assert_eq!(refusal.downcast_ref::<Refusal>().unwrap().reason, "beside_only");
+        let args = json!({"at": "0/1", "kind": "side"});
+        let refusal = scope.check(&conn, "create_successor", &args, &none)
+            .expect_err("a new occupant does not inherit the beneath grant");
+        assert_eq!(refusal.downcast_ref::<Refusal>().unwrap().reason, "not_listed");
+        scope.check(&conn, "edit_card", &args, &BTreeSet::from(["second".to_string()]))?;
+        scope.record(["second".to_string()]);
+        scope.check(&conn, "edit_card", &args, &none)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_scope_checks_chart_sources_and_skips_deleted_sources() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE cards(location TEXT, citation_key TEXT, text TEXT)")?;
+        conn.execute(
+            "INSERT INTO cards VALUES (?1, NULL, ?2)",
+            ["0/1", "# Chart\n\n```chart\n<div data-zt=\"Smith2024/1\">A</div>\n```\n"],
+        )?;
+        let scope = WriteScope { kind: Kind::Literature, ..WriteScope::default() };
+        let _guard = scope.rewrite_guard("move_card");
+        let mapping = BTreeMap::from([
+            ("Smith2024/1".to_string(), "Smith2024/2".to_string()),
+            ("0/1".to_string(), "0/2".to_string()),
+        ]);
+        let refusal = ensure_no_connection_rewrite(&conn, &mapping)
+            .expect_err("a moving Topic source survives and rewrites its chart");
+        assert_eq!(refusal.downcast_ref::<Refusal>().unwrap().reason, "topic_tree");
+        ensure_rewrites_allowed(&conn, &mapping, &BTreeSet::from(["0/1".to_string()]))?;
+        Ok(())
+    }
 }

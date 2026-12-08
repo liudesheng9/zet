@@ -1,11 +1,13 @@
 //! Bounded identified writes within one archive transaction.
 
+use crate::scope::CardId;
 use anyhow::{Context, Result, bail};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub(crate) struct Conflict {
@@ -24,6 +26,15 @@ impl std::error::Error for Conflict {}
 impl Conflict {
     pub(crate) fn value(&self) -> Value {
         json!({"error":self.to_string(),"code":"write_conflict","address":self.address,"observed_body":self.observed_body,"observed_fingerprint":self.observed_fingerprint,"complete":false})
+    }
+
+    fn unavailable_term_head(address: &str, reason: impl std::fmt::Display) -> Self {
+        Self {
+            address: address.to_string(),
+            reason: format!("auto_term_heads: {reason}"),
+            observed_body: String::new(),
+            observed_fingerprint: String::new(),
+        }
     }
 }
 
@@ -48,11 +59,14 @@ impl Resolved {
 /// batches.
 const MAX_TREE_CHANGES: usize = 2000;
 
-/// Where every Card of a tree-operation batch's start state is now (D1, #231). A literal address in
+/// Where every start-state Card of a batch that shifts filings is now (D1, #231). A literal address in
 /// such a batch names the Card that held it when the batch started; earlier items' renames carry it
 /// along, and a Card an earlier item deleted cannot be named again.
 struct Follow {
+    /// Filing addresses resolved from the batch's literal arguments.
     start: BTreeSet<String>,
+    aliases: BTreeMap<String, String>,
+    non_filing: BTreeMap<String, &'static str>,
     /// Start address to current address, for the start Cards that moved.
     current_of: BTreeMap<String, String>,
     /// Current address to start address, for the same Cards.
@@ -66,9 +80,55 @@ struct Follow {
 }
 
 impl Follow {
-    fn start(conn: &rusqlite::Connection) -> Result<Self> {
+    fn start(conn: &rusqlite::Connection, items: &[Value]) -> Result<Self> {
+        use crate::read::ReadTarget;
+
+        let mut start = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut aliases = BTreeMap::new();
+        let mut non_filing = BTreeMap::new();
+        for item in items {
+            let tool = item["tool"].as_str().context("missing item tool")?;
+            let op_key = item["op_key"].as_str().context("missing item op_key")?;
+            if has_receipt(conn, op_key)? {
+                continue;
+            }
+            let mut remember = |literal: &str| {
+                if seen.insert(literal.to_string()) {
+                    match crate::read::resolve(conn, literal)? {
+                        ReadTarget::LiveCard { card, .. } => {
+                            if literal != card.address {
+                                aliases.insert(literal.to_string(), card.address.clone());
+                            }
+                            start.insert(card.address);
+                        }
+                        ReadTarget::SecondaryCoord { .. } => {
+                            non_filing.insert(literal.to_string(), "Secondary");
+                        }
+                        ReadTarget::MissingCoord { .. } => {
+                            non_filing.insert(literal.to_string(), "Missing");
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(literal.to_string())
+            };
+            let arguments = &item["arguments"];
+            for field in Self::address_fields(tool) {
+                Self::map_addresses(&arguments[field], &mut remember)?;
+            }
+            if tool == "edit_card"
+                && let Some(heads) = arguments["auto_term_heads"].as_array()
+            {
+                for head in heads {
+                    Self::map_addresses(&head["at"], &mut remember)?;
+                }
+            }
+        }
         Ok(Self {
-            start: crate::addresses(conn)?,
+            start,
+            aliases,
+            non_filing,
             current_of: BTreeMap::new(),
             start_of: BTreeMap::new(),
             created: BTreeSet::new(),
@@ -80,19 +140,25 @@ impl Follow {
 
     /// The current address of the start Card `literal` names.
     fn address(&self, literal: &str) -> Result<String> {
-        if self.deleted.contains(literal) {
-            bail!("card_deleted_in_batch: `{literal}` was deleted by an earlier item of this batch");
+        let start = self.aliases.get(literal).map_or(literal, String::as_str);
+        if self.deleted.contains(start) {
+            bail!(
+                "card_deleted_in_batch: `{literal}` was deleted by an earlier item of this batch"
+            );
         }
-        if !self.start.contains(literal) {
+        if let Some(kind) = self.non_filing.get(literal) {
+            bail!("`{literal}` is a {kind} Coordinate; name a live Filing Card");
+        }
+        if !self.start.contains(start) {
             bail!(
                 "`{literal}` names no Card at the start of this batch; name a Card the batch made by its @@client_ref"
             );
         }
         Ok(self
             .current_of
-            .get(literal)
+            .get(start)
             .cloned()
-            .unwrap_or_else(|| literal.to_string()))
+            .unwrap_or_else(|| start.to_string()))
     }
 
     /// The start address of the Card now at `current`.
@@ -103,53 +169,54 @@ impl Follow {
             .unwrap_or_else(|| current.to_string())
     }
 
-    /// An item's arguments with every literal address read on the start state: the address fields,
-    /// and the Links an authored title, body or text names. A `@@client_ref` is left for the
-    /// reference resolver, which binds it to the Card's current address.
+    fn address_fields(tool: &str) -> impl Iterator<Item = &'static str> {
+        [
+            "at", "before", "after", "side_of", "into", "from", "through", "parent", "sources",
+            "side", "direct",
+        ]
+        .into_iter()
+        // move_card's to is a vacant slot and remains subject to tree_ops' batch rules.
+        .chain((tool == "relink").then_some("to"))
+    }
+
+    fn map_addresses(value: &Value, map: &mut impl FnMut(&str) -> Result<String>) -> Result<Value> {
+        match value {
+            Value::String(literal) if !literal.starts_with("@@") && !literal.is_empty() => {
+                Ok(json!(map(literal)?))
+            }
+            Value::Array(items) => Ok(Value::Array(
+                items
+                    .iter()
+                    .map(|item| Self::map_addresses(item, map))
+                    .collect::<Result<_>>()?,
+            )),
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Map literal start-state addresses before resolving references to earlier batch items.
     fn translate(&self, tool: &str, arguments: &Value) -> Result<Value> {
         let mut translated = arguments.clone();
         let Some(fields) = translated.as_object_mut() else {
             return Ok(translated);
         };
-        // `to` names a Card only for relink; for move_card it is an empty slot, refused in a batch.
-        let names: &[&str] = if tool == "relink" {
-            &["from", "to"]
-        } else {
-            &["at", "before", "after", "side_of", "into", "from", "through", "parent"]
-        };
-        let follow = |value: &Value| -> Result<Value> {
-            match value {
-                Value::String(literal) if !literal.starts_with("@@") && !literal.is_empty() => {
-                    Ok(json!(self.address(literal)?))
-                }
-                Value::Array(items) => Ok(Value::Array(
-                    items
-                        .iter()
-                        .map(|item| match item {
-                            Value::String(literal) if !literal.starts_with("@@") && !literal.is_empty() => {
-                                Ok(json!(self.address(literal)?))
-                            }
-                            Value::Array(pair) => Ok(Value::Array(
-                                pair.iter()
-                                    .map(|end| match end {
-                                        Value::String(literal) if !literal.starts_with("@@") => {
-                                            Ok(json!(self.address(literal)?))
-                                        }
-                                        other => Ok(other.clone()),
-                                    })
-                                    .collect::<Result<_>>()?,
-                            )),
-                            other => Ok(other.clone()),
-                        })
-                        .collect::<Result<_>>()?,
-                )),
-                other => Ok(other.clone()),
-            }
-        };
-        for name in names.iter().chain(["sources", "side", "direct"].iter()) {
-            if let Some(value) = fields.get(*name) {
-                let current = follow(value)?;
+        for name in Self::address_fields(tool) {
+            if let Some(value) = fields.get(name) {
+                let current = Self::map_addresses(value, &mut |literal| self.address(literal))?;
                 fields.insert(name.to_string(), current);
+            }
+        }
+        if tool == "edit_card"
+            && let Some(Value::Array(heads)) = fields.get_mut("auto_term_heads")
+        {
+            for head in heads {
+                if let Some(at) = head.get_mut("at") {
+                    *at = Self::map_addresses(at, &mut |literal| {
+                        self.address(literal).map_err(|error| {
+                            Conflict::unavailable_term_head(literal, error).into()
+                        })
+                    })?;
+                }
             }
         }
         if !self.current_of.is_empty() {
@@ -158,6 +225,11 @@ impl Follow {
                     let body = crate::link::rewrite_body(authored, &self.current_of)?;
                     fields.insert(name.to_string(), json!(body));
                 }
+            }
+            if let Some(paragraph) = fields.get_mut("owned_paragraph")
+                && let Some(text) = paragraph["text"].as_str()
+            {
+                paragraph["text"] = json!(crate::link::rewrite_body(text, &self.current_of)?);
             }
         }
         Ok(translated)
@@ -219,9 +291,9 @@ impl Follow {
     }
 }
 
-fn resolve(value: &Value, refs: &BTreeMap<String, String>) -> Resolved {
+fn resolve(value: &Value, refs: &BTreeMap<String, String>, chunk_start: usize) -> Resolved {
     let mut missing = BTreeSet::new();
-    let value = resolve_into(value, refs, &mut missing);
+    let value = resolve_into(value, refs, chunk_start, &mut missing);
     Resolved { value, missing }
 }
 
@@ -230,6 +302,7 @@ fn resolve(value: &Value, refs: &BTreeMap<String, String>) -> Resolved {
 fn resolve_into(
     value: &Value,
     refs: &BTreeMap<String, String>,
+    chunk_start: usize,
     missing: &mut BTreeSet<String>,
 ) -> Value {
     match value {
@@ -244,7 +317,12 @@ fn resolve_into(
                     .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
                     .count();
                 let name = &rest[..end];
-                match refs.get(name) {
+                match refs.get(name).filter(|_| {
+                    chunk_start == 0
+                        || name
+                            .parse::<usize>()
+                            .is_ok_and(|index| index >= chunk_start)
+                }) {
                     Some(address) => out.push_str(address),
                     None => {
                         missing.insert(name.to_string());
@@ -260,13 +338,13 @@ fn resolve_into(
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|v| resolve_into(v, refs, missing))
+                .map(|v| resolve_into(v, refs, chunk_start, missing))
                 .collect(),
         ),
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
-                .map(|(k, v)| (k.clone(), resolve_into(v, refs, missing)))
+                .map(|(k, v)| (k.clone(), resolve_into(v, refs, chunk_start, missing)))
                 .collect(),
         ),
         other => other.clone(),
@@ -306,14 +384,28 @@ fn request(tool: &str, arguments: &Value) -> Result<Value> {
             other => other.clone(),
         }
     }
-    let arguments = crate::mcp::canonical_write_args(tool, &line_endings(arguments))?;
+    let mut arguments = line_endings(arguments);
+    if matches!(tool, "move_card" | "move_span")
+        && let Some(fields) = arguments.as_object_mut()
+    {
+        // Empty destination strings are omissions in tree_ops::destination.
+        for field in ["before", "after", "side_of"] {
+            if fields.get(field).and_then(Value::as_str) == Some("") {
+                fields.remove(field);
+            }
+        }
+    }
+    let arguments = crate::ops::canonical_write_args(tool, &arguments)?;
     Ok(json!({"tool":tool,"arguments":arguments}))
 }
 
 fn fingerprint(conn: &rusqlite::Connection, address: &str) -> Result<String> {
-    let card = crate::load_card(conn, address)?;
+    fingerprint_card(&crate::load_card(conn, address)?)
+}
+
+fn fingerprint_card(card: &crate::Card) -> Result<String> {
     let parsed = crate::parse_card_text(&card.text)?;
-    let mut authored = json!({"title":parsed.title,"body":parsed.body,"bibtex":card.bibtex,"type":card.card_type.id(),"facet":card.facet.map(|f|f.id().to_string()),"emphasis":card.emphasis.map(crate::model::Emphasis::id),"level":card.level.map(crate::model::Level::id),"hub_level":card.hub_level.map(crate::hub::HubLevel::id),"form":card.form.map(crate::math::MathForm::id)});
+    let mut authored = json!({"title":parsed.title,"body":parsed.body,"bibtex":card.bibtex,"type":card.card_type.id(),"facet":card.facet.as_ref().map(crate::model::Facet::id),"emphasis":card.emphasis.map(crate::model::Emphasis::id),"level":card.level.map(crate::model::Level::id),"hub_level":card.hub_level.map(crate::hub::HubLevel::id),"form":card.form.map(crate::math::MathForm::id)});
     // A nonempty term name is part of the receipt identity, in the same field convention the digest
     // guard uses. A Card without one keeps exactly its old projection, so retained receipts stay
     // comparable (S07-AC06, R0245).
@@ -323,17 +415,17 @@ fn fingerprint(conn: &rusqlite::Connection, address: &str) -> Result<String> {
     Ok(hash(&authored))
 }
 
-fn guard_edit(conn: &rusqlite::Connection, args: &Value, current: &str) -> Result<()> {
-    let address = args["at"].as_str().context("missing edit at")?;
+fn guard_edit(
+    conn: &rusqlite::Connection,
+    args: &Value,
+    card: &crate::Card,
+    current: &str,
+) -> Result<()> {
+    let address = &card.address;
     let literal = args.get("base_fingerprint");
     let receipt = args.get("base_receipt");
     if literal.is_none() && receipt.is_none() {
         bail!("identified edit requires an authored base_fingerprint or base_receipt");
-    }
-    if args.get("base").is_some() {
-        bail!(
-            "apply_batch uses an authored fingerprint or receipt; raw base belongs to single edit_card"
-        );
     }
     if literal.is_some() && receipt.is_some() {
         bail!("use one authored base_fingerprint or base_receipt");
@@ -361,7 +453,7 @@ fn guard_edit(conn: &rusqlite::Connection, args: &Value, current: &str) -> Resul
             .optional()?;
         if let Some(stored) = stored {
             let result: Value = serde_json::from_str(&stored).context("invalid base receipt")?;
-            if result["address"] == address {
+            if receipt_address(conn, &result)?.as_ref() == Some(address) {
                 expected = result["after_fingerprint"].as_str().map(str::to_string);
             }
         }
@@ -373,7 +465,6 @@ fn guard_edit(conn: &rusqlite::Connection, args: &Value, current: &str) -> Resul
         .as_deref()
         .is_some_and(|expected| expected != current)
     {
-        let card = crate::load_card(conn, address)?;
         let reason = if expected.as_deref() == Some("") {
             "base receipt was not found for this Card"
         } else {
@@ -384,6 +475,54 @@ fn guard_edit(conn: &rusqlite::Connection, args: &Value, current: &str) -> Resul
             reason: reason.into(),
             observed_body: crate::parse_card_text(&card.text)?.body,
             observed_fingerprint: current.to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn guard_auto_term_heads(conn: &rusqlite::Connection, heads: &Value) -> Result<()> {
+    use zt_check::term::{AUTO_LINK_LABEL, AUTO_LINK_OFF, CONTINUATION_LABEL, parse_template};
+
+    for entry in heads.as_array().context("auto_term_heads must be an array")? {
+        let at = entry["at"]
+            .as_str()
+            .filter(|at| !at.is_empty())
+            .context("auto_term_heads entry requires a nonempty at string")?;
+        let expected_id = entry["card_id"]
+            .as_str()
+            .context("auto_term_heads entry requires a card_id string")?;
+        let expected_term = entry["term"]
+            .as_str()
+            .context("auto_term_heads entry requires a term string")?;
+        let crate::read::ReadTarget::LiveCard { card, .. } = crate::read::resolve(conn, at)? else {
+            return Err(Conflict::unavailable_term_head(at, "no live Term head").into());
+        };
+        let head = crate::load_card(conn, &card.address)?;
+        let body = crate::parse_card_text(&head.text)?.body;
+        let template = parse_template(&body);
+        let reason = if crate::coord::card_id_of_row(conn, head.row_id)? != expected_id {
+            "Term head card_id mismatch"
+        } else if head.card_type != crate::CardType::Term
+            || head.term_name.as_deref().is_none_or(|name| name.trim().is_empty())
+            || template.line(CONTINUATION_LABEL).is_some()
+        {
+            "Card is no longer a named Term head"
+        } else if !expected_term.is_empty() && head.term_name.as_deref() != Some(expected_term) {
+            "Term head name changed"
+        } else if template
+            .line(AUTO_LINK_LABEL)
+            .is_some_and(|line| line.value.trim() == AUTO_LINK_OFF)
+        {
+            "Term head opted out of automatic linking"
+        } else {
+            continue;
+        };
+        return Err(Conflict {
+            address: head.address.clone(),
+            reason: format!("auto_term_heads: {reason}"),
+            observed_body: body,
+            observed_fingerprint: fingerprint_card(&head)?,
         }
         .into());
     }
@@ -428,6 +567,7 @@ fn paragraph_spans(body: &str, paragraph: &str) -> Vec<std::ops::Range<usize>> {
 fn owned_paragraph(
     root: &Path,
     conn: &rusqlite::Connection,
+    access: crate::Access,
     args: &Value,
     current: &str,
 ) -> Result<(Value, bool)> {
@@ -442,7 +582,8 @@ fn owned_paragraph(
     }
     let address = args["at"].as_str().context("missing paragraph at")?;
     let card = crate::load_card(conn, address)?;
-    crate::Access::Agent.ensure_writable(card.workspace)?;
+    access.ensure_writable(card.workspace)?;
+    let address = &card.address;
     crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Edit(card.row_id))?;
     let range = crate::card::authored_body_range(&card.text)?;
     let original_body = &card.text[range.clone()];
@@ -504,7 +645,7 @@ fn owned_paragraph(
         let old = prior["owned_paragraph"]["text"]
             .as_str()
             .filter(|s| !s.is_empty());
-        if prior["address"] != address || old.is_none() {
+        if receipt_address(conn, &prior)?.as_ref() != Some(address) || old.is_none() {
             return Err(conflict(
                 "the named receipt does not own a paragraph of this Card",
             ));
@@ -598,6 +739,8 @@ fn owned_paragraph(
             "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3 WHERE row_id=?4",
             rusqlite::params![written, card_title, is_restatement, card.row_id],
         )?;
+    } else {
+        crate::gate::validate_level_and_form(card.level, card.form)?;
     }
     let mut result = json!({"address":address,"owned_paragraph":{"address":address,"text":text,"replaces_receipt":replaces,"adopted":adopted}});
     accepted.attach(&mut result);
@@ -605,7 +748,7 @@ fn owned_paragraph(
 }
 
 fn authored_bytes(arguments: &Value) -> usize {
-    ["title", "body", "text", "bibtex", "base"]
+    ["title", "body", "text", "bibtex"]
         .iter()
         .map(|name| arguments[name].as_str().map(str::len).unwrap_or(0))
         .sum::<usize>()
@@ -682,17 +825,27 @@ fn resolve_before_into(
     })
 }
 
-pub(crate) fn apply(root: &Path, args: &Value, scope: &mut crate::scope::WriteScope) -> Result<Value> {
+#[cfg(test)]
+fn apply(root: &Path, args: &Value, scope: &mut crate::scope::WriteScope) -> Result<Value> {
     apply_as(root, crate::Access::Agent, args, scope)
 }
 
-/// [`apply`] under the given Access: MCP applies as the agent, the owner's `zt apply` and the GUI as
-/// the owner (S6 #234, S7 #235).
+/// Apply with the caller's Access and the default edit patience.
 pub(crate) fn apply_as(
     root: &Path,
     access: crate::Access,
     args: &Value,
     scope: &mut crate::scope::WriteScope,
+) -> Result<Value> {
+    apply_with_patience(root, access, args, scope, crate::ops::EDIT_PATIENCE)
+}
+
+pub(crate) fn apply_with_patience(
+    root: &Path,
+    access: crate::Access,
+    args: &Value,
+    scope: &mut crate::scope::WriteScope,
+    edit_patience: Duration,
 ) -> Result<Value> {
     let preview = match args.get("preview") {
         None | Some(Value::Null) => false,
@@ -735,12 +888,24 @@ pub(crate) fn apply_as(
             }
         );
     }
-    // A batch with a tree operation reads every address on its start state and is confirmed by its
-    // plan hash (S3, #231).
-    let structural = items
+    if items
         .iter()
-        .any(|item| item["tool"].as_str().is_some_and(crate::tree_ops::is_structural));
-    if structural && sequence {
+        .any(|item| item.get("base").is_some() || item["arguments"].get("base").is_some())
+    {
+        bail!(
+            "apply_batch items do not accept raw `base`. Use `base_fingerprint` or `base_receipt` for batch edits"
+        );
+    }
+    let needs_confirm = items.iter().any(|item| {
+        item["tool"]
+            .as_str()
+            .is_some_and(crate::tree_ops::is_structural)
+    });
+    let track_moves = needs_confirm
+        || items
+            .iter()
+            .any(|item| item["tool"] == "create_successor" && side_before(&item["arguments"]));
+    if needs_confirm && sequence {
         bail!(
             "tree operations (move_card, insert_card, delete_card) go in `items`, at most 64 per batch, not in `preview_items`"
         );
@@ -791,38 +956,55 @@ pub(crate) fn apply_as(
             );
         }
     }
-    // R315: a batch client's declared patience applies to its batch writes too, not only to the
-    // single-Card tools; a read or precheck keeps the ordinary short bound.
-    let _lock = crate::acquire_edit_lock_within(
-        root,
-        crate::mcp::edit_patience(),
-        "apply_batch",
-    )?;
+    let _lock = crate::acquire_edit_lock_within(root, edit_patience, "apply_batch")?;
     let mut conn = crate::open_db(root)?;
-    let mut tx = conn.transaction()?;
+    let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    scope.bind(&tx)?;
     let archive_revision = crate::link_index::revision(&tx)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS applied_ops(op_key TEXT NOT NULL PRIMARY KEY, request_hash TEXT NOT NULL, result_json TEXT NOT NULL, committed_at TEXT NOT NULL)")?;
-    let plan_hash = if structural {
+    let plan_hash = if needs_confirm {
         Some(plan_hash(archive_revision, items)?)
     } else {
         None
     };
-    let simulated = simulate(&mut tx, root, access, items, sequence, preview, structural, scope);
+    let simulated = simulate(
+        &mut tx,
+        root,
+        access,
+        items,
+        sequence,
+        preview,
+        lean,
+        track_moves,
+        needs_confirm,
+        scope,
+    );
+    let preview_fks = if preview {
+        crate::coord::verify_deferred_fks_in_preview(&tx)
+    } else {
+        Ok(())
+    };
     match simulated {
         // R198: the outer transaction is rolled back before any response leaves this module, the
         // ordinary failure contract's error included.
         Err(error) => {
             tx.rollback()?;
+            preview_fks?;
             Err(error)
         }
         Ok(simulated) if preview => {
             let plan = simulated.plan.clone();
-            let mut value = if lean { simulated.lean(archive_revision) } else { simulated.value(archive_revision, true) };
+            let mut value = if lean {
+                simulated.lean(archive_revision)
+            } else {
+                simulated.value(archive_revision, true)
+            };
             if let (Some(hash), Some(plan)) = (&plan_hash, plan) {
                 value["plan_hash"] = json!(hash);
                 value["plan"] = plan;
             }
             tx.rollback()?;
+            preview_fks?;
             Ok(value)
         }
         Ok(mut simulated) => {
@@ -833,7 +1015,9 @@ pub(crate) fn apply_as(
                 && !simulated.replayed_all
                 && confirm.as_deref() != Some(hash.as_str())
             {
+                let fk_check = crate::coord::verify_deferred_fks_in_preview(&tx);
                 tx.rollback()?;
+                fk_check?;
                 if confirm.is_none() {
                     return Ok(json!({
                         "applied": false,
@@ -851,7 +1035,7 @@ pub(crate) fn apply_as(
             tx.commit()?;
             // The Cards a committed batch made are this connection's from now on (D6).
             scope.record(made);
-            if let Some(plan) = plan {
+            if let Some(plan) = plan.filter(|_| needs_confirm) {
                 value["applied"] = json!(true);
                 value["plan"] = plan;
             }
@@ -885,22 +1069,89 @@ fn plan_hash(archive_revision: u64, items: &[Value]) -> Result<String> {
     Ok(hash(&json!({"archive_revision": archive_revision, "items": canonical})))
 }
 
-/// What one simulated item produced. Only a successful item publishes its facts (R194).
-enum ItemOutcome {
-    /// The operation key already holds this identical request, so its stored result answers again.
-    Replayed { address: String, result: Value },
-    /// The ordinary receipt and writer path ran and wrote this item.
-    Written {
-        address: String,
-        result: Value,
-        wrote: bool,
-    },
-    /// A tree operation ran: what it renamed, deleted and made.
-    Tree {
-        address: String,
-        result: Value,
-        applied: crate::tree_ops::Applied,
-    },
+fn side_before(arguments: &Value) -> bool {
+    arguments["before"]
+        .as_str()
+        .is_some_and(|before| !before.is_empty())
+}
+
+struct Receipt {
+    request_hash: String,
+    result: Value,
+}
+
+fn load_receipt(conn: &rusqlite::Connection, op_key: &str) -> Result<Option<Receipt>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT request_hash, result_json FROM applied_ops WHERE op_key=?1",
+            [op_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(request_hash, result)| {
+        Ok(Receipt {
+            request_hash,
+            result: serde_json::from_str(&result).context("invalid stored operation result")?,
+        })
+    })
+    .transpose()
+}
+
+fn receipt_address(conn: &rusqlite::Connection, result: &Value) -> Result<Option<String>> {
+    match result["card_id"].as_str() {
+        Some(card_id) => crate::coord::address_of_card_id(conn, card_id),
+        None => Ok(None),
+    }
+}
+
+fn replay_scope_args(
+    conn: &rusqlite::Connection,
+    tool: &str,
+    raw: &Value,
+    result: &Value,
+    refs: &BTreeMap<String, String>,
+) -> Result<Option<Value>> {
+    let mut arguments = raw.clone();
+    if tool == "create_successor" {
+        // An execution address can now belong to a different Card. Without a live parent
+        // identity there is no basis for recovering a grant. Open scopes need no such grant.
+        let Some(parent_id) = result["parent_card_id"].as_str() else {
+            return Ok(None);
+        };
+        let Some(parent) = crate::coord::address_of_card_id(conn, parent_id)? else {
+            return Ok(None);
+        };
+        arguments["at"] = json!(parent);
+    }
+    Ok(resolve(&arguments, refs, 0).checked().ok())
+}
+
+/// One item's result. A successful preview publishes this only after releasing its savepoint.
+struct ItemOutcome {
+    result: Value,
+    wrote: bool,
+    tree: Option<crate::tree_ops::Applied>,
+}
+
+struct Draft {
+    op_key: String,
+    fingerprint: String,
+}
+
+/// Advance an expectation only if the Card still matched it before the batch's own rewrite.
+fn verified_drafts<'a>(
+    conn: &rusqlite::Connection,
+    drafts: &'a BTreeMap<CardId, Draft>,
+) -> Result<BTreeMap<&'a str, &'a Draft>> {
+    let mut verified = BTreeMap::new();
+    for (card_id, draft) in drafts {
+        if let Some(address) = crate::coord::address_of_card_id(conn, card_id)?
+            && fingerprint(conn, &address)? == draft.fingerprint
+        {
+            verified.insert(card_id.as_str(), draft);
+        }
+    }
+    Ok(verified)
 }
 
 /// The facts one batch or preview gathered inside its transaction.
@@ -910,8 +1161,8 @@ struct Simulated {
     blocked: Vec<Value>,
     cards: Vec<Value>,
     paragraphs: Vec<Value>,
-    /// The Cards the request's create items made or replayed: the connection's own once committed.
-    made: BTreeSet<String>,
+    /// The live Cards created or recovered by operations permitted by the current scope.
+    made: BTreeSet<CardId>,
     /// A tree-operation batch's composed plan, in start-state addresses.
     plan: Option<Value>,
     /// Every item replayed its receipt, so the request writes nothing.
@@ -927,18 +1178,25 @@ impl Simulated {
         self.results = self
             .results
             .into_iter()
-            .map(|r| json!({"op_key":r["op_key"],"client_ref":r["client_ref"],"replayed":r["replayed"],"result":{"address":r["result"]["address"]}}))
+            .map(|r| json!({"index":r["index"],"op_key":r["op_key"],"client_ref":r["client_ref"],"replayed":r["replayed"],"result":{"address":r["result"]["address"]}}))
             .collect();
-        self.cards.clear();
-        self.paragraphs.clear();
         let mut value = self.value(archive_revision, true);
         value["lean"] = json!(true);
         value
     }
 
-    fn value(self, archive_revision: u64, preview: bool) -> Value {
+    fn value(mut self, archive_revision: u64, preview: bool) -> Value {
         if !preview {
             return json!({"results":self.results});
+        }
+        // Fresh preview identities are rolled back and differ on each simulation.
+        for item in &mut self.results {
+            if item["replayed"] == false
+                && let Some(result) = item["result"].as_object_mut()
+            {
+                result.remove("card_id");
+                result.remove("client_binding");
+            }
         }
         let scan = json!({
             "items": self.results.len() + self.refusals.len() + self.blocked.len(),
@@ -971,21 +1229,25 @@ fn simulate(
     items: &[Value],
     sequence: bool,
     preview: bool,
-    structural: bool,
-    scope: &crate::scope::WriteScope,
+    lean: bool,
+    track_moves: bool,
+    needs_confirm: bool,
+    scope: &mut crate::scope::WriteScope,
 ) -> Result<Simulated> {
-    let mut follow = if structural { Some(Follow::start(tx)?) } else { None };
+    let mut follow = track_moves.then(|| Follow::start(tx, items)).transpose()?;
     let mut changes = crate::link_index::Changes::default();
-    // The reference names whose Card an earlier item deleted.
-    let mut gone: BTreeSet<String> = BTreeSet::new();
+    let mut gone = BTreeSet::new();
     let (mut replayed, mut written) = (0usize, 0usize);
     let mut made = BTreeSet::new();
     let mut refs = BTreeMap::new();
-    let mut chunk_refs = BTreeMap::new();
-    // The identities whose reference no later item may resolve: a refused item, or one this refusal
-    // already blocked (R196).
+    let mut ref_ids = BTreeMap::new();
+    // Historical addresses are used only to match legacy receipts and earlier-chunk hashes.
+    let mut historical_refs = BTreeMap::new();
+    let mut verified_history = BTreeMap::new();
     let mut failed: BTreeMap<String, Value> = BTreeMap::new();
     let mut changed = BTreeSet::new();
+    let mut card_written = false;
+    let mut drafts = BTreeMap::new();
     let mut results = Vec::new();
     let mut refusals = Vec::new();
     let mut blocked = Vec::new();
@@ -997,20 +1259,26 @@ fn simulate(
         let client_ref = item["client_ref"]
             .as_str()
             .context("missing item client_ref")?;
-        if refs.contains_key(client_ref) || failed.contains_key(client_ref) {
+        if historical_refs.contains_key(client_ref) || failed.contains_key(client_ref) {
             bail!("duplicate client_ref `{client_ref}`");
         }
         let tool = item["tool"].as_str().context("missing item tool")?;
-        // R192: resolve the earlier successful references, then begin the item's own savepoint.
-        let (raw, bindings, mut missing) = if sequence {
-            let mut normalized = resolve_before(&item["arguments"], &refs, chunk_start)?;
+        let tree_dispatch = crate::tree_ops::is_structural(tool);
+        let shifting = tool == "create_successor" && side_before(&item["arguments"]);
+        let prior = load_receipt(tx, op_key)?;
+        let legacy = prior
+            .as_ref()
+            .is_some_and(|receipt| receipt.result["identity_hash"] != true);
+        let raw = &item["arguments"];
+        let addresses = if legacy { &historical_refs } else { &refs };
+        let normalized = if sequence {
+            let mut normalized = resolve_before(raw, addresses, chunk_start)?;
             if index - chunk_start >= 64
                 || chunk_bytes + authored_bytes(&normalized.value) > 1024 * 1024
             {
                 chunk_start = index;
                 chunk_bytes = 0;
-                chunk_refs.clear();
-                normalized = resolve_before(&item["arguments"], &refs, chunk_start)?;
+                normalized = resolve_before(raw, addresses, chunk_start)?;
             }
             let bytes = authored_bytes(&normalized.value);
             if bytes > 1024 * 1024 {
@@ -1021,24 +1289,38 @@ fn simulate(
             if sequence_bytes > 8 * 1024 * 1024 {
                 bail!("resolved preview sequence exceeds 8388608 authored bytes");
             }
-            let Resolved { value, missing } = normalized;
-            (value, &chunk_refs, missing)
+            normalized
         } else {
-            // An item that already holds its receipt replays it as sent: its literals named the start
-            // state of the batch that committed it, not today's archive.
-            let arguments = match &follow {
-                Some(follow) if !has_receipt(tx, op_key)? => follow.translate(tool, &item["arguments"])?,
-                _ => item["arguments"].clone(),
-            };
-            (arguments, &refs, BTreeSet::new())
+            Resolved {
+                value: raw.clone(),
+                missing: BTreeSet::new(),
+            }
         };
-        let Resolved {
-            value: arguments,
-            missing: unresolved,
-        } = resolve(&raw, bindings);
-        missing.extend(unresolved);
-        if let Some(name) = missing.iter().find(|name| gone.contains(*name)) {
-            bail!("card_deleted_in_batch: `@@{name}` names a Card an earlier item of this batch deleted");
+        let mut missing = normalized.missing;
+        let arguments = if prior.is_none() {
+            // Translate the original literals first. An earlier-chunk @@ reference is already live
+            // when substituted and must not be interpreted as a start-state literal.
+            let translated = match &follow {
+                Some(follow) => follow.translate(tool, raw)?,
+                None => raw.clone(),
+            };
+            let translated = if sequence {
+                resolve_before(&translated, &refs, chunk_start)?.value
+            } else {
+                translated
+            };
+            let resolved = resolve(&translated, &refs, chunk_start);
+            missing.extend(resolved.missing);
+            resolved.value
+        } else {
+            Value::Null
+        };
+        if prior.is_none()
+            && let Some(name) = missing.iter().find(|name| gone.contains(*name))
+        {
+            bail!(
+                "card_deleted_in_batch: `@@{name}` names a Card an earlier item of this batch deleted"
+            );
         }
         let identity = json!({"index":index,"op_key":op_key,"client_ref":client_ref});
         if !missing.is_empty() {
@@ -1070,130 +1352,207 @@ fn simulate(
                 missing.into_iter().next().expect("a missing reference")
             );
         }
-        let request_hash = if structural {
-            // The request as sent: a replay reads the start state again, so it must not hash the
-            // addresses earlier items carried along (D1, #231).
-            hash(&json!({"request": request(tool, &item["arguments"])?}))
+        let canonical = request(tool, &normalized.value)?;
+        let request_hash = if legacy && needs_confirm {
+            // The old structural format recorded only the canonical request.
+            hash(&json!({"request":canonical}))
         } else {
-            let canonical = request(tool, &raw)?;
-            let resolved = resolve(&canonical, bindings).checked()?;
+            let bindings = if legacy { &historical_refs } else { &ref_ids };
+            let resolved = resolve(&canonical, bindings, chunk_start).checked()?;
             hash(&json!({"request":canonical,"resolved":resolved}))
         };
-        let tree = structural.then_some(&mut changes);
+        let replay = prior.is_some();
+        let verified = if !replay && (tree_dispatch || shifting) {
+            verified_drafts(tx, &drafts)?
+        } else {
+            BTreeMap::new()
+        };
+        let run = |conn: &rusqlite::Connection, changes: &mut crate::link_index::Changes| {
+            if let Some(prior) = prior {
+                let matches = prior.request_hash == request_hash
+                    || (sequence && !legacy && {
+                        // The thin client committed preceding chunks using their execution addresses.
+                        // Recover those bytes only from receipts that still prove a live identity.
+                        let old = resolve_before(raw, &verified_history, chunk_start)?.checked()?;
+                        let old = request(tool, &old)?;
+                        let resolved = resolve(&old, &ref_ids, chunk_start).checked()?;
+                        prior.request_hash == hash(&json!({"request":old,"resolved":resolved}))
+                    });
+                if !matches
+                    || prior.result["client_binding"]["ref"]
+                        .as_str()
+                        .is_some_and(|name| name != client_ref)
+                {
+                    bail!("operation key conflict: `{op_key}`");
+                }
+                return Ok(ItemOutcome {
+                    result: prior.result,
+                    wrote: false,
+                    tree: None,
+                });
+            }
+            apply_item(
+                conn,
+                root,
+                access,
+                tool,
+                arguments,
+                op_key,
+                client_ref,
+                &request_hash,
+                scope,
+                &made,
+                changes,
+                tree_dispatch,
+                track_moves,
+                verified,
+                preview,
+            )
+        };
         let outcome = if preview {
-            // S10-AC02 / R195: one savepoint per item, so a Lock refusal rolls back exactly this item
-            // and every independent item after it still runs.
             let savepoint = tx.savepoint()?;
-            match apply_item(&savepoint, root, access, tool, &arguments, op_key, &request_hash, scope, &made, tree) {
-                // R194: release the item into the outer temporary transaction, then publish it.
+            let mut trial = changes.clone();
+            match run(&savepoint, &mut trial) {
                 Ok(outcome) => {
                     savepoint.commit()?;
+                    changes = trial;
                     Ok(outcome)
                 }
                 Err(error) => {
-                    // `finish` rolls this item's savepoint back and releases it, so the outer
-                    // transaction — and every item released into it — stays usable.
                     savepoint.finish()?;
                     Err(error)
                 }
             }
         } else {
-            apply_item(tx, root, access, tool, &arguments, op_key, &request_hash, scope, &made, tree)
+            run(tx, &mut changes)
         };
         match outcome {
-            Ok(ItemOutcome::Tree {
-                address,
-                result,
-                applied,
-            }) => {
-                written += 1;
-                let follow = follow.as_mut().expect("a tree operation runs only in a structural batch");
-                for (source, target) in &applied.breaks {
-                    follow
-                        .breaks
-                        .insert((follow.start_address(source), follow.start_address(target)));
-                }
-                follow.rewritten += applied.rewritten;
-                // A delete names its set before its Side compaction renames the later siblings.
-                follow.removed(&applied.deleted);
-                follow.renamed(&applied.mapping);
-                if let Some(created) = &applied.created {
-                    follow.created.insert(created.clone());
-                }
-                // References and the Cards this request made follow the same renames and deletes.
-                for (name, bound) in refs.iter_mut() {
-                    if applied.deleted.contains(bound.as_str()) {
-                        gone.insert(name.clone());
-                    } else if let Some(new) = applied.mapping.get(bound.as_str()) {
-                        *bound = new.clone();
-                    }
-                }
-                refs.retain(|name, _| !gone.contains(name));
-                made = made
-                    .into_iter()
-                    .filter(|at| !applied.deleted.contains(at))
-                    .map(|at| applied.mapping.get(&at).cloned().unwrap_or(at))
-                    .collect();
-                refs.insert(client_ref.to_string(), address);
-                results.push(
-                    json!({"op_key":op_key,"client_ref":client_ref,"result":result,"replayed":false}),
-                );
-            }
-            Ok(ItemOutcome::Replayed { address, result }) => {
-                replayed += 1;
-                // A replayed create is the Card this operation made, so a resumed run may continue it.
-                if tool.starts_with("create") {
-                    made.insert(address.clone());
-                }
-                refs.insert(client_ref.to_string(), address.clone());
-                if sequence {
-                    chunk_refs.insert(client_ref.to_string(), address);
-                }
-                results.push(
-                    json!({"op_key":op_key,"client_ref":client_ref,"result":result,"replayed":true}),
-                );
-            }
-            Ok(ItemOutcome::Written {
-                address,
-                result,
+            Ok(ItemOutcome {
+                mut result,
                 wrote,
+                tree,
             }) => {
-                written += 1;
+                let address = result["address"]
+                    .as_str()
+                    .context("stored operation result missing address")?;
+                let card_id = result["card_id"].as_str();
+                let created = tool.starts_with("create") || tool == "insert_card";
+                if replay {
+                    replayed += 1;
+                } else {
+                    written += 1;
+                }
+                card_written |= wrote;
+                if wrote && !track_moves {
+                    changed.insert(address.to_string());
+                }
                 if let Some(follow) = follow.as_mut() {
-                    // In a tree-operation batch a later item may move this Card, so its index rows are
-                    // read now; a Side placement's shift is a rename like any other.
-                    if let Some(moved) = result.get("moved").and_then(Value::as_object) {
-                        let mapping: BTreeMap<String, String> = moved
-                            .iter()
-                            .filter_map(|(old, new)| Some((old.clone(), new.as_str()?.to_string())))
-                            .collect();
+                    if let Some(applied) = tree {
+                        for (source, target) in &applied.breaks {
+                            follow.breaks.insert((
+                                follow.start_address(source),
+                                follow.start_address(target),
+                            ));
+                        }
+                        follow.rewritten += applied.rewritten;
+                        follow.removed(&applied.deleted);
+                        follow.renamed(&applied.mapping);
+                        refs.retain(|name, bound| {
+                            if applied.deleted.contains(bound.as_str()) {
+                                gone.insert(name.clone());
+                                verified_history.remove(name);
+                                if let Some(card_id) = ref_ids.get(name) {
+                                    made.remove(card_id);
+                                }
+                                return false;
+                            }
+                            if let Some(new) = applied.mapping.get(bound.as_str()) {
+                                *bound = new.clone();
+                            }
+                            true
+                        });
+                    } else if !replay && shifting {
+                        let mapping = serde_json::from_value(result["moved"].clone())
+                            .context("invalid Side-before filing mapping")?;
                         follow.renamed(&mapping);
+                        follow.rewritten +=
+                            result["rewritten_links"].as_u64().unwrap_or_default() as usize;
                         for bound in refs.values_mut() {
                             if let Some(new) = mapping.get(bound.as_str()) {
                                 *bound = new.clone();
                             }
                         }
                     }
-                    if tool.starts_with("create") {
-                        follow.created.insert(address.clone());
-                    }
-                    if wrote {
-                        changes.resync(tx, &address)?;
+                    if !replay && created {
+                        follow.created.insert(address.to_string());
                     }
                 }
-                if tool.starts_with("create") {
-                    made.insert(address.clone());
+                // A later operation's receipt carries proof of the rewrites it made to earlier
+                // outputs. Replay uses that evidence without accepting an unrelated current body.
+                if let Some(rewrites) = result["draft_rewrites"].as_object() {
+                    for (card_id, rewrite) in rewrites {
+                        if let Some(draft) = drafts.get_mut(card_id)
+                            && rewrite["op_key"] == draft.op_key.as_str()
+                            && rewrite["before"] == draft.fingerprint.as_str()
+                        {
+                            draft.fingerprint = rewrite["after"]
+                                .as_str()
+                                .context("missing receipt rewrite fingerprint")?
+                                .to_string();
+                        }
+                    }
                 }
-                refs.insert(client_ref.to_string(), address.clone());
-                if sequence {
-                    chunk_refs.insert(client_ref.to_string(), address.clone());
+                historical_refs.insert(client_ref.to_string(), address.to_string());
+                if let Some(card_id) = card_id {
+                    let binding = &result["client_binding"];
+                    if binding["ref"] != client_ref
+                        || binding["card_id"] != card_id
+                        || binding["address_at_execution"] != address
+                    {
+                        bail!("invalid Card identity in receipt `{op_key}`");
+                    }
+                    // Preserve the identity token for an exact replay even if its Card is retired.
+                    // Only a live lookup can make it available to a new item or a write scope.
+                    ref_ids.insert(client_ref.to_string(), card_id.to_string());
+                    if let Some(live) = receipt_address(tx, &result)? {
+                        // Replay can resolve references for other items. Growing the Card still
+                        // requires this connection to have scope for the original create.
+                        if created
+                            && (!replay
+                                || replay_scope_args(tx, tool, raw, &result, &refs)?
+                                    .is_some_and(|arguments| {
+                                        scope.check(tx, tool, &arguments, &made).is_ok()
+                                    }))
+                        {
+                            made.insert(card_id.to_string());
+                        }
+                        refs.insert(client_ref.to_string(), live);
+                        verified_history.insert(client_ref.to_string(), address.to_string());
+                    } else {
+                        gone.insert(client_ref.to_string());
+                    }
+                    if (preview || track_moves)
+                        && let Some(expected) = result["after_fingerprint"].as_str()
+                    {
+                        drafts.insert(
+                            card_id.to_string(),
+                            Draft {
+                                op_key: op_key.to_string(),
+                                fingerprint: expected.to_string(),
+                            },
+                        );
+                    }
                 }
-                if wrote && follow.is_none() {
-                    changed.insert(address);
-                }
-                results.push(
-                    json!({"op_key":op_key,"client_ref":client_ref,"result":result,"replayed":false}),
-                );
+                let fields = result
+                    .as_object_mut()
+                    .context("invalid stored operation result")?;
+                fields.remove("identity_hash");
+                fields.remove("draft_rewrites");
+                fields.remove("parent_card_id");
+                results.push(json!({
+                    "index":index, "op_key":op_key, "client_ref":client_ref,
+                    "result":result, "replayed":replay,
+                }));
             }
             Err(error) => {
                 // R0179/R0180: a preview treats a blocking Card check like the Lock refusal it
@@ -1215,19 +1574,27 @@ fn simulate(
                     }
                     // #226: a preview collects a Topic another agent Topic already names like the other
                     // destination refusals, so a client can probe a creation; a real batch fails fast on it.
-                    None if preview && error.downcast_ref::<crate::scope::TopicExists>().is_some() => {
-                        let refusal = error.downcast_ref::<crate::scope::TopicExists>().expect("a Topic title refusal");
+                    None if preview
+                        && error.downcast_ref::<crate::scope::TopicExists>().is_some() =>
+                    {
+                        let refusal = error
+                            .downcast_ref::<crate::scope::TopicExists>()
+                            .expect("a Topic title refusal");
                         refusals.push(
                             json!({"index":index,"op_key":op_key,"client_ref":client_ref,"refusal":refusal.value()}),
                         );
                         failed.insert(client_ref.to_string(), identity);
                     }
                     None if error.downcast_ref::<crate::scope::Refusal>().is_some() => {
-                        let refusal = error.downcast_ref::<crate::scope::Refusal>().expect("a scope refusal");
+                        let refusal = error
+                            .downcast_ref::<crate::scope::Refusal>()
+                            .expect("a scope refusal");
                         // D5: a preview collects a scope refusal like a Lock refusal; a real batch
                         // stops on it, names the item, and rolls back.
                         if !preview {
-                            return Err(anyhow::Error::new(refusal.clone().in_batch(index, tool, op_key)));
+                            return Err(anyhow::Error::new(
+                                refusal.clone().in_batch(index, tool, op_key),
+                            ));
                         }
                         refusals.push(
                             json!({"index":index,"op_key":op_key,"client_ref":client_ref,"refusal":refusal.value()}),
@@ -1250,76 +1617,75 @@ fn simulate(
             }
         }
     }
-    if !changed.is_empty() {
-        crate::link_index::sync_sources(tx, &changed)?;
+    if needs_confirm && replayed > 0 && written > 0 {
+        bail!(
+            "a tree-operation batch replays completely or not at all: {replayed} item(s) replayed and {written} item(s) are new; send the original batch, or new operation keys"
+        );
+    }
+    if let Some(follow) = &follow
+        && follow.size() > MAX_TREE_CHANGES
+    {
+        bail!(
+            "a batch may rename or delete at most {MAX_TREE_CHANGES} Cards; this one changes {}; split it into several batches",
+            follow.size()
+        );
+    }
+    for address in changed {
+        changes.resync(tx, &address)?;
+    }
+    if card_written {
+        changes.finish(tx)?;
         if !preview {
-            crate::link_index::bump_revision(tx)?;
+            let commit_revision = crate::link_index::revision(tx)?;
+            for row in &mut results {
+                if row["replayed"] == false && row["result"].get("archive_revision").is_some() {
+                    let op_key = row["op_key"].as_str().context("missing operation key")?;
+                    // The stored receipt includes private replay fields stripped from the reply.
+                    let mut receipt = load_receipt(tx, op_key)?.context("missing operation receipt")?;
+                    receipt.result["archive_revision"] = json!(commit_revision);
+                    tx.execute(
+                        "UPDATE applied_ops SET result_json = ?1 WHERE op_key = ?2",
+                        rusqlite::params![receipt.result.to_string(), op_key],
+                    )?;
+                    row["result"]["archive_revision"] = json!(commit_revision);
+                }
+            }
         }
     }
-    let replayed_all = written == 0;
-    let plan = match &follow {
-        Some(follow) => {
-            if replayed > 0 && written > 0 {
-                bail!(
-                    "a tree-operation batch replays completely or not at all: {replayed} item(s) replayed and {written} item(s) are new; send the original batch, or new operation keys"
-                );
-            }
-            if follow.size() > MAX_TREE_CHANGES {
-                bail!(
-                    "a batch may rename or delete at most {MAX_TREE_CHANGES} Cards; this one changes {}; split it into several batches",
-                    follow.size()
-                );
-            }
-            if written > 0 {
-                // D1: one refresh of Reverse links, Term uses and the revision for the whole batch.
-                changes.finish(tx)?;
-            }
-            Some(follow.plan())
-        }
-        None => None,
-    };
+
     let mut cards = Vec::new();
     let mut paragraphs = Vec::new();
-    if preview && follow.is_some() {
-        // A tree-operation batch projects the Cards its creates and edits left, at their final
-        // addresses; a later move may rewrite an edited body's Links, so no receipt fingerprint is
-        // compared here.
-        let mut finals = BTreeSet::new();
-        for (receipt, item) in results.iter().zip(items) {
-            let tool = item["tool"].as_str().unwrap_or_default();
-            if crate::tree_ops::is_structural(tool) {
+    let mut previewed = BTreeMap::new();
+    if preview {
+        for (card_id, draft) in drafts {
+            let Some(address) = crate::coord::address_of_card_id(tx, &card_id)? else {
+                if !needs_confirm {
+                    bail!("draft receipt `{}` identifies a retired Card", draft.op_key);
+                }
                 continue;
+            };
+            let card = crate::load_card(tx, &address)?;
+            let observed = fingerprint_card(&card)?;
+            if observed != draft.fingerprint {
+                return Err(Conflict {
+                    address,
+                    reason: "current output differs from the final draft receipt".to_string(),
+                    observed_body: crate::parse_card_text(&card.text)?.body,
+                    observed_fingerprint: observed,
+                }
+                .into());
             }
-            if let Some(address) = refs.get(receipt["client_ref"].as_str().unwrap_or_default()) {
-                finals.insert(address.clone());
+            if !lean {
+                previewed.insert(address, card);
             }
         }
-        let previewed = finals
-            .iter()
-            .filter(|at| crate::target_exists(tx, at).unwrap_or(false))
-            .map(|at| crate::load_card(tx, at))
-            .collect::<Result<Vec<_>>>()?;
-        let rows = previewed.iter().map(|card| card.row_id).collect::<Vec<_>>();
-        let lock = crate::tree_lock::LockView::read(tx, Some(&rows))?;
-        for card in &previewed {
-            cards.push(crate::read::text_facts(tx, card, &lock, crate::read::TermLinks::Raw)?);
-        }
-    } else if preview {
-        // A preview projects its own simulation: it must still match the final receipt per address,
-        // so replaying a historical receipt after an independent edit is refused.
-        let mut expected = BTreeMap::new();
+    }
+    if preview && !lean {
         for receipt in &results {
             let result = &receipt["result"];
-            let address = result["address"]
-                .as_str()
-                .context("draft receipt missing address")?;
-            expected.insert(
-                address,
-                result["after_fingerprint"]
-                    .as_str()
-                    .context("draft receipt missing fingerprint")?,
-            );
-            if let Some(text) = result["owned_paragraph"]["text"].as_str() {
+            if let Some(text) = result["owned_paragraph"]["text"].as_str()
+                && let Some(address) = receipt_address(tx, result)?
+            {
                 let links = crate::model::read_links(text, str::to_string);
                 let kinds: BTreeSet<_> = links
                     .iter()
@@ -1331,28 +1697,12 @@ fn simulate(
                     .push(json!({"address":address,"body":text,"links":targets,"kinds":kinds}));
             }
         }
-        let mut previewed = Vec::new();
-        for (address, expected) in expected {
-            let observed = fingerprint(tx, address)?;
-            if observed != expected {
-                let card = crate::load_card(tx, address)?;
-                return Err(anyhow::Error::new(Conflict {
-                    address: address.to_string(),
-                    reason: "current output differs from the final draft receipt".to_string(),
-                    observed_body: crate::parse_card_text(&card.text)?.body,
-                    observed_fingerprint: observed,
-                }));
-            }
-            previewed.push(crate::load_card(tx, address)?);
-        }
-        // A preview's final projections carry the same Lock facts a committed read would show,
-        // read from the same uncommitted transaction (R208, S03-AC04).
         let rows = previewed
-            .iter()
+            .values()
             .map(|card| card.row_id)
             .collect::<Vec<_>>();
         let lock = crate::tree_lock::LockView::read(tx, Some(&rows))?;
-        for card in &previewed {
+        for card in previewed.values() {
             cards.push(crate::read::text_facts(
                 tx,
                 card,
@@ -1368,48 +1718,39 @@ fn simulate(
         cards,
         paragraphs,
         made,
-        plan,
-        replayed_all,
+        plan: follow.as_ref().map(Follow::plan),
+        replayed_all: written == 0,
     })
 }
 
-/// One item through the ordinary receipt, guard and writer path, unchanged by preview aggregation.
+/// Apply one new item and store its receipt in the same transaction.
 fn apply_item(
     conn: &rusqlite::Connection,
     root: &Path,
     access: crate::Access,
     tool: &str,
-    arguments: &Value,
+    mut arguments: Value,
     op_key: &str,
+    client_ref: &str,
     request_hash: &str,
     scope: &crate::scope::WriteScope,
-    made: &BTreeSet<String>,
-    tree: Option<&mut crate::link_index::Changes>,
+    made: &BTreeSet<CardId>,
+    changes: &mut crate::link_index::Changes,
+    tree_dispatch: bool,
+    track_moves: bool,
+    verified: BTreeMap<&str, &Draft>,
+    preview: bool,
 ) -> Result<ItemOutcome> {
-    let prior: Option<(String, String)> = conn
-        .query_row(
-            "SELECT request_hash,result_json FROM applied_ops WHERE op_key=?1",
-            [op_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((prior_hash, result_json)) = prior {
-        if prior_hash != request_hash {
-            bail!("operation key conflict: `{op_key}`");
-        }
-        let result: Value =
-            serde_json::from_str(&result_json).context("invalid stored operation result")?;
-        let address = result["address"]
-            .as_str()
-            .context("stored operation result missing address")?
-            .to_string();
-        return Ok(ItemOutcome::Replayed { address, result });
-    }
-    // A pure receipt replay is not a write; every new write meets the connection's Write scope.
-    scope.check(conn, tool, arguments, made)?;
-    if crate::tree_ops::is_structural(tool) {
-        let changes = tree.context("a tree operation runs only inside a structural batch")?;
-        let applied = crate::tree_ops::apply_tx(root, conn, access, tool, arguments, changes)?;
+    let _rewrites = scope.rewrite_guard(tool);
+    scope.check(conn, tool, &arguments, made)?;
+    let parent_card_id = if tool == "create_successor" {
+        let at = crate::ops::string_arg(&arguments, "at")?;
+        Some(crate::coord::card_id_of(conn, &at)?)
+    } else {
+        None
+    };
+    let (mut result, wrote, tree) = if tree_dispatch {
+        let applied = crate::tree_ops::apply_tx(root, conn, access, tool, &arguments, changes)?;
         let mut result = json!({
             "address": applied.address,
             "moved": applied.mapping,
@@ -1418,56 +1759,175 @@ fn apply_item(
             "plan": applied.lines,
         });
         applied.accepted.attach(&mut result);
-        conn.execute("INSERT INTO applied_ops(op_key,request_hash,result_json,committed_at) VALUES(?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![op_key,request_hash,result.to_string()])?;
-        return Ok(ItemOutcome::Tree {
-            address: applied.address.clone(),
-            result,
-            applied,
+        (result, applied.changed, Some(applied))
+    } else {
+        let before = if tool == "edit_card" {
+            let at = arguments["at"].as_str().context("missing edit at")?;
+            let card = crate::load_card(conn, at)?;
+            access.ensure_writable(card.workspace)?;
+            let before = fingerprint_card(&card)?;
+            guard_edit(conn, &arguments, &card, &before)?;
+            let fields = arguments
+                .as_object_mut()
+                .context("edit arguments must be an object")?;
+            if let Some(expected) = fields.remove("card_id") {
+                let expected = expected.as_str().context("card_id must be a string")?;
+                if crate::coord::card_id_of_row(conn, card.row_id)? != expected {
+                    return Err(Conflict {
+                        address: card.address,
+                        reason: "edit target card_id mismatch".to_string(),
+                        observed_body: crate::parse_card_text(&card.text)?.body,
+                        observed_fingerprint: before,
+                    }
+                    .into());
+                }
+            }
+            if let Some(heads) = fields.remove("auto_term_heads") {
+                guard_auto_term_heads(conn, &heads)?;
+            }
+            Some(before)
+        } else {
+            None
+        };
+        let (mut result, wrote) = if tool == "edit_card"
+            && arguments.get("owned_paragraph").is_some()
+        {
+            owned_paragraph(
+                root,
+                conn,
+                access,
+                &arguments,
+                before.as_deref().expect("edit base"),
+            )?
+        } else {
+            if tool == "edit_card" {
+                let fields = arguments
+                    .as_object_mut()
+                    .context("edit arguments must be an object")?;
+                fields.remove("base_fingerprint");
+                fields.remove("base_receipt");
+            }
+            if tool == "create_successor" && side_before(&arguments) {
+                crate::ops::write_card_as_into(
+                    root,
+                    conn,
+                    access,
+                    tool,
+                    &arguments,
+                    Some(&mut *changes),
+                )?
+            } else {
+                crate::ops::write_card_as(root, conn, access, tool, &arguments)?
+            }
+        };
+        if wrote && track_moves && result.get("moved").is_none() {
+            let at = result["address"]
+                .as_str()
+                .context("write result missing address")?;
+            changes.resync(conn, at)?;
+        }
+        result["before_fingerprint"] = json!(before);
+        (result, wrote, None)
+    };
+
+    if let Some(parent_card_id) = parent_card_id {
+        result["parent_card_id"] = json!(parent_card_id);
+    }
+    let has_card_output = !tree_dispatch
+        || matches!(tool, "insert_card" | "move_card" | "move_span" | "indent" | "outdent");
+    if has_card_output {
+        let address = result["address"]
+            .as_str()
+            .context("write result missing address")?;
+        let card = crate::load_card(conn, address)?;
+        let card_id = crate::coord::card_id_of_row(conn, card.row_id)?;
+        result["client_binding"] = json!({
+            "ref": client_ref,
+            "card_id": card_id,
+            "address_at_execution": address,
         });
+        result["card_id"] = json!(card_id);
+        result["after_fingerprint"] = json!(fingerprint_card(&card)?);
     }
-    let before = if tool == "edit_card" {
-        let at = arguments["at"].as_str().context("missing edit at")?;
-        access.ensure_writable(crate::load_card(conn, at)?.workspace)?;
-        Some(fingerprint(conn, at)?)
-    } else {
-        None
+    let mut rewrites = serde_json::Map::new();
+    let mut record_rewrite = |card_id: &str, draft: &Draft, at: &str| -> Result<()> {
+        let after = fingerprint(conn, at)?;
+        if after != draft.fingerprint {
+            rewrites.insert(
+                card_id.to_string(),
+                json!({
+                    "op_key": draft.op_key,
+                    "before": draft.fingerprint,
+                    "after": after,
+                }),
+            );
+        }
+        Ok(())
     };
-    if let Some(before) = &before {
-        guard_edit(conn, arguments, before)?;
-    }
-    let mut write_arguments = arguments.clone();
-    if tool == "edit_card" {
-        write_arguments
-            .as_object_mut()
-            .unwrap()
-            .remove("base_fingerprint");
-        write_arguments
-            .as_object_mut()
-            .unwrap()
-            .remove("base_receipt");
-    }
-    let (mut result, wrote) = if tool == "edit_card" && arguments.get("owned_paragraph").is_some() {
-        owned_paragraph(root, conn, arguments, before.as_deref().expect("edit base"))?
+    if let Some(applied) = &tree {
+        // Tree writers collect and resync their surviving sources in the same transaction.
+        for (card_id, at) in &applied.changed_live_sources {
+            if let Some(draft) = verified.get(card_id.as_str()) {
+                record_rewrite(card_id, draft, at)?;
+            }
+        }
     } else {
-        crate::mcp::write_card_as(root, conn, access, tool, &write_arguments)?
-    };
-    let address = result["address"]
-        .as_str()
-        .context("write result missing address")?
-        .to_string();
-    result["before_fingerprint"] = json!(before);
-    result["after_fingerprint"] = json!(fingerprint(conn, &address)?);
-    conn.execute("INSERT INTO applied_ops(op_key,request_hash,result_json,committed_at) VALUES(?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",rusqlite::params![op_key,request_hash,result.to_string()])?;
-    Ok(ItemOutcome::Written {
-        address,
+        for (card_id, draft) in verified {
+            if let Some(at) = crate::coord::address_of_card_id(conn, card_id)? {
+                record_rewrite(card_id, draft, &at)?;
+            }
+        }
+    }
+    if !rewrites.is_empty() {
+        result["draft_rewrites"] = Value::Object(rewrites);
+    }
+    if !preview && wrote && (tree.is_some() || result.get("moved").is_some()) {
+        // The batch fills this from the finalized transaction revision.
+        result["archive_revision"] = Value::Null;
+    }
+    result["identity_hash"] = json!(true);
+    conn.execute(
+        "INSERT INTO applied_ops(op_key,request_hash,result_json,committed_at)
+         VALUES(?1,?2,?3,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        rusqlite::params![op_key, request_hash, result.to_string()],
+    )?;
+    Ok(ItemOutcome {
         result,
         wrote,
+        tree,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_items_reject_raw_base_before_opening_the_archive() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let item = json!({
+            "tool": "edit_card",
+            "op_key": "base/unit/1/edit/card",
+            "client_ref": "0",
+            "arguments": { "at": "0/1", "body": "Replacement", "base": "Stored text" },
+        });
+        let mut guarded_item = item.clone();
+        guarded_item["arguments"]["base"] = Value::Null;
+        guarded_item["arguments"]["base_fingerprint"] = json!("0".repeat(64));
+        let mut top_level_base = item.clone();
+        top_level_base["arguments"].as_object_mut().unwrap().remove("base");
+        top_level_base["base"] = json!("Stored text");
+
+        for args in [
+            json!({ "items": [item.clone()] }),
+            json!({ "preview": true, "preview_items": [guarded_item] }),
+            json!({ "items": [top_level_base] }),
+        ] {
+            let error = apply(temp.path(), &args, &mut Default::default()).unwrap_err();
+            assert!(error.to_string().contains("do not accept raw `base`"), "{error:#}");
+        }
+        assert!(!crate::db_path(temp.path()).exists());
+    }
 
     /// S07-AC06/R0245: the service's receipt projection adds a nonempty Term name in one explicit
     /// field, and a Card without one keeps exactly its old projection. Both hex values are the
@@ -1676,6 +2136,345 @@ mod tests {
         json!({"op_key": format!("tree/unit/1/step/i{n}"), "client_ref": format!("t{n}"), "tool": tool, "arguments": arguments})
     }
 
+    #[test]
+    fn follow_carries_handle_destinations_and_refuses_secondary_coordinates() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let host = crate::connection::run(
+            root, crate::Access::Agent, "create_connection_tree", &json!({"title": "Host Tree"}),
+        ).unwrap();
+        let tree = host["tree"].as_str().unwrap();
+        let filing_path = format!("{tree}/0");
+        let secondary_path = format!("{tree}/1");
+        crate::connection::run(
+            root, crate::Access::Agent, "add_coordinate",
+            &json!({"tree": tree, "parent": filing_path, "target_at": "0/2", "edge": "direct"}),
+        ).unwrap();
+        let conn = crate::open_db(root).unwrap();
+        let id = crate::coord::card_id_of(&conn, "0/2").unwrap();
+        conn.execute(
+            "INSERT INTO card_handles(handle, card_id, origin_tree_id, local_seq)
+             VALUES('~7#4', ?1, '~7', 4)",
+            [&id],
+        ).unwrap();
+
+        let head_bookmark = format!(
+            "place:{}",
+            crate::coord::identity(&conn, &id).unwrap().unwrap().filing_coord_id.unwrap(),
+        );
+        let items = [
+            tree_item(0, "move_card", json!({"at": filing_path, "after": "~7#4"})),
+            tree_item(1, "move_card", json!({"at": "1/1", "side_of": "~7#4"})),
+            tree_item(2, "insert_card", json!({"before": secondary_path})),
+            tree_item(3, "edit_card", json!({
+                "at": "1/1", "auto_term_heads": [{"at": head_bookmark, "card_id": id, "term": ""}],
+            })),
+        ];
+        let mut follow = Follow::start(&conn, &items).unwrap();
+        assert_eq!(
+            follow.start,
+            BTreeSet::from([tree.to_string(), "0/2".into(), "1/1".into()])
+        );
+        assert_eq!(follow.address(&filing_path).unwrap(), tree);
+        assert_eq!(follow.address("~7#4").unwrap(), "0/2");
+
+        follow.renamed(&BTreeMap::from([("0/2".into(), "0/3".into())]));
+        for field in ["after", "side_of", "before", "at"] {
+            let mut args = json!({});
+            args[field] = json!("~7#4");
+            assert_eq!(follow.translate("move_card", &args).unwrap()[field], "0/3");
+        }
+        let edit = follow.translate("edit_card", &items[3]["arguments"]).unwrap();
+        assert_eq!(edit["auto_term_heads"][0]["at"], "0/3");
+        assert!(follow.address("0/3").is_err(), "a vacant start address cannot follow");
+        let error = follow.address(&secondary_path).unwrap_err();
+        assert!(error.to_string().contains("Secondary Coordinate"), "{error:#}");
+        follow.removed(&BTreeSet::from(["0/3".into()]));
+        for literal in ["0/2", "~7#4"] {
+            let error = follow.address(literal).unwrap_err();
+            assert!(error.to_string().contains("card_deleted_in_batch"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn batch_move_request_treats_empty_destinations_as_omitted() {
+        for (tool, source) in [("move_card", "at"), ("move_span", "from")] {
+            let mut args = json!({"after": "0/2", "before": "", "side_of": ""});
+            args[source] = json!("0/1");
+            let canonical = request(tool, &args).unwrap();
+            assert_eq!(canonical["arguments"]["after"], "0/2");
+            assert!(canonical["arguments"].get("before").is_none());
+            assert!(canonical["arguments"].get("side_of").is_none());
+        }
+    }
+
+    #[test]
+    fn an_edit_with_the_wrong_card_id_rolls_back_the_batch() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let conn = crate::open_db(root).unwrap();
+        let original = fingerprint(&conn, "0/1").unwrap();
+        let other = fingerprint(&conn, "0/2").unwrap();
+        let wrong_id = crate::coord::card_id_of(&conn, "0/1").unwrap();
+        drop(conn);
+        let items = [
+            tree_item(0, "edit_card", json!({
+                "at": "0/1", "base_fingerprint": original, "body": "An earlier edit."
+            })),
+            tree_item(1, "edit_card", json!({
+                "at": "0/2", "base_fingerprint": other, "card_id": wrong_id, "body": "Wrong Card."
+            })),
+        ];
+        let error = apply(root, &json!({"items": items}), &mut Default::default()).unwrap_err();
+        let conflict = error.downcast_ref::<Conflict>().expect("typed write conflict");
+        assert_eq!(conflict.address, "0/2");
+        assert!(conflict.reason.contains("card_id mismatch"));
+        let conn = crate::open_db(root).unwrap();
+        assert_eq!(fingerprint(&conn, "0/1").unwrap(), original);
+        assert_eq!(fingerprint(&conn, "0/2").unwrap(), other);
+    }
+
+    #[test]
+    fn an_edit_refuses_a_term_head_that_opted_out() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let conn = crate::open_db(root).unwrap();
+        let opted_out = "# Equilibrium\n\n术语：Equilibrium\n自动链接：否\n自动链接理由：Avoid ambiguity.\n";
+        conn.execute(
+            "UPDATE cards SET card_type = 'term', term_name = 'Equilibrium', text = ?1
+             WHERE location = '1/1'",
+            [opted_out],
+        ).unwrap();
+        let source = crate::load_card(&conn, "0/2").unwrap();
+        let base = fingerprint_card(&source).unwrap();
+        let paragraph = crate::parse_card_text(&source.text).unwrap().body;
+        let source_id = crate::coord::card_id_of_row(&conn, source.row_id).unwrap();
+        let head_id = crate::coord::card_id_of(&conn, "1/1").unwrap();
+        let item = tree_item(0, "edit_card", json!({
+            "at": "0/2", "base_fingerprint": base, "card_id": source_id,
+            "auto_term_heads": [{"at": "1/1", "card_id": head_id, "term": "Equilibrium"}],
+            "owned_paragraph": {"text": paragraph, "adopt_legacy": true},
+        }));
+        let error = apply(root, &json!({"items": [item.clone()]}), &mut Default::default())
+            .unwrap_err();
+        let conflict = error.downcast_ref::<Conflict>().expect("typed write conflict");
+        assert_eq!(conflict.address, "1/1");
+        assert!(conflict.reason.contains("opted out"));
+        assert!(!has_receipt(&conn, item["op_key"].as_str().unwrap()).unwrap());
+
+        conn.execute(
+            "UPDATE cards SET text = ?1 WHERE location = '1/1'",
+            ["# Equilibrium\n\n术语：Equilibrium\n"],
+        ).unwrap();
+        let accepted = apply(root, &json!({"items": [item]}), &mut Default::default()).unwrap();
+        assert_eq!(accepted["results"][0]["result"]["owned_paragraph"]["adopted"], true);
+    }
+
+    #[test]
+    fn replaying_a_create_cannot_expand_a_narrower_scope() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let create = tree_item(0, "create_successor", json!({
+            "at": "0/2", "title": "Original successor"
+        }));
+        let committed = apply(root, &json!({"items": [create]}), &mut Default::default())
+            .expect("create under open scope");
+        let allowed = root.join("narrow.allow");
+        std::fs::write(&allowed, "1/1\n").expect("allow an unrelated Card");
+        let mut scope = crate::scope::WriteScope::from_args(&[
+            "--allow".to_string(),
+            allowed.to_str().expect("allow-list path").to_string(),
+        ]).expect("narrower scope");
+
+        let replay = apply(root, &json!({"items": [create]}), &mut scope).expect("replay");
+        assert_eq!(replay["results"][0]["replayed"], true);
+        assert_eq!(replay["results"][0]["result"], committed["results"][0]["result"]);
+
+        let edit = tree_item(1, "edit_card", json!({
+            "at": "@@t0", "base_receipt": create["op_key"], "body": "Unauthorized edit."
+        }));
+        let error = apply(root, &json!({"items": [create, edit]}), &mut scope)
+            .expect_err("the replay must confer no write authority");
+        let refusal = error.downcast_ref::<crate::scope::Refusal>().expect("scope refusal");
+        let refusal = refusal.value();
+        assert_eq!(refusal["error"], "scope_refused");
+        assert_eq!(refusal["reason"], "not_listed");
+        assert_eq!(refusal["item"]["index"], 1);
+    }
+
+    #[test]
+    fn replay_grants_follow_the_original_beneath_parent_after_its_address_is_reused() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let allow = root.join("empty.allow");
+        let beneath = root.join("parent.beneath");
+        std::fs::write(&allow, "").expect("empty allow list");
+        let scope_beneath = |parent: &str| {
+            std::fs::write(&beneath, parent).expect("write beneath list");
+            crate::scope::WriteScope::from_args(&[
+                "--allow".to_string(),
+                allow.to_str().unwrap().to_string(),
+                "--beneath".to_string(),
+                beneath.to_str().unwrap().to_string(),
+            ])
+            .expect("beneath scope")
+        };
+        let create = tree_item(0, "create_successor", json!({
+            "at": "0/1|a", "kind": "side", "title": "Child"
+        }));
+        apply(root, &json!({"items": [create]}), &mut scope_beneath("0/1|a"))
+            .expect("create beneath the original parent");
+
+        let swap = json!([tree_item(1, "reorder", json!({
+            "parent": "0/1", "side": ["0/1|b", "0/1|a"]
+        }))]);
+        let plan = apply(root, &json!({"items": swap, "preview": true}), &mut Default::default())
+            .expect("plan sibling swap");
+        apply(
+            root,
+            &json!({"items": swap, "confirm": plan["plan_hash"]}),
+            &mut Default::default(),
+        )
+        .expect("swap the parents");
+        assert_eq!(plan["plan"]["moved"]["0/1|a"], "0/1|b");
+        assert_eq!(plan["plan"]["moved"]["0/1|b"], "0/1|a");
+
+        let edit = tree_item(2, "edit_card", json!({
+            "at": "@@t0", "base_receipt": create["op_key"], "body": "Continued."
+        }));
+        let resume = json!({"items": [create, edit]});
+        let error = apply(root, &resume, &mut scope_beneath("0/1|a"))
+            .expect_err("the replacement parent cannot confer a grant");
+        let refusal = error.downcast_ref::<crate::scope::Refusal>().expect("scope refusal");
+        assert_eq!(refusal.value()["reason"], "not_listed");
+
+        let done = apply(root, &resume, &mut scope_beneath("0/1|b"))
+            .expect("replay beneath the original parent's live address");
+        assert_eq!(done["results"][0]["replayed"], true);
+        assert_eq!(done["results"][1]["result"]["address"], "0/1|b|a");
+    }
+
+    #[test]
+    fn adopting_an_unchanged_paragraph_rejects_a_legacy_empirical_math_hybrid() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let seed = tree_item(0, "create_successor", json!({
+            "at": "0/2", "title": "Model", "body": "Existing paragraph."
+        }));
+        apply(root, &json!({"items": [seed]}), &mut Default::default()).expect("seed Card");
+        let conn = crate::open_db(root).expect("open archive");
+        conn.execute(
+            "UPDATE cards SET card_type='model', model_level='empirical', math_form='theorem'
+             WHERE location='0/3'",
+            [],
+        ).expect("seed legacy metadata");
+        let base = fingerprint(&conn, "0/3").expect("legacy fingerprint");
+        drop(conn);
+        let adopt = tree_item(1, "edit_card", json!({
+            "at": "0/3", "base_fingerprint": base,
+            "owned_paragraph": {"adopt_legacy": true, "text": "Existing paragraph."}
+        }));
+        let error = apply(root, &json!({"items": [adopt]}), &mut Default::default())
+            .expect_err("adopting should reject the hybrid");
+        assert!(error.to_string().contains("an empirical Model Card cannot have a Math form"));
+        let conn = crate::open_db(root).expect("reopen archive");
+        assert!(!has_receipt(&conn, adopt["op_key"].as_str().unwrap()).unwrap());
+    }
+
+    #[test]
+    fn lean_side_before_preview_checks_rewrites_and_rejects_an_independent_edit() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let items = json!([
+            tree_item(
+                0,
+                "create_successor",
+                json!({
+                    "at": "0/2", "title": "Source", "body": "See [[0/1|a]]."
+                })
+            ),
+            tree_item(
+                1,
+                "create_successor",
+                json!({
+                    "at": "0/1", "kind": "side", "before": "0/1|a", "title": "New first sibling"
+                })
+            ),
+        ]);
+        let request = json!({"items": items, "preview": true, "lean": true});
+        let preview = apply(root, &request, &mut Default::default()).expect("preview");
+        assert_eq!(preview["complete"], true);
+        let done = apply(root, &json!({"items": items}), &mut Default::default()).expect("commit");
+        assert_eq!(done["results"][1]["result"]["moved"]["0/1|a"], "0/1|b");
+        assert_eq!(
+            apply(root, &request, &mut Default::default()).expect("replayed preview")["complete"],
+            true,
+        );
+
+        let archive = crate::open_db(root).expect("open archive");
+        let card = crate::load_card(&archive, "0/3").expect("source");
+        assert_eq!(
+            crate::parse_card_text(&card.text).unwrap().body,
+            "See [[0/1|b]]."
+        );
+        let base = fingerprint_card(&card).expect("base");
+        drop(archive);
+        let edit = tree_item(
+            2,
+            "edit_card",
+            json!({
+                "at": "0/3", "base_fingerprint": base, "body": "Independent edit."
+            }),
+        );
+        apply(root, &json!({"items": [edit]}), &mut Default::default()).expect("independent edit");
+        let error = apply(root, &request, &mut Default::default()).expect_err("stale preview");
+        assert!(error.downcast_ref::<Conflict>().is_some(), "{error:#}");
+    }
+
+    #[test]
+    fn replay_binds_an_edit_to_the_live_identity_of_a_shifted_card() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let create = tree_item(
+            0,
+            "create_successor",
+            json!({
+                "at": "0/1", "kind": "side", "title": "Scoped Card"
+            }),
+        );
+        apply(root, &json!({"items": [create]}), &mut Default::default()).expect("create");
+
+        let shift = tree_item(
+            1,
+            "create_successor",
+            json!({
+                "at": "0/1", "kind": "side", "before": "0/1|b", "title": "New sibling"
+            }),
+        );
+        apply(root, &json!({"items": [shift]}), &mut Default::default()).expect("shift");
+
+        let edit = tree_item(
+            2,
+            "edit_card",
+            json!({
+                "at": "@@t0", "base_receipt": create["op_key"], "title": "Updated Card"
+            }),
+        );
+        let done = apply(
+            root,
+            &json!({"items": [create, edit]}),
+            &mut Default::default(),
+        )
+        .expect("replay and edit");
+        assert_eq!(done["results"][0]["result"]["address"], "0/1|c");
+        assert_eq!(done["results"][1]["result"]["address"], "0/1|d");
+        assert_eq!(
+            done["results"][0]["result"]["card_id"],
+            done["results"][1]["result"]["card_id"],
+        );
+        assert_eq!(title_at(root, "0/1|d").as_deref(), Some("Updated Card"));
+    }
+
     fn title_at(root: &Path, at: &str) -> Option<String> {
         let conn = crate::open_db(root).expect("open");
         crate::load_card(&conn, at)
@@ -1754,13 +2553,20 @@ mod tests {
         let root = temp.path();
         let first = json!([tree_item(0, "move_card", json!({"at": "0/1|b", "before": "0/1|a"}))]);
         let plan = apply(root, &json!({"items": first, "preview": true}), &mut Default::default()).expect("preview");
+        let base_revision = plan["archive_revision"].as_u64().expect("preview revision");
+        assert!(plan["results"][0]["result"].get("archive_revision").is_none());
         let done = apply(root, &json!({"items": first, "confirm": plan["plan_hash"]}), &mut Default::default())
             .expect("commit");
         assert_eq!(done["applied"], true, "{done}");
+        let conn = crate::open_existing_db(root).expect("open committed archive");
+        let commit_revision = crate::link_index::revision(&conn).expect("committed revision");
+        assert!(commit_revision > base_revision);
+        assert_eq!(done["results"][0]["result"]["archive_revision"], commit_revision);
         assert_eq!(title_at(root, "0/1|a").as_deref(), Some("乙"));
         let replay = apply(root, &json!({"items": first, "confirm": plan["plan_hash"]}), &mut Default::default())
             .expect("replay");
         assert_eq!(replay["results"][0]["replayed"], true);
+        assert_eq!(replay["results"][0]["result"]["archive_revision"], commit_revision);
         let mixed = json!([
             tree_item(0, "move_card", json!({"at": "0/1|b", "before": "0/1|a"})),
             tree_item(1, "move_card", json!({"at": "0/2", "side_of": "1/1"})),
@@ -1769,6 +2575,34 @@ mod tests {
             .expect_err("mixed replay");
         assert!(format!("{error:#}").contains("replays completely or not at all"), "{error:#}");
     }
+
+    #[test]
+    fn side_before_batch_replays_the_committed_revision() {
+        let temp = tree_archive();
+        let root = temp.path();
+        let conn = crate::open_existing_db(root).expect("open archive");
+        let base_revision = crate::link_index::revision(&conn).expect("base revision");
+        let request = json!({"items": [tree_item(
+            0,
+            "create_successor",
+            json!({
+                "at": "0/1", "kind": "side", "before": "0/1|a", "title": "New first sibling"
+            }),
+        )]});
+
+        let committed = apply(root, &request, &mut Default::default()).expect("commit");
+        let result = &committed["results"][0]["result"];
+        assert_eq!(result["moved"]["0/1|a"], "0/1|b");
+        let commit_revision = crate::link_index::revision(&conn).expect("committed revision");
+        assert!(commit_revision > base_revision);
+        assert_eq!(result["archive_revision"], commit_revision);
+
+        let replay = apply(root, &request, &mut Default::default()).expect("replay");
+        assert_eq!(replay["results"][0]["replayed"], true);
+        assert_eq!(&replay["results"][0]["result"], result);
+        assert_eq!(crate::link_index::revision(&conn).unwrap(), commit_revision);
+    }
+
     /// Every Regular Card by its unique title: its address and the titles its Links reach (`?` for a
     /// target that names no Card).
     fn identities(root: &Path) -> BTreeMap<String, (String, Vec<String>)> {

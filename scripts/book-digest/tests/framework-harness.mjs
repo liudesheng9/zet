@@ -1623,6 +1623,9 @@ function runtime(kind, opts = {}) {
       modelJobLists.push({ step, jobs })
       return { ok: true, step, jobs: jobs.length, faults: Number(line.faults || 0), unowned: line.unowned || [], report: line.report || null, file: saved(`${step}-jobs.json`, jobs) }
     }
+    if (step === 'review-audit') {
+      return { ok: true, step, needs_split: false, split: 0, fix: 0 }
+    }
     if (step === 'report') {
       const r = call(`zt-digest model -Step report -Work "${work}" -Staging "${out}"`)
       return { ok: true, step, models: r.models || [], file: `${out}\\models\\drive\\report.json` }
@@ -3448,7 +3451,7 @@ for (const which of ['econ', 'math']) {
   }
   const growLoad = lib.loadBlueprint(path.join(root, 'scripts', 'idea-grow', 'workflow', 'zt-idea-grow.blueprint.json'))
   const grow = lib.build(growLoad.bp, lib.loadModules(growLoad.dirs))
-  check(grow.modules['zt-grow-cycle'] === '14' && grow.modules['zt-workflow-lib'] === '19', `lock: the idea-grow build carries zt-grow-cycle v13 and the shared zt-workflow-lib v10 (${grow.modules['zt-grow-cycle']})`)
+  check(grow.modules['zt-grow-cycle'] === '15' && grow.modules['zt-workflow-lib'] === '20', `lock: the idea-grow build carries zt-grow-cycle v15 and the shared zt-workflow-lib v20 (${JSON.stringify(grow.modules)})`)
   // S6: both workflows read the Lock with the one shared function; neither keeps a copy of its own.
   check(grow.script.includes('function ztLockRefusal(') && grow.script.includes('card_locked at ${where}') && !grow.script.includes('const lockRefusal = (text) =>') && !grow.script.includes('stopOnLock'), 'lock: the idea-grow build reads the Lock with the shared seam, not its own copy')
   check(!builds.econ.script.includes('v.code === ZD_LOCK || v.error === ZD_LOCK') && (builds.econ.script.match(/function ztLockRefusal\(/g) || []).length === 1, 'lock: the digest build keeps no copy of the Lock reader')
@@ -3496,8 +3499,16 @@ for (const which of ['econ', 'math']) {
   check(prep && /'-Apply', '-Brief'/.test(scriptOf(which)), `S1 ${which}: prepare runs one book-steps.ps1 step and the step script keeps its brief line`)
   const link = bookCalls.find((c) => c.step === 'link-prepare')
   check(link && /prepare-link/.test(scriptOf(which)), `S1 ${which}: prepare-link is one book-steps.ps1 step and the step script keeps its brief line`)
-  // #177: the plan-status read is the fill step's own first command, in the one model-steps.ps1 call.
-  check(modelCalls.some((c) => /-Step fill /.test(c.cmd)) && /'fill'\s*\{[\s\S]*plan-status/.test(modelScript), `S10 ${which}: each model batch reads the plans the architect wrote (model -Step plan-status, in the fill step)`)
+  // The fill step passes its batch to the compiler, which reads the architect's plans.
+  const fillStep = /^    'fill' \{([\s\S]*?)^    \}/m.exec(modelScript)?.[1] ?? ''
+  check(
+    modelCalls.some((c) => /-Step fill /.test(c.cmd)) &&
+      fillStep.includes("Batch-File 'fill-batches.json'") &&
+      fillStep.includes('Save $batchName') &&
+      /'model', '-Step', 'fill',[^\n]*\n\s*'-BatchesFile', \(Join-Path \$Drive \$batchName\)/.test(fillStep) &&
+      fillStep.includes('$r.json.batches'),
+    `S10 ${which}: fill sends its batch manifest to the model compiler and reads the batch result`,
+  )
 }
 {
   // S10: the architect answers "planned", but no plan.json was written: the batch builds nothing.
@@ -3626,7 +3637,7 @@ for (const which of ['econ', 'math']) {
   // model lanes: the blocks run side by side, so one block is the steps of its lane (-Lane l1) up to its finish.
   const laneOne = modelCalls.filter((c) => /-Lane l1\b/.test(c.cmd)).map((c) => c.step)
   const first = laneOne.slice(0, laneOne.indexOf('finish') + 1)
-  check(first.join(',') === 'start,brief,fill,derive,review,close,explain,explain-apply,finish', `#177/#195: one block's drive steps run start, brief, fill, derive, review, close, explain, explain-apply, finish in that order (${order.join(',')})`)
+  check(first.join(',') === 'start,brief,fill,derive,review,review-audit,close,explain,explain-apply,finish', `#177/#195: one block's drive steps run start, brief, fill, derive, review, review-audit, close, explain, explain-apply, finish in that order (${order.join(',')})`)
   // atkinson2015lectures: up to eight lanes; only the stage's first start releases a stopped run's claims, and every
   // other start keeps the claims the other lanes hold.
   const starts = modelCalls.filter((c) => c.step === 'start')
@@ -3692,14 +3703,15 @@ for (const which of ['econ', 'math']) {
 
 // ================================================================================================================
 // zt-model-lib v19 (rotunno2026industrial/4|a, 2026-11-13): a model the brief resumes keeps its accepted build. Its
-// batch calls no architect and runs no fill, derive or review; the close rounds and the report still run over it.
+// batch skips the architect, fill, derive and review. It still closes and runs Explain (Wave 6, P07).
 // ================================================================================================================
 {
   const { modelCalls, calls } = await run('econ', { ...base, figures: false }, { modelResumed: true })
   const steps = modelCalls.map((c) => c.step)
   const seen = [...new Set(steps)].join(', ')
   check(steps.includes('brief') && steps.includes('close'), `v19: a resumed batch briefs and closes (${seen})`)
-  check(!steps.some((st) => ['fill', 'derive', 'review', 'explain'].includes(st)), `v19: a resumed batch runs no fill, derive, review or explain (${seen})`)
+  check(!steps.some((st) => ['fill', 'derive', 'review'].includes(st)), `v19: a resumed batch runs no fill, derive or review (${seen})`)
+  check(steps.includes('explain') && steps.includes('explain-apply'), `P07: a resumed batch runs explain and explain-apply (${seen})`)
   const architects = calls.filter((c) => /^plan: /.test(String(c.label || ''))).map((c) => c.label)
   check(!architects.length, `v19: a resumed batch calls no Sonnet architect (${architects.join(', ') || 'none'})`)
 }

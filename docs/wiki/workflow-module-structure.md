@@ -14,8 +14,8 @@ paths:
   - "scripts/book-digest/tests/model-steps.tests.ps1"
   - "scripts/book-digest/tests/math-steps.tests.ps1"
   - "docs/workflow-module-structure-proposal.md"
-synced: f1a113d96258
-updated: 2026-12-01
+synced: cbd3c82ebe3b
+updated: 2026-12-08
 ---
 
 # Workflow module structure
@@ -105,19 +105,21 @@ One call runs one chain of the Cited stages (#221). Every step prints one compac
 
 ### `model-steps.ps1`
 
-One call runs one step of the model layer (#177). `zt-model-lib`'s `modelStep` runs it as a DeepSeek drive job through a Haiku manager, and `compileBatch` lists its content jobs through `runJobs`; since #194 every content job after the brief continues the model's conversation, and the math variant's review step carries `-IndependentReview`. Since #195 the batch also runs its own explain round after `close`, and `finish-batch` completes the Explain units the batch wrote. A block: `start` (releases a stopped run's Model claims, runs the book's `list-models`, claims up to eight ready Model units with the two-hour lease, names the block's models) → per batch `brief` → the Sonnet architect → `fill` (plan-status, the batch's one `model-deps -Units` command, its `defer`, and the fill, in one process) → `derive` → `review`/`split` rounds → `close` rounds (`-Report`) → `explain` (one job per model, `-Batch`, from the architect's design) → `explain-apply` (and one fix job per refused part, at most three rounds) → `report` when a close round still sent follow-ups → `finish` (one `zt-digest finish-batch` for the block's units, which also records the Explain units of the models it explained, then the gate).
+One call runs one step of the model layer (#177). `zt-model-lib`'s `modelStep` runs it as a DeepSeek drive job through a Haiku manager, and `compileBatch` lists its content jobs through `runJobs`; since #194 every content job after the brief continues the model's conversation, and the math variant's review step carries `-IndependentReview`. Since #195 the batch also runs its own explain round after `close`, and `finish-batch` completes the Explain units the batch wrote. A block: `start` (releases a stopped run's Model claims, runs the book's `list-models`, claims up to eight ready Model units with the two-hour lease, names the block's models) → per batch `brief` → the Sonnet architect → `fill` (one native claim-bound command) → `derive` → `review`/`split` rounds → `close` rounds (`-Report`) → `explain` (one job per model, `-Batch`, from the architect's design) → `explain-apply` (and one fix job per refused part, at most three rounds) → `report` when a close round still sent follow-ups → `finish` (one `zt-digest finish-batch` for the block's units, which also records the Explain units of the models it explained, then the gate).
 
 | Step | Does | Prints |
 |---|---|---|
 | `start` | releases the Model claims a stopped run left, lists the Model Cards, claims the block, names its models | `{ok, units, claimed, models, missing, file, gate}` |
-| `brief` | the brief jobs of one batch | `{ok, step, jobs, file, skipped}` |
-| `fill` | plan-status, one `model-deps -Units`, the defer, the fill | `{ok, step, plans, deferred, jobs, derive, file}` |
+| `brief` | The brief jobs for one batch and resumed jobs for accepted builds with unwritten parts | `{ok, step, jobs, file, skipped, resumed}` |
+| `fill` | `scripts/book-digest/model-steps.ps1` requires nonempty `-Models` and matching held claims, then calls `model -Step fill -Staging $Out -BatchesFile <file> -RenewUnits <file>` once with a `jobs_file` in the batch specification | `{ok, partial, failed, step, plans, deferred, statuses, jobs, derive, review, file}` |
 | `derive` / `review` / `split` | that chain's jobs (a composer `-Need` string for split); `review` passes `-IndependentReview` to the compiler when the variant's profile sets it (#194) | `{ok, step, jobs, file}` |
 | `close` | the build faults back once; its last round writes the report | `{ok, step, jobs, faults, unowned, report, file}` |
-| `explain` | one explain job per model of the batch, continuing its conversation, carrying the architect's `explain` design (`-Batch`); `-Models` names the batch (#195) | `{ok, step, jobs, parts, file}` |
+| `explain` | one explain job per model of the batch, continuing its conversation, carrying the architect's `explain` design (`-Batch`); `-Models` receives admitted and resumed models when `compileBatch` enters Explain | `{ok, step, jobs, parts, file}` |
 | `explain-apply` | the explanation answers of the batch: accepted text written, one fix job per refused part (its follow-up continues the same conversation) | `{ok, step, jobs, applied, refused, blocked, file}` |
 | `report` | one report per model of the batch | `{ok, step, models, file}` |
 | `finish` | the block's checked completions in one command, and the gate; `explain_done`/`explain_ready` carry the Explain units the batch finished or left ready (#195) | `{ok, results, done, failed, gate, explain_done, explain_ready}` |
+
+Fill returns `ok: true` and the clean jobs when a sibling fails during planning. The reply includes `partial: true`, the failed addresses and the per-model statuses. A typed planning stop, a missing result or a command failure with no jobs returns `ok: false`. A successful batch whose models all defer has zero jobs.
 
 ### `book-steps.ps1`
 
@@ -148,6 +150,8 @@ One call runs one block of one book-level stage (#176). `zt-digest-lib`'s `bookS
 ### `math-steps.ps1`
 
 One call to `scripts/book-digest/math-steps.ps1` runs one mathematics stage step. Claude Code's `zt-math-lib` runs it as a DeepSeek drive job and dispatches the jobs through Haiku managers. The target `/zt-math-digest-swarm` calls it from `_shared/zt_digest_swarm_core.py` via the PowerShell step interface (`-Out`). Native Rust math calls use `-Staging`. Every step prints one compact JSON line. Plan steps save their job lists in `<staging>\math\drive`. [Math swarm restart map](../agents/zt-math-digest-swarm-job-map.md)
+
+`Settle` claims up to 16 units per page with `-Lease 1800` and verifies each against the stage's retained evidence.
 
 `Planning-Stop` reads typed `card_locked` or `scope_refused` from a native math reply's `code` or `error`. `Fail-PlanningStop` exits via `Send-StepFail` before the wrapper can save jobs or continue to `ledger math`. The compact failure carries the code, layer, message, tree, and available Lock ID, with the full refusal in the detail file. An untyped native exit 2 follows the ordinary failure path (A4).
 
@@ -255,6 +259,10 @@ A module change follows the review checklist:
   Claude agents instead of one per relayed command.
 
 ## Change history
+
+- `2026-12-08` — Astra A5. `model-steps.ps1 -Step fill` passes the native jobs file destination and forwards clean jobs from a mixed-result batch. `model-steps.tests.ps1` covers the handoff when the compiler exits 1.
+
+- `2026-12-08` — Model fill uses one native command with explicit batch and renewal inputs, resumed Models retain Explain work, and math settlement claims 16 units per page.
 
 - `2026-12-02` — `term-steps.ps1 -Step finish`: widened the self-review verdict prefix regex from `^(.+-r\d{3}-).*$` to `^(.+-r\d+-).*$` so 4-digit Term row verdicts (`r1000+`, e.g., `mascolell1995microeconomic` with 1,266 terms) rebind cleanly without colliding with neighboring rows (`term-steps.tests.ps1` 83).
 - `2026-12-01` — Documented typed math planning stops (A4), explicit state-bucket counting on resume (A16), and the shared wrapper contract for the target math swarm.

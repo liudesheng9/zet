@@ -312,25 +312,25 @@ fn a_slow_card_is_marked_pending_then_named() {
 /// shows the pending mark from `pendingStage`; a dropped answer never toasts or falls back.
 #[test]
 fn load_pointer_applies_only_its_latest_answer() {
-    let start = APP_JS.find("async function loadPointer()").expect("loadPointer");
+    let start = APP_JS.find("async function route()").expect("route");
     let load = &APP_JS[start..start + APP_JS[start..].find("\n  }\n").unwrap()];
     for needle in [
         "const seq = pointerLoads.begin();",
         "new AbortController()",
         "pointerAbort.abort()",
-        "if (!pointerLoads.isLatest(seq)) return;",
+        "pointerLoads.isLatest(seq)",
         "showPending(",
     ] {
-        assert!(load.contains(needle), "loadPointer lacks `{needle}`:\n{load}");
+        assert!(load.contains(needle), "route lacks `{needle}`:\n{load}");
     }
-    let checks = load.matches("if (!pointerLoads.isLatest(seq)) return;").count();
+    let checks = load.matches("if (!current()) return;").count();
     assert!(checks >= 3, "after the Card answer, its error and the tree answer: {checks}");
     let catch = &load[load.find("} catch (error) {").expect("the error path")..];
     assert!(
-        catch.find("if (!pointerLoads.isLatest(seq)) return;").unwrap() < catch.find("toast(").unwrap(),
-        "a superseded request never toasts"
+        catch.find("if (!current()) return;").unwrap() < catch.find("fail(error);").unwrap(),
+        "a superseded request never toasts: {catch}"
     );
-    assert!(APP_JS.contains("async function api(path, body, signal)"), "api passes a signal to fetch");
+    assert!(APP_JS.contains("async function api(path, body, signal"), "api passes a signal to fetch");
     assert!(APP_CSS.contains(".reader.pending"), "the pending reader has its look");
 }
 
@@ -410,9 +410,10 @@ fn the_locks_fingerprint_moves_with_the_locks_only() {
 /// inbound entry for `+N more` and the Term uses.
 #[test]
 fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
-    let start = APP_JS.find("  async function refresh() {").expect("refresh");
+    let start = APP_JS.find("  function refresh(").expect("refresh");
     let refresh = &APP_JS[start..start + APP_JS[start..].find("\n  }\n").unwrap()];
-    assert!(refresh.contains("overview.locks !== state.locksPrint"), "{refresh}");
+    assert!(refresh.contains("overview.locks && overview.locks === state.locksPrint"), "{refresh}");
+    assert!(APP_JS.contains("|| overview.locks !== state.locksPrint) await refresh(overview);"));
     assert!(!refresh.contains("api('overview'), api('spreads'), api('locks')"), "no Locks read on every refresh");
     assert!(APP_JS.contains("card.inbound_near"), "the Map's arcs come from inbound_near");
     for needle in [
@@ -421,7 +422,8 @@ fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
         "(await cardWith(card, 'text')).text",
         "referredBy(await cardWith(card, 'inbound'))",
         "(await cardWith(card, 'inbound')).term_uses",
-        "state.locksPrint = locks ? overview.locks : null;",
+        "if (locks && finish.locks === overview.locks)",
+        "state.locksPrint = overview.locks;",
     ] {
         assert!(APP_JS.contains(needle), "app.js lacks `{needle}`");
     }

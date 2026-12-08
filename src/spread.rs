@@ -10,7 +10,7 @@
 //! and a deleted Card leaves every Spread.
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,13 +30,44 @@ pub(crate) fn load(conn: &Connection) -> Result<Value> {
             row.get(0)
         })
         .optional()?;
-    Ok(stored
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| normalize(&value).ok())
-        .unwrap_or_else(empty))
+    match stored {
+        Some(text) => normalize(&serde_json::from_str(&text)?),
+        None => Ok(empty()),
+    }
 }
 
-/// Replace every Spread with `value`, checked and normalized; returns what was kept.
+pub(crate) struct SaveSpreads {
+    pub(crate) base: Value,
+    pub(crate) doc: Value,
+}
+
+pub(crate) enum SaveOutcome {
+    Saved(Value),
+    Conflict(Value),
+}
+
+pub(crate) fn compare_and_save(conn: &mut Connection, save: SaveSpreads) -> Result<SaveOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = load(&tx)?;
+    let base = normalize(&save.base)?;
+    let doc = normalize(&save.doc)?;
+
+    // A retry still carries the base from before the original save.
+    if current == doc {
+        tx.commit()?;
+        return Ok(SaveOutcome::Saved(current));
+    }
+    if current != base {
+        return Ok(SaveOutcome::Conflict(current));
+    }
+
+    store(&tx, &doc)?;
+    tx.commit()?;
+    Ok(SaveOutcome::Saved(doc))
+}
+
+/// Seed a checked and normalized Spread document for tests.
+#[cfg(test)]
 pub(crate) fn save(conn: &Connection, value: &Value) -> Result<Value> {
     let normalized = normalize(value)?;
     store(conn, &normalized)?;
@@ -224,6 +255,73 @@ mod tests {
     #[test]
     fn an_archive_without_spreads_has_none() {
         assert_eq!(load(&conn()).unwrap(), empty());
+    }
+
+    #[test]
+    fn corrupt_stored_spreads_are_refused_by_load_and_follow() {
+        let conn = conn();
+        let mapping = BTreeMap::from([("1/1".to_string(), "1/2".to_string())]);
+        for (stored, expected) in [
+            ("{", "EOF while parsing an object"),
+            (r#"{"spreads": "no"}"#, "spreads must be a list"),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO metadata(key, value) VALUES(?1, ?2)",
+                params![KEY, stored],
+            )
+            .unwrap();
+
+            let error = load(&conn).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            let error = follow(&conn, &mapping, &BTreeSet::new()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            let after: String = conn
+                .query_row("SELECT value FROM metadata WHERE key = ?1", [KEY], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(after, stored);
+        }
+    }
+
+    #[test]
+    fn a_retried_spread_save_succeeds_and_a_stale_edit_conflicts() {
+        let mut conn = conn();
+        let base = json!({ "spreads": [] });
+        let doc = spread(json!([{ "at": "1/1", "x": 10.04, "y": 0 }]));
+        let expected = json!({ "current": "a", "spreads": [{
+            "id": "a", "name": "Firms", "cards": [{ "at": "1/1", "x": 10.0, "y": 0.0 }],
+        }] });
+
+        for _ in 0..2 {
+            let outcome = compare_and_save(
+                &mut conn,
+                SaveSpreads {
+                    base: base.clone(),
+                    doc: doc.clone(),
+                },
+            )
+            .unwrap();
+            let SaveOutcome::Saved(saved) = outcome else {
+                panic!("the original save and its retry must both succeed");
+            };
+            assert_eq!(saved, expected);
+            assert_eq!(load(&conn).unwrap(), expected);
+        }
+
+        let outcome = compare_and_save(
+            &mut conn,
+            SaveSpreads {
+                base,
+                doc: spread(json!([])),
+            },
+        )
+        .unwrap();
+        let SaveOutcome::Conflict(current) = outcome else {
+            panic!("a different edit from the stale base must conflict");
+        };
+        assert_eq!(current, expected);
+        assert_eq!(load(&conn).unwrap(), expected);
     }
 
     #[test]

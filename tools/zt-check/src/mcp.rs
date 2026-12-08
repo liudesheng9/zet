@@ -7,7 +7,8 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -108,11 +109,13 @@ pub fn current_child_edit_patience() -> u64 {
 /// The read limit a program client asks its own `zt mcp` for (`ZT_READ_LIMIT_BYTES`, zt 0.53.1).
 const READ_LIMIT: usize = 64 * 1024 * 1024;
 
-/// The longest reply line the client reads: the archive's own maximum read limit (256 MiB), so it is always above
-/// the read limit the client asks for, and still a bound on a runaway line. atkinson2015lectures (2026-11-02): with
-/// 32,000 Term uses in one book the whole-archive `list_links` reply (a tool the read limit does not bound) passed the
-/// former 32 MiB cap, below the 64 MiB the client asks for, and Link preparation stopped with `transport_closed`.
-const MAX_REPLY_LINE: usize = 256 * 1024 * 1024;
+/// The longest reply line the client reads: kept well above the archive's `ZT_READ_LIMIT_BYTES` cap (256 MiB)
+/// while still bounding a runaway line.
+/// - atkinson2015lectures (2026-11-02): with 32,000 Term uses in one book the whole-archive `list_links` reply
+///   (a tool the read limit does not bound) passed 32 MiB and needed 256 MiB.
+/// - stein2005real (2026-12-07): at ~630k distinct links across the archive, `list_links` (`content[0].text` +
+///   `structuredContent`) reached ~260 MiB on one line and tripped 256 MiB with `transport_closed`.
+const MAX_REPLY_LINE: usize = 1024 * 1024 * 1024;
 
 /// How long a command waits for the configured service restart path before it reports an
 /// infrastructure fault (R320). Every stage's archive work begins with this resolution.
@@ -216,17 +219,125 @@ fn run_bounded(
         .spawn()
         .with_context(|| format!("failed to query `{program} {argument}`"))?;
     let until = Instant::now() + timeout;
-    loop {
-        if child.try_wait()?.is_some() {
-            return Ok(Some(child.wait_with_output()?));
-        }
-        if Instant::now() >= until {
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    std::thread::scope(|scope| {
+        let stdout = scope.spawn(move || drain_observation_pipe(stdout, until, observation_pipe_bytes));
+        let stderr = scope.spawn(move || drain_observation_pipe(stderr, until, observation_pipe_bytes));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(
+                        until.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)),
+                    );
+                }
+                Ok(None) => break Ok(None),
+                Err(error) => break Err(error),
+            }
+        };
+        if !matches!(status, Ok(Some(_))) {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let stdout = stdout.join().map_err(|_| anyhow::anyhow!("stdout reader panicked"))?;
+        let stderr = stderr.join().map_err(|_| anyhow::anyhow!("stderr reader panicked"))?;
+        match (status?, stdout?, stderr?) {
+            (Some(status), Some(stdout), Some(stderr)) => {
+                Ok(Some(std::process::Output { status, stdout, stderr }))
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
+/// A scoped reader must be able to stop even if another process still owns the write end.
+/// Read only after the platform reports available bytes or EOF, and share the child's deadline.
+fn drain_observation_pipe<P: Read>(
+    mut pipe: P,
+    until: Instant,
+    available: impl Fn(&P, Instant) -> io::Result<Option<usize>>,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 8192];
+    while let Some(count) = available(&pipe, until)? {
+        if count == 0 {
+            return Ok(Some(bytes));
+        }
+        let limit = count.min(buffer.len());
+        match pipe.read(&mut buffer[..limit]) {
+            Ok(0) => return Ok(Some(bytes)),
+            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn observation_pipe_bytes(
+    pipe: &impl std::os::fd::AsRawFd,
+    until: Instant,
+) -> io::Result<Option<usize>> {
+    let mut fd = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+        let millis = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
+        // This thread is the only reader. POLLIN and POLLHUP let its next read make progress.
+        match unsafe { libc::poll(&mut fd, 1, millis) } {
+            0 => continue,
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            _ => return Ok(Some(usize::MAX)),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn observation_pipe_bytes(
+    pipe: &impl std::os::windows::io::AsRawHandle,
+    until: Instant,
+) -> io::Result<Option<usize>> {
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, HANDLE};
+    // PeekNamedPipe works on the anonymous pipes created by Command. Its windows-sys module
+    // requires an additional feature, so bind just this function.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: HANDLE,
+            buffer: *mut std::ffi::c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+    }
+    while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+        let mut available = 0;
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(), std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), &mut available, std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error().map(|code| code as u32) {
+                Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Ok(Some(0)),
+                _ => Err(error),
+            };
+        }
+        if available > 0 {
+            return Ok(Some(available as usize));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    Ok(None)
 }
 
 /// R320: resolves the service before archive work and waits at most `wait` for the configured
@@ -493,14 +604,88 @@ impl Zt {
         self.exchange(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": arguments } }),Some(id),tool)
     }
 
-    /// One tool call; its result is the JSON text of the reply's content.
+    /// One tool call, decoding structured content or the legacy JSON text.
     pub fn call(&mut self, tool: &str, arguments: Value) -> Result<Value> {
         let reply = self.request(tool, arguments)?;
-        let text = reply_text(&reply);
         if let Some(message) = reply_error(&reply) {
             bail!("zt: {message}");
         }
-        serde_json::from_str(&text).with_context(|| format!("{tool}: the answer is not JSON"))
+        reply_value(reply).with_context(|| format!("{tool}: the answer is not JSON"))
+    }
+
+    /// Read the Links to these targets in one archive and revision across all chunks and pages.
+    pub fn list_links_for(
+        &mut self,
+        targets: &[String],
+        expected_revision: Option<u64>,
+    ) -> Result<Value> {
+        let mut seen_targets = HashSet::new();
+        let targets: Vec<&str> = targets
+            .iter()
+            .map(String::as_str)
+            .filter(|target| seen_targets.insert(*target))
+            .collect();
+        let mut revision = expected_revision;
+        let mut identity = None;
+        let mut links = Vec::new();
+        let mut seen_links = HashSet::new();
+        for chunk in targets.chunks(500).chain(targets.is_empty().then_some(&[][..])) {
+            let mut arguments = json!({ "targets": chunk, "limit": 2000 });
+            let mut cursors = HashSet::new();
+            loop {
+                let mut page = self.call("list_links", arguments.clone()).map_err(|err| {
+                    if err.to_string().contains("changing_view") {
+                        err.context("incomplete link read: changing view")
+                    } else {
+                        err
+                    }
+                })?;
+                let current = page["archive_revision"]
+                    .as_u64()
+                    .context("incomplete link read: changing view (missing archive_revision)")?;
+                if *revision.get_or_insert(current) != current {
+                    bail!("incomplete link read: changing view across archive revisions");
+                }
+                let current_identity = page.get("archive_identity")
+                    .filter(|identity| !identity.is_null())
+                    .context("incomplete link read: changing view (missing archive_identity)")?;
+                if current_identity["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
+                    bail!("incomplete link read: changing view (missing or empty archive_identity.id)");
+                }
+                if &*identity.get_or_insert_with(|| current_identity.clone()) != current_identity {
+                    bail!("incomplete link read: changing view (archive identity changed across chunks or pages)");
+                }
+
+                let complete = page["complete"] == true;
+                if !complete {
+                    let next = page["next_cursor"]
+                        .as_str()
+                        .filter(|cursor| !cursor.is_empty())
+                        .context("incomplete link read: changing view (missing next_cursor)")?;
+                    if !cursors.insert(next.to_owned()) {
+                        bail!("incomplete link read: changing view (repeated next_cursor)");
+                    }
+                    arguments["cursor"] = json!(next);
+                }
+                let rows = page["links"]
+                    .as_array_mut()
+                    .context("incomplete link read: missing links")?;
+                for link in rows.drain(..) {
+                    // A Handle and the filing address may appear in different chunks.
+                    if let (Some(source), Some(target)) =
+                        (link["source"].as_str(), link["target"].as_str())
+                        && !seen_links.insert((source.to_owned(), target.to_owned()))
+                    {
+                        continue;
+                    }
+                    links.push(link);
+                }
+                if complete {
+                    break;
+                }
+            }
+        }
+        Ok(json!({ "archive_revision": revision, "archive_identity": identity, "links": links }))
     }
 
     /// A body-free identity/revision probe for immutable preparation binding.
@@ -533,187 +718,171 @@ impl Zt {
         Ok(read)
     }
 
-    /// Bounded Card read that also verifies and returns coherent `archive_identity` across every chunk.
+    /// Bounded Card read that verifies archive and Card identities across chunks.
     pub fn cards_with_identity(
         &mut self,
         addresses: &[String],
         view: &str,
     ) -> Result<(CardRead, Option<Value>)> {
-        let mut cards = Vec::new();
-        let mut revision: Option<u64> = None;
-        let mut identity: Option<Value> = None;
-        let mut offset = 0;
-        let mut width = 200;
-        let mut first = true;
-        while first || offset < addresses.len() {
-            first = false;
-            let chunk = &addresses[offset..(offset + width).min(addresses.len())];
-            let reply = self.request("get_cards", json!({"addresses":chunk,"view":view}))?;
-            if let Some(message) = reply_error(&reply) {
-                let fault = reply["result"]
-                    .get("structuredContent")
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        serde_json::from_str(&reply_text(&reply)).unwrap_or(Value::Null)
-                    });
-                if fault["code"] == "read_limit"
-                    && matches!(
-                        fault["limit_kind"].as_str(),
-                        Some("reply_bytes" | "addresses")
-                    )
-                    && chunk.len() > 1
-                {
-                    width = chunk.len() / 2;
-                    first = true;
-                    continue;
-                }
-                bail!("zt: {message}");
-            }
-            let value: Value = serde_json::from_str(&reply_text(&reply))
-                .context("incomplete Card read: answer is not JSON")?;
-            let rows = value["cards"]
-                .as_array()
-                .context("incomplete Card read: missing cards array")?;
-            let missing = value["missing"]
-                .as_array()
-                .context("incomplete Card read: missing missing-address list")?;
-            if value["complete"] != true || !missing.is_empty() || rows.len() != chunk.len() {
-                bail!(
-                    "incomplete Card read: {} of {} required addresses; missing {}",
-                    rows.len(),
-                    chunk.len(),
-                    value["missing"]
-                );
-            }
-            for (at, row) in chunk.iter().zip(rows) {
-                if row["address"].as_str() != Some(at) {
-                    bail!("incomplete Card read: result order/address mismatch at `{at}`");
-                }
-            }
-            let current = value["archive_revision"]
-                .as_u64()
-                .context("incomplete Card read: missing archive revision")?;
-            if revision.is_some_and(|old| old != current) {
-                bail!("incomplete Card read: changing view across archive revisions");
-            }
-            if let Some(chunk_id) = value.get("archive_identity").filter(|v| !v.is_null()) {
-                if identity.as_ref().is_some_and(|old| old != chunk_id) {
-                    bail!("incomplete Card read: changing read view (archive identity changed across chunks)");
-                }
-                identity = Some(chunk_id.clone());
-            }
-            revision = Some(current);
-            cards.extend(rows.iter().cloned());
-            offset += chunk.len();
-        }
+        let decoded = read_card_chunks(addresses, 200, true, |chunk| {
+            self.request("get_cards", json!({"addresses": chunk, "view": view}))
+        })?;
         Ok((
             CardRead {
-                cards,
-                archive_revision: revision.context("incomplete Card read: no revision")?,
+                cards: decoded.resolved.into_iter().map(|(_, card)| card).collect(),
+                archive_revision: decoded.revision,
             },
-            identity,
+            Some(decoded.identity),
         ))
     }
 
     /// Reads optional addresses in bounded chunks without failing on missing targets.
     /// Splits chunks on `read_limit`, validates each chunk against the core `get_cards` contract
     /// (`cards.len() + missing.len() == chunk.len()`, `complete == missing.is_empty()`),
-    /// enforces one coherent `archive_revision`, and preserves ordered `(requested, card)` pairs (H9).
+    /// verifies archive and Card identities, and preserves ordered `(requested, card)` pairs (H9).
     pub fn cards_optional(&mut self, addresses: &[String], view: &str) -> Result<OptionalCardRead> {
-        if addresses.is_empty() {
-            let reply = self.call("get_cards", json!({"addresses": [], "view": view}))?;
-            let rev = reply["archive_revision"]
-                .as_u64()
-                .context("incomplete Card read: missing archive revision")?;
-            return Ok(OptionalCardRead {
-                cards: Vec::new(),
-                resolved: Vec::new(),
-                missing: Vec::new(),
-                archive_revision: rev,
-            });
-        }
-        let mut cards = Vec::new();
-        let mut resolved = Vec::new();
-        let mut missing = Vec::new();
-        let mut revision: Option<u64> = None;
-        let mut offset = 0usize;
-        let mut width = 64usize;
-        while offset < addresses.len() {
-            let end = (offset + width).min(addresses.len());
-            let chunk = &addresses[offset..end];
-            let reply = self.request("get_cards", json!({"addresses": chunk, "view": view}))?;
-            if let Some(message) = reply_error(&reply) {
-                let fault = reply["result"]
-                    .get("structuredContent")
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        serde_json::from_str(&reply_text(&reply)).unwrap_or(Value::Null)
-                    });
-                if fault["code"] == "read_limit"
-                    && matches!(
-                        fault["limit_kind"].as_str(),
-                        Some("reply_bytes" | "addresses")
-                    )
-                    && chunk.len() > 1
-                {
-                    width = chunk.len() / 2;
-                    continue;
-                }
-                bail!("zt: {message}");
-            }
-            let value: Value = serde_json::from_str(&reply_text(&reply))
-                .context("incomplete Card read: answer is not JSON")?;
-            let (chunk_resolved, chunk_missing, current) = parse_optional_chunk(chunk, &value)?;
-            if revision.is_some_and(|old| old != current) {
-                bail!("incomplete Card read: changing view across archive revisions");
-            }
-            revision = Some(current);
-            for (req, card) in chunk_resolved {
-                cards.push(card.clone());
-                resolved.push((req, card));
-            }
-            missing.extend(chunk_missing);
-            offset += chunk.len();
-        }
+        let decoded = self.read_optional_cards(addresses, view)?;
         Ok(OptionalCardRead {
-            cards,
-            resolved,
-            missing,
-            archive_revision: revision.context("incomplete Card read: no revision")?,
+            // Existing callers consume both public projections as owned Values.
+            cards: decoded.resolved.iter().map(|(_, card)| card.clone()).collect(),
+            resolved: decoded.resolved,
+            missing: decoded.missing,
+            archive_revision: decoded.revision,
+        })
+    }
+
+    /// Read one optional Card without materializing both of the bulk API's projections.
+    pub(crate) fn optional_card(&mut self, address: &str, view: &str) -> Result<Option<Value>> {
+        let decoded = self.read_optional_cards(&[address.to_owned()], view)?;
+        Ok(decoded.resolved.into_iter().next().map(|(_, card)| card))
+    }
+
+    fn read_optional_cards(&mut self, addresses: &[String], view: &str) -> Result<DecodedCards> {
+        read_card_chunks(addresses, 64, false, |chunk| {
+            self.request("get_cards", json!({"addresses": chunk, "view": view}))
         })
     }
 }
 
-fn is_positive_decimal(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('0')
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && s.parse::<u64>().is_ok()
+struct DecodedCards {
+    resolved: Vec<(String, Value)>,
+    missing: Vec<String>,
+    revision: u64,
+    identity: Value,
 }
 
-/// Matches the core permanent Connection-handle grammar (`src/coord.rs::Handle::parse`):
-/// `~<n>` or `~<n>#<k>`. Only permanent handles may resolve to a different canonical address.
-fn is_permanent_handle(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('~') else {
-        return false;
-    };
-    match rest.split_once('#') {
-        Some((tree, local)) => is_positive_decimal(tree) && is_positive_decimal(local),
-        None => is_positive_decimal(rest),
+fn read_card_chunks(
+    addresses: &[String],
+    mut width: usize,
+    required: bool,
+    mut request: impl FnMut(&[String]) -> Result<Value>,
+) -> Result<DecodedCards> {
+    let mut resolved = Vec::new();
+    let mut missing = Vec::new();
+    let mut archive = None;
+    let mut ids_by_address = HashMap::new();
+    let mut addresses_by_id = HashMap::new();
+    let mut found_by_request = HashMap::new();
+    let mut offset = 0;
+    loop {
+        let chunk = &addresses[offset..(offset + width).min(addresses.len())];
+        let reply = request(chunk)?;
+        if let Some(message) = reply_error(&reply) {
+            let fault = reply_value(reply).unwrap_or(Value::Null);
+            if fault["code"] == "read_limit"
+                && matches!(
+                    fault["limit_kind"].as_str(),
+                    Some("reply_bytes" | "addresses")
+                )
+                && chunk.len() > 1
+            {
+                width = chunk.len() / 2;
+                continue;
+            }
+            bail!("zt: {message}");
+        }
+        let mut value = reply_value(reply)
+            .context("incomplete Card read: answer is not JSON")?;
+        let (chunk_resolved, chunk_missing, revision) = decode_card_chunk(chunk, &mut value)?;
+        let identity = value
+            .get("archive_identity")
+            .filter(|id| !id.is_null())
+            .context("incomplete Card read: missing archive_identity")?;
+        if identity["id"].as_str().is_none_or(|id| id.trim().is_empty()) {
+            bail!("incomplete Card read: missing or empty archive_identity.id");
+        }
+        let (first_revision, first_identity) =
+            archive.get_or_insert_with(|| (revision, identity.clone()));
+        if *first_revision != revision {
+            bail!("incomplete Card read: changing view across archive revisions");
+        }
+        if &*first_identity != identity {
+            bail!("incomplete Card read: changing read view (archive identity changed across chunks)");
+        }
+        if required && !chunk_missing.is_empty() {
+            bail!(
+                "incomplete Card read: {} of {} required addresses; missing {}",
+                chunk_resolved.len(),
+                chunk.len(),
+                value["missing"]
+            );
+        }
+        for (requested, card) in &chunk_resolved {
+            let address = card["address"]
+                .as_str()
+                .context("incomplete Card read: missing address")?;
+            let id = card["card_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty())
+                .with_context(|| {
+                    format!("incomplete Card read: returned Card for `{requested}` lacks `card_id`")
+                })?;
+            // Canonical addresses and Card IDs are one-to-one within this view. A repeated alias
+            // must also keep resolving to the same canonical Card.
+            let old_id = ids_by_address
+                .entry(address.to_owned())
+                .or_insert_with(|| id.to_owned());
+            let old_address = addresses_by_id
+                .entry(id.to_owned())
+                .or_insert_with(|| address.to_owned());
+            let old_target = found_by_request
+                .entry(requested.clone())
+                .or_insert_with(|| Some(address.to_owned()));
+            if old_id.as_str() != id || old_address.as_str() != address
+                || old_target.as_deref() != Some(address) {
+                bail!("incomplete Card read: changing read view (card_id or address changed for `{requested}`)");
+            }
+        }
+        for requested in &chunk_missing {
+            if found_by_request.entry(requested.clone()).or_insert(None).is_some() {
+                bail!("incomplete Card read: changing read view (Card `{requested}` became missing)");
+            }
+        }
+        resolved.extend(chunk_resolved);
+        missing.extend(chunk_missing);
+        offset += chunk.len();
+        if offset == addresses.len() {
+            return Ok(DecodedCards {
+                resolved,
+                missing,
+                revision,
+                identity: identity.clone(),
+            });
+        }
     }
 }
 
-/// Validates one `get_cards` chunk reply against the core contract (`src/read.rs:658-701`):
+/// Validates one `get_cards` chunk reply against the core contract in `src/read.rs`:
 /// every requested address is accounted for in order as either a returned card or a `missing` entry,
-/// and `complete == missing.is_empty()`. Ordinary addresses must match the returned card `address`
-/// exactly; only permanent handles (`~n` / `~n#k`) may resolve to a canonical address (H9).
-pub(crate) fn parse_optional_chunk(
+/// and `complete == missing.is_empty()`. A result matches its request by the canonical `address`
+/// or an echoed `requested` alias.
+fn decode_card_chunk(
     chunk: &[String],
-    value: &Value,
+    value: &mut Value,
 ) -> Result<(Vec<(String, Value)>, Vec<String>, u64)> {
-    let rows = value["cards"]
-        .as_array()
-        .context("incomplete Card read: missing cards array")?;
+    let Some(Value::Array(rows)) = value.get_mut("cards").map(Value::take) else {
+        bail!("incomplete Card read: missing cards array");
+    };
     let miss_arr = value["missing"]
         .as_array()
         .context("incomplete Card read: missing missing-address list")?;
@@ -759,11 +928,11 @@ pub(crate) fn parse_optional_chunk(
         .as_u64()
         .context("incomplete Card read: missing archive revision")?;
     let mut resolved = Vec::with_capacity(rows.len());
-    for (req, row) in found_reqs.into_iter().zip(rows.iter().cloned()) {
+    for (req, row) in found_reqs.into_iter().zip(rows) {
         let Some(row_addr) = row["address"].as_str().filter(|s| !s.is_empty()) else {
             bail!("incomplete Card read: returned card for `{req}` lacks `address`");
         };
-        if !is_permanent_handle(&req) && row_addr != req {
+        if row_addr != req.as_str() && row["requested"].as_str() != Some(req.as_str()) {
             bail!("incomplete Card read: requested `{req}` but received `{row_addr}`");
         }
         resolved.push((req, row));
@@ -774,10 +943,17 @@ pub(crate) fn parse_optional_chunk(
 #[derive(Clone, Debug)]
 pub struct OptionalCardRead {
     pub cards: Vec<Value>,
-    /// Ordered `(requested_address_or_handle, returned_card)` pairs.
+    /// Ordered `(requested_address_or_alias, returned_card)` pairs.
     pub resolved: Vec<(String, Value)>,
     pub missing: Vec<String>,
     pub archive_revision: u64,
+}
+
+fn reply_value(mut reply: Value) -> serde_json::Result<Value> {
+    if let Some(structured) = reply.pointer_mut("/result/structuredContent").filter(|v| !v.is_null()) {
+        return Ok(structured.take());
+    }
+    serde_json::from_str(&reply_text(&reply))
 }
 
 /// The text parts of a reply's content, joined by newlines.
@@ -822,18 +998,17 @@ impl Drop for Zt {
 }
 
 #[cfg(test)]
-mod reply_line_tests {
-    /// The client reads every reply the read limit it asks for allows, and a whole-archive `list_links`, which that
-    /// limit does not bound (atkinson2015lectures: over 32 MiB).
-    #[test]
-    fn the_reply_line_cap_stays_above_the_read_limit_the_client_asks_for() {
-        assert!(super::MAX_REPLY_LINE > super::READ_LIMIT);
-        assert!(super::MAX_REPLY_LINE >= 64 * 1024 * 1024 * 2, "room for a whole-archive Link list");
-    }
+pub(crate) use reply_line_tests::stub_tool;
 
-    #[test]
-    fn exchange_poisons_client_only_on_transport_errors() {
-        use super::*;
+#[cfg(test)]
+mod reply_line_tests {
+    use super::*;
+
+    fn stub_client(
+        respond: impl FnOnce(Receiver<Exchange>, Sender<std::result::Result<Value, String>>)
+            + Send
+            + 'static,
+    ) -> Zt {
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.args(["/C", "ping", "-n", "10", "127.0.0.1"]);
@@ -845,19 +1020,10 @@ mod reply_line_tests {
         };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let owned = owned::Owned::spawn(&mut cmd).unwrap();
-        let (cmd_tx, cmd_rx) = mpsc::channel::<Exchange>();
-        let (rep_tx, rep_rx) = mpsc::channel::<std::result::Result<Value, String>>();
-        let worker = std::thread::spawn(move || {
-            let _ = cmd_rx.recv();
-            let _ = rep_tx.send(Ok(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {"isError": true, "content": [{"type": "text", "text": r#"{"error":"locked"}"#}]}
-            })));
-            let _ = cmd_rx.recv();
-            let _ = rep_tx.send(Err("zt mcp closed".to_string()));
-        });
-        let mut zt = Zt {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (rep_tx, rep_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || respond(cmd_rx, rep_tx));
+        Zt {
             process: owned,
             commands: Some(cmd_tx),
             replies: rep_rx,
@@ -869,7 +1035,44 @@ mod reply_line_tests {
             initialization: Value::Null,
             declared: Vec::new(),
             poisoned: false,
-        };
+        }
+    }
+
+    pub(crate) fn stub_tool(mut response: impl FnMut(&Value) -> Value + Send + 'static) -> Zt {
+        stub_client(move |requests, replies| {
+            for request in requests {
+                let value = response(&request.message["params"]);
+                let reply = json!({
+                    "id": request.id,
+                    "result": {"content": [{"type": "text", "text": value.to_string()}]}
+                });
+                if replies.send(Ok(reply)).is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// The client reads every reply the read limit it asks for allows, and a whole-archive `list_links`, which that
+    /// limit does not bound (atkinson2015lectures: over 32 MiB).
+    #[test]
+    fn the_reply_line_cap_stays_above_the_read_limit_the_client_asks_for() {
+        assert!(super::MAX_REPLY_LINE > super::READ_LIMIT);
+        assert!(super::MAX_REPLY_LINE >= 64 * 1024 * 1024 * 2, "room for a whole-archive Link list");
+    }
+
+    #[test]
+    fn exchange_poisons_client_only_on_transport_errors() {
+        let mut zt = stub_client(|cmd_rx, rep_tx| {
+            let _ = cmd_rx.recv();
+            let _ = rep_tx.send(Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"isError": true, "content": [{"type": "text", "text": r#"{"error":"locked"}"#}]}
+            })));
+            let _ = cmd_rx.recv();
+            let _ = rep_tx.send(Err("zt mcp closed".to_string()));
+        });
         assert!(zt.is_alive());
         let app_err_reply = zt.request("edit_card", json!({})).unwrap();
         assert_eq!(reply_error(&app_err_reply).as_deref(), Some("locked"));
@@ -883,24 +1086,150 @@ mod reply_line_tests {
     }
 
     #[test]
-    fn parse_optional_chunk_rejects_short_replies_and_preserves_handle_order() {
-        use super::*;
+    fn link_reads_reject_missing_or_changed_archive_identity_at_the_same_revision() {
+        for (target_count, second_identity) in [(1, json!({"id": "B"})), (501, Value::Null)] {
+            let mut page = 0;
+            let mut zt = stub_tool(move |params| {
+                assert_eq!(params["name"], "list_links");
+                page += 1;
+                let more = target_count == 1 && page == 1;
+                let mut reply = json!({
+                    "archive_revision": 7, "links": [], "complete": !more,
+                    "next_cursor": more.then_some("page-two"),
+                });
+                if page == 1 {
+                    reply["archive_identity"] = json!({"id": "A"});
+                } else if !second_identity.is_null() {
+                    reply["archive_identity"] = second_identity.clone();
+                }
+                reply
+            });
+            let targets: Vec<_> = (0..target_count).map(|i| format!("K/{i}")).collect();
+            let error = zt.list_links_for(&targets, Some(7)).unwrap_err();
+            let expected = if target_count == 1 { "archive identity changed" } else { "missing archive_identity" };
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn required_and_optional_reads_reject_chunk_identity_changes() {
+        let cases = [
+            (Some("A"), "Card A", None),
+            (Some("B"), "Card A", Some("archive identity changed")),
+            (Some("A"), "Card B", Some("card_id or address changed")),
+            (None, "Card A", Some("missing archive_identity")),
+            (Some(""), "Card A", Some("missing or empty archive_identity.id")),
+            (Some("A"), "", Some("lacks `card_id`")),
+        ];
+        let mut zt = stub_client(move |requests, replies| {
+            for _ in 0..2 {
+                for (archive, card, _) in cases {
+                    let request = requests.recv().unwrap();
+                    assert_eq!(request.message["params"]["arguments"]["addresses"], json!(["K/1", "K/1"]));
+                    replies.send(Ok(json!({
+                        "id": request.id,
+                        "result": {"isError": true, "structuredContent": {"code": "read_limit", "limit_kind": "addresses"}}
+                    }))).unwrap();
+                    for (archive, card) in [(Some("A"), "Card A"), (archive, card)] {
+                        let request = requests.recv().unwrap();
+                        assert_eq!(request.message["params"]["arguments"]["addresses"], json!(["K/1"]));
+                        let mut value = json!({
+                            "cards": [{"requested": "K/1", "address": "K/1", "card_id": card}],
+                            "missing": [], "complete": true, "archive_revision": 7
+                        });
+                        if let Some(archive) = archive {
+                            value["archive_identity"] = if archive.is_empty() {
+                                json!({})
+                            } else {
+                                json!({"id": archive, "path": "archive"})
+                            };
+                        }
+                        if card.is_empty() {
+                            value["cards"][0].as_object_mut().unwrap().remove("card_id");
+                        }
+                        replies.send(Ok(json!({
+                            "id": request.id,
+                            "result": {
+                                "structuredContent": value,
+                                "content": [{"type": "text", "text": "legacy text is not JSON"}]
+                            }
+                        }))).unwrap();
+                    }
+                }
+            }
+        });
+        let addresses = ["K/1".to_string(), "K/1".to_string()];
+        for required in [true, false] {
+            for (_, _, expected) in cases {
+                let result = if required {
+                    zt.cards_with_identity(&addresses, "text").map(|(read, identity)| {
+                        assert_eq!(identity, Some(json!({"id": "A", "path": "archive"})));
+                        assert_eq!(read.archive_revision, 7);
+                        read.cards.len()
+                    })
+                } else {
+                    zt.cards_optional(&addresses, "text").map(|read| {
+                        assert_eq!(read.archive_revision, 7);
+                        assert_eq!(read.resolved.len(), 2);
+                        read.cards.len()
+                    })
+                };
+                if let Some(expected) = expected {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(expected), "{error}");
+                } else {
+                    assert_eq!(result.unwrap(), 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn required_and_optional_reads_resolve_aliases_to_filing_addresses() {
+        let aliases = ["place:79294029-e61d-4a64-8c1d-c5435a58ee2a", "~7/2|a", "~7#4"];
+        let addresses = aliases.map(str::to_owned);
+        let mut zt = stub_tool(move |params| {
+            assert_eq!(params["name"], "get_cards");
+            assert_eq!(params["arguments"]["addresses"], json!(aliases));
+            let cards: Vec<_> = aliases
+                .iter()
+                .map(|at| json!({"requested": at, "address": "1/2", "card_id": "Card A"}))
+                .collect();
+            json!({
+                "cards": cards, "missing": [], "complete": true,
+                "archive_revision": 7, "archive_identity": {"id": "A"}
+            })
+        });
+        let (required, _) = zt.cards_with_identity(&addresses, "text").unwrap();
+        let optional = zt.cards_optional(&addresses, "text").unwrap();
+        assert_eq!(required.cards, optional.cards);
+        assert_eq!(optional.resolved.len(), addresses.len());
+        assert!(optional.missing.is_empty());
+        for ((requested, row), alias) in optional.resolved.iter().zip(&addresses) {
+            assert_eq!(requested, alias);
+            assert_eq!(row["address"], "1/2");
+            assert_eq!(row["card_id"], "Card A");
+        }
+    }
+
+    #[test]
+    fn card_chunk_decoder_rejects_short_replies_and_preserves_handle_order() {
         let chunk = vec!["~7#4".to_string(), "K/missing".to_string(), "K/2".to_string()];
         // H9: short reply (`cards: [], missing: [], complete: false`) must be rejected.
-        let short = json!({ "cards": [], "missing": [], "complete": false, "archive_revision": 5 });
-        assert!(parse_optional_chunk(&chunk, &short).is_err());
+        let mut short = json!({ "cards": [], "missing": [], "complete": false, "archive_revision": 5 });
+        assert!(decode_card_chunk(&chunk, &mut short).is_err());
 
         // Valid chunk with handle resolution (`~7#4` -> canonical `1/2`) preserves ordered mapping.
-        let valid = json!({
+        let mut valid = json!({
             "cards": [
-                { "address": "1/2", "title": "Promoted" },
-                { "address": "K/2", "title": "Second" }
+                { "requested": "~7#4", "address": "1/2", "title": "Promoted" },
+                { "requested": "Other/2", "address": "K/2", "title": "Second" }
             ],
             "missing": ["K/missing"],
             "complete": false,
             "archive_revision": 5
         });
-        let (resolved, missing, rev) = parse_optional_chunk(&chunk, &valid).unwrap();
+        let (resolved, missing, rev) = decode_card_chunk(&chunk, &mut valid).unwrap();
         assert_eq!(rev, 5);
         assert_eq!(missing, vec!["K/missing"]);
         assert_eq!(resolved.len(), 2);
@@ -908,14 +1237,14 @@ mod reply_line_tests {
         assert_eq!(resolved[0].1["address"], "1/2");
         assert_eq!(resolved[1].0, "K/2");
 
-        // H9: an ordinary address must match the returned card address exactly; returning a
-        // different card (`Different/9` for `Other/4`) must fail closed.
+        // A row with neither identifier matching the request must fail closed.
         let wrong_card = json!({
             "cards": [{ "address": "Different/9", "title": "Wrong" }],
             "missing": [],
             "complete": true,
             "archive_revision": 5
         });
-        assert!(parse_optional_chunk(&["Other/4".to_string()], &wrong_card).is_err());
+        assert!(decode_card_chunk(&["Other/4".to_string()], &mut wrong_card.clone()).is_err());
+        assert!(decode_card_chunk(&["~7#4".to_string()], &mut wrong_card.clone()).is_err());
     }
 }

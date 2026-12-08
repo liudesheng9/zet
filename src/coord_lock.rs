@@ -60,21 +60,39 @@ CREATE INDEX IF NOT EXISTS lock_source_reviews_latest ON lock_source_reviews(loc
 ";
 
 fn triggers_sql() -> String {
+    let active_tree_lock = "l.unlocked_at IS NULL
+                     AND (l.root_address = t.public_key
+                          OR (t.role = 'topic' AND l.root_address = t.public_key || '/0'))";
     let locked = |side: &str| {
         format!(
-            "EXISTS (SELECT 1 FROM trees t JOIN locks l ON l.unlocked_at IS NULL
-                     AND (l.root_address = t.public_key
-                          OR (t.role = 'topic' AND l.root_address = t.public_key || '/0'))
+            "EXISTS (SELECT 1 FROM trees t JOIN locks l ON {active_tree_lock}
                      WHERE t.tree_id = {side}.tree_id)"
         )
     };
+    let filing_pinned = |identity: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM lock_pins p JOIN locks l ON l.lock_id = p.lock_id
+                     WHERE p.target_row = {identity}.card_row AND l.unlocked_at IS NULL)
+          OR EXISTS (SELECT 1 FROM lock_placement_pins p JOIN locks l ON l.lock_id = p.lock_id
+                     WHERE p.card_id = {identity}.card_id AND l.unlocked_at IS NULL)"
+        )
+    };
     let refuse = "BEGIN SELECT RAISE(ABORT, 'zt: card is in a locked tree'); END;";
+    let pinned_move = "RAISE(ABORT, 'zt: card is pinned by a locked tree (pinned-move)')";
     format!(
         "
 CREATE TRIGGER IF NOT EXISTS coord_lock_placement_insert BEFORE INSERT ON coordinates
 WHEN {new_tree} {refuse}
 CREATE TRIGGER IF NOT EXISTS coord_lock_placement_update BEFORE UPDATE ON coordinates
-WHEN {old_tree} OR {new_tree} {refuse}
+BEGIN
+    SELECT RAISE(ABORT, 'zt: card is in a locked tree') WHERE {old_tree} OR {new_tree};
+    SELECT {pinned_move}
+    WHERE (NEW.tree_id IS NOT OLD.tree_id OR NEW.parent_coord_id IS NOT OLD.parent_coord_id
+           OR NEW.edge IS NOT OLD.edge OR NEW.slot IS NOT OLD.slot)
+      AND EXISTS (SELECT 1 FROM card_identity i
+                  WHERE i.card_id = OLD.card_id AND i.filing_coord_id = OLD.coord_id
+                    AND i.status = 'live' AND ({coordinate_filing_pinned}));
+END;
 CREATE TRIGGER IF NOT EXISTS coord_lock_placement_delete BEFORE DELETE ON coordinates
 WHEN {old_tree} {refuse}
 CREATE TRIGGER IF NOT EXISTS coord_lock_edge_insert BEFORE INSERT ON coordinate_edges
@@ -93,9 +111,11 @@ BEGIN
     SELECT RAISE(ABORT, 'zt: card is in a locked tree')
     WHERE EXISTS (SELECT 1 FROM lock_members m JOIN locks l ON l.lock_id = m.lock_id
                   WHERE m.row_id = OLD.card_row AND l.unlocked_at IS NULL);
-    SELECT RAISE(ABORT, 'zt: card is pinned by a locked tree (pinned-move)')
-    WHERE EXISTS (SELECT 1 FROM lock_placement_pins p JOIN locks l ON l.lock_id = p.lock_id
-                  WHERE p.card_id = OLD.card_id AND l.unlocked_at IS NULL);
+    SELECT {pinned_move} WHERE {old_filing_pinned};
+    SELECT RAISE(ABORT, 'zt: card is in a locked tree')
+    WHERE EXISTS (SELECT 1 FROM coordinates c JOIN trees t ON t.tree_id = c.tree_id
+                  JOIN locks l ON {active_tree_lock}
+                  WHERE c.coord_id IN (OLD.filing_coord_id, NEW.filing_coord_id));
 END;
 CREATE TRIGGER IF NOT EXISTS coord_pin_no_delete BEFORE DELETE ON cards
 WHEN EXISTS (SELECT 1 FROM lock_placement_pins p JOIN locks l ON l.lock_id = p.lock_id
@@ -111,8 +131,11 @@ WHEN NEW.location LIKE '~%#%' AND EXISTS (SELECT 1 FROM locks l WHERE l.unlocked
       AND l.root_address = substr(NEW.location, 1, instr(NEW.location, '#') - 1))
 BEGIN SELECT RAISE(ABORT, 'zt: locked tree takes no new cards'); END;
 CREATE TRIGGER IF NOT EXISTS coord_lock_native_move_in BEFORE UPDATE OF location ON cards
-WHEN NEW.location IS NOT OLD.location AND NEW.location LIKE '~%#%' AND EXISTS (SELECT 1 FROM locks l
-      WHERE l.unlocked_at IS NULL AND l.root_address = substr(NEW.location, 1, instr(NEW.location, '#') - 1))
+WHEN NEW.location IS NOT OLD.location AND (NEW.location GLOB '~*#*' OR NEW.location LIKE '~%/%')
+ AND EXISTS (SELECT 1 FROM card_identity i JOIN coordinates c ON c.coord_id = i.filing_coord_id
+             JOIN trees t ON t.tree_id = c.tree_id
+             JOIN locks l ON l.root_address = t.public_key AND l.unlocked_at IS NULL
+             WHERE i.card_row = OLD.row_id AND i.status = 'live' AND t.role = 'connection')
 BEGIN SELECT RAISE(ABORT, 'zt: locked tree takes no new cards'); END;
 CREATE TRIGGER IF NOT EXISTS lock_source_reviews_append_only_update BEFORE UPDATE ON lock_source_reviews
 BEGIN SELECT RAISE(ABORT, 'zt: a source review is append-only'); END;
@@ -121,6 +144,8 @@ BEGIN SELECT RAISE(ABORT, 'zt: a source review is append-only'); END;
 ",
         new_tree = locked("NEW"),
         old_tree = locked("OLD"),
+        coordinate_filing_pinned = filing_pinned("i"),
+        old_filing_pinned = filing_pinned("OLD"),
     )
 }
 
@@ -701,4 +726,241 @@ fn verify_pins(
             format!("the stored pin for Coordinate `{coord_id}` has no live external source")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        conn: Connection,
+        origin: TreeRecord,
+        home: TreeRecord,
+        pinning_tree: TreeRecord,
+        card_id: String,
+        card_row: i64,
+        filing: String,
+        _temp: tempfile::TempDir,
+    }
+
+    const PIN_KINDS: [fn(&Fixture, i64); 2] = [link_pin, coordinate_pin];
+
+    fn fixture() -> Fixture {
+        let temp = tempfile::tempdir().expect("temporary archive");
+        crate::initialize_database(temp.path()).expect("initialize archive");
+        let create_tree = |title: &str| {
+            crate::connection::run(
+                temp.path(),
+                Access::Owner,
+                "create_connection_tree",
+                &json!({"title": title}),
+            )
+            .expect("create Connection tree")
+        };
+        let origin = create_tree("Handle origin");
+        let home = create_tree("Actual Home Tree");
+        let pinning_tree = create_tree("Pinning tree");
+        let card = crate::connection::run(
+            temp.path(),
+            Access::Owner,
+            "create_connection_card",
+            &json!({
+                "title": "Native Card", "body": "Body.", "tree": origin["tree"],
+                "parent_coord_id": origin["root_coord_id"], "edge": "direct",
+            }),
+        )
+        .expect("create native Card");
+        let conn = crate::open_db(temp.path()).expect("open archive");
+        let tree = |created: &Value| {
+            coord::tree_by_id(&conn, created["tree_id"].as_str().expect("Tree id"))
+                .expect("load Tree")
+                .expect("Tree record")
+        };
+        let origin = tree(&origin);
+        let home = tree(&home);
+        let pinning_tree = tree(&pinning_tree);
+        let card_id = card["card_id"].as_str().expect("Card id").to_string();
+        let identity = coord::identity(&conn, &card_id)
+            .expect("load identity")
+            .expect("identity");
+        let card_row = identity.card_row.expect("live Card row");
+        let filing = identity.filing_coord_id.expect("Filing Coordinate");
+        rehost(&conn, &filing, &home).expect("move Filing Coordinate to an unlocked Home Tree");
+        Fixture {
+            conn,
+            origin,
+            home,
+            pinning_tree,
+            card_id,
+            card_row,
+            filing,
+            _temp: temp,
+        }
+    }
+
+    fn rehost(conn: &Connection, coordinate: &str, tree: &TreeRecord) -> rusqlite::Result<usize> {
+        conn.execute(
+            "UPDATE coordinates SET tree_id = ?2,
+                 parent_coord_id = (SELECT coord_id FROM coordinates WHERE tree_id = ?2 AND edge = 'root')
+             WHERE coord_id = ?1",
+            params![coordinate, tree.tree_id],
+        )
+    }
+
+    // Seed a root-only Lock to exercise tree guards independently of member and pin snapshots.
+    fn lock_root(conn: &Connection, tree: &TreeRecord) -> i64 {
+        conn.execute(
+            "INSERT INTO locks(root_row, root_address, tree, workspace, locked_at, range_fingerprint, member_count)
+             SELECT card_row, ?1, ?2, owner_workspace, 'now', 'test', 1
+             FROM card_identity WHERE card_id = ?3",
+            params![tree.root_address(), tree.public_key, tree.root_card_id],
+        )
+        .expect("seed Lock");
+        conn.last_insert_rowid()
+    }
+
+    fn end_lock(conn: &Connection, lock_id: i64) {
+        conn.execute("UPDATE locks SET unlocked_at = 'now' WHERE lock_id = ?1", [lock_id])
+            .expect("end test Lock");
+    }
+
+    fn link_pin(f: &Fixture, lock_id: i64) {
+        f.conn.execute(
+            "INSERT INTO lock_pins(lock_id, source_row, target_row, target_address)
+             SELECT lock_id, root_row, ?2, (SELECT location FROM cards WHERE row_id = ?2)
+             FROM locks WHERE lock_id = ?1",
+            params![lock_id, f.card_row],
+        )
+        .expect("seed Link pin");
+    }
+
+    fn coordinate_pin(f: &Fixture, lock_id: i64) {
+        f.conn.execute(
+            "INSERT INTO lock_placement_pins(lock_id, placement_id, card_id, target_row, target_address,
+                                            observed_authored_fp, fp_version, observed_at_rev)
+             SELECT ?1, ?2, card_id, card_row, last_address, 'test', 1, 0
+             FROM card_identity WHERE card_id = ?3",
+            params![
+                lock_id,
+                coord::new_uuid().expect("pin Coordinate id"),
+                f.card_id,
+            ],
+        )
+        .expect("seed Coordinate pin");
+    }
+
+    fn add_secondary(f: &Fixture, tree: &TreeRecord, parent: &str) -> String {
+        let id = coord::new_uuid().expect("Secondary Coordinate id");
+        f.conn.execute(
+            "INSERT INTO coordinates(coord_id, tree_id, host_workspace, card_id, parent_coord_id, edge)
+             VALUES(?1, ?2, ?3, ?4, ?5, 'direct')",
+            params![id, tree.tree_id, tree.workspace.id(), f.card_id, parent],
+        )
+        .expect("add Secondary Coordinate in an unlocked tree");
+        id
+    }
+
+    fn refused(result: rusqlite::Result<usize>, message: &str) {
+        let error = result.expect_err("Lock trigger must refuse the statement");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[test]
+    fn native_move_checks_actual_home_for_handles_and_legacy_paths() {
+        let f = fixture();
+        let home_lock = lock_root(&f.conn, &f.home);
+        let set_location = |address: &str| {
+            f.conn.execute(
+                "UPDATE cards SET location = ?2 WHERE row_id = ?1",
+                params![f.card_row, address],
+            )
+        };
+        let handle = format!("{}#2", f.origin.public_key);
+        let legacy = format!("{}/2", f.origin.public_key);
+        refused(set_location(&handle), "locked tree takes no new cards");
+        refused(set_location(&legacy), "locked tree takes no new cards");
+
+        end_lock(&f.conn, home_lock);
+        lock_root(&f.conn, &f.origin);
+        set_location(&handle).expect("the Handle origin is locked and the Home Tree is unlocked");
+        // A legacy path still names a destination for the canonical Tree Lock trigger.
+        refused(set_location(&legacy), "locked tree takes no new cards");
+        set_location(&format!("{}/2", f.home.public_key))
+            .expect("legacy path in unlocked Home Tree");
+    }
+
+    #[test]
+    fn filing_change_checks_members_pins_and_both_home_trees() {
+        let f = fixture();
+        let parent = coord::identity(&f.conn, &f.origin.root_card_id)
+            .expect("load root identity")
+            .expect("root identity")
+            .filing_coord_id
+            .expect("root Coordinate");
+        let replacement = add_secondary(&f, &f.origin, &parent);
+        let set_filing = |coordinate: &str| {
+            f.conn.execute(
+                "UPDATE card_identity SET filing_coord_id = ?2 WHERE card_id = ?1",
+                params![f.card_id, coordinate],
+            )
+        };
+
+        for tree in [&f.home, &f.origin] {
+            let lock_id = lock_root(&f.conn, tree);
+            set_filing(&f.filing).expect("a no-op assignment keeps the Filing Coordinate");
+            refused(set_filing(&replacement), "card is in a locked tree");
+            end_lock(&f.conn, lock_id);
+        }
+        for pin in PIN_KINDS {
+            let lock_id = lock_root(&f.conn, &f.pinning_tree);
+            pin(&f, lock_id);
+            refused(set_filing(&replacement), "pinned-move");
+            end_lock(&f.conn, lock_id);
+        }
+
+        let lock_id = lock_root(&f.conn, &f.pinning_tree);
+        f.conn.execute(
+            "INSERT INTO lock_members(lock_id, row_id, address, authored_fp)
+             SELECT ?1, card_row, last_address, 'test' FROM card_identity WHERE card_id = ?2",
+            params![lock_id, f.card_id],
+        )
+        .expect("seed member snapshot");
+        refused(set_filing(&replacement), "card is in a locked tree");
+        end_lock(&f.conn, lock_id);
+        set_filing(&replacement).expect("unlocked Filing change after all Locks end");
+    }
+
+    #[test]
+    fn placement_update_checks_both_trees_and_pins_only_filing_moves() {
+        let f = fixture();
+        for tree in [&f.home, &f.origin] {
+            let lock_id = lock_root(&f.conn, tree);
+            refused(rehost(&f.conn, &f.filing, &f.origin), "card is in a locked tree");
+            end_lock(&f.conn, lock_id);
+        }
+        for pin in PIN_KINDS {
+            let lock_id = lock_root(&f.conn, &f.pinning_tree);
+            pin(&f, lock_id);
+            refused(rehost(&f.conn, &f.filing, &f.origin), "pinned-move");
+            refused(
+                f.conn.execute(
+                    "UPDATE coordinates SET edge = 'side', slot = 2 WHERE coord_id = ?1",
+                    [&f.filing],
+                ),
+                "pinned-move",
+            );
+            f.conn.execute(
+                "UPDATE coordinates SET gloss = 'Note' WHERE coord_id = ?1",
+                [&f.filing],
+            )
+            .expect("a gloss edit keeps the Filing attachment");
+            let secondary = add_secondary(&f, &f.home, &f.filing);
+            rehost(&f.conn, &secondary, &f.origin).expect("move pinned Card's Secondary Coordinate");
+            f.conn.execute("DELETE FROM coordinates WHERE coord_id = ?1", [&secondary])
+                .expect("remove Secondary Coordinate");
+            end_lock(&f.conn, lock_id);
+        }
+        rehost(&f.conn, &f.filing, &f.origin)
+            .expect("move unpinned Filing Coordinate between unlocked trees");
+    }
 }

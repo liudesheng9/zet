@@ -1,5 +1,5 @@
 // The reading page of a Scholar Archive document: typeset TeX as it nears the screen, and bring
-// a figure a Card opened (`#fig-…`) to the middle of the screen once its image has loaded.
+// a figure a Card opened (`#fig-` plus its hex-encoded path) to the middle of the screen.
 (() => {
   const typeset = (node) => {
     if (node.dataset.typeset || !window.katex) return;
@@ -24,13 +24,17 @@
   // Layout moves while figures load and TeX sets, so centre again once the target's image and
   // then the page have loaded, and whenever the fragment changes.
   const center = () => {
-    const id = decodeURIComponent(location.hash.slice(1));
+    const hash = location.hash;
+    let id;
+    try { id = decodeURIComponent(hash.slice(1)); } catch { return; }
     const target = id && document.getElementById(id);
     if (!target) return;
     target.scrollIntoView({ block: 'center' });
     if (target.tagName === 'IMG' && !target.complete) {
       target.loading = 'eager';
-      target.addEventListener('load', () => target.scrollIntoView({ block: 'center' }), { once: true });
+      target.addEventListener('load', () => {
+        if (location.hash === hash) target.scrollIntoView({ block: 'center' });
+      }, { once: true });
     }
   };
   center();

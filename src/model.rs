@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::link::{LinkBody, LinkForm};
+use crate::link::{LinkBody, LinkForm, LinkOccurrence};
 use crate::{Card, CardType};
 
 pub(crate) mod empirical;
@@ -272,31 +272,60 @@ pub(crate) fn parse_optional_emphasis(value: &str) -> Result<Option<Emphasis>> {
     }
 }
 
-/// The Model Card a Card filed at `start` sits under: walk up through Model
-/// parts until a Model Card without a facet. `lookup` tells whether the Card at
-/// an address is a Model Card and whether it has a facet. Filing is one way a
-/// part joins a model; a Link from a Model Card is the other (see [`heads`]).
+pub(crate) struct FilingNode {
+    pub(crate) address: String,
+    pub(crate) card_type: CardType,
+    pub(crate) has_facet: bool,
+    pub(crate) parent: Option<String>,
+}
+
+impl FilingNode {
+    pub(crate) fn at(address: &str, card_type: CardType, has_facet: bool) -> Self {
+        Self {
+            address: address.to_string(),
+            card_type,
+            has_facet,
+            parent: crate::parent_location(address),
+        }
+    }
+}
+
+/// Walk the scholarly predecessors from `start` to the first Model head, including `start`
+/// when it is itself a head. A gap, another Card type or a repeated node ends the walk.
+pub(crate) fn filed_head<E>(
+    start: Option<String>,
+    mut lookup: impl FnMut(&str) -> std::result::Result<Option<FilingNode>, E>,
+) -> std::result::Result<Option<String>, E> {
+    let mut at = start;
+    let mut seen = BTreeSet::new();
+    while let Some(address) = at {
+        if address.starts_with('~') {
+            break;
+        }
+        let Some(node) = lookup(&address)? else {
+            break;
+        };
+        if node.card_type != CardType::Model || !seen.insert(node.address.clone()) {
+            break;
+        }
+        if !node.has_facet {
+            return Ok(Some(node.address));
+        }
+        at = node.parent;
+    }
+    Ok(None)
+}
+
 pub(crate) fn find_head(
     start: Option<String>,
     lookup: impl Fn(&str) -> Option<(CardType, bool)>,
 ) -> Option<String> {
-    let mut at = start;
-    while let Some(address) = at {
-        match lookup(&address)? {
-            (CardType::Model, false) => return Some(address),
-            (CardType::Model, true) => at = crate::parent_location(&address),
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn db_lookup(conn: &Connection) -> impl Fn(&str) -> Option<(CardType, bool)> + '_ {
-    |address| {
-        crate::load_card(conn, address)
-            .ok()
-            .map(|card| (card.card_type, card.facet.is_some()))
-    }
+    filed_head(start, |at| {
+        Ok::<_, std::convert::Infallible>(
+            lookup(at).map(|(kind, facet)| FilingNode::at(at, kind, facet)),
+        )
+    })
+    .unwrap()
 }
 
 /// Check the type, facet, and emphasis a Card would have. Only Model Cards have
@@ -338,30 +367,43 @@ pub(crate) fn ensure_allowed(
 /// The parts of the Model Card `head`: those filed under it and those it links, apart from the
 /// Cards its `**引入**` section imports (#205): an import never keeps a Model Card from changing type.
 pub(crate) fn parts_in_db(conn: &Connection, head: &Card) -> Result<Vec<String>> {
-    let linked = crate::parse_card_text(&head.text)
-        .ok()
-        .and_then(|parsed| {
-            let imported = import_lines(&parsed.body)
-                .into_iter()
-                .map(|line| line.target)
-                .collect::<BTreeSet<_>>();
-            LinkBody::parse(&parsed.body).ok().map(|body| {
-                body.occurrences()
-                    .iter()
-                    .map(|occurrence| occurrence.target.to_string())
-                    .filter(|target| !imported.contains(target))
-                    .collect::<BTreeSet<_>>()
-            })
-        })
-        .unwrap_or_default();
+    let mut linked = BTreeSet::new();
+    if let Ok(parsed) = crate::parse_card_text(&head.text)
+        && let Ok(body) = LinkBody::parse(&parsed.body)
+    {
+        let resolve = |at: &str| -> Result<String> {
+            if crate::coord::is_handle(at)
+                && let Some(address) = crate::coord::canonical(conn, at)?
+            {
+                return Ok(address);
+            }
+            Ok(at.to_string())
+        };
+        let imported = import_lines(&parsed.body)
+            .iter()
+            .filter_map(ImportLine::link_target)
+            .map(&resolve)
+            .collect::<Result<BTreeSet<_>>>()?;
+        for occurrence in body.occurrences() {
+            let target = resolve(occurrence.target)?;
+            if !imported.contains(&target) {
+                linked.insert(target);
+            }
+        }
+    }
     let cards = crate::load_cards(conn)?;
-    let lookup = db_lookup(conn);
+    let lookup = cards
+        .iter()
+        .map(|card| (card.address.as_str(), card))
+        .collect::<BTreeMap<_, _>>();
     Ok(cards
         .iter()
-        .filter(|card| card.card_type == CardType::Model && card.facet.is_some())
+        .filter(|card| is_model_part(card))
         .filter(|card| {
             linked.contains(&card.address)
-                || find_head(crate::parent_location(&card.address), &lookup).as_deref()
+                || find_head(crate::parent_location(&card.address), |at| {
+                    lookup.get(at).map(|card| (card.card_type, card.facet.is_some()))
+                }).as_deref()
                     == Some(head.address.as_str())
         })
         .map(|card| card.address.clone())
@@ -642,11 +684,19 @@ impl std::fmt::Display for RelationKind {
     }
 }
 
-/// A sentence ends at CJK or ASCII end punctuation, a line break, or a period
-/// followed by a space.
-fn ends_sentence(body: &str, index: usize, ch: char) -> bool {
-    ['。', '！', '？', '!', '?', '；', ';', '\n'].contains(&ch)
-        || (ch == '.' && body[index + 1..].starts_with(char::is_whitespace))
+/// A sentence ends at punctuation or a newline. A bare Reply cue can wrap onto its Link.
+pub(crate) fn ends_sentence(body: &str, index: usize, ch: char) -> bool {
+    if ch != '\n' {
+        return ['。', '！', '？', '!', '?', '；', ';'].contains(&ch)
+            || (ch == '.' && body[index + 1..].starts_with(char::is_whitespace));
+    }
+    let before = body[..index].rsplit('\n').next().unwrap_or_default();
+    let before = before.strip_suffix('\r').unwrap_or(before);
+    let after = body[index + 1..].split('\n').next().unwrap_or_default();
+    before.ends_with("  ")
+        || before.ends_with('\\')
+        || !matches!(before.trim(), "印证" | "反驳" | "放宽" | "对应")
+        || !after.trim_start().starts_with("[[")
 }
 
 /// Where the sentence holding byte `at` of `body` starts.
@@ -714,6 +764,14 @@ pub(crate) struct LinkRead {
 
 /// Every Link of `body`, in order, read with its kind and sentence.
 pub(crate) fn read_links(body: &str, name: impl Fn(&str) -> String) -> Vec<LinkRead> {
+    read_links_with(body, name, &str::to_string)
+}
+
+fn read_links_with(
+    body: &str,
+    name: impl Fn(&str) -> String,
+    resolve: &impl Fn(&str) -> String,
+) -> Vec<LinkRead> {
     let Ok(parsed) = LinkBody::parse(body) else {
         return Vec::new();
     };
@@ -722,35 +780,52 @@ pub(crate) fn read_links(body: &str, name: impl Fn(&str) -> String) -> Vec<LinkR
         .occurrences()
         .iter()
         .map(|occurrence| {
-            let range = occurrence.macro_range.clone();
-            let note = sentence_around(body, range.clone(), &name);
-            if occurrence.form == LinkForm::Term {
-                // A Term use is the `term` kind by its syntax (S16, #158; design 10.2). It is no
-                // announced relation and never changes the ordinary Link state a following
-                // ordinary Link may share.
-                return LinkRead {
-                    target: occurrence.target.to_string(),
-                    kind: RelationKind::Term,
-                    note,
-                    form: LinkForm::Term,
-                };
-            }
-            let start = sentence_start(body, range.start);
-            // After a Link earlier in the same sentence, only the words since it count.
-            let shared = previous.filter(|&(end, _)| end > start);
-            let from = shared.map_or(start, |(end, _)| end);
-            let kind = RelationKind::announced_in(&body[from..range.start])
-                .or(shared.map(|(_, kind)| kind))
-                .unwrap_or(RelationKind::Refers);
-            previous = Some((range.end, kind));
+            let note = sentence_around(body, occurrence.macro_range.clone(), &name);
+            let kind = link_kind(body, occurrence, &mut previous);
             LinkRead {
-                target: occurrence.target.to_string(),
+                target: match occurrence.form {
+                    LinkForm::Ordinary => resolve(occurrence.target),
+                    LinkForm::Term => occurrence.target.to_string(),
+                },
                 kind,
                 note,
-                form: LinkForm::Ordinary,
+                form: occurrence.form,
             }
         })
         .collect()
+}
+
+/// Each authored Link target, kind, and form in order, without constructing tooltip sentences.
+pub(crate) fn read_link_kinds_from_parsed<'a>(
+    body: &'a str,
+    links: &'a LinkBody<'a>,
+) -> impl Iterator<Item = (&'a str, RelationKind, LinkForm)> {
+    let mut previous = None;
+    links.occurrences().iter().map(move |occurrence| {
+        let kind = link_kind(body, occurrence, &mut previous);
+        (occurrence.target, kind, occurrence.form)
+    })
+}
+
+fn link_kind(
+    body: &str,
+    occurrence: &LinkOccurrence<'_>,
+    previous: &mut Option<(usize, RelationKind)>,
+) -> RelationKind {
+    // A Term use has its own kind and leaves the preceding ordinary Link available to share.
+    if occurrence.form == LinkForm::Term {
+        return RelationKind::Term;
+    }
+    let range = &occurrence.macro_range;
+    let start = sentence_start(body, range.start);
+    // After a Link earlier in the same sentence, only the words since it count.
+    let shared = previous.filter(|&(end, _)| end > start);
+    let from = shared.map_or(start, |(end, _)| end);
+    let kind = RelationKind::announced_in(&body[from..range.start])
+        .or(shared.map(|(_, kind)| kind))
+        .unwrap_or(RelationKind::Refers);
+    *previous = Some((range.end, kind));
+    kind
 }
 
 /// Every model a Card belongs to, by Model Card address. A Model Card is its
@@ -762,64 +837,49 @@ pub(crate) fn heads(
     by_address: &BTreeMap<String, Card>,
     inbound: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<String> {
+    heads_with(address, by_address, inbound, &str::to_string)
+}
+
+pub(crate) fn heads_with(
+    address: &str,
+    by_address: &BTreeMap<String, Card>,
+    _inbound: &BTreeMap<String, BTreeSet<String>>,
+    resolve: &impl Fn(&str) -> String,
+) -> Vec<String> {
     let Some(card) = by_address.get(address) else {
         return Vec::new();
     };
-    if card.card_type != CardType::Model {
+    if card.card_type != CardType::Model || address.starts_with('~') {
         return Vec::new();
     }
     if card.facet.is_none() {
         return vec![address.to_string()];
     }
-    let lookup = |at: &str| {
-        by_address
-            .get(at)
-            .map(|card| (card.card_type, card.facet.is_some()))
-    };
-    let filed = find_head(crate::parent_location(address), lookup);
-    let mut linking = inbound
-        .get(address)
-        .into_iter()
-        .flatten()
-        .filter(|source| filed.as_ref() != Some(*source))
-        .filter(|source| {
-            by_address
-                .get(*source)
-                .is_some_and(|card| card.card_type == CardType::Model && card.facet.is_none())
+    let parsed = by_address
+        .values()
+        .filter(|card| card.card_type == CardType::Model)
+        .filter_map(|card| {
+            crate::parse_card_text(&card.text)
+                .ok()
+                .map(|parsed| (card.address.clone(), parsed))
         })
-        .cloned()
-        .collect::<Vec<_>>();
-    // A Model Card that imports a block holding this part (#205): the block's root is the part
-    // itself or an ancestor it lies under through a Side successor.
-    // A Model Card that imports the whole model the part is filed in takes it in too (#208).
-    let roots = std::iter::once(address)
-        .chain(
-            address
-                .match_indices('|')
-                .map(|(i, _)| &address[..i])
-                .filter(|root| in_block(address, root)),
-        )
-        .chain(filed.as_deref())
-        .collect::<BTreeSet<_>>();
-    for root in roots {
-        for source in inbound.get(root).into_iter().flatten() {
-            if filed.as_ref() == Some(source) || linking.contains(source) {
-                continue;
-            }
-            let Some(card) = by_address.get(source) else {
-                continue;
-            };
-            if card.card_type != CardType::Model || card.facet.is_some() {
-                continue;
-            }
-            let body = crate::parse_card_text(&card.text).map(|parsed| parsed.body).unwrap_or_default();
-            if import_lines(&body).iter().any(|line| line.target == root && line.mode == ImportMode::Block) {
-                linking.push(source.clone());
-            }
-        }
-    }
-    linking.sort_by(|a, b| address_order(a, b));
-    filed.into_iter().chain(linking).collect()
+        .collect::<BTreeMap<_, _>>();
+    let filing = Filing::of(by_address);
+    ModelParts::of_with(by_address, &parsed, &filing, resolve).heads(address)
+}
+
+/// All Model parts' heads, in the same home-first order as [`heads_with`].
+pub(crate) fn heads_index_with(
+    by_address: &BTreeMap<String, Card>,
+    parsed: &BTreeMap<String, crate::ParsedCard>,
+    resolve: &impl Fn(&str) -> String,
+) -> BTreeMap<String, Vec<String>> {
+    let filing = Filing::of(by_address);
+    ModelParts::of_with(by_address, parsed, &filing, resolve)
+        .heads_by_part
+        .into_iter()
+        .map(|(part, heads)| (part.to_string(), heads))
+        .collect()
 }
 
 /// How an `**引入**` line takes a building block in (#205, docs/model-shared-blocks-proposal.md D1):
@@ -835,27 +895,49 @@ pub(crate) enum ImportMode {
 pub(crate) struct ImportLine {
     pub(crate) target: String,
     pub(crate) mode: ImportMode,
+    malformed: bool,
+}
+
+impl ImportLine {
+    pub(crate) fn link_target(&self) -> Option<&str> {
+        (!self.malformed).then_some(self.target.as_str())
+    }
 }
 
 /// The lines inside the sections called `names`: from a bold label (`**引入**`) or a heading
 /// (`## 引入`) up to the next one. A bold label may carry its list on the same line.
+/// Fenced code cannot open or close a section or contribute items to it.
 fn section_lines<'a>(body: &'a str, names: &[&str]) -> Vec<&'a str> {
+    let mut fences = zt_check::text::fenced_code_ranges(body).into_iter().peekable();
     let mut inside = false;
     let mut lines = Vec::new();
-    for line in body.lines() {
+    let mut offset = 0;
+    for raw_line in body.split_inclusive('\n') {
+        let start = offset;
+        offset += raw_line.len();
+        while fences.peek().is_some_and(|fence| fence.end <= start) {
+            fences.next();
+        }
+        if fences.peek().is_some_and(|fence| fence.contains(&start)) {
+            continue;
+        }
+        let line = raw_line.lines().next().unwrap_or_default();
         let trimmed = line.trim_start();
-        let label = trimmed
+        let section = trimmed
             .strip_prefix("**")
-            .map(|rest| rest.split("**").next().unwrap_or(""))
-            .or_else(|| trimmed.starts_with('#').then(|| trimmed.trim_start_matches('#').trim()));
-        if let Some(label) = label {
+            .and_then(|rest| rest.split_once("**"))
+            .or_else(|| {
+                trimmed.starts_with('#').then(|| (trimmed.trim_start_matches('#').trim(), ""))
+            });
+        if let Some((label, rest)) = section {
             let label = label.trim().trim_end_matches(['：', ':']).trim();
             inside = names.iter().any(|name| label == *name);
-            if !inside {
-                continue;
+            if inside {
+                lines.push(rest.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '：' | ':')
+                }));
             }
-        }
-        if inside {
+        } else if inside {
             lines.push(line);
         }
     }
@@ -875,20 +957,39 @@ fn line_targets(lines: &[&str]) -> Vec<String> {
     found
 }
 
-/// The import lines of a Model Card's body, in order: each line of its `**引入**` section that
-/// names a Card. The first Link of a line is its target; `单卡` at the line's start imports that
-/// Card alone, any other line its block.
+/// The authored import items in order. Keep malformed items so the build can report their text.
 pub(crate) fn import_lines(body: &str) -> Vec<ImportLine> {
-    let mut lines: Vec<ImportLine> = Vec::new();
+    let mut lines = Vec::new();
+    let mut seen = BTreeSet::new();
     for line in section_lines(body, &["引入"]) {
-        let Some(target) = line_targets(&[line]).into_iter().next() else {
+        let text = line.trim();
+        let text = text
+            .strip_prefix(['-', '*', '+'])
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .map_or(text, str::trim_start);
+        if text.is_empty() {
             continue;
+        }
+        let mode = if text.starts_with("单卡") {
+            ImportMode::Card
+        } else {
+            ImportMode::Block
         };
-        let text = line.trim_start().trim_start_matches(['-', '*', '+']).trim_start();
-        let text = text.strip_prefix("**引入**").unwrap_or(text).trim_start_matches(['：', ':', ' ']);
-        let mode = if text.starts_with("单卡") { ImportMode::Card } else { ImportMode::Block };
-        if !lines.iter().any(|l| l.target == target) {
-            lines.push(ImportLine { target, mode });
+        let target = LinkBody::parse(text).ok().and_then(|links| {
+            links.occurrences().iter()
+                .find(|link| link.form == LinkForm::Ordinary)
+                .map(|link| link.target.to_string())
+        });
+        match target {
+            Some(target) if seen.insert(target.clone()) => {
+                lines.push(ImportLine { target, mode, malformed: false });
+            }
+            Some(_) => {}
+            None => lines.push(ImportLine {
+                target: text.to_string(),
+                mode,
+                malformed: true,
+            }),
         }
     }
     lines
@@ -930,21 +1031,44 @@ pub(crate) struct Expanded {
 }
 
 fn is_model_part(card: &Card) -> bool {
-    card.card_type == CardType::Model && card.facet.is_some()
+    card.card_type == CardType::Model && card.facet.is_some() && !card.address.starts_with('~')
 }
 
-/// The Model Card a Card is filed under, if any.
-fn filed_head(at: &str, by_address: &BTreeMap<String, Card>) -> Option<String> {
-    find_head(crate::parent_location(at), |at: &str| {
-        by_address
-            .get(at)
-            .map(|card| (card.card_type, card.facet.is_some()))
-    })
+#[derive(Default)]
+pub(crate) struct Filing<'a> {
+    home: BTreeMap<&'a str, String>,
+    parts: BTreeMap<String, Vec<&'a Card>>,
+}
+
+impl<'a> Filing<'a> {
+    pub(crate) fn of(by_address: &'a BTreeMap<String, Card>) -> Self {
+        let mut filing = Self::default();
+        for card in by_address.values().filter(|card| is_model_part(card)) {
+            if let Some(head) = find_head(crate::parent_location(&card.address), |at| {
+                by_address.get(at).map(|card| (card.card_type, card.facet.is_some()))
+            }) {
+                filing.home.insert(&card.address, head.clone());
+                filing.parts.entry(head).or_default().push(card);
+            }
+        }
+        for parts in filing.parts.values_mut() {
+            parts.sort_by(|a, b| address_order(&a.address, &b.address));
+        }
+        filing
+    }
+
+    fn home(&self, at: &str) -> Option<&str> {
+        self.home.get(at).map(String::as_str)
+    }
+
+    fn parts(&self, head: &str) -> &[&'a Card] {
+        self.parts.get(head).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The rests-on targets of a Card's body, in order.
-fn rests_on_targets(at: &str, body: &str) -> Vec<String> {
-    read_links(body, |at| at.to_string())
+fn rests_on_targets(at: &str, body: &str, resolve: &impl Fn(&str) -> String) -> Vec<String> {
+    read_links_with(body, str::to_string, resolve)
         .into_iter()
         .filter(|read| read.kind == RelationKind::RestsOn && read.target != at)
         .map(|read| read.target)
@@ -961,13 +1085,39 @@ pub(crate) fn expand_imports(
     by_address: &BTreeMap<String, Card>,
     body_of: &dyn Fn(&str) -> String,
 ) -> Vec<Expanded> {
+    expand_imports_with(head, lines, by_address, &body_of, &str::to_string)
+}
+
+/// Expand authored imports using the caller's current addresses for permanent Handles.
+pub(crate) fn expand_imports_with<B: AsRef<str>>(
+    head: &str,
+    lines: &[ImportLine],
+    by_address: &BTreeMap<String, Card>,
+    body_of: &impl Fn(&str) -> B,
+    resolve: &impl Fn(&str) -> String,
+) -> Vec<Expanded> {
+    expand_with_filing(head, lines, by_address, &Filing::of(by_address), body_of, resolve)
+}
+
+fn expand_with_filing<B: AsRef<str>>(
+    head: &str,
+    lines: &[ImportLine],
+    by_address: &BTreeMap<String, Card>,
+    filing: &Filing<'_>,
+    body_of: &impl Fn(&str) -> B,
+    resolve: &impl Fn(&str) -> String,
+) -> Vec<Expanded> {
     let mut out = Vec::new();
     for line in lines {
-        let root = &line.target;
+        let Some(target) = line.link_target() else {
+            continue;
+        };
+        let root = resolve(target);
+        let root = root.as_str();
         let Some(card) = by_address.get(root) else {
             continue;
         };
-        if card.card_type != CardType::Model || root == head {
+        if card.card_type != CardType::Model || root == head || root.starts_with('~') {
             continue;
         }
         // A whole model (#208): every part filed under its Model Card.
@@ -975,50 +1125,57 @@ pub(crate) fn expand_imports(
             if line.mode == ImportMode::Card {
                 continue;
             }
-            let mut block = by_address
-                .values()
-                .filter(|card| is_model_part(card) && filed_head(&card.address, by_address).as_deref() == Some(root.as_str()))
+            let block = filing.parts(root).iter()
                 .map(|card| card.address.clone())
                 .collect::<Vec<_>>();
-            block.sort_by(|a, b| address_order(a, b));
-            out.push(Expanded { root: root.clone(), mode: "model", home: Some(root.clone()), block, closure: Vec::new() });
+            out.push(Expanded {
+                root: root.to_string(),
+                mode: "model",
+                home: Some(root.to_string()),
+                block,
+                closure: Vec::new(),
+            });
             continue;
         }
-        let home = filed_head(root, by_address);
-        if home.as_deref() == Some(head) {
+        let Some(home) = filing.home(root) else {
+            continue;
+        };
+        if home == head {
             continue;
         }
         let (mode, block) = match line.mode {
-            ImportMode::Card => ("card", vec![root.clone()]),
+            ImportMode::Card => ("card", vec![root.to_string()]),
             ImportMode::Block => {
-                let mut block = by_address
-                    .values()
-                    .filter(|card| is_model_part(card) && in_block(&card.address, root))
+                let block = filing.parts(home).iter()
+                    .filter(|card| in_block(&card.address, root))
                     .map(|card| card.address.clone())
                     .collect::<Vec<_>>();
-                block.sort_by(|a, b| address_order(a, b));
                 ("block", block)
             }
         };
         let mut closure = Vec::new();
-        if mode == "block" && home.is_some() {
+        if line.mode == ImportMode::Block {
             let mut seen = block.iter().cloned().collect::<BTreeSet<_>>();
             let mut queue = block.clone();
             let mut next = 0;
             while next < queue.len() {
                 let at = queue[next].clone();
                 next += 1;
-                for target in rests_on_targets(&at, &body_of(&at)) {
-                    let in_home = by_address.get(&target).is_some_and(is_model_part)
-                        && filed_head(&target, by_address) == home;
-                    if in_home && seen.insert(target.clone()) {
+                for target in rests_on_targets(&at, body_of(&at).as_ref(), resolve) {
+                    if filing.home(&target) == Some(home) && seen.insert(target.clone()) {
                         closure.push(target.clone());
                         queue.push(target);
                     }
                 }
             }
         }
-        out.push(Expanded { root: root.clone(), mode, home, block, closure });
+        out.push(Expanded {
+            root: root.to_string(),
+            mode,
+            home: Some(home.to_string()),
+            block,
+            closure,
+        });
     }
     out
 }
@@ -1031,52 +1188,106 @@ pub(crate) fn parts_of<'a>(
     by_address: &'a BTreeMap<String, Card>,
     parsed: &BTreeMap<String, crate::ParsedCard>,
 ) -> Vec<&'a Card> {
-    let is_part = |card: &Card| card.card_type == CardType::Model && card.facet.is_some();
+    parts_with_filing(head, by_address, parsed, &Filing::of(by_address), &str::to_string)
+}
+
+fn parts_with_filing<'a>(
+    head: &str,
+    by_address: &'a BTreeMap<String, Card>,
+    parsed: &BTreeMap<String, crate::ParsedCard>,
+    filing: &Filing<'a>,
+    resolve: &impl Fn(&str) -> String,
+) -> Vec<&'a Card> {
     let mut parts = Vec::new();
     let mut named = BTreeSet::new();
-    let body = parsed.get(head).map_or("", |parsed| parsed.body.as_str());
+    let body_of = |at: &str| parsed.get(at).map_or("", |parsed| parsed.body.as_str());
+    let body = body_of(head);
+    let lines = import_lines(body);
+    let expanded = expand_with_filing(head, &lines, by_address, filing, &body_of, resolve);
+    let declared = lines
+        .iter()
+        .filter_map(ImportLine::link_target)
+        .map(resolve)
+        .collect::<BTreeSet<_>>();
+    let imported = expanded.iter().map(|import| import.root.as_str()).collect::<BTreeSet<_>>();
     if let Ok(links) = LinkBody::parse(body) {
         for occurrence in links.occurrences() {
             // A Term use names a word, never a part (S16, #158; design 10.2).
             if occurrence.form == LinkForm::Term {
                 continue;
             }
-            if let Some(card) = by_address.get(occurrence.target)
-                && is_part(card)
+            let target = resolve(occurrence.target);
+            if let Some(card) = by_address.get(&target)
+                && is_model_part(card)
+                && (!declared.contains(&target) || imported.contains(target.as_str()))
                 && named.insert(card.address.as_str())
             {
                 parts.push(card);
             }
         }
     }
-    let lookup = |at: &str| {
-        by_address
-            .get(at)
-            .map(|card| (card.card_type, card.facet.is_some()))
-    };
-    let tree = crate::tree_id(head);
-    let mut filed = by_address
-        .values()
-        .filter(|card| is_part(card) && !named.contains(card.address.as_str()))
-        .filter(|card| crate::is_tree_member(&card.address, tree))
-        .filter(|card| {
-            find_head(crate::parent_location(&card.address), lookup).as_deref() == Some(head)
-        })
-        .collect::<Vec<_>>();
-    filed.sort_by(|a, b| address_order(&a.address, &b.address));
-    parts.extend(filed);
+    parts.extend(filing.parts(head).iter().copied().filter(|card| named.insert(&card.address)));
     // The blocks and closures the `**引入**` section takes in (#205).
-    let body_of = |at: &str| parsed.get(at).map(|parsed| parsed.body.clone()).unwrap_or_default();
-    for import in expand_imports(head, &import_lines(body), by_address, &body_of) {
+    for import in &expanded {
         for at in import.block.iter().chain(&import.closure) {
             if let Some(card) = by_address.get(at)
-                && !parts.iter().any(|part| part.address == *at)
+                && named.insert(&card.address)
             {
                 parts.push(card);
             }
         }
     }
     parts
+}
+
+pub(crate) struct ModelParts<'a> {
+    pub(crate) parts_by_head: BTreeMap<&'a str, Vec<&'a Card>>,
+    heads_by_part: BTreeMap<&'a str, Vec<String>>,
+}
+
+impl<'a> ModelParts<'a> {
+    pub(crate) fn of(
+        by_address: &'a BTreeMap<String, Card>,
+        parsed: &BTreeMap<String, crate::ParsedCard>,
+        filing: &Filing<'a>,
+    ) -> Self {
+        Self::of_with(by_address, parsed, filing, &str::to_string)
+    }
+
+    fn of_with(
+        by_address: &'a BTreeMap<String, Card>,
+        parsed: &BTreeMap<String, crate::ParsedCard>,
+        filing: &Filing<'a>,
+        resolve: &impl Fn(&str) -> String,
+    ) -> Self {
+        let mut parts_by_head = BTreeMap::new();
+        let mut heads_by_part: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for head in by_address.values().filter(|card| {
+            card.card_type == CardType::Model && card.facet.is_none() && !card.address.starts_with('~')
+        }) {
+            let parts = parts_with_filing(&head.address, by_address, parsed, filing, resolve);
+            for part in &parts {
+                heads_by_part.entry(&part.address).or_default().push(head.address.clone());
+            }
+            parts_by_head.insert(head.address.as_str(), parts);
+        }
+        for (part, heads) in &mut heads_by_part {
+            let home = filing.home(part);
+            heads.sort_by(|a, b| {
+                (home != Some(a.as_str())).cmp(&(home != Some(b.as_str())))
+                    .then_with(|| address_order(a, b))
+            });
+        }
+        Self { parts_by_head, heads_by_part }
+    }
+
+    pub(crate) fn heads(&self, address: &str) -> Vec<String> {
+        if self.parts_by_head.contains_key(address) {
+            vec![address.to_string()]
+        } else {
+            self.heads_by_part.get(address).cloned().unwrap_or_default()
+        }
+    }
 }
 
 /// The structure of the model a Card belongs to, computed over a set of
@@ -1107,8 +1318,19 @@ pub(crate) fn structure_in(
     parsed: &BTreeMap<String, crate::ParsedCard>,
     inbound: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<Value> {
+    structure_in_with(address, prefer, by_address, parsed, inbound, &str::to_string)
+}
+
+pub(crate) fn structure_in_with(
+    address: &str,
+    prefer: Option<&str>,
+    by_address: &BTreeMap<String, Card>,
+    parsed: &BTreeMap<String, crate::ParsedCard>,
+    inbound: &BTreeMap<String, BTreeSet<String>>,
+    resolve: &impl Fn(&str) -> String,
+) -> Option<Value> {
     let card = by_address.get(address)?;
-    if card.card_type != CardType::Model {
+    if card.card_type != CardType::Model || address.starts_with('~') {
         return None;
     }
     let title = |at: &str| {
@@ -1124,17 +1346,12 @@ pub(crate) fn structure_in(
             .unwrap_or_default()
     };
     let reference = |at: &str| json!({ "address": at, "title": title(at) });
-    let mut models = heads(address, by_address, inbound);
+    let filing = Filing::of(by_address);
+    let membership = ModelParts::of_with(by_address, parsed, &filing, resolve);
+    let mut models = membership.heads(address);
     if let Some(at) = prefer.and_then(|p| models.iter().position(|m| m == p)) {
         let chosen = models.remove(at);
         models.insert(0, chosen);
-    } else if let Some(p) = prefer
-        && card.facet.is_some()
-        && by_address.get(p).is_some_and(|head| head.card_type == CardType::Model && head.facet.is_none())
-        && parts_of(p, by_address, parsed).iter().any(|part| part.address == address)
-    {
-        // A part that only an import's closure brings in (#205) is still a member of `prefer`.
-        models.insert(0, p.to_string());
     }
     let Some(head) = models.first().cloned() else {
         return Some(json!({
@@ -1157,7 +1374,7 @@ pub(crate) fn structure_in(
             )],
         }));
     };
-    let parts = parts_of(&head, by_address, parsed);
+    let parts = &membership.parts_by_head[head.as_str()];
     let facet_of = parts
         .iter()
         .map(|part| {
@@ -1171,9 +1388,10 @@ pub(crate) fn structure_in(
         .chain(parts.iter().map(|part| part.address.clone()))
         .collect::<BTreeSet<_>>();
     let name = |at: &str| {
-        facet_of.get(at).map_or_else(
+        let target = resolve(at);
+        facet_of.get(target.as_str()).map_or_else(
             || {
-                if at == head {
+                if target == head {
                     "模型".to_string()
                 } else {
                     at.to_string()
@@ -1214,7 +1432,7 @@ pub(crate) fn structure_in(
     // neighbours are built from ordinary Links only, so a word reference never becomes an
     // argument or a way out of the model.
     let reasoning = |at: &str| {
-        read_links(body_of(at), name)
+        read_links_with(body_of(at), name, resolve)
             .into_iter()
             .filter(|read| !read.kind.is_term())
             .collect::<Vec<_>>()
@@ -1226,7 +1444,7 @@ pub(crate) fn structure_in(
         }
     }
     let mut part_values = Vec::new();
-    for part in &parts {
+    for part in parts {
         let reads = reasoning(&part.address);
         let mut seen = BTreeSet::new();
         for read in &reads {
@@ -1250,18 +1468,13 @@ pub(crate) fn structure_in(
                 neighbours.push(neighbour("out", &part.address, &read.target, read));
             }
         }
-        let filed_under = find_head(crate::parent_location(&part.address), |at| {
-            by_address
-                .get(at)
-                .map(|card| (card.card_type, card.facet.is_some()))
-        });
         part_values.push(json!({
             "address": part.address,
             "title": title(&part.address),
             "facet": part.facet.as_ref().map(Facet::id),
             "emphasis": part.emphasis.map(Emphasis::id),
-            "filed": filed_under.as_deref() == Some(head.as_str()),
-            "also": heads(&part.address, by_address, inbound)
+            "filed": filing.home(&part.address) == Some(head.as_str()),
+            "also": membership.heads(&part.address)
                 .iter()
                 .filter(|other| **other != head)
                 .map(|other| reference(other))
@@ -1301,8 +1514,11 @@ pub(crate) fn structure_in(
     let level = by_address[&head].level;
     let form = by_address[&head].form;
     let lines = import_lines(body_of(&head));
-    let expanded = expand_imports(&head, &lines, by_address, &|at: &str| body_of(at).to_string());
-    let build = build_report(&head, level, &parts, by_address, parsed, inbound, &name, &lines, &expanded);
+    let expanded = expand_with_filing(&head, &lines, by_address, &filing, &body_of, resolve);
+    let build = build_report(
+        &head, level, parts, by_address, parsed, inbound, &name, &lines, &expanded, &filing,
+        &membership, resolve,
+    );
     let view = crate::math::View {
         by_address,
         parsed,
@@ -1321,7 +1537,7 @@ pub(crate) fn structure_in(
     };
     let mut build = build;
     build["parts"] = json!(part_faults(build["order"].as_array().map_or(&[][..], Vec::as_slice), body_of(&head)));
-    let imports = imports_report(&head, &expanded, &build, by_address, inbound, &title);
+    let imports = imports_report(&head, &expanded, &build, by_address, &membership, &title);
     let badge_mode = |model_addr: &str| -> BadgeMode {
         let Some(card) = by_address.get(model_addr) else {
             return BadgeMode::None;
@@ -1342,7 +1558,7 @@ pub(crate) fn structure_in(
         imports.as_array().map_or(&[][..], Vec::as_slice),
         &badge_mode,
     );
-    let lent = lent_report(&head, &members, by_address, inbound, &title);
+    let lent = lent_report(&head, &members, by_address, inbound, &filing, &title, resolve);
     Some(json!({
         "head": reference(&head),
         "level": level.map(Level::id),
@@ -1378,7 +1594,7 @@ fn imports_report(
     expanded: &[Expanded],
     build: &Value,
     by_address: &BTreeMap<String, Card>,
-    inbound: &BTreeMap<String, BTreeSet<String>>,
+    membership: &ModelParts<'_>,
     title: &dyn Fn(&str) -> String,
 ) -> Value {
     let order = build["order"].as_array().map_or(&[][..], Vec::as_slice);
@@ -1390,7 +1606,7 @@ fn imports_report(
             .and_then(|card| card.facet.as_ref())
             .is_some_and(|facet| prefixes.iter().any(|p| facet.id().starts_with(p)))
     };
-    let home = |at: &str| heads(at, by_address, inbound).into_iter().find(|model| model != head);
+    let home = |at: &str| membership.heads(at).into_iter().find(|model| model != head);
     let taken = |list: &[String]| {
         list.iter()
             .filter(|at| shared.iter().any(|e| e["address"] == json!(at)))
@@ -1427,9 +1643,11 @@ fn lent_report(
     members: &BTreeSet<String>,
     by_address: &BTreeMap<String, Card>,
     inbound: &BTreeMap<String, BTreeSet<String>>,
+    filing: &Filing<'_>,
     title: &dyn Fn(&str) -> String,
+    resolve: &impl Fn(&str) -> String,
 ) -> Value {
-    let own = |at: &str| at == head || filed_head(at, by_address).as_deref() == Some(head);
+    let own = |at: &str| at == head || filing.home(at) == Some(head);
     let mut borrowers = BTreeSet::new();
     for member in members.iter().filter(|at| own(at)) {
         for source in inbound.get(member).into_iter().flatten() {
@@ -1450,8 +1668,9 @@ fn lent_report(
             .map(|parsed| parsed.body)
             .unwrap_or_default();
         let roots = import_lines(&body)
-            .into_iter()
-            .map(|line| line.target)
+            .iter()
+            .filter_map(ImportLine::link_target)
+            .map(resolve)
             .filter(|at| own(at))
             .collect::<Vec<_>>();
         if !roots.is_empty() {
@@ -1806,66 +2025,104 @@ pub(crate) fn is_derivation(facet: &Facet) -> bool {
     id.starts_with("推导") || id.to_lowercase().starts_with("derivation")
 }
 
-/// Put the shared parts that `at` rests on into `out`, each after the shared
-/// parts it rests on itself (a depth-first walk over rests-on Links among
-/// shared parts, in address order). A part an import takes in brings its whole
-/// run (`runs`: the import's closure and block, premises first), so a building
-/// block reads as one piece (#205). `placed` holds what is already in the build
-/// order, so each part comes once and a cycle ends the walk.
-fn take_in_shared(
-    at: &str,
-    premises: &BTreeMap<String, BTreeSet<String>>,
-    shared: &BTreeSet<String>,
-    runs: &BTreeMap<String, Vec<String>>,
-    placed: &mut BTreeSet<String>,
-    out: &mut Vec<String>,
-) {
-    for premise in premises.get(at).into_iter().flatten() {
-        if shared.contains(premise) && !placed.contains(premise) {
-            take_run(premise, premises, shared, runs, placed, out);
-        }
-    }
+#[derive(Default)]
+struct Runs {
+    cards: Vec<Vec<String>>,
+    positions: BTreeMap<String, (usize, usize)>,
 }
 
-/// Put a shared part into `out` with its import's run, each Card after the shared parts outside
-/// the run that it rests on.
-fn take_run(
-    part: &str,
-    premises: &BTreeMap<String, BTreeSet<String>>,
-    shared: &BTreeSet<String>,
-    runs: &BTreeMap<String, Vec<String>>,
-    placed: &mut BTreeSet<String>,
-    out: &mut Vec<String>,
-) {
-    let run = runs.get(part).cloned().unwrap_or_else(|| vec![part.to_string()]);
-    let run = run.into_iter().filter(|at| placed.insert(at.clone())).collect::<Vec<_>>();
-    for at in run {
-        take_in_shared(&at, premises, shared, runs, placed, out);
-        out.push(at);
-    }
-}
-
-/// The Cards of one import in reading order: each after the Cards of the same import it rests
-/// on (a depth-first walk in the given order: the closure, then the block).
-fn run_order(cards: &[String], premises: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
-    fn visit(at: &str, inside: &BTreeSet<&str>, premises: &BTreeMap<String, BTreeSet<String>>, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
-        if !seen.insert(at.to_string()) {
+impl Runs {
+    fn add(&mut self, cards: Vec<String>) {
+        if cards.is_empty() {
             return;
         }
-        for premise in premises.get(at).into_iter().flatten() {
-            if inside.contains(premise.as_str()) {
-                visit(premise, inside, premises, seen, out);
+        let run = self.cards.len();
+        for (position, card) in cards.iter().enumerate() {
+            self.positions.insert(card.clone(), (run, position));
+        }
+        self.cards.push(cards);
+    }
+}
+
+/// Select the requested run and the runs it needs, then schedule their Cards by actual premise
+/// edges. Prefer a run's ready Cards until another run has to supply a premise.
+fn take_run(
+    part: &str,
+    shared_premises: &BTreeMap<String, BTreeSet<String>>,
+    runs: &Runs,
+    cycle_of: &BTreeMap<String, usize>,
+    placed: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let Some(&(initial, _)) = runs.positions.get(part) else {
+        return;
+    };
+    if placed.contains(part) {
+        return;
+    }
+
+    // Visit runs in dependency postorder for the ready-set preference. A cycle among runs
+    // can be harmless if the Cards themselves form a DAG, so this order is only a tie-break.
+    let mut wanted = BTreeSet::new();
+    let mut ordered_runs = Vec::new();
+    let mut pending = vec![(initial, false)];
+    while let Some((run, finishing)) = pending.pop() {
+        if finishing {
+            ordered_runs.push(run);
+        } else if wanted.insert(run) {
+            pending.push((run, true));
+            for at in runs.cards[run].iter().rev() {
+                for premise in shared_premises[at].iter().rev() {
+                    if !placed.contains(premise) {
+                        pending.push((runs.positions[premise].0, false));
+                    }
+                }
             }
         }
-        out.push(at.to_string());
     }
-    let inside = cards.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for at in cards {
-        visit(at, &inside, premises, &mut seen, &mut out);
+
+    let mut rank = BTreeMap::new();
+    let mut remaining = BTreeMap::new();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut ready: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (priority, &run) in ordered_runs.iter().enumerate() {
+        rank.insert(run, priority);
+        for (position, at) in runs.cards[run].iter().enumerate() {
+            let mut count = 0;
+            for premise in &shared_premises[at] {
+                // Cycles are reported by the shared graph analysis. Ignore their internal edges
+                // while laying out the report so all other premise edges still determine order.
+                if !placed.contains(premise)
+                    && !cycle_of.get(at).is_some_and(|cycle| cycle_of.get(premise) == Some(cycle))
+                {
+                    dependents.entry(premise).or_default().push(at);
+                    count += 1;
+                }
+            }
+            remaining.insert(at.as_str(), count);
+            if count == 0 {
+                ready.entry(priority).or_default().insert(position);
+            }
+        }
     }
-    out
+    while let Some(mut first) = ready.first_entry() {
+        let run = ordered_runs[*first.key()];
+        let position = first.get_mut().pop_first().expect("a ready run has a ready Card");
+        if first.get().is_empty() {
+            first.remove_entry();
+        }
+        let at = &runs.cards[run][position];
+        placed.insert(at.clone());
+        out.push(at.clone());
+        for dependent in dependents.get(at.as_str()).into_iter().flatten() {
+            let count = remaining.get_mut(dependent).expect("a dependent is in a wanted run");
+            *count -= 1;
+            if *count == 0 {
+                let (run, position) = runs.positions[*dependent];
+                ready.entry(rank[&run]).or_default().insert(position);
+            }
+        }
+    }
 }
 
 /// How a Card outside a model that the model rests on can come in (rule 5 of
@@ -1931,12 +2188,10 @@ fn build_report(
     name: &impl Fn(&str) -> String,
     imports: &[ImportLine],
     expanded: &[Expanded],
+    filing: &Filing<'_>,
+    membership: &ModelParts<'_>,
+    resolve: &impl Fn(&str) -> String,
 ) -> Value {
-    let lookup = |at: &str| {
-        by_address
-            .get(at)
-            .map(|card| (card.card_type, card.facet.is_some()))
-    };
     let title = |at: &str| {
         parsed
             .get(at)
@@ -1945,9 +2200,7 @@ fn build_report(
     };
     let in_range = parts
         .iter()
-        .filter(|part| {
-            find_head(crate::parent_location(&part.address), lookup).as_deref() == Some(head)
-        })
+        .filter(|part| filing.home(&part.address) == Some(head))
         .map(|part| part.address.clone())
         .collect::<BTreeSet<_>>();
     let members = std::iter::once(head.to_string())
@@ -1955,9 +2208,9 @@ fn build_report(
         .collect::<BTreeSet<_>>();
     let rests_on = |at: &str| -> Vec<LinkRead> {
         let body = parsed.get(at).map_or("", |parsed| parsed.body.as_str());
-        read_links(body, name)
+        read_links_with(body, name, resolve)
             .into_iter()
-            .filter(|read| read.kind == RelationKind::RestsOn && read.target != at)
+            .filter(|read| read.kind == RelationKind::RestsOn)
             .collect()
     };
 
@@ -2030,7 +2283,25 @@ fn build_report(
         .collect::<BTreeMap<_, _>>();
     // Each import's Cards come in as one run, premises first (#205); the first import that takes a
     // Card in owns it.
-    let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let shared_premises = shared_set
+        .iter()
+        .map(|at| {
+            let targets = premises[at]
+                .iter()
+                .filter(|target| shared_set.contains(*target))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            (at.clone(), targets)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let shared_cycles = crate::dependencies::components(&shared_set, &shared_premises)
+        .into_iter()
+        .filter(|members| members.len() > 1 || shared_premises[&members[0]].contains(&members[0]))
+        .collect::<Vec<_>>();
+    let cycle_of = shared_cycles.iter().enumerate().flat_map(|(cycle, members)| {
+        members.iter().map(move |at| (at.clone(), cycle))
+    }).collect::<BTreeMap<_, _>>();
+    let mut runs = Runs::default();
     let mut import_of: BTreeMap<String, String> = BTreeMap::new();
     for import in expanded {
         let cards = import
@@ -2040,10 +2311,14 @@ fn build_report(
             .filter(|at| shared_set.contains(*at) && !import_of.contains_key(*at))
             .cloned()
             .collect::<Vec<_>>();
-        let run = run_order(&cards, &premises);
-        for at in &run {
+        for at in &cards {
             import_of.insert(at.clone(), import.root.clone());
-            runs.insert(at.clone(), run.clone());
+        }
+        runs.add(cards);
+    }
+    for part in &shared {
+        if !import_of.contains_key(part) {
+            runs.add(vec![part.clone()]);
         }
     }
     let mut placed = BTreeSet::new();
@@ -2051,7 +2326,9 @@ fn build_report(
     for step in &main {
         let mut list = Vec::new();
         for at in std::iter::once(step).chain(sides.get(step).into_iter().flatten()) {
-            take_in_shared(at, &premises, &shared_set, &runs, &mut placed, &mut list);
+            for premise in &premises[at] {
+                take_run(premise, &shared_premises, &runs, &cycle_of, &mut placed, &mut list);
+            }
         }
         if !list.is_empty() {
             before.insert(step.clone(), list);
@@ -2060,9 +2337,7 @@ fn build_report(
     // Shared parts that no step needs come after the main line, premises first.
     let mut unplaced = Vec::new();
     for part in &shared {
-        if !placed.contains(part) {
-            take_run(part, &premises, &shared_set, &runs, &mut placed, &mut unplaced);
-        }
+        take_run(part, &shared_premises, &runs, &cycle_of, &mut placed, &mut unplaced);
     }
 
     let mut order: Vec<(String, &'static str, Option<String>)> = Vec::new();
@@ -2087,7 +2362,7 @@ fn build_report(
         .map(|(at, (address, _, _))| (address.clone(), at))
         .collect::<BTreeMap<_, _>>();
 
-    let homes = |at: &str| heads(at, by_address, inbound);
+    let homes = |at: &str| membership.heads(at);
     let home_meta = |at: &str, card: &Card| -> (Option<&'static str>, Option<&'static str>) {
         let home = homes(at).into_iter().find(|model| model != head);
         let Some(home_addr) = home else {
@@ -2326,11 +2601,22 @@ fn build_report(
     let mut tolerated = Vec::new();
     for part in &shared {
         let mut seen = BTreeSet::new();
+        let home = filing.home(part);
         for read in rests_on(part) {
             if outside(&read.target) && seen.insert(read.target.clone()) {
+                if !home.is_some_and(|home| read.target == home || filing.home(&read.target) == Some(home)) {
+                    closure.push(json!({
+                        "from": part,
+                        "to": read.target,
+                        "note": read.note,
+                        "card": card_ref(&read.target),
+                        "fix": closure_fix(&by_address[&read.target], head, &homes(&read.target), false),
+                    }));
+                    continue;
+                }
                 let mut value = json!({
                     "part": part,
-                    "home": homes(part).into_iter().find(|model| model != head),
+                    "home": home,
                     "premise": card_ref(&read.target),
                     "note": read.note,
                 });
@@ -2385,13 +2671,21 @@ fn build_report(
     // The transition (#205, owner decision 2): a Link from the Model Card to another model's part
     // outside `结构` and `**引入**` still makes a member, but it shares by accident.
     let head_body = parsed.get(head).map_or("", |parsed| parsed.body.as_str());
-    let named = structure_targets(head_body);
+    let named = structure_targets(head_body)
+        .iter()
+        .map(|at| resolve(at))
+        .collect::<BTreeSet<_>>();
+    let declared = imports
+        .iter()
+        .filter_map(ImportLine::link_target)
+        .map(resolve)
+        .collect::<BTreeSet<_>>();
     let mut false_share = Vec::new();
     let mut flagged = BTreeSet::new();
-    for read in read_links(head_body, name) {
+    for read in read_links_with(head_body, name, resolve) {
         if shared_set.contains(&read.target)
             && !named.contains(&read.target)
-            && !imports.iter().any(|line| line.target == read.target)
+            && !declared.contains(&read.target)
             && flagged.insert(read.target.clone())
         {
             false_share.push(json!({
@@ -2406,10 +2700,18 @@ fn build_report(
     }
     let mut import_target = Vec::new();
     for line in imports {
-        let at = &line.target;
+        let Some(spelling) = line.link_target() else {
+            import_target.push(json!({
+                "target": line.target,
+                "fix": "name a Model part with an ordinary Link in this import item, or drop the item",
+            }));
+            continue;
+        };
+        let canonical = resolve(spelling);
+        let at = canonical.as_str();
         let problem = match by_address.get(at) {
             None => Some(format!("`{at}` names no Card: fix the Link or drop the line")),
-            Some(card) if card.card_type != CardType::Model => Some(format!(
+            Some(card) if card.card_type != CardType::Model || at.starts_with('~') => Some(format!(
                 "`{at}` is not a Model Card or a Model part: a model imports parts of models (link other Cards as neighbours)"
             )),
             Some(_) if at == head || in_range.contains(at) => Some(format!(
@@ -2418,6 +2720,9 @@ fn build_report(
             Some(card) if card.facet.is_none() && line.mode == ImportMode::Card => Some(format!(
                 "`{at}` is a Model Card: a whole model comes in with `整块 [[{at}]]`; `单卡` takes one part"
             )),
+            Some(card) if card.facet.is_some() && filing.home(at).is_none() => Some(format!(
+                "`{at}` has no filed Model head: file it under its home Model Card before importing it"
+            )),
             Some(_) => None,
         };
         if let Some(fix) = problem {
@@ -2425,10 +2730,24 @@ fn build_report(
         }
     }
     // A building block that rests on the model that imports it: the two models lean on each other.
-    let mut import_cycle = Vec::new();
+    let mut import_cycle = shared_cycles.iter().map(|members| {
+        let from = &members[0];
+        let to = shared_premises[from].iter()
+            .find(|to| cycle_of.get(*to) == cycle_of.get(from))
+            .expect("each Card in a shared cycle has a premise in that cycle");
+        json!({
+            "import": import_of.get(from),
+            "home": filing.home(from),
+            "from": from,
+            "to": to,
+            "parts": members,
+            "fix": "the shared Cards have circular premises; remove a circular rests-on Link",
+        })
+    }).collect::<Vec<_>>();
     for import in expanded {
         for from in import.block.iter().chain(&import.closure) {
-            for to in rests_on_targets(from, parsed.get(from.as_str()).map_or("", |parsed| parsed.body.as_str())) {
+            let body = parsed.get(from.as_str()).map_or("", |parsed| parsed.body.as_str());
+            for to in rests_on_targets(from, body, resolve) {
                 if to == head || in_range.contains(&to) {
                     import_cycle.push(json!({
                         "import": import.root,
@@ -2845,6 +3164,230 @@ mod tests {
     }
 
     #[test]
+    fn filed_head_stops_at_barriers_nested_heads_and_cycles() {
+        let nodes = BTreeMap::from([
+            ("head", (CardType::Model, false, None)),
+            ("barrier", (CardType::Idea, false, Some("head"))),
+            ("blocked", (CardType::Model, true, Some("barrier"))),
+            ("nested", (CardType::Model, false, Some("head"))),
+            ("part", (CardType::Model, true, Some("nested"))),
+            ("loop-a", (CardType::Model, true, Some("loop-b"))),
+            ("loop-b", (CardType::Model, true, Some("loop-a"))),
+            ("~2#1", (CardType::Model, true, Some("head"))),
+        ]);
+        let head = |start: &str| filed_head(Some(start.to_string()), |at| {
+            Ok::<_, std::convert::Infallible>(nodes.get(at).map(|&(card_type, has_facet, parent)| {
+                FilingNode {
+                    address: at.to_string(),
+                    card_type,
+                    has_facet,
+                    parent: parent.map(str::to_string),
+                }
+            }))
+        }).unwrap();
+        assert_eq!(head("blocked"), None);
+        assert_eq!(head("part").as_deref(), Some("nested"));
+        assert_eq!(head("loop-a"), None);
+        assert_eq!(head("~2#1"), None);
+    }
+
+    fn model_fixture(rows: &[(&str, Option<&str>, &str)]) -> (
+        BTreeMap<String, Card>,
+        BTreeMap<String, crate::ParsedCard>,
+    ) {
+        let cards = rows.iter().map(|&(at, facet, body)| {
+            let card = Card {
+                row_id: 0,
+                address: at.to_string(),
+                citation_key: None,
+                is_topic: false,
+                is_lit: false,
+                bibtex: None,
+                text: crate::card::compose_card_text("模型测试", body, ""),
+                workspace: crate::Workspace::Agent,
+                card_type: CardType::Model,
+                facet: facet.map(|facet| Facet::parse(facet).unwrap()),
+                emphasis: None,
+                level: None,
+                hub_level: None,
+                form: None,
+                term_name: None,
+            };
+            (at.to_string(), card)
+        }).collect::<BTreeMap<_, _>>();
+        let parsed = cards.iter().map(|(at, card)| {
+            (at.clone(), crate::parse_card_text(&card.text).unwrap())
+        }).collect();
+        (cards, parsed)
+    }
+
+    #[test]
+    fn an_inline_import_marker_precedes_the_bullet_and_malformed_items_are_reported() {
+        let body = "**引入**：- 单卡 [[0/1|a|a]]\n- 无链接\n- [[0/1|a\n\n**结构** [[0/2]]";
+        let lines = import_lines(body);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].mode, ImportMode::Card);
+        assert_eq!(lines[0].link_target(), Some("0/1|a|a"));
+        assert_eq!(lines[1].target, "无链接");
+        assert_eq!(lines[2].target, "[[0/1|a");
+        assert!(lines[1..].iter().all(|line| line.link_target().is_none()));
+
+        let (cards, parsed) = model_fixture(&[
+            ("0/1|a", None, ""),
+            ("0/1|a|a", Some("设定"), ""),
+            ("0/1|b", None, body),
+        ]);
+        let report = structure("0/1|b", &cards, &parsed, &BTreeMap::new()).unwrap();
+        let faults = report["build"]["import_target"].as_array().unwrap();
+        assert_eq!(faults.len(), 2, "{report}");
+        assert_eq!(faults[0]["target"], "无链接");
+        assert_eq!(faults[1]["target"], "[[0/1|a");
+        assert_eq!(report["imports"][0]["mode"], "card");
+    }
+
+    #[test]
+    fn fenced_examples_in_an_import_section_create_no_imports_or_faults() {
+        for (heading, fence) in [("**引入**", "```"), ("## 引入", "~~~")] {
+            let body = format!("{heading}\n\n{fence}markdown\n- 单卡 [[K/3]]\n## 示例\n{fence}");
+            assert!(import_lines(&body).is_empty());
+
+            let (cards, parsed) = model_fixture(&[
+                ("K/1", None, &body),
+                ("K/2", None, ""),
+                ("K/3", Some("设定"), ""),
+            ]);
+            let report = structure("K/1", &cards, &parsed, &BTreeMap::new()).unwrap();
+            assert_eq!(report["imports"], json!([]));
+            assert_eq!(report["build"]["import_target"], json!([]));
+            assert_eq!(report["build"]["self_sufficient"], true);
+
+            let following = import_lines(&format!("{body}\n\n- 单卡 [[K/3]]"));
+            assert_eq!(following.len(), 1);
+            assert_eq!(following[0].link_target(), Some("K/3"));
+        }
+    }
+
+    #[test]
+    fn a_promoted_handle_import_expands_and_passes_the_build_target_check() {
+        let body = "**引入**\n- 单卡 [[~7#4]]";
+        let (cards, parsed) = model_fixture(&[
+            ("3/1", None, body),
+            ("3/2", None, ""),
+            ("3/2|a", Some("设定"), ""),
+        ]);
+        let body_of = |at: &str| parsed.get(at).map_or("", |card| card.body.as_str());
+        let resolve = |at: &str| (if at == "~7#4" { "3/2|a" } else { at }).to_string();
+        let lines = import_lines(body);
+        let expanded = expand_imports_with("3/1", &lines, &cards, &body_of, &resolve);
+        assert_eq!(expanded.len(), 1);
+        assert_eq!(expanded[0].root, "3/2|a");
+        assert_eq!(expanded[0].mode, "card");
+        assert_eq!(expanded[0].home.as_deref(), Some("3/2"));
+        assert_eq!(expanded[0].block, ["3/2|a"]);
+        assert!(expand_imports("3/1", &lines, &cards, &|at| body_of(at).to_string()).is_empty());
+
+        let inbound = BTreeMap::from([("3/2|a".to_string(), BTreeSet::from(["3/1".to_string()]))]);
+        let report = structure_in_with("3/1", None, &cards, &parsed, &inbound, &resolve).unwrap();
+        assert_eq!(report["parts"][0]["address"], "3/2|a");
+        assert_eq!(report["imports"][0]["root"], "3/2|a");
+        assert_eq!(report["build"]["import_target"], json!([]));
+        assert_eq!(report["build"]["false_share"], json!([]));
+        assert_eq!(report["build"]["self_sufficient"], true);
+        let lender = structure_in_with("3/2", None, &cards, &parsed, &inbound, &resolve).unwrap();
+        assert_eq!(lender["lent"][0]["roots"], json!(["3/2|a"]));
+        assert_eq!(heads_with("3/2|a", &cards, &inbound, &resolve), ["3/2", "3/1"]);
+    }
+
+    #[test]
+    fn block_imports_stop_at_nested_heads_and_invert_membership_for_closure_parts() {
+        let (cards, parsed) = model_fixture(&[
+            ("0/1|a", None, ""),
+            ("0/1|a|a", Some("结果"), "依赖 [[0/1|a|b]]。\n依赖 [[0/1|a|a|b|a]]。"),
+            ("0/1|a|a|a", Some("推导"), "依赖 [[0/1|a|c]]。"),
+            ("0/1|a|a|b", None, ""),
+            ("0/1|a|a|b|a", Some("设定"), ""),
+            ("0/1|a|b", Some("设定"), "依赖 [[0/1|a|d]]。"),
+            ("0/1|a|c", Some("定义"), ""),
+            ("0/1|a|d", Some("定义"), ""),
+            ("0/1|b", None, "**引入**\n- 整块 [[0/1|a|a]]"),
+        ]);
+        let inbound = BTreeMap::new();
+        let report = structure("0/1|b", &cards, &parsed, &inbound).unwrap();
+        let import = &report["imports"][0];
+        assert_eq!(import["members"], json!(["0/1|a|a", "0/1|a|a|a"]));
+        assert_eq!(import["closure"], json!(["0/1|a|b", "0/1|a|c", "0/1|a|d"]));
+        assert_eq!(heads("0/1|a|d", &cards, &inbound), ["0/1|a", "0/1|b"]);
+        assert_eq!(heads("0/1|a|a|b|a", &cards, &inbound), ["0/1|a|a|b"]);
+    }
+
+    #[test]
+    fn a_shared_parts_home_cannot_tolerate_a_third_model_part_it_imports() {
+        let (cards, parsed) = model_fixture(&[
+            ("0/1|a", None, "**引入**\n- 单卡 [[0/1|b|a]]"),
+            ("0/1|a|a", Some("结果"), "依赖 [[0/1|a]]。\n依赖 [[0/1|a|b]]。\n依赖 [[0/1|b|a]]。"),
+            ("0/1|a|b", Some("设定"), ""),
+            ("0/1|b", None, ""),
+            ("0/1|b|a", Some("设定"), ""),
+            ("0/1|c", None, "**引入**\n- 单卡 [[0/1|a|a]]"),
+        ]);
+        let inbound = BTreeMap::new();
+        assert_eq!(heads("0/1|b|a", &cards, &inbound), ["0/1|b", "0/1|a"]);
+        let report = structure("0/1|c", &cards, &parsed, &inbound).unwrap();
+        let build = &report["build"];
+        let tolerated = build["tolerated"].as_array().unwrap().iter()
+            .map(|item| item["premise"]["address"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(tolerated, ["0/1|a", "0/1|a|b"]);
+        let closure = build["closure"].as_array().unwrap();
+        assert_eq!(closure.len(), 1, "{build}");
+        assert_eq!(closure[0]["from"], "0/1|a|a");
+        assert_eq!(closure[0]["to"], "0/1|b|a");
+        assert_eq!(build["self_sufficient"], false);
+    }
+
+    #[test]
+    fn shared_cycles_within_and_across_imports_fail_self_sufficiency() {
+        let (cards, parsed) = model_fixture(&[
+            ("0/1|a", None, ""),
+            ("0/1|a|a", Some("结果"), "依赖 [[0/1|b|a]]。"),
+            ("0/1|a|b", Some("结果"), "依赖 [[0/1|a|b]]。"),
+            ("0/1|b", None, ""),
+            ("0/1|b|a", Some("结果"), "依赖 [[0/1|a|a]]。"),
+            ("0/1|c", None, "**引入**\n- 整块 [[0/1|a]]\n- 单卡 [[0/1|b|a]]"),
+        ]);
+        let report = structure("0/1|c", &cards, &parsed, &BTreeMap::new()).unwrap();
+        let build = &report["build"];
+        assert_eq!(build["self_sufficient"], false);
+        assert_eq!(build["order"].as_array().unwrap().len(), 3);
+        let cycles = build["import_cycle"].as_array().unwrap();
+        assert_eq!(cycles.len(), 2, "{build}");
+        assert!(cycles.iter().any(|cycle| cycle["parts"] == json!(["0/1|a|a", "0/1|b|a"])));
+        assert!(cycles.iter().any(|cycle| cycle["parts"] == json!(["0/1|a|b"])));
+    }
+
+    #[test]
+    fn interdependent_import_runs_follow_card_edges_without_a_false_cycle() {
+        let (cards, parsed) = model_fixture(&[
+            ("0/1|a", None, ""),
+            ("0/1|a|a", Some("结果"), "依赖 [[0/1|b|b]]。"),
+            ("0/1|a|b", Some("设定"), ""),
+            ("0/1|b", None, ""),
+            ("0/1|b|a", Some("结果"), "依赖 [[0/1|a|b]]。"),
+            ("0/1|b|b", Some("设定"), ""),
+            ("0/1|c", None, "**引入**\n- 整块 [[0/1|a]]\n- 整块 [[0/1|b]]"),
+        ]);
+        let report = structure("0/1|c", &cards, &parsed, &BTreeMap::new()).unwrap();
+        let build = &report["build"];
+        let order = build["order"].as_array().unwrap().iter()
+            .map(|part| part["address"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        let position = |at: &str| order.iter().position(|part| *part == at).unwrap();
+        assert!(position("0/1|a|b") < position("0/1|b|a"));
+        assert!(position("0/1|b|b") < position("0/1|a|a"));
+        assert_eq!(build["self_sufficient"], true, "{build}");
+    }
+
+    #[test]
     fn addresses_sort_in_folgezettel_order() {
         let mut addresses = vec!["3/10", "3/2|aa", "3/2|b", "3/9", "3/2|a|1", "3/2"];
         addresses.sort_by(|a, b| address_order(a, b));
@@ -2875,6 +3418,38 @@ mod tests {
             sentence_around(body, at..at + 11, |_| "setting".into()),
             "uses 「setting」 for the payoffs"
         );
+    }
+
+    #[test]
+    fn only_a_bare_reply_cue_keeps_its_link_across_a_newline() {
+        for trailing in ["", " ", "\t"] {
+            let body = format!("印证{trailing}\n  [[x]]：说明\n继续。");
+            let reads = read_links(&body, str::to_string);
+            assert_eq!(reads[0].target, "x");
+            assert_eq!(reads[0].kind, RelationKind::Illustrates, "{trailing:?}");
+            assert_eq!(reads[0].note, "印证 「x」：说明");
+        }
+
+        let reads = read_links("**依据**\n见 [[x]]。", str::to_string);
+        assert_eq!(reads[0].target, "x");
+        assert_eq!(reads[0].kind, RelationKind::Refers);
+        assert_eq!(reads[0].note, "见 「x」。");
+
+        for separator in ["  \n", "\\\n", "\n　\n", "\n见 "] {
+            let body = format!("印证{separator}[[x]]：说明。");
+            assert_eq!(
+                read_links(&body, str::to_string)[0].kind,
+                RelationKind::Refers,
+                "{separator:?}"
+            );
+        }
+        for block in [
+            "## 标题", "> 引文", "- 条目", "* 条目", "+ 条目", "1. 条目", "```", "~~~", "---", "***", "| 表格 |",
+        ] {
+            for body in [format!("印证\n{block}"), format!("{block}\n印证")] {
+                assert!(ends_sentence(&body, body.find('\n').unwrap(), '\n'), "{body}");
+            }
+        }
     }
 
     /// S10 (#151): a Term use's note names the head it reaches, not the authored macro; an

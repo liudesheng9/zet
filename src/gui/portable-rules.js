@@ -65,6 +65,8 @@
     return bodyOf(text).replace(/\[\[([^\[\]\n@]*)@[^\[\]\n]*\]\]/g, '$1');
   }
 
+  const workspaceOf = (ix, card) => card.workspace ?? ix.data.tree.workspace;
+
   /** Everything the routes read, made once when an export opens. */
   function open(data) {
     const byAddress = new Map(data.cards.map((card) => [card.address, card]));
@@ -81,15 +83,20 @@
       if (card.edge === 'side') add(sides, card.parent, card.address);
       else if (card.edge === 'direct') direct.set(card.parent, card.address);
       const terms = new Set(card.term_use_targets || []);
-      for (const target of card.links || []) {
-        if (target !== card.address && byAddress.has(target)) add(terms.has(target) ? uses : refers, target, card.address);
+      const mixed = new Set(card.ordinary_and_term || []);
+      for (const target of new Set(card.links || [])) {
+        if (target === card.address || !byAddress.has(target)) continue;
+        if (terms.has(target)) add(uses, target, card.address);
+        if (!terms.has(target) || mixed.has(target) || Object.hasOwn(card.kinds || {}, target)) {
+          add(refers, target, card.address);
+        }
       }
     }
     const inboundCount = (address) => new Set([...(refers.get(address) || []), ...(uses.get(address) || [])]).size;
     const summaries = data.cards.map((card) => {
-      const { text, html, bibtex, hubs, broken, models, model, ...summary } = card;
+      const { text, html, bibtex, hubs, broken, models, model, outbound, ...summary } = card;
       // A Card can keep its own Workspace when it appears in another tree.
-      return { ...summary, tree: data.tree.id, workspace: card.workspace || data.tree.workspace, inbound: inboundCount(card.address), lock: null, pinned_by: [] };
+      return { ...summary, tree: data.tree.id, workspace: card.workspace ?? data.tree.workspace, inbound: inboundCount(card.address), lock: null, pinned_by: [] };
     });
     const search = data.cards.map((card) => {
       const text = visibleText(card.text);
@@ -101,22 +108,24 @@
   function reference(ix, address) {
     const card = ix.byAddress.get(address);
     const title = card ? card.title : ix.outside.get(address)?.title ?? '';
-    return { address, title, workspace: card ? card.workspace || ix.data.tree.workspace : null, lock: null, pinned_by: [] };
+    return { address, title, workspace: card ? workspaceOf(ix, card) : null, lock: null, pinned_by: [] };
   }
 
   function outbound(ix, card) {
+    // The exporter records each target's first authored occurrence, including its form and label.
+    if (Array.isArray(card.outbound)) return card.outbound;
     const terms = new Set(card.term_use_targets || []);
-    const live = (card.links || []).map((address) => {
-      const { title, workspace } = reference(ix, address);
-      const row = { address, title, workspace, broken: false };
+    const live = new Set(card.links || []);
+    return [...new Set([...live, ...(card.broken || [])])].map((address) => {
+      const broken = !live.has(address);
+      const { title, workspace } = broken ? { title: '', workspace: null } : reference(ix, address);
+      const row = { address, title, workspace, broken };
       if (terms.has(address)) {
         row.kind = 'term';
         row.label = ix.byAddress.get(address)?.term ?? row.title;
       }
       return row;
     });
-    const broken = (card.broken || []).map((address) => ({ address, title: '', workspace: null, broken: true }));
-    return [...live, ...broken];
   }
 
   function termFacts(ix, card) {
@@ -156,7 +165,7 @@
     const answer = {
       address,
       tree: ix.data.tree.id,
-      workspace: card.workspace || ix.data.tree.workspace,
+      workspace: workspaceOf(ix, card),
       kind: card.kind,
       type: card.type,
       term: card.term ?? null,
@@ -217,20 +226,21 @@
 
   function overview(ix) {
     const { tree, cards, exported, broken } = ix.data;
-    const literature = tree.kind === 'literature';
+    const topics = tree.kind === 'topic' ? 1 : 0;
+    const literature = tree.kind === 'literature' ? 1 : 0;
     const workspace = (id) => ({
       id,
       label: id === 'human' ? 'Human' : 'Agent',
-      topic_trees: id === tree.workspace && !literature ? 1 : 0,
-      literature_trees: id === tree.workspace && literature ? 1 : 0,
-      cards: id === tree.workspace ? cards.length : 0,
+      topic_trees: id === tree.workspace ? topics : 0,
+      literature_trees: id === tree.workspace ? literature : 0,
+      cards: cards.filter((card) => workspaceOf(ix, card) === id).length,
       agent_writable: false,
     });
     return {
       fingerprint: 'portable',
       revision: exported?.archive_revision ?? 0,
       archive_root: `portable export · ${tree.title}`,
-      stats: { total: cards.length, topics: literature ? 0 : 1, regular: cards.length - 1, literature: literature ? 1 : 0 },
+      stats: { total: cards.length, topics, regular: Math.max(0, cards.length - topics - literature), literature },
       broken: (broken || []).length,
       workspaces: [workspace('human'), workspace('agent')],
       trees: [treeRow(ix)],
@@ -256,22 +266,26 @@
     const mode = 'plain';
     const none = { mode, results: [], total: 0, workspaces: {}, types: {} };
     if (!words.length) return none;
+    const { tree } = ix.data;
     const wanted = query.get('type');
+    const wantedWorkspace = query.get('ws');
     const titles = [];
     const bodies = [];
-    const types = {};
+    const types = Object.create(null);
+    const workspaces = Object.create(null);
     const row = (card, field, excerpt) => ({
       address: card.address,
       title: card.title,
-      kind: card.kind,
+      kind: card.kind ?? tree.kind,
       type: card.type,
       facet: card.facet ?? null,
       emphasis: card.emphasis ?? null,
       level: card.level ?? null,
       form: card.form ?? null,
-      workspace: card.workspace || ix.data.tree.workspace,
-      tree: ix.data.tree.id,
-      tree_title: ix.data.tree.title,
+      workspace: workspaceOf(ix, card),
+      tree: tree.id,
+      tree_kind: tree.kind,
+      tree_title: tree.title,
       field,
       score: 0,
       snippet: excerpt,
@@ -282,14 +296,17 @@
       const inTitle = words.every((word) => foldedTitle.includes(word));
       const inBody = !inTitle && words.every((word) => foldedTitle.includes(word) || foldedText.includes(word));
       if (!inTitle && !inBody) continue;
-      types[card.type] = (types[card.type] || 0) + 1;
-      if (wanted && wanted !== 'all' && card.type !== wanted) continue;
+      const workspace = workspaceOf(ix, card);
+      const typeMatches = !wanted || wanted === 'all' || card.type === wanted;
+      const workspaceMatches = !wantedWorkspace || wantedWorkspace === 'all' || workspace === wantedWorkspace;
+      if (typeMatches) workspaces[workspace] = (workspaces[workspace] || 0) + 1;
+      if (workspaceMatches) types[card.type] = (types[card.type] || 0) + 1;
+      if (!typeMatches || !workspaceMatches) continue;
       if (inTitle) titles.push(row(card, 'title', ''));
       else bodies.push(row(card, 'body', snippet(text, Math.max(0, foldedText.indexOf(words[0])))));
     }
     const all = [...titles, ...bodies];
-    const seen = Object.values(types).reduce((sum, n) => sum + n, 0);
-    return { mode, results: all.slice(0, SEARCH_LIMIT), total: all.length, workspaces: { [ix.data.tree.workspace]: seen }, types };
+    return { mode, results: all.slice(0, SEARCH_LIMIT), total: all.length, workspaces: { ...workspaces }, types: { ...types } };
   }
 
   /**
@@ -424,6 +441,86 @@
     integrity: { faulted: false, faults: [], latched: [] },
   });
 
+  const trimSpreadText = (value) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+
+  function spreadText(row, field, limit = Infinity) {
+    if (typeof row?.[field] !== 'string') throw new Error(`\`${field}\` must be text`);
+    const value = trimSpreadText(row[field]);
+    if (limit !== Infinity && Array.from(value).length > limit) throw new Error(`\`${field}\` is longer than ${limit} characters`);
+    return value;
+  }
+
+  function spreadCoord(card, field) {
+    const value = card[field];
+    if (!Number.isFinite(value)) throw new Error(`\`${field}\` must be a number`);
+    const scaled = Math.min(1e6, Math.max(-1e6, value)) * 10;
+    return Math.sign(scaled) * Math.round(Math.abs(scaled)) / 10;
+  }
+
+  /** The same fields, bounds, and Card stacking order as spread::normalize. */
+  function normalizeSpreads(value) {
+    if (!Array.isArray(value?.spreads)) throw new Error('spreads must be a list');
+    if (value.spreads.length > 64) throw new Error('at most 64 spreads may be kept');
+    const ids = new Set();
+    const spreads = value.spreads.map((spread) => {
+      const id = spreadText(spread, 'id', 40);
+      if (!id || ids.has(id)) throw new Error('every spread needs its own id');
+      ids.add(id);
+      const name = Array.from(spreadText(spread, 'name')).slice(0, 80).join('');
+      if (!Array.isArray(spread.cards)) throw new Error("a spread's cards must be a list");
+      if (spread.cards.length > 400) throw new Error('a spread holds at most 400 cards');
+      const last = new Map();
+      for (const card of spread.cards) {
+        const at = spreadText(card, 'at', 512);
+        if (!at) throw new Error('a card on a spread needs an address');
+        // Reinsert a duplicate so the Map orders it by its last position.
+        last.delete(at);
+        last.set(at, card);
+      }
+      const cards = Array.from(last, ([at, card]) => ({ at, x: spreadCoord(card, 'x'), y: spreadCoord(card, 'y') }));
+      const result = { id, name, cards };
+      if (spread.question != null) {
+        const question = spreadText(spread, 'question');
+        if (Array.from(question).length > 512) throw new Error("a spread's question is longer than 512 characters");
+        if (question) result.question = question;
+      }
+      return result;
+    });
+    return { current: ids.has(value.current) ? value.current : spreads[0]?.id ?? null, spreads };
+  }
+
+  /** Older Portable storage could hold a single Spread named by current. */
+  function legacySpreads(value) {
+    if (Array.isArray(value?.spreads) && value.spreads.length === 1 && value.spreads[0]?.id === undefined) {
+      return { ...value, spreads: [{ ...value.spreads[0], id: value.current }] };
+    }
+    return value;
+  }
+
+  function saveSpreads(ix, body) {
+    try {
+      for (const field of ['base', 'doc']) {
+        if (!Object.hasOwn(body ?? {}, field)) throw new Error(`missing \`${field}\` field`);
+      }
+      const current = ix.spreads;
+      const base = normalizeSpreads(body.base);
+      const doc = normalizeSpreads(body.doc);
+      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      if (same(current, doc)) return { status: 200, body: { ...current } };
+      if (!same(current, base)) {
+        return { status: 409, body: { code: 'spread_conflict', error: 'spreads changed concurrently; reload or merge against current', current } };
+      }
+      ix.spreads = doc;
+      return { status: 200, body: doc };
+    } catch (error) {
+      return { status: 400, body: { error: error.message } };
+    }
+  }
+
+  function restoreSpreads(ix, value) {
+    try { ix.spreads = normalizeSpreads(legacySpreads(value)); } catch { /* use the empty document */ }
+  }
+
   /** The answer to one `/api/*` request: `{ status, body }`, exactly as the service sends it. */
   function respond(ix, method, url, body) {
     const parsed = new URL(url, 'http://portable.invalid');
@@ -459,10 +556,7 @@
       }
     }
     if (method === 'POST' && route === 'connection') return connectionAnswer(ix, body);
-    if (method === 'POST' && route === 'spreads') {
-      ix.spreads = body;
-      return ok(body);
-    }
+    if (method === 'POST' && route === 'spreads') return saveSpreads(ix, body);
     const what = REFUSED[route] ?? (route.startsWith('scholar/') ? 'The Scholar Archive' : 'This function');
     return { status: 409, body: { error: notice(what), portable: true } };
   }
@@ -472,13 +566,13 @@
   const TAGS = new Set(['a', 'b', 'blockquote', 'br', 'code', 'dd', 'del', 'div', 'dl', 'dt', 'em', 'figure', 'h1',
     'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'iframe', 'img', 'input', 'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'pre',
     's', 'small', 'span', 'strong', 'sub', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'u', 'ul']);
-  const ATTRIBUTES = new Set(['class', 'title', 'data-artifact', 'data-chart', 'data-target', 'data-reason']);
+  const ATTRIBUTES = new Set(['class', 'title', 'data-artifact', 'data-chart', 'data-target', 'data-meaning', 'data-reason']);
 
   const keepTag = (tag) => TAGS.has(tag.toLowerCase());
 
   /** Whether one attribute of Card HTML stays. Nothing here can carry a script or an address out. */
   function keepAttr(tag, name, value) {
-    if (name === 'href') return tag === 'a' && (value.startsWith('#/card/') || value.startsWith('#/place/'));
+    if (name === 'href') return tag === 'a' && /^#\/(card|place|conn)\//.test(value);
     if (name === 'alt' || name === 'loading') return tag === 'img' || (name === 'loading' && tag === 'iframe');
     if (name === 'style') return /^text-align:\s*(left|right|center)$/.test(value);
     if (name === 'start') return tag === 'ol';
@@ -487,7 +581,7 @@
     return ATTRIBUTES.has(name);
   }
 
-  /** What the GUI reads off a Term link: its target from the route, its meaning from the hint. */
+  /** Read a Term link's meaning and recover an authored handle from a legacy hint. */
   function linkFacts(href, title) {
     const prefix = '#/card/';
     if (!href || !href.startsWith(prefix)) return null;
@@ -498,7 +592,11 @@
       return null;
     }
     const suffix = ` · ${target}`;
-    return { target, meaning: title && title.endsWith(suffix) ? title.slice(0, -suffix.length) : '' };
+    if (title && title.endsWith(suffix)) return { target, meaning: title.slice(0, -suffix.length) };
+    const sep = title ? title.lastIndexOf(' · ') : -1;
+    if (sep >= 0) return { target: title.slice(sep + 3) || target, meaning: title.slice(0, sep) };
+    const handle = (title ?? '').trim();
+    return { target: /^(?:~[1-9]\d*(?:#[1-9]\d*)?)$/.test(handle) ? handle : target, meaning: '' };
   }
 
   /** The `data:` address of a stored figure, or `null` for anything that is not plainly an image. */
@@ -527,6 +625,6 @@
   }
 
   return {
-    refusal, open, respond, notice, elsewhere, bodyOf, visibleText, keepTag, keepAttr, linkFacts, figureSource, chartDocument,
+    refusal, open, respond, restoreSpreads, notice, elsewhere, bodyOf, visibleText, keepTag, keepAttr, linkFacts, figureSource, chartDocument,
   };
 });

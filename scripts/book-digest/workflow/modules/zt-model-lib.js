@@ -67,9 +67,13 @@ function zmlMake(ctx, p) {
   // One deterministic step: the model-steps.ps1 call a DeepSeek drive job runs and answers with its one JSON line.
   // A failed step is returned for the module to stop with; the owner's typed refusal stops the stage here.
   const modelStep = async (label, step, o = {}) => {
+    const models = Array.isArray(o.models) ? o.models.map(full).filter(Boolean) : []
+    if ((o.models !== undefined || ['brief', 'fill', 'explain'].includes(step)) && !models.length) {
+      return { ok: false, error: `the ${step} step requires a non-empty model selection` }
+    }
     const parts = [`pwsh -NoProfile -File "${MODEL_STEPS}"`, `-Step ${step}`, `-Out "${OUT}"`]
     if (o.work) parts.push(`-Work "${o.work}"`)
-    if (o.models && o.models.length) parts.push(`-Models "${o.models.join(',')}"`)
+    if (models.length) parts.push(`-Models "${models.join(',')}"`)
     if (o.units && o.units.length) parts.push(`-Units "${o.units.map((u) => `${u.id}:${u.token}`).join(',')}"`)
     if (o.citationKey) parts.push(`-CitationKey "${o.citationKey}"`)
     if (o.need) parts.push(`-Need ${psQuote(o.need)}`)
@@ -169,6 +173,8 @@ function zmlMake(ctx, p) {
     const levelOf = (at) => (LEVEL || (batch.kind === 'concept' ? 'concept' : batch.kind === 'empirical' ? 'empirical' : 'formal'))
     let fill = { derive: false, review: false }
     let deferred = new Map()
+    let admitted = []
+    const fillFailed = new Set()
     const outcome = (at) => ({ model: at, status: deferred.get(at), issues: [deferred.get(at) === 'waiting' ? 'waits for the model it takes a part from' : 'a reference to another model\'s part was refused'] })
     if (todo.length) {
     // 2. Plan: Sonnet reads the briefs and writes plan.json for each model; nothing else.
@@ -180,7 +186,7 @@ function zmlMake(ctx, p) {
 MODEL: ${at}
 DIR: ${dsh}\\${slug(at)}
 LEVEL NOW: ${levelOf(at)}`
-    const planned = await zAgent(
+    await zAgent(
       `You are the Sonnet architect in the Models stage of the ZET digest of 《${A.bookTitle || KEY}》. Read your instructions first: ${archDoc}${archSupplement ? `, then ${profile.architectSupplement.name || 'the supplement'} ${archSupplement}` : ''} (Read tool).${empirical ? ' Each model\'s DIR also holds tables.json, the source tables a script read: every cell you name must be there.' : ''} Then follow them for each model in turn. These models are near each other in the book: where one part serves two of them, plan it in the first and take it in from the second (\`<model>#<id>\`). Each model's own brief is \`brief.md\` in its DIR; read it for the book's wording and the model's title.
 COMPILER: ${Z.tool('model-compiler')}
 WORK: ${dsh}
@@ -196,12 +202,15 @@ Return plans: one entry per model, in this order.`,
     // the answer only adds notes.
     fill = await step('fill', 'fill', { models: todo, limits: LIMITS })
     if (!fill.ok) return failed(`fill failed: ${fill.error}`)
-    const said = (planned && planned.plans) || []
     const statusOf = new Map(fullPairs(fill.statuses))
-    const plans = todo.map((model) => ({ ...(said.find((y) => y.model === model) || {}), model, status: statusOf.get(model) || 'failed', level: levelOf(model) }))
     deferred = new Map(fullPairs(fill.deferred).map(([at, why]) => [at, why || 'refused']))
+    admitted = todo.filter((at) => statusOf.get(at) === 'planned' && !deferred.has(at))
+    for (const at of todo) {
+      if (statusOf.get(at) === 'skipped') skipped.add(at)
+      else if (statusOf.get(at) !== 'planned' && !deferred.has(at)) fillFailed.add(at)
+    }
     if (deferred.size) log(`${tag}: ${[...deferred].map(([at, why]) => `${at} ${why === 'waiting' ? 'waits for the model it takes a part from' : 'has a reference the ledger refused'}`).join('; ')}.`)
-    if (!plans.some((x) => x.status === 'planned' && !deferred.has(x.model))) {
+    if (!admitted.length) {
       log(`${tag}: no model of the batch is planned; the batch builds nothing${resumed.size ? ' new' : ''}.`)
       if (!resumed.size) {
         return addresses.map((m) => skipped.has(m) ? { model: m, status: 'skipped' }
@@ -267,8 +276,9 @@ Return plans: one entry per model, in this order.`,
     // same conversation; the compiler allows three rounds in all, and explain-finish later records the
     // unit (finish-batch, or the explain stage when a part stays refused).
     let explained = 0
-    if (fill.derive) {
-      const planned = await step('explain', 'explain', { models: todo, batch: true })
+    if (fill.derive || resumed.size) {
+      const explainModels = [...admitted, ...resumed]
+      const planned = await step('explain', 'explain', { models: explainModels, batch: true })
       if (!planned.ok) return failed(`explain failed: ${planned.error}`)
       if (Number(planned.jobs || 0)) await content('explain', planned.file, planned.jobs, DSH_EFFORT)
       for (let round = 0; round < 3; round++) {
@@ -290,6 +300,7 @@ Return plans: one entry per model, in this order.`,
     return addresses.map((m) => {
       if (skipped.has(m)) return { model: m, status: 'skipped' }
       if (deferred.has(m)) return outcome(m)
+      if (fillFailed.has(m)) return { model: m, status: 'failed', issues: ['fill failed for this model'] }
       if (!statuses.has(m)) return { model: m, status: 'failed', issues: ['no report from the compiler'] }
       return { model: m, status: statuses.get(m), level: levelOf(m) }
     })

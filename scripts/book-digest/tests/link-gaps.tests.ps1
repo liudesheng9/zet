@@ -226,7 +226,7 @@ try {
     Assert ($done2.state -eq 'done' -and -not $done2.applied -and @($done2.changed).Count -eq 0 -and (Revision) -eq $before) 'the skipped group completes its Link unit without writing a Card'
     Assert (@($done2.outcomes).Count -eq 2 -and @($done2.outcomes | Where-Object { $_.outcome -eq 'already_linked' }).Count -eq 2) 'every owned Card is recorded as already linked'
 
-    # --- a failed group gets no Link job; conflicting receipts are a preparation fault ---
+    # --- a failed group gets no Link job ---
     $claim3 = Run-Digest @('ledger', 'next', '-Out', $out, '-Layer', 'digest', '-Take', '1', '-Owner', 'gap-manager')
     $fault = @{ schema_version = 1; unit = $claim3.units[0].id; input_hash = $claim3.units[0].input_hash; code = 'check_failed'; cause = 'test: the group fails so its Link unit stays blocked' }
     $null = Run-Digest @('ledger', 'fail', '-Out', $out, '-Unit', $claim3.units[0].id, '-Token', "$($claim3.units[0].token)", '-Class', 'content', '-Fault', ($fault | ConvertTo-Json -Depth 6 -Compress))
@@ -236,10 +236,28 @@ try {
     Assert ($blocked3 -and $blocked3.state -eq 'failed' -and @($prep3.pending).Count -eq 0) "the failed group's Link unit is blocked, not scheduled ($($blocked3.state))"
     $noUnit = Run-Digest @('ledger', 'next', '-Out', $out, '-Layer', 'link', '-Take', '1', '-Owner', 'gap-manager')
     Assert (@($noUnit.units).Count -eq 0) 'no ready Link unit exists for a failed group'
-    [IO.File]::WriteAllText((Join-Path $out 'owned-g02.txt'), "ScopeBook/1`n", $utf8)
-    $conflict = Digest @('prepare-link', '-Staging', $out)
-    Assert ($conflict.exit -ne 0 -and $conflict.text.Contains('ownership fault')) 'two groups naming one Card is an explicit preparation fault'
-    Remove-Item -LiteralPath (Join-Path $out 'owned-g02.txt') -Force
+    # A sealed receipt must pass the ledger's integrity check before ownership is classified.
+    $sealedReceipt = Join-Path $out 'owned-g02.txt'
+    $sealedBytes = [IO.File]::ReadAllBytes($sealedReceipt)
+    [IO.File]::WriteAllText($sealedReceipt, "ScopeBook/1`n", $utf8)
+    $tampered = Digest @('prepare-link', '-Staging', $out)
+    Assert ($tampered.exit -ne 0 -and $tampered.text -match 'frozen manifest (hash mismatch|prefix changed): .*owned-g02\.txt') 'prepare-link refuses a modified sealed ownership receipt'
+    [IO.File]::WriteAllBytes($sealedReceipt, $sealedBytes)
+
+    # Without a ledger, prepare-link classifies ownership from the manifest and receipt files.
+    $receipts = Join-Path $scratch 'receipts-only'
+    New-Item -ItemType Directory -Path $receipts | Out-Null
+    Save-Json (Join-Path $receipts 'manifest.json') @{
+        citation_key = 'ScopeBook'
+        groups = @(
+            @{ n = 1; id = 'g01'; anchor = 'ScopeBook/1' },
+            @{ n = 2; id = 'g02'; anchor = 'ScopeBook/2' }
+        )
+    }
+    [IO.File]::WriteAllText((Join-Path $receipts 'owned-g01.txt'), "ScopeBook/1`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $receipts 'owned-g02.txt'), "ScopeBook/1`n", $utf8)
+    $conflict = Digest @('prepare-link', '-Staging', $receipts)
+    Assert ($conflict.exit -ne 0 -and $conflict.text.Contains('ownership fault: `ScopeBook/1` is named by both group 1 and group 2')) 'two groups naming one Card is an explicit preparation fault'
 } finally {
     zt down 2>&1 | Out-Null
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
