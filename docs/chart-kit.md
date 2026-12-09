@@ -30,4 +30,29 @@ The printed state always shows the whole figure, and the script obeys `prefers-r
 - `scripts/preview.mjs <module>`: lint and geometry check of a module's figures before a write, in light and dark, each part alone.
 - `scripts/qa-box.mjs [--key <citation key>]`: the same geometry check on live charts, read-only.
 
+- `scripts/port-targets.mjs <module> --out <port folder>`: proves that a rebuilt module keeps every card link (`data-zt`) of the live charts it replaces, read-only.
+
 The first model rebuilt with the kit is `grossman2002integration/2|a` (13 figures, 2026-12-08).
+
+## SVG only
+
+Since 2026-12-09 a model figure is SVG only (owner's decision). Everything a reader sees is svg drawn by the kit: boxes, arrows, curves, panel grids (`panels()`), tables (`table()`), note and legend lines (`notes()`, `legend()`) and headings (`heading()`); every formula in them is MathJax paths. The only HTML in a chart is the frame the kit writes: the part sections (the sheet's tabs), the caption, the slider and step controls, and the layout wrappers `row()` / `column()`, which hold no text. The skill lint refuses any other HTML element or loose HTML text (rule `svg-only`), so `preview.mjs` and `apply.mjs` stop a module that still writes HTML. The rule lives in the skill lint only; `zt-check --charts` does not check it yet, because the box still holds non-SVG charts.
+
+The first SVG-only model is `hart1995firms/2|c` (2026-12-09), which is also the skill's worked example.
+
+## Graph options added during the rollout
+
+The rollout to all formal models (2026-12-08/09) met layouts that ELK alone did not draw well. The kit's `graph()` gained these options, each recorded in `KIT.md`, "Notes from the rollout":
+
+- `inRank: true` on an edge: an arrow between two boxes of one rank. It is left out of the layout and drawn straight between the two placed boxes, or round the outside if a box is in the way. An opposite pair is drawn side by side. A label on it widens only the gaps beside its own two boxes (ELK `spacing.individual`).
+- `arrow: false` on an edge: a line with no arrowhead, for a relation that is not a cause (independence, a cut, a strict-exogeneity line).
+- `edgeLabels: 'tail' | 'head'` on the graph (`labelAt` on one edge): ELK adds no layer for the label, so boxes of one rank stay in one column; the kit puts the label beside the edge's longest straight run.
+- `width` on a node: a text width for one box, so one long box does not force narrow text on every other box.
+- A feedback edge is dashed unless `dash: false`. An edge from a box to itself draws a self-loop.
+- Column headings and number-line labels at the figure edge are pulled inside the figure.
+
+## How the rollout runs
+
+Every chart inside a formal model is rebuilt; charts outside formal models are left alone. The procedure is `PORT.md` in the skill folder. A porting agent prepares one job (`scripts/port-prep.mjs`), writes one module per model, and proves it with `preview.mjs` (0 faults), a dry run of `apply.mjs`, and `port-targets.mjs` (all links kept). It never writes to the box. A plotted number must be stated by the card or the book's cards; otherwise the shape is drawn as 示意. The main session then writes the modules in serial batches with `scripts/port-write.mjs`, which runs the dry run, the write, `qa-box.mjs --head` and `zt-check --model --charts` for each model and prints one line per model. The job list and its states are `rollout/jobs.json` and `rollout/jobs-status.json`.
+
+State on 2026-12-09: all 56 jobs (213 formal models) are ported. 186 models are written to the box, with 0 write errors, 0 geometry faults and 0 lint faults (the only `CHECK` lines are the math units' cards without a figure, as before the rollout). The last 27 models of the final batch (from `klette2004innovating/3|a` on) were not written when the batch process stopped; they are held to be written once, in the SVG-only form. 164 of the 214 kit modules still hold HTML blocks and must be rebuilt with the svg blocks before they are run again. Backups: `D:\zt\backups\zt-before-formal-kit-illustrate.sqlite3`, `…-formal-kit-batch4.sqlite3`, `…-svg-only-pilot.sqlite3`.
