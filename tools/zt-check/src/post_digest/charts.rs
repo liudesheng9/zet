@@ -48,8 +48,8 @@ static STYLE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<style\b[^>]*>(.*?)</style>").expect("style regex"));
 static CSS_SEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([^{}]+)\{").expect("css selector regex"));
-static SVG_BLOCK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<svg\b[\s\S]*?</svg>").expect("svg block regex"));
+static SVG_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<svg\b|</svg>").expect("svg tag regex"));
 static ANY_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"</?[a-zA-Z][^>]*>").expect("any tag regex"));
 static TEX_MATH_RE: LazyLock<Regex> =
@@ -257,6 +257,30 @@ fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The outermost `<svg>…</svg>` blocks of a chart, matched by depth: a MathJax formula inside an
+/// svg (an axis label, a box title) is an svg of its own, and a lazy `<svg…</svg>` match would stop
+/// at its `</svg>` and cut the outer chart short.
+fn outer_svgs(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for m in SVG_TAG_RE.find_iter(src) {
+        if m.as_str() == "</svg>" {
+            if depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(&src[start..m.end()]);
+                }
+            }
+        } else {
+            if depth == 0 {
+                start = m.start();
+            }
+            depth += 1;
+        }
+    }
+    out
+}
+
 fn svg_attr_num(attrs: &[(String, String)], name: &str) -> Option<f64> {
     attrs
         .iter()
@@ -307,7 +331,7 @@ pub fn lint_chart(src: &str, setting: bool, model: bool) -> Vec<ChartFault> {
     }
 
     // html-math
-    let no_svg = SVG_BLOCK_RE.replace_all(src, " ");
+    let no_svg = outer_svgs(src).into_iter().fold(src.to_string(), |acc, s| acc.replace(s, " "));
     let no_style = STYLE_RE.replace_all(&no_svg, " ");
     let html = ANY_TAG_RE.replace_all(&no_style, " ");
     let prose = TEX_MATH_RE.replace_all(&html, " ");
@@ -332,8 +356,8 @@ pub fn lint_chart(src: &str, setting: bool, model: bool) -> Vec<ChartFault> {
 
     // axis-label (strip XML comments and parse exact start-tag attributes so quoted text like
     // `aria-label="grid x1='145'"` and commented-out labels cannot spoof axis verdicts, M10).
-    for m in SVG_BLOCK_RE.find_iter(src) {
-        let s_clean = XML_COMMENT_RE.replace_all(m.as_str(), "");
+    for block in outer_svgs(src) {
+        let s_clean = XML_COMMENT_RE.replace_all(block, "");
         let s = s_clean.as_ref();
         let mut vert = Vec::new();
         let mut hor = Vec::new();
@@ -1163,6 +1187,14 @@ mod tests {
         assert!(
             qc_faults.iter().any(|f| f.rule == "axis-label"),
             "quoted aria-label text and XML comments must not spoof axis-label: {qc_faults:?}"
+        );
+
+        // A MathJax svg nested in an axis label must not cut the outer chart before its labels.
+        let nested = "<svg viewBox='0 0 400 200'><line x1='40' y1='20' x2='40' y2='180'/><line x1='40' y1='180' x2='360' y2='180'/><g data-axis='x'><svg viewBox='0 0 9 9'><path d='M0 0'/></svg></g><text data-axis='y'>p</text></svg>";
+        let nested_faults = lint_chart(nested, false, false);
+        assert!(
+            !nested_faults.iter().any(|f| f.rule == "axis-label"),
+            "a nested formula svg must not hide the outer chart's axis labels: {nested_faults:?}"
         );
     }
 }

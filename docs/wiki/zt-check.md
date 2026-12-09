@@ -833,6 +833,7 @@ Gaps: no unit test of `--model`, `--addresses`, or `--cards` (they need a live `
 
 ## Change history
 
+- `2026-12-09` — zt-check 0.24.1, rule version unchanged: the chart lint (`src/post_digest/charts.rs`) reads each chart's outermost `<svg>` blocks by depth (`outer_svgs`). A lazy `<svg…</svg>` match stopped at the `</svg>` of a MathJax formula nested in an axis label, so `axis-label` counted no axis names and `html-math` read svg text as HTML; the chart-kit rollout met it on `hart1995firms/6|c|b|a` and `mascolell1995microeconomic/7|d|d|a|b|a|3|a`. The skill lint (`lint.mjs`) already read by depth. Test: the nested-svg case in `lint_chart_catches_…`.
 - `2026-12-08` — **Waves 7–8 and current fixes.** `check.rs` resolves formal notation with explicit setting precedence, keeps `--cards` address order on deduplication, and includes typed post-digest diagnostics. `mcp.rs` verifies Card and scoped Link reads across chunks and pages.
 
 - `2026-12-08` — **Wave 6 (`P07`).** `tools/zt-check/src/scope.rs` checks relative destinations and both span endpoints. `tools/zt-check/src/check.rs` exposes typed diagnostics and `Run::evaluate_required`.
