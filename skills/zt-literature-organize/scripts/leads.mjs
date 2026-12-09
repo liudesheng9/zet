@@ -76,7 +76,7 @@ if (import.meta.main) {
   })
   const entries = JSON.parse(fs.readFileSync(file)).map((e, i) => ({ ...e, i })).sort((a, b) => depth(b.lead) - depth(a.lead) || a.i - b.i)
   const start = tree(key)
-  const terms = start.filter(c => c.type === 'term' && c.term_role === 'card').map(c => [c.term, c.address])
+  const terms = start.filter(c => c.type === 'term' && c.term_role === 'card').filter(c => [...c.term].length > 1).map(c => [c.term, c.address])
   for (const e of entries) {
     if (st.done.includes(e.lead)) continue
     const lead = T(e.lead)
