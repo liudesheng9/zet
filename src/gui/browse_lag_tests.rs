@@ -21,6 +21,25 @@ fn get(app: &App, path: &str, query: &[(&str, &str)]) -> Value {
         .unwrap_or_else(|error| panic!("{path}: {}", error.message))
 }
 
+fn post(app: &App, path: &str, body: &Value) -> Value {
+    app.route(&Method::Post, path, &BTreeMap::new(), body)
+        .unwrap_or_else(|error| panic!("{path}: {}", error.message))
+}
+
+fn with_sql_trace<T>(conn: &mut rusqlite::Connection, run: impl FnOnce(&rusqlite::Connection) -> T) -> (T, Vec<String>) {
+    use std::cell::RefCell;
+    thread_local! {
+        static STATEMENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn trace(sql: &str) {
+        STATEMENTS.with_borrow_mut(|statements| statements.push(sql.to_string()));
+    }
+    conn.trace(Some(trace));
+    let answer = run(conn);
+    conn.trace(None);
+    (answer, STATEMENTS.with_borrow_mut(std::mem::take))
+}
+
 /// The n-th Side label, 1 = a, 27 = aa (the archive's order).
 fn label(mut n: usize) -> String {
     let mut s = String::new();
@@ -325,7 +344,7 @@ fn load_pointer_applies_only_its_latest_answer() {
     }
     let checks = load.matches("if (!current()) return;").count();
     assert!(checks >= 3, "after the Card answer, its error and the tree answer: {checks}");
-    let catch = &load[load.find("} catch (error) {").expect("the error path")..];
+    let catch = &load[load.rfind("} catch (error) {").expect("the error path")..];
     assert!(
         catch.find("if (!current()) return;").unwrap() < catch.find("fail(error);").unwrap(),
         "a superseded request never toasts: {catch}"
@@ -382,26 +401,335 @@ fn a_card_answer_is_lean_until_the_reader_asks_for_more() {
     assert_eq!(near["inbound_near"], json!(["bk/3", "bk/4", "bk/5"]));
 }
 
-/// #255: the overview names the Locks by a fingerprint, so the page reads `/api/locks` only when
-/// they changed: a Card write leaves it as it was, and a Lock moves it.
+#[test]
+fn overview_counts_broken_occurrences_and_keeps_summaries_lazy() {
+    let temp = small_archive();
+    let conn = crate::open_db(temp.path()).unwrap();
+    conn.execute(
+        "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
+        ["# Source\n\n[[Gone]] and [[Gone]], alongside [[term@bk/2]] and [[bk/1]].\n"],
+    ).unwrap();
+    let app = app_at(temp.path());
+    let overview = get(&app, "/api/overview", &[]);
+    let snapshot = app.snapshot().unwrap();
+    let count = snapshot.lifecycle.broken_link_count().unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(count, snapshot.lifecycle.broken_links().unwrap().len());
+    assert_eq!(overview["broken"], json!(count));
+    assert!(!snapshot.summaries_initialized());
+    assert_eq!(overview["trees"][0]["fingerprint"], snapshot.tree_prints()["bk"]);
+}
+
+/// #255: the overview follows Lock changes and only needs the active Lock badges.
 #[test]
 fn the_locks_fingerprint_moves_with_the_locks_only() {
     let temp = small_archive();
     let app = app_at(temp.path());
-    let before = get(&app, "/api/overview", &[])["locks"].clone();
-    assert!(before.as_str().is_some_and(|print| print.len() == 24), "{before}");
+    let overview = || get(&app, "/api/overview", &[]);
+    let before = overview();
+    let healthy = json!({"ok": true, "fault_count": 0, "latched_count": 0});
+    assert!(before["locks"].as_str().is_some_and(|print| print.len() == 24));
+    assert_eq!(before["active_locks"], json!([]));
+    assert_eq!(before["lock_integrity"], healthy);
     edit_elsewhere(temp.path(), "又改了");
-    assert_eq!(get(&app, "/api/overview", &[])["locks"], before, "a Card write is no Lock change");
-    let plan = app.route(&Method::Post, "/api/lock", &Default::default(), &json!({ "root": "bk" }))
-        .unwrap_or_else(|error| panic!("plan: {}", error.message));
-    app.route(
-        &Method::Post,
-        "/api/lock",
-        &Default::default(),
-        &json!({ "root": "bk", "confirm": "lock", "plan_hash": plan["plan"]["plan_hash"] }),
-    )
-    .unwrap_or_else(|error| panic!("lock: {}", error.message));
-    assert_ne!(get(&app, "/api/overview", &[])["locks"], before, "a Lock moves it");
+    let after_edit = overview();
+    for field in ["locks", "active_locks", "lock_integrity"] {
+        assert_eq!(after_edit[field], before[field]);
+    }
+    let (other, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Other\n\nBody.\n").unwrap();
+
+    let mut conn = crate::open_db(temp.path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    crate::link_index::rebuild(&tx).unwrap();
+    tx.commit().unwrap();
+    let apply = |path, mut body: Value| {
+        let plan = post(&app, path, &body);
+        body["confirm"] = plan["confirm"].clone();
+        body["plan_hash"] = plan["plan"]["plan_hash"].clone();
+        let answer = post(&app, path, &body);
+        assert_eq!(answer["applied"], true, "{answer}");
+        answer["lock"]["lock_id"].clone()
+    };
+    let topic_id = apply("/api/lock", json!({"root": other}));
+    let topic_locked = overview();
+    assert_eq!(topic_locked["active_locks"][0]["lock_id"], topic_id);
+    assert_eq!(topic_locked["active_locks"][0]["root"], other);
+    assert_eq!(topic_locked["active_locks"][0]["tree"], crate::tree_id(&other));
+    apply("/api/unlock", json!({"lock_id": topic_id}));
+
+    let id = apply("/api/lock", json!({"root": "bk"}));
+    let locked = overview();
+    assert_ne!(locked["locks"], after_edit["locks"]);
+    assert_eq!(locked["active_locks"][0]["lock_id"], id);
+    assert_eq!(locked["active_locks"][0]["root"], "bk");
+    assert_eq!(locked["active_locks"][0]["tree"], "bk");
+    assert_eq!(locked["active_locks"][0]["seal_intact"], true);
+    assert_eq!(locked["lock_integrity"], healthy);
+
+    apply("/api/lock/note", json!({"lock_id": id, "note": "Reviewed"}));
+    let noted = overview();
+    assert_ne!(noted["locks"], locked["locks"]);
+    assert_eq!(noted["active_locks"][0]["note"], "Reviewed");
+    assert_eq!(noted["active_locks"][0]["seal"], locked["active_locks"][0]["seal"]);
+    assert_eq!(noted["lock_integrity"], healthy);
+    ops::edit(temp.path(), ACCESS, &other, Some("# Edited\n\nBody.\n"), TypeChange::default(), None).unwrap();
+    let edited_elsewhere = overview();
+    for field in ["locks", "active_locks", "lock_integrity"] {
+        assert_eq!(edited_elsewhere[field], noted[field]);
+    }
+
+    // Even an event that leaves the Lock row alone changes the history fingerprint.
+    conn.execute(
+        "INSERT INTO lock_events(lock_id, action, at, detail) VALUES (?1, 'reseal', 'now', '{}')",
+        [id.as_i64().unwrap()],
+    ).unwrap();
+    let resealed = overview();
+    assert_ne!(resealed["locks"], noted["locks"]);
+    assert_eq!(resealed["active_locks"], noted["active_locks"]);
+
+    conn.execute_batch("DROP TRIGGER lock_no_change").unwrap();
+    let faulted = overview();
+    assert_ne!(faulted["locks"], resealed["locks"]);
+    assert_eq!(faulted["active_locks"][0]["seal_intact"], false);
+    assert_eq!(faulted["lock_integrity"]["ok"], false);
+    assert!(faulted["lock_integrity"]["fault_count"].as_u64().unwrap() > 0);
+    crate::tree_lock::startup_guard(&conn).unwrap();
+    let latched = overview();
+    assert_ne!(latched["locks"], faulted["locks"]);
+    assert_eq!(latched["active_locks"][0]["seal_intact"], false);
+    assert_eq!(latched["lock_integrity"]["fault_count"], 0);
+    assert!(latched["lock_integrity"]["latched_count"].as_u64().unwrap() > 0);
+
+    apply("/api/unlock", json!({"lock_id": id}));
+    let unlocked = overview();
+    assert_ne!(unlocked["locks"], latched["locks"]);
+    assert_ne!(unlocked["locks"], before["locks"], "history still has a generation");
+    assert_eq!(unlocked["active_locks"], json!([]));
+    assert_eq!(unlocked["lock_integrity"], healthy);
+    let (summary, statements) = with_sql_trace(&mut conn, |conn| crate::tree_lock::active_summary(conn).unwrap());
+    assert_eq!(unlocked["locks"], summary.fingerprint);
+    assert!(statements.iter().any(|sql| sql.contains("MAX(event_id), COUNT(*)")));
+    assert!(!statements.iter().any(|sql| sql.contains("FROM lock_events") && sql.contains("detail")));
+    assert!(!statements.iter().any(|sql| sql.contains("FROM cards")));
+}
+
+#[test]
+fn active_lock_summary_handles_an_archive_without_lock_tables() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+    let summary = crate::tree_lock::active_summary(&conn).unwrap();
+    assert!(summary.active_locks.is_empty());
+    assert_eq!(summary.integrity, json!({"ok": false, "fault_count": 1, "latched_count": 0}));
+    assert_eq!(summary.fingerprint.len(), 24);
+}
+
+#[test]
+fn card_sides_are_bounded_to_immediate_children_in_snapshot_order() {
+    let temp = small_archive();
+    let mut conn = crate::open_db(temp.path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    let mut children: Vec<_> = (1..=27).map(|n| format!("bk/2|{}", label(n))).collect();
+    children.extend(["bk/2|z|z".to_string(), "bk/2|z|aa".to_string()]);
+    for at in &children {
+        tx.execute(
+            "INSERT INTO cards(location, is_topic, is_lit, text, workspace, card_type)
+             VALUES (?1, 0, 0, '# Side', 'agent', 'idea')",
+            [at],
+        ).unwrap();
+    }
+    crate::coord::sync_raw_seeded_cards_for_test(&tx).unwrap();
+    tx.commit().unwrap();
+    let app = app_at(temp.path());
+    let first = get(&app, "/api/card", &[("at", "bk/2|z")]);
+    assert_eq!(first["sides_count"], 2);
+    assert_eq!(first["sides"].as_array().unwrap().len(), 1);
+    assert_eq!(first["sides"][0]["address"], "bk/2|z|aa");
+    let all = get(&app, "/api/card", &[("at", "bk/2"), ("sides", "all")]);
+    assert_eq!(all["sides_count"], 27);
+    let addresses: Vec<_> = all["sides"].as_array().unwrap().iter()
+        .map(|side| side["address"].as_str().unwrap()).collect();
+    let mut expected: Vec<_> = children[..27].iter().map(String::as_str).collect();
+    expected.sort();
+    assert_eq!(addresses, expected);
+
+    let mut snapshot = Snapshot::read(temp.path()).unwrap();
+    snapshot.cards.clear(); // The address index alone answers Side navigation.
+    assert_eq!(json!(snapshot.sides(&snapshot.by_address["bk/2"])), all["sides"]);
+    assert!(snapshot.sides(&snapshot.by_address["bk"]).is_empty());
+}
+
+#[test]
+fn card_places_include_repeated_stations_without_loading_a_tree_shape() {
+    let temp = small_archive();
+    {
+        let conn = crate::open_db(temp.path()).unwrap();
+        crate::regenerate_reverse_links_tx(&conn).unwrap();
+        crate::link_index::rebuild(&conn).unwrap();
+    }
+    let connection = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let tree = connection("create_connection_tree", json!({"title": "Map", "workspace": "human"}));
+    let host = tree["tree"].as_str().unwrap();
+    let first = connection("add_coordinate", json!({
+        "tree": host, "parent_coord_id": tree["root_coord_id"], "edge": "direct", "target_at": "bk/2",
+    }));
+    let second = connection("add_coordinate", json!({
+        "tree": host, "parent_coord_id": first["coord_id"], "edge": "direct", "target_at": "bk/2",
+        "gloss": "Read again",
+    }));
+    let app = app_at(temp.path());
+    assert!(get(&app, "/api/card", &[("at", "bk/2")]).get("places").is_none());
+    let card = get(&app, "/api/card", &[("at", "bk/2"), ("places", "1")]);
+    let card_id = card["card_id"].as_str().unwrap();
+    let places = card["places"].as_array().unwrap();
+    assert_eq!(places.len(), 3);
+    assert_eq!(places[0]["coord"], "bk/2");
+    assert_eq!(places[0]["is_filing"], true);
+    assert_eq!(places[0]["places"], 3);
+    assert_eq!(places[0]["repeat_count"], 1);
+    assert_eq!(places[1]["coord_id"], first["coord_id"]);
+    assert_eq!(places[2]["coord_id"], second["coord_id"]);
+    assert_eq!(places[2]["gloss"], "Read again");
+    for (index, place) in places[1..].iter().enumerate() {
+        assert_eq!(place["coord"], format!("{host}/{}", index + 1));
+        assert_eq!(place["coord_id"], place["placement_id"]);
+        assert_eq!(place["tree"], host);
+        assert_eq!(place["host"], host);
+        assert_eq!(place["tree_role"], "connection");
+        assert_eq!(place["host_workspace"], "human");
+        assert_eq!(place["is_filing"], false);
+        assert_eq!(place["can_edit_coordinate"], true);
+        assert_eq!(place["can_edit_placement"], true);
+        assert_eq!(place["status"], "live");
+        assert_eq!(place["places"], 3);
+        assert_eq!(place["repeat_count"], 2);
+        assert_eq!(place["card_id"], card_id);
+    }
+
+    let mut conn = crate::open_existing_db(temp.path()).unwrap();
+    let (lightweight, statements) = with_sql_trace(&mut conn, |conn| {
+        crate::connection::card_places_lightweight(conn, ACCESS, card_id).unwrap()
+    });
+    assert_eq!(places, &lightweight);
+    assert!(statements.iter().any(|sql| sql.contains("FROM coordinates WHERE card_id =")));
+    assert!(!statements.iter().any(|sql| sql.contains("FROM coordinates WHERE tree_id =")));
+    let agent = crate::connection::card_places_lightweight(&conn, Access::Agent, card_id).unwrap();
+    assert_eq!(agent[0]["can_edit_coordinate"], true);
+    assert_eq!(agent[1]["can_edit_coordinate"], false);
+
+    let tree = get(&app, "/api/tree", &[("id", host)]);
+    assert_eq!(tree["coordinate_cards"]["bk/2"]["title"], card["title"]);
+    assert!(tree["coordinates"].as_array().unwrap().iter().all(|row| row.get("title").is_none()));
+    assert_eq!(tree["coordinates"][1]["home_address"], "bk/2");
+    let (elsewhere, crossings) = crate::connection::tree_coordinates(&conn, host).unwrap();
+    assert_eq!(tree["elsewhere"], elsewhere);
+    assert_eq!(tree["crossings"], crossings);
+    let tree_id = crate::coord::resolve_any_tree(&conn, host).unwrap().tree_id;
+    let shape_query = format!("FROM coordinates WHERE tree_id = '{tree_id}' ORDER BY coord_id");
+    let snapshot = app.snapshot().unwrap();
+    let (_, statements) = with_sql_trace(&mut conn, |conn| {
+        App::map_coordinates(conn, &snapshot, host).unwrap()
+    });
+    assert_eq!(statements.iter().filter(|sql| sql.contains(&shape_query)).count(), 1);
+
+    let path = format!("{host}/2");
+    let bookmark = format!("place:{}", second["coord_id"].as_str().unwrap());
+    for target in [&path, &bookmark] {
+        let resolved = get(&app, "/api/resolve", &[("at", target)]);
+        assert_eq!(resolved["exists"], true);
+        assert_eq!(resolved["coord_id"], second["coord_id"]);
+    }
+    let plan = post(&app, "/api/delete", &json!({"at": "bk/2"}));
+    post(&app, "/api/delete", &json!({
+        "at": "bk/2", "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+    }));
+    let missing = get(&app, "/api/tree", &[("id", host)]);
+    assert_eq!(missing["coordinates"][1]["status"], "missing");
+    assert_eq!(missing["coordinates"][1]["home_address"], "bk/2");
+    assert_eq!(missing["coordinates"][1]["title"], card["title"]);
+}
+
+#[test]
+fn resolve_accepts_addresses_handles_and_batches_and_finds_ancestors() {
+    let temp = small_archive();
+    {
+        let conn = crate::open_db(temp.path()).unwrap();
+        crate::regenerate_reverse_links_tx(&conn).unwrap();
+        crate::link_index::rebuild(&conn).unwrap();
+    }
+    let app = app_at(temp.path());
+    let topic = post(&app, "/api/create", &json!({"kind": "topic", "workspace": "agent", "text": "# Topic\n\nBody.\n"}));
+    let root = topic["address"].as_str().unwrap();
+    let to = crate::direct_successor(root).unwrap();
+    let connection = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let tree = connection("create_connection_tree", json!({"title": "Alias source", "workspace": "agent"}));
+    let host = tree["tree"].as_str().unwrap();
+    connection("create_connection_card", json!({
+        "tree": host, "parent_coord_id": tree["root_coord_id"], "title": "Promoted", "body": "Body.",
+    }));
+    let alias = format!("{host}#1");
+    let plan = connection("promote_card", json!({"at": alias, "to": to}));
+    connection("promote_card", json!({
+        "at": alias, "to": to, "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+        "expected_revision": plan["expected_revision"],
+    }));
+
+    let plain = get(&app, "/api/resolve", &[("at", "bk/2")]);
+    assert_eq!(plain, json!({
+        "exists": true, "address": "bk/2", "workspace": "agent", "title": "一张卡",
+        "kind": "regular", "tree": "bk", "summary": null,
+    }));
+    let found = get(&app, "/api/resolve", &[("at", &alias), ("summary", "1")]);
+    assert_eq!(found["exists"], true);
+    assert_eq!(found["address"], to);
+    assert_eq!(found["title"], "Promoted");
+    assert_eq!(found["summary"]["address"], to);
+    let missing = get(&app, "/api/resolve", &[("at", "bk/4|a|1")]);
+    assert_eq!(missing, json!({"exists": false, "address": "bk/4|a|1", "ancestor": "bk/2"}));
+    let batch = get(&app, "/api/resolve", &[("ats", &format!("bk/2,{alias},bk/4|a|1"))]);
+    assert_eq!(batch["resolved"]["bk/2"]["address"], "bk/2");
+    assert_eq!(batch["resolved"][alias.as_str()], found["summary"]);
+    assert_eq!(batch["resolved"]["bk/4|a|1"], Value::Null);
+    let too_many = std::iter::repeat_n("bk/2", 401).collect::<Vec<_>>().join(",");
+    let query = BTreeMap::from([("ats".to_string(), too_many)]);
+    assert_eq!(api_response(app.route(&Method::Get, "/api/resolve", &query, &Value::Null)).0, 400);
+    assert!(!app.snapshot().unwrap().summaries_initialized());
+}
+
+#[test]
+fn sky_uses_compact_snapshot_order_and_preserves_mixed_edges() {
+    let temp = small_archive();
+    let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nBody.\n").unwrap();
+    let conn = crate::open_db(temp.path()).unwrap();
+    conn.execute(
+        "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
+        [format!("# Source\n\n[[one@bk/1|a]] [[{topic}]] [[bk/1|a]] [[two@bk/1|b]] [[Gone]] [[again@bk/1|a]].\n")],
+    ).unwrap();
+    let app = app_at(temp.path());
+    let sky = get(&app, "/api/sky", &[]);
+    let snapshot = app.snapshot().unwrap();
+    assert!(!snapshot.summaries_initialized());
+    assert_eq!(sky["archive_revision"], snapshot.revision());
+    let trees = sky["trees"].as_array().unwrap();
+    assert_eq!(trees.len(), 2);
+    assert_eq!(trees[0], json!({
+        "tree": crate::tree_id(&topic), "root": topic, "workspace": "human",
+        "kind": "topic", "title": "Topic", "count": 1,
+    }));
+    assert_eq!(trees[1], json!({
+        "tree": "bk", "root": "bk", "workspace": "agent", "kind": "literature", "title": "书", "count": 6,
+    }));
+    let nodes = sky["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), snapshot.cards.len());
+    for (node, card) in nodes.iter().zip(&snapshot.cards) {
+        assert_eq!(node.as_array().unwrap().len(), 8);
+        assert_eq!(node[1], card.address);
+    }
+    let index = |address: &str| nodes.iter().position(|node| node[1] == address).unwrap();
+    let a = index("bk/1|a");
+    let b = index("bk/1|b");
+    let list = index("bk/1");
+    assert_eq!(nodes[a], json!([1, "bk/1|a", list, "side", 1, "术语1", [], []]));
+    assert_eq!(nodes[index("bk/2")], json!([1, "bk/2", list, "direct", 0, "Source", [a, index(&topic)], [a, b]]));
 }
 
 /// #255: the page reads the Locks only when the overview's fingerprint moved, draws the Map's
@@ -412,7 +740,7 @@ fn the_locks_fingerprint_moves_with_the_locks_only() {
 fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
     let start = APP_JS.find("  function refresh(").expect("refresh");
     let refresh = &APP_JS[start..start + APP_JS[start..].find("\n  }\n").unwrap()];
-    assert!(refresh.contains("overview.locks && overview.locks === state.locksPrint"), "{refresh}");
+    assert!(!refresh.contains("api('locks')"), "refresh never reads /api/locks on boot or poll");
     assert!(APP_JS.contains("|| overview.locks !== state.locksPrint) await refresh(overview);"));
     assert!(!refresh.contains("api('overview'), api('spreads'), api('locks')"), "no Locks read on every refresh");
     assert!(APP_JS.contains("card.inbound_near"), "the Map's arcs come from inbound_near");
@@ -422,8 +750,10 @@ fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
         "(await cardWith(card, 'text')).text",
         "referredBy(await cardWith(card, 'inbound'))",
         "(await cardWith(card, 'inbound')).term_uses",
-        "if (locks && finish.locks === overview.locks)",
+        "if (overview.locks !== state.locksPrint) state.locks = null;",
         "state.locksPrint = overview.locks;",
+        "state.locks = await api('locks');",
+        "if (!lockFlight) state.locks = null;",
     ] {
         assert!(APP_JS.contains(needle), "app.js lacks `{needle}`");
     }

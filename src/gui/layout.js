@@ -5,8 +5,7 @@
  * outline children are its own Direct run. So outline depth counts letter segments in
  * the address, and the Direct successors of a Card are its outline siblings.
  *
- * Every function here is linear in the number of Cards, so the views re-layout on each
- * move of the Pointer without a simulation.
+ * The views re-layout on each move of the Pointer without a simulation.
  */
 (function (root, factory) {
   const api = factory();
@@ -23,7 +22,7 @@
 
   /**
    * Build the outline of one tree from Card summaries (`address`, `parent`, `edge`).
-   * Returns { root, card, kids, up, depth, size, order } where `kids` lists outline
+   * Returns { root, card, kids, up, depth, size, order, prefixSize, kidIndex } where `kids` lists outline
    * children in reading order, `up` is the outline parent, and `size` counts a Card's
    * outline descendants.
    */
@@ -67,18 +66,65 @@
       visit(c.address, 1, root);
     }
     const size = new Map();
+    const prefixSize = new Map();
+    const kidIndex = new Map();
     for (let i = order.length - 1; i >= 0; i -= 1) {
       const address = order[i];
-      size.set(address, kids.get(address).reduce((sum, k) => sum + 1 + size.get(k), 0));
+      const prefix = indexKids(kids.get(address), size, kidIndex);
+      prefixSize.set(address, prefix);
+      size.set(address, prefix[prefix.length - 1]);
     }
-    return { root, card, kids, up, depth, size, order };
+    const structure = structureRanges(card);
+    const tree = { root, card, kids, up, depth, size, order, prefixSize, kidIndex, structureRanges: structure };
+    lensIndexes.set(tree, { prefixSize, kidIndex, structure });
+    return tree;
+  }
+
+  function indexKids(kids, size, kidIndex) {
+    const prefix = [0];
+    for (let i = 0; i < kids.length; i += 1) {
+      kidIndex.set(kids[i], i);
+      prefix.push(prefix[i] + 1 + size.get(kids[i]));
+    }
+    return prefix;
+  }
+
+  const lensIndexes = new WeakMap();
+
+  // A range in structure order lets the lens test ancestry across a folded Direct run.
+  // The structure uses each Card's raw parent, which can be its outline sibling.
+  function structureRanges(cards) {
+    const children = new Map();
+    const roots = [];
+    for (const [address, card] of cards) {
+      if (!cards.has(card.parent)) {
+        roots.push(address);
+        continue;
+      }
+      if (!children.has(card.parent)) children.set(card.parent, []);
+      children.get(card.parent).push(address);
+    }
+    const ranges = new Map();
+    const stack = roots;
+    while (stack.length) {
+      const address = stack[stack.length - 1];
+      const range = ranges.get(address);
+      if (range) {
+        range.end = ranges.size;
+        stack.pop();
+      } else {
+        ranges.set(address, { start: ranges.size, end: 0 });
+        for (const child of children.get(address) || []) stack.push(child);
+      }
+    }
+    return ranges;
   }
 
   /** The outline path from the root down to `address`, inclusive. */
   function pathTo(tree, address) {
     const path = [];
-    for (let at = address; at != null; at = tree.up.get(at)) path.unshift(at);
-    return path;
+    for (let at = address; at != null; at = tree.up.get(at)) path.push(at);
+    return path.reverse();
   }
 
   // Sizes of the three levels of detail. A focus Card is pulled out of the drawer, near
@@ -122,10 +168,30 @@
   function focusLens(tree, focus, options = {}) {
     const { links = [], expandAll = false, windows = {} } = options;
     if (!tree.card.has(focus)) focus = tree.root;
+    // A rekeyed outline can reuse these indexes on later moves of the Pointer.
+    let indexes = lensIndexes.get(tree);
+    if (!indexes) {
+      const indexed = tree.prefixSize && tree.kidIndex;
+      indexes = {
+        prefixSize: indexed ? tree.prefixSize : new Map(),
+        kidIndex: indexed ? tree.kidIndex : new Map(),
+        structure: tree.structureRanges || structureRanges(tree.card),
+      };
+      lensIndexes.set(tree, indexes);
+    }
+    const { prefixSize, kidIndex, structure } = indexes;
+    const prefixOf = (parent) => {
+      if (!prefixSize.has(parent)) prefixSize.set(parent, indexKids(tree.kids.get(parent), tree.size, kidIndex));
+      return prefixSize.get(parent);
+    };
+    const indexOf = (parent, child) => {
+      if (tree.up.get(child) !== parent) return -1;
+      if (!kidIndex.has(child)) prefixOf(parent);
+      return kidIndex.get(child) ?? tree.kids.get(parent).indexOf(child);
+    };
     const shown = new Set();
     const path = pathTo(tree, focus);
     const onPath = new Set(path);
-    const show = (address) => { for (const at of pathTo(tree, address)) shown.add(at); };
     // The lists the lens lays out: parent -> { keep, anchor }, where `keep` is the window's index
     // set, or null for a list short enough to show whole. A list is anchored on its child on the
     // path, else on its first child, unless `windows` names an anchor (a riffled bundle).
@@ -137,29 +203,36 @@
       let anchor = 0;
       if (kids.length > WINDOW_CAP) {
         const asked = windows[parent];
-        anchor = Number.isInteger(asked) ? asked : Math.max(0, kids.indexOf(onward));
+        anchor = Number.isInteger(asked) ? asked : Math.max(0, indexOf(parent, onward));
         keep = windowOf(kids.length, anchor);
       }
       listed.set(parent, { keep, anchor });
-      kids.forEach((kid, i) => { if (!keep || keep.has(i)) shown.add(kid); });
+      if (keep) {
+        for (const i of keep) shown.add(kids[i]);
+      } else {
+        for (const kid of kids) shown.add(kid);
+      }
     };
     path.forEach((at, i) => {
       shown.add(at);
       showKids(at, path[i + 1]);
     });
-    if (expandAll) for (const address of tree.order) if (shown.has(address)) showKids(address, null);
+    // Set iteration visits the children added by showKids, so expansion reaches every visible branch.
+    if (expandAll) for (const address of shown) showKids(address, null);
     // Grandchildren too, unless the children alone already fill the lens.
     if (tree.kids.get(focus).length <= 14) {
       for (const kid of tree.kids.get(focus)) showKids(kid, null);
     }
     const linked = new Set(links.filter((address) => tree.card.has(address) && address !== focus));
-    for (const address of linked) show(address);
+    for (const address of linked) {
+      for (let at = address; at != null && !shown.has(at); at = tree.up.get(at)) shown.add(at);
+    }
 
     // Level of detail: the focus; its parent, path, children, and neighbours in its run
     // stand up as near Cards; the rest of what is shown lies as slips.
     const parent = tree.up.get(focus);
     const siblings = parent != null ? tree.kids.get(parent) : [];
-    const at = siblings.indexOf(focus);
+    const at = parent == null ? -1 : indexOf(parent, focus);
     const near = new Set(path);
     const children = tree.kids.get(focus);
     if (children.length <= 14) for (const kid of children) near.add(kid);
@@ -173,11 +246,17 @@
     // The root's own run of Direct successors continues the root's column downward, as
     // Direct successors do everywhere; each level of Side successors adds a column.
     const columnOf = (address) => Math.max(0, tree.depth.get(address) - 1);
-    // First pass: each column is as wide as the widest Card shown in it.
-    for (const address of tree.order) {
-      if (!shown.has(address)) continue;
+    // First pass: measure the shown Cards and collect the visible indices in partial lists.
+    const shownByParent = new Map();
+    for (const address of shown) {
       const c = columnOf(address);
       columns[c] = Math.max(columns[c] || 0, LOD[lodOf(address)].w);
+      const up = tree.up.get(address);
+      const list = listed.get(up);
+      if (up != null && (!list || list.keep)) {
+        if (!shownByParent.has(up)) shownByParent.set(up, []);
+        shownByParent.get(up).push(indexOf(up, address));
+      }
     }
     const colX = [0];
     for (let c = 1; c < columns.length; c += 1) colX[c] = colX[c - 1] + (columns[c - 1] || LOD.near.w) + GUTTER;
@@ -185,7 +264,7 @@
     // Second pass: a tidy outline. A Card's shown children start level with it in the next
     // column and stack downward; its next sibling goes below the lower of the two.
     let maxX = 0;
-    const bundleOf = new Map(); // a slip folded in a bundle -> that bundle
+    const bundlesByParent = new Map();
     const place = (address, y) => {
       const lod = lodOf(address);
       const { w, h } = LOD[lod];
@@ -194,16 +273,28 @@
       const list = listed.get(address);
       // A shown child is a row; in a windowed list each run of hidden children is one bundle
       // row; any other hidden child is folded into this Card's "+N".
-      const rows = [];
-      let folded = 0;
-      let run = null;
-      kids.forEach((kid, i) => {
-        if (shown.has(kid)) { run = null; rows.push(kid); return; }
-        if (!list || !list.keep) { folded += 1 + tree.size.get(kid); return; }
-        if (!run) { run = { from: i, through: i, cards: 0 }; rows.push(run); }
-        run.through = i;
-        run.cards += 1 + tree.size.get(kid);
-      });
+      const rows = list && !list.keep ? kids : [];
+      let folded = list ? 0 : tree.size.get(address);
+      const shownIndices = shownByParent.get(address);
+      if (shownIndices) {
+        shownIndices.sort((a, b) => a - b);
+        if (list?.keep) {
+          const prefix = prefixOf(address);
+          let from = 0;
+          for (const i of shownIndices) {
+            if (from < i) rows.push({ from, through: i - 1, cards: prefix[i] - prefix[from] });
+            rows.push(kids[i]);
+            from = i + 1;
+          }
+          if (from < kids.length) rows.push({ from, through: kids.length - 1, cards: prefix[kids.length] - prefix[from] });
+        } else {
+          for (const i of shownIndices) {
+            const kid = kids[i];
+            rows.push(kid);
+            folded -= 1 + tree.size.get(kid);
+          }
+        }
+      }
       const node = {
         address, lod, x: colX[columnOf(address)], y, w, h, depth: d, folded, up: tree.up.get(address),
         role: address === focus ? 'focus' : onPath.has(address) ? 'path' : linked.has(address) ? 'linked' : 'context',
@@ -230,7 +321,8 @@
           lod: 'bundle', role: 'context', folded: 0, depth: d + 1,
           x: colX[Math.max(0, d)], y: childY, w: LOD.bundle.w, h: LOD.bundle.h,
         };
-        for (let i = row.from; i <= row.through; i += 1) bundleOf.set(kids[i], bundle);
+        if (!bundlesByParent.has(address)) bundlesByParent.set(address, []);
+        bundlesByParent.get(address).push(bundle);
         index.set(bundle.address, bundle);
         nodes.push(bundle);
         maxX = Math.max(maxX, bundle.x + bundle.w);
@@ -246,26 +338,44 @@
     // in the same column, a Side successor branches right from its Card. A Card whose
     // predecessor is folded away hangs from its outline parent instead. The address chain
     // from the root down to the focus is marked hot.
-    const chain = new Set();
-    for (let at = focus; at != null; at = tree.card.get(at).parent) {
-      chain.add(at);
-      if (!tree.card.has(tree.card.get(at).parent)) break;
-    }
+    const focusStart = structure.get(focus)?.start;
+    const onChain = (address) => {
+      const range = structure.get(address);
+      return address === focus || (!!range && range.start <= focusStart && focusStart < range.end);
+    };
+    const bundleOf = (address) => {
+      const parent = tree.up.get(address);
+      const bundles = bundlesByParent.get(parent);
+      if (!bundles) return null;
+      const i = indexOf(parent, address);
+      let lo = 0;
+      let hi = bundles.length;
+      while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const bundle = bundles[mid];
+        if (i < bundle.fromIndex) hi = mid;
+        else if (i > bundle.throughIndex) lo = mid + 1;
+        else return bundle;
+      }
+      return null;
+    };
     // A bundle hangs where its first slip would; a Card whose predecessor lies in a bundle
     // hangs from the bundle.
     const edges = [];
     for (const node of nodes) {
       const card = tree.card.get(node.kind === 'bundle' ? node.from : node.address);
       if (card.edge === 'root') continue;
-      const from = index.has(card.parent) ? card.parent
-        : bundleOf.has(card.parent) && bundleOf.get(card.parent) !== node ? bundleOf.get(card.parent).address
-          : node.up;
+      let from = card.parent;
+      if (!index.has(from)) {
+        const bundle = bundleOf(from);
+        from = bundle && bundle !== node ? bundle.address : node.up;
+      }
       if (from == null || !index.has(from)) continue;
       const kind = card.edge === 'side' ? 'side' : 'direct';
       edges.push({
         from, to: node.address, kind,
         shape: index.get(from).x === node.x ? 'down' : 'elbow',
-        hot: chain.has(node.address) && chain.has(from),
+        hot: onChain(node.address) && onChain(from),
       });
     }
     return { nodes, index, edges, focus, bounds: { w: maxX, h: maxY } };
@@ -304,7 +414,12 @@
     const kinds = (node && node.kinds) || {};
     const links = all.filter((target) =>
       !used.has(target) || mixed.has(target) || Object.prototype.hasOwnProperty.call(kinds, target));
-    const terms = showTerms ? all.filter((target, i) => used.has(target) && all.indexOf(target) === i) : [];
+    const seenTerms = new Set();
+    const terms = showTerms ? all.filter((target) => {
+      if (!used.has(target) || seenTerms.has(target)) return false;
+      seenTerms.add(target);
+      return true;
+    }) : [];
     return { links, terms };
   }
 
@@ -321,13 +436,22 @@
    */
   function focusEdges(summaryOf, focus, outbound, inbound, showTerms = false) {
     const inboundShown = inbound.length <= 16 ? inbound : [];
-    const own = edgeSplit(summaryOf(focus), true);
+    const own = edgeSplit(summaryOf(focus), showTerms);
+    const ownLinks = new Set(own.links);
+    const ownTerms = new Set(own.terms);
+    const incoming = [];
+    const termIn = [];
+    inboundShown.forEach((at) => {
+      const summary = summaryOf(at);
+      if (new Set(edgeSplit(summary).links).has(focus)) incoming.push(at);
+      if (showTerms && new Set(summary?.term_use_targets || []).has(focus)) termIn.push(at);
+    });
     return {
       lens: [...outbound, ...inboundShown],
-      out: outbound.filter((at) => own.links.includes(at)),
-      in: inboundShown.filter((at) => edgeSplit(summaryOf(at), false).links.includes(focus)),
-      termOut: showTerms ? outbound.filter((at) => own.terms.includes(at)) : [],
-      termIn: showTerms ? inboundShown.filter((at) => isTermEdge(summaryOf(at), focus)) : [],
+      out: outbound.filter((at) => ownLinks.has(at)),
+      in: incoming,
+      termOut: showTerms ? outbound.filter((at) => ownTerms.has(at)) : [],
+      termIn,
     };
   }
 

@@ -554,6 +554,8 @@ Pitfalls:
 
 ## Change history
 
+- `2026-12-08` — GUI performance redesign (`src/ops.rs`): added `Snapshot::tree_prints()` (per-tree SHA-256 directly from Card/inbound/lock fields without allocating `Summaries`), replaced `Snapshot::sides()` full-archive scan with `by_address` range scan (`sides_head_and_count`, preserving Snapshot order), and added bounded `inbound_head_and_count`, `reverse_links_head_and_count`, `term_uses_head_and_count`, and `inbound_near` (capped at 17 matches).
+
 - `2026-12-08` — Structural deletes compose redirects with compaction. Batch replay recovers live identity bindings and rechecks the current scope before restoring a create grant.
 
 - `2026-12-08` — **Wave 6 (`P07`).** `src/tree_ops.rs` checks relative Filing destinations against Coordinate occupancy. `src/batch.rs` follows start-state Handles and Filing Coordinates and checks edit and automatic Term-head identities at commit.

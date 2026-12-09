@@ -1808,8 +1808,8 @@ pub(crate) struct Snapshot {
     term_meanings: OnceLock<BTreeMap<String, String>>,
     /// Model part membership, indexed on the first lookup and ordered with the home model first.
     model_heads: OnceLock<BTreeMap<String, Vec<String>>>,
-    /// Every Card's serialized summary with each tree's members and fingerprint, built lazily for
-    /// the graph and overview (#243). Tree answers reuse it when available.
+    /// Every Card's serialized summary, built lazily for the graph (#243). Tree answers reuse it
+    /// when available.
     summaries: OnceLock<Summaries>,
     /// The declared Literature types of the same read, by Card row.
     literature_types: BTreeMap<i64, LiteratureType>,
@@ -1819,10 +1819,8 @@ pub(crate) struct Snapshot {
 pub(crate) struct Summaries {
     /// One serialized [`Snapshot::summary`] per Card, in `cards` order.
     json: Vec<String>,
-    /// Each tree's members (positions in `cards`) and fingerprint: the hash of its serialized
-    /// summaries, so it moves exactly when one of them changes (an edit, a Lock fact, or a Link
-    /// from another tree that changes an inbound count).
-    trees: BTreeMap<String, (Vec<usize>, String)>,
+    /// Each tree's members (positions in `cards`).
+    trees: BTreeMap<String, Vec<usize>>,
     /// The whole graph answer, made on the first ask.
     graph: OnceLock<String>,
 }
@@ -1835,14 +1833,9 @@ impl Summaries {
 
     /// The summaries of one tree as a JSON array, or `None` for a tree with no Cards.
     pub(crate) fn tree_cards(&self, tree: &str) -> Option<String> {
-        let (members, _) = self.trees.get(tree)?;
+        let members = self.trees.get(tree)?;
         let parts: Vec<&str> = members.iter().map(|&at| self.json[at].as_str()).collect();
         Some(format!("[{}]", parts.join(",")))
-    }
-
-    /// The fingerprint of one tree, 24 hex characters.
-    pub(crate) fn tree_fingerprint(&self, tree: &str) -> Option<&str> {
-        self.trees.get(tree).map(|(_, print)| print.as_str())
     }
 }
 
@@ -2142,10 +2135,71 @@ impl Snapshot {
         rows
     }
 
-    /// Every Card's serialized summary and each tree's fingerprint, built once (#243).
+    /// A fingerprint per filing tree, made directly from Card content and navigation facts.
+    pub(crate) fn tree_prints(&self) -> BTreeMap<String, String> {
+        fn hash_field(hasher: &mut Sha256, field: Option<&str>) {
+            let len = field.map_or(u64::MAX, |text| text.len() as u64);
+            hasher.update(len.to_le_bytes());
+            if let Some(text) = field {
+                hasher.update(text.as_bytes());
+            }
+        }
+
+        let mut trees: BTreeMap<&str, Sha256> = BTreeMap::new();
+        for card in &self.cards {
+            let hasher = trees.entry(self.filing_tree(card)).or_default();
+            for field in [
+                Some(card.address.as_str()),
+                Some(card.text.as_str()),
+                card.bibtex.as_deref(),
+                Some(card.workspace.id()),
+                Some(card.card_type.id()),
+                card.facet.as_ref().map(Facet::id),
+                card.emphasis.map(Emphasis::id),
+                card.level_id(),
+                card.form.map(crate::math::MathForm::id),
+                card.term_name.as_deref(),
+                self.literature_type(card),
+            ] {
+                hash_field(hasher, field);
+            }
+            let inbound = self.inbound.get(&card.address).map_or(0, BTreeSet::len);
+            hasher.update((inbound as u64).to_le_bytes());
+            let lock = self.lock().lock_of(card.row_id);
+            hasher.update([u8::from(lock.is_some())]);
+            if let Some(lock) = lock {
+                hasher.update(lock.lock_id.to_le_bytes());
+                hash_field(hasher, Some(&lock.tree));
+                hash_field(hasher, Some(&lock.since));
+            }
+            let pins = self.lock().pinned_by(card.row_id);
+            hasher.update((pins.len() as u64).to_le_bytes());
+            for tree in pins {
+                hash_field(hasher, Some(tree));
+            }
+        }
+        trees
+            .into_iter()
+            .map(|(tree, hasher)| {
+                let fingerprint = hasher
+                    .finalize()
+                    .iter()
+                    .take(12)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                (tree.to_string(), fingerprint)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn summaries_initialized(&self) -> bool {
+        self.summaries.get().is_some()
+    }
+
+    /// Every Card's serialized summary, built once (#243).
     pub(crate) fn summaries(&self) -> &Summaries {
         self.summaries.get_or_init(|| {
-            use sha2::{Digest, Sha256};
             let json: Vec<String> = self
                 .cards
                 .iter()
@@ -2158,26 +2212,9 @@ impl Snapshot {
                     .or_default()
                     .push(at);
             }
-            let trees = members
-                .into_iter()
-                .map(|(tree, positions)| {
-                    let mut hasher = Sha256::new();
-                    for &at in &positions {
-                        hasher.update(json[at].as_bytes());
-                        hasher.update([0]);
-                    }
-                    let print = hasher
-                        .finalize()
-                        .iter()
-                        .take(12)
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect();
-                    (tree, (positions, print))
-                })
-                .collect();
             Summaries {
                 json,
-                trees,
+                trees: members,
                 graph: OnceLock::new(),
             }
         })
@@ -2400,53 +2437,127 @@ impl Snapshot {
 
     /// The direct child Side successors of a Regular Card.
     pub(crate) fn sides(&self, card: &Card) -> Vec<Value> {
+        self.sides_head_and_count(card, true).0
+    }
+
+    pub(crate) fn sides_head_and_count(&self, card: &Card, all: bool) -> (Vec<Value>, usize) {
         if crate::is_tree_root(card) {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
-        self.cards
-            .iter()
-            .filter(|other| {
-                crate::immediate_side_label(&other.address, &card.address)
-                    .is_some_and(|label| other.address == format!("{}|{label}", card.address))
-            })
-            .map(|other| self.reference(&other.address))
-            .collect()
+        let prefix = format!("{}|", card.address);
+        let mut sides = self
+            .by_address
+            .range(prefix.clone()..)
+            .map(|(address, _)| address.as_str())
+            .take_while(|address| address.starts_with(&prefix))
+            .filter(|address| {
+                // A suffix with another `|` is a descendant of the immediate Side child.
+                crate::valid_side_label(&address[prefix.len()..])
+            });
+        if all {
+            let references = sides.map(|address| self.reference(address)).collect::<Vec<_>>();
+            let count = references.len();
+            return (references, count);
+        }
+        let Some(first) = sides.next() else {
+            return (Vec::new(), 0);
+        };
+        let count = 1 + sides.count();
+        (vec![self.reference(first)], count)
     }
 
     pub(crate) fn inbound_refs(&self, address: &str) -> Vec<Value> {
-        self.inbound
-            .get(address)
-            .into_iter()
-            .flatten()
-            .map(|source| self.reference(source))
-            .collect()
+        self.inbound_head_and_count(address, 0, true).0
+    }
+
+    pub(crate) fn inbound_head_and_count(
+        &self,
+        address: &str,
+        limit: usize,
+        all: bool,
+    ) -> (Vec<Value>, usize) {
+        self.inbound_set_head_and_count(self.inbound.get(address), limit, all)
     }
 
     /// The Cards that write an ordinary Link to `address`, apart from Term uses (S11, #153). The
     /// generated `## Reverse links` section lists the same sources for the same reason.
     pub(crate) fn reverse_links(&self, address: &str) -> Vec<Value> {
-        self.reverse_inbound
-            .get(address)
-            .into_iter()
-            .flatten()
+        self.reverse_links_head_and_count(address, 0, true).0
+    }
+
+    pub(crate) fn reverse_links_head_and_count(
+        &self,
+        address: &str,
+        limit: usize,
+        all: bool,
+    ) -> (Vec<Value>, usize) {
+        self.inbound_set_head_and_count(self.reverse_inbound.get(address), limit, all)
+    }
+
+    fn inbound_set_head_and_count(
+        &self,
+        sources: Option<&BTreeSet<String>>,
+        limit: usize,
+        all: bool,
+    ) -> (Vec<Value>, usize) {
+        let Some(sources) = sources else {
+            return (Vec::new(), 0);
+        };
+        let count = sources.len();
+        let head = sources
+            .iter()
+            .take(if all { count } else { limit })
             .map(|source| self.reference(source))
-            .collect()
+            .collect();
+        (head, count)
     }
 
     /// The Cards that write a Term use to `address`, in address order, each with the authored
     /// label its first use wrote (S11, #153). They are listed apart from ordinary Reverse links,
     /// as the generated `## Term uses` section is.
+    #[cfg(test)]
     pub(crate) fn term_uses(&self, address: &str) -> Vec<Value> {
-        self.term_inbound
-            .get(address)
-            .into_iter()
-            .flat_map(|sources| sources.iter())
+        self.term_uses_head_and_count(address, 0, true).0
+    }
+
+    pub(crate) fn term_uses_head_and_count(
+        &self,
+        address: &str,
+        limit: usize,
+        all: bool,
+    ) -> (Vec<Value>, usize) {
+        let Some(sources) = self.term_inbound.get(address) else {
+            return (Vec::new(), 0);
+        };
+        let count = sources.len();
+        let head = sources
+            .iter()
+            .take(if all { count } else { limit })
             .map(|(source, label)| {
                 let mut value = self.reference(source);
                 value["label"] = json!(label);
                 value
             })
-            .collect()
+            .collect();
+        (head, count)
+    }
+
+    pub(crate) fn inbound_near(&self, card: &Card) -> Option<Vec<String>> {
+        let tree = self.filing_tree(card);
+        let near: Vec<String> = self
+            .inbound
+            .get(&card.address)
+            .into_iter()
+            .flatten()
+            .filter(|&address| {
+                self.by_address
+                    .get(address)
+                    .is_some_and(|source| self.filing_tree(source) == tree)
+            })
+            .take(17)
+            .cloned()
+            .collect();
+        (near.len() <= 16).then_some(near)
     }
 
     /// The short meaning a current Term head publishes in its list's table (S13, #156; design

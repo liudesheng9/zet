@@ -144,6 +144,8 @@ cargo test --bin zt gui::tests::the_connection
 
 ## Change history
 
+- `2026-12-08` — GUI performance redesign (`src/connection.rs`): added `tree_coordinates_with_shape` so `App::tree_raw` reuses one loaded `TreeShape` between coordinate projection and connection summaries, and added `card_places_lightweight` for `/api/card?places=1` (walks each occurrence's parent chain via `coord::coordinate_path` without loading a full `TreeShape`).
+
 - `2026-12-08` — Coordinate previews check deferred constraints. Filing pointer updates compare the prior pointer and include moved Filings in the Lock check.
 
 - 2026-12-08 — P06 captures Coordinate data at the Card Snapshot's revision and remaps `place:` destinations in Portable Markdown, including reference definitions (`src/export.rs`).

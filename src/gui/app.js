@@ -86,6 +86,20 @@
   }
 
   const enc = encodeURIComponent;
+  function lruGet(cache, key) {
+    const value = cache.get(key);
+    if (value !== undefined) {
+      cache.delete(key);
+      cache.set(key, value);
+    }
+    return value;
+  }
+  function lruSet(cache, key, value, limit) {
+    cache.delete(key);
+    cache.set(key, value);
+    if (cache.size > limit) cache.delete(cache.keys().next().value);
+    return value;
+  }
   const debounce = (fn, ms) => {
     let timer;
     return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
@@ -256,7 +270,7 @@
    * a function that calls this, so they all honour the same state. The server still decides.
    */
   function gateWrite(card, action) {
-    const gate = ZtLock.writeGate(card, action, state.locks);
+    const gate = ZtLock.writeGate(card, action, effectiveLocks());
     if (gate.allowed) return;
     const error = new Error(gate.why);
     error.gate = gate;
@@ -288,16 +302,16 @@
     // The reader features the service has on (S28, #121): `/api/overview.features`, taken at boot
     // and on every overview read, so a switch shows on the next 4 s poll without a reload.
     features: ZtFeatures.read(null),
-    nodes: [],            // every Card summary, for link completion and the sky
-    byAddress: new Map(), // address -> Card summary
+    byAddress: { get: lookupNode, has: (address) => Boolean(lookupNode(address)) },
+    resolvedCache: new Map(),
+    visitedMeta: new Map(),
+    overviewTreesById: new Map(),
+    overviewRoots: new Map(),
+    prepared: null,
     byCoordId: new Map(), // Coordinate ID -> occurrence in the active tree
     coordinatesByCard: new Map(), // Canonical address -> active-tree occurrences
     activeCoordId: null, // Explicit Topic or Literature bookmark
-    inboundOf: new Map(), // address -> addresses of the Cards that link it with an ordinary Link
-    termInboundOf: new Map(), // address -> addresses of the Cards that reach it with a Term use
-    childrenOf: new Map(), // address -> summaries of its Direct and Side successors
-    byTree: new Map(),    // tree -> its Card summaries, in the overview's tree order (#243)
-    prints: null,         // tree -> fingerprint of the summaries the page holds (#243)
+    prints: null,         // tree -> fingerprint reported by the overview
     fingerprint: '',
     routeHash: null,
     navigation: null,
@@ -316,9 +330,14 @@
     editing: false,
     landing: false,       // a card carried from the search tray is landing in the reader
     // The last `GET /api/locks` answer (S01, #124): every Lock, its history and the integrity
-    // result. Read at boot, when the lock panel opens, and after each Lock action.
+    // result. Loaded on demand. The overview supplies the active seals for ordinary reading.
     locks: null,
+    activeLocks: [],
+    lockIntegrity: null,
   };
+
+  const MAX_PREPARED_TREES = 6;
+  const preparedTrees = new Map();
 
   const WORKSPACES = {
     human: { label: 'Human', short: 'human', mcp: 'read-only for AI agents' },
@@ -327,29 +346,25 @@
   const wsLabel = (id) => (WORKSPACES[id] || WORKSPACES.human).label;
   const nodeWorkspace = (address) => state.byAddress.get(address)?.workspace;
 
-  /** Take a fresh list of Card summaries and index it. The nodes are kept grouped by tree in the
-   *  overview's tree order, so a refresh that reads one tree again (#243) leaves the others in place. */
-  function setNodes(nodes, trees) {
-    const groups = new Map((trees || []).map((tree) => [tree.tree, []]));
-    for (const node of nodes) {
-      if (!groups.has(node.tree)) groups.set(node.tree, []);
-      groups.get(node.tree).push(node);
-    }
-    state.byTree = groups;
-    indexNodes([...groups.values()].flat());
+  const addressTree = (address) => address?.split('/')[0];
+  const rootSummary = (tree) => ({ ...tree, address: tree.root, edge: 'root', links: [] });
+
+  function lookupNode(address) {
+    if (!address) return undefined;
+    const active = state.prepared && !(state.prepared.archive_revision < state.revision)
+      ? state.prepared.byAddress.get(address) : undefined;
+    const cached = preparedTrees.get(addressTree(address))?.byAddress.get(address);
+    return active || cached || state.resolvedCache.get(address) || state.overviewRoots.get(address);
   }
 
-  /** Put the trees a refresh read again in place of the old ones, and forget the trees that are
-   *  gone (#243), in the overview's tree order. */
-  function spliceTrees(drop, fetched, trees) {
-    const groups = new Map(state.byTree);
-    for (const tree of drop) groups.delete(tree);
-    for (const tree of fetched) groups.set(tree.tree, tree.cards);
-    const ordered = new Map((trees || []).map((tree) => [tree.tree, groups.get(tree.tree) || []]));
-    for (const [tree, cards] of groups) if (!ordered.has(tree)) ordered.set(tree, cards);
-    state.byTree = ordered;
-    indexNodes([...ordered.values()].flat());
+  function* localNodes() {
+    yield* state.overviewRoots.values();
+    yield* state.resolvedCache.values();
+    for (const entry of preparedTrees.values()) yield* entry.byAddress.values();
+    if (state.prepared) yield* state.prepared.byAddress.values();
   }
+
+  const plainSearch = (query) => api('search?q=' + enc(query) + '&mode=plain');
 
   /** The overview's tree fingerprints, tree -> print (null from a service that sends none). */
   const treePrints = (overview) => Object.fromEntries((overview.trees || []).map((tree) => [tree.tree, tree.fingerprint || null]));
@@ -358,28 +373,6 @@
     const kinds = { ...card?.kinds };
     for (const at of card?.ordinary_and_term || []) kinds[at] ??= 'refers';
     return kinds;
-  }
-
-  function indexNodes(nodes) {
-    nodes = nodes.map((node) => node.ordinary_and_term?.length ? { ...node, kinds: ordinaryKinds(node) } : node);
-    state.nodes = nodes;
-    state.byAddress = new Map(nodes.map((node) => [node.address, node]));
-    state.inboundOf = new Map();
-    state.termInboundOf = new Map();
-    state.childrenOf = new Map();
-    const into = (map, target, source) => {
-      if (!map.has(target)) map.set(target, []);
-      map.get(target).push(source);
-    };
-    for (const node of nodes) {
-      const split = ZtLayout.edgeSplit(node, true);
-      for (const target of split.links) into(state.inboundOf, target, node.address);
-      for (const target of split.terms) into(state.termInboundOf, target, node.address);
-      if (node.parent && node.edge !== 'root') {
-        if (!state.childrenOf.has(node.parent)) state.childrenOf.set(node.parent, []);
-        state.childrenOf.get(node.parent).push(node);
-      }
-    }
   }
 
   // Card types: most Cards hold an idea; a Regular Card may record an event, state an empirical
@@ -480,13 +473,22 @@
   // TeX renders with the bundled KaTeX: `$…$` and `$$…$$` in bodies arrive as math spans
   // from the server; titles are plain text, so their `$…$` runs are typeset here.
   const katexReady = () => typeof window.katex !== 'undefined';
+  const MAX_KATEX = 2000;
+  const katexCache = new Map();
   function typeset(root) {
     if (!katexReady()) return;
     for (const node of root.querySelectorAll('span.math-inline, span.math-display')) {
       if (node.dataset.typeset) continue;
       const tex = node.textContent;
+      const displayMode = node.classList.contains('math-display');
+      const key = (displayMode ? 'D:' : 'I:') + tex;
       try {
-        window.katex.render(tex, node, { displayMode: node.classList.contains('math-display'), throwOnError: false, output: 'htmlAndMathml' });
+        let html = lruGet(katexCache, key);
+        if (html === undefined) {
+          html = window.katex.renderToString(tex, { displayMode, throwOnError: false, output: 'htmlAndMathml' });
+          lruSet(katexCache, key, html, MAX_KATEX);
+        }
+        node.innerHTML = html;
         node.dataset.typeset = '1';
         node.title = tex;
       } catch { /* leave the TeX as text */ }
@@ -589,8 +591,7 @@
     } else if (data.zt === 'go' && typeof data.target === 'string') {
       // A permanent handle (`~7`, `~7#4`, also from a `data-zt` attribute) is resolved by the route:
       // a promoted Card opens at its Topic home, a native Card at its home station.
-      if (state.nodes.some((node) => node.address === data.target) || /^~\d+(#\d+)?$/.test(data.target)) go(data.target);
-      else toast(`card \`${data.target}\` does not exist`, 'err');
+      go(data.target, { requireTarget: true }).catch(fail);
     }
   });
 
@@ -1022,18 +1023,7 @@
         return setWorkspace(rest[0] === 'ai' ? 'agent' : rest[0].toLowerCase(), { toRoot: true });
       case 'go':
         if (rest.length > 1) throw new Error('usage: go [<target>]');
-        if (!rest.length) return go(null);
-        if (/^(place:|~)/.test(rest[0]) || /\+\d+$/.test(rest[0])) return go(rest[0]);
-        if (!state.nodes.some((node) => node.address === rest[0])) {
-          const listed = await connApi(PORTABLE ? 'list_placements' : 'list_coordinates', { at: rest[0] }).catch(() => null);
-          const occurrence = coordinateRows(listed).find((p) => p.coord === rest[0]);
-          if (occurrence) return openStation(coordId(occurrence));
-          await refresh();
-          if (!state.nodes.some((node) => node.address === rest[0])) {
-            throw new Error(`target \`${rest[0]}\` does not exist`);
-          }
-        }
-        return go(rest[0]);
+        return go(rest[0], { requireTarget: true });
       case 'up':
         if (rest.length) throw new Error('usage: up');
         if (subject.kind === 'coordinate') {
@@ -1162,6 +1152,9 @@
       root: key(outline.root), order: outline.order.map(key),
       kids: rekey(outline.kids, (kids) => kids.map(key)), up: rekey(outline.up, key),
       depth: rekey(outline.depth, (n) => n), size: rekey(outline.size, (n) => n),
+      ...(outline.prefixSize && { prefixSize: rekey(outline.prefixSize, (arr) => arr) }),
+      ...(outline.kidIndex && { kidIndex: rekey(outline.kidIndex, (n) => n) }),
+      ...(outline.structureRanges && { structureRanges: rekey(outline.structureRanges, (ranges) => ranges) }),
       card: rekey(outline.card, (c) => ({
         ...c, parent: key(c.parent), links: c.links.map(key),
         kinds: Object.fromEntries(Object.entries(c.kinds || {}).map(([at, kind]) => [key(at), kind])),
@@ -1171,24 +1164,80 @@
     };
   }
 
-  function setMapTree(tree) {
-    state.tree = tree;
-    state.byCoordId = tree?.byId || new Map();
-    state.coordinatesByCard = new Map();
-    for (const row of state.byCoordId.values()) {
-      if (!state.coordinatesByCard.has(row.home_address)) state.coordinatesByCard.set(row.home_address, []);
-      state.coordinatesByCard.get(row.home_address).push(row);
+  function setMapTree(entry) {
+    state.prepared = entry;
+    state.tree = entry?.preparedTree ?? null;
+    state.byCoordId = entry?.byCoordId || new Map();
+    state.coordinatesByCard = entry?.coordinatesByCard || new Map();
+    state.outline = entry?.outline ?? null;
+  }
+
+  function prepareTree(rawTree, preparedTree = cardMap(rawTree), fingerprint = rawTree.fingerprint) {
+    const byCoordId = preparedTree.byId || new Map();
+    const coordinatesByCard = new Map();
+    const byAddress = new Map();
+    const inboundOf = new Map();
+    const termInboundOf = new Map();
+    const childrenOf = new Map();
+    const append = (index, key, item) => {
+      if (!index.has(key)) index.set(key, []);
+      index.get(key).push(item);
+    };
+    for (const row of byCoordId.values()) append(coordinatesByCard, row.home_address, row);
+    // Connection maps contain coordinate paths. Only filing summaries are indexed by address.
+    if (rawTree === preparedTree || preparedTree.kind !== 'connection') {
+      for (const card of rawTree.cards || []) {
+        const node = card.ordinary_and_term?.length ? { ...card, kinds: ordinaryKinds(card) } : card;
+        byAddress.set(node.address, node);
+        const split = ZtLayout.edgeSplit(node, true);
+        for (const target of split.links) append(inboundOf, target, node.address);
+        for (const target of split.terms) append(termInboundOf, target, node.address);
+        if (node.parent && node.edge !== 'root') append(childrenOf, node.parent, node);
+      }
     }
-    state.outline = tree ? coordinateOutline(tree) : null;
+    return {
+      treeId: rawTree.tree, archive_revision: rawTree.archive_revision, fingerprint,
+      rawTree, preparedTree, outline: coordinateOutline(preparedTree),
+      byCoordId, byHome: preparedTree.byHome || new Map(), coordinatesByCard,
+      byAddress, inboundOf, termInboundOf, childrenOf,
+    };
+  }
+
+  function cachedTree(id, revision) {
+    const entry = preparedTrees.get(id);
+    if (!entry || revision == null || sameRevision(entry, revision)) return entry;
+    // A slow selection must not evict a newer tree already in use.
+    if (entry.archive_revision < revision) preparedTrees.delete(id);
+    return null;
+  }
+
+  async function readTree(id, revision, signal, overview = state.overview) {
+    const cached = cachedTree(id, revision);
+    if (cached) return { ...lruGet(preparedTrees, id), fromCache: true };
+    const rawTree = await api('tree?id=' + enc(id), undefined, signal);
+    const catalog = state.overview?.revision === rawTree.archive_revision ? state.overview : overview;
+    const fingerprint = rawTree.fingerprint ?? (catalog && catalog.revision === rawTree.archive_revision
+      ? catalog.trees.find((tree) => tree.tree === id)?.fingerprint : null) ?? null;
+    const entry = prepareTree(rawTree, cardMap(rawTree), fingerprint);
+    if (!signal?.aborted && !(rawTree.archive_revision < state.revision)
+      && !(rawTree.archive_revision < preparedTrees.get(id)?.archive_revision)) {
+      lruSet(preparedTrees, id, entry, MAX_PREPARED_TREES);
+    }
+    return { ...entry, fromCache: false };
   }
 
   function cardMap(tree) {
     if (!tree.coordinates?.length) return tree;
+    const summaries = new Map(tree.cards.map((card) => [card.address, card]));
     const rows = CONN.outline(tree.coordinates);
+    for (const s of rows) {
+      const card = summaries.get(s.home_address) || tree.coordinate_cards?.[s.home_address];
+      s.title ??= card?.title ?? s.home_address;
+      s.can_edit_coordinate ??= tree.can_edit_coordinate;
+    }
     const byId = new Map(rows.map((s) => [coordId(s), s]));
     const byCoord = new Map(rows.map((s) => [s.coord, coordId(s)]));
     const byHome = new Map();
-    const summaries = new Map(tree.cards.map((card) => [card.address, card]));
     for (const s of rows) {
       if (s.status === 'missing') continue;
       if (s.isFiling || !byHome.has(s.home_address)) byHome.set(s.home_address, s.coord);
@@ -1321,12 +1370,13 @@
       if (!here) throw new Error('Coordinate removed: this location no longer exists');
       treeName = here.tree || CONN.treeOf(here.host);
       if ((here.tree_role || CONN.roleOf(here.host)) !== 'connection') {
-        const tree = cardMap(await readTree(treeName, listed.archive_revision));
+        const prepared = await readTree(treeName, listed.archive_revision);
+        const tree = prepared.preparedTree;
         requireCoherent(sameRevision(tree, listed.archive_revision));
         const station = tree.byId?.get(stationId) || (PORTABLE && !tree.byId ? here : null);
         requireCoherent(!!station);
         const card = await readStationCard(station, tree, signal);
-        return { tree, station, card, pointer: card?.address || station.coord, activeCoordId: stationId,
+        return { tree, prepared, station, card, pointer: card?.address || station.coord, activeCoordId: stationId,
           homeExtras: card ? { address: card.address, places: listed } : null, workspace: tree.workspace };
       }
     }
@@ -1359,8 +1409,10 @@
     ]) : [null, listed];
     if (places) requireCoherent(sameRevision(places, tree.archive_revision));
     const map = CONN.mapTree(tree);
-    const conn = { tree, map, focusCard: CONN.focusCard(map, station.coord), stationId, station, places, companion: null, lens: null };
-    return { tree: map, station, conn, card, workspace: tree.workspace, hash: CONN.stationHash(stationId) };
+    const prepared = prepareTree(tree, map);
+    const conn = { tree, map, byCoordId: prepared.byCoordId, focusCard: CONN.focusCard(map, station.coord),
+      stationId, station, places, companion: null, lens: null };
+    return { tree: map, prepared, station, conn, card, workspace: tree.workspace, hash: CONN.stationHash(stationId) };
   }
 
   /** The Connection tree's own tools above the Map: mount a Card after the station, lock the tree. */
@@ -2002,17 +2054,43 @@
   }
 
   /** The cabinet's third section: the Connection trees of the current Workspace. */
-  function renderConnectionDrawers() {
+  let connectionRailKey;
+  let listedConnections;
+  let connectionTreesSig = '';
+  let activeConnectionDrawer;
+
+  function syncConnectionDrawers() {
+    if (listedConnections !== state.connTrees) {
+      listedConnections = state.connTrees;
+      connectionTreesSig = JSON.stringify((listedConnections || []).map((tree) =>
+        [tree.workspace, tree.tree, tree.title, tree.untitled, tree.locked, tree.mounted, tree.native, tree.purpose, tree.counts]));
+    }
+    const filter = $('#connection-filter')?.value.toLowerCase() || '';
+    const key = `${state.workspace}\0${filter}\0${connectionTreesSig}`;
+    if (key !== connectionRailKey) {
+      connectionRailKey = key;
+      renderConnectionDrawers(filter);
+    }
+    const id = state.conn?.tree.tree;
+    const drawer = id ? $(`#connection-drawers [data-tree="${CSS.escape(id)}"]`) : null;
+    if (drawer !== activeConnectionDrawer) {
+      activeConnectionDrawer?.classList.remove('on');
+      drawer?.classList.add('on');
+      activeConnectionDrawer = drawer;
+    }
+  }
+
+  function renderConnectionDrawers(filter) {
     const box = $('#connection-drawers');
     if (!box) return;
-    const filter = ($('#connection-filter') && $('#connection-filter').value || '').toLowerCase();
     const trees = (state.connTrees || []).filter((t) => t.workspace === state.workspace)
       .filter((t) => !filter || `${t.tree} ${t.title} ${t.purpose || ''}`.toLowerCase().includes(filter));
     // The same drawer and the same tree menu as a Topic or Literature tree (D5).
     box.replaceChildren(...(trees.length ? trees.map((t) => treeMenu.wire(h('button', {
-      class: 'drawer connection' + (t.locked ? ' locked' : '') + (state.conn && state.conn.tree.tree === t.tree ? ' on' : ''),
+      class: 'drawer connection' + (t.locked ? ' locked' : ''),
       title: `${CONN.treeLabel(t)}${t.locked ? ' — locked tree' : ''} · right-click for the tree menu`,
       'aria-haspopup': 'menu',
+      dataset: { tree: t.tree },
       onclick: () => { openConnTree(t.tree); openRail(false); },
     },
       h('span', { class: 'addr', text: t.tree }),
@@ -2053,15 +2131,32 @@
   }
 
   // --------------------------------------------------------------- routing
-  function go(address) {
+  let goSequence = 0;
+  async function go(address, { requireTarget = false } = {}) {
+    const sequence = ++goSequence;
     // A Connection-tree root, a coordinate or a station bookmark opens the station view.
     if (address && /^~\d+$/.test(address)) return openConnTree(address);
-    if (address && /\+\d+$/.test(address)) return go(address.split('+')[0]);
+    if (address && /\+\d+$/.test(address)) return go(address.split('+')[0], { requireTarget });
     if (address && /^~\d+\//.test(address)) return openConnTree(address);
     if (address && /^place:/.test(address)) return openStation(address.slice(6));
     const occurrence = address && state.byCoordId.get(state.tree?.byCoord?.get(address));
     if (occurrence && occurrence.is_filing === false && !state.byAddress.has(address)) {
       return openStation(coordId(occurrence));
+    }
+    if (address && !lookupNode(address)) {
+      const navigation = state.navigation;
+      const before = location.hash;
+      let target;
+      try {
+        target = await resolveTarget(address);
+      } catch (error) {
+        if (sequence !== goSequence || state.navigation !== navigation || location.hash !== before) return;
+        if (requireTarget) throw error;
+      }
+      if (sequence !== goSequence || state.navigation !== navigation || location.hash !== before) return;
+      if (target?.coord_id) return openStation(target.coord_id);
+      if (target?.exists !== false && target?.address) address = target.address;
+      else if (requireTarget) throw new Error(`target \`${address}\` does not exist`);
     }
     const hash = address ? '#/card/' + enc(address) : '#/';
     if (location.hash === hash) route();
@@ -2083,8 +2178,10 @@
   }
 
   async function route() {
-    if (!state.overview) return;
     const hash = location.hash;
+    let parsed;
+    try { parsed = CONN.parseHash(hash); } catch (error) { fail(error); return; }
+    if (parsed.kind === 'root' && !state.overview) return;
     const seq = pointerLoads.begin();
     if (pointerAbort) pointerAbort.abort();
     pointerAbort = new AbortController();
@@ -2093,7 +2190,6 @@
     state.navigation = navigation;
     const current = () => pointerLoads.isLatest(seq) && location.hash === navigation.hash;
     try {
-      const parsed = CONN.parseHash(hash);
       const pointer = parsed.value;
       if (pointer && /\+\d+$/.test(pointer)) { go(pointer.split('+')[0]); return; }
       if (parsed.kind === 'card' && /^~\d+$/.test(pointer)) { openConnTree(pointer); return; }
@@ -2103,7 +2199,7 @@
       if (parsed.kind === 'card' && /^~\d+#\d+$/.test(pointer)) {
         const listed = await connApi(coordinateRead(), { at: pointer }, signal);
         if (!current()) return;
-        const canOpenHome = listed.home && (!PORTABLE || state.byAddress.has(listed.home));
+        const canOpenHome = listed.home;
         if (canOpenHome && !listed.home.startsWith('~')) { go(listed.home); return; }
         const rows = coordinateRows(listed);
         const home = rows.find((p) => listed.filing_coord_id
@@ -2113,14 +2209,12 @@
         else go(canOpenHome && listed.home !== pointer ? listed.home : null);
         return;
       }
-      const readTree = (id, revision) => state.tree?.tree === id && state.tree.archive_revision === revision
-        ? state.tree : api('tree?id=' + enc(id), undefined, signal);
       for (let attempt = 0; current(); attempt++) {
         try {
-          const selection = await readSelection(parsed, readTree, signal);
+          const selection = await readSelection(parsed, signal);
           if (!current()) return;
           const host = selection.conn?.tree || selection.tree;
-          if (host && !PORTABLE) requireCoherent(host.archive_revision >= state.revision);
+          if (host && state.revision != null && !PORTABLE) requireCoherent(host.archive_revision >= state.revision);
           if (selection.hash && selection.hash !== hash) {
             history.replaceState(history.state, '', selection.hash);
             navigation.hash = location.hash;
@@ -2135,12 +2229,14 @@
           if (!current()) return;
           if (error.code === 'archive_moved' && attempt < 2) continue;
           if (parsed.kind !== 'card' || !missingCardRead(error)) throw error;
-          const listed = await connApi(coordinateRead(), { at: pointer }, signal).catch(() => null);
+          const target = await resolveTarget(pointer, signal).catch(() => null);
           if (!current()) return;
-          const coordinate = coordinateRows(listed).find((p) => p.coord === pointer);
-          if (coordinate) { openStation(coordId(coordinate)); return; }
+          if (target?.coord_id) { openStation(target.coord_id); return; }
           fail(error);
-          if (!nav.skipMissing()) go(knownAncestor(pointer, (at) => state.byAddress.has(at)));
+          if (!nav.skipMissing()) {
+            const ancestor = await knownAncestor(pointer, target, signal);
+            if (current()) go(ancestor);
+          }
           return;
         }
       }
@@ -2152,6 +2248,7 @@
         state.routeHash = navigation.hash = location.hash;
         const restored = CONN.parseHash(navigation.hash);
         nav.arrive(restored.kind === 'place' ? 'place:' + restored.value : restored.value);
+        if (state.overview && !state.card && !state.conn) renderAll();
       }
     } finally {
       if (current()) {
@@ -2163,34 +2260,182 @@
 
   const missingCardRead = (error) => error.status === 404 || (error.status === 400 && /does not exist|not in this portable export/i.test(error.message));
 
-  function knownAncestor(pointer, hasCard) {
-    let ancestor = parentOf(pointer);
-    while (ancestor && !hasCard(ancestor)) ancestor = parentOf(ancestor);
-    return ancestor;
+  const missingNodes = new Set();
+  const resolvingNodes = new Map();
+  let resolveGeneration = 0;
+  const resolveUnavailable = (error) => error.status === 404 || (PORTABLE && error.status === 409)
+    || (error.status === 400 && /unknown endpoint/.test(error.message));
+
+  function cardSummary(card, node) {
+    const outbound = (card.outbound || []).filter((link) => !link.broken);
+    return {
+      ...node, address: card.address, tree: card.tree, title: card.title, workspace: card.workspace,
+      kind: card.kind, type: card.type, facet: card.facet, emphasis: card.emphasis, level: card.level, form: card.form,
+      term: card.term, term_role: card.term_facts?.role ?? node?.term_role,
+      edge: node?.edge ?? (card.context === 'tree-root' ? 'root' : undefined),
+      parent: node?.parent ?? card.parent?.address, excerpt: node?.excerpt ?? card.body?.trim().slice(0, 200),
+      links: node?.links ?? outbound.map((link) => link.address),
+      term_use_targets: node?.term_use_targets ?? outbound.filter((link) => link.form === 'term' || link.ordinary_and_term).map((link) => link.address),
+      ordinary_and_term: node?.ordinary_and_term ?? outbound.filter((link) => link.ordinary_and_term).map((link) => link.address),
+      inbound: card.inbound_count ?? node?.inbound ?? card.inbound?.length,
+    };
   }
 
-  async function readSelection(parsed, readTree, signal) {
+  function rememberResolved(target, row) {
+    if (row?.exists === false) {
+      missingNodes.add(target);
+      return;
+    }
+    const node = row?.summary ? { ...row, ...row.summary } : row?.node ? { ...row, ...row.node } : row;
+    if (!node?.address || (node.coord_id && !node.kind)) return;
+    missingNodes.delete(target);
+    const prev = state.resolvedCache.get(node.address);
+    const hasSummary = Array.isArray(node.links);
+    if (!hasSummary && prev && !prev.thin) return;
+    state.resolvedCache.set(node.address, hasSummary
+      ? { ...node, kinds: ordinaryKinds(node), thin: false }
+      : { ...node, kinds: ordinaryKinds(node), thin: true });
+  }
+
+  // Older portable exports and services can still read a Card or look up an explicit Coordinate.
+  async function legacyResolve(target, signal, includeCoordinate) {
+    if (PORTABLE && state.overview?.trees[0]) {
+      const entry = await readTree(state.overview.trees[0].tree, state.revision, signal);
+      const node = entry.byAddress.get(target);
+      if (node) return { ...node, exists: true };
+    } else {
+      try {
+        const card = await api('card?at=' + enc(target), undefined, signal);
+        return { ...cardSummary(card), exists: true };
+      } catch (error) {
+        if (!missingCardRead(error)) throw error;
+      }
+    }
+    if (includeCoordinate) {
+      const listed = await connApi(coordinateRead(), { at: target }, signal).catch(() => null);
+      const occurrence = coordinateRows(listed).find((row) => row.coord === target);
+      if (occurrence) return { exists: true, coord_id: coordId(occurrence) };
+    }
+    return { exists: false };
+  }
+
+  async function resolveTarget(target, signal) {
+    const generation = resolveGeneration;
+    const row = await api('resolve?at=' + enc(target), undefined, signal).catch((error) => {
+      if (!resolveUnavailable(error)) throw error;
+      return legacyResolve(target, signal, true);
+    });
+    if (generation === resolveGeneration && !signal?.aborted) rememberResolved(target, row);
+    return row;
+  }
+
+  function hydrateNodes(addresses) {
+    const unknown = [...new Set(addresses)].filter(needsSummary);
+    const missing = unknown.filter((at) => !resolvingNodes.has(at));
+    if (missing.length) {
+      const generation = resolveGeneration;
+      const flight = (async () => {
+        let rows;
+        try {
+          const batches = [];
+          // The service bounds a resolve request to 400 targets.
+          for (let i = 0; i < missing.length; i += 400) batches.push(missing.slice(i, i + 400));
+          const results = await Promise.all(batches.map(async (batch) => {
+            const data = await api('resolve?ats=' + batch.map(enc).join(','));
+            return data.resolved ?? data;
+          }));
+          rows = Object.assign({}, ...results);
+        } catch (error) {
+          if (!resolveUnavailable(error)) throw error;
+          const portableTree = PORTABLE && state.overview?.trees[0]?.tree;
+          if (portableTree) {
+            const entry = await readTree(portableTree, state.revision);
+            rows = missing.map((at) => entry.byAddress.get(at));
+          } else {
+            rows = await Promise.all(missing.map((at) => legacyResolve(at, undefined, false)));
+          }
+        }
+        if (generation !== resolveGeneration) return false;
+        let changed = false;
+        for (const [index, at] of missing.entries()) {
+          if (Array.isArray(rows) || Object.hasOwn(rows, at)) {
+            rememberResolved(at, (Array.isArray(rows) ? rows[index] : rows[at]) ?? { exists: false });
+            changed ||= Boolean(lookupNode(at)) || missingNodes.has(at);
+          }
+        }
+        return changed;
+      })().finally(() => {
+        for (const at of missing) if (resolvingNodes.get(at) === flight) resolvingNodes.delete(at);
+      });
+      for (const at of missing) resolvingNodes.set(at, flight);
+    }
+    return Promise.all(new Set(unknown.map((at) => resolvingNodes.get(at)))).then((changed) => changed.some(Boolean));
+  }
+
+  function needsSummary(address) {
+    if (!address || missingNodes.has(address)) return false;
+    const node = lookupNode(address);
+    return !node || node === state.overviewRoots.get(address) || Boolean(node.thin);
+  }
+
+  async function knownAncestor(pointer, resolved, signal) {
+    if (resolved && Object.hasOwn(resolved, 'ancestor')) return resolved.ancestor?.address ?? resolved.ancestor ?? null;
+    let ancestor = parentOf(pointer);
+    while (ancestor && !signal?.aborted) {
+      if (lookupNode(ancestor)) return ancestor;
+      const target = await resolveTarget(ancestor, signal).catch(() => null);
+      if (target?.address && target.exists !== false) return target.address;
+      if (target?.ancestor) return target.ancestor.address ?? target.ancestor;
+      ancestor = parentOf(ancestor);
+    }
+    return null;
+  }
+
+  async function readSelection(parsed, signal, overview = state.overview) {
     if (parsed.kind === 'root') return {};
-    if (parsed.kind !== 'card') return readStation(parsed, readTree, signal);
+    const treeRead = (id, revision) => readTree(id, revision, signal, overview);
+    if (parsed.kind !== 'card') return readStation(parsed, treeRead, signal);
     const pointer = parsed.value;
     // A part shared by several models opens as a member of the model the reader came from.
     const via = state.card?.model?.head?.address;
-    let card;
-    card = await api('card?at=' + enc(pointer) + (via ? '&via=' + enc(via) : ''), undefined, signal);
-    const [rawTree, places] = await Promise.all([
-      readTree(card.tree, card.archive_revision), connApi(coordinateRead(), { at: card.address }, signal),
+    const predictedTree = pointer.includes('/') ? addressTree(pointer)
+      : ((overview === state.overview ? state.overviewTreesById.has(pointer) : overview?.trees.some((tree) => tree.tree === pointer))
+        ? pointer : null);
+    const revision = overview?.revision;
+    const cardRead = api('card?at=' + enc(pointer) + '&places=1' + (via ? '&via=' + enc(via) : ''), undefined, signal);
+    // The guessed request may fail for an alias. Only the tree named by the Card is required.
+    const guessed = predictedTree && !cachedTree(predictedTree, revision)
+      ? treeRead(predictedTree, revision).then((entry) => ({ entry }), (error) => ({ error })) : null;
+    const card = await cardRead;
+    const selectedTree = async () => {
+      if (guessed && card.tree === predictedTree) {
+        const { entry, error } = await guessed;
+        if (error) throw error;
+        if (sameRevision(entry, card.archive_revision)) return entry;
+      }
+      return treeRead(card.tree, card.archive_revision);
+    };
+    const [prepared, places] = await Promise.all([
+      selectedTree(),
+      Array.isArray(card.places) ? { coordinates: card.places, archive_revision: card.archive_revision }
+        : connApi(coordinateRead(), { at: card.address }, signal),
     ]);
-    const tree = cardMap(rawTree);
+    const tree = prepared.preparedTree;
     requireCoherent(sameRevision(card, tree.archive_revision) && sameRevision(places, tree.archive_revision));
     const station = tree.byId?.get(tree.byCoord?.get(card.address));
     if (station) verifyStation(card, station, tree);
-    return { pointer: card.address, card, tree, station, homeExtras: { address: card.address, places }, workspace: card.workspace };
+    return { pointer: card.address, card, tree, prepared, station, homeExtras: { address: card.address, places }, workspace: card.workspace };
   }
 
   function commitReader(selection, hash) {
-    const { card = null, tree = null, conn = null, pointer = null, activeCoordId = null, homeExtras = null, workspace } = selection;
+    const { card = null, prepared = null, conn = null, pointer = null, activeCoordId = null, homeExtras = null, workspace } = selection;
     Object.assign(state, { card, conn, pointer, activeCoordId, homeExtras, routeHash: hash, lensHome: null, companionHome: null });
-    setMapTree(tree);
+    setMapTree(prepared);
+    if (card) {
+      const summary = cardSummary(card, lookupNode(card.address));
+      if (!prepared?.byAddress.has(card.address)) state.resolvedCache.set(card.address, summary);
+      nav.remember(CONN.parseHash(hash), summary);
+    }
     if (workspace && workspace !== state.workspace) setWorkspace(workspace);
   }
 
@@ -2223,119 +2468,151 @@
     pendingTimers = [setTimeout(mark, 300), setTimeout(mark, 5000)];
   }
 
-  /** Reload everything, e.g. after a change here or from the CLI. */
+  function prunePreparedTrees(overview, prints) {
+    for (const [id, entry] of preparedTrees) {
+      const previous = state.prints?.[id] ?? entry.fingerprint;
+      if (!Object.hasOwn(prints, id) || !sameRevision(entry, overview.revision)
+        || (previous != null && previous !== prints[id])) preparedTrees.delete(id);
+      else entry.fingerprint = prints[id];
+    }
+  }
+
+  function takeOverview(overview, prints) {
+    const changed = overview.revision !== state.revision || overview.fingerprint !== state.fingerprint;
+    if (changed && state.overview) {
+      resolveGeneration++;
+      state.resolvedCache.clear();
+      missingNodes.clear();
+      resolvingNodes.clear();
+    }
+    if (changed) sky.invalidate();
+    if (overview.locks !== state.locksPrint) state.locks = null;
+    state.locksPrint = overview.locks;
+    state.activeLocks = overview.active_locks || [];
+    state.lockIntegrity = overview.lock_integrity;
+    state.overview = overview;
+    state.overviewTreesById = new Map(overview.trees.map((tree) => [tree.tree, tree]));
+    state.overviewRoots = new Map(overview.trees.map((tree) => [tree.root, rootSummary(tree)]));
+    state.prints = prints;
+    state.revision = overview.revision;
+    state.fingerprint = overview.fingerprint;
+    paintLocks();
+    applyFeatures(overview);
+  }
+
+  /** Refresh the catalog and Table. Reload the selected location only when the archive moved. */
   function refresh(initialOverview, { followRemoved = true } = {}) {
     if (initialOverview && (initialOverview.revision < state.revision
-      || (refreshFlight?.revision != null && initialOverview.revision < refreshFlight.revision))) {
+      || initialOverview.revision < refreshFlight?.revision)) {
       return refreshFlight?.promise ?? Promise.resolve();
     }
-    const navigation = state.navigation;
-    const hash = state.routeHash;
-    if (navigation?.pending || (hash !== null && hash !== location.hash)) return Promise.resolve();
-    if (initialOverview && refreshFlight && refreshFlight.navigation === navigation && refreshFlight.hash === hash
-      && refreshFlight.revision === initialOverview.revision && refreshFlight.fingerprint === initialOverview.fingerprint) {
+    if (initialOverview && refreshFlight?.revision === initialOverview.revision
+      && refreshFlight.fingerprint === initialOverview.fingerprint && refreshFlight.locks === initialOverview.locks) {
       return refreshFlight.promise;
     }
 
     const seq = refreshLoads.begin();
-    const flight = { revision: initialOverview?.revision, fingerprint: initialOverview?.fingerprint, hash, navigation, promise: null };
+    const flight = { revision: initialOverview?.revision, fingerprint: initialOverview?.fingerprint, locks: initialOverview?.locks };
     refreshFlight = flight;
     flight.promise = load().finally(() => { if (refreshFlight === flight) refreshFlight = null; });
     return flight.promise;
 
     async function load() {
-      const current = () => refreshLoads.isLatest(seq) && navigation === state.navigation
-        && !navigation?.pending && (hash === null || hash === location.hash);
-      // Spread saves have their own lifetime. A conflict or disconnected save can leave edits on
-      // the Table while the archive's Cards and Coordinates still refresh.
-      spreads.flush().catch((error) => {
-        if (error.code === 'spread_conflict') fail(error);
-      });
+      const current = () => refreshLoads.isLatest(seq);
+      // A disconnected save can leave local Spread edits in place while the catalog refreshes.
+      spreads.flush().catch((error) => { if (error.code === 'spread_conflict') fail(error); });
       for (let attempt = 0; current(); attempt++) {
         const overview = initialOverview || await api('overview');
         initialOverview = null;
-        if (!current()) return;
-        flight.revision = overview.revision;
-        flight.fingerprint = overview.fingerprint;
-        const parsed = CONN.parseHash(hash);
+        if (!current() || overview.revision < state.revision) return;
+        Object.assign(flight, { revision: overview.revision, fingerprint: overview.fingerprint, locks: overview.locks });
         const prints = treePrints(overview);
-        const change = ZtLayout.changedTrees(state.prints, prints);
-        const trees = new Map();
-        const readTree = (id) => {
-          if (!trees.has(id)) trees.set(id, api('tree?id=' + enc(id)));
-          return trees.get(id);
-        };
-        // Lock reads retry independently when their fingerprint has yet to be acknowledged.
-        const lockRead = overview.locks && overview.locks === state.locksPrint ? state.locks : api('locks').catch(() => null);
+        const changed = overview.revision !== state.revision || overview.fingerprint !== state.fingerprint;
+        const navigation = state.navigation;
+        const hash = state.routeHash;
+        const selected = () => state.navigation === navigation && !navigation?.pending && hash === location.hash;
+        const host = state.conn?.tree || state.tree;
+        const initial = !state.overview;
+        const reloadReader = changed && host && selected() && (!initial || !sameRevision(host, overview.revision));
+        const parsed = CONN.parseHash(hash);
+        prunePreparedTrees(overview, prints);
+        if (initial) {
+          takeOverview(overview, prints);
+          renderTopbar();
+          renderRail();
+          if (location.hash === '#/' || !location.hash) route();
+          else if (!state.navigation?.pending) renderStage();
+        }
         const spreadStamp = spreads.stamp();
-        const spreadRead = api('spreads').catch(() => null);
-        const openHost = state.conn?.tree || state.tree;
-        const reloadReader = hash !== null && (overview.revision !== state.revision || overview.fingerprint !== state.fingerprint
-          || (openHost && !sameRevision(openHost, overview.revision)));
+        let committed = !initial;
         try {
-          const [graph, fetched, listing, reader, locks, remote] = await Promise.all([
-            change.graph ? api('graph') : null,
-            Promise.all(change.fetch.map(readTree)),
+          const [listing, remote, reader] = await Promise.all([
             connApi('list_connection_trees', { sort: 'recent' }),
-            reloadReader ? readSelection(parsed, readTree).then((selection) => ({ selection }), (error) => ({ error })) : {},
-            lockRead,
-            spreadRead,
+            api('spreads').catch(() => null),
+            reloadReader ? readSelection(parsed, undefined, overview).then((selection) => ({ selection }), (error) => ({ error })) : {},
           ]);
           if (!current()) return;
           const readerTree = reader.selection?.conn?.tree || reader.selection?.tree;
-          requireCoherent([listing, ...fetched, ...(readerTree ? [readerTree] : [])]
-            .every((value) => sameRevision(value, overview.revision)));
-          if (graph?.archive_revision != null) requireCoherent(sameRevision(graph, overview.revision));
-          // The graph and Locks may be unversioned. Bracket their reads with matching overviews.
-          const finish = PORTABLE ? overview : await api('overview');
-          if (!current()) return;
-          requireCoherent(finish.revision === overview.revision && finish.fingerprint === overview.fingerprint);
-          if (reader.error) {
-            const error = reader.error;
-            const hasCard = (at) => graph ? graph.nodes.some((node) => node.address === at)
-              : fetched.some((tree) => tree.cards.some((node) => node.address === at))
-                || (!change.drop.includes(state.byAddress.get(at)?.tree) && !change.fetch.includes(state.byAddress.get(at)?.tree) && state.byAddress.has(at));
-            if (parsed.kind === 'card' && missingCardRead(error) && !hasCard(parsed.value)) {
-              if (!followRemoved) return;
-              fail(error);
-              go(knownAncestor(parsed.value, hasCard));
-              return;
-            }
-            if (parsed.kind === 'place' && /(?:coordinate|placement).*(?:removed|not found|does not exist)|no (?:coordinate|placement)/i.test(error.message)) {
-              if (!followRemoved) return;
-              const host = state.conn?.tree.tree;
-              fail(error);
-              if (host && listing.trees.some((tree) => tree.tree === host)) openConnTree(host);
-              else go(state.activeCoordId && hasCard(state.card?.address) ? state.card.address : null);
-              return;
-            }
-            throw error;
-          }
-
-          // Every required read succeeded at the same revision. Commit before painting anything.
-          if (graph) setNodes(graph.nodes, overview.trees);
-          else if (change.fetch.length || change.drop.length) spliceTrees(change.drop, fetched, overview.trees);
-          if (reader.selection) commitReader(reader.selection, hash);
+          requireCoherent(sameRevision(listing, overview.revision) && (!readerTree || sameRevision(readerTree, overview.revision)));
+          if (selected() && reader.error?.code === 'archive_moved') throw reader.error;
+          const missingCardErr = selected() && reader.error && parsed.kind === 'card' && missingCardRead(reader.error);
+          const missingPlaceErr = selected() && reader.error && parsed.kind === 'place'
+            && /(?:coordinate|placement).*(?:removed|not found|does not exist)|no (?:coordinate|placement)/i.test(reader.error.message);
+          if (selected() && reader.error && !missingCardErr && !missingPlaceErr) throw reader.error;
+          const wasOnTable = state.card && spreads.has(state.card.address);
+          const locksMoved = overview.locks !== state.locksPrint;
+          if (!initial) takeOverview(overview, prints);
+          committed = true;
           state.connTrees = listing.trees;
-          state.overview = overview;
-          state.prints = prints;
-          if (locks && finish.locks === overview.locks) {
-            state.locks = locks;
-            state.locksPrint = overview.locks;
-          } else {
-            state.locksPrint = null;
+          const spreadChanged = remote && spreads.take(remote, spreadStamp);
+          if (remote) {
+            hydrateSpreads(true);
           }
-          state.revision = overview.revision;
-          state.fingerprint = overview.fingerprint;
-          if (remote) spreads.take(remote, spreadStamp);
-          if (graph || change.fetch.length || change.drop.length) sky.invalidate();
-          paintLocks();
-          applyFeatures(overview);
-          renderAll();
+          if (missingCardErr) {
+            if (!followRemoved) return;
+            fail(reader.error);
+            const target = await resolveTarget(parsed.value).catch(() => null);
+            const ancestor = target?.coord_id ? null : await knownAncestor(parsed.value, target);
+            if (current() && selected()) {
+              if (target?.coord_id) openStation(target.coord_id);
+              else go(ancestor);
+            }
+            return;
+          }
+          if (missingPlaceErr) {
+            if (!followRemoved) return;
+            fail(reader.error);
+            if (host && listing.trees.some((tree) => tree.tree === host.tree)) openConnTree(host.tree);
+            else go(state.activeCoordId ? state.card?.address : null);
+            return;
+          }
+          const selection = selected() && reader.selection;
+          if (selection) commitReader(selection, hash);
+          const openHost = state.conn?.tree || state.tree;
+          if (!selection && !state.navigation?.pending && openHost && !sameRevision(openHost, state.revision)) {
+            route();
+          }
+          renderTopbar();
+          renderRail();
+          if (!state.navigation?.pending) {
+            if (selection || !initial || (!state.card && !state.conn) || state.mode === 'table') renderStage();
+            if (selection || locksMoved || (state.card && wasOnTable !== spreads.has(state.card.address))) paintReader();
+            else if (state.card && (initial || changed || spreadChanged)) {
+              const card = state.card;
+              setTimeout(() => { if (state.card === card) requestDistant(); }, 0);
+            }
+          }
           return true;
         } catch (error) {
           if (!current()) return;
-          if (error.code !== 'archive_moved' || attempt >= 2) throw error;
+          if (error.code !== 'archive_moved' || attempt >= 2) {
+            if (initial && !committed) {
+              state.overview = null;
+              state.revision = 0;
+              state.fingerprint = null;
+            }
+            throw error;
+          }
         }
       }
     }
@@ -2357,13 +2634,17 @@
     try {
       const saved = JSON.parse(sessionStorage.getItem('zt-nav') || 'null');
       if (saved && Array.isArray(saved.trail)) trail = saved.trail;
+      if (Array.isArray(saved?.visited)) {
+        for (const [key, summary] of saved.visited.slice(-32)) state.visitedMeta.set(key, summary);
+      }
     } catch { /* no session storage */ }
     const save = () => {
-      try { sessionStorage.setItem('zt-nav', JSON.stringify({ trail })); } catch { /* private mode */ }
+      try { sessionStorage.setItem('zt-nav', JSON.stringify({ trail, visited: [...state.visitedMeta] })); } catch { /* private mode */ }
     };
+    const meta = (address) => lookupNode(address) || state.visitedMeta.get(address);
     const label = (address) => {
       if (!address) return 'ROOT';
-      const title = state.byAddress.get(address)?.title;
+      const title = meta(address)?.title;
       return title ? `${address} · ${title}` : address;
     };
     const canBack = () => index > 0;
@@ -2414,13 +2695,14 @@
 
     /** The cards visited before the current one, latest first, each once. */
     function recent(limit) {
-      const seen = new Set([trail[index]]);
+      const seen = new Set([trail[index], state.card?.address]);
       const list = [];
       for (let at = index - 1; at >= 0 && list.length < limit; at -= 1) {
         const address = trail[at];
-        if (!address || seen.has(address) || !state.byAddress.has(address)) continue;
-        seen.add(address);
-        list.push(address);
+        const summary = meta(address);
+        if (!summary || seen.has(address) || seen.has(summary.address) || missingNodes.has(summary.address)) continue;
+        seen.add(summary.address);
+        list.push(summary);
       }
       return list;
     }
@@ -2436,10 +2718,10 @@
       const rows = [];
       for (let at = index + direction, n = 0; at >= 0 && at < trail.length && n < 12; at += direction, n += 1) {
         const address = trail[at];
-        const summary = address && state.byAddress.get(address);
+        const summary = meta(address);
         rows.push(h('button', { class: 'nav-row', role: 'menuitem', onclick: () => { closeMenu(); jump(at); } },
           h('span', { class: 'addr', text: address || 'ROOT' }),
-          h('span', { class: 't' }, address ? titleNodes(summary?.title || '(deleted)') : 'all trees')));
+          h('span', { class: 't' }, address ? titleNodes(summary?.title || (missingNodes.has(address) ? '(deleted)' : address)) : 'all trees')));
       }
       if (!rows.length) return;
       const box = button.getBoundingClientRect();
@@ -2463,7 +2745,15 @@
       window.addEventListener('blur', closeMenu);
     }
 
-    return { arrive, back, forward, skipMissing, recent, install, get step() { return step; } };
+    function remember(parsed, { address, title, excerpt, workspace, kind, type, tree }) {
+      const summary = { address, title, excerpt, workspace, kind, type, tree };
+      const key = parsed.kind === 'place' ? 'place:' + parsed.value : parsed.value;
+      lruSet(state.visitedMeta, key, summary, 32);
+      save();
+      render();
+    }
+
+    return { arrive, back, forward, skipMissing, recent, remember, meta, install, get step() { return step; } };
   })();
 
   // ---------------------------------------------------------------- search
@@ -2732,10 +3022,7 @@
       const nodes = [];
       if (!data) {
         count.textContent = '';
-        const recent = nav.recent(8).map((address) => {
-          const node = state.byAddress.get(address);
-          return { ...node, snippet: node.excerpt };
-        });
+        const recent = nav.recent(8).map((node) => ({ ...node, snippet: node.excerpt }));
         if (recent.length) {
           nodes.push(h('section', { class: 'drawer-run recent' },
             h('header', { class: 'guide-card recent' }, h('span', { class: 't', text: 'Visited last' }), h('span', { class: 'n', text: 'Alt+← steps back' })),
@@ -2872,7 +3159,7 @@
         preview.dataset.address = address;
         const card = previews.get(address);
         if (card) { draw(card); return; }
-        const hit = data?.results.find((item) => item.address === address) || state.byAddress.get(address);
+        const hit = data?.results.find((item) => item.address === address) || nav.meta(address);
         if (hit) draw(hit, true);
         load(address);
       };
@@ -2962,17 +3249,37 @@
       : 'Your own trees. AI agents can read them over MCP but never change them.';
   }
 
+  let lastRailKey;
+  let activeDrawer;
   function renderRail() {
-    renderWorkspaceSwitch();
     const trees = state.overview.trees.filter((tree) => (tree.workspace || 'human') === state.workspace);
+    const locks = effectiveLocks();
+    const treesSig = JSON.stringify([state.overview.workspaces, trees.map((tree) =>
+      [tree.tree, tree.root, tree.kind, tree.title, tree.excerpt, tree.count, tree.locked, tree.literature_type, tree.literature_types])]);
+    const locksSig = JSON.stringify([locks.locks.filter((lock) => !lock.unlocked_at)
+      .map((lock) => [lock.root, lock.lock_id, lock.seal, lock.seal_intact]), locks.integrity]);
+    const railKey = `${state.workspace}\0${treesSig}\0${locksSig}`;
+    const activeRoot = !state.conn && state.overviewTreesById.get(state.tree?.tree)?.root;
+    const markActive = () => {
+      const drawer = activeRoot ? $(`[data-shelved="drawer:${CSS.escape(activeRoot)}"]`) : null;
+      if (drawer !== activeDrawer) {
+        activeDrawer?.classList.remove('on');
+        drawer?.classList.add('on');
+        activeDrawer = drawer;
+      }
+    };
+    syncConnectionDrawers();
+    if (railKey === lastRailKey) { markActive(); return; }
+    lastRailKey = railKey;
+    renderWorkspaceSwitch();
     // A Locked tree keeps its drawer and its place (S03, #126); its count tab says `locked` in words,
     // and a paper strap with its seal holds the drawer shut (S05, #128). Right-click, a long press,
     // Shift+F10 or the menu key opens the tree menu: Open tree, then Lock tree… or the Lock's panel,
     // note and unlock.
     const drawer = (tree) => {
-      const lock = tree.locked ? ZtLock.activeLock(state.locks, tree.root) : null;
+      const lock = tree.locked ? ZtLock.activeLock(locks, tree.root) : null;
       const el = h('button', {
-        class: 'drawer ' + tree.kind + (tree.locked ? ' locked' : '') + (!state.conn && state.card && state.card.tree === tree.tree ? ' on' : ''),
+        class: 'drawer ' + tree.kind + (tree.locked ? ' locked' : ''),
         title: (tree.locked
           ? `${tree.title || tree.root} — locked tree${lock ? ` (seal ${ZtLock.sealShort(lock.seal)})` : ''}: readable and linkable; its Cards wait for an unlock`
           : tree.title) + ' · right-click for the tree menu',
@@ -2999,7 +3306,7 @@
       ? shelved.flatMap((shelf) => [shelfHead(shelf), ...shelf.trees.map(drawer)])
       : [h('div', { class: 'empty-hint', text: state.workspace === 'agent' ? 'No agent Literature yet.' : 'No Literature yet — press l.' })]));
     $('#archive-root').textContent = state.overview.archive_root;
-    renderConnectionDrawers();
+    markActive();
   }
 
   const shelfHead = (shelf) => h('h3', { class: 'shelf-head' },
@@ -3011,11 +3318,11 @@
 
   // ----------------------------------------------------------------- topbar
   function renderTopbar() {
-    const stats = state.overview.stats;
-    $('#stats').textContent = `${stats.total} cards · ${stats.topics} topics · ${stats.literature} literature`;
+    const stats = state.overview?.stats;
+    if (stats) $('#stats').textContent = `${stats.total} cards · ${stats.topics} topics · ${stats.literature} literature`;
     const pill = $('#broken-pill');
-    pill.hidden = !state.overview.broken;
-    pill.textContent = `${state.overview.broken} broken`;
+    pill.hidden = !state.overview?.broken;
+    pill.textContent = `${state.overview?.broken || 0} broken`;
     const trail = [
       h('button', {
         class: 'ws-tag ' + state.workspace, title: 'Switch workspace (w)',
@@ -3026,7 +3333,7 @@
     ];
     if (state.activeCoordId || state.conn?.station) {
       const station = currentCoordinate();
-      const byId = state.conn ? new Map(coordinateRows(state.conn.tree).map((p) => [coordId(p), p])) : state.byCoordId;
+      const byId = state.conn?.byCoordId || state.byCoordId;
       const chain = [];
       for (let at = station; at; at = byId.get(coordParent(at))) chain.unshift(at);
       const shown = chain.length > 5 ? [chain[0], '…', ...chain.slice(-3)] : chain;
@@ -3127,7 +3434,6 @@
       // The stations are index cards in the same focus lens as a Topic or Literature tree, each on
       // the card stock of the tree it comes from; the tree connections are the focus's Links.
       const conn = state.conn;
-      if (state.tree !== conn.map) setMapTree(conn.map);
       for (const id of ['#desk', '#table-plane', '#term-toggle', '#cross-toggle', '#sky', '#table-tools', '#table-empty', '#table-hand', '#ask-bar']) $(id).hidden = true;
       $('#stage-title').hidden = false;
       $('#plane').hidden = false;
@@ -3188,9 +3494,10 @@
       : 'Show the Term uses: a dotted pencil line from a Card to the Term it uses (a word, not a reasoning Link)';
     const title = $('#stage-title');
     if (state.mode === 'constellation') {
-      title.textContent = `Constellation · ${state.overview.trees.length} trees · ${state.nodes.length} cards`;
+      title.textContent = `Constellation · ${state.overview.trees.length} trees · ${state.overview.stats.total} cards`;
       sky.show();
     } else if (onTableMode) {
+      hydrateSpreads();
       const count = tableView.render();
       renderAskBar();
       title.textContent = spreads.previewing()
@@ -3245,7 +3552,7 @@
             h('i', { style: `width: ${Math.max(6, Math.round(100 * tree.count / largest))}%` })),
         ),
       ),
-      lockBand('desk', tree, tree.locked ? ZtLock.activeLock(state.locks, tree.root) : null),
+      lockBand('desk', tree, tree.locked ? ZtLock.activeLock(effectiveLocks(), tree.root) : null),
     ), tree);
     const newStack = (label, key, action) => h('button', { class: 'stack new', onclick: action },
       h('span', { class: 'face' }, h('span', { class: 'plus', text: '+' }), h('span', { text: label }), h('kbd', { text: key })));
@@ -4164,7 +4471,7 @@
       },
       has: (address) => !!self.now()?.cards.some((card) => card.at === address),
       /** The Cards on the Table that still exist, in the order they lie (the last on top). */
-      cards: () => (self.now()?.cards || []).filter((card) => state.byAddress.has(card.at)),
+      cards: () => (self.now()?.cards || []).filter((card) => !missingNodes.has(card.at) || lookupNode(card.at)),
       changed() {
         // A proposal is a temporary Table: its Cards and places live in the preview, never in the
         // saved document, so nothing is written for them.
@@ -4174,6 +4481,7 @@
         clearTimeout(timer);
         timer = setTimeout(() => self.flush().catch(fail), 450);
         renderTableCount();
+        hydrateSpreads();
         // The Cards on the Table are the distant slot's exclusions: a new set is a new read.
         tableView.refreshReach();
         requestDistant();
@@ -4199,6 +4507,7 @@
         base = saved;
         doc = normalize(saved);
         ackGen++;
+        return true;
       },
       useSaved(error) {
         if (inFlight || conflict !== error || !Array.isArray(error.current?.spreads)) return;
@@ -4424,16 +4733,80 @@
     }
   }
 
+  function hydrateSpreads(all = false) {
+    const addresses = all ? spreads.doc.spreads.flatMap((spread) => spread.cards.map((card) => card.at)) : [];
+    addresses.push(...spreads.cards().map((card) => card.at));
+    if (state.mode === 'table' && state.card && spreads.has(state.card.address) && !spreads.previewing()) {
+      addresses.push(...relatedTo(state.card.address));
+      const card = state.card;
+      if (needsReach(card)) {
+        readReach(card).then(() => {
+          if (state.mode === 'table' && state.card === card && spreads.has(card.address)) renderStage();
+        }).catch(fail);
+      }
+    }
+    const missing = addresses.filter((at) => needsSummary(at) && !resolvingNodes.has(at));
+    if (!missing.length) return;
+    hydrateNodes(missing).then((changed) => {
+      if (!changed) return;
+      if (state.mode === 'table') renderStage();
+      else renderTableCount();
+    }).catch(fail);
+  }
+
+  function relatedRows(index, address) {
+    const indices = new Set([...preparedTrees.values()].map((entry) => entry[index]));
+    if (state.prepared) indices.add(state.prepared[index]);
+    return [...indices].flatMap((rows) => rows.get(address) || []);
+  }
+
+  const reachReads = new WeakMap();
+  const fullReach = new WeakMap();
+  function needsReach(card) {
+    return card && !reachReads.has(card) && (referredCount(card) > (referredBy(card)?.length || 0)
+      || (state.termEdges && termUseCount(card) > termUses(card).length));
+  }
+
+  function readReach(card) {
+    if (!reachReads.has(card)) {
+      const read = cardWith(card, 'inbound').then((full) => {
+        if (sameRevision(full, card.archive_revision) && full.card_id === card.card_id) fullReach.set(card, full);
+        else reachReads.delete(card);
+      }).catch((error) => { reachReads.delete(card); throw error; });
+      reachReads.set(card, read);
+    }
+    return reachReads.get(card);
+  }
+
+  function incomingTo(address, term = false) {
+    const local = relatedRows(term ? 'termInboundOf' : 'inboundOf', address);
+    const card = state.card?.address === address ? fullReach.get(state.card) || state.card : null;
+    const links = card ? (term ? termUses(card) : referredBy(card)) || [] : [];
+    return new Set([...local, ...links.map((link) => link.address)]);
+  }
+
+  function childrenAt(address) {
+    const children = new Map(relatedRows('childrenOf', address).map((node) => [node.address, node]));
+    if (state.card?.address === address) {
+      const add = (child, edge) => {
+        if (child?.address && !children.has(child.address)) children.set(child.address, { ...child, edge });
+      };
+      add(state.card.direct, 'direct');
+      for (const child of state.card.sides || []) add(child, 'side');
+    }
+    return children.values();
+  }
+
   /** Cards the open Card relates to: what it links, what links it, and its place in its tree. */
   function relatedTo(address) {
     const node = state.byAddress.get(address);
     // A Term use relates two Cards only while Term edges are shown (S16, #158).
     const split = edgesOf(address);
     const related = new Set([...split.links, ...split.terms]);
-    for (const source of state.inboundOf.get(address) || []) related.add(source);
-    if (state.termEdges) for (const source of state.termInboundOf.get(address) || []) related.add(source);
+    for (const source of incomingTo(address)) related.add(source);
+    if (state.termEdges) for (const source of incomingTo(address, true)) related.add(source);
     if (node && node.edge !== 'root' && node.parent) related.add(node.parent);
-    for (const child of state.childrenOf.get(address) || []) related.add(child.address);
+    for (const child of childrenAt(address)) related.add(child.address);
     related.delete(address);
     return related;
   }
@@ -4454,7 +4827,7 @@
     const want = anchorCard ? { x: anchorCard.x + size.w + size.gap, y: anchorCard.y } : tableView.middle();
     const added = [];
     for (const address of addresses) {
-      if (!state.byAddress.has(address) || lying.has(address)) continue;
+      if (!address || missingNodes.has(address) && !lookupNode(address) || lying.has(address)) continue;
       const rects = spread.cards.map((card) => ({ x: card.x, y: card.y, w: size.w, h: size.h }));
       const spot = ZtLayout.freeSpot(rects, want, size);
       const card = { at: address, x: spot.x, y: spot.y };
@@ -4496,8 +4869,11 @@
   }
 
   /** `P`: lay a Card on the Table with every Card it relates to, gathered around it. */
-  function spreadAround(address) {
+  async function spreadAround(address) {
     if (!address) throw new Error('P needs a Card; open one first');
+    const card = state.card;
+    if (needsReach(card) || reachReads.has(card)) await readReach(card);
+    if (state.card !== card || actionSubject().kind === 'pending') return;
     pull([address]);
     const added = pull([...relatedTo(address)], { near: address });
     tableView.arrange('gather', address, added);
@@ -4679,11 +5055,17 @@
     const rectOf = (card) => ({ x: card.x, y: card.y, w: size.w, h: size.h });
 
     function content(el, address) {
-      const node = state.byAddress.get(address);
-      const signature = [node.title, node.type, node.facet, node.emphasis, node.level, node.excerpt, node.links.length, node.inbound, node.workspace].join('\u0001');
+      const node = lookupNode(address) || { title: address };
+      const links = node.links?.length || 0;
+      const signature = [node.title, node.type, node.facet, node.emphasis, node.level, node.excerpt, links, node.inbound, node.workspace, node.edge, node.kind].join('\u0001');
       if (el.dataset.sig === signature) return;
       el.dataset.sig = signature;
-      el.title = node.title + (node.excerpt ? '\n\n' + node.excerpt : '');
+      const stock = (node.edge === 'root' ? ['root', node.kind] : [])
+        .concat(node.type && node.type !== 'idea' ? ['type-' + node.type, hubClass(node).trim()] : []).filter(Boolean);
+      el.classList.remove(...(el.dataset.stock || '').split(' ').filter(Boolean));
+      el.classList.add(...stock);
+      el.dataset.stock = stock.join(' ');
+      el.title = (node.title || address) + (node.excerpt ? '\n\n' + node.excerpt : '');
       el.replaceChildren(
         h('span', { class: 'top' },
           h('span', { class: 'addr', text: address }),
@@ -4694,7 +5076,7 @@
         node.excerpt ? h('span', { class: 'x' }, titleNodes(node.excerpt)) : null,
         h('span', { class: 'foot' },
           node.inbound ? h('span', { title: `Linked from ${node.inbound} card${node.inbound === 1 ? '' : 's'}`, text: '←' + node.inbound }) : null,
-          node.links.length ? h('span', { title: `Links to ${node.links.length} card${node.links.length === 1 ? '' : 's'}`, text: '→' + node.links.length }) : null),
+          links ? h('span', { title: `Links to ${links} card${links === 1 ? '' : 's'}`, text: '→' + links }) : null),
         h('button', {
           class: 'put-back', title: 'Put it back in the box', 'aria-label': `Put ${address} back in the box`,
           onpointerdown: (event) => event.stopPropagation(),
@@ -4704,9 +5086,8 @@
     }
 
     function make(address) {
-      const node = state.byAddress.get(address);
       const el = h('div', {
-        class: 'tcard' + (node.edge === 'root' ? ' root ' + node.kind : '') + (node.type && node.type !== 'idea' ? ' type-' + node.type + hubClass(node) : ''),
+        class: 'tcard',
         dataset: { address }, role: 'button', tabindex: '0',
       });
       el.addEventListener('pointerdown', (event) => grab(event, address, el));
@@ -4922,7 +5303,7 @@
         list.push({ at, way, label });
       };
       const kindOfLink = (from, to) => state.byAddress.get(from)?.kinds?.[to];
-      const sources = state.inboundOf.get(focus) || [];
+      const sources = incomingTo(focus);
       // A Card reached only by a Term use is within reach only while Term edges are shown (S16, #158).
       const split = edgesOf(focus);
       for (const target of split.links) { const k = kindOfLink(focus, target); if (k && KINDS[k]) add(target, 'out', KINDS[k].fwd); }
@@ -4930,9 +5311,9 @@
       for (const target of split.links) add(target, 'out', 'links to');
       for (const source of sources) add(source, 'in', 'linked from');
       for (const target of split.terms) add(target, 'out', 'uses the term');
-      if (state.termEdges) for (const source of state.termInboundOf.get(focus) || []) add(source, 'in', 'term used by');
-      if (node.edge !== 'root' && node.parent) add(node.parent, 'tree', 'filed after');
-      for (const child of state.childrenOf.get(focus) || []) add(child.address, 'tree', child.edge === 'side' ? 'branches to' : 'continued by');
+      if (state.termEdges) for (const source of incomingTo(focus, true)) add(source, 'in', 'term used by');
+      if (node?.edge !== 'root' && node?.parent) add(node.parent, 'tree', 'filed after');
+      for (const child of childrenAt(focus)) add(child.address, 'tree', child.edge === 'side' ? 'branches to' : 'continued by');
       return list;
     }
 
@@ -5289,23 +5670,21 @@
   // Links are drawn only for the Pointer and the hovered card.
   const sky = (() => {
     let layout = null;
+    let treeIndices = new Map();
+    let dirty = true;
+    let loading = null;
+    const loads = ZtLayout.latestOnly();
     let hovered = null;
     let hoveredTree = null;
     let userMoved = false;
     const cam = camera.constellation;
     const canvas = () => $('#sky');
+    const hue = (tree) => (24 + (treeIndices.get(tree) ?? 0) * 137.508) % 360;
 
-    const hue = (tree) => {
-      const index = state.overview ? state.overview.trees.findIndex((entry) => entry.tree === tree) : -1;
-      if (index >= 0) return (24 + index * 137.508) % 360;
-      let hash = 0;
-      for (const ch of tree) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-      return hash % 360;
-    };
-
-    function build() {
-      layout = ZtLayout.constellation(state.nodes, state.overview ? state.overview.trees : []);
-      layout.dots = state.nodes.map((node) => ({
+    function build(nodes, trees) {
+      treeIndices = new Map(trees.map((tree, index) => [tree.tree, index]));
+      layout = ZtLayout.constellation(nodes, trees);
+      layout.dots = nodes.map((node) => ({
         ...node, ...layout.pos.get(node.address),
         hue: hue(node.tree),
         r: node.edge === 'root' ? 5.5 : 2.3 + Math.min(node.inbound, 12) * 0.3,
@@ -5313,6 +5692,33 @@
       layout.byAddress = new Map(layout.dots.map((dot) => [dot.address, dot]));
       layout.byTree = new Map(layout.trees.map((tree) => [tree.id, tree]));
       layout.extent = layout.R + Math.max(...layout.trees.map((tree) => tree.r), 0) + 150;
+    }
+
+    async function readSky() {
+      try {
+        const { trees, nodes } = await api('sky');
+        return { trees, nodes };
+      } catch (error) {
+        if (!PORTABLE || !resolveUnavailable(error)) throw error;
+        const trees = state.overview.trees;
+        const entries = await Promise.all(trees.map((tree) => readTree(tree.tree, state.revision)));
+        return { trees, nodes: entries.flatMap((entry) => [...entry.byAddress.values()]) };
+      }
+    }
+
+    function unpackSky({ trees, nodes }) {
+      trees = trees.map((tree) => tree.tree ? tree : { ...tree, tree: tree.id });
+      const addressAt = (index) => nodes[index]?.[1];
+      return { trees, nodes: nodes.map((row) => {
+        if (!Array.isArray(row)) return row;
+        const [treeIdx, address, parentIdx, edge, inbound, title, linkIndices = [], termIndices = []] = row;
+        const links = (linkIndices || []).map(addressAt).filter(Boolean);
+        const terms = (termIndices || []).map(addressAt).filter(Boolean);
+        const termSet = new Set(terms);
+        return { tree: trees[treeIdx].tree, kind: trees[treeIdx].kind, address, parent: addressAt(parentIdx) || null, edge, inbound, title,
+          links: [...new Set([...links, ...terms])], term_use_targets: terms,
+          ordinary_and_term: links.filter((at) => termSet.has(at)) };
+      }) };
     }
 
     function resize() {
@@ -5518,20 +5924,40 @@
     }
 
     const self = {
-      invalidate() { if (layout) build(); },
+      invalidate() {
+        loads.begin();
+        loading = null;
+        dirty = true;
+        layout = hovered = hoveredTree = null;
+      },
       show() {
-        if (!layout) build();
-        if (!userMoved) self.fit();
-        draw();
+        if (state.mode !== 'constellation') return;
+        if (layout && !dirty) {
+          if (!userMoved) self.fit(false);
+          draw();
+          return;
+        }
+        if (loading) return;
+        const seq = loads.begin();
+        loading = readSky().then((data) => {
+          if (!loads.isLatest(seq) || state.mode !== 'constellation') return;
+          const { nodes, trees } = unpackSky(data);
+          build(nodes, trees);
+          dirty = false;
+          if (!userMoved) self.fit(false);
+          draw();
+        }).catch((error) => {
+          if (loads.isLatest(seq) && state.mode === 'constellation') fail(error);
+        }).finally(() => { if (loads.isLatest(seq)) loading = null; });
       },
       draw,
-      fit() {
+      fit(drawAfter = true) {
         if (!layout) return;
         const c = canvas();
         cam.k = Math.max(0.15, Math.min(2.2, c.clientWidth / (2 * layout.extent), (c.clientHeight - 60) / (2 * layout.extent)));
         cam.x = 0;
         cam.y = 20;
-        draw();
+        if (drawAfter) draw();
       },
       pan(dx, dy) { userMoved = true; cam.x += dx; cam.y += dy; draw(); },
       zoom(factor, px, py) {
@@ -5818,22 +6244,39 @@
   /** A Card body as nodes, with each long table cut to its first rows before it reaches the page
    *  (#242): a generated Term or Cited list of hundreds of rows costs only what is shown. The rest
    *  lies behind "Show all N rows" and is wired like the body when it is laid out. */
-  function bodyNodes(html) {
+  function bodyNodes(html, card = state.card) {
+    const deferred = [];
+    if (/<table\b/i.test(html)) {
+      // The Markdown renderer emits explicit tbody and tr tags. Keep the tail as HTML until
+      // the reader opens it. Unusual authored tables still use the DOM fallback below.
+      html = html.replace(/<table\b[^>]*>(?:(?!<\/?table\b)[\s\S])*<\/table\s*>/gi, (table) =>
+        table.replace(/(<tbody\b[^>]*>)([\s\S]*?)<\/tbody\s*>/i, (body, open, rows) => {
+          const starts = [...rows.matchAll(/<tr\b[^>]*>/gi)];
+          const fold = ZtLayout.foldRows(starts.length);
+          if (!fold.hidden) return body;
+          const cut = starts[fold.shown].index;
+          const index = deferred.push({ html: rows.slice(cut), fold }) - 1;
+          return open.slice(0, -1) + ` data-zt-row-tail="${index}">` + rows.slice(0, cut) + '</tbody>';
+        }));
+    }
     const template = document.createElement('template');
     template.innerHTML = html;
     for (const table of template.content.querySelectorAll('table')) {
       const body = table.tBodies[0];
       if (!body) continue;
-      const fold = ZtLayout.foldRows(body.rows.length);
+      const tail = deferred[body.dataset.ztRowTail];
+      delete body.dataset.ztRowTail;
+      const fold = tail?.fold ?? ZtLayout.foldRows(body.rows.length);
       if (!fold.hidden) continue;
-      const rest = [...body.rows].slice(fold.shown);
-      for (const row of rest) row.remove();
+      const rest = tail ? null : [...body.rows].slice(fold.shown);
+      for (const row of rest || []) row.remove();
       const all = fold.shown + fold.hidden;
       const button = h('button', {
         class: 'btn table-more', title: `Lay out the other ${fold.hidden} rows`, text: `Show all ${all} rows`,
         onclick: () => {
-          body.append(...rest);
-          for (const row of rest) wireMarkdown(row);
+          if (tail) body.insertAdjacentHTML('beforeend', tail.html);
+          else body.append(...rest);
+          for (const row of rest || [...body.rows].slice(fold.shown)) wireMarkdown(row, card);
           button.remove();
         },
       });
@@ -5903,6 +6346,32 @@
     }
   }
 
+  const MAX_RENDERED_CARDS = 8;
+  const renderedCards = new Map();
+
+  function renderedBody(card) {
+    const key = `${card.card_id ?? card.address}:${card.archive_revision}:${card.authored_fingerprint}:${card.workspace}`;
+    const palette = theme();
+    const cached = lruGet(renderedCards, key);
+    if (cached) {
+      if (cached.palette !== palette) {
+        wireCharts(cached.md);
+        cached.palette = palette;
+      }
+      if (!cached.md.isConnected && printSizer) {
+        for (const figure of cached.md.querySelectorAll('figure.zt-print')) printSizer.observe(figure);
+      }
+      return cached.md;
+    }
+    const md = h('div', { class: 'md' });
+    if (card.body.trim()) md.append(bodyNodes(card.html, card));
+    else md.append(h('p', { class: 'empty', text: 'No body yet — press e to write in Markdown.' }));
+    wireMarkdown(md, card);
+    wireUnitReader(md, card);
+    lruSet(renderedCards, key, { md, palette }, MAX_RENDERED_CARDS);
+    return md;
+  }
+
   function renderReader() {
     const reader = $('#reader');
     const subject = actionSubject();
@@ -5913,6 +6382,7 @@
         reader.replaceChildren(...missingStationCard(missing));
         return;
       }
+      if (!state.overview) return;
       const summary = (state.overview.workspaces || []).find((item) => item.id === state.workspace)
         || { cards: 0, topic_trees: 0, literature_trees: 0 };
       reader.replaceChildren(h('div', { class: 'welcome' },
@@ -5942,12 +6412,7 @@
       return;
     }
     const kindLabel = { topic: 'Topic', literature: 'Literature', regular: 'Card' }[card.kind];
-    const md = h('div', { class: 'md' });
-    // A long generated list (a Term or Cited table) is cut before it reaches the page (#242).
-    if (card.body.trim()) md.append(bodyNodes(card.html));
-    else md.append(h('p', { class: 'empty', text: 'No body yet — press e to write in Markdown.' }));
-    wireMarkdown(md);
-    wireUnitReader(md, card);
+    const md = renderedBody(card);
     const regular = card.context === 'regular';
     // S05 (#128): a write the Card's Lock state refuses stays in its place but disabled, its title
     // naming the Locked tree (or the pinning trees and their source Cards); the lock line under
@@ -5960,7 +6425,7 @@
       if (subject.station?.is_filing === false && ['insert', 'move', 'delete'].includes(action)) {
         return { ...base, disabled: true, title: 'Open the Card at its Filing Coordinate to change its place in the tree' };
       }
-      const gate = ZtLock.writeGate(card, action, state.locks);
+      const gate = ZtLock.writeGate(card, action, effectiveLocks());
       return gate.allowed ? base : { ...base, disabled: true, title: gate.why, cls: [base.cls, 'gated'].filter(Boolean).join(' ') };
     };
     // The article is the physical index card; links and tools lie on the desk below it.
@@ -6077,7 +6542,7 @@
     // read has none yet: the request resolves on its own and repaints only the slot. A tree root
     // is navigation and has no slot, so requestDistant asks nothing for it.
     paintDistant();
-    requestDistant();
+    setTimeout(() => { if (state.card === card) requestDistant(); }, 0);
   }
 
   /**
@@ -7335,12 +7800,14 @@
     if (!isUnit(model) || model.head.address !== card.address) return;
     chipLabels(root);
     let filled = null;
-    const ready = () => (filled ||= Promise.all(model.parts.map((part) => cardAt(part.address).catch(() => null))).then((parts) => {
-      for (const [address, labels] of unitLabels(parts.filter(Boolean))) {
-        const slip = document.querySelector(`.mb-slip[data-at="${CSS.escape(address)}"]`);
-        if (slip && labels) slip.dataset.labels = labels;
-      }
-    }));
+    const ready = () => (filled ||= Promise.all(model.parts.map((part) => cardAt(part.address).catch(() => null)))
+      .then((parts) => unitLabels(parts.filter(Boolean))))
+      .then((entries) => {
+        for (const [address, labels] of entries) {
+          const slip = document.querySelector(`.mb-slip[data-at="${CSS.escape(address)}"]`);
+          if (slip && labels) slip.dataset.labels = labels;
+        }
+      });
     wireLabels(root, { scope: () => document.querySelector('#reader') || root, ready });
   }
 
@@ -8036,7 +8503,7 @@
     return { open, close, key, isOpen, canEnter, enter };
   })();
 
-  function wireMarkdown(root) {
+  function wireMarkdown(root, card = state.card) {
     typeset(root);
     wireCharts(root);
     printCharts(root);
@@ -8057,6 +8524,7 @@
     for (const label of root.querySelectorAll('.zt-link-title, .zt-link-facet')) {
       if (label.textContent.includes('$')) label.replaceChildren(...titleNodes(label.textContent));
     }
+    const targetWorkspaces = new Map((card?.outbound || []).map((link) => [link.address, link.workspace]));
     for (const anchor of root.querySelectorAll('a[href]')) {
       const href = anchor.getAttribute('href');
       if (!/^#\/(card|place|conn)\/.+$/.test(href)) {
@@ -8071,9 +8539,9 @@
           ? window.ZtPortableRules?.linkFacts(href, anchor.getAttribute('title')) : null;
         const target = anchor.dataset.target ?? legacy?.target ?? canonical;
         const meaning = anchor.dataset.meaning ?? legacy?.meaning;
-        const targetWorkspace = nodeWorkspace(canonical);
+        const targetWorkspace = targetWorkspaces.get(canonical) || targetWorkspaces.get(target) || nodeWorkspace(canonical);
         anchor.dataset.target ??= target;
-        const here = state.card ? state.card.workspace : state.workspace;
+        const here = card?.workspace || state.workspace;
         const cross = targetWorkspace && targetWorkspace !== here ? targetWorkspace : null;
         if (cross) anchor.classList.add('cross', cross);
         // A quiet Term link keeps its meaning and address and adds the Workspace to them; an
@@ -8157,7 +8625,7 @@
 
   function renderAll() {
     renderTopbar();
-    renderRail();
+    if (state.overview) renderRail();
     renderStage();
     paintReader();
   }
@@ -8270,7 +8738,7 @@
   }
 
   function showWorkspaces() {
-    const summaries = state.overview.workspaces || [];
+    const summaries = state.overview?.workspaces || [];
     listDialog('Workspaces', (close) => [
       h('div', { class: 'ws-list' }, Object.keys(WORKSPACES).map((id) => {
         const summary = summaries.find((item) => item.id === id) || { topic_trees: 0, literature_trees: 0, cards: 0 };
@@ -8312,29 +8780,37 @@
   // nothing. Cancel sends nothing. The pure rules are `ZtLock` (`lock.js`).
 
   /** Read every Lock and the integrity result, then repaint the cabinet's lock button and the fault pill. */
-  async function loadLocks() {
-    try {
-      state.locks = await api('locks');
-    } catch (error) {
-      state.locks = null;
-      state.locksPrint = null;
-      throw error;
-    } finally {
+  const emptyLockIntegrity = { ok: true, faults: [], latched: [] };
+  function effectiveLocks() {
+    return state.locks || { locks: state.activeLocks, integrity: state.lockIntegrity || emptyLockIntegrity };
+  }
+
+  let lockFlight;
+  function loadLocks() {
+    if (state.locks) return Promise.resolve(state.locks);
+    return lockFlight ||= (async () => {
+      while (!state.locks) {
+        const print = state.locksPrint;
+        state.locks = await api('locks');
+        if (print !== state.locksPrint) state.locks = null;
+      }
       paintLocks();
-    }
-    return state.locks;
+      if (state.overview) renderRail();
+      return state.locks;
+    })().finally(() => { lockFlight = null; });
   }
 
   /** The cabinet's Locks button counts the active Locks; one page-level pill names integrity faults. */
   function paintLocks() {
-    const read = ZtLock.panel(state.locks);
+    const locks = effectiveLocks();
+    const read = ZtLock.panel(locks);
     const open = $('#locks-open');
     open.textContent = read.active.length ? `Locks · ${read.active.length}` : 'Locks';
     const pill = $('#lock-pill');
-    const line = ZtLock.faultLine(state.locks);
+    const line = ZtLock.faultLine(locks);
     pill.hidden = !line;
     pill.textContent = line || '';
-    bands.take(state.locks);
+    bands.take(locks);
   }
 
   /** The seal stamp: the first 12 characters of the digest, struck through when a fault was found. */
@@ -8550,7 +9026,7 @@
   function existingLockView(plan, extra) {
     const card = state.byAddress.get(plan.root);
     // A latched fault breaks the seal exactly as a current one does (S06, #129).
-    const broken = Boolean(ZtLock.panel(state.locks).broken[plan.lock_id]);
+    const broken = Boolean(ZtLock.panel(effectiveLocks()).broken[plan.lock_id]);
     return [
       lockCardView({
         root: plan.root, title: card ? card.title : plan.root, kind: lockKind(plan.root, card),
@@ -8564,7 +9040,7 @@
 
   /**
    * After a committed Lock action, the normal refresh (S05, #128, R222): it reads the overview,
-   * the Cards and the Locks again, so the cabinet's drawer, the desk's stack band and every open
+   * its active seals and the selected Card again, so the cabinet's drawer, the desk's stack band and every open
    * copy of the tree's Cards show the new state. An open writing desk keeps its draft: a refresh
    * repaints the page under the dialogs and never closes one. A committed answer whose `zt.log`
    * mirror failed adds one separate warning line (`ZtLock.logWarning`, S04 #127, R105): the action
@@ -8703,6 +9179,7 @@
     };
     async function paint() {
       try {
+        if (!lockFlight) state.locks = null;
         await loadLocks();
       } catch (error) {
         body.replaceChildren(h('p', { class: 'msg err', text: error.message }));
@@ -8809,8 +9286,8 @@
       if (id === 'lock') { await lockTree(tree.root); return; }
       if (id === 'panel') { await lockPanel(tree.root); return; }
       // Note and unlock act on the exact active Lock, read fresh if the page has none in hand.
-      let lock = ZtLock.activeLock(state.locks, tree.root);
-      if (!lock) lock = ZtLock.activeLock(await loadLocks(), tree.root);
+      const locks = state.locks || await loadLocks();
+      const lock = ZtLock.activeLock(locks, tree.root);
       if (!lock) throw new Error(`tree ${tree.root} is not locked any more`);
       if (id === 'note') await editLockNote(lock);
       else if (id === 'unlock') await unlockTree(lock);
@@ -8822,7 +9299,7 @@
       if (view === 'shelf') {
         return ZtLayout.SHELVES.map((shelf) => ({ id: 'shelf:' + shelf.id, label: shelf.label, note: shelf.id === current.id ? 'here now' : null, current: shelf.id === current.id }));
       }
-      const [first, ...lockRows] = ZtLock.treeActions(tree.root, tree.locked, state.locks);
+      const [first, ...lockRows] = ZtLock.treeActions(tree.root, tree.locked, effectiveLocks());
       return [first, { id: 'export', label: 'Export tree', note: 'a folder that reads by itself' },
         ...(tree.kind === 'literature' ? [{ id: 'shelf', label: 'Literature type', note: current.label }] : []), ...lockRows,
         { id: 'delete', label: 'Delete tree…', note: tree.locked ? 'unlock first' : 'review, then delete', danger: true, disabled: !!tree.locked }];
@@ -8945,19 +9422,22 @@
 
   /** The tree root's lock line in the reader: its state in words, and the one action that fits it. */
   function lockLine(card) {
-    if (!state.locks) {
-      return h('div', { class: 'lock-line' },
-        actionButton('Lock tree…', null, () => lockTree(card.address), { cls: 'lock-btn', title: 'Review this whole tree, then freeze it' }));
-    }
-    const lock = ZtLock.activeLock(state.locks, card.address);
+    const locks = effectiveLocks();
+    const lock = ZtLock.activeLock(locks, card.address);
     if (!lock) {
+      if (ZtLock.cardState(card)?.locked) {
+        return h('div', { class: 'lock-line locked' },
+          h('span', { class: 'lock-state', text: 'Locked tree' }),
+          actionButton('Lock panel', null, () => lockPanel(card.address), { cls: 'lock-btn' }));
+      }
       return h('div', { class: 'lock-line' },
         h('span', { class: 'lock-state', text: 'Unlocked tree' }),
         actionButton('Lock tree…', null, () => lockTree(card.address), { cls: 'lock-btn', title: 'Review this whole tree, then freeze it' }));
     }
-    const broken = Boolean(ZtLock.panel(state.locks).broken[lock.lock_id]);
+    const broken = Boolean(ZtLock.panel(locks).broken[lock.lock_id]);
     return h('div', { class: 'lock-line locked' },
-      h('span', { class: 'lock-state', title: 'Edit, type, move, delete, insert and new cards wait for an unlock; reading, linking, the Table and Reply stay open', text: `Locked since ${dateOf(lock.locked_at)} · writing waits for an unlock` }),
+      h('span', { class: 'lock-state', title: 'Edit, type, move, delete, insert and new cards wait for an unlock; reading, linking, the Table and Reply stay open',
+        text: (lock.locked_at ? `Locked since ${dateOf(lock.locked_at)}` : 'Locked tree') + ' · writing waits for an unlock' }),
       sealStamp(lock.seal, broken),
       actionButton('Lock panel', null, () => lockPanel(card.address), { cls: 'lock-btn' }),
       actionButton('Unlock tree…', null, () => unlockTree(lock), { cls: 'lock-btn', danger: true }));
@@ -8976,7 +9456,7 @@
     // A quiet link to one Card: the Locked root, or a source Card that holds a pinning Link.
     const quiet = (address) => h('button', { class: 'lock-open', text: address, title: `Open ${address}`, onclick: () => go(address) });
     // S05 (#128): the pinning Links' source Cards, from the Locks the page last read.
-    const holders = facts.pinnedBy.length ? ZtLock.pinHolders(state.locks, card.address, facts.pinnedBy) : [];
+    const holders = facts.pinnedBy.length ? ZtLock.pinHolders(effectiveLocks(), card.address, facts.pinnedBy) : [];
     return h('div', { class: 'lock-line card-lock' },
       member ? h('span', { class: 'lock-state', title: facts.lockedWhy },
         'Locked with tree ', quiet(facts.tree),
@@ -9056,7 +9536,7 @@
   function pickFigure() {
     return new Promise((resolve) => {
       const tree = state.card ? state.card.address.split('/')[0] : '';
-      const rootNode = state.nodes.find((node) => node.address === tree && node.kind === 'literature');
+      const rootNode = state.overview?.trees.find((node) => node.tree === tree && node.kind === 'literature');
       const query = h('input', { type: 'search', placeholder: 'Search Works by title or author', autocomplete: 'off', spellcheck: 'false', value: rootNode ? rootNode.title || '' : '' });
       const works = h('div', { class: 'figure-works' });
       const figures = h('div', { class: 'figure-grid' }, h('p', { class: 'figure-hint', text: 'Choose a Work to see its documents and figures.' }));
@@ -9558,12 +10038,12 @@
       // come from `ZtDraft.linkCompletions`; no address is ever made up.
       let options = [];
       let selected = 0;
-      const hideCompletion = () => { completion.hidden = true; options = []; };
-      const showCompletion = () => {
-        const typed = ZtDraft.linkTyped(text.value.slice(0, text.selectionStart));
-        if (typed === null) return hideCompletion();
-        options = ZtDraft.linkCompletions(state.nodes, typed, 8);
-        if (!options.length) return hideCompletion();
+      const completionResults = new Map();
+      let completionTicket = 0;
+      const typedLink = () => ZtDraft.linkTyped(text.value.slice(0, text.selectionStart));
+      const hideCompletion = () => { completionTicket++; completion.hidden = true; options = []; };
+      const paintCompletion = (typed) => {
+        if (!options.length) { completion.hidden = true; return; }
         selected = Math.min(selected, options.length - 1);
         const row = (option, index) => h('button', {
           class: (option.kind === 'term' ? 'cmp-term' : 'cmp-cite') + (index === selected ? ' on' : ''),
@@ -9583,6 +10063,41 @@
         const linkGroup = links.length ? [h('div', { class: 'group', text: terms.length ? 'Cite the card (a reasoned Link)' : 'Link to card' }), ...links.map((option) => row(option, options.indexOf(option)))] : [];
         completion.replaceChildren(...(options[0].kind === 'link' ? [...linkGroup, ...termGroup] : [...termGroup, ...linkGroup]));
         placeCompletion();
+      };
+      const complete = (typed, remote = []) => {
+        const candidates = new Map(remote.map((node) => [node.address, node]));
+        for (const node of localNodes()) candidates.set(node.address, { ...candidates.get(node.address), ...node });
+        options = ZtDraft.linkCompletions([...candidates.values()], typed, 8);
+        paintCompletion(typed);
+      };
+      const searchCompletion = debounce(async (typed, query, ticket) => {
+        const current = () => ticket === completionTicket && document.activeElement === text && typedLink() === typed;
+        if (!current()) return;
+        try {
+          const { results } = await plainSearch(query);
+          if (!current()) return;
+          // Older search results carry the Card type but omit the computed Term role.
+          const terms = results.filter((node) => node.type === 'term' && !node.term_role
+            && !lookupNode(node.address)?.term_role).slice(0, 8);
+          const details = new Map(await Promise.all(terms.map(async (node) => {
+            const card = await cardAt(node.address).catch(() => null);
+            return [node.address, card ? cardSummary(card) : node];
+          })));
+          const found = results.map((node) => details.has(node.address) ? { ...node, ...details.get(node.address) } : node);
+          if (!current()) return;
+          lruSet(completionResults, `${state.revision}:${query}`, found, 24);
+          complete(typed, found);
+        } catch { /* local candidates are still available */ }
+      }, 120);
+      const showCompletion = () => {
+        const typed = typedLink();
+        if (typed === null) return hideCompletion();
+        const at = typed.indexOf('@');
+        const query = (at < 0 ? typed : typed.slice(at + 1).trim() || typed.slice(0, at)).trim();
+        const ticket = ++completionTicket;
+        const found = lruGet(completionResults, `${state.revision}:${query}`);
+        complete(typed, found);
+        if (query && !found && ZtFeatures.allows(state.features, 'search')) searchCompletion(typed, query, ticket);
       };
       /**
        * Lay the menu beside the caret's line, never over it (S29, #171): below the line when it
@@ -9631,7 +10146,9 @@
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
             selected = (selected + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
-            showCompletion();
+            const typed = typedLink();
+            if (typed === null) hideCompletion();
+            else paintCompletion(typed);
             return;
           }
           if (event.key === 'Enter' || event.key === 'Tab') {
@@ -9754,14 +10271,16 @@
   function replyRecentTopic() {
     const wanted = store.get('zt-reply-topic');
     if (!wanted) return null;
-    return (state.nodes || []).find((node) => node.address === wanted && node.kind === 'topic' && node.workspace === 'human') || null;
+    const tree = state.overview?.trees.find((node) => node.root === wanted && node.kind === 'topic' && node.workspace === 'human');
+    return tree ? rootSummary(tree) : null;
   }
 
   /** The human Topics a reply may be filed in, the last used one first. */
   function replyDestinations() {
     const recent = replyRecentTopic();
-    const topics = (state.nodes || [])
+    const topics = (state.overview?.trees || [])
       .filter((node) => node.kind === 'topic' && node.workspace === 'human')
+      .map(rootSummary)
       .sort((a, b) => String(a.address).localeCompare(String(b.address), undefined, { numeric: true }));
     const list = [];
     if (recent) list.push(recent);
@@ -10238,6 +10757,16 @@
     let items = [];
     let selected = 0;
 
+    const goMatches = new Map();
+    const goQuery = () => input.value.trimStart().match(/^go\s+(\S*)$/)?.[1];
+    const searchGo = debounce(async (query) => {
+      if (goQuery() !== query || document.activeElement !== input) return;
+      try {
+        const { results } = await plainSearch(query);
+        lruSet(goMatches, `${state.revision}:${query}`, results, 16);
+        if (goQuery() === query && document.activeElement === input) render();
+      } catch { /* the command can still resolve an exact address */ }
+    }, 120);
     const suggestions = () => {
       const value = input.value;
       const trimmed = value.trimStart();
@@ -10245,12 +10774,23 @@
       const goMatch = trimmed.match(/^go\s+(\S*)$/);
       const mvMatch = trimmed.match(/^mv\s+(\S*)$/);
       if (goMatch) {
-        const query = goMatch[1].toLowerCase();
-        for (const node of state.nodes) {
+        const typed = goMatch[1];
+        const query = typed.toLowerCase();
+        const remote = lruGet(goMatches, `${state.revision}:${typed}`);
+        if (typed && !remote && ZtFeatures.allows(state.features, 'search')) searchGo(typed);
+        const seen = new Set();
+        const add = (node) => {
+          seen.add(node.address);
+          list.push({ syntax: node.address, desc: node.title || '(untitled)', run: `go ${node.address}`, group: 'Cards' });
+        };
+        for (const node of localNodes()) {
           if (list.length >= 9) break;
-          if (node.address.toLowerCase().startsWith(query) || (query && (node.title || '').toLowerCase().includes(query))) {
-            list.push({ syntax: node.address, desc: node.title || '(untitled)', run: `go ${node.address}`, group: 'Cards' });
-          }
+          if (!seen.has(node.address) && (node.address.toLowerCase().startsWith(query)
+            || (query && (node.title || '').toLowerCase().includes(query)))) add(node);
+        }
+        for (const node of remote || []) {
+          if (list.length >= 9) break;
+          if (!seen.has(node.address)) add(node);
         }
       } else if (!mvMatch) {
         const word = trimmed.split(/\s/)[0] || '';
@@ -10264,7 +10804,7 @@
             const write = ZtLock.COMMAND_WRITES[name];
             const subject = actionSubject();
             const stationWrite = subject.connection && stationCommands.has(name);
-            const gate = write && subject.card && !stationWrite ? ZtLock.writeGate(subject.card, write, state.locks) : null;
+            const gate = write && subject.card && !stationWrite ? ZtLock.writeGate(subject.card, write, effectiveLocks()) : null;
             const gated = gate && !gate.allowed ? gate : null;
             list.push({
               syntax, desc: gated ? `unavailable — ${gated.short}` : desc, gated: gated ? gated.why : null, gate: gated, group: 'Commands',
@@ -10588,16 +11128,17 @@
       button.addEventListener('click', () => (button.dataset.action === 'new-topic' ? newCard('topic', '')
         : button.dataset.action === 'new-connection' ? newConnectionTree() : newLiterature()).catch(fail));
     }
-    $('#connection-filter').addEventListener('input', () => renderConnectionDrawers());
+    $('#connection-filter').addEventListener('input', syncConnectionDrawers);
     window.addEventListener('hashchange', route);
     window.addEventListener('resize', debounce(() => renderStage(), 120));
     window.addEventListener('focus', () => watchForChanges());
     setInterval(watchForChanges, 4000);
     setInterval(heartbeat, 2000);
     try {
-      const overview = await api('overview');
-      applyFeatures(overview);
-      if (await refresh(overview) && !state.navigation) route();
+      const overviewRead = api('overview');
+      if (/^#\/(card|place|conn)\//.test(location.hash)) route();
+      await refresh(await overviewRead);
+      if (!state.navigation || (!state.navigation.pending && state.routeHash !== location.hash)) route();
     } catch (error) {
       fail(error);
     }

@@ -563,6 +563,19 @@ impl LinkLifecycle {
             .collect())
     }
 
+    /// Count Broken occurrences without building the report or extracting source lines.
+    pub(crate) fn broken_link_count(&self) -> Result<usize> {
+        let mut count = 0;
+        for card in &self.cards {
+            count += LinkBody::parse(&card.body)?
+                .occurrences()
+                .iter()
+                .filter(|occurrence| self.broken_reason(occurrence).is_some())
+                .count();
+        }
+        Ok(count)
+    }
+
     /// Every Broken occurrence (S11, #153): a missing target for either form, plus a Term use whose
     /// existing target row is not a Term head. The term label is carried so `lsbk`, the MCP report
     /// and the GUI can name the authored word rather than only the address.
@@ -984,6 +997,21 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn broken_link_count_matches_the_report() -> Result<()> {
+        let lifecycle = LinkLifecycle::from_cards(vec![
+            CardSnapshot::card(
+                "0/0",
+                "Source",
+                "[[Missing]] [[Missing]] [[0/1]] [[label@0/1]] [[label@0/2]]",
+            ),
+            CardSnapshot::card("0/1", "Target", "target"),
+        ]);
+        assert_eq!(lifecycle.broken_link_count()?, lifecycle.broken_links()?.len());
+        assert_eq!(lifecycle.broken_link_count()?, 4);
+        Ok(())
     }
 
     #[test]

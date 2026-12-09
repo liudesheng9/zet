@@ -1155,18 +1155,25 @@ fn lock_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lock> {
 const LOCK_COLUMNS: &str =
     "lock_id, root_row, root_address, tree, workspace, note, locked_at, range_fingerprint, member_count, unlocked_at";
 
-/// Every Lock, active first by id. `None` means the Tree Lock schema is not installed, so nothing
-/// is protected and every writer must refuse until the service installs it.
-fn load_state(conn: &Connection) -> Result<Option<State>> {
+/// Every Lock row, ordered by id, or `None` if the Lock schema is unavailable.
+fn lock_rows(conn: &Connection) -> Result<Option<rusqlite::Statement<'_>>> {
     // An archive with no lock schema, or one whose declared generation this binary cannot read, has
     // no promise this binary may write; the generation check refuses the latter at startup.
     if stored_generation(conn).ok().flatten().is_none() {
         return Ok(None);
     }
-    let mut locks = BTreeMap::new();
-    let mut stmt = conn.prepare(&format!(
+    Ok(Some(conn.prepare(&format!(
         "SELECT {LOCK_COLUMNS} FROM locks ORDER BY lock_id"
-    ))?;
+    ))?))
+}
+
+/// `None` means the Tree Lock schema is not installed, so nothing is protected and every writer
+/// must refuse until the service installs it.
+fn load_state(conn: &Connection) -> Result<Option<State>> {
+    let Some(mut stmt) = lock_rows(conn)? else {
+        return Ok(None);
+    };
+    let mut locks = BTreeMap::new();
     for lock in stmt.query_map([], lock_from_row)? {
         let lock = lock?;
         locks.insert(lock.lock_id, lock);
@@ -3638,6 +3645,84 @@ pub(crate) fn check_before_migration(conn: &Connection) -> Result<usize> {
 // ---------------------------------------------------------------------------------------------
 // History and export
 // ---------------------------------------------------------------------------------------------
+
+pub(crate) struct ActiveLockSummary {
+    pub(crate) active_locks: Vec<Value>,
+    pub(crate) integrity: Value,
+    pub(crate) fingerprint: String,
+}
+
+/// The Lock badges and their change fingerprint, without loading the panel's retained history.
+pub(crate) fn active_summary(conn: &Connection) -> Result<ActiveLockSummary> {
+    if conn.is_autocommit() {
+        let read = conn.unchecked_transaction()?;
+        let summary = active_summary(&read)?;
+        read.finish()?;
+        return Ok(summary);
+    }
+
+    let integrity = check(conn)?;
+    let mut hasher = Sha256::new();
+    hasher.update(SCHEMA_VERSION.as_bytes());
+    let mut active_locks = Vec::new();
+    if let Some(mut stmt) = lock_rows(conn)? {
+        for lock in stmt.query_map([], lock_from_row)? {
+            let lock = lock?;
+            hasher.update(serde_json::to_string(&(
+                lock.lock_id, lock.root_row, &lock.root, &lock.tree, lock.workspace.id(),
+                &lock.note, &lock.locked_at, &lock.unlocked_at, &lock.seal, lock.member_count,
+            ))?);
+            if lock.unlocked_at.is_none() {
+                let seal_intact = integrity.faults_of(lock.lock_id).is_empty()
+                    && integrity.latched_of(lock.lock_id).is_empty();
+                active_locks.push(json!({
+                    "lock_id": lock.lock_id,
+                    "root": lock.root,
+                    "tree": lock.tree,
+                    "workspace": lock.workspace.id(),
+                    "seal": lock.seal,
+                    "locked_at": lock.locked_at,
+                    "note": lock.note,
+                    "seal_intact": seal_intact,
+                }));
+            }
+        }
+        let (last, count): (Option<i64>, i64) = conn.query_row(
+            "SELECT MAX(event_id), COUNT(*) FROM lock_events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        hasher.update(json!([last, count]).to_string().as_bytes());
+    }
+    hasher.update(integrity.value().to_string().as_bytes());
+    let fingerprint = hasher
+        .finalize()
+        .iter()
+        .take(12)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let latched_only = integrity
+        .latched
+        .iter()
+        .filter(|latch| {
+            !integrity.faults.iter().any(|fault| {
+                fault.id() == latch.id
+                    || (fault.lock_id.is_none()
+                        && latch.kind == fault.kind
+                        && latch.card.as_deref() == Some(fault.subject.as_str()))
+            })
+        })
+        .count();
+    Ok(ActiveLockSummary {
+        active_locks,
+        integrity: json!({
+            "ok": integrity.ok(),
+            "fault_count": integrity.faults.len(),
+            "latched_count": latched_only,
+        }),
+        fingerprint,
+    })
+}
 
 /// The versioned dump and panel representation: every Lock (active or ended), its retained
 /// snapshots, its ordered events and the current integrity result. Each active Lock also carries its
@@ -6979,6 +7064,7 @@ mod tests {
     fn a_trusted_authored_reseal_keeps_the_promise_and_records_its_evidence() {
         let (temp, mut conn) = archive();
         let (_root, lock) = locked_topic(&mut conn);
+        let summary_before = active_summary(&conn).expect("active summary before reseal");
         let members_before = stored_members(&conn, lock.lock_id).expect("members");
         let pins_before = stored_pins(&conn, lock.lock_id).expect("pins");
         let rows_before: Vec<(i64, String)> = {
@@ -7014,6 +7100,10 @@ mod tests {
             .expect("read back")
             .expect("the Lock");
         assert_ne!(after.seal, lock.seal, "the range seal names the new representation");
+        let summary_after = active_summary(&conn).expect("active summary after reseal");
+        assert_ne!(summary_after.fingerprint, summary_before.fingerprint);
+        assert_eq!(summary_after.active_locks[0]["seal"], after.seal);
+        assert_eq!(summary_after.active_locks[0]["seal_intact"], true);
         let members_after = stored_members(&conn, lock.lock_id).expect("members");
         assert_eq!(
             members_after

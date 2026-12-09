@@ -7,15 +7,25 @@ use super::*;
 /// Run `expression` under Node with `src/gui/layout.js` bound to `L`, and answer the JSON it
 /// prints; `None` when Node is not installed (the test then says so and passes).
 pub(super) fn layout_js(expression: &str) -> Option<Value> {
+    run_page_js("layout.js", LAYOUT_JS, "L", TREE_HELPERS, expression)
+}
+
+fn run_page_js(
+    module: &str,
+    source: &str,
+    binding: &str,
+    setup: &str,
+    expression: &str,
+) -> Option<Value> {
     let dir = tempfile::tempdir().expect("temp dir");
-    let file = dir.path().join("layout.js");
-    fs::write(&file, LAYOUT_JS).expect("layout module");
+    let file = dir.path().join(module);
+    fs::write(&file, source).expect("page module");
     let driver = dir.path().join("driver.mjs");
     let script = format!(
         "import {{ createRequire }} from 'node:module';\n\
          const require = createRequire(import.meta.url);\n\
-         const L = require(process.argv[2]);\n\
-         {TREE_HELPERS}\n\
+         const {binding} = require(process.argv[2]);\n\
+         {setup}\n\
          process.stdout.write(JSON.stringify(({expression})));\n"
     );
     fs::write(&driver, script).expect("driver");
@@ -228,6 +238,214 @@ fn a_linked_slip_splits_its_bundle() {
     assert_eq!(out["role"], "linked");
 }
 
+#[test]
+fn a_large_lens_reads_its_window_and_linked_slips_only() {
+    let Some(out) = layout_js(r#"(() => {
+        const tree = sideList(6764);
+        const parent = 'B/1';
+        const target = 'B/1|' + label(4000);
+        const focus = 'B/1|' + label(6200);
+        const options = { links: [target], expandAll: true };
+        const { prefixSize, kidIndex, ...unindexed } = tree;
+        const wide = tree.kids.get(parent);
+        let reads = 0;
+        tree.kids = new Map(tree.kids).set(parent, new Proxy(wide, {
+          get(list, key, receiver) {
+            if (typeof key === 'string' && /^\d+$/.test(key)) reads += 1;
+            if (reads > 100) throw new Error('the lens scanned hidden siblings');
+            return Reflect.get(list, key, receiver);
+          },
+        }));
+        const rekeyed = {
+          ...tree,
+          prefixSize: new Map(tree.prefixSize),
+          kidIndex: new Map(tree.kidIndex),
+          structureRanges: new Map(tree.structureRanges),
+          card: new Proxy(tree.card, {
+            get(target, prop) {
+              if (prop === Symbol.iterator || prop === 'entries' || prop === 'values' || prop === 'keys') {
+                throw new Error('rekeyed lens iterated all tree.card entries');
+              }
+              const value = Reflect.get(target, prop, target);
+              return typeof value === 'function' ? value.bind(target) : value;
+            },
+          }),
+        };
+        Object.defineProperty(tree, 'order', { get() { throw new Error('the lens read the tree order'); } });
+        Object.defineProperty(rekeyed, 'order', { get() { throw new Error('the rekeyed lens read the tree order'); } });
+        const view = L.focusLens(rekeyed, focus, options);
+        const fallback = L.focusLens(unindexed, focus, options);
+        const result = (v) => ({ ...v, index: [...v.index] });
+        return {
+          indexed: [prefixSize.get(parent).length, prefixSize.get(parent).at(-1), kidIndex.get(target)],
+          same: JSON.stringify(result(view)) === JSON.stringify(result(fallback)),
+          focus: view.index.get(focus), linked: view.index.get(target), bounds: view.bounds,
+          bundles: view.nodes.filter((n) => n.kind === 'bundle').map((n) => [n.fromIndex, n.throughIndex, n.cards, n.anchor]),
+          hot: view.edges.filter((e) => e.hot).map((e) => [e.from, e.to]),
+        };
+    })()"#) else {
+        eprintln!("node is not installed; the layout module was not run");
+        return;
+    };
+    assert_eq!(out["indexed"], json!([6765, 6764, 3999]));
+    assert_eq!(out["same"], true);
+    assert_eq!(out["focus"]["x"], 292);
+    assert_eq!(out["focus"]["y"], 588);
+    assert_eq!(out["linked"]["role"], "linked");
+    assert_eq!(out["bounds"], json!({ "w": 596, "h": 1154 }));
+    assert_eq!(out["bundles"], json!([[1, 3998, 3998, 3990], [4000, 6190, 2191, 6182], [6208, 6762, 555, 6216]]));
+    assert_eq!(out["hot"], json!([["B", "B/1"], ["B/1", format!("B/1|{}", label(6200))]]));
+}
+
+#[test]
+fn expansion_reaches_visible_branches_and_folds_the_rest_of_a_linked_branch() {
+    let Some(out) = layout_js(r#"(() => {
+        const cards = [...sideList(100).card.values()];
+        const visible = 'B/1|b';
+        const hidden = 'B/1|' + label(60);
+        cards.push(card(visible + '|a', visible, 'side'), card(visible + '|a|a', visible + '|a', 'side'));
+        cards.push(card(hidden + '|a', hidden, 'side'), card(hidden + '|b', hidden, 'side'));
+        const tree = L.outline(cards, 'B');
+        const view = L.focusLens(tree, 'B', { expandAll: true, links: [hidden + '|a'] });
+        return {
+          expanded: view.index.has(visible + '|a|a'),
+          linkedFolded: view.index.get(hidden).folded,
+          linked: view.index.get(hidden + '|a').role,
+          hidden: view.index.has(hidden + '|b'),
+          bundles: view.nodes.filter((n) => n.kind === 'bundle').map((n) => [n.count, n.cards]),
+        };
+    })()"#) else {
+        eprintln!("node is not installed; the layout module was not run");
+        return;
+    };
+    assert_eq!(out, json!({
+        "expanded": true, "linkedFolded": 1, "linked": "linked", "hidden": false,
+        "bundles": [[42, 42], [39, 39]],
+    }));
+}
+
+#[test]
+fn a_large_term_list_keeps_first_occurrences_and_mixed_links() {
+    let Some(out) = layout_js(r#"(() => {
+        const outbound = Array.from({ length: 2000 }, (_, i) => 'T/' + (i + 1));
+        const mixed = outbound.at(-1);
+        const links = [...outbound, ...outbound];
+        links.indexOf = () => { throw new Error('edgeSplit scanned links for a duplicate'); };
+        const source = {
+          links, term_use_targets: outbound, ordinary_and_term: [mixed], kinds: { [outbound[0]]: 'refers' },
+        };
+        const inbound = ['ordinary', 'term', 'mixed', 'empty'];
+        const summaries = new Map([
+          ['focus', source], ['ordinary', { links: ['focus'] }],
+          ['term', { links: ['focus'], term_use_targets: ['focus'] }],
+          ['mixed', { links: ['focus'], term_use_targets: ['focus'], ordinary_and_term: ['focus'] }],
+          ['empty', { term_use_targets: ['focus'] }],
+        ]);
+        const split = L.edgeSplit(source, true);
+        const get = (at) => summaries.get(at);
+        const edges = L.focusEdges(get, 'focus', outbound, inbound, true);
+        const off = L.focusEdges(get, 'focus', outbound, inbound);
+        return {
+          ordinary: split.links, termsInOrder: split.terms.every((at, i) => at === outbound[i]),
+          terms: split.terms.length, out: edges.out, in: edges.in, termIn: edges.termIn,
+          termOut: edges.termOut.length, sameLens: JSON.stringify(edges.lens) === JSON.stringify(off.lens),
+          termsOff: off.termOut.length + off.termIn.length,
+        };
+    })()"#) else {
+        eprintln!("node is not installed; the layout module was not run");
+        return;
+    };
+    assert_eq!(out["ordinary"], json!(["T/1", "T/2000", "T/1", "T/2000"]));
+    assert_eq!(out["termsInOrder"], true);
+    assert_eq!(out["terms"], 2000);
+    assert_eq!(out["out"], json!(["T/1", "T/2000"]));
+    assert_eq!(out["in"], json!(["ordinary", "mixed"]));
+    assert_eq!(out["termIn"], json!(["term", "mixed", "empty"]));
+    assert_eq!(out["termOut"], 2000);
+    assert_eq!(out["sameLens"], true);
+    assert_eq!(out["termsOff"], 0);
+}
+
+#[test]
+fn the_portable_map_reads_resolution_sky_and_places() {
+    let Some(out) = run_page_js("portable-rules.js", PORTABLE_RULES_JS, "rules", "", r#"(() => {
+        const data = {
+          format: 'zt-portable-export', version: 4, exported: { archive_revision: 17 },
+          tree: { id: 'Book', root: 'Book', kind: 'literature', workspace: 'agent', title: 'Book' },
+          cards: [
+            { address: 'Book', kind: 'literature', edge: 'root', title: 'Book', links: ['Book/1', 'Book/1|a', 'Far/1'],
+              term_use_targets: ['Book/1', 'Book/1|a'], ordinary_and_term: ['Book/1'] },
+            { address: 'Book/1', parent: 'Book', kind: 'regular', edge: 'direct', title: 'One', workspace: 'human' },
+            { address: 'Book/1|a', parent: 'Book/1', kind: 'regular', edge: 'side' },
+          ],
+          coordinates: [
+            { coord_id: 'home', coord: 'Book/1', address: 'Book/1', state: 'in-package', edge: 'direct', is_filing: true },
+            { coord_id: 'copy', coord: 'Book/2', address: 'Book/1', state: 'in-package', edge: 'direct', is_filing: false },
+            { coord_id: 'retired', coord: 'Book/3', address: 'Book/1', state: 'missing', edge: 'direct', is_filing: false },
+          ],
+        };
+        const ix = rules.open(data);
+        const old = rules.open({ ...data, version: 2, exported: undefined, coordinates: undefined });
+        const v3 = rules.open({
+          ...data, version: 3, exported: undefined, coordinates: undefined,
+          connection_tree: { handle: 'Book', stations: [
+            { station: 'home', coord: 'Book/1', address: 'Book/1', state: 'in-package', edge: 'direct', is_filing: true },
+            { station: 'copy', coord: 'Book/2', address: 'Book/1', state: 'in-package', edge: 'direct', is_filing: false },
+          ] },
+        });
+        const ask = (path, opened = ix) => {
+          const answer = rules.respond(opened, 'GET', '/api/' + path);
+          if (answer.status !== 200) throw new Error(JSON.stringify(answer));
+          return answer.body;
+        };
+        const { summary, ...exists } = ask('resolve?at=Book/1&summary=1');
+        return {
+          exists, summary, byCoord: ask('resolve?at=Book/2'), byPlace: ask('resolve?at=place:copy'),
+          missingAtStatus: rules.respond(ix, 'GET', '/api/resolve').status,
+          tooManyStatus: rules.respond(ix, 'GET', '/api/resolve?ats=' + Array.from({ length: 401 }, () => 'Book/1').join(',')).status,
+          missing: ask('resolve?at=Book%2F1%7Cz%7C1'), gone: ask('resolve?at=Far/1'),
+          directAncestor: ask('resolve?at=Book/42').ancestor,
+          batch: ask('resolve?ats=Book/1,Far/1').resolved, sky: ask('sky'),
+          sameTrees: JSON.stringify(ask('sky').trees) === JSON.stringify(ask('overview').trees),
+          legacySkyRevision: ask('sky', old).archive_revision,
+          places: ask('card?at=Book/1&places=1').places.map((p) => [p.coord_id, p.coord, p.is_filing, p.can_edit_coordinate, p.status]),
+          v3Places: ask('card?at=Book/1&places=1', v3).places.map((p) => [p.coord_id, p.coord, p.is_filing]),
+          defaultPlaces: Object.hasOwn(ask('card?at=Book/1'), 'places'),
+          legacyPlaces: ask('card?at=Book/1&places=1', old).places,
+        };
+    })()"#) else {
+        eprintln!("node is not installed; the portable rules were not run");
+        return;
+    };
+    assert_eq!(out["exists"], json!({"exists": true, "address": "Book/1", "workspace": "human", "title": "One", "kind": "regular", "tree": "Book"}));
+    assert_eq!(out["byCoord"], json!({"exists": true, "address": "Book/1", "workspace": "human", "title": "One", "kind": "regular", "tree": "Book", "coord_id": "copy"}));
+    assert_eq!(out["byPlace"], out["byCoord"]);
+    assert_eq!(out["missingAtStatus"], 400);
+    assert_eq!(out["tooManyStatus"], 400);
+    assert_eq!(out["v3Places"], json!([["home", "Book/1", true], ["copy", "Book/2", false]]));
+    assert_eq!(out["summary"]["inbound"], 1);
+    assert_eq!(out["batch"]["Book/1"], out["summary"]);
+    assert_eq!(out["batch"]["Far/1"], Value::Null);
+    assert_eq!(out["missing"], json!({"exists": false, "address": "Book/1|z|1", "ancestor": "Book/1"}));
+    assert_eq!(out["gone"], json!({"exists": false, "address": "Far/1", "ancestor": null}));
+    assert_eq!(out["directAncestor"], "Book/1");
+    assert_eq!(out["sky"]["archive_revision"], 17);
+    assert_eq!(out["sameTrees"], true);
+    assert_eq!(out["sky"]["nodes"], json!([
+        [0, "Book", null, "root", 0, "Book", [1], [1, 2]],
+        [0, "Book/1", 0, "direct", 1, "One", [], []],
+        [0, "Book/1|a", 1, "side", 1, "", [], []],
+    ]));
+    assert_eq!(out["legacySkyRevision"], 0);
+    assert_eq!(out["places"], json!([
+        ["home", "Book/1", true, false, "live"],
+        ["copy", "Book/2", false, false, "live"],
+    ]));
+    assert_eq!(out["defaultPlaces"], false);
+    assert_eq!(out["legacyPlaces"], json!([{"coord_id": "Book/1", "coord": "Book/1", "tree": "Book",
+        "tree_role": "literature", "is_filing": true, "can_edit_coordinate": false, "status": "live"}]));
+}
+
 /// S3 (#241): the Map draws a Card only when it meets the camera's view plus a margin; a Card
 /// straddling the edge is drawn, an empty view draws nothing. The view is the camera's world
 /// rectangle (the plane scales from its top-left corner).
@@ -419,22 +637,41 @@ fn a_long_reader_list_shows_fifty_of_more_than_sixty() {
     );
 }
 
+#[test]
+fn lock_fault_line_warns_from_slim_overview_counts_before_history_loads() {
+    let Some(out) = run_page_js("lock.js", LOCK_JS, "K", "", r#"(() => {
+        const slim = {
+          locks: [{ lock_id: 1, root: '7/0', tree: '7', workspace: 'human', seal: 'abc', seal_intact: false }],
+          integrity: { ok: false, fault_count: 1, latched_count: 0 },
+        };
+        const panel = K.panel(slim);
+        return { ok: panel.ok, faultCount: panel.faultCount, line: K.faultLine(slim) };
+    })()"#) else {
+        eprintln!("node is not installed; the lock module was not run");
+        return;
+    };
+    assert_eq!(out, json!({"ok": false, "faultCount": 1, "line": "1 lock fault"}));
+}
+
 /// S4 (#242): the reader cuts a long table before it reaches the page and wires the rest only when
 /// it is laid out; chip rows fold at the same bound; the reorder keys ask for every Side successor.
 #[test]
 fn the_reader_lays_out_long_lists_only_on_request() {
     let reader = &APP_JS[APP_JS.find("  function renderReader() {").unwrap()..];
     let reader = &reader[..reader.find("\n  }\n").unwrap()];
-    assert!(reader.contains("if (card.body.trim()) md.append(bodyNodes(card.html));"), "{reader}");
+    let rendered = &APP_JS[APP_JS.find("  function renderedBody(card) {").unwrap()..];
+    let rendered = &rendered[..rendered.find("\n  }\n").unwrap()];
+    assert!(reader.contains("const md = renderedBody(card);"), "{reader}");
+    assert!(rendered.contains("if (card.body.trim()) md.append(bodyNodes(card.html, card));"), "{rendered}");
     assert!(!reader.contains("md.innerHTML = card.html"));
     assert!(reader.contains("chipRow(card.outbound, (link) => (link.form ?? link.kind) === 'term' ? termUseChip(link) : chip(link))"));
-    let body = &APP_JS[APP_JS.find("  function bodyNodes(html) {").unwrap()..];
+    let body = &APP_JS[APP_JS.find("  function bodyNodes(html").unwrap()..];
     let body = &body[..body.find("\n  }\n").unwrap()];
     for part in [
         "const template = document.createElement('template');",
-        "const fold = ZtLayout.foldRows(body.rows.length);",
-        "for (const row of rest) row.remove();",
-        "for (const row of rest) wireMarkdown(row);",
+        "const fold = tail?.fold ?? ZtLayout.foldRows(body.rows.length);",
+        "for (const row of rest || []) row.remove();",
+        "wireMarkdown(row, card);",
         "text: `Show all ${all} rows`",
     ] {
         assert!(body.contains(part), "{part}: {body}");
@@ -550,17 +787,15 @@ fn refresh_splices_changed_trees_into_the_page() {
     let refresh = &APP_JS[APP_JS.find("  function refresh(").unwrap()..];
     let refresh = &refresh[..refresh.find("\n  }\n").unwrap()];
     for part in [
-        "const change = ZtLayout.changedTrees(state.prints, prints);",
-        "change.graph ? api('graph') : null",
-        "if (graph) setNodes(graph.nodes, overview.trees);",
-        "api('tree?id=' + enc(id))",
-        "spliceTrees(change.drop, fetched, overview.trees);",
+        "prunePreparedTrees(overview, prints);",
+        "takeOverview(overview, prints);",
         "state.prints = prints;",
     ] {
-        assert!(refresh.contains(part), "{part}: {refresh}");
+        assert!(APP_JS.contains(part), "{part}");
     }
-    assert!(!refresh.contains("state.tree = null;\n"), "the open tree is kept unless it changed: {refresh}");
-    assert!(!refresh.contains("api('graph')]"), "the graph is not fetched on every refresh");
+    assert!(refresh.contains("prunePreparedTrees(overview, prints);"), "{refresh}");
+    assert!(!refresh.contains("api('graph')"), "the graph is never fetched in refresh");
+    assert!(!APP_JS.contains("api('graph')"), "the graph is never fetched on boot or refresh");
 }
 
 /// S6 (#244): while one request is held inside the server (a POST whose body has not all arrived),

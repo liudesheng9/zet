@@ -4075,12 +4075,61 @@ struct PlaneOccurrence {
     is_filing: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn tree_coordinates(conn: &Connection, tree: &str) -> Result<(Value, Value)> {
     if !coord::installed(conn) {
         return Ok((json!({}), json!({})));
     }
     let tree = coord::resolve_any_tree(conn, tree)?;
-    projections(conn, &shape_of(conn, &tree)?)
+    tree_coordinates_with_shape(conn, &shape_of(conn, &tree)?)
+}
+
+pub(crate) fn tree_coordinates_with_shape(conn: &Connection, plane: &TreeShape) -> Result<(Value, Value)> {
+    projections(conn, plane)
+}
+
+/// The reader's place stamps. Each path walks just its own Coordinate ancestors.
+pub(crate) fn card_places_lightweight(
+    conn: &Connection,
+    access: Access,
+    card_id: &str,
+) -> Result<Vec<Value>> {
+    if !coord::installed(conn) {
+        return Ok(Vec::new());
+    }
+    let identity = coord::identity(conn, card_id)?
+        .filter(|identity| identity.live)
+        .context("no live Card for these places")?;
+    let rows = coord::coordinates_of_card(conn, card_id)?;
+    let mut repeats = BTreeMap::new();
+    for row in &rows {
+        *repeats.entry(row.tree_id.as_str()).or_insert(0usize) += 1;
+    }
+    let mut hosts = BTreeMap::new();
+    let mut places = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let (host, editable) = match hosts.entry(row.tree_id.as_str()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let host = host_of(conn, row)?;
+                let editable = can_edit_host(conn, access, &host)?;
+                entry.insert((host, editable))
+            }
+        };
+        let path = coord::coordinate_path(conn, row)?;
+        let is_filing = identity.filing_coord_id.as_deref() == Some(row.coord_id.as_str());
+        let total_places = rows.len();
+        places.push(json!({
+            "coord_id": row.coord_id, "placement_id": row.coord_id, "coord": path,
+            "tree": host.0.handle(), "host": host.label(), "tree_id": host.key(), "tree_role": host.0.role.id(),
+            "host_workspace": host.workspace().id(), "is_filing": is_filing,
+            "can_edit_coordinate": *editable, "can_edit_placement": *editable,
+            "status": "live", "gloss": row.gloss, "places": total_places,
+            "repeat_count": repeats[row.tree_id.as_str()], "card_id": card_id,
+        }));
+    }
+    places.sort_by(|a, b| a["coord"].as_str().cmp(&b["coord"].as_str()));
+    Ok(places)
 }
 
 fn projections(conn: &Connection, plane: &TreeShape) -> Result<(Value, Value)> {

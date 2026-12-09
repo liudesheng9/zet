@@ -66,6 +66,8 @@
   }
 
   const workspaceOf = (ix, card) => card.workspace ?? ix.data.tree.workspace;
+  const isOrdinary = (card, target, terms, mixed) =>
+    !terms.has(target) || mixed.has(target) || Object.hasOwn(card.kinds || {}, target);
 
   /** Everything the routes read, made once when an export opens. */
   function open(data) {
@@ -87,9 +89,7 @@
       for (const target of new Set(card.links || [])) {
         if (target === card.address || !byAddress.has(target)) continue;
         if (terms.has(target)) add(uses, target, card.address);
-        if (!terms.has(target) || mixed.has(target) || Object.hasOwn(card.kinds || {}, target)) {
-          add(refers, target, card.address);
-        }
+        if (isOrdinary(card, target, terms, mixed)) add(refers, target, card.address);
       }
     }
     const inboundCount = (address) => new Set([...(refers.get(address) || []), ...(uses.get(address) || [])]).size;
@@ -98,11 +98,12 @@
       // A Card can keep its own Workspace when it appears in another tree.
       return { ...summary, tree: data.tree.id, workspace: card.workspace ?? data.tree.workspace, inbound: inboundCount(card.address), lock: null, pinned_by: [] };
     });
+    const summaryByAddress = new Map(summaries.map((summary) => [summary.address, summary]));
     const search = data.cards.map((card) => {
       const text = visibleText(card.text);
       return { card, text, foldedTitle: (card.title || '').toLowerCase(), foldedText: text.toLowerCase() };
     });
-    return { data, byAddress, outside, direct, sides, refers, uses, summaries, search, spreads: { current: null, spreads: [] } };
+    return { data, byAddress, outside, direct, sides, refers, uses, summaries, summaryByAddress, search, spreads: { current: null, spreads: [] } };
   }
 
   function reference(ix, address) {
@@ -203,6 +204,14 @@
       writable: true,
     };
     if (query.get('text')) answer.text = card.text;
+    if (query.get('places') === '1') {
+      const coordTree = connectionTree(ix);
+      answer.places = coordTree
+        ? coordTree.coordinates.filter((place) => place.status === 'live'
+          && (place.home_address === address || (card.card_id != null && place.card_id === card.card_id)))
+        : [{ coord_id: address, coord: address, tree: ix.data.tree.id, tree_role: ix.data.tree.kind,
+            is_filing: true, can_edit_coordinate: false, status: 'live' }];
+    }
     return { status: 200, body: answer };
   }
 
@@ -222,6 +231,96 @@
       locked: false,
       fingerprint: 'portable',
     };
+  }
+
+  function sky(ix) {
+    const index = new Map(ix.summaries.map((card, i) => [card.address, i]));
+    const nodes = ix.summaries.map((card) => {
+      const terms = new Set(card.term_use_targets || []);
+      const mixed = new Set(card.ordinary_and_term || []);
+      const linkIndices = [];
+      const termIndices = [];
+      for (const target of new Set(card.links || [])) {
+        const i = index.get(target);
+        if (i === undefined) continue;
+        if (terms.has(target)) termIndices.push(i);
+        if (isOrdinary(card, target, terms, mixed)) linkIndices.push(i);
+      }
+      return [0, card.address, index.get(card.parent) ?? null, card.edge, card.inbound, card.title || '', linkIndices, termIndices];
+    });
+    return { archive_revision: ix.data.exported?.archive_revision ?? 0, trees: [treeRow(ix)], nodes };
+  }
+
+  // Numeric slots continue their Direct run. Find the previous exported slip even if several
+  // earlier slips in the run are absent from the package.
+  function previousInRun(ix, prefix, slot) {
+    const previous = prefix + (slot - 1n);
+    if (ix.byAddress.has(previous)) return previous;
+    let best = 0n;
+    let address = null;
+    for (const candidate of ix.byAddress.keys()) {
+      if (!candidate.startsWith(prefix)) continue;
+      const suffix = candidate.slice(prefix.length);
+      if (!/^[1-9]\d*$/.test(suffix)) continue;
+      const number = BigInt(suffix);
+      if (number > best && number < slot) {
+        best = number;
+        address = candidate;
+      }
+    }
+    return address;
+  }
+
+  function nearestAncestor(ix, address) {
+    if (!address) return null;
+    const parts = /^([^/]+)\/([1-9]\d*(?:\|(?:[1-9]\d*|[a-z]+))*)$/.exec(address);
+    if (!parts) {
+      const root = /^(~[1-9]\d*)#[1-9]\d*$/.exec(address)?.[1];
+      return ix.byAddress.has(root) ? root : null;
+    }
+    const [, tree, path] = parts;
+    const segments = path.split('|');
+    while (segments.length) {
+      const last = segments.pop();
+      const prefix = tree + '/' + (segments.length ? segments.join('|') + '|' : '');
+      const slot = /^\d+$/.test(last) ? BigInt(last) : 0n;
+      if (slot > 1n) {
+        const previous = previousInRun(ix, prefix, slot);
+        if (previous) return previous;
+      }
+      const parent = segments.length ? prefix.slice(0, -1) : /^\d+$/.test(tree) ? tree + '/0' : tree;
+      if (ix.byAddress.has(parent)) return parent;
+    }
+    return null;
+  }
+
+  function resolve(ix, query) {
+    const ats = query.get('ats');
+    if (ats != null) {
+      const targets = ats.split(',').filter(Boolean);
+      if (targets.length > 400) return { status: 400, body: { error: '`ats` accepts up to 400 targets' } };
+      return { status: 200, body: { resolved: Object.fromEntries(targets.map((at) => [at, ix.summaryByAddress.get(at) ?? null])) } };
+    }
+    const at = query.get('at');
+    if (!at) return { status: 400, body: { error: 'missing `at` parameter' } };
+    let card = ix.byAddress.get(at);
+    let coordId = null;
+    if (!card && connectionTree(ix)) {
+      const place = at.startsWith('place:') ? ix.byCoordId.get(at.slice(6)) : ix.byCoordPath.get(at);
+      if (place) {
+        coordId = place.coord_id;
+        card = place.status === 'live' ? ix.byAddress.get(place.home_address) : null;
+        if (!card) return { status: 200, body: { exists: true, address: at, coord_id: coordId } };
+      }
+    }
+    if (!card) return { status: 200, body: { exists: false, address: at, ancestor: nearestAncestor(ix, at) } };
+    const answer = {
+      exists: true, address: card.address, workspace: workspaceOf(ix, card),
+      title: card.title, kind: card.kind, tree: ix.data.tree.id,
+    };
+    if (coordId) answer.coord_id = coordId;
+    if (query.get('summary') === '1') answer.summary = ix.summaryByAddress.get(card.address);
+    return { status: 200, body: answer };
   }
 
   function overview(ix) {
@@ -532,6 +631,8 @@
         case 'ping': return ok({ ok: true });
         case 'overview': return ok(overview(ix));
         case 'graph': return ok({ nodes: ix.summaries });
+        case 'resolve': return resolve(ix, query);
+        case 'sky': return ok(sky(ix));
         case 'tree': {
           const { tree } = ix.data;
           if (query.get('id') !== tree.id) return { status: 400, body: { error: elsewhere(query.get('id')) } };

@@ -148,7 +148,9 @@
     for (const lock of active) {
       broken[lock.lock_id] = Boolean((faultsOf[lock.lock_id] || []).length) || schemaNow || lock.seal_intact === false;
     }
-    const faultCount = faults.length + latchedOnly;
+    const hasRows = Array.isArray(integrity.faults) || Array.isArray(integrity.latched);
+    const latchedCount = hasRows ? latchedOnly : (integrity.latched_count || 0);
+    const faultCount = hasRows ? faults.length + latchedOnly : (integrity.fault_count || 0) + latchedCount;
     return {
       ok: integrity.ok !== false && !faultCount,
       active,
@@ -157,7 +159,7 @@
       loose,
       broken,
       faultCount,
-      latchedCount: latchedOnly,
+      latchedCount,
     };
   }
 

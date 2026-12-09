@@ -847,6 +847,8 @@ Gaps:
 
 ## Change history
 
+- `2026-12-08` — GUI performance redesign (`src/tree_lock.rs`): added `ActiveLockSummary` and `active_summary(conn)` for slim `/api/overview`, hashing `SCHEMA_VERSION`, lock rows, `(MAX(event_id), COUNT(*))` from `lock_events`, and integrity without calling `export_with()` / `retained_snapshot()`.
+
 - `2026-12-08` — The service startup deadline applies to daemon election. The derived chart index has its own version and rebuilds against the shared target scanner.
 
 - `2026-12-08` — `src/main.rs` admits one daemon run and owns readiness and stop transitions. Daemon startup runs migrations in `src/archive.rs`, and request projections open the existing database. Windows sign-in uses absolute paths and shutdown continues polling if its timer fails. Shell saves revalidate after the editor closes. `src/dump.rs` and `src/export.rs` publish from private staging without replacing another output.

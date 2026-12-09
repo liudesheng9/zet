@@ -519,6 +519,8 @@ Gaps: no unit test drives `Access::ensure_link_rewrites_allowed`, `tree_workspac
 
 ## Change history
 
+- `2026-12-08` — Added `LinkLifecycle::broken_link_count` (`src/link.rs`) to count broken links without constructing `BrokenLink` source-line rows for `/api/overview`.
+
 - `2026-12-08` — The shared chart attribute scanner keeps commented target examples out of chart Link indexing and rewriting.
 
 - `2026-12-08` — `src/card.rs` shares the Card envelope parser with the checker. `src/term.rs` reuses the source's parsed labels across a Term list read and preserves occurrence-level faults.

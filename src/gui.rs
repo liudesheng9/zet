@@ -164,6 +164,8 @@ struct CardParts {
     all_inbound: bool,
     /// The stored text.
     text: bool,
+    /// The Card's filing and secondary Coordinates.
+    places: bool,
 }
 
 /// How many entries of each inbound list a Card answer carries by default (#255).
@@ -791,10 +793,13 @@ impl GuiSnapshot {
         let read = conn.unchecked_transaction()?;
         let snapshot = Snapshot::load(&read)?;
         // SQLite can reuse a deleted Card row. Read identities with the Card text and revision.
-        let card_ids = read
-            .prepare("SELECT card_row, card_id FROM card_identity WHERE status = 'live'")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        let card_ids = if crate::coord::installed(&read) {
+            read.prepare("SELECT card_row, card_id FROM card_identity WHERE status = 'live'")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            BTreeMap::new()
+        };
         read.commit()?;
         Ok(Self { snapshot, card_ids })
     }
@@ -926,9 +931,8 @@ impl Snapshots {
         if let Some(overview) = self.kept_overview(&snapshot) {
             return Ok(overview);
         }
-        // Built outside the lock (#244): the tree fingerprints read every summary, and a Card read
-        // on another request thread must not wait for them. Two builders of one Snapshot share its
-        // summaries, which are made once.
+        // Built outside the lock (#244): a Card read on another request thread must not wait for
+        // the overview to fingerprint the trees.
         let overview = build(&snapshot)?;
         let mut state = self.lock();
         if let Some(current) = state.current.as_mut()
@@ -1378,9 +1382,12 @@ impl App {
                     all_sides: query.get("sides").is_some_and(|value| value == "all"),
                     all_inbound: query.get("inbound").is_some_and(|value| value == "all"),
                     text: query.get("text").is_some_and(|value| value == "1"),
+                    places: query.get("places").is_some_and(|value| value == "1"),
                 },
             ),
             (Method::Get, "/api/graph") => self.graph(),
+            (Method::Get, "/api/resolve") => self.resolve(query),
+            (Method::Get, "/api/sky") => self.sky(),
             (Method::Get, "/api/register") => self.register(query),
             (Method::Post, "/api/ask") => self.ask(body),
             (Method::Post, "/api/hub/draft") => self.hub_draft(body),
@@ -1464,7 +1471,11 @@ impl App {
 
     fn overview(&self) -> ApiResult {
         let mut overview = self.snapshots.overview(|snapshot| {
-            let counts = crate::card_counts(&self.root)?;
+            let conn = crate::open_existing_db(&self.root)?;
+            let locks = crate::tree_lock::active_summary(&conn)?;
+            let total = snapshot.cards.len();
+            let topics = snapshot.cards.iter().filter(|card| card.is_topic).count();
+            let literature = snapshot.cards.iter().filter(|card| card.is_lit).count();
             let workspaces = Workspace::ALL
                 .into_iter()
                 .map(|workspace| {
@@ -1479,21 +1490,23 @@ impl App {
                     })
                 })
                 .collect::<Vec<_>>();
-            let broken = snapshot.lifecycle.broken_links()?.len();
+            let broken = snapshot.lifecycle.broken_link_count()?;
             Ok(json!({
                 "fingerprint": snapshot.fingerprint(),
                 "revision": snapshot.revision(),
                 "archive_root": self.root.display().to_string(),
                 "stats": {
-                    "total": counts.total,
-                    "topics": counts.topics,
-                    "regular": counts.regular,
-                    "literature": counts.literature,
+                    "total": total,
+                    "topics": topics,
+                    "regular": total - topics - literature,
+                    "literature": literature,
                 },
                 "broken": broken,
                 "workspaces": workspaces,
                 "trees": tree_prints(snapshot),
-                "locks": self.locks_fingerprint()?,
+                "locks": locks.fingerprint,
+                "active_locks": locks.active_locks,
+                "lock_integrity": locks.integrity,
             }))
         })?;
         // The switches are read per answer, not cached with the Snapshot, so turning one off or on
@@ -1521,9 +1534,8 @@ impl App {
             if crate::link_index::revision(&read)? == snapshot.revision() {
                 let id = crate::tree_id(&crate::tree_root_address(tree)).to_string();
                 let map = Self::map_coordinates(&read, &snapshot, &id)?;
-                let (elsewhere, crossings) = crate::connection::tree_coordinates(&read, &id)?;
                 read.finish()?;
-                coordinates = Some((map, elsewhere, crossings));
+                coordinates = Some(map);
                 break;
             }
             drop(read);
@@ -1531,7 +1543,7 @@ impl App {
                 snapshot = self.snapshots.fresh()?;
             }
         }
-        let ((role, coordinates, coordinate_cards, connections), elsewhere, crossings) = coordinates
+        let ((role, coordinates, coordinate_cards, connections), (elsewhere, crossings)) = coordinates
             .ok_or_else(|| ApiError::new("the archive kept changing while the tree was read; read it again".to_string()))?;
         let root = crate::tree_root_address(tree);
         let Some(root_card) = snapshot.by_address.get(&root) else {
@@ -1566,9 +1578,9 @@ impl App {
         conn: &rusqlite::Connection,
         snapshot: &Snapshot,
         tree: &str,
-    ) -> Result<(Option<&'static str>, Value, Value, Value)> {
+    ) -> Result<((Option<&'static str>, Value, Value, Value), (Value, Value))> {
         if !crate::coord::installed(conn) {
-            return Ok((None, json!([]), json!({}), json!([])));
+            return Ok(((None, json!([]), json!({}), json!([])), (json!({}), json!({}))));
         }
         let tree = crate::coord::resolve_any_tree(conn, tree)?;
         let shape = crate::coord::load_tree_shape(conn, &tree)?;
@@ -1611,27 +1623,174 @@ impl App {
                 {
                     cards.insert(address.clone(), snapshot.summary(card));
                 }
-                json!({
+                let mut coordinate = json!({
                     "coord_id": id, "coord": shape.coord[id], "card_id": row.card_id,
                     "parent_coord_id": row.parent_coord_id, "edge": row.edge.id(), "slot": row.slot,
                     "is_filing": filing.as_ref() == Some(id), "places": places, "gloss": row.gloss,
-                    "home_address": address, "title": title,
+                    "home_address": address,
                     "status": if status == "live" { "live" } else { "missing" },
                     "can_edit_coordinate": editable,
-                })
+                });
+                if status != "live" {
+                    coordinate["title"] = json!(title);
+                }
+                coordinate
             })
             .collect::<Vec<_>>();
         let connections = crate::connection::edges_of_tree(conn, &tree.tree_id)?
             .iter()
             .map(|edge| crate::connection::edge_value(conn, &shape, edge))
             .collect::<Result<Vec<_>>>()?;
-        Ok((Some(tree.role.id()), json!(coordinates), Value::Object(cards), json!(connections)))
+        let projections = crate::connection::tree_coordinates_with_shape(conn, &shape)?;
+        Ok((
+            (Some(tree.role.id()), json!(coordinates), Value::Object(cards), json!(connections)),
+            projections,
+        ))
     }
 
     fn graph(&self) -> ApiResult {
         let snapshot = self.snapshot()?;
         serde_json::from_str(snapshot.summaries().graph())
             .map_err(|error| ApiError::new(error.to_string()))
+    }
+
+    fn resolve(&self, query: &BTreeMap<String, String>) -> ApiResult {
+        let (mut snapshot, current) = self.snapshots.read(false)?;
+        if let Some(batch) = query.get("ats") {
+            const MAX_TARGETS: usize = 400;
+            let targets: Vec<_> = batch
+                .split(',')
+                .filter(|at| !at.is_empty())
+                .take(MAX_TARGETS + 1)
+                .collect();
+            if targets.len() > MAX_TARGETS {
+                return Err(ApiError::new(format!("`ats` accepts up to {MAX_TARGETS} targets")));
+            }
+            if !current && targets.iter().any(|at| !snapshot.by_address.contains_key(snapshot.canonical(at))) {
+                snapshot = self.snapshots.fresh()?;
+            }
+            let resolved: serde_json::Map<String, Value> = targets
+                .into_iter()
+                .map(|at| {
+                    let summary = snapshot.by_address.get(snapshot.canonical(at))
+                        .map_or(Value::Null, |card| snapshot.summary(card));
+                    (at.to_string(), summary)
+                })
+                .collect();
+            return Ok(json!({"resolved": resolved}));
+        }
+
+        let target = query.get("at").ok_or_else(|| ApiError::new("missing `at` parameter"))?;
+        if !current && !snapshot.by_address.contains_key(snapshot.canonical(target)) {
+            snapshot = self.snapshots.fresh()?;
+        }
+        let with_summary = query.get("summary").is_some_and(|value| value == "1");
+        let resolved = |card: &crate::Card| json!({
+            "exists": true,
+            "address": card.address,
+            "workspace": card.workspace.id(),
+            "title": snapshot.parsed[&card.address].title,
+            "kind": ops::kind(card),
+            "tree": snapshot.filing_tree(card),
+            "summary": with_summary.then(|| snapshot.summary(card)),
+        });
+        if let Some(card) = snapshot.by_address.get(snapshot.canonical(target)) {
+            return Ok(resolved(card));
+        }
+
+        let conn = crate::open_existing_db(&self.root)?;
+        let read = conn.unchecked_transaction()?;
+        if crate::coord::installed(&read) {
+            let coordinate = if let Some(id) = target.strip_prefix("place:") {
+                crate::coord::coordinate(&read, id)?
+            } else {
+                crate::coord::resolve_coordinate_path(&read, target).ok()
+            };
+            if let Some(row) = coordinate {
+                let identity = crate::coord::identity(&read, &row.card_id)?;
+                let mut value = identity.filter(|identity| identity.live)
+                    .and_then(|identity| snapshot.by_address.get(&identity.last_address))
+                    .filter(|card| snapshot.card_ids.get(&card.row_id) == Some(&row.card_id))
+                    .map_or_else(|| json!({"exists": true, "address": target}), resolved);
+                value["coord_id"] = json!(row.coord_id);
+                return Ok(value);
+            }
+        }
+
+        let mut ancestor = crate::parent_location(target);
+        while let Some(at) = ancestor.as_deref() {
+            if snapshot.by_address.contains_key(at) {
+                break;
+            }
+            ancestor = crate::parent_location(at);
+        }
+        Ok(json!({"exists": false, "address": target, "ancestor": ancestor}))
+    }
+
+    fn sky(&self) -> ApiResult {
+        let snapshot = self.snapshot()?;
+        let mut counts = BTreeMap::new();
+        for card in &snapshot.cards {
+            *counts.entry(snapshot.filing_tree(card)).or_insert(0usize) += 1;
+        }
+        let mut tree_indices = BTreeMap::new();
+        let mut trees = Vec::with_capacity(counts.len());
+        for root in snapshot.cards.iter().filter(|card| crate::is_tree_root(card)) {
+            let tree = snapshot.filing_tree(root);
+            tree_indices.insert(tree, trees.len());
+            trees.push(json!({
+                "tree": tree,
+                "root": root.address,
+                "workspace": root.workspace.id(),
+                "kind": ops::zone(root),
+                "title": snapshot.parsed[&root.address].title,
+                "count": counts[tree],
+            }));
+        }
+        let indices: BTreeMap<_, _> = snapshot.cards.iter().enumerate()
+            .map(|(index, card)| (card.address.as_str(), index))
+            .collect();
+        let mut nodes = Vec::with_capacity(snapshot.cards.len());
+        for card in &snapshot.cards {
+            let tree = snapshot.filing_tree(card);
+            let tree_index = tree_indices.get(tree)
+                .with_context(|| format!("filing tree `{tree}` has no root"))?;
+            let parent = crate::parent_location(&card.address)
+                .and_then(|parent| indices.get(parent.as_str()))
+                .map_or(-1, |&index| index as i64);
+            let inbound = snapshot.inbound.get(&card.address).map_or(0, BTreeSet::len);
+            let parsed = &snapshot.parsed[&card.address];
+            let body = LinkBody::parse(&parsed.body)?;
+            let mut positions = BTreeMap::<usize, usize>::new();
+            let mut targets: Vec<(usize, bool, bool)> = Vec::new();
+            let mut terms = Vec::new();
+            for occurrence in body.occurrences() {
+                let Some(&index) = indices.get(snapshot.canonical(occurrence.target)) else {
+                    continue;
+                };
+                let position = *positions.entry(index).or_insert_with(|| {
+                    targets.push((index, false, false));
+                    targets.len() - 1
+                });
+                let (_, ordinary, term) = &mut targets[position];
+                match occurrence.form {
+                    LinkForm::Ordinary => *ordinary = true,
+                    LinkForm::Term if !*term => {
+                        *term = true;
+                        terms.push(index);
+                    }
+                    LinkForm::Term => {}
+                }
+            }
+            // Match the summary's first-occurrence order, including a mixed target first used as a Term.
+            let links: Vec<_> = targets.into_iter()
+                .filter_map(|(index, ordinary, _)| ordinary.then_some(index))
+                .collect();
+            nodes.push(json!([
+                tree_index, card.address, parent, ops::edge(card), inbound, parsed.title, links, terms,
+            ]));
+        }
+        Ok(json!({"archive_revision": snapshot.revision(), "trees": trees, "nodes": nodes}))
     }
 
     /// The routes whose answers the server sends as cached JSON text (#243), so the archive's graph
@@ -1755,13 +1914,36 @@ impl App {
     /// the first one only (#242), so a Cited list of 1,589 works does not travel with each read.
     fn card(&self, target: &str, via: Option<&str>, parts: CardParts) -> ApiResult {
         let (mut snapshot, current) = self.snapshots.read(false)?;
-        // A promoted Card cited by its permanent handle opens at its current address.
-        let resolved = snapshot.canonical(target).to_string();
-        let target = resolved.as_str();
         // A Card the previous Snapshot lacks may be the change being read: wait for it (#251).
-        if !current && !snapshot.by_address.contains_key(target) {
+        if !current && !snapshot.by_address.contains_key(snapshot.canonical(target)) {
             snapshot = self.snapshots.fresh()?;
         }
+        let mut places = None;
+        if parts.places {
+            // Match the Places to the Card revision, including when a filing moved its address.
+            for attempt in 0..3 {
+                let conn = crate::open_existing_db(&self.root)?;
+                let read = conn.unchecked_transaction()?;
+                if crate::link_index::revision(&read)? == snapshot.revision() {
+                    let at = snapshot.canonical(target);
+                    let card = snapshot.by_address.get(at)
+                        .ok_or_else(|| ApiError::new(format!("card `{at}` does not exist")))?;
+                    let card_id = snapshot.card_id(card.row_id)?;
+                    places = Some(crate::connection::card_places_lightweight(&read, ACCESS, card_id)?);
+                    read.finish()?;
+                    break;
+                }
+                drop(read);
+                if attempt < 2 {
+                    snapshot = self.snapshots.fresh()?;
+                }
+            }
+            if places.is_none() {
+                return Err(ApiError::new("the archive kept changing while the Card's places were read; read it again"));
+            }
+        }
+        // A promoted Card cited by its permanent handle opens at its current address.
+        let target = snapshot.canonical(target);
         let card = snapshot
             .by_address
             .get(target)
@@ -1773,29 +1955,16 @@ impl App {
         } else {
             "regular"
         };
-        let sides = snapshot.sides(card);
-        let sides_count = sides.len();
+        let (sides, sides_count) = snapshot.sides_head_and_count(card, parts.all_sides);
         // The inbound lists come as their first fifty entries and a count unless all are asked for
         // (#255): the reader shows fifty chips, and a root that every Card links answered 1.4 MB.
-        let inbound = snapshot.inbound_refs(&card.address);
-        let reverse_links = snapshot.reverse_links(&card.address);
-        let term_uses = snapshot.term_uses(&card.address);
-        let (inbound_count, reverse_count, term_use_count) = (inbound.len(), reverse_links.len(), term_uses.len());
+        let (inbound, inbound_count) =
+            snapshot.inbound_head_and_count(&card.address, INBOUND_HEAD, parts.all_inbound);
+        let (reverse_links, reverse_count) =
+            snapshot.reverse_links_head_and_count(&card.address, INBOUND_HEAD, parts.all_inbound);
+        let (term_uses, term_use_count) =
+            snapshot.term_uses_head_and_count(&card.address, INBOUND_HEAD, parts.all_inbound);
         let tree = snapshot.filing_tree(card);
-        let near: Vec<String> = inbound
-            .iter()
-            .filter_map(|link| link["address"].as_str())
-            .filter(|&at| {
-                snapshot
-                    .by_address
-                    .get(at)
-                    .is_some_and(|source| snapshot.filing_tree(source) == tree)
-            })
-            .map(str::to_string)
-            .collect();
-        let head = |list: Vec<Value>| -> Vec<Value> {
-            if parts.all_inbound { list } else { list.into_iter().take(INBOUND_HEAD).collect() }
-        };
         let mut value = json!({
             "address": card.address,
             "card_id": card_id,
@@ -1828,17 +1997,17 @@ impl App {
             "citation_key": card.citation_key,
             "parent": snapshot.nav(crate::parent_location(&card.address)),
             "direct": snapshot.nav(crate::direct_successor(&card.address).ok()),
-            "sides": if parts.all_sides { sides } else { sides.into_iter().take(1).collect() },
+            "sides": sides,
             "sides_count": sides_count,
-            "inbound": head(inbound),
+            "inbound": inbound,
             "inbound_count": inbound_count,
             // The in-tree sources the Map draws arcs from, which it does for at most sixteen (#255).
-            "inbound_near": (near.len() <= 16).then_some(near),
+            "inbound_near": snapshot.inbound_near(card),
             // Ordinary Reverse links and Term uses are separate lists, as their generated sections
             // are (S11, #153; design 10.3). `inbound` keeps both for existing navigation.
-            "reverse_links": head(reverse_links),
+            "reverse_links": reverse_links,
             "reverse_count": reverse_count,
-            "term_uses": head(term_uses),
+            "term_uses": term_uses,
             "term_use_count": term_use_count,
             "outbound": snapshot.outbound(&card.address),
         });
@@ -1849,6 +2018,9 @@ impl App {
         // they open (#255): a root's generated Reverse links section alone can be 366 KB.
         if parts.text {
             value["text"] = json!(card.text);
+        }
+        if let Some(places) = places {
+            value["places"] = json!(places);
         }
         // The Card's own Lock facts (R201-R204, S03-AC01): the reader learns here whether an active
         // Lock governs this Card and which Locked trees pin it. `writable` is the GUI's own Owner
@@ -2255,21 +2427,6 @@ impl App {
             },
         )?;
         Ok(outcome.into_value())
-    }
-
-    /// A fingerprint of what `GET /api/locks` answers now (#255): the hash of the same export,
-    /// read without recording anything. The overview carries it, once per Snapshot, so the page
-    /// reads the 3 MB of Locks only when they changed, not after every Card write.
-    fn locks_fingerprint(&self) -> Result<String> {
-        use sha2::{Digest, Sha256};
-        let conn = crate::open_existing_db(&self.root)?;
-        let integrity = crate::tree_lock::check(&conn)?;
-        let export = crate::tree_lock::export_with(&conn, &integrity)?;
-        Ok(Sha256::digest(export.to_string().as_bytes())
-            .iter()
-            .take(12)
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
     }
 
     /// The Lock panel: every Lock, its retained history and the current integrity result. Opening
@@ -3885,17 +4042,16 @@ fn respond_chart(request: Request, port: u16, page: String) {
     request.respond(response).ok();
 }
 
-/// The overview's trees, each with the fingerprint of its summaries (#243): the page refetches only
-/// the trees whose fingerprint moved.
+/// The overview's trees, with content fingerprints so the page can refetch changed trees (#243).
 fn tree_prints(snapshot: &Snapshot) -> Vec<Value> {
-    let summaries = snapshot.summaries();
+    let prints = snapshot.tree_prints();
     snapshot
         .trees()
         .into_iter()
         .map(|mut tree| {
             let print = tree["tree"]
                 .as_str()
-                .and_then(|id| summaries.tree_fingerprint(id));
+                .and_then(|id| prints.get(id));
             tree["fingerprint"] = json!(print);
             tree
         })
@@ -4666,7 +4822,7 @@ mod tests {
         assert!(app_function("lockCardView").contains("text: `lock ${lockId}`"), "a relock shows its new Lock id");
         // A latched fault breaks the seal wherever the seal is stamped.
         assert!(app_function("lockLine").contains("sealStamp(lock.seal, broken)"));
-        assert!(app_function("existingLockView").contains("ZtLock.panel(state.locks).broken[plan.lock_id]"));
+        assert!(app_function("existingLockView").contains("ZtLock.panel(effectiveLocks()).broken[plan.lock_id]"));
         assert_eq!(APP_JS.matches("faultsOf[").count(), 1, "only the panel list reads the rows; the seal reads `broken`");
     }
 
@@ -4990,9 +5146,12 @@ mod tests {
     #[test]
     fn a_lock_only_change_repaints_through_the_existing_refresh() {
         let refresh = app_function("refresh");
-        assert!(refresh.contains("api('locks').catch(() => null)"), "refresh reads the Locks");
-        assert!(refresh.contains("state.locks = locks;"));
-        assert!(refresh.contains("paintLocks();"));
+        assert!(!refresh.contains("api('locks')"), "refresh does not eagerly read /api/locks");
+        assert!(refresh.contains("takeOverview(overview, prints);"));
+        let take = app_function("takeOverview");
+        assert!(take.contains("if (overview.locks !== state.locksPrint) state.locks = null;"));
+        assert!(take.contains("state.activeLocks = overview.active_locks || [];"));
+        assert!(take.contains("paintLocks();"));
         let watch = app_function("watchForChanges");
         assert!(watch.contains("if (overview.fingerprint !== state.fingerprint || overview.revision !== state.revision\n        || overview.locks !== state.locksPrint) await refresh(overview);"));
         assert!(!watch.contains("api('locks')"), "the 4 s poll itself reads only the overview");
@@ -5114,7 +5273,7 @@ mod tests {
             assert!(keys.contains(key), "each write key reaches a gated function: {key}");
         }
         let reader = app_function("renderReader");
-        assert!(reader.contains("const gate = ZtLock.writeGate(card, action, state.locks);"));
+        assert!(reader.contains("const gate = ZtLock.writeGate(card, action, effectiveLocks());"));
         assert!(reader.contains("{ ...base, disabled: true, title: gate.why, cls: [base.cls, 'gated'].filter(Boolean).join(' ') }"));
         for button in [
             "actionButton('Edit', 'e', editCard, writeOpts('edit', { primary: true })),",
@@ -5235,7 +5394,7 @@ mod tests {
         assert!(rail.contains("lockBand('drawer', tree, lock),") && rail.contains("treeMenu.wire(el, tree);"));
         let desk = app_function("renderDesk");
         assert!(desk.contains("const stack = (tree) => treeMenu.wire(h('button', {"));
-        assert!(desk.contains("lockBand('desk', tree, tree.locked ? ZtLock.activeLock(state.locks, tree.root) : null),"));
+        assert!(desk.contains("lockBand('desk', tree, tree.locked ? ZtLock.activeLock(effectiveLocks(), tree.root) : null),"));
         let band = app_function("lockBand");
         assert!(band.contains("h('span', { class: 'lbl', text: 'locked' })"), "visible text, not colour alone");
         assert!(
@@ -5244,7 +5403,7 @@ mod tests {
         );
         assert!(!APP_CSS.contains(".lock-band.drawer") && !APP_CSS.contains(".lock-band.desk"));
         assert!(band.contains("text: `seal ${ZtLock.sealShort(lock.seal)}`"));
-        assert!(app_function("paintLocks").contains("bands.take(state.locks);"), "motion only for a changed Lock");
+        assert!(app_function("paintLocks").contains("bands.take(locks);"), "motion only for a changed Lock");
         let bands = &APP_JS[APP_JS.find("const bands = {").expect("bands")..];
         let bands = &bands[..bands.find("\n  };").expect("bands end")];
         assert!(
@@ -5351,8 +5510,9 @@ mod tests {
         let compared = watch.find("overview.fingerprint !== state.fingerprint").expect("fingerprint check");
         assert!(applied < compared, "{watch}");
         assert!(APP_JS.contains("setInterval(watchForChanges, 4000);"));
-        assert!(app_function("refresh").contains("applyFeatures(overview);"));
-        assert!(app_function("boot").contains("applyFeatures(overview);"));
+        assert!(app_function("refresh").contains("takeOverview(overview, prints);"));
+        assert!(app_function("takeOverview").contains("applyFeatures(overview);"));
+        assert!(app_function("boot").contains("await refresh(await overviewRead);"));
         let apply = app_function("applyFeatures");
         assert!(apply.contains("if (!ZtFeatures.changed(state.features, next)) return;"), "{apply}");
         assert!(apply.contains("paintFeatures();"));
@@ -6179,7 +6339,7 @@ mod tests {
 
         // The page wires Term links in wireMarkdown, and a cross-Workspace Term link no longer
         // loses its meaning to the Workspace title.
-        let wire = js_function("function wireMarkdown(root)");
+        let wire = js_function("function wireMarkdown(");
         assert!(
             wire.contains("if (anchor.classList.contains('zt-term')) wireTermLink(anchor, cross, target, meaning);")
                 && wire.contains("else if (cross) anchor.title = anchor.title ? `${wsLabel(cross)} workspace · ${anchor.title}` : `${wsLabel(cross)} workspace`;"),
@@ -6528,7 +6688,7 @@ mod tests {
         assert!(desk.contains("facetPick.hidden = id !== 'model';\n            termPick.hidden = id !== 'term';"), "one type's field at a time");
         assert!(desk.contains("chosenType === 'term' ? chosenTerm.trim() : ''"), "only a Term Card's save carries a name");
         assert!(desk.contains("ZtDraft.termNameIssue(chosenTerm)"), "the name is checked before Save");
-        assert!(desk.contains("options = ZtDraft.linkCompletions(state.nodes, typed, 8);"));
+        assert!(desk.contains("options = ZtDraft.linkCompletions([...candidates.values()], typed, 8);"));
         assert!(desk.contains("text: 'Use the term'") && desk.contains("'Cite the card (a reasoned Link)'"), "two groups");
         assert!(desk.contains("text.setRangeText(option.insert + closing, at - typed, at, 'end');"), "the row's exact insert");
         assert!(!desk.contains(r"/\[\[([^\]\s]*)$/"), "one `[[` rule, the shared one");
@@ -7089,7 +7249,7 @@ mod tests {
     #[test]
     fn the_front_end_opens_a_shelf_keeps_the_borrowing_model_and_folds_a_tall_board() {
         let blocks = app_function("blockBoard");
-        assert!(APP_JS.contains("card = await api('card?at=' + enc(pointer) + (via ? '&via=' + enc(via) : ''), undefined, signal);"), "the reader asks for the model it came from");
+        assert!(APP_JS.contains("const cardRead = api('card?at=' + enc(pointer) + '&places=1' + (via ? '&via=' + enc(via) : ''), undefined, signal);"), "the reader asks for the model it came from");
         assert!(blocks.contains("const open = onHead ? shelf : (byPrefix || blocks.find(holds) || null);"), "a shelf opens on the Model Card");
         assert!(blocks.contains("if (!PLAIN[b.kind]) return go(b.head);"), "a chapter tab still opens its chapter");
         assert!(blocks.contains("class: 'mbn-home', title: `Lives in the model ${home}"), "a borrowed card names its home model");
@@ -7359,7 +7519,7 @@ mod tests {
         assert!(APP_JS.contains("`${card.at} uses the term ${target}`"));
         let related = app_function("relatedTo");
         assert!(related.contains("const split = edgesOf(address);"));
-        assert!(related.contains("if (state.termEdges) for (const source of state.termInboundOf.get(address) || []) related.add(source);"));
+        assert!(related.contains("if (state.termEdges) for (const source of incomingTo(address, true)) related.add(source);"));
         // The Constellation: Term bundles and single Term lines only behind the switch.
         assert!(APP_JS.contains("if (state.termEdges) {\n        ctx.setLineDash([1.5 * px, 4 * px]);\n        for (const bundle of layout.termBundles) {")
             || APP_JS.contains("if (state.termEdges) {\r\n        ctx.setLineDash([1.5 * px, 4 * px]);\r\n        for (const bundle of layout.termBundles) {"));
