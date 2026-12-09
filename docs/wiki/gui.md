@@ -794,6 +794,8 @@ POST /api/delete {"at":"0/1","confirm":"delete"}  → {"address":"0/0","deleted"
 
 A raw block that starts with `<figure>`, `<div>`, `<svg>`, `<table>`, … works too, without the fence.
 
+Model figures are not written by hand: the chart kit of the `zt-model-illustrate` skill builds them (ELK layout, MathJax formulas, slider parameters, stepped stages) and checks their geometry in a browser before the write. See [the chart kit](../chart-kit.md).
+
 ### Add an API route
 
 1. Add an arm to `App::route` in `src/gui.rs`, for example `(Method::Get, "/api/thing") => self.thing(&param("at")?)`.
