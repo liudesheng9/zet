@@ -729,13 +729,13 @@
    * beside it. The edge colour draws the rim and the icon; with an edge, the fill colour fills the
    * box (gold on lapis, teal on sand); a style with one colour draws an outline seal on bare paper.
    */
-  function styleSeal(style) {
+  function styleSeal(style, className = 'zt-seal') {
     const icon = buildSafeSvg(style?.svg);
     if (!icon) return null;
     const edge = hexColor(style.edge);
     const fill = hexColor(style.fill);
     return h('span', {
-      class: 'zt-seal', role: 'img', 'aria-label': style.name, title: style.name,
+      class: className, role: 'img', 'aria-label': style.name, title: style.name,
       style: `--seal-ink:${edge ?? fill ?? 'currentColor'};--seal-body:${edge && fill ? fill : 'transparent'}`,
     }, icon);
   }
@@ -748,11 +748,16 @@
 
   const styleTooltips = new WeakMap();
 
-  /** These marks belong to the index card's face, independently of its layout and ruling. */
+  /**
+   * These marks belong to the index card's face, independently of its layout and ruling. A Card
+   * style with an icon is a seal on the card's top row, after its home tree's seal, and its colours
+   * are the seal's; a Card style without an icon tints the face and draws the right edge bar.
+   */
   function applyCardAppearance(el, { cardStyle, treeStyle, foreign, isRoot, hue, missing }) {
-    const cardFill = !missing && hexColor(cardStyle?.fill);
+    const seal = !missing && styleSeal(cardStyle, 'zt-seal zt-card-seal');
+    const cardFill = !missing && !seal && hexColor(cardStyle?.fill);
     const fill = cardFill || (!missing && (foreign || isRoot) && hexColor(treeStyle?.fill));
-    const edge = !missing && hexColor(cardStyle?.edge);
+    const edge = !missing && !seal && hexColor(cardStyle?.edge);
     const station = el.matches('.node.station');
     for (const key of ['--zt-fill', '--zt-edge', '--tree-h', '--tree-ink', '--tree-tint']) el.style.removeProperty(key);
     if (el.dataset.ztOrigin === '1') {
@@ -768,6 +773,8 @@
     el.querySelector(':scope > .zt-edge-bar')?.remove();
     el.querySelector(':scope > .zt-origin-stripe')?.remove();
     el.querySelector(':scope > .zt-style-icon')?.remove();
+    for (const old of el.querySelectorAll('.zt-card-seal')) old.remove();
+    for (const pair of el.querySelectorAll('.zt-sealed')) pair.replaceWith(...pair.childNodes);
     const titleRow = el.querySelector(':scope > .zt-title-row');
     if (titleRow) {
       const title = titleRow.firstElementChild;
@@ -807,21 +814,23 @@
       el.append(bar);
     }
     if (!cardStyle) return;
-    const icon = appearanceIcon(cardStyle);
-    const title = el.querySelector(':scope > :is(.t, .title, .mbn-title, .mbn-num)');
-    if (icon && title) {
-      if (el.matches('.slip, .mbn-node.level-far')) title.before(icon);
-      else {
-        const row = h(title.matches('h1') ? 'div' : 'span', { class: 'zt-title-row', style: 'display:flex;align-items:baseline;gap:.35em;min-width:0;flex:none' });
-        title.before(row);
-        title.style.minWidth = '0';
-        title.style.flexShrink = '1';
-        row.append(title, icon);
-      }
+    if (seal) {
+      el.setAttribute('aria-description', `Card style: ${cardStyle.name}`);
+      // The home tree's seal already says it: one seal per style on a top row.
+      if (treeStyle && styleId(treeStyle) === styleId(cardStyle)) return;
+      const row = el.querySelector(':scope > .top > :is(.addrs, .stamps), :scope > :is(.addrs, .stamps), :scope > .card-meta > #coord-stamps');
+      // Beside the coordinate row, never in it: the row redraws itself when its places arrive.
+      // In the reader's wrapping head the seal and the stamps stay together on one line.
+      if (row?.parentElement?.matches('.card-meta')) {
+        const pair = h('span', { class: 'zt-sealed' });
+        row.before(pair);
+        pair.append(seal, row);
+      } else if (row) row.before(seal);
+      else el.querySelector(':scope > :is(.t, .title, .mbn-title, .mbn-num)')?.before(seal);
     } else if (cardStyle.name) {
       el.setAttribute('aria-description', `Card style: ${cardStyle.name}`);
       const line = `Style: ${cardStyle.name}`;
-      if (!icon && !el.title.split('\n').includes(line)) {
+      if (!el.title.split('\n').includes(line)) {
         const original = el.title;
         const styled = original ? `${original}\n${line}` : line;
         el.title = styled;
@@ -9641,7 +9650,7 @@
           h('button', {
             class: 'zt-style-option', type: 'button', 'aria-pressed': String(id === selected),
             onclick: () => run(() => apply(id)),
-          }, swatch, tree ? styleSeal(style) : appearanceIcon(style), h('span', { text: label, style: 'overflow-wrap:anywhere' })),
+          }, swatch, styleSeal(style), h('span', { text: label, style: 'overflow-wrap:anywhere' })),
           style ? h('button', { class: 'mini-btn', type: 'button', text: 'Edit…', 'aria-label': `Edit ${label}`, onclick: () => edit(style) }) : null);
       };
       options.replaceChildren(row(null), ...matches.map(row));
@@ -9739,7 +9748,7 @@
       const validIcon = buildSafeSvg(draft.svg);
       previewNote.textContent = draft.svg && !validIcon ? 'No icon preview. Use a small SVG with currentColor or none for paint.' : '';
       for (const [index, preview] of previews.entries()) {
-        preview.replaceChildren(h('small', { text: index === 0 ? 'Light' : 'Dark' }, validIcon ? ' ' : null, validIcon ? styleSeal(draft) : null), h('div', { class: 't', text: draft.name }));
+        preview.replaceChildren(h('small', { text: index === 0 ? 'Light' : 'Dark' }), h('div', { class: 't', text: draft.name }));
         applyCardAppearance(preview, { cardStyle: validIcon ? draft : { ...draft, svg: null } });
       }
     }

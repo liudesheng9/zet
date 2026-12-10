@@ -3373,6 +3373,10 @@ button.station-note { display: block; width: 100%; text-align: left; border: 0; 
 .node.slip .zt-seal { width: 12px; height: 12px; border-width: 1px; border-radius: 2.5px; }
 :is(.drawer, .stack, .conn-chip, .zt-style-option, .zt-style-preview) .zt-seal { width: 15px; height: 15px; vertical-align: -3px; }
 .conn-chip .zt-seal { margin-right: 3px; }
+/* A Card style's seal stands just before the coordinate row it belongs to; on a small card the row keeps its badges pushed right. */
+.node .top > .zt-card-seal + :is(.addrs, .stamps) { margin-right: auto; }
+.zt-sealed { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.zt-sealed > .zt-card-seal { width: 26px; height: 26px; border-width: 1.5px; border-radius: 5px; }
 
 /* Style Picker and Tree Appearance share the same list of choices. */
 :is(.zt-style-picker, .zt-tree-appearance, .zt-style-editor) {

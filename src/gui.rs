@@ -6579,8 +6579,8 @@ return module.exports; }})();"#,
     /// inside a coordinate stamp. Stamp ink takes the better-reading of the two colours per paper.
     #[test]
     fn a_tree_style_icon_is_a_seal_in_its_own_box() {
-        let seal = js_function("  function styleSeal(style) {");
-        assert!(seal.contains("class: 'zt-seal'"), "{seal}");
+        let seal = js_function("  function styleSeal(style, className = 'zt-seal') {");
+        assert!(seal.contains("class: className, role: 'img'"), "{seal}");
         assert!(seal.contains("--seal-ink:${edge ?? fill ?? 'currentColor'}"), "{seal}");
         assert!(seal.contains("--seal-body:${edge && fill ? fill : 'transparent'}"), "{seal}");
         assert!(!APP_JS.contains("zt-tree-icon"), "no tree icon is drawn inside a stamp any more");
@@ -6591,6 +6591,15 @@ return module.exports; }})();"#,
         ] {
             assert!(APP_JS.contains(row), "the top row starts with the home seal: {row}");
         }
+        // A Card style with an icon is a seal too, beside the coordinate row (which redraws itself),
+        // and its colours go to the seal, not to the face.
+        let face = js_function("  function applyCardAppearance(el, {");
+        assert!(face.contains("const seal = !missing && styleSeal(cardStyle, 'zt-seal zt-card-seal');"), "{face}");
+        assert!(face.contains("const cardFill = !missing && !seal && hexColor(cardStyle?.fill);"), "{face}");
+        assert!(face.contains("const edge = !missing && !seal && hexColor(cardStyle?.edge);"), "{face}");
+        assert!(face.contains("} else if (row) row.before(seal);"), "{face}");
+        assert!(face.contains("pair.append(seal, row);"), "the reader keeps seal and stamps on one line");
+        assert!(face.contains("if (treeStyle && styleId(treeStyle) === styleId(cardStyle)) return;"), "one seal per style");
         let css = css_rule(".zt-seal");
         assert!(css.contains("border: 1.3px solid var(--seal-ink);"), "{css}");
         assert!(css.contains("background: var(--seal-body);"), "{css}");

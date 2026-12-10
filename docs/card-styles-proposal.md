@@ -257,6 +257,8 @@ Six operations (`list_card_styles` runs in a read-only transaction without takin
 
 The owner reviewed six seal designs. A Tree style with an `svg` now draws a **seal**: its own small box at the head of each Card's top row, in the Home tree's colours, tilted against the coordinate stamp beside it. The `edge` colour draws the rim and the icon. When the style also has a `fill`, the fill colour fills the box. A one-colour style draws an outline seal. The three chosen designs (A outline, C faience tile, E gold on lapis) are therefore one rule with different colours, and no schema field was added. The icon no longer sits inside the coordinate stamp. Text ink on the stock takes whichever of the style's two colours contrasts better with the paper, per theme (`light-dark()`), so a gold edge never writes a coordinate in gold on cream.
 
+In zt 0.74.1 a **Card** style with an `svg` draws the same seal, on that one Card, just before its coordinates, and leaves the face plain. The first use marks the 353 Cards on Egypt in eight history books that are not wholly about Egypt with the style the Egypt books carry as their Tree style. A Card style without an `svg` still tints the face and draws the right edge bar.
+
 ---
 
 ## Part III. Astra Discussion & Refutation Summary
