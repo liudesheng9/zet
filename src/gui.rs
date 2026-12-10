@@ -5100,6 +5100,18 @@ mod tests {
         &APP_JS[start..start + end]
     }
 
+    /// Owner, 2026-12-09: every coordinate of a Card stands on the Card head, at home as at a
+    /// station, and nowhere else in the reader (no "Also at…" list below the Card).
+    #[test]
+    fn the_card_head_stamps_every_coordinate_and_nothing_else_lists_them() {
+        let head = app_function("coordinateHead");
+        assert!(head.contains("const list = cardCoordinates(card);"), "the head keeps every coordinate");
+        assert!(!head.contains(".filter("), "no coordinate is filtered off the head");
+        let inspector = app_function("coordinateInspector");
+        assert!(!inspector.contains("Also at"), "the reader lists no coordinate below the Card");
+        assert!(!inspector.contains("coordinate-list"), "the reader lists no coordinate below the Card");
+    }
+
     /// S03 (#126): a Card's own `lock` and `pinned_by` read as one quiet line. A member names its
     /// Locked tree and since; a Pinned target names each pinning root once and keeps editing open;
     /// a Card can be both; an unlocked, unpinned Card has no line.

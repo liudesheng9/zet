@@ -3129,10 +3129,8 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 .lens-pane .hint { font-size: 11px; opacity: .6; }
 .home-extras { margin-top: 12px; font-size: 13px; }
 .coordinate-inspector { margin-top: 12px; }
-.coordinate-inspector summary { cursor: pointer; }
 .coordinate-list { list-style: none; margin: 4px 0 8px; padding: 0; }
 .coordinate-list li { display: flex; align-items: baseline; gap: 8px; margin-block: 3px; }
-.coordinate-role { color: var(--ink-faint); font: 500 11px var(--mono); }
 .node .badge.coordinate-repeat { color: var(--ink-soft); font-variant-numeric: tabular-nums; flex: none; }
 .gloss { font-style: italic; opacity: .75; }
 .back-to-station { display: block; margin: 0 0 10px; }

@@ -1501,10 +1501,11 @@
   }
 
   /**
-   * The Card head stamps its filing and current locations. The Inspector lists the other locations.
+   * The Card head stamps every coordinate of the Card: its filing location, the place being read,
+   * then every other place, each with ↗ to open it there. No other part of the reader lists them.
    */
   function coordinateHead(card) {
-    const list = cardCoordinates(card).filter((c) => c.current || c.home);
+    const list = cardCoordinates(card);
     return h('span', { class: 'stamps', id: 'coord-stamps' }, ...list.map((c) => h('span', { class: 'place' }, coordinateStamp(c), c.current ? null : openTab(c))));
   }
 
@@ -1579,21 +1580,14 @@
     const canRefile = canEdit && card && current && !current.home && filing?.edge !== 'root'
       && hostWorkspace === card.workspace && current.can_edit_card !== false;
     const canDetach = canEdit && current && s.edge !== 'root' && (!current.home || replacements.length);
-    if (!others.length && !canEdit) return null;
+    // The coordinates themselves stand only on the Card head (coordinateHead); here are their actions.
+    if (!canEdit) return null;
     return h('section', { class: 'coordinate-inspector' },
-      others.length ? h('details', {},
-        h('summary', { class: 'section-label', text: `Also at… · ${others.length}` }),
-        h('ul', { class: 'coordinate-list' }, others.map((p) => h('li', {},
-          h('button', { type: 'button', class: 'chip', title: p.gloss || treeName(p.tree), onclick: () => openPlace(p) },
-            h('span', { class: 'addr', text: p.coord })),
-          h('span', { class: 'coordinate-role', text: p.home ? 'Filing' : 'Secondary' }),
-        ))),
-      ) : null,
-      canEdit ? h('div', { class: 'actions' },
+      h('div', { class: 'actions' },
         actionButton('Add coordinate here', null, () => addCoordinateHere(s)),
         canDetach ? actionButton('Remove this coordinate', null, () => detachCoordinate(s, current, replacements)) : null,
         canRefile ? actionButton('Refile here', null, () => refileHere(s)) : null,
-      ) : null,
+      ),
     );
   }
 
