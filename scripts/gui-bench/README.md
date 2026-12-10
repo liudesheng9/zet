@@ -1,5 +1,7 @@
 # GUI benchmarks (#246)
 
+Owner: Xingtong Chen
+
 Two bounded tools that measure the GUI with very large trees. Run them on a test box, never on the live box. On 2026-11-02 a probe of the live GUI, together with stale digest watchers, locked the whole machine (#238).
 
 ## `lens-bench.mjs`: the Map's lens, without a browser
@@ -20,7 +22,7 @@ Load the file into the GUI page of a test box, then run `await ztProbe(['B/1|a|5
 node scripts/gui-bench/cold-card.mjs --zt <zt.exe under test> --box <new empty folder> --port 48778
 ```
 
-It builds its own test box: `zt up` with its own config and port, then one Literature tree written straight into the box's SQLite file, with a Term list of `--heads` rows (748 by default, atkinson's size), as many Term heads, and a Card `bk/2` that uses a Term. Each of `--rounds` rounds edits another Card through the box's own `zt mcp`, as another client would, then reads `bk/2` and pings at once. It prints the times as one JSON line and exits 1 when the worst Card read is above `--bound-card` (500 ms) or the worst ping above `--bound-ping` (100 ms). It runs `zt down` at the end; remove the box folder afterwards. It refuses port 4717.
+The script starts an isolated test box and uses its MCP server to create one Literature tree. The tree contains a Term list with `--heads` rows and matching Term heads (748 by default), plus a definition with two levels of citing Model parts. In each round, a separate edit precedes the first read of the Term-linked Card `bk/2` and the Math unit part `bk/4|b`. Each first read runs alongside a ping and is followed by a warm read. The script reports all timings as one JSON line and exits 1 if a Card read exceeds `--bound-card` (500 ms) or a ping exceeds `--bound-ping` (100 ms). It runs `zt down` at the end and refuses port 4717.
 
 ## A test box
 

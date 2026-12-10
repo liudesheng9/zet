@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::link::{LinkBody, LinkForm, LinkLifecycle};
 use crate::literature::LiteratureType;
@@ -1806,8 +1808,16 @@ pub(crate) struct Snapshot {
     /// address, made on the first ask (S13, #156; design 15.2). A quiet Term link in the reader
     /// offers this row's meaning, so the answer comes from the same read as the Cards.
     term_meanings: OnceLock<BTreeMap<String, String>>,
-    /// Model part membership, indexed on the first lookup and ordered with the home model first.
-    model_heads: OnceLock<BTreeMap<String, Vec<String>>>,
+    /// Model membership and imports, indexed on the first Model lookup.
+    model_index: OnceLock<crate::model::ModelIndex>,
+    /// Theory membership and Math dependencies, indexed on the first Math report.
+    math_index: OnceLock<crate::math::MathIndex>,
+    #[cfg(test)]
+    model_index_builds: AtomicUsize,
+    #[cfg(test)]
+    math_index_builds: AtomicUsize,
+    #[cfg(test)]
+    citers_builds: AtomicUsize,
     /// Every Card's serialized summary, built lazily for the graph (#243). Tree answers reuse it
     /// when available.
     summaries: OnceLock<Summaries>,
@@ -1993,7 +2003,14 @@ impl Snapshot {
             folded: OnceLock::new(),
             fingerprint: OnceLock::new(),
             term_meanings: OnceLock::new(),
-            model_heads: OnceLock::new(),
+            model_index: OnceLock::new(),
+            math_index: OnceLock::new(),
+            #[cfg(test)]
+            model_index_builds: AtomicUsize::new(0),
+            #[cfg(test)]
+            math_index_builds: AtomicUsize::new(0),
+            #[cfg(test)]
+            citers_builds: AtomicUsize::new(0),
             summaries: OnceLock::new(),
             literature_types: BTreeMap::new(),
         })
@@ -2399,13 +2416,35 @@ impl Snapshot {
     /// The model a Card belongs to, read as a member of `prefer` when it is one: the GUI keeps the
     /// model the reader came from when it opens a part that model shares with others.
     pub(crate) fn model_in(&self, address: &str, prefer: Option<&str>) -> Option<Value> {
-        crate::model::structure_in_with(
-            self.canonical(address),
+        let at = self.canonical(address);
+        let card = self.by_address.get(at)?;
+        if card.card_type != CardType::Model || at.starts_with('~') {
+            return None;
+        }
+        let membership = self.model_index();
+        let resolve = |target: &str| self.canonical(target).to_string();
+        crate::model::structure_in_indexed(
+            at,
             prefer.map(|head| self.canonical(head)),
             &self.by_address,
             &self.parsed,
             &self.reverse_inbound,
-            &|target| self.canonical(target).to_string(),
+            &resolve,
+            membership,
+            || crate::math::View {
+                by_address: &self.by_address,
+                parsed: &self.parsed,
+                inbound: &self.reverse_inbound,
+                membership,
+                index: self.math_index.get_or_init(|| {
+                    #[cfg(test)]
+                    self.math_index_builds.fetch_add(1, Ordering::Relaxed);
+                    crate::math::MathIndex::new(&self.by_address, &self.parsed, &resolve)
+                }),
+                resolve: &resolve,
+                #[cfg(test)]
+                citers_builds: &self.citers_builds,
+            },
         )
     }
 
@@ -2425,14 +2464,32 @@ impl Snapshot {
         if card.facet.is_none() {
             return std::slice::from_ref(&card.address);
         }
-        self.model_heads
-            .get_or_init(|| {
-                crate::model::heads_index_with(&self.by_address, &self.parsed, &|target| {
-                    self.canonical(target).to_string()
-                })
+        self.model_index().heads(canon)
+    }
+
+    fn model_index(&self) -> &crate::model::ModelIndex {
+        self.model_index.get_or_init(|| {
+            #[cfg(test)]
+            self.model_index_builds.fetch_add(1, Ordering::Relaxed);
+            crate::model::ModelIndex::new(&self.by_address, &self.parsed, &|target| {
+                self.canonical(target).to_string()
             })
-            .get(canon)
-            .map_or(&[], Vec::as_slice)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_index_builds(&self) -> usize {
+        self.model_index_builds.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn math_index_builds(&self) -> usize {
+        self.math_index_builds.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn citers_builds(&self) -> usize {
+        self.citers_builds.load(Ordering::Relaxed)
     }
 
     /// The direct child Side successors of a Regular Card.
@@ -3586,6 +3643,8 @@ The model"
 
         let snapshot = Snapshot::read(root).unwrap();
         let model = snapshot.model("0/1|a|1").expect("a Model part");
+        assert_eq!(snapshot.model_index_builds(), 1);
+        assert_eq!(snapshot.math_index_builds(), 0, "a model without a Math form");
         assert_eq!(model["head"]["address"], "0/1");
         assert_eq!(model["facet"], "讨价还价");
         let parts = model["parts"].as_array().unwrap();

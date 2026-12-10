@@ -1,21 +1,17 @@
 #!/usr/bin/env node
-// cold-card.mjs (#256): how long the GUI's first Term-linked Card read takes after another client
-// writes, and how long a ping waits beside it. Builds its own test box, so it never touches the
-// live box (it refuses port 4717).
+// cold-card.mjs (#256): measure cold-after-edit and warm reads of a Term-linked Card and a Math
+// unit part, with a ping beside each cold read. Builds its own test box (it refuses port 4717).
 //
 //   node scripts/gui-bench/cold-card.mjs --zt <zt.exe under test> --box <new empty folder>
 //        [--port 48778] [--heads 748] [--rounds 3] [--bound-card 500] [--bound-ping 100]
 //
-// The box holds one Literature tree `bk`: a Term list `bk/1` whose table has --heads rows, as many
-// Term heads, and a Card `bk/2` that uses a Term. Its rows are written straight into the box's
-// SQLite file (node:sqlite) after `zt up` made the schema. Each round edits `bk/3` through the
-// box's own `zt mcp` (another client), then reads `bk/2` and pings at once. Exits 1 above a bound.
-// `zt down` runs at the end, however the run ends; the box folder is left for the caller to remove.
+// The box holds one Literature tree with --heads Term heads and two levels of Math citers.
+// Each workload edits `bk/3` through the box's own `zt mcp` before timing the first read.
+// Exits 1 above a bound. `zt down` runs at the end, and the box folder is left for inspection.
 
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 
 const args = {};
 for (let i = 2; i < process.argv.length; i += 2) args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
@@ -28,6 +24,8 @@ const boundCard = Number(args['bound-card'] || 500);
 const boundPing = Number(args['bound-ping'] || 100);
 if (!zt || !box) throw new Error('--zt and --box are required');
 if (port === 4717) throw new Error('port 4717 is the live box; use a test port');
+if (!Number.isInteger(heads) || heads < 5) throw new Error('--heads must be an integer of at least 5');
+if (!Number.isInteger(rounds) || rounds < 1) throw new Error('--rounds must be a positive integer');
 if (fs.existsSync(box) && fs.readdirSync(box).length) throw new Error(`${box} is not empty`);
 
 const config = path.join(box, 'config');
@@ -38,26 +36,38 @@ fs.writeFileSync(path.join(config, 'config.toml'), `archive_root=${archive}\n`);
 const env = { ...process.env, ZT_CONFIG_DIR: config, ZT_GUI_PORT: String(port) };
 const run = (...argv) => spawnSync(zt, argv, { env, encoding: 'utf8' });
 
-function label(n) {
-  let s = '';
-  while (n > 0) { n -= 1; s = String.fromCharCode(97 + (n % 26)) + s; n = Math.floor(n / 26); }
-  return s;
-}
-
-function fill() {
-  const db = new DatabaseSync(path.join(archive, 'zt.sqlite3'));
-  const insert = db.prepare(`INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, term_name)
-                             VALUES(?, ?, 0, ?, ?, ?, 'agent', ?, ?)`);
-  db.exec('BEGIN');
-  insert.run(null, 'bk', 1, '@book{bk, title={B}}', '# 书\n\n索引。\n', 'idea', null);
-  let table = '# 术语表\n\n术语表\n\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n';
+async function fill(mcp) {
+  await mcp.call('create_literature', { bibtex: '@book{bk, title={B}}' });
+  let table = '## 术语表\n\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n';
   for (let n = 1; n <= heads; n++) table += `| 术语${n} | — | 意思${n} | §${n} |\n`;
-  insert.run('bk/1', null, 0, null, table, 'term', null);
-  for (let n = 1; n <= heads; n++) insert.run(`bk/1|${label(n)}`, null, 0, null, `# 术语${n}\n\n术语${n}的定义。\n`, 'term', `术语${n}`);
-  insert.run('bk/2', null, 0, null, '# 用到术语的卡\n\n这里用到[[术语5@bk/1|e]]。\n', 'idea', null);
-  insert.run('bk/3', null, 0, null, '# 别处的卡\n\n第0版。\n', 'idea', null);
-  db.exec('COMMIT');
-  db.close();
+  await mcp.call('create_successor', { at: 'bk', title: '术语表', type: 'term', body: table });
+  const items = [];
+  const create = (at, title, body, fields = {}) => {
+    const id = `card-${items.length + 1}`;
+    items.push({
+      op_key: `cold-card/fixture/1/create/${id}`,
+      client_ref: id,
+      tool: 'create_successor',
+      arguments: { at, title, body, ...fields },
+    });
+  };
+  for (let n = 1; n <= heads; n++) {
+    const term = `术语${n}`;
+    create('bk/1', term, `${term}的定义。`, { kind: 'side', type: 'term', term });
+  }
+  create('bk/1', '用到术语的卡', '这里用到[[术语5@bk/1|e]]。');
+  create('bk/2', '别处的卡', '第0版。');
+  create('bk/3', '定义', '(H1) 条件。\n- (C1) 定义条款。', { type: 'model', form: 'definition' });
+  create('bk/4', '例子', '满足 (H1)。', { kind: 'side', facet: '例子' });
+  create('bk/4', '非例', '依赖 [[bk/4]]。不满足 (C1)。', { kind: 'side', facet: '非例' });
+  for (let n = 5; n <= 20; n++) {
+    const premise = n <= 12 ? 4 : n - 8;
+    create(`bk/${n - 1}`, `定理 ${n}`, '定理陈述。', { type: 'model', form: 'theorem' });
+    create(`bk/${n}`, '证明', `依赖 [[bk/${premise}]]。`, { kind: 'side', facet: '证明：第一步' });
+  }
+  for (let start = 0; start < items.length; start += 64) {
+    await mcp.call('apply_batch', { items: items.slice(start, start + 64) });
+  }
 }
 
 class Mcp {
@@ -94,6 +104,7 @@ class Mcp {
 }
 
 const base = `http://127.0.0.1:${port}`;
+const workloads = { term: 'bk/2', math: 'bk/4|b' };
 async function timed(url, token) {
   const start = performance.now();
   const response = await fetch(base + url, { headers: { 'X-ZT-Token': token } });
@@ -101,31 +112,57 @@ async function timed(url, token) {
   return { ms: Math.round(performance.now() - start), status: response.status, body };
 }
 
+function checkCard(kind, at, response) {
+  if (response.status !== 200) throw new Error(`read ${at} returned HTTP ${response.status}: ${response.body.slice(0, 300)}`);
+  const card = JSON.parse(response.body);
+  if (card.address !== at) throw new Error(`read ${at} returned ${card.address}`);
+  if (kind === 'term' && !card.html?.includes('data-meaning="意思5"')) {
+    throw new Error(`the Term link on ${at} has no meaning`);
+  }
+  if (kind === 'math' && (card.model?.head?.address !== 'bk/4' || card.model.math?.load !== 8)) {
+    throw new Error(`the Math unit on ${at} did not report eight citers`);
+  }
+}
+
 let exit = 0;
 const up = run('up');
 if (up.status !== 0) throw new Error(`zt up failed: ${up.stderr || up.stdout}`);
+let mcp;
 try {
-  fill();
+  mcp = new Mcp();
+  await mcp.init();
+  await fill(mcp);
   const page = await (await fetch(base + '/')).text();
   const token = page.match(/name="zt-token" content="([0-9a-f]+)"/)[1];
-  const warm = await timed('/api/card?at=bk%2F2', token);
-  if (!warm.body.includes('data-meaning=\\"意思5\\"')) throw new Error(`the Term link has no meaning: ${warm.body.slice(0, 300)}`);
-  const mcp = new Mcp();
-  await mcp.init();
+  const baseline = await timed('/api/card?at=bk', token);
+  if (baseline.status !== 200) throw new Error(`read bk returned HTTP ${baseline.status}`);
   const results = [];
+  const worst = { card: 0, ping: 0 };
+  let revision = 0;
   for (let round = 1; round <= rounds; round++) {
-    await mcp.call('edit_card', { at: 'bk/3', text: `# 别处的卡\n\n第${round}版。\n` });
-    const card = timed('/api/card?at=bk%2F2', token);
-    await new Promise((r) => setTimeout(r, 20));
-    const ping = await timed('/api/ping', token);
-    results.push({ round, card: (await card).ms, ping: ping.ms });
+    const result = { round };
+    for (const [kind, at] of Object.entries(workloads)) {
+      const url = `/api/card?at=${encodeURIComponent(at)}`;
+      await mcp.call('edit_card', { at: 'bk/3', text: `# 别处的卡\n\n第${++revision}版。\n` });
+      const [cold, ping] = await Promise.all([
+        timed(url, token),
+        new Promise((resolve) => setTimeout(resolve, 20)).then(() => timed('/api/ping', token)),
+      ]);
+      checkCard(kind, at, cold);
+      if (ping.status !== 200) throw new Error(`ping returned HTTP ${ping.status}`);
+      const warm = await timed(url, token);
+      checkCard(kind, at, warm);
+      result[kind] = { cold: cold.ms, warm: warm.ms, ping: ping.ms };
+      worst.card = Math.max(worst.card, cold.ms, warm.ms);
+      worst.ping = Math.max(worst.ping, ping.ms);
+    }
+    results.push(result);
   }
-  mcp.close();
-  const worst = { card: Math.max(...results.map((r) => r.card)), ping: Math.max(...results.map((r) => r.ping)) };
   const ok = worst.card <= boundCard && worst.ping <= boundPing;
-  console.log(JSON.stringify({ zt, heads, warm: warm.ms, rounds: results, worst, bounds: { card: boundCard, ping: boundPing }, ok }));
+  console.log(JSON.stringify({ zt, heads, workloads, rounds: results, worst, bounds: { card: boundCard, ping: boundPing }, ok }));
   if (!ok) exit = 1;
 } finally {
+  mcp?.close();
   run('down');
 }
 process.exit(exit);

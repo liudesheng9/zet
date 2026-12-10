@@ -734,3 +734,100 @@ fn up_opens_the_facets_of_an_archive_written_by_zt_0_6() {
         "the table is rebuilt once"
     );
 }
+
+#[test]
+fn lent_report_excludes_rejected_single_card_whole_head_import() {
+    let home = TestHome::new();
+    let mut mcp = home.mcp();
+    mcp.ok("create_topic", json!({ "title": "Lender topic" }));
+    mcp.ok(
+        "create_successor",
+        json!({ "at": "0/0", "type": "model", "title": "Lender model" }),
+    );
+    mcp.ok(
+        "create_successor",
+        json!({ "at": "0/1", "kind": "side", "facet": "设定", "title": "Lender setting" }),
+    );
+    mcp.ok("create_topic", json!({ "title": "Borrower topic" }));
+    mcp.ok(
+        "create_successor",
+        json!({ "at": "1/0", "type": "model", "title": "Borrower model",
+            "body": "**引入**\n\n- 单卡 [[0/1]]" }),
+    );
+
+    let borrower = mcp.ok("get_model", json!({ "at": "1/1" }));
+    assert_eq!(borrower["imports"], json!([]));
+    assert_eq!(borrower["build"]["import_target"][0]["target"], "0/1");
+
+    let lender = mcp.ok("get_model", json!({ "at": "0/1" }));
+    assert_eq!(lender["lent"], json!([]), "{}", lender["lent"]);
+}
+
+#[test]
+fn division_starts_resolve_promoted_handles() {
+    let home = TestHome::new();
+    let mut mcp = home.mcp();
+    mcp.ok("create_topic", json!({ "title": "Firm decisions" }));
+    mcp.ok(
+        "create_successor",
+        json!({ "at": "0/0", "type": "model", "title": "Investment model" }),
+    );
+    mcp.ok(
+        "create_successor",
+        json!({ "at": "0/1", "kind": "side", "facet": "设定", "title": "Firm and workers" }),
+    );
+    mcp.ok(
+        "create_successor",
+        json!({ "at": "0/1|a", "facet": "第 1 章", "title": "Investment",
+            "body": "依赖 [[0/1|a]]。" }),
+    );
+    mcp.ok(
+        "create_successor",
+        json!({ "at": "0/1|a|1", "kind": "side", "facet": "结果", "title": "Investment result",
+            "body": "依赖 [[0/1|a|1]]。" }),
+    );
+    let tree = mcp.ok(
+        "create_connection_tree",
+        json!({ "title": "Draft chapter", "workspace": "agent" }),
+    );
+    let handle = format!("{}#1", tree["tree"].as_str().unwrap());
+    mcp.ok(
+        "create_connection_card",
+        json!({ "tree": tree["tree"], "parent_coord_id": tree["root_coord_id"],
+            "title": "Wages", "body": "依赖 [[0/1|a|1]]。" }),
+    );
+    let chapter = "0/1|a|2";
+    let plan = mcp.ok("promote_card", json!({ "at": handle, "to": chapter }));
+    let promoted = mcp.ok(
+        "promote_card",
+        json!({ "at": handle, "to": chapter, "confirm": plan["confirm"],
+            "plan_hash": plan["plan_hash"], "expected_revision": plan["expected_revision"] }),
+    );
+    assert_eq!(promoted["applied"], true);
+    mcp.ok("edit_card", json!({ "at": chapter, "facet": "第 2 章" }));
+    mcp.ok(
+        "edit_card",
+        json!({ "at": "0/1", "body": format!(
+            "**分部**\n\n- 投资：[[0/1|a|1]] 起\n- 工资：[[{handle}]] 起"
+        ) }),
+    );
+
+    let model = mcp.ok("get_model", json!({ "at": "0/1" }));
+    let blocks = model["blocks"].as_array().expect("model blocks");
+    let block = |at: &str| {
+        blocks
+            .iter()
+            .find(|block| block["head"] == at)
+            .unwrap_or_else(|| panic!("no block starts at {at}"))
+    };
+    assert_eq!(block("0/1|a|1")["part"], "投资");
+    let wages = block(chapter);
+    assert_eq!(wages["kind"], "chapter");
+    assert_eq!(
+        model["build"]["parts"],
+        json!([]),
+        "{}",
+        model["build"]["parts"]
+    );
+    assert_eq!(wages["part"], "工资");
+}

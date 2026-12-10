@@ -564,6 +564,7 @@ The Lock paragraph itself is checked end to end by `scripts/book-digest/tests/ag
 
 ## Change history
 
+- `2026-12-09` — `Scope::owners`, `Scope::theories`, and `read::model` resolve promoted Handle aliases to canonical filing addresses cleanly (`docs/model-math-highlighting-lag-proposal.en.md`).
 - `2026-12-08` — Batch edit guards, live replay bindings, scoped Link pagination, and version-specific JSON-RPC response shapes match the current server.
 
 - `2026-12-08` — `src/read.rs` shares address and Coordinate resolution across Card reads, reuses projections for canonical addresses, and groups Link lists by source during body parsing. Register and hub reads batch authored body lookups through `src/hub.rs`.

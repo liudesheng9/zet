@@ -47,10 +47,11 @@
 
   async function api(path, body, signal, current) {
     const options = { headers: { 'X-ZT-Token': TOKEN }, signal };
+    const writing = body !== undefined && !readPosts.has(path)
+      && !(path === 'connection' && connectionReads.has(body.tool));
     // A change to the Cards may move or delete Cards on a Spread; the server rewrites the
     // Spreads it holds, so it must hold the latest ones first.
-    if (body !== undefined && path !== 'spreads' && !readPosts.has(path)
-      && !(path === 'connection' && connectionReads.has(body.tool))) await spreads.flush();
+    if (writing && path !== 'spreads') await spreads.flush();
     // The reader can leave a station while its write waits for the Table's save.
     if (current && !current()) return null;
     if (body !== undefined) {
@@ -82,6 +83,7 @@
       if (data.check) error.check = data.check;
       throw error;
     }
+    if (writing && data && data.applied !== false && data.saved !== false && !data.confirm) clearCardCache();
     return data;
   }
 
@@ -104,6 +106,13 @@
     let timer;
     return (...args) => { clearTimeout(timer); timer = setTimeout(() => fn(...args), ms); };
   };
+  function onNextFrame(draw) {
+    let frame = null;
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => { frame = null; draw(); });
+    };
+  }
   const store = {
     get(key) { try { return localStorage.getItem(key); } catch { return null; } },
     set(key, value) { try { localStorage.setItem(key, value); } catch { /* private mode */ } },
@@ -726,7 +735,7 @@
       document.addEventListener('mouseover', (event) => {
         if (!isOpen() || !frame) return;
         const chip = event.target.closest?.('a.zt-link[data-target]');
-        const target = chip ? chip.dataset.target : null;
+        const target = chip ? (chip.dataset.canonical || chip.dataset.target) : null;
         if (target === lit) return;
         lit = target;
         frame.contentWindow?.postMessage({ zt: 'hl', target }, '*');
@@ -800,6 +809,8 @@
       const print = figure.querySelector('iframe.zt-chart-frame[data-chart]');
       if (!print || closing) return;
       if (isOpen() && source === figure) { show(index); return; }
+      lit = null;
+      clearLit();
       if (source) source.classList.remove('lifted');
       source = figure;
       parts = print.ztParts || [];
@@ -909,7 +920,7 @@
         clearLit();
         if (!target) return;
         for (const one of document.querySelectorAll('.card .md a.zt-link[data-target]')) {
-          if (one.dataset.target === target) one.classList.add('zt-lit');
+          if ((one.dataset.canonical || one.dataset.target) === target) one.classList.add('zt-lit');
         }
       },
     };
@@ -2265,7 +2276,7 @@
     if (pointerAbort) pointerAbort.abort();
     pointerAbort = new AbortController();
     const signal = pointerAbort.signal;
-    const navigation = { hash, pending: true };
+    const navigation = { hash, pending: true, pendingTarget: null };
     state.navigation = navigation;
     const current = () => pointerLoads.isLatest(seq) && location.hash === navigation.hash;
     try {
@@ -2273,8 +2284,9 @@
       if (pointer && /\+\d+$/.test(pointer)) { go(pointer.split('+')[0]); return; }
       if (parsed.kind === 'card' && /^~\d+$/.test(pointer)) { openConnTree(pointer); return; }
       if (hash !== state.routeHash) finder.close();
-      nav.arrive(parsed.kind === 'place' ? 'place:' + pointer : pointer);
-      showPending(pointer, seq);
+      const target = parsed.kind === 'place' ? 'place:' + pointer : pointer;
+      nav.arrive(target);
+      showPending(target, seq);
       if (parsed.kind === 'card' && /^~\d+#\d+$/.test(pointer)) {
         const listed = await connApi(coordinateRead(), { at: pointer }, signal);
         if (!current()) return;
@@ -2289,8 +2301,10 @@
         return;
       }
       for (let attempt = 0; current(); attempt++) {
+        const revision = cardRevision();
+        let selection;
         try {
-          const selection = await readSelection(parsed, signal);
+          selection = await readSelection(parsed, signal, state.overview, { fresh: attempt > 0 });
           if (!current()) return;
           const host = selection.conn?.tree || selection.tree;
           if (host && state.revision != null && !PORTABLE) requireCoherent(host.archive_revision >= state.revision);
@@ -2306,7 +2320,12 @@
           return;
         } catch (error) {
           if (!current()) return;
-          if (error.code === 'archive_moved' && attempt < 2) continue;
+          if (error.code === 'archive_moved') {
+            if (parsed.kind === 'card') evictCardRead(pointer, state.card?.model?.head?.address, revision);
+            const treeId = selection?.prepared?.treeId ?? (parsed.kind === 'card' ? addressTree(pointer) : null);
+            if (treeId) preparedTrees.delete(treeId);
+            if (attempt < 2) continue;
+          }
           if (parsed.kind !== 'card' || !missingCardRead(error)) throw error;
           const target = await resolveTarget(pointer, signal).catch(() => null);
           if (!current()) return;
@@ -2470,9 +2489,12 @@
     return null;
   }
 
-  async function readSelection(parsed, signal, overview = state.overview) {
+  async function readSelection(parsed, signal, overview = state.overview, options = {}) {
     if (parsed.kind === 'root') return {};
-    const treeRead = (id, revision) => readTree(id, revision, signal, overview);
+    const treeRead = (id, revision) => {
+      if (options.fresh) preparedTrees.delete(id);
+      return readTree(id, revision, signal, overview);
+    };
     if (parsed.kind !== 'card') return readStation(parsed, treeRead, signal);
     const pointer = parsed.value;
     // A part shared by several models opens as a member of the model the reader came from.
@@ -2480,10 +2502,12 @@
     const predictedTree = pointer.includes('/') ? addressTree(pointer)
       : ((overview === state.overview ? state.overviewTreesById.has(pointer) : overview?.trees.some((tree) => tree.tree === pointer))
         ? pointer : null);
-    const revision = overview?.revision;
-    const cardRead = api('card?at=' + enc(pointer) + '&places=1' + (via ? '&via=' + enc(via) : ''), undefined, signal);
+    const revision = overview?.revision ?? cardRevision();
+    const cardRead = options.fresh
+      ? readCardWithPlaces(pointer, via, revision, signal, options)
+      : readCardWithPlaces(pointer, via, revision, signal);
     // The guessed request may fail for an alias. Only the tree named by the Card is required.
-    const guessed = predictedTree && !cachedTree(predictedTree, revision)
+    const guessed = predictedTree && (options.fresh || !cachedTree(predictedTree, revision))
       ? treeRead(predictedTree, revision).then((entry) => ({ entry }), (error) => ({ error })) : null;
     const card = await cardRead;
     const selectedTree = async () => {
@@ -2528,16 +2552,18 @@
     const reader = $('#reader');
     reader.classList.remove('pending', 'slow');
     reader.querySelector('.reader-wait')?.remove();
-    for (const node of document.querySelectorAll('.node.pending-target')) node.classList.remove('pending-target');
+    const navigation = state.navigation;
+    navigation.pendingTarget = null;
+    map.markPending();
     if (!address) return;
     const started = performance.now();
     const mark = () => {
-      if (!pointerLoads.isLatest(seq)) return;
+      if (!pointerLoads.isLatest(seq) || !navigation.pending) return;
       const stage = ZtLayout.pendingStage(performance.now() - started);
       if (stage === 'none') return;
       reader.classList.add('pending');
-      const target = document.querySelector(`.node[data-address="${CSS.escape(address)}"]`);
-      if (target) target.classList.add('pending-target');
+      navigation.pendingTarget = address;
+      map.markPending();
       if (stage === 'slow' && !reader.classList.contains('slow')) {
         reader.classList.add('slow');
         reader.prepend(h('p', { class: 'reader-wait', role: 'status', text: `The box is busy · fetching ${address}` }));
@@ -2558,6 +2584,7 @@
 
   function takeOverview(overview, prints) {
     const changed = overview.revision !== state.revision || overview.fingerprint !== state.fingerprint;
+    if (overview.revision !== state.revision) clearCardCache(overview.revision);
     if (changed && state.overview) {
       resolveGeneration++;
       state.resolvedCache.clear();
@@ -2607,6 +2634,7 @@
         Object.assign(flight, { revision: overview.revision, fingerprint: overview.fingerprint, locks: overview.locks });
         const prints = treePrints(overview);
         const changed = overview.revision !== state.revision || overview.fingerprint !== state.fingerprint;
+        if (changed) clearCardCache(overview.revision);
         const navigation = state.navigation;
         const hash = state.routeHash;
         const selected = () => state.navigation === navigation && !navigation?.pending && hash === location.hash;
@@ -3733,9 +3761,15 @@
     /** Write a node's class only when it changed (#240), keeping its transient marks. */
     function setClass(el, base) {
       if (el.ztBase === base) return;
-      const keep = ['entering', 'leaving', 'in-span'].filter((mark) => el.classList.contains(mark));
+      const keep = ['entering', 'leaving', 'in-span', 'pending-target'].filter((mark) => el.classList.contains(mark));
       el.className = keep.length ? base + ' ' + keep.join(' ') : base;
       el.ztBase = base;
+    }
+
+    function syncPending(el) {
+      const target = state.navigation?.pending ? state.navigation.pendingTarget : null;
+      const { address, coordId } = el.dataset;
+      el.classList.toggle('pending-target', Boolean(target && (address === target || (coordId && 'place:' + coordId === target))));
     }
 
     function content(el, card, n, outline) {
@@ -3979,7 +4013,9 @@
           const card = outline.card.get(n.address);
           el.dataset.address = card.address;
           if (state.byCoordId.has(n.address)) el.dataset.coordId = n.address;
+          else delete el.dataset.coordId;
           content(el, card, n, outline);
+          syncPending(el);
           el.classList.toggle('in-span', span.has(card.address));
           if (partStarts.has(n.address)) el.dataset.part = partStarts.get(n.address);
           else delete el.dataset.part;
@@ -4290,6 +4326,10 @@
 
     return {
       render,
+      markPending() {
+        for (const el of els.values()) syncPending(el);
+        for (const el of leaving) syncPending(el);
+      },
       // The stage counts the lens's Cards, not its bundles and not the drawn elements.
       shownCount: () => (view ? view.nodes.filter((n) => n.kind !== 'bundle').length : 0),
       fit() {
@@ -6557,7 +6597,7 @@
           title: spreads.has(card.address) ? 'Put it back in the box' : 'Lay it on the Table beside the cards you are gathering (P: with every card it relates to)',
           cls: 'table-btn',
         }),
-        isStudied(card) ? actionButton('Study', 's', () => study.open(card.address), {
+        isStudied(card) ? actionButton('Study', 's', () => study.open(card.address, undefined, { via: card.model?.head?.address }), {
           title: isUnit(card.model) ? 'Take the unit out onto the study desk: one station at a time, in the reading mode you chose' : 'Study the whole theory on the desk: orient, each main result after what it needs, connect, recall',
           cls: 'study-btn',
         }) : null,
@@ -6888,11 +6928,9 @@
         threads.append(group);
       }
     };
-    // Draw once the board is on the page (measuring forces layout, even in a background tab,
-    // where resize notifications wait for the next rendered frame), and again whenever it
-    // resizes. The threads are absolutely placed and never resize the board, so this cannot loop.
-    setTimeout(draw);
-    new ResizeObserver(draw).observe(board);
+    const scheduleDraw = onNextFrame(draw);
+    setTimeout(scheduleDraw);
+    new ResizeObserver(scheduleDraw).observe(board);
 
     // The reasons behind the open part's relations, in its own and its neighbours' words:
     // what it rests on, what rests on it, then its other relations.
@@ -7207,6 +7245,7 @@
       const tabText = PLAIN[b.kind] || (lv === 'focus' ? headLabel(b.facet) : (compactSub ? `${shortName(b.id)} · ${compactSub}` : shortName(b.id)));
       const node = h('div', {
         class: `mbn-node level-${lv}` + (isOpen ? ' open' : '') + (b.head === here ? ' here' : '') + (unanchored.has(b.id) ? ' unanchored' : '') + (holdsHit(b) ? ' found' : ''),
+        dataset: { block: b.id, at: b.head },
         role: 'button', tabindex: '0',
         title: `${b.part ? b.part + ' · ' : ''}${full}${b.members > 1 ? ` · ${b.members} 张` : ''}${holdsHit(b) ? ' · holds a search hit' : ''}`,
         onclick: () => openBlock(b),
@@ -7222,7 +7261,6 @@
             headline(b),
             lentFlag(),
           ]);
-      node.dataset.block = b.id;
       node.zt = { level: lv, full: lv === 'far' ? null : [...node.childNodes], tab: lv === 'far' ? null : asTab() };
       node.style.setProperty('--tilt', `${ZtLayout.tilt(b.head)}deg`);
       // Pointing at a card draws its own lines and lifts every card it is linked with.
@@ -7635,9 +7673,15 @@
     if (bridgeEdge) {
       return [label, bridgeView(model, bridgeEdge, { nameOf, headLabel, partOf, here, index, blocks, up: isUp(bridgeEdge) }), buildFaults(model)];
     }
-    setTimeout(settle);
-    let lastWidth = 0;
-    new ResizeObserver(() => { if (net.clientWidth && net.clientWidth !== lastWidth) { lastWidth = net.clientWidth; settle(); } }).observe(net);
+    let lastWidth;
+    const scheduleSettle = onNextFrame(() => {
+      const width = net.clientWidth;
+      if (width === lastWidth) return;
+      lastWidth = width;
+      settle();
+    });
+    setTimeout(scheduleSettle);
+    new ResizeObserver(scheduleSettle).observe(net);
     return [label, board, buildFaults(model)];
   }
 
@@ -7744,20 +7788,59 @@
   /** A unit or a Theory Card: what the study desk opens on. */
   const isStudied = (card) => Boolean(card && (isUnit(card.model) || (isTheory(card.model) && card.model.head.address === card.address)));
 
-  // The Cards of a unit, read once per change of the archive.
-  const cardCache = { fingerprint: null, cards: new Map() };
-  function cardAt(address) {
-    if (cardCache.fingerprint !== state.fingerprint) {
-      cardCache.fingerprint = state.fingerprint;
-      cardCache.cards.clear();
-    }
-    let card = cardCache.cards.get(address);
-    if (!card) {
-      card = api('card?at=' + enc(address));
-      card.catch(() => cardCache.cards.delete(address));
-      cardCache.cards.set(address, card);
-    }
+  const MAX_CARD_CACHE = 24;
+  const cardCache = { revision: null, cards: new Map() };
+  const cardRevision = () => state.overview?.revision ?? state.revision;
+  const cardReadKey = (revision, address, via, places) => JSON.stringify([revision, address, via || '', places]);
+  const cardReadPath = (address, via) => 'card?at=' + enc(address) + (via ? '&via=' + enc(via) : '');
+
+  function clearCardCache(revision = cardRevision()) {
+    // Replacing the map also prevents an earlier navigation read from filling it after a write.
+    Object.assign(cardCache, { revision, cards: new Map() });
+  }
+
+  function currentCardCache(revision) {
+    if (cardCache.revision !== revision) clearCardCache(revision);
+    return cardCache.cards;
+  }
+
+  function evictCardRead(address, via, revision) {
+    const { cards } = cardCache;
+    cards.delete(cardReadKey(revision, address, via, false));
+    cards.delete(cardReadKey(revision, address, via, true));
+  }
+
+  async function readCardWithPlaces(address, via, revision, signal, { fresh = false } = {}) {
+    const cards = revision === cardRevision() ? currentCardCache(revision) : null;
+    if (fresh) evictCardRead(address, via, revision);
+    const key = cardReadKey(revision, address, via, true);
+    const cached = cards && lruGet(cards, key);
+    if (cached) return cached;
+    // Keep the transport private to this navigation until it completes. A superseded move can
+    // abort its request without aborting a reader on the study desk or the board.
+    const pending = api(cardReadPath(address, via) + '&places=1', undefined, signal);
+    const card = await pending;
+    if (cards && !signal?.aborted && revision === cardRevision() && cards === cardCache.cards
+      && sameRevision(card, revision) && !cards.has(key)) lruSet(cards, key, pending, MAX_CARD_CACHE);
     return card;
+  }
+
+  function cardAt(address, { via } = {}) {
+    const revision = cardRevision();
+    const cards = currentCardCache(revision);
+    const key = cardReadKey(revision, address, via, false);
+    const cached = lruGet(cards, cardReadKey(revision, address, via, true)) ?? lruGet(cards, key);
+    if (cached) return cached;
+    const pending = api(cardReadPath(address, via)).then((card) => {
+      requireCoherent(sameRevision(card, revision) && cardRevision() === revision && cards === cardCache.cards);
+      return card;
+    });
+    pending.catch(discard);
+    return lruSet(cards, key, pending, MAX_CARD_CACHE);
+
+    function discard() {
+      if (cardCache.cards.get(key) === pending) cardCache.cards.delete(key);
+    }
   }
   /** The labels (H1, C2, ...) a Card names, in its facet, title, or body. */
   const labelsOf = (card) => ZtLayout.labelsIn(`${card.facet || ''} ${card.title || ''} ${card.body || ''}`);
@@ -7828,30 +7911,50 @@
    */
   function wireLabels(listen, { scope = () => listen, ready, onLift } = {}) {
     // The Card that holds the chip the reader points at stays where it is.
-    const lift = (label, on, from) => {
-      for (const chip of scope().querySelectorAll(`.lchip[data-label="${label}"]`)) chip.classList.toggle('on', on);
-      for (const node of scope().querySelectorAll('[data-labels]')) {
+    const lift = (container, from, on) => {
+      const label = from.dataset.label;
+      for (const chip of container.querySelectorAll(`.lchip[data-label="${label}"]`)) chip.classList.toggle('on', on);
+      for (const node of container.querySelectorAll('[data-labels]')) {
         if (node.dataset.labels.split(' ').includes(label)) node.classList.toggle('lchip-lift', on && !node.contains(from));
       }
       onLift?.(label, on);
     };
     let pointed = null;
-    const enter = (event) => {
-      const chip = event.target.closest?.('.lchip');
-      if (!chip || pointed === chip.dataset.label) return;
-      pointed = chip.dataset.label;
-      Promise.resolve(ready?.()).then(() => { if (pointed === chip.dataset.label) lift(pointed, true, chip); });
+    let focused = null;
+    let lit = null;
+    const update = () => {
+      const chip = pointed ?? focused;
+      const container = scope();
+      if (lit && (lit.chip !== chip || lit.container !== container)) {
+        lift(lit.container, lit.chip, false);
+        lit = null;
+      }
+      if (!chip || lit || !container.isConnected) return;
+      const paint = () => {
+        if (lit || (pointed ?? focused) !== chip || scope() !== container || !container.isConnected) return;
+        lift(container, chip, true);
+        lit = { chip, container };
+      };
+      const pending = ready?.();
+      if (pending) pending.then(paint);
+      else paint();
     };
-    const leave = (event) => {
-      const chip = event.target.closest?.('.lchip');
-      if (!chip || !pointed) return;
-      lift(pointed, false);
-      pointed = null;
+    const track = (enter, leave, set) => {
+      listen.addEventListener(enter, (event) => {
+        const chip = event.target.closest?.('.lchip');
+        if (!chip) return;
+        set(chip);
+        update();
+      });
+      listen.addEventListener(leave, (event) => {
+        const chip = event.target.closest?.('.lchip');
+        if (!chip || event.relatedTarget?.closest?.('.lchip') === chip) return;
+        set(null);
+        update();
+      });
     };
-    listen.addEventListener('pointerover', enter);
-    listen.addEventListener('pointerout', leave);
-    listen.addEventListener('focusin', enter);
-    listen.addEventListener('focusout', leave);
+    track('pointerover', 'pointerout', (chip) => { pointed = chip; });
+    track('focusin', 'focusout', (chip) => { focused = chip; });
   }
 
   /** On a unit's Model Card in the reader: chips on its statement lift the model board's slips. */
@@ -7859,16 +7962,27 @@
     const model = card.model;
     if (!isUnit(model) || model.head.address !== card.address) return;
     chipLabels(root);
+    const scope = () => root.closest('.card') || root;
+    const partLabels = model.math?.part_labels;
+    const entries = partLabels == null ? null : Object.entries(partLabels);
+    const apply = (container, labels) => {
+      const byAddress = new Map(labels);
+      for (const slip of container.querySelectorAll('.mb-slip[data-at], .mbn-node[data-at]')) {
+        const names = byAddress.get(slip.dataset.at);
+        if (names) slip.dataset.labels = Array.isArray(names) ? names.join(' ') : names;
+      }
+    };
     let filled = null;
-    const ready = () => (filled ||= Promise.all(model.parts.map((part) => cardAt(part.address).catch(() => null)))
-      .then((parts) => unitLabels(parts.filter(Boolean))))
-      .then((entries) => {
-        for (const [address, labels] of entries) {
-          const slip = document.querySelector(`.mb-slip[data-at="${CSS.escape(address)}"]`);
-          if (slip && labels) slip.dataset.labels = labels;
-        }
+    const ready = () => {
+      const container = scope();
+      if (entries) { apply(container, entries); return; }
+      filled ||= Promise.all(model.parts.map((part) => cardAt(part.address).catch(() => null)))
+        .then((parts) => unitLabels(parts.filter(Boolean)));
+      return filled.then((labels) => {
+        if (container.isConnected && scope() === container) apply(container, labels);
       });
-    wireLabels(root, { scope: () => document.querySelector('#reader') || root, ready });
+    };
+    wireLabels(root, { scope, ready });
   }
 
   // ------------------------------------------------------------ tool tabs
@@ -8040,7 +8154,8 @@
     const board = h('div', { class: 'theory-board' + (review ? ' review' : '') }, toolsEdge, field, usersEdge);
 
     // Ink: the open unit, its premises and users, the main results and objects; the rest recedes.
-    let open = openUnit || null;
+    const open = openUnit || null;
+    let pointed = null;
     const paint = (focus) => {
       for (const [address, node] of nodes) {
         node.classList.remove('here', 'near', 'keep', 'far');
@@ -8053,10 +8168,15 @@
       }
     };
     field.addEventListener('pointerover', (event) => {
-      const node = event.target.closest('.tb-unit');
-      if (node) paint(node.dataset.at);
+      const address = event.target.closest('.tb-unit')?.dataset.at ?? null;
+      if (address === pointed) return;
+      pointed = address;
+      paint(pointed ?? open);
     });
-    field.addEventListener('pointerleave', () => paint(open));
+    field.addEventListener('pointerleave', () => {
+      pointed = null;
+      paint(open);
+    });
 
     // A thread runs from a premise down to the unit that cites it; from an axiom, up.
     const draw = () => {
@@ -8089,10 +8209,11 @@
           threads.append(group);
         }
       }
-      paint(open);
+      paint(pointed ?? open);
     };
-    setTimeout(draw);
-    new ResizeObserver(draw).observe(field);
+    const scheduleDraw = onNextFrame(draw);
+    setTimeout(scheduleDraw);
+    new ResizeObserver(scheduleDraw).observe(field);
     paint(open);
     return board;
   }
@@ -8108,7 +8229,7 @@
       return h('button', {
         class: 'tb-stop' + (main ? ' main' : ''),
         title: `Study ${unit.form} ${address} — ${unit.title}`,
-        onclick: () => study.open(theory.address, 'learn', { unit: address }).catch(fail),
+        onclick: () => study.open(theory.address, 'learn', { unit: address, via: theory.model?.head?.address }).catch(fail),
       }, h('span', { class: 'tb-form', text: unit.form }), h('span', { class: 'tb-title' }, titleNodes(bareTitle(unit.title))));
     };
     return h('div', { class: 'tb-path', 'aria-label': 'Study path' },
@@ -8190,32 +8311,43 @@
    */
   const study = (() => {
     const desk = {
-      node: null, run: null, units: new Map(), stations: [], at: 0, turned: new Set(),
+      node: null, run: null, revision: null, units: new Map(), stations: [], at: 0, turned: new Set(),
       cards: new Map(), labels: new Map(), fan: false, nest: [],
     };
+    let studyGeneration = 0;
     const isOpen = () => Boolean(desk.node);
     const station = () => desk.stations[desk.at];
 
-    async function read(addresses) {
-      const missing = [...new Set(addresses)].filter((at) => at && !desk.cards.has(at));
-      const cards = await Promise.all(missing.map((at) => cardAt(at).catch(() => null)));
-      for (const card of cards) if (card) desk.cards.set(card.address, card);
+    function beginRead() {
+      const generation = ++studyGeneration;
+      const revision = cardRevision();
+      const fingerprint = state.fingerprint;
+      return { revision, current: () => generation === studyGeneration && revision === cardRevision()
+        && fingerprint === state.fingerprint };
+    }
+
+    async function read(addresses, cards, current) {
+      const missing = [...new Set(addresses)].filter((at) => at && !cards.has(at));
+      const replies = await Promise.all(missing.map((at) => cardAt(at).catch(() => null)));
+      if (!current()) return;
+      for (const card of replies) if (card) cards.set(card.address, card);
     }
 
     /** Read a unit: its Model Card, its parts, and the Cards its stations lay beside them. */
-    async function readUnit(head) {
-      if (desk.units.has(head)) return desk.units.get(head);
-      const card = desk.cards.get(head) || await cardAt(head).catch(() => null);
-      if (!card || !isUnit(card.model) || card.model.head.address !== head) return null;
-      desk.cards.set(head, card);
+    async function readUnit(head, { cards, units, labels }, current) {
+      if (units.has(head)) return units.get(head);
+      const card = cards.get(head) || await cardAt(head).catch(() => null);
+      if (!current() || !card || !isUnit(card.model) || card.model.head.address !== head) return null;
+      cards.set(head, card);
       const model = card.model;
       const members = [head, ...model.parts.map((part) => part.address)];
       const beside = (model.math.study || []).flatMap((s) => [...s.focus, ...s.companions, ...(s.details || [])]);
-      await read([...members, ...beside]);
-      for (const [address, labels] of unitLabels(members.map((at) => desk.cards.get(at)).filter(Boolean))) desk.labels.set(address, labels);
+      await read([...members, ...beside], cards, current);
+      if (!current()) return null;
+      for (const [address, names] of unitLabels(members.map((at) => cards.get(at)).filter(Boolean))) labels.set(address, names);
       const facetOf = new Map(model.parts.map((part) => [part.address, part.facet || '']));
       const unit = { head, model, members, isPlan: (at) => /^(证明思路|proof plan)/i.test(facetOf.get(at) || '') };
-      desk.units.set(head, unit);
+      units.set(head, unit);
       return unit;
     }
     const unitStations = (head, mode) => {
@@ -8228,22 +8360,33 @@
      * theory run at the first station of that unit.
      */
     async function open(address, mode, options = {}) {
-      const card = await cardAt(address);
+      const { revision, current } = beginRead();
+      const active = state.card?.address === address ? state.card : null;
+      const activeVia = active?.model?.head?.address;
+      const via = options.via ?? activeVia;
+      const card = active && via === activeVia && sameRevision(active, revision) ? active
+        : await cardAt(address, { via }).catch((error) => { if (current()) throw error; return null; });
+      if (!current()) return;
       const model = card.model;
       const theory = isTheory(model) && model.head.address === address;
       if (!theory && !isUnit(model)) { toast(`${address} is in no mathematical unit or theory`, 'err'); return; }
-      if (mode) setReading(mode);
-      Object.assign(desk, { units: new Map(), cards: new Map(), labels: new Map(), turned: new Set(), fan: false, nest: [] });
+      // Keep the visible desk intact until the new run is ready to replace it.
+      const next = { cards: new Map([[card.address, card]]), units: new Map(), labels: new Map() };
+      let run;
       if (theory) {
-        desk.cards.set(address, card);
-        desk.run = { kind: 'theory', head: address, math: model.math };
-        await Promise.all((model.math.order || []).map((unit) => readUnit(unit.address)));
+        run = { kind: 'theory', head: address, math: model.math };
+        await Promise.all((model.math.order || []).map((unit) => readUnit(unit.address, next, current)));
+        if (!current()) return;
         const connect = (model.math.study || []).find((s) => s.pass === 'connect');
-        await read((connect?.users || []).filter(Boolean));
+        await read((connect?.users || []).filter(Boolean), next.cards, current);
       } else {
-        const unit = await readUnit(model.head.address);
-        desk.run = { kind: 'unit', head: unit.head };
+        const unit = await readUnit(model.head.address, next, current);
+        if (!unit) return;
+        run = { kind: 'unit', head: unit.head };
       }
+      if (!current()) return;
+      if (mode) setReading(mode);
+      Object.assign(desk, next, { revision, run, turned: new Set(), fan: false, nest: [] });
       plan();
       const at = options.unit
         ? desk.stations.findIndex((s) => s.unit === options.unit)
@@ -8282,7 +8425,10 @@
 
     /** Step into a lemma's own short study order; the Cards come out of the pulled-out lemma. */
     async function enter(head, from) {
-      const unit = await readUnit(head);
+      if (!isOpen() || desk.revision !== cardRevision()) return;
+      const { current } = beginRead();
+      const unit = await readUnit(head, desk, current);
+      if (!current()) return;
       const stations = unit ? unitStations(head, state.reading).filter((s) => s.pass !== 'connect') : [];
       if (!stations.length) { toast(`${head} has no study order`, 'err'); return; }
       const before = measure(from);
@@ -8304,6 +8450,7 @@
     }
 
     function close() {
+      studyGeneration++;
       const node = desk.node;
       if (!node) return;
       desk.node = null;
@@ -8601,6 +8748,7 @@
         const meaning = anchor.dataset.meaning ?? legacy?.meaning;
         const targetWorkspace = targetWorkspaces.get(canonical) || targetWorkspaces.get(target) || nodeWorkspace(canonical);
         anchor.dataset.target ??= target;
+        anchor.dataset.canonical = canonical;
         const here = card?.workspace || state.workspace;
         const cross = targetWorkspace && targetWorkspace !== here ? targetWorkspace : null;
         if (cross) anchor.classList.add('cross', cross);
@@ -11052,7 +11200,7 @@
         case 'f': return run(() => fitView());
         case 'x': return onMap() ? run(() => setExpandAll(!state.expandAll)) : undefined;
         case '?': return run(showHelp);
-        case 's': return isStudied(card) ? run(() => study.open(card.address)) : undefined;
+        case 's': return isStudied(card) ? run(() => study.open(card.address, undefined, { via: card.model?.head?.address })) : undefined;
         case 'Escape': return run(() => (spreads.previewing() ? cancelAskSpread() : pullout.node ? dropBack() : openRail(false)));
         default: return undefined;
       }

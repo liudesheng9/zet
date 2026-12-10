@@ -651,3 +651,143 @@ fn special_cases_and_definitions_announce_their_relation_kinds() {
         .clone();
     assert_eq!(connect["companions"][0], c.definition.as_str());
 }
+
+#[test]
+fn promoted_handle_links_count_toward_unit_load_premises_and_theory_membership() {
+    let home = TestHome::new();
+    let mut mcp = home.mcp();
+    let topic = address(mcp.ok("create_topic", json!({ "title": "连续函数" })));
+    let anchor = address(mcp.ok(
+        "create_successor",
+        json!({ "at": topic, "title": "连续函数的定义与性质" }),
+    ));
+    let tree = mcp.ok(
+        "create_connection_tree",
+        json!({ "title": "待归档的定义", "workspace": "agent" }),
+    );
+    let handle = format!("{}#1", tree["tree"].as_str().unwrap());
+    mcp.ok(
+        "create_connection_card",
+        json!({ "tree": tree["tree"], "parent_coord_id": tree["root_coord_id"],
+            "title": "连续性的定义", "body": "(C1) 函数满足 ε-δ 条件。" }),
+    );
+    let unit = format!("{anchor}|a");
+    let plan = mcp.ok("promote_card", json!({ "at": handle, "to": unit }));
+    let promoted = mcp.ok(
+        "promote_card",
+        json!({ "at": handle, "to": unit, "confirm": plan["confirm"],
+            "plan_hash": plan["plan_hash"], "expected_revision": plan["expected_revision"] }),
+    );
+    assert_eq!(promoted["applied"], true);
+    mcp.ok(
+        "edit_card",
+        json!({ "at": unit, "type": "model", "form": "definition" }),
+    );
+    assert_eq!(
+        mcp.ok("get_card", json!({ "at": handle }))["address"],
+        unit.as_str()
+    );
+
+    let citer = address(mcp.ok(
+        "create_successor",
+        json!({ "at": anchor, "kind": "side", "type": "model", "form": "theorem",
+            "title": "连续函数保号", "body": format!("(H1) 依赖 [[{handle}]]。") }),
+    ));
+    let home_theory = address(mcp.ok(
+        "create_successor",
+        json!({ "at": anchor, "kind": "side", "type": "model", "form": "theory",
+            "title": "连续性的理论基础", "body": format!("**结构**：\n- [[{handle}]]") }),
+    ));
+    let citer_theory = address(mcp.ok(
+        "create_successor",
+        json!({ "at": anchor, "kind": "side", "type": "model", "form": "theory",
+            "title": "连续函数的性质", "body": format!("**结构**：\n- [[{citer}]]\n- [[{handle}]]") }),
+    ));
+    let external_theory = address(mcp.ok(
+        "create_successor",
+        json!({ "at": anchor, "kind": "side", "type": "model", "form": "theory",
+            "title": "保号定理", "body": format!("**结构**：\n- [[{citer}]]") }),
+    ));
+
+    let model = mcp.ok("get_model", json!({ "at": unit }));
+    let by_handle = mcp.ok("get_model", json!({ "at": handle }));
+    assert_eq!(by_handle["head"]["address"], unit.as_str());
+    assert_eq!(by_handle, model);
+    let math = &model["math"];
+    assert_eq!(math["load"], 1, "{math}");
+    let users = math["used_by"]
+        .as_array()
+        .expect("used_by")
+        .iter()
+        .find(|group| group["theory"]["address"] == citer_theory.as_str())
+        .expect("the citer's Theory");
+    assert_eq!(addresses(&users["units"]), vec![citer.clone()]);
+    assert_eq!(
+        addresses(&math["theories"]),
+        vec![home_theory.clone(), citer_theory.clone()]
+    );
+
+    let theory = mcp.ok("get_model", json!({ "at": home_theory }));
+    assert_eq!(addresses(&theory["math"]["order"]), vec![unit.clone()]);
+    assert_eq!(theory["math"]["order"][0]["load"], math["load"]);
+
+    let theory = mcp.ok("get_model", json!({ "at": citer_theory }));
+    let order = &theory["math"]["order"];
+    assert_eq!(addresses(order), vec![unit.clone(), citer]);
+    assert_eq!(order[0]["load"], math["load"]);
+    assert_eq!(order[1]["cites"], json!([unit]));
+    assert_eq!(order[1]["statement_cites"], json!([unit]));
+
+    let theory = mcp.ok("get_model", json!({ "at": external_theory }));
+    let tools = &theory["math"]["tools"];
+    assert_eq!(addresses(tools), vec![unit]);
+    assert_eq!(addresses(&tools[0]["theories"]), vec![home_theory, citer_theory]);
+}
+
+#[test]
+fn theory_structure_ignores_fenced_code_and_term_links() {
+    let home = TestHome::new();
+    let mut mcp = home.mcp();
+    let topic = address(mcp.ok("create_topic", json!({ "title": "理论结构" })));
+    let real_unit = address(mcp.ok(
+        "create_successor",
+        json!({ "at": topic, "type": "model", "form": "axiom",
+            "title": "收录的公理", "body": "(C1) 加法满足结合律。" }),
+    ));
+    let fenced_unit = address(mcp.ok(
+        "create_successor",
+        json!({ "at": real_unit, "type": "model", "form": "axiom",
+            "title": "示例中的公理", "body": "(C1) 加法满足交换律。" }),
+    ));
+    let terms = address(mcp.ok(
+        "create_successor",
+        json!({ "at": real_unit, "kind": "side", "type": "term", "title": "术语表",
+            "body": "## 术语表\n\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n| 单位元 | 幺元 | 与任意元素相加不改变该元素 | §1.1 |\n" }),
+    ));
+    let term = address(mcp.ok(
+        "create_successor",
+        json!({ "at": terms, "kind": "side", "type": "term", "term": "单位元", "title": "单位元" }),
+    ));
+    // Keep the fenced target in scope with an ordinary Link outside the structure section.
+    let body = format!(
+        "**对象**：[[{fenced_unit}]]\n\n**结构**：\n\n```markdown\n- [[{fenced_unit}]]\n```\n\n- [[单位元@{term}]]\n- [[{real_unit}]]"
+    );
+    let theory = address(mcp.ok(
+        "create_successor",
+        json!({ "at": fenced_unit, "type": "model", "form": "theory",
+            "title": "加法理论", "body": body }),
+    ));
+    // Retyping leaves the original Term link in the Theory's authored body.
+    mcp.ok(
+        "edit_card",
+        json!({ "at": term, "type": "model", "form": "definition", "body": "(C1) 定义加法单位元。" }),
+    );
+
+    let model = mcp.ok("get_model", json!({ "at": theory }));
+    assert_eq!(
+        addresses(&model["math"]["order"]),
+        vec![real_unit],
+        "{}",
+        model["math"]["order"]
+    );
+}

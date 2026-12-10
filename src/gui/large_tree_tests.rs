@@ -46,6 +46,47 @@ fn run_page_js(
     Some(serde_json::from_str(&text).unwrap_or_else(|error| panic!("driver printed {text:?}: {error}")))
 }
 
+fn check_frontend(expression: &str) {
+    let sources = json!({"app": APP_JS, "layout": LAYOUT_JS, "features": FEATURES_JS,
+        "chart": CHART_JS, "connections": CONNECTIONS_JS});
+    let Some(checks) = run_page_js(
+        "frontend.cjs",
+        &format!("module.exports = {sources};"),
+        "sources",
+        r#"
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+function loadApp(bindings, globals, setup = '') {
+  const placeholder = { content: 'test', getAttribute() {}, addEventListener() {} };
+  const context = vm.createContext({
+    window: { ZtConnections: vm.runInNewContext(sources.connections + '\nZtConnections;'), addEventListener() {} },
+    document: { querySelector: () => placeholder, addEventListener() {} },
+    ...globals,
+  });
+  vm.runInContext(sources.layout, context, { filename: 'layout.js' });
+  vm.runInContext(sources.features, context, { filename: 'features.js' });
+  // Load the app's real functions without starting the service polling or installing the GUI.
+  const boot = '(PORTABLE ? PORTABLE.ready : Promise.resolve()).then(boot);';
+  assert.ok(sources.app.includes(boot), 'app.js boot call');
+  vm.runInContext(sources.app.replace(boot, `${setup}\nObject.assign(globalThis, { ${bindings} });`), context,
+    { filename: 'app.js' });
+  return context;
+}
+"#,
+        expression,
+    ) else {
+        eprintln!("node is not installed; the frontend checks were not run");
+        return;
+    };
+    let failed: Vec<_> = checks
+        .as_object()
+        .expect("named frontend checks")
+        .iter()
+        .filter_map(|(name, passed)| (passed.as_bool() != Some(true)).then_some(name.as_str()))
+        .collect();
+    assert!(failed.is_empty(), "frontend checks failed:\n{}", failed.join("\n"));
+}
+
 /// Trees for the lens tests. `label(n)` is the n-th Side label (1 = a, 27 = aa), as the archive
 /// orders them. `sideList(n)` is the Literature tree `B`: root `B`, its Direct successor `B/1`, and
 /// `n` Side successors `B/1|a`, `B/1|b`, ... under `B/1`. `mainLine(n)` is the Topic tree `7/0`
@@ -681,6 +722,388 @@ fn the_reader_lays_out_long_lists_only_on_request() {
     assert!(row.contains("links.slice(0, shown)") && row.contains("text: `+${hidden} more`"), "{row}");
     assert!(APP_JS.contains("(await api('card?at=' + enc(parent) + '&sides=all')).sides"));
     assert!(APP_CSS.contains(".btn.table-more"), "the table control has its place");
+}
+
+#[test]
+fn card_read_cache_prevents_rejection_race_and_reuses_places_superset() {
+    check_frontend(r#"await (async () => {
+  const checks = {};
+  const requests = [];
+  const at = 'bk/1';
+  const cold = 'bk/2';
+  const hot = 'bk/3';
+  const retry = 'bk/6';
+  const obsolete = 'bk/7';
+  const location = { hash: '#/card/' + encodeURIComponent(at) };
+  const failures = [];
+  let rejectCold;
+  let deliverObsolete;
+  let serverRevision;
+  let serverTitle = 'Before refresh';
+  let treeReads = 0;
+  const page = loadApp('state, route, refresh, readSelection, cardAt, cardWith, stepCard, preparedTrees, cardCache', {
+    AbortController, location,
+    history: { replaceState(_state, _title, hash) { if (hash) location.hash = hash; } },
+    reportFailure: (message) => failures.push(message),
+    async fetch(path) {
+      const { pathname, searchParams: query } = new URL(path, 'http://test');
+      const archive_revision = serverRevision ?? page.state.revision;
+      if (pathname === '/api/connection') return { ok: true, json: async () => ({ trees: [], archive_revision }) };
+      if (pathname === '/api/spreads') return { ok: true, json: async () => null };
+      if (pathname === '/api/tree') {
+        treeReads++;
+        return { ok: true, json: async () => ({ tree: 'bk', root: 'bk', cards: [], archive_revision, fingerprint: 'tree' }) };
+      }
+      assert.equal(pathname, '/api/card');
+      const address = query.get('at');
+      requests.push(query);
+      if (address === cold && !rejectCold) return new Promise((_, reject) => { rejectCold = reject; });
+      if (address === retry && count(retry) === 1) throw new Error('first read failed');
+      const card = {
+        address, tree: 'bk', archive_revision, workspace: 'agent', title: serverTitle,
+        via: query.get('via'),
+        ...(query.has('places') ? { places: [] } : {}),
+        ...(query.has('text') ? { text: '# Stored text' } : {}),
+        ...(query.has('inbound') ? { inbound: ['bk/4'] } : {}),
+        ...(query.has('sides') ? { sides: [{ address: 'bk/1|a' }, { address: 'bk/1|b' }] } : {}),
+      };
+      const response = { ok: true, json: async () => card };
+      if (address === obsolete) return new Promise((resolve) => { deliverObsolete = () => resolve(response); });
+      return response;
+    },
+  }, `nav.arrive = nav.remember = showPending = renderAll = () => {};
+      renderTopbar = renderRail = renderStage = paintReader = paintLocks = () => {};
+      toast = reportFailure;`);
+  const { state, route, refresh, readSelection, cardAt, cardWith, stepCard, preparedTrees, cardCache } = page;
+  const revision = (n) => {
+    Object.assign(state, { revision: n, overview: { revision: n }, card: null });
+    preparedTrees.set('bk', { archive_revision: n, preparedTree: { archive_revision: n } });
+  };
+  const select = () => readSelection({ kind: 'card', value: at }, new AbortController().signal);
+  const count = (address) => requests.filter((query) => query.get('at') === address).length;
+
+  revision(1);
+  const selected = await select();
+  const lean = await cardAt(at);
+  checks['default cardAt reuses the reader answer with places'] = count(at) === 1
+    && requests[0].get('places') === '1' && Array.isArray(lean.places) && lean.address === selected.pointer;
+  checks['a different address has its own cache entry'] = (await cardAt(hot)).address === hot && count(hot) === 1;
+  // Keep the fingerprint fixed. The revision must still separate the answers.
+  revision(2);
+  checks['a different revision has its own cache entry'] = (await cardAt(at)).archive_revision === 2;
+
+  const shared = (head) => { state.card = { model: { head: { address: head } } }; };
+  const beforeVia = count(at);
+  shared('bk/4');
+  const first = await select();
+  shared('bk/5');
+  const second = await select();
+  shared('bk/4');
+  const again = await select();
+  checks['shared parts reuse only the answer for the same via'] = first.card.via === 'bk/4'
+    && second.card.via === 'bk/5' && again.card.via === 'bk/4' && count(at) === beforeVia + 2;
+
+  const side = { address: 'bk/1|a', parent: { address: at } };
+  state.card = side;
+  const normal = await cardAt(at);
+  const beforeExpanded = count(at);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await cardWith(normal, 'text');
+    await cardWith(normal, 'inbound');
+    await stepCard(-1); // The first Side has nowhere to move once its siblings are read.
+  }
+  const expanded = requests.filter((query) => query.get('at') === at).slice(beforeExpanded);
+  checks['text, all inbound and all sides bypass the cache on each read'] = expanded.length === 6
+    && expanded.filter((query) => query.get('text') === '1').length === 2
+    && expanded.filter((query) => query.get('inbound') === 'all').length === 2
+    && expanded.filter((query) => query.get('sides') === 'all').length === 2;
+  const afterExpanded = await cardAt(at);
+  checks['expanded reads leave the default cache entry intact'] = count(at) === beforeExpanded + 6
+    && !('text' in afterExpanded || 'inbound' in afterExpanded || 'sides' in afterExpanded);
+  const failed = await cardAt(retry).then(() => false, () => true);
+  checks['a failed current entry can be read again'] = failed
+    && (await cardAt(retry).catch(() => null))?.address === retry && count(retry) === 2;
+
+  cardCache.cards.clear();
+  await cardAt(hot);
+  const hotReads = count(hot);
+  let bounded = false;
+  // A FIFO cache would evict the first entry. Touch it before each insertion.
+  for (let i = 0; i < 4096; i++) {
+    await cardAt(hot);
+    const size = cardCache.cards.size;
+    await cardAt('fill/' + i);
+    if (cardCache.cards.size === size) { bounded = size > 0; break; }
+  }
+  await cardAt(hot);
+  checks['the cache is bounded and retains recently used entries'] = bounded && count(hot) === hotReads;
+
+  const old = cardAt(cold).then(() => false, () => true);
+  // Evict the first read while it is pending, preserving the revision, address and via.
+  cardCache.cards.clear();
+  const replacement = cardAt(cold).catch(() => null);
+  await new Promise(setImmediate);
+  const replaced = count(cold) === 2;
+  rejectCold(new Error('late failure after eviction'));
+  const rejected = await old;
+  const fresh = await replacement;
+  checks['a late rejection leaves the replacement for the same key cached'] = replaced && rejected
+    && fresh !== null && (await cardAt(cold)) === fresh && count(cold) === 2;
+
+  revision(1);
+  await select();
+  preparedTrees.delete('bk');
+  serverRevision = 2;
+  const beforeMove = count(at);
+  await route();
+  checks['navigation retries a cached old Card against the new archive'] = !failures.length && treeReads > 0
+    && count(at) === beforeMove + 1 && state.card?.archive_revision === 2 && state.tree?.archive_revision === 2;
+
+  serverRevision = undefined;
+  revision(2);
+  // Keep the tree stamp and revision unchanged. Only the catalog fingerprint moves.
+  location.hash = '#/card/' + encodeURIComponent(at);
+  preparedTrees.delete('bk');
+  await route();
+  const beforeRefresh = count(at);
+  serverTitle = 'After refresh';
+  await refresh({ revision: 2, fingerprint: 'moved', trees: [{ tree: 'bk', root: 'bk', fingerprint: 'tree' }] });
+  checks['a fingerprint change reloads a Card at the same revision'] = count(at) === beforeRefresh + 1
+    && state.card?.title === 'After refresh';
+
+  revision(5);
+  const inFlight = cardAt(obsolete).then(() => null, (error) => error.code);
+  revision(6);
+  deliverObsolete();
+  checks['a background Card reply from the previous revision rejects'] = await inFlight === 'archive_moved';
+  return checks;
+})()"#);
+}
+
+#[test]
+fn highlighting_fixes_pending_chart_theory_unit_labels_and_study_via() {
+    check_frontend(r#"await (async () => {
+  const checks = {};
+  function section(source, start, end) {
+    const from = source.indexOf(start);
+    const to = source.indexOf(end, from + start.length);
+    assert.ok(from >= 0 && to >= 0, `missing source section ${start}`);
+    return source.slice(from, to);
+  }
+
+  const sheet = section(sources.app, '    function open(figure,', '\n    }');
+  checks['opening a different chart clears the previous hover target'] = /\blit\s*=\s*null\b/.test(sheet);
+
+  class Element {
+    constructor() {
+      this.className = '';
+      this.dataset = {};
+      this.children = [];
+      this.events = {};
+      this.isConnected = true;
+      this.classList = {
+        contains: (name) => this.className.split(/\s+/).includes(name),
+        toggle: (name, on) => {
+          const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+          if (on) classes.add(name);
+          else classes.delete(name);
+          this.className = [...classes].join(' ');
+        },
+        add: (...names) => names.forEach((name) => this.classList.toggle(name, true)),
+        remove: (...names) => names.forEach((name) => this.classList.toggle(name, false)),
+      };
+    }
+    getAttribute() { return ''; }
+    setAttribute() {}
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    addEventListener(type, callback) { this.events[type] = callback; }
+    contains(node) { return this === node || this.children.includes(node); }
+    querySelectorAll() { return []; }
+    closest(selector) { return this.matches(selector) ? this : null; }
+    matches(selector) {
+      return selector === '[data-zt]' ? Boolean(this.dataset.zt) : this.classList.contains(selector.slice(1));
+    }
+  }
+
+  const navigation = { pending: true, pendingTarget: 'bk/1' };
+  const mapRules = vm.runInNewContext(`
+    ${section(sources.app, '    function setClass(', '\n    }')} }
+    ${section(sources.app, '    function syncPending(', '\n    }')} }
+    ({ setClass, syncPending });
+  `, { state: { navigation } });
+  const filing = Object.assign(new Element(), { dataset: { address: 'bk/1', coordId: 'home' } });
+  const station = Object.assign(new Element(), { dataset: { address: 'bk/2', coordId: 'copy' } });
+  const isPending = (node) => node.classList.contains('pending-target');
+  const syncMarks = () => [filing, station].forEach((node) => mapRules.syncPending(node));
+  syncMarks();
+  mapRules.setClass(filing, 'node role-focus');
+  checks['the filing address marks its node through a class change'] = isPending(filing) && !isPending(station);
+  navigation.pendingTarget = 'place:copy';
+  syncMarks();
+  checks['a place route marks its coordinate ID'] = !isPending(filing) && isPending(station);
+  navigation.pending = false;
+  syncMarks();
+  checks['the pending mark clears when navigation completes'] = !isPending(filing) && !isPending(station);
+
+  const alias = '~7#4';
+  const home = 'bk/4';
+  const boxes = [alias, home].map((target) => Object.assign(new Element(), { dataset: { zt: target } }));
+  const messages = [];
+  const parent = { postMessage: (message) => messages.push(message) };
+  const frameDocument = new Element();
+  Object.assign(frameDocument, {
+    createElement: () => new Element(), head: new Element(), documentElement: new Element(),
+    querySelectorAll: (selector) => boxes.filter((box) => box.matches(selector)),
+  });
+  const frameWindow = Object.assign(new Element(), { ZT_LINKS: { [alias]: { home } } });
+  vm.runInNewContext(sources.chart, { document: frameDocument, window: frameWindow, parent },
+    { filename: 'chart-frame.js' });
+  const light = (target) => frameWindow.events.message({ source: parent, data: { zt: 'hl', target } });
+  const bothLit = () => boxes.every((box) => box.classList.contains('zt-hl'));
+  light(alias);
+  const aliasLit = bothLit();
+  light(home);
+  checks['chart highlight matches both the handle and its Home in either direction'] = aliasLit && bothLit();
+  boxes.forEach((target) => frameDocument.events.mouseover({ target }));
+  checks['chart hover reports the Home once across equivalent targets'] = messages.length === 1
+    && messages[0].zt === 'hover' && messages[0].target === home;
+
+  const geometry = { left: 0, top: 0, bottom: 20, width: 100, height: 20 };
+  const frames = new Map();
+  const timers = [];
+  const requests = [];
+  const studyHead = 'bk/8';
+  const studyPart = 'bk/8|a';
+  let finishStudyRead;
+  let frameId = 0;
+  let onResize;
+  let field;
+  let draws = 0;
+  Element.prototype.getBoundingClientRect = function () {
+    if (this === field) draws++;
+    return geometry;
+  };
+  const doc = new Element();
+  Object.assign(doc, {
+    body: new Element(),
+    querySelector: () => new Element(), createElement: () => new Element(),
+    createElementNS: () => new Element(), createTreeWalker: () => ({ nextNode: () => false }),
+  });
+  const { theoryBoard, wireUnitReader, study, state } = loadApp('theoryBoard, wireUnitReader, study, state', {
+    document: doc, Node: Element, NodeFilter: { SHOW_TEXT: 4 },
+    requestAnimationFrame(callback) { frames.set(++frameId, callback); return frameId; },
+    cancelAnimationFrame: (id) => frames.delete(id),
+    setTimeout: (callback) => timers.push(callback),
+    ResizeObserver: class {
+      constructor(callback) { onResize = callback; }
+      observe(node) { field = node; }
+    },
+    async fetch(path) {
+      const query = new URL(path, 'http://test').searchParams;
+      requests.push(query);
+      if (query.get('at') === studyPart) {
+        const card = { address: studyPart, archive_revision: state.revision };
+        return new Promise((resolve) => { finishStudyRead = () => resolve({ ok: true, json: async () => card }); });
+      }
+      throw new Error('stop after observing the request');
+    },
+  });
+  const units = [
+    { address: 'bk/1', form: 'definition', title: 'Premise' },
+    { address: 'bk/2', form: 'theorem', title: 'Result', cites: ['bk/1'] },
+    { address: 'bk/3', form: 'theorem', title: 'Another result', cites: ['bk/2'] },
+  ];
+  theoryBoard({ model: { math: { order: units } } }, 'bk/1');
+  const flushFrame = () => {
+    const callbacks = [...frames.values()];
+    frames.clear();
+    callbacks.forEach((callback) => callback(0));
+  };
+  timers.splice(0).forEach((callback) => callback());
+  flushFrame();
+  const [threads, firstRow, secondRow, thirdRow] = field.children;
+  const [open, nearby, pointed] = [firstRow, secondRow, thirdRow].map((row) => row.children[0].children[0]);
+  field.events.pointerover({ target: pointed });
+  const before = draws;
+  for (let i = 0; i < 3; i++) onResize([{ target: field, contentRect: geometry }]);
+  const deferred = draws === before;
+  flushFrame();
+  checks['theory redraws coalesce into one animation frame'] = deferred && draws === before + 1;
+  const hotThreads = threads.children.filter((thread) => thread.classList.contains('hot'));
+  checks['the pointed unit and its thread stay lit after a resize'] = pointed.classList.contains('here')
+    && nearby.classList.contains('near') && !open.classList.contains('here')
+    && hotThreads.length === 1 && hotThreads[0].dataset.to === 'bk/3';
+  field.events.pointerleave();
+  checks['leaving the theory board restores the open unit'] = open.classList.contains('here');
+
+  const reader = new Element();
+  const part = 'bk/1|a';
+  const h1 = Object.assign(new Element(), { className: 'lchip', dataset: { label: 'H1' } });
+  const h2 = Object.assign(new Element(), { className: 'lchip', dataset: { label: 'H2' } });
+  const [slip, block] = ['mb-slip', 'mbn-node'].map((className) =>
+    Object.assign(new Element(), { className, dataset: { at: part } }));
+  reader.querySelectorAll = (selector) => {
+    if (selector.includes('[data-at]')) {
+      const names = selector.split(',').map((part) => part.trim().split(' ').at(-1).replace('[data-at]', ''));
+      return [slip, block].filter((node) => names.some((name) => node.matches(name)));
+    }
+    if (selector === '[data-labels]') return [slip, block].filter((node) => node.dataset.labels);
+    return [h1, h2].filter((chip) => selector === `.lchip[data-label="${chip.dataset.label}"]`);
+  };
+  let usedPartLabels = false;
+  const model = {
+    form: 'theorem', head: { address: 'bk/1' }, parts: [{ address: part }],
+    math: { get part_labels() { usedPartLabels = true; return { [part]: ['H1'] }; } },
+  };
+  wireUnitReader(reader, { address: 'bk/1', model });
+  reader.events.focusin({ target: h1 });
+  const readSynchronously = usedPartLabels && slip.classList.contains('lchip-lift');
+  checks['projected labels also lift a block-board node'] = block.dataset.labels === 'H1'
+    && block.classList.contains('lchip-lift');
+  reader.events.pointerover({ target: h2 });
+  reader.events.pointerout({ target: h2 });
+  checks['leaving a hovered label restores the keyboard-focused label'] = h1.classList.contains('on')
+    && !h2.classList.contains('on') && slip.classList.contains('lchip-lift');
+  await new Promise(setImmediate);
+  const wiring = section(sources.app, '  function wireUnitReader(', '\n  }');
+  const labels = section(sources.app, '  function wireLabels(', '\n  }');
+  checks['provided part_labels are used synchronously without fetching unit parts'] = readSynchronously && !requests.length;
+  checks['label queries stay inside their scope'] = !/\bdocument\.querySelector/.test(labels)
+    && !/\bdocument\.querySelector(?:All)?\([^\n]*\.mb-slip/.test(wiring);
+
+  state.card = { address: part, model: { ...model, head: { address: 'bk/3' } } };
+  await study.open(part, undefined, { via: model.head.address }).catch(() => null);
+  const entry = section(sources.app, '  const study =', '\n  })();');
+  const callers = sources.app.split('\n').filter((line) => line.includes('study.open(card.address'));
+  checks['Study opens a shared part in its current model'] = requests.at(-1)?.get('at') === part
+    && requests.at(-1)?.get('via') === model.head.address
+    && (/\bstate\.card\b/.test(section(entry, '    async function open(', '\n    }'))
+      || (callers.length >= 2 && callers.every((line) => /\bvia\b|card\.model/.test(line))));
+  const beforeReuse = requests.length;
+  state.card = { address: part, model };
+  await study.open(part).catch(() => null);
+  const following = requests.slice(beforeReuse);
+  checks['Study reuses the open Card when its model matches'] = following.some((query) => query.get('at') === model.head.address)
+    && !following.some((query) => query.get('at') === part);
+
+  const startStudy = (revision) => {
+    state.revision = revision;
+    state.card = { address: studyHead, archive_revision: revision, model: {
+      form: 'theorem', head: { address: studyHead }, parts: [{ address: studyPart }], math: { study: [] },
+    } };
+    return study.open(studyHead).then(() => !study.isOpen(), () => false);
+  };
+  const staleStudy = startStudy(7);
+  state.revision = 8;
+  finishStudyRead();
+  checks['Study abandons its load when the archive revision moves'] = await staleStudy;
+  const closedStudy = startStudy(9);
+  study.close();
+  finishStudyRead();
+  checks['closing Study cancels a pending load at the same revision'] = await closedStudy;
+  return checks;
+})()"#);
 }
 
 /// Two Topics: `0/0` with `0/1`, `0/2`, and `1/0` with `1/1`.

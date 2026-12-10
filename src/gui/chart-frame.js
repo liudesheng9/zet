@@ -57,7 +57,8 @@ text.zt-hl { fill: var(--zt-accent) !important; }
 
   const links = window.ZT_LINKS || {};
   // A Link spelled with a permanent handle opens the Card at its address today (`home`).
-  const go = (target) => parent.postMessage({ zt: 'go', target: (links[target] && links[target].home) || target }, '*');
+  const canonical = (target) => (links[target] && links[target].home) || target;
+  const go = (target) => parent.postMessage({ zt: 'go', target: canonical(target) }, '*');
 
   /** `[[address]]` in the chart's text becomes a link to that Card. */
   function linkText(root) {
@@ -168,8 +169,9 @@ text.zt-hl { fill: var(--zt-accent) !important; }
   function highlight(target) {
     for (const one of document.querySelectorAll('.zt-hl')) one.classList.remove('zt-hl');
     if (typeof target !== 'string' || !target) return;
+    const home = canonical(target);
     for (const one of document.querySelectorAll('[data-zt]')) {
-      if (one.dataset.zt === target) one.classList.add('zt-hl');
+      if (canonical(one.dataset.zt) === home) one.classList.add('zt-hl');
     }
   }
 
@@ -186,7 +188,7 @@ text.zt-hl { fill: var(--zt-accent) !important; }
   let hovered = null;
   document.addEventListener('mouseover', (event) => {
     const one = event.target.closest('[data-zt]');
-    const target = one ? one.dataset.zt : null;
+    const target = one ? canonical(one.dataset.zt) : null;
     if (target === hovered) return;
     hovered = target;
     parent.postMessage({ zt: 'hover', target }, '*');

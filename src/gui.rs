@@ -3591,19 +3591,21 @@ fn longest_backtick_run(text: &str) -> usize {
 
 /// The page a chart frame loads: the chart's HTML in the card's typography
 /// and colors, KaTeX when the chart holds TeX, and the titles of the Cards it
-/// names with `[[address]]` or a Term `[[label@address]]`. The store keeps this
+/// names with a Link or a quoted `data-zt` attribute. The store keeps this
 /// small template; [`serve_chart_page`] fills in the theme and inlines the scripts. Given a `tree`,
 /// a Card outside it does not count as existing: a portable chart has no way to open it.
 fn chart_page(source: &str, snapshot: &Snapshot, portable: Option<&Portable>) -> String {
     let mut links = serde_json::Map::new();
-    // The one lexical scan: a name inside a code span is no Link there either, and a Term use
-    // names the head's address.
-    for occurrence in crate::link::LinkBody::for_rendering(source).occurrences() {
-        let target = occurrence.target;
-        if !target.is_empty() && target.len() < 200 && !target.contains(['\n', '[', ']']) {
-            let exists = snapshot.by_address.contains_key(snapshot.canonical(target))
-                && portable.is_none_or(|portable| portable.inside(target, snapshot));
+    let macros = crate::link::LinkBody::for_rendering(source);
+    let attributes = zt_check::text::chart_attribute_target_ranges(source)
+        .map(|range| &source[range]);
+    for target in macros.occurrences().iter().map(|link| link.target).chain(attributes) {
+        if !target.is_empty() && target.len() < 200 && !target.contains(['\n', '[', ']'])
+            && !links.contains_key(target)
+        {
             let home = snapshot.canonical(target);
+            let exists = snapshot.by_address.contains_key(home)
+                && portable.is_none_or(|portable| portable.inside(target, snapshot));
             let mut info = json!({ "title": snapshot.title(home), "exists": exists });
             if home != target {
                 info["home"] = json!(home);
@@ -7317,7 +7319,10 @@ mod tests {
     #[test]
     fn the_front_end_opens_a_shelf_keeps_the_borrowing_model_and_folds_a_tall_board() {
         let blocks = app_function("blockBoard");
-        assert!(APP_JS.contains("const cardRead = api('card?at=' + enc(pointer) + '&places=1' + (via ? '&via=' + enc(via) : ''), undefined, signal);"), "the reader asks for the model it came from");
+        let selection = app_function("readSelection");
+        assert!(selection.contains("const via = state.card?.model?.head?.address;")
+            && selection.contains("readCardWithPlaces(pointer, via, revision, signal)"),
+            "the reader asks for the model it came from");
         assert!(blocks.contains("const open = onHead ? shelf : (byPrefix || blocks.find(holds) || null);"), "a shelf opens on the Model Card");
         assert!(blocks.contains("if (!PLAIN[b.kind]) return go(b.head);"), "a chapter tab still opens its chapter");
         assert!(blocks.contains("class: 'mbn-home', title: `Lives in the model ${home}"), "a borrowed card names its home model");
@@ -9226,6 +9231,25 @@ mod render_tests {
             links.get("均衡@0/1").is_none(),
             "a Term use names the address, not the macro: {links}"
         );
+    }
+
+    #[test]
+    fn a_chart_resolves_bare_handle_attributes_to_their_filing_addresses() {
+        let (_temp, mut snapshot) = snapshot();
+        snapshot.aliases.insert("~7#4".into(), "0/1".into());
+        let page = chart_page(
+            r#"<svg><rect data-zt="~7#4"></rect><text data-zt='0/8'></text></svg>"#,
+            &snapshot,
+            None,
+        );
+        let (_, script) = page.split_once("window.ZT_LINKS = ").expect("chart links");
+        let (links, _) = script.split_once(";</script>").expect("end of links script");
+        let links: Value = serde_json::from_str(links).expect("chart links JSON");
+        assert_eq!(
+            links["~7#4"],
+            json!({ "title": "Ownership matters", "exists": true, "home": "0/1" })
+        );
+        assert_eq!(links["0/8"]["exists"], false);
     }
 
     #[test]

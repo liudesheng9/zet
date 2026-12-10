@@ -758,3 +758,150 @@ fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
         assert!(APP_JS.contains(needle), "app.js lacks `{needle}`");
     }
 }
+
+#[test]
+fn a_math_unit_and_its_parts_answer_fast_with_multi_level_model_part_citers() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    crate::initialize_database(temp.path()).expect("initialize");
+    let mut conn = crate::open_db(temp.path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO cards(citation_key, is_topic, is_lit, bibtex, text, workspace, card_type)
+         VALUES ('bk', 0, 1, '@book{bk, title={B}}', '# Book', 'agent', 'idea')",
+        [],
+    )
+    .unwrap();
+    let model = |at: &str, form: Option<&str>, facet: Option<&str>, text: &str| {
+        tx.execute(
+            "INSERT INTO cards(location, is_topic, is_lit, text, workspace, card_type, math_form, model_facet)
+             VALUES (?1, 0, 0, ?2, 'agent', 'model', ?3, ?4)",
+            rusqlite::params![at, text, form, facet],
+        )
+        .unwrap();
+    };
+    model(
+        "bk/1",
+        Some("definition"),
+        None,
+        "# 定义\n\n(H1) 条件。\n- (C1) 定义条款。",
+    );
+    model("bk/1|a", None, Some("例子"), "# 例子\n\n满足 (H1)。");
+    model(
+        "bk/1|b",
+        None,
+        Some("非例"),
+        "# 非例\n\n依赖 [[bk/1]]。不满足 (C1)。",
+    );
+    for n in 2..=9 {
+        model(
+            &format!("bk/{n}"),
+            Some("theorem"),
+            None,
+            &format!("# 定理 {n}"),
+        );
+        for (side, facet) in [("a", "前提"), ("b", "证明：第一步")] {
+            model(
+                &format!("bk/{n}|{side}"),
+                None,
+                Some(facet),
+                &format!("# {facet}\n\n依赖 [[bk/1]]。"),
+            );
+        }
+    }
+    for n in 10..=19 {
+        let premise = 2 + (n - 10) % 4;
+        model(
+            &format!("bk/{n}"),
+            Some("theorem"),
+            None,
+            &format!("# 定理 {n}"),
+        );
+        model(
+            &format!("bk/{n}|a"),
+            None,
+            Some("证明：第一步"),
+            &format!("# 证明\n\n依赖 [[bk/{premise}]]。"),
+        );
+    }
+    let members = (1..=9)
+        .map(|n| format!("- [[bk/{n}]]\n"))
+        .collect::<Vec<_>>()
+        .join("");
+    model(
+        "bk/20",
+        Some("theory"),
+        None,
+        &format!("# 理论\n\n**结构**：\n{members}"),
+    );
+    for n in 21..=320 {
+        model(&format!("bk/{n}"), None, None, &format!("# 模型 {n}\n\n模型陈述。"));
+        model(&format!("bk/{n}|a"), None, Some("设定"), "# 设定\n\n模型设定。");
+    }
+    crate::coord::sync_raw_seeded_cards_for_test(&tx).expect("register the seeded filings");
+    tx.commit().unwrap();
+
+    let app = app_at(temp.path());
+    get(&app, "/api/card", &[("at", "bk")]); // Warm the Snapshot before the first Model read.
+    let snapshot = app.snapshot().unwrap();
+    assert_eq!(snapshot.model_index_builds(), 0);
+    assert_eq!(snapshot.math_index_builds(), 0);
+    assert_eq!(snapshot.citers_builds(), 0);
+
+    let start = Instant::now();
+    let non_example = get(&app, "/api/card", &[("at", "bk/1|b")]);
+    let took = start.elapsed();
+    // The definition and its eight citers each need a vector, including empty vectors.
+    assert_eq!(snapshot.citers_builds(), 9);
+    let head = get(&app, "/api/card", &[("at", "bk/1")]);
+    let warm_start = Instant::now();
+    let example = get(&app, "/api/card", &[("at", "bk/1|a")]);
+    let warm_took = warm_start.elapsed();
+    let theory = get(&app, "/api/card", &[("at", "bk/20")]);
+    assert_eq!(snapshot.model_index_builds(), 1);
+    assert_eq!(snapshot.math_index_builds(), 1);
+    assert_eq!(snapshot.citers_builds(), 9);
+
+    let math = &head["model"]["math"];
+    assert_eq!(math["labels"], json!(["H1", "C1"]));
+    assert_eq!(math["load"], 8);
+    for card in [&example, &non_example] {
+        assert_eq!(card["model"]["head"]["address"], "bk/1");
+        assert_eq!(&card["model"]["math"], math);
+    }
+    let order = theory["model"]["math"]["order"]
+        .as_array()
+        .expect("Theory order");
+    assert_eq!(order.len(), 9);
+    let definition = order
+        .iter()
+        .find(|unit| unit["address"] == "bk/1")
+        .expect("definition in Theory order");
+    assert_eq!(definition["load"], math["load"]);
+    let theorem = order
+        .iter()
+        .find(|unit| unit["address"] == "bk/2")
+        .expect("theorem in Theory order");
+    assert_eq!(theorem["cites"], json!(["bk/1"]));
+    assert_eq!(theorem["load"], 3);
+
+    let part_labels = math["part_labels"].as_object().unwrap_or_else(|| {
+        panic!("expected math.part_labels by address (the first Model part read took {took:?})")
+    });
+    for (at, label) in [("bk/1|a", "H1"), ("bk/1|b", "C1")] {
+        assert!(
+            part_labels
+                .get(at)
+                .and_then(Value::as_array)
+                .is_some_and(|labels| labels.contains(&json!(label))),
+            "{at} should name {label} in {part_labels:?}"
+        );
+    }
+    assert!(
+        took < Duration::from_millis(100),
+        "the first Model part read took {took:?}"
+    );
+    assert!(
+        warm_took < Duration::from_millis(50),
+        "the warm sibling read took {warm_took:?}"
+    );
+}

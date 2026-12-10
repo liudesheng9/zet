@@ -832,7 +832,8 @@ fn link_kind(
 /// own model. A Model part belongs to the Model Card it is filed under, if
 /// any, then to every other Model Card that links it, in Folgezettel order.
 /// Any other Card belongs to no model.
-pub(crate) fn heads(
+#[cfg(test)]
+fn heads(
     address: &str,
     by_address: &BTreeMap<String, Card>,
     inbound: &BTreeMap<String, BTreeSet<String>>,
@@ -864,22 +865,7 @@ pub(crate) fn heads_with(
                 .map(|parsed| (card.address.clone(), parsed))
         })
         .collect::<BTreeMap<_, _>>();
-    let filing = Filing::of(by_address);
-    ModelParts::of_with(by_address, &parsed, &filing, resolve).heads(address)
-}
-
-/// All Model parts' heads, in the same home-first order as [`heads_with`].
-pub(crate) fn heads_index_with(
-    by_address: &BTreeMap<String, Card>,
-    parsed: &BTreeMap<String, crate::ParsedCard>,
-    resolve: &impl Fn(&str) -> String,
-) -> BTreeMap<String, Vec<String>> {
-    let filing = Filing::of(by_address);
-    ModelParts::of_with(by_address, parsed, &filing, resolve)
-        .heads_by_part
-        .into_iter()
-        .map(|(part, heads)| (part.to_string(), heads))
-        .collect()
+    ModelIndex::new(by_address, &parsed, resolve).heads(address).to_vec()
 }
 
 /// How an `**引入**` line takes a building block in (#205, docs/model-shared-blocks-proposal.md D1):
@@ -908,9 +894,15 @@ impl ImportLine {
 /// (`## 引入`) up to the next one. A bold label may carry its list on the same line.
 /// Fenced code cannot open or close a section or contribute items to it.
 fn section_lines<'a>(body: &'a str, names: &[&str]) -> Vec<&'a str> {
+    named_section_lines(body, names).unwrap_or_default()
+}
+
+/// An empty section still has a heading. Skip every line in a fenced example.
+pub(crate) fn named_section_lines<'a>(body: &'a str, names: &[&str]) -> Option<Vec<&'a str>> {
     let mut fences = zt_check::text::fenced_code_ranges(body).into_iter().peekable();
     let mut inside = false;
     let mut lines = Vec::new();
+    let mut found = false;
     let mut offset = 0;
     for raw_line in body.split_inclusive('\n') {
         let start = offset;
@@ -931,8 +923,9 @@ fn section_lines<'a>(body: &'a str, names: &[&str]) -> Vec<&'a str> {
             });
         if let Some((label, rest)) = section {
             let label = label.trim().trim_end_matches(['：', ':']).trim();
-            inside = names.iter().any(|name| label == *name);
+            inside = names.iter().any(|name| label.eq_ignore_ascii_case(name));
             if inside {
+                found = true;
                 lines.push(rest.trim_start_matches(|c: char| {
                     c.is_whitespace() || matches!(c, '：' | ':')
                 }));
@@ -941,15 +934,15 @@ fn section_lines<'a>(body: &'a str, names: &[&str]) -> Vec<&'a str> {
             lines.push(line);
         }
     }
-    lines
+    found.then_some(lines)
 }
 
 /// The ordinary Link targets of some lines (a Term use names a word, never a part), in order.
-fn line_targets(lines: &[&str]) -> Vec<String> {
+pub(crate) fn line_targets(lines: &[&str]) -> Vec<String> {
     let mut found = Vec::new();
     for line in lines {
         for occurrence in LinkBody::for_rendering(line).occurrences() {
-            if occurrence.form != LinkForm::Term && !found.iter().any(|t| t == occurrence.target) {
+            if occurrence.form == LinkForm::Ordinary && !found.iter().any(|t| t == occurrence.target) {
                 found.push(occurrence.target.to_string());
             }
         }
@@ -1030,18 +1023,27 @@ pub(crate) struct Expanded {
     pub(crate) closure: Vec<String>,
 }
 
+struct ImportRecord {
+    line: ImportLine,
+    expanded: Option<Expanded>,
+}
+
+fn expanded_imports(imports: &[ImportRecord]) -> impl Iterator<Item = &Expanded> {
+    imports.iter().filter_map(|import| import.expanded.as_ref())
+}
+
 fn is_model_part(card: &Card) -> bool {
     card.card_type == CardType::Model && card.facet.is_some() && !card.address.starts_with('~')
 }
 
 #[derive(Default)]
-pub(crate) struct Filing<'a> {
+struct Filing<'a> {
     home: BTreeMap<&'a str, String>,
     parts: BTreeMap<String, Vec<&'a Card>>,
 }
 
 impl<'a> Filing<'a> {
-    pub(crate) fn of(by_address: &'a BTreeMap<String, Card>) -> Self {
+    fn of(by_address: &'a BTreeMap<String, Card>) -> Self {
         let mut filing = Self::default();
         for card in by_address.values().filter(|card| is_model_part(card)) {
             if let Some(head) = find_head(crate::parent_location(&card.address), |at| {
@@ -1079,7 +1081,8 @@ fn rests_on_targets(at: &str, body: &str, resolve: &impl Fn(&str) -> String) -> 
 /// takes the block of its part (`in_block`) and the closure: every part filed in the same home model
 /// that a Card of the block rests on, recursively. A line that names no part of another model
 /// expands to nothing (the build report names it as an `import_target` fault).
-pub(crate) fn expand_imports(
+#[cfg(test)]
+fn expand_imports(
     head: &str,
     lines: &[ImportLine],
     by_address: &BTreeMap<String, Card>,
@@ -1096,120 +1099,89 @@ pub(crate) fn expand_imports_with<B: AsRef<str>>(
     body_of: &impl Fn(&str) -> B,
     resolve: &impl Fn(&str) -> String,
 ) -> Vec<Expanded> {
-    expand_with_filing(head, lines, by_address, &Filing::of(by_address), body_of, resolve)
+    let filing = Filing::of(by_address);
+    lines.iter()
+        .filter_map(|line| expand_import(head, line, by_address, &filing, body_of, resolve))
+        .collect()
 }
 
-fn expand_with_filing<B: AsRef<str>>(
+fn expand_import<B: AsRef<str>>(
     head: &str,
-    lines: &[ImportLine],
+    line: &ImportLine,
     by_address: &BTreeMap<String, Card>,
     filing: &Filing<'_>,
     body_of: &impl Fn(&str) -> B,
     resolve: &impl Fn(&str) -> String,
-) -> Vec<Expanded> {
-    let mut out = Vec::new();
-    for line in lines {
-        let Some(target) = line.link_target() else {
-            continue;
-        };
-        let root = resolve(target);
-        let root = root.as_str();
-        let Some(card) = by_address.get(root) else {
-            continue;
-        };
-        if card.card_type != CardType::Model || root == head || root.starts_with('~') {
-            continue;
+) -> Option<Expanded> {
+    let root = resolve(line.link_target()?);
+    let card = by_address.get(&root)?;
+    if card.card_type != CardType::Model || root == head || root.starts_with('~') {
+        return None;
+    }
+    // A whole model (#208): every part filed under its Model Card.
+    if card.facet.is_none() {
+        if line.mode == ImportMode::Card {
+            return None;
         }
-        // A whole model (#208): every part filed under its Model Card.
-        if card.facet.is_none() {
-            if line.mode == ImportMode::Card {
-                continue;
-            }
-            let block = filing.parts(root).iter()
+        let block = filing.parts(&root).iter().map(|card| card.address.clone()).collect();
+        return Some(Expanded {
+            home: Some(root.clone()),
+            root,
+            mode: "model",
+            block,
+            closure: Vec::new(),
+        });
+    }
+    let home = filing.home(&root)?;
+    if home == head {
+        return None;
+    }
+    let (mode, block) = match line.mode {
+        ImportMode::Card => ("card", vec![root.clone()]),
+        ImportMode::Block => {
+            let block = filing.parts(home).iter()
+                .filter(|card| in_block(&card.address, &root))
                 .map(|card| card.address.clone())
                 .collect::<Vec<_>>();
-            out.push(Expanded {
-                root: root.to_string(),
-                mode: "model",
-                home: Some(root.to_string()),
-                block,
-                closure: Vec::new(),
-            });
-            continue;
+            ("block", block)
         }
-        let Some(home) = filing.home(root) else {
-            continue;
-        };
-        if home == head {
-            continue;
-        }
-        let (mode, block) = match line.mode {
-            ImportMode::Card => ("card", vec![root.to_string()]),
-            ImportMode::Block => {
-                let block = filing.parts(home).iter()
-                    .filter(|card| in_block(&card.address, root))
-                    .map(|card| card.address.clone())
-                    .collect::<Vec<_>>();
-                ("block", block)
-            }
-        };
-        let mut closure = Vec::new();
-        if line.mode == ImportMode::Block {
-            let mut seen = block.iter().cloned().collect::<BTreeSet<_>>();
-            let mut queue = block.clone();
-            let mut next = 0;
-            while next < queue.len() {
-                let at = queue[next].clone();
-                next += 1;
-                for target in rests_on_targets(&at, body_of(&at).as_ref(), resolve) {
-                    if filing.home(&target) == Some(home) && seen.insert(target.clone()) {
-                        closure.push(target.clone());
-                        queue.push(target);
-                    }
+    };
+    let mut closure = Vec::new();
+    if line.mode == ImportMode::Block {
+        let mut seen = block.iter().cloned().collect::<BTreeSet<_>>();
+        let mut queue = block.clone();
+        let mut next = 0;
+        while next < queue.len() {
+            let at = queue[next].clone();
+            next += 1;
+            for target in rests_on_targets(&at, body_of(&at).as_ref(), resolve) {
+                if filing.home(&target) == Some(home) && seen.insert(target.clone()) {
+                    closure.push(target.clone());
+                    queue.push(target);
                 }
             }
         }
-        out.push(Expanded {
-            root: root.to_string(),
-            mode,
-            home: Some(home.to_string()),
-            block,
-            closure,
-        });
     }
-    out
+    Some(Expanded { root, mode, home: Some(home.to_string()), block, closure })
 }
 
-/// The parts of the model whose Model Card is `head`: first the parts it
-/// links, in the order it names them, then the parts filed under it that it
-/// does not name, in Folgezettel order.
-pub(crate) fn parts_of<'a>(
-    head: &str,
-    by_address: &'a BTreeMap<String, Card>,
-    parsed: &BTreeMap<String, crate::ParsedCard>,
-) -> Vec<&'a Card> {
-    parts_with_filing(head, by_address, parsed, &Filing::of(by_address), &str::to_string)
-}
-
+/// Authored ordinary links first, then filed parts, then each accepted block and its closure.
 fn parts_with_filing<'a>(
     head: &str,
     by_address: &'a BTreeMap<String, Card>,
-    parsed: &BTreeMap<String, crate::ParsedCard>,
+    body: &str,
     filing: &Filing<'a>,
+    imports: &[ImportRecord],
     resolve: &impl Fn(&str) -> String,
 ) -> Vec<&'a Card> {
     let mut parts = Vec::new();
     let mut named = BTreeSet::new();
-    let body_of = |at: &str| parsed.get(at).map_or("", |parsed| parsed.body.as_str());
-    let body = body_of(head);
-    let lines = import_lines(body);
-    let expanded = expand_with_filing(head, &lines, by_address, filing, &body_of, resolve);
-    let declared = lines
+    let declared = imports
         .iter()
-        .filter_map(ImportLine::link_target)
+        .filter_map(|import| import.line.link_target())
         .map(resolve)
         .collect::<BTreeSet<_>>();
-    let imported = expanded.iter().map(|import| import.root.as_str()).collect::<BTreeSet<_>>();
+    let imported = expanded_imports(imports).map(|import| import.root.as_str()).collect::<BTreeSet<_>>();
     if let Ok(links) = LinkBody::parse(body) {
         for occurrence in links.occurrences() {
             // A Term use names a word, never a part (S16, #158; design 10.2).
@@ -1228,7 +1200,7 @@ fn parts_with_filing<'a>(
     }
     parts.extend(filing.parts(head).iter().copied().filter(|card| named.insert(&card.address)));
     // The blocks and closures the `**引入**` section takes in (#205).
-    for import in &expanded {
+    for import in expanded_imports(imports) {
         for at in import.block.iter().chain(&import.closure) {
             if let Some(card) = by_address.get(at)
                 && named.insert(&card.address)
@@ -1240,36 +1212,43 @@ fn parts_with_filing<'a>(
     parts
 }
 
-pub(crate) struct ModelParts<'a> {
-    pub(crate) parts_by_head: BTreeMap<&'a str, Vec<&'a Card>>,
-    heads_by_part: BTreeMap<&'a str, Vec<String>>,
+pub(crate) struct ModelIndex {
+    filed_head_by_part: BTreeMap<String, String>,
+    parts_by_head: BTreeMap<String, Vec<String>>,
+    heads_by_part: BTreeMap<String, Vec<String>>,
+    imports_by_head: BTreeMap<String, Vec<ImportRecord>>,
 }
 
-impl<'a> ModelParts<'a> {
-    pub(crate) fn of(
-        by_address: &'a BTreeMap<String, Card>,
+impl ModelIndex {
+    pub(crate) fn new(
+        by_address: &BTreeMap<String, Card>,
         parsed: &BTreeMap<String, crate::ParsedCard>,
-        filing: &Filing<'a>,
-    ) -> Self {
-        Self::of_with(by_address, parsed, filing, &str::to_string)
-    }
-
-    fn of_with(
-        by_address: &'a BTreeMap<String, Card>,
-        parsed: &BTreeMap<String, crate::ParsedCard>,
-        filing: &Filing<'a>,
         resolve: &impl Fn(&str) -> String,
     ) -> Self {
+        let filing = Filing::of(by_address);
+        let body_of = |at: &str| parsed.get(at).map_or("", |parsed| parsed.body.as_str());
         let mut parts_by_head = BTreeMap::new();
-        let mut heads_by_part: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let mut heads_by_part: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut imports_by_head = BTreeMap::new();
         for head in by_address.values().filter(|card| {
             card.card_type == CardType::Model && card.facet.is_none() && !card.address.starts_with('~')
         }) {
-            let parts = parts_with_filing(&head.address, by_address, parsed, filing, resolve);
+            let body = body_of(&head.address);
+            let imports = import_lines(body)
+                .into_iter()
+                .map(|line| {
+                    let expanded = expand_import(&head.address, &line, by_address, &filing, &body_of, resolve);
+                    ImportRecord { line, expanded }
+                })
+                .collect::<Vec<_>>();
+            let parts = parts_with_filing(&head.address, by_address, body, &filing, &imports, resolve);
             for part in &parts {
-                heads_by_part.entry(&part.address).or_default().push(head.address.clone());
+                heads_by_part.entry(part.address.clone()).or_default().push(head.address.clone());
             }
-            parts_by_head.insert(head.address.as_str(), parts);
+            parts_by_head.insert(head.address.clone(), parts.into_iter().map(|part| part.address.clone()).collect());
+            if !imports.is_empty() {
+                imports_by_head.insert(head.address.clone(), imports);
+            }
         }
         for (part, heads) in &mut heads_by_part {
             let home = filing.home(part);
@@ -1278,15 +1257,28 @@ impl<'a> ModelParts<'a> {
                     .then_with(|| address_order(a, b))
             });
         }
-        Self { parts_by_head, heads_by_part }
+        let filed_head_by_part = filing.home.into_iter().map(|(part, head)| (part.to_string(), head)).collect();
+        Self { filed_head_by_part, parts_by_head, heads_by_part, imports_by_head }
     }
 
-    pub(crate) fn heads(&self, address: &str) -> Vec<String> {
-        if self.parts_by_head.contains_key(address) {
-            vec![address.to_string()]
+    pub(crate) fn heads(&self, address: &str) -> &[String] {
+        if let Some((head, _)) = self.parts_by_head.get_key_value(address) {
+            std::slice::from_ref(head)
         } else {
-            self.heads_by_part.get(address).cloned().unwrap_or_default()
+            self.heads_by_part.get(address).map_or(&[], Vec::as_slice)
         }
+    }
+
+    pub(crate) fn parts(&self, head: &str) -> &[String] {
+        self.parts_by_head.get(head).map_or(&[], Vec::as_slice)
+    }
+
+    fn home(&self, part: &str) -> Option<&str> {
+        self.filed_head_by_part.get(part).map(String::as_str)
+    }
+
+    fn imports(&self, head: &str) -> &[ImportRecord] {
+        self.imports_by_head.get(head).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -1299,35 +1291,51 @@ impl<'a> ModelParts<'a> {
 /// relation. `neighbours` lists the Links between the model's Cards and Cards
 /// outside it (tree roots aside), either way, with their kind and sentence:
 /// the model's place in the rest of the slip-box.
-pub(crate) fn structure(
+#[cfg(test)]
+fn structure(
     address: &str,
     by_address: &BTreeMap<String, Card>,
     parsed: &BTreeMap<String, crate::ParsedCard>,
     inbound: &BTreeMap<String, BTreeSet<String>>,
 ) -> Option<Value> {
-    structure_in(address, None, by_address, parsed, inbound)
+    structure_in_with(address, None, by_address, parsed, inbound, &str::to_string)
 }
 
-/// The structure of one model the Card belongs to: `prefer` (a Model Card) when the Card is a
-/// member of that model, else its first model. A part shared by several models is read as a member
-/// of the model the reader came from, and `models` names that model first.
-pub(crate) fn structure_in(
-    address: &str,
-    prefer: Option<&str>,
-    by_address: &BTreeMap<String, Card>,
-    parsed: &BTreeMap<String, crate::ParsedCard>,
-    inbound: &BTreeMap<String, BTreeSet<String>>,
-) -> Option<Value> {
-    structure_in_with(address, prefer, by_address, parsed, inbound, &str::to_string)
-}
-
-pub(crate) fn structure_in_with(
+#[cfg(test)]
+fn structure_in_with(
     address: &str,
     prefer: Option<&str>,
     by_address: &BTreeMap<String, Card>,
     parsed: &BTreeMap<String, crate::ParsedCard>,
     inbound: &BTreeMap<String, BTreeSet<String>>,
     resolve: &impl Fn(&str) -> String,
+) -> Option<Value> {
+    let membership = ModelIndex::new(by_address, parsed, resolve);
+    let math_index = std::sync::OnceLock::new();
+    let citers_builds = std::sync::atomic::AtomicUsize::new(0);
+    structure_in_indexed(address, prefer, by_address, parsed, inbound, resolve, &membership, || {
+        crate::math::View {
+            by_address,
+            parsed,
+            inbound,
+            membership: &membership,
+            index: math_index.get_or_init(|| crate::math::MathIndex::new(by_address, parsed, resolve)),
+            resolve,
+            citers_builds: &citers_builds,
+        }
+    })
+}
+
+/// A shared part is read as a member of `prefer` when it belongs to that model.
+pub(crate) fn structure_in_indexed<'a>(
+    address: &str,
+    prefer: Option<&str>,
+    by_address: &BTreeMap<String, Card>,
+    parsed: &BTreeMap<String, crate::ParsedCard>,
+    inbound: &BTreeMap<String, BTreeSet<String>>,
+    resolve: &impl Fn(&str) -> String,
+    membership: &ModelIndex,
+    math_view: impl FnOnce() -> crate::math::View<'a>,
 ) -> Option<Value> {
     let card = by_address.get(address)?;
     if card.card_type != CardType::Model || address.starts_with('~') {
@@ -1346,9 +1354,7 @@ pub(crate) fn structure_in_with(
             .unwrap_or_default()
     };
     let reference = |at: &str| json!({ "address": at, "title": title(at) });
-    let filing = Filing::of(by_address);
-    let membership = ModelParts::of_with(by_address, parsed, &filing, resolve);
-    let mut models = membership.heads(address);
+    let mut models = membership.heads(address).to_vec();
     if let Some(at) = prefer.and_then(|p| models.iter().position(|m| m == p)) {
         let chosen = models.remove(at);
         models.insert(0, chosen);
@@ -1374,7 +1380,8 @@ pub(crate) fn structure_in_with(
             )],
         }));
     };
-    let parts = &membership.parts_by_head[head.as_str()];
+    let parts = membership.parts(&head).iter().map(|at| &by_address[at]).collect::<Vec<_>>();
+    let parts = parts.as_slice();
     let facet_of = parts
         .iter()
         .map(|part| {
@@ -1473,7 +1480,7 @@ pub(crate) fn structure_in_with(
             "title": title(&part.address),
             "facet": part.facet.as_ref().map(Facet::id),
             "emphasis": part.emphasis.map(Emphasis::id),
-            "filed": filing.home(&part.address) == Some(head.as_str()),
+            "filed": membership.home(&part.address) == Some(head.as_str()),
             "also": membership.heads(&part.address)
                 .iter()
                 .filter(|other| **other != head)
@@ -1513,21 +1520,14 @@ pub(crate) fn structure_in_with(
         .collect::<BTreeSet<_>>();
     let level = by_address[&head].level;
     let form = by_address[&head].form;
-    let lines = import_lines(body_of(&head));
-    let expanded = expand_with_filing(&head, &lines, by_address, &filing, &body_of, resolve);
+    let authored_imports = membership.imports(&head);
     let build = build_report(
-        &head, level, parts, by_address, parsed, inbound, &name, &lines, &expanded, &filing,
-        &membership, resolve,
+        &head, level, parts, by_address, parsed, &name, authored_imports, membership, resolve,
     );
-    let view = crate::math::View {
-        by_address,
-        parsed,
-        inbound,
-    };
     let math = match form {
-        Some(crate::math::MathForm::Theory) => crate::math::theory_report(&view, &head),
+        Some(crate::math::MathForm::Theory) => crate::math::theory_report(&math_view(), &head),
         Some(form) => crate::math::unit_report(
-            &view,
+            &math_view(),
             &head,
             form,
             level,
@@ -1536,8 +1536,11 @@ pub(crate) fn structure_in_with(
         None => Value::Null,
     };
     let mut build = build;
-    build["parts"] = json!(part_faults(build["order"].as_array().map_or(&[][..], Vec::as_slice), body_of(&head)));
-    let imports = imports_report(&head, &expanded, &build, by_address, &membership, &title);
+    let divisions = parse_divisions(body_of(&head), resolve);
+    let order = build["order"].as_array().map_or(&[][..], Vec::as_slice);
+    let faults = part_faults(order, &divisions);
+    build["parts"] = json!(faults);
+    let imports = imports_report(&head, authored_imports, &build, by_address, membership, &title);
     let badge_mode = |model_addr: &str| -> BadgeMode {
         let Some(card) = by_address.get(model_addr) else {
             return BadgeMode::None;
@@ -1557,8 +1560,9 @@ pub(crate) fn structure_in_with(
         &body_of,
         imports.as_array().map_or(&[][..], Vec::as_slice),
         &badge_mode,
+        &divisions,
     );
-    let lent = lent_report(&head, &members, by_address, inbound, &filing, &title, resolve);
+    let lent = lent_report(&head, &members, inbound, membership, &title);
     Some(json!({
         "head": reference(&head),
         "level": level.map(Level::id),
@@ -1591,10 +1595,10 @@ pub(crate) fn structure_in_with(
 /// model and members.
 fn imports_report(
     head: &str,
-    expanded: &[Expanded],
+    imports: &[ImportRecord],
     build: &Value,
     by_address: &BTreeMap<String, Card>,
-    membership: &ModelParts<'_>,
+    membership: &ModelIndex,
     title: &dyn Fn(&str) -> String,
 ) -> Value {
     let order = build["order"].as_array().map_or(&[][..], Vec::as_slice);
@@ -1606,7 +1610,7 @@ fn imports_report(
             .and_then(|card| card.facet.as_ref())
             .is_some_and(|facet| prefixes.iter().any(|p| facet.id().starts_with(p)))
     };
-    let home = |at: &str| membership.heads(at).into_iter().find(|model| model != head);
+    let home = |at: &str| membership.heads(at).iter().find(|model| model.as_str() != head);
     let taken = |list: &[String]| {
         list.iter()
             .filter(|at| shared.iter().any(|e| e["address"] == json!(at)))
@@ -1614,7 +1618,7 @@ fn imports_report(
             .collect::<Vec<_>>()
     };
     let mut out = Vec::new();
-    for import in expanded {
+    for import in expanded_imports(imports) {
         let members = taken(&import.block);
         if members.is_empty() {
             continue;
@@ -1641,21 +1645,15 @@ fn imports_report(
 fn lent_report(
     head: &str,
     members: &BTreeSet<String>,
-    by_address: &BTreeMap<String, Card>,
     inbound: &BTreeMap<String, BTreeSet<String>>,
-    filing: &Filing<'_>,
+    membership: &ModelIndex,
     title: &dyn Fn(&str) -> String,
-    resolve: &impl Fn(&str) -> String,
 ) -> Value {
-    let own = |at: &str| at == head || filing.home(at) == Some(head);
+    let own = |at: &str| at == head || membership.home(at) == Some(head);
     let mut borrowers = BTreeSet::new();
     for member in members.iter().filter(|at| own(at)) {
         for source in inbound.get(member).into_iter().flatten() {
-            if source != head
-                && by_address
-                    .get(source)
-                    .is_some_and(|card| card.card_type == CardType::Model && card.facet.is_none())
-            {
+            if source != head && !membership.imports(source).is_empty() {
                 borrowers.insert(source.clone());
             }
         }
@@ -1664,13 +1662,8 @@ fn lent_report(
     let mut borrowers = borrowers.into_iter().collect::<Vec<_>>();
     borrowers.sort_by(|a, b| address_order(a, b));
     for model in borrowers {
-        let body = crate::parse_card_text(&by_address[&model].text)
-            .map(|parsed| parsed.body)
-            .unwrap_or_default();
-        let roots = import_lines(&body)
-            .iter()
-            .filter_map(ImportLine::link_target)
-            .map(resolve)
+        let roots = expanded_imports(membership.imports(&model))
+            .map(|import| import.root.as_str())
             .filter(|at| own(at))
             .collect::<Vec<_>>();
         if !roots.is_empty() {
@@ -1700,8 +1693,10 @@ pub(crate) enum BadgeMode {
 }
 
 #[cfg(test)]
-pub(crate) fn blocks_report<'b>(head: &str, order: &[Value], relations: &[Value], body_of: &dyn Fn(&str) -> &'b str) -> (Vec<Value>, Vec<Value>) {
-    blocks_report_with(head, order, relations, body_of, &[], &|_| BadgeMode::None)
+#[cfg(test)]
+fn blocks_report<'b>(head: &str, order: &[Value], relations: &[Value], body_of: &dyn Fn(&str) -> &'b str) -> (Vec<Value>, Vec<Value>) {
+    let divisions = parse_divisions(body_of(head), &str::to_string);
+    blocks_report_with(head, order, relations, body_of, &[], &|_| BadgeMode::None, &divisions)
 }
 
 /// `blocks_report` with the model's `imports` (#209): each import's shared Cards make their own
@@ -1709,16 +1704,16 @@ pub(crate) fn blocks_report<'b>(head: &str, order: &[Value], relations: &[Value]
 /// in build order (premises first, so no import rests on a later one); the legacy shares make one `共用前提` block after them. An
 /// import block's children are its top Cards (a Card under another's Side successors folds into
 /// that Card's proof), then its closure Cards, each marked `premise`.
-pub(crate) fn blocks_report_with<'b>(
+fn blocks_report_with<'b>(
     head: &str,
     order: &[Value],
     relations: &[Value],
     body_of: &dyn Fn(&str) -> &'b str,
     imports: &[Value],
     badge_mode: &dyn Fn(&str) -> BadgeMode,
+    divisions: &[(String, String)],
 ) -> (Vec<Value>, Vec<Value>) {
     let own_mode = badge_mode(head);
-    let head_body = body_of(head);
     let s = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
     let mains: Vec<&Value> = order.iter().filter(|e| e["line"] == "main").collect();
     let under = |a: &str, b: &str| a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'|';
@@ -1765,13 +1760,13 @@ pub(crate) fn blocks_report_with<'b>(
         card_block.insert(at, b);
     }
     // Parts from the head's `**分部**` section.
-    let starts: BTreeMap<String, String> = parse_divisions(head_body).into_iter().map(|(name, at)| (at, name)).collect();
+    let starts: BTreeMap<&str, &str> = divisions.iter().map(|(name, at)| (at.as_str(), name.as_str())).collect();
     let mut part: Option<String> = None;
     let mut blocks = Vec::new();
     for (i, h) in heads.iter().enumerate() {
         let at = s(h, "address");
-        if let Some(name) = starts.get(&at) {
-            part = Some(name.clone());
+        if let Some(name) = starts.get(at.as_str()) {
+            part = Some((*name).to_string());
         }
         let children: Vec<Value> = members[i]
             .iter()
@@ -1917,41 +1912,24 @@ fn lead(body: &str) -> Option<String> {
 
 /// The `**分部**` section of a Model Card body: each line `- <name>：[[<main part>]] 起` as
 /// (name, address), in order.
-fn parse_divisions(body: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut inside = false;
-    for line in body.lines() {
-        let t = line.trim();
-        if t == "**分部**" {
-            inside = true;
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        if t.is_empty() {
-            if !out.is_empty() {
-                inside = false;
-            }
-            continue;
-        }
-        let Some(item) = t.strip_prefix("- ") else {
-            inside = false;
-            continue;
-        };
-        let name = item.split(['：', ':']).next().unwrap_or_default().trim().to_string();
-        if let (Some(open), Some(close)) = (item.find("[["), item.find("]]")) {
-            out.push((name, item[open + 2..close].to_string()));
-        }
-    }
-    out
+fn parse_divisions(body: &str, resolve: &impl Fn(&str) -> String) -> Vec<(String, String)> {
+    section_lines(body, &["分部"])
+        .into_iter()
+        .filter_map(|line| {
+            let item = line.trim().strip_prefix("- ")?;
+            let links = LinkBody::for_rendering(item);
+            let link = links.occurrences().iter().find(|link| link.form == LinkForm::Ordinary)?;
+            let name = item.split(['：', ':']).next().unwrap_or_default().trim();
+            Some((name.to_string(), resolve(link.target)))
+        })
+        .collect()
 }
 
 /// #204 (B6): the `**分部**` lines that name a Card off the main line, each with its fix.
-pub(crate) fn part_faults(order: &[Value], head_body: &str) -> Vec<Value> {
+fn part_faults(order: &[Value], divisions: &[(String, String)]) -> Vec<Value> {
     let main: BTreeSet<&str> = order.iter().filter(|e| e["line"] == "main").filter_map(|e| e["address"].as_str()).collect();
-    parse_divisions(head_body)
-        .into_iter()
+    divisions
+        .iter()
         .filter(|(_, at)| !main.contains(at.as_str()))
         .map(|(name, at)| json!({
             "name": name,
@@ -2184,12 +2162,9 @@ fn build_report(
     parts: &[&Card],
     by_address: &BTreeMap<String, Card>,
     parsed: &BTreeMap<String, crate::ParsedCard>,
-    inbound: &BTreeMap<String, BTreeSet<String>>,
     name: &impl Fn(&str) -> String,
-    imports: &[ImportLine],
-    expanded: &[Expanded],
-    filing: &Filing<'_>,
-    membership: &ModelParts<'_>,
+    imports: &[ImportRecord],
+    membership: &ModelIndex,
     resolve: &impl Fn(&str) -> String,
 ) -> Value {
     let title = |at: &str| {
@@ -2200,7 +2175,7 @@ fn build_report(
     };
     let in_range = parts
         .iter()
-        .filter(|part| filing.home(&part.address) == Some(head))
+        .filter(|part| membership.home(&part.address) == Some(head))
         .map(|part| part.address.clone())
         .collect::<BTreeSet<_>>();
     let members = std::iter::once(head.to_string())
@@ -2303,7 +2278,7 @@ fn build_report(
     }).collect::<BTreeMap<_, _>>();
     let mut runs = Runs::default();
     let mut import_of: BTreeMap<String, String> = BTreeMap::new();
-    for import in expanded {
+    for import in expanded_imports(imports) {
         let cards = import
             .closure
             .iter()
@@ -2364,11 +2339,11 @@ fn build_report(
 
     let homes = |at: &str| membership.heads(at);
     let home_meta = |at: &str, card: &Card| -> (Option<&'static str>, Option<&'static str>) {
-        let home = homes(at).into_iter().find(|model| model != head);
+        let home = homes(at).iter().find(|model| model.as_str() != head);
         let Some(home_addr) = home else {
             return (None, None);
         };
-        let Some(home_card) = by_address.get(&home_addr) else {
+        let Some(home_card) = by_address.get(home_addr) else {
             return (None, None);
         };
         let Some(hlevel) = home_card.level else {
@@ -2416,8 +2391,8 @@ fn build_report(
                 value["from"] = json!(from);
             }
             if *line == "shared" {
-                let home = homes(at).into_iter().find(|model| model != head);
-                if let Some(ref home_addr) = home
+                let home = homes(at).iter().find(|model| model.as_str() != head);
+                if let Some(home_addr) = home
                     && let Some(home_card) = by_address.get(home_addr)
                 {
                     if let Some(hlevel) = home_card.level {
@@ -2441,7 +2416,7 @@ fn build_report(
                 match import_of.get(at.as_str()) {
                     Some(root) => {
                         value["import"] = json!(root);
-                        if expanded.iter().any(|import| import.root == *root && import.closure.contains(at)) {
+                        if expanded_imports(imports).any(|import| import.root == *root && import.closure.contains(at)) {
                             value["premise"] = json!(true);
                         }
                     }
@@ -2477,11 +2452,6 @@ fn build_report(
     let mut closure = Vec::new();
     let mut cited = Vec::new();
     let mut reach_in = Vec::new();
-    let view = crate::math::View {
-        by_address,
-        parsed,
-        inbound,
-    };
     let mut range = std::iter::once(head.to_string())
         .chain(in_range.iter().cloned())
         .collect::<Vec<_>>();
@@ -2506,7 +2476,7 @@ fn build_report(
                     continue;
                 }
                 // A step inside another unit: cite its statement, or make the step a lemma.
-                if let Some(unit) = view.unit_of(&read.target) {
+                if let Some(unit) = models.iter().find(|at| by_address.get(*at).is_some_and(crate::math::is_unit_head)) {
                     reach_in.push(json!({
                         "from": from,
                         "to": read.target,
@@ -2527,8 +2497,8 @@ fn build_report(
                     "fix": closure_fix(
                         target,
                         head,
-                        &models,
-                        expanded.iter().any(|import| import.mode == "model" && import.root == read.target),
+                        models,
+                        expanded_imports(imports).any(|import| import.mode == "model" && import.root == read.target),
                     ),
                 }));
             }
@@ -2601,16 +2571,16 @@ fn build_report(
     let mut tolerated = Vec::new();
     for part in &shared {
         let mut seen = BTreeSet::new();
-        let home = filing.home(part);
+        let home = membership.home(part);
         for read in rests_on(part) {
             if outside(&read.target) && seen.insert(read.target.clone()) {
-                if !home.is_some_and(|home| read.target == home || filing.home(&read.target) == Some(home)) {
+                if !home.is_some_and(|home| read.target == home || membership.home(&read.target) == Some(home)) {
                     closure.push(json!({
                         "from": part,
                         "to": read.target,
                         "note": read.note,
                         "card": card_ref(&read.target),
-                        "fix": closure_fix(&by_address[&read.target], head, &homes(&read.target), false),
+                        "fix": closure_fix(&by_address[&read.target], head, homes(&read.target), false),
                     }));
                     continue;
                 }
@@ -2677,7 +2647,7 @@ fn build_report(
         .collect::<BTreeSet<_>>();
     let declared = imports
         .iter()
-        .filter_map(ImportLine::link_target)
+        .filter_map(|import| import.line.link_target())
         .map(resolve)
         .collect::<BTreeSet<_>>();
     let mut false_share = Vec::new();
@@ -2699,7 +2669,8 @@ fn build_report(
         }
     }
     let mut import_target = Vec::new();
-    for line in imports {
+    for import in imports {
+        let line = &import.line;
         let Some(spelling) = line.link_target() else {
             import_target.push(json!({
                 "target": line.target,
@@ -2720,7 +2691,7 @@ fn build_report(
             Some(card) if card.facet.is_none() && line.mode == ImportMode::Card => Some(format!(
                 "`{at}` is a Model Card: a whole model comes in with `整块 [[{at}]]`; `单卡` takes one part"
             )),
-            Some(card) if card.facet.is_some() && filing.home(at).is_none() => Some(format!(
+            Some(card) if card.facet.is_some() && membership.home(at).is_none() => Some(format!(
                 "`{at}` has no filed Model head: file it under its home Model Card before importing it"
             )),
             Some(_) => None,
@@ -2737,14 +2708,14 @@ fn build_report(
             .expect("each Card in a shared cycle has a premise in that cycle");
         json!({
             "import": import_of.get(from),
-            "home": filing.home(from),
+            "home": membership.home(from),
             "from": from,
             "to": to,
             "parts": members,
             "fix": "the shared Cards have circular premises; remove a circular rests-on Link",
         })
     }).collect::<Vec<_>>();
-    for import in expanded {
+    for import in expanded_imports(imports) {
         for from in import.block.iter().chain(&import.closure) {
             let body = parsed.get(from.as_str()).map_or("", |parsed| parsed.body.as_str());
             for to in rests_on_targets(from, body, resolve) {
@@ -3070,12 +3041,25 @@ mod tests {
     fn a_part_that_starts_off_the_main_line_is_a_build_issue() {
         let order = vec![entry("K/4|a|a", "设定", "main"), entry("K/4|a|a|1", "第 1 章", "main"), entry("K/4|a|a|1|a", "结果：x", "side")];
         let body = "**分部**\n\n- 第一部分：[[K/4|a|a]] 起\n- 第二部分：[[K/4|a|a|1|a]] 起\n";
-        let faults = part_faults(&order, body);
+        let faults = part_faults(&order, &parse_divisions(body, &str::to_string));
         assert_eq!(faults.len(), 1, "{faults:?}");
         assert_eq!(faults[0]["name"], "第二部分");
         assert_eq!(faults[0]["at"], "K/4|a|a|1|a");
         assert!(faults[0]["fix"].as_str().unwrap().contains("main line"));
-        assert!(part_faults(&order, "问题：x").is_empty());
+        assert!(part_faults(&order, &parse_divisions("问题：x", &str::to_string)).is_empty());
+    }
+
+    #[test]
+    fn divisions_skip_fenced_examples_and_malformed_items() {
+        let body = concat!(
+            "```markdown\n**分部**\n- 示例：[[K/4|a]] 起\n```\n\n",
+            "**分部**\n- 无效：]] 文本 [[K/4|b\n",
+            "- 正式：[[术语@K/4|b]] 与 [[K/4|a|1]] 起\n",
+        );
+        assert_eq!(
+            parse_divisions(body, &str::to_string),
+            [("正式".to_string(), "K/4|a|1".to_string())]
+        );
     }
 
     /// A flat model (no main-line part has Side parts) still reads as blocks: each main-line part

@@ -16,8 +16,12 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::model::{self, Emphasis, Facet, Level, LinkRead, RelationKind};
+use crate::link::{LinkBody, LinkForm};
+use crate::model::{self, Emphasis, Facet, Level, ModelIndex, RelationKind};
 use crate::{Card, CardType};
 
 /// What mathematical unit a Model Card states.
@@ -226,92 +230,130 @@ pub(crate) fn role(facet: &Facet) -> Option<Role> {
 
 /// The labels a statement gives its hypotheses (H1, H2, …) or clauses (C1, C2, …).
 pub(crate) fn labels(body: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let chars = body.chars().collect::<Vec<_>>();
-    for (at, ch) in chars.iter().enumerate() {
-        if !matches!(ch, '(' | '（') {
+    named_labels(body, true)
+}
+
+fn named_labels(text: &str, parenthesized: bool) -> Vec<String> {
+    let mut found = Vec::<String>::new();
+    let bytes = text.as_bytes();
+    for (start, &byte) in bytes.iter().enumerate() {
+        if !matches!(byte, b'H' | b'C') {
             continue;
         }
-        let Some(&letter) = chars.get(at + 1) else {
-            continue;
+        let digits = bytes[start + 1..].iter().take_while(|ch| ch.is_ascii_digit());
+        let end = start + 1 + digits.count();
+        let valid = if parenthesized {
+            text[..start].ends_with(['(', '（']) && text[end..].starts_with([')', '）'])
+        } else {
+            !bytes[..start].last().is_some_and(u8::is_ascii_alphanumeric)
         };
-        if letter != 'H' && letter != 'C' {
-            continue;
-        }
-        let digits = chars[at + 2..]
-            .iter()
-            .take_while(|ch| ch.is_ascii_digit())
-            .collect::<String>();
-        let close = chars.get(at + 2 + digits.len());
-        if !digits.is_empty() && matches!(close, Some(')' | '）')) {
-            let label = format!("{letter}{digits}");
-            if !found.contains(&label) {
-                found.push(label);
+        if end > start + 1 && valid {
+            let label = &text[start..end];
+            if !found.iter().any(|old| old.as_str() == label) {
+                found.push(label.to_string());
             }
         }
     }
     found
 }
 
-/// The Links of a body section: the lines after a heading or bold label that
-/// names one of `names` (`## 主要结果`, `**主要结果**：`), up to the next one.
 /// The members a Theory Card lists: the Link targets of its `**结构**` (structure) section, in
 /// order, or `None` when the card has no such section. Links elsewhere in the body (a problem's
 /// prerequisite, a motivating example) cite a unit and never enrol it. Both directions of
 /// membership read this (docs/math-digest-redesign-proposal.md §3.6).
-pub(crate) fn theory_members(body: &str) -> Option<Vec<String>> {
-    let has_section = body.lines().any(|line| {
-        let t = line.trim_start();
-        let label = t
-            .strip_prefix("**")
-            .map(|rest| rest.split("**").next().unwrap_or(""))
-            .or_else(|| t.starts_with('#').then(|| t.trim_start_matches('#').trim()));
-        label.is_some_and(|l| {
-            let l = l.trim().trim_end_matches(['：', ':']).trim();
-            l == "结构" || l.eq_ignore_ascii_case("structure")
-        })
-    });
+fn theory_members(body: &str) -> Option<Vec<String>> {
+    let mut lines = model::named_section_lines(body, &["结构", "structure"])?;
     // The card's `来源：` line names the book, not a member.
-    let listed = body
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("来源"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    has_section.then(|| section_links(&listed, &["结构", "structure"]))
+    lines.retain(|line| !line.trim_start().starts_with("来源"));
+    Some(model::line_targets(&lines))
 }
 
-pub(crate) fn section_links(body: &str, names: &[&str]) -> Vec<String> {
-    let mut inside = false;
-    let mut found = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        let label = trimmed
-            .strip_prefix("**")
-            .map(|rest| rest.split("**").next().unwrap_or(""))
-            .or_else(|| {
-                trimmed
-                    .starts_with('#')
-                    .then(|| trimmed.trim_start_matches('#').trim())
-            });
-        if let Some(label) = label {
-            let label = label.trim().trim_end_matches(['：', ':']).trim();
-            inside = names.iter().any(|name| label.eq_ignore_ascii_case(name));
-            // A bold label may carry its list on the same line.
-            if !inside {
+/// Ordinary Links in a named section, in the order they appear outside fenced code.
+fn section_links(body: &str, names: &[&str]) -> Vec<String> {
+    model::line_targets(&model::named_section_lines(body, names).unwrap_or_default())
+}
+
+struct TheoryEntry {
+    has_structure: bool,
+    members: Vec<String>,
+    main_results: Vec<String>,
+    objects: Vec<String>,
+}
+
+#[derive(Clone)]
+struct IndexedLink {
+    target: String,
+    kind: RelationKind,
+    form: LinkForm,
+}
+
+type Premises = (BTreeSet<String>, BTreeSet<String>);
+type Memo<T> = RwLock<BTreeMap<String, Arc<OnceLock<T>>>>;
+
+/// Take a slot under the map lock, then initialize it after releasing that lock.
+fn memo_entry<T>(memo: &Memo<T>, at: &str) -> Arc<OnceLock<T>> {
+    if let Some(entry) = memo.read().unwrap().get(at) {
+        return Arc::clone(entry);
+    }
+    Arc::clone(memo.write().unwrap().entry(at.to_string()).or_default())
+}
+
+#[derive(Default)]
+pub(crate) struct MathIndex {
+    members_by_theory: BTreeMap<String, TheoryEntry>,
+    theories_by_unit: BTreeMap<String, Vec<String>>,
+    links_by_source: Memo<Vec<IndexedLink>>,
+    citers_by_target: Memo<Vec<String>>,
+    premises_by_unit: Memo<Premises>,
+}
+
+impl MathIndex {
+    pub(crate) fn new(
+        by_address: &BTreeMap<String, Card>,
+        parsed: &BTreeMap<String, crate::ParsedCard>,
+        resolve: &impl Fn(&str) -> String,
+    ) -> Self {
+        let mut index = Self::default();
+        for (at, card) in by_address {
+            if card.form != Some(MathForm::Theory) || at.starts_with('~') {
                 continue;
             }
-        }
-        if inside {
-            // The shared lexical scan names each Link's target; a code span holds none.
-            for occurrence in crate::link::LinkBody::for_rendering(line).occurrences() {
-                let target = occurrence.target.to_string();
-                if !found.contains(&target) {
-                    found.push(target);
-                }
+            let body = parsed.get(at).map_or("", |card| card.body.as_str());
+            let listed = theory_members(body);
+            let has_structure = listed.is_some();
+            let canonical_targets = |targets: Vec<String>| {
+                let mut seen = BTreeSet::new();
+                targets
+                    .iter()
+                    .map(|target| resolve(target))
+                    .filter(|target| seen.insert(target.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let mut members = canonical_targets(listed.unwrap_or_default());
+            // Citer groups also honor authored membership of models without a Math form.
+            for target in members.iter().filter(|target| by_address.contains_key(*target)) {
+                index.theories_by_unit.entry(target.clone()).or_default().push(at.clone());
             }
+            members.retain(|unit| by_address.get(unit).is_some_and(is_unit_head));
+            let member_set = members.iter().map(String::as_str).collect::<BTreeSet<_>>();
+            let section = |names: &[&str]| {
+                canonical_targets(section_links(body, names))
+                    .into_iter()
+                    .filter(|unit| member_set.contains(unit.as_str()))
+                    .collect()
+            };
+            let main_results = section(&["主要结果", "main results"]);
+            let objects = section(&["对象", "objects"]);
+            index.members_by_theory.insert(
+                at.clone(),
+                TheoryEntry { has_structure, members, main_results, objects },
+            );
         }
+        for theories in index.theories_by_unit.values_mut() {
+            theories.sort_by(|a, b| model::address_order(a, b));
+        }
+        index
     }
-    found
 }
 
 /// Everything a unit or theory report reads: the Cards, their texts, and who links whom.
@@ -319,14 +361,18 @@ pub(crate) struct View<'a> {
     pub(crate) by_address: &'a BTreeMap<String, Card>,
     pub(crate) parsed: &'a BTreeMap<String, crate::ParsedCard>,
     pub(crate) inbound: &'a BTreeMap<String, BTreeSet<String>>,
+    pub(crate) membership: &'a ModelIndex,
+    pub(crate) index: &'a MathIndex,
+    pub(crate) resolve: &'a dyn Fn(&str) -> String,
+    #[cfg(test)]
+    pub(crate) citers_builds: &'a AtomicUsize,
 }
 
 impl View<'_> {
-    fn title(&self, at: &str) -> String {
+    fn title(&self, at: &str) -> &str {
         self.parsed
             .get(at)
-            .map(|parsed| parsed.title.clone())
-            .unwrap_or_default()
+            .map_or("", |parsed| parsed.title.as_str())
     }
 
     fn body(&self, at: &str) -> &str {
@@ -335,8 +381,22 @@ impl View<'_> {
             .map_or("", |parsed| parsed.body.as_str())
     }
 
-    fn reads(&self, at: &str) -> Vec<LinkRead> {
-        model::read_links(self.body(at), str::to_string)
+    fn reads(&self, at: &str) -> Vec<IndexedLink> {
+        memo_entry(&self.index.links_by_source, at)
+            .get_or_init(|| {
+                let body = self.body(at);
+                let Ok(links) = LinkBody::parse(body) else {
+                    return Vec::new();
+                };
+                model::read_link_kinds_from_parsed(body, &links)
+                    .map(|(target, kind, form)| IndexedLink {
+                        target: (self.resolve)(target),
+                        kind,
+                        form,
+                    })
+                    .collect()
+            })
+            .clone()
     }
 
     fn form(&self, at: &str) -> Option<MathForm> {
@@ -347,43 +407,24 @@ impl View<'_> {
         json!({ "address": at, "title": self.title(at), "form": self.form(at).map(MathForm::id) })
     }
 
-    /// The models a Card belongs to; a Card in no model stands for itself.
-    fn citer(&self, at: &str) -> String {
-        model::heads(at, self.by_address, self.inbound)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| at.to_string())
-    }
-
-    /// The Model Card of the unit a Card belongs to, if any.
-    pub(crate) fn unit_of(&self, at: &str) -> Option<String> {
-        model::heads(at, self.by_address, self.inbound)
-            .into_iter()
-            .find(|head| self.by_address.get(head).is_some_and(is_unit_head))
-    }
-
     /// The Theory Cards that take a unit in.
-    pub(crate) fn theories_of(&self, head: &str) -> Vec<String> {
-        let mut theories = self
-            .inbound
-            .get(head)
-            .into_iter()
-            .flatten()
-            .filter(|source| self.form(source) == Some(MathForm::Theory))
-            .filter(|source| theory_members(self.body(source)).is_some_and(|m| m.iter().any(|at| at == head)))
-            .cloned()
-            .collect::<Vec<_>>();
-        theories.sort_by(|a, b| model::address_order(a, b));
-        theories
+    fn theories_of(&self, head: &str) -> &[String] {
+        self.index.theories_by_unit.get(head).map_or(&[], Vec::as_slice)
     }
 
     /// The units and models that cite the unit `head` as a premise (rests-on to
     /// its Model Card), each once, outside the unit itself.
-    pub(crate) fn citers(&self, head: &str) -> Vec<String> {
-        self.citers_by(head, |source| self.citer(source))
+    fn citers(&self, head: &str) -> Vec<String> {
+        memo_entry(&self.index.citers_by_target, head)
+            .get_or_init(|| {
+                #[cfg(test)]
+                self.citers_builds.fetch_add(1, Ordering::Relaxed);
+                self.build_citers(head)
+            })
+            .clone()
     }
 
-    fn citers_by(&self, head: &str, citer_of: impl Fn(&str) -> String) -> Vec<String> {
+    fn build_citers(&self, head: &str) -> Vec<String> {
         let mut citers = BTreeSet::new();
         for source in self.inbound.get(head).into_iter().flatten() {
             let cites = self
@@ -393,27 +434,30 @@ impl View<'_> {
             if !cites {
                 continue;
             }
-            let citer = citer_of(source);
-            if citer != head {
+            let citer = self.membership.heads(source).first().unwrap_or(source);
+            if citer.as_str() != head {
                 citers.insert(citer);
             }
         }
-        let mut citers = citers.into_iter().collect::<Vec<_>>();
+        let mut citers = citers.into_iter().cloned().collect::<Vec<_>>();
         citers.sort_by(|a, b| model::address_order(a, b));
         citers
     }
 
     /// The full and statement-only premises of a unit. A reach-in counts the
     /// unit of the part it names.
-    fn unit_premises(
-        &self,
-        own: &str,
-        membership: &model::ModelParts<'_>,
-    ) -> (BTreeSet<String>, BTreeSet<String>) {
-        let parts = membership.parts_by_head.get(own).into_iter().flatten();
-        let cards = std::iter::once((own, true)).chain(parts.map(|part| {
-            (part.address.as_str(), part.facet.as_ref().and_then(role) == Some(Role::Premises))
-        }));
+    fn unit_premises(&self, own: &str) -> Premises {
+        memo_entry(&self.index.premises_by_unit, own)
+            .get_or_init(|| self.build_premises(own))
+            .clone()
+    }
+
+    fn build_premises(&self, own: &str) -> Premises {
+        let parts = self.membership.parts(own).iter().map(|at| {
+            let part = &self.by_address[at];
+            (at.as_str(), part.facet.as_ref().and_then(role) == Some(Role::Premises))
+        });
+        let cards = std::iter::once((own, true)).chain(parts);
         let mut premises = BTreeSet::new();
         let mut statement_premises = BTreeSet::new();
         for (at, in_statement) in cards {
@@ -421,22 +465,17 @@ impl View<'_> {
                 if read.kind != RelationKind::RestsOn {
                     continue;
                 }
-                let target = self.by_address.get(&read.target);
-                let unit = if target.is_some_and(is_unit_head) {
-                    Some(read.target)
-                } else {
-                    membership
-                        .heads(&read.target)
-                        .into_iter()
-                        .find(|head| self.by_address.get(head).is_some_and(is_unit_head))
-                };
+                let unit = self.membership
+                    .heads(&read.target)
+                    .iter()
+                    .find(|head| self.by_address.get(*head).is_some_and(is_unit_head));
                 if let Some(unit) = unit
-                    && unit != own
+                    && unit.as_str() != own
                 {
                     if in_statement {
                         statement_premises.insert(unit.clone());
                     }
-                    premises.insert(unit);
+                    premises.insert(unit.clone());
                 }
             }
         }
@@ -461,6 +500,35 @@ fn station(pass: &str, focus: Vec<String>, companions: Vec<String>) -> Value {
     companions.retain(|at| seen.insert(at.clone()));
     companions.truncate(COMPANIONS);
     json!({ "pass": pass, "focus": focus, "companions": companions, "tools": [], "details": [] })
+}
+
+fn part_labels(view: &View<'_>, head: &str) -> BTreeMap<String, Vec<String>> {
+    let parts = view.membership.parts(head);
+    let own_labels = std::iter::once(head)
+        .chain(parts.iter().map(String::as_str))
+        .map(|at| {
+            let facet = view.by_address[at].facet.as_ref().map_or("", Facet::id);
+            let text = format!("{facet} {} {}", view.title(at), view.body(at));
+            (at.to_string(), named_labels(&text, false))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut by_member = own_labels.clone();
+    for at in parts {
+        if view.by_address[at].facet.as_ref().and_then(role) != Some(Role::HypothesisRole) {
+            continue;
+        }
+        for link in view.reads(at).into_iter().filter(|link| link.form == LinkForm::Ordinary) {
+            if let Some(target_labels) = by_member.get_mut(&link.target) {
+                for label in &own_labels[at] {
+                    if !target_labels.contains(label) {
+                        target_labels.push(label.clone());
+                    }
+                }
+            }
+        }
+    }
+    by_member.retain(|_, labels| !labels.is_empty());
+    by_member
 }
 
 /// The math report of a unit: its form, labels, tiers, faults, citations, and
@@ -603,7 +671,7 @@ pub(crate) fn unit_report(
         &crux,
         &citers,
     );
-    json!({
+    let mut report = json!({
         "form": form.id(),
         "labels": labels,
         "tiers": tiers,
@@ -616,16 +684,21 @@ pub(crate) fn unit_report(
         "building_block": building_block(view, head, &citers),
         "used_by": used_by,
         "study": study,
-    })
+    });
+    let part_labels = part_labels(view, head);
+    if !part_labels.is_empty() {
+        report["part_labels"] = json!(part_labels);
+    }
+    report
 }
 
 /// A unit that units of two or more theories cite, beside its own.
 fn building_block(view: &View<'_>, head: &str, citers: &[String]) -> bool {
-    let own = view.theories_of(head).into_iter().collect::<BTreeSet<_>>();
+    let own = view.theories_of(head);
     let mut others = BTreeSet::new();
     for citer in citers {
         for theory in view.theories_of(citer) {
-            if !own.contains(&theory) {
+            if !own.contains(theory) {
                 others.insert(theory);
             }
         }
@@ -642,7 +715,7 @@ fn group_by_theory(view: &View<'_>, citers: &[String]) -> Vec<Value> {
             groups.entry(None).or_default().push(citer.clone());
         }
         for theory in theories {
-            groups.entry(Some(theory)).or_default().push(citer.clone());
+            groups.entry(Some(theory.clone())).or_default().push(citer.clone());
         }
     }
     groups
@@ -701,7 +774,7 @@ fn unit_study(
     };
     let h = head.to_string();
     let mut stations = Vec::new();
-    // The unit with the most citers among those that cite this one.
+    // The unit with the most citers, with the last citer in Folgezettel order winning ties.
     let top_user = citers
         .iter()
         .max_by_key(|citer| view.citers(citer).len())
@@ -796,13 +869,15 @@ fn unit_study(
             let linked = view
                 .reads(&at)
                 .into_iter()
+                .filter(|read| read.form == LinkForm::Ordinary)
                 .map(|read| read.target)
                 .filter(|target| members.iter().any(|(address, _, _)| address == target))
                 .collect::<Vec<_>>();
             let mut companions = counterexamples
                 .iter()
                 .filter(|ce| {
-                    linked.contains(ce) || view.reads(ce).iter().any(|read| read.target == at)
+                    linked.contains(ce) || view.reads(ce).iter()
+                        .any(|read| read.form == LinkForm::Ordinary && read.target == at)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -919,47 +994,23 @@ fn theory_order(
 /// their weights, the cycles and forward citations among them, the tools it
 /// takes from other theories, the theories that use it, and its study passes.
 pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
-    let body = view.body(head);
-    let listed = theory_members(body);
-    let mut units = Vec::new();
-    for target in listed.clone().unwrap_or_default() {
-        if view.by_address.get(&target).is_some_and(is_unit_head) && !units.contains(&target) {
-            units.push(target);
-        }
-    }
+    let theory = &view.index.members_by_theory[head];
+    let units = &theory.members;
+    let main_results = &theory.main_results;
+    let objects = &theory.objects;
     let member_set = units.iter().cloned().collect::<BTreeSet<_>>();
-    let main_results = section_links(body, &["主要结果", "main results"])
-        .into_iter()
-        .filter(|at| member_set.contains(at))
-        .collect::<Vec<_>>();
-    let objects = section_links(body, &["对象", "objects"])
-        .into_iter()
-        .filter(|at| member_set.contains(at))
-        .collect::<Vec<_>>();
     // All premises (statement and proof) decide the order; the statement
     // premises alone are what a reader needs to read a unit at a step.
     let mut premises = BTreeMap::new();
     let mut statement_premises = BTreeMap::new();
     let mut citers = BTreeMap::new();
-    if !units.is_empty() {
-        // Share the filing and membership indexes across premise and citer lookups.
-        let filing = model::Filing::of(view.by_address);
-        let membership = model::ModelParts::of(view.by_address, view.parsed, &filing);
-        for unit in &units {
-            let (all, statement) = view.unit_premises(unit, &membership);
-            premises.insert(unit.clone(), all);
-            statement_premises.insert(unit.clone(), statement);
-            let unit_citers = view.citers_by(unit, |source| {
-                membership
-                    .heads(source)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| source.to_string())
-            });
-            citers.insert(unit.as_str(), unit_citers);
-        }
+    for unit in units {
+        let (all, statement) = view.unit_premises(unit);
+        premises.insert(unit.clone(), all);
+        statement_premises.insert(unit.clone(), statement);
+        citers.insert(unit.as_str(), view.citers(unit));
     }
-    let mut book_order = units.clone();
+    let mut book_order = units.to_vec();
     book_order.sort_by(|a, b| model::address_order(a, b));
     let (placed, cycles) = theory_order(&book_order, &premises);
     let cycle = cycles
@@ -972,7 +1023,7 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
         })
         .collect::<Vec<_>>();
     let mut forward = Vec::new();
-    for unit in &units {
+    for unit in units {
         for premise in &premises[unit] {
             if member_set.contains(premise)
                 && model::address_order(premise, unit) == std::cmp::Ordering::Greater
@@ -987,7 +1038,7 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
     }
     // Tools: units of other theories that this theory's units cite.
     let mut tools = BTreeSet::new();
-    for unit in &units {
+    for unit in units {
         for premise in &premises[unit] {
             if !member_set.contains(premise) {
                 tools.insert(premise.clone());
@@ -1004,7 +1055,7 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
         .collect::<Vec<_>>();
     // Users: theories (or models in none) whose units cite this theory's units.
     let mut users: BTreeMap<Option<String>, BTreeSet<String>> = BTreeMap::new();
-    for unit in &units {
+    for unit in units {
         for citer in &citers[unit.as_str()] {
             if member_set.contains(citer) {
                 continue;
@@ -1013,8 +1064,8 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
             if theories.is_empty() {
                 users.entry(None).or_default().insert(citer.clone());
             }
-            for theory in theories.into_iter().filter(|theory| theory != head) {
-                users.entry(Some(theory)).or_default().insert(citer.clone());
+            for theory in theories.iter().filter(|theory| theory.as_str() != head) {
+                users.entry(Some(theory.clone())).or_default().insert(citer.clone());
             }
         }
     }
@@ -1079,7 +1130,7 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
             "fix": format!("`{head}` lists {} main results; a theory lists at most {MAIN_RESULTS}: split the chapter into two or more theories", main_results.len()),
         }));
     }
-    if listed.is_none() {
+    if !theory.has_structure {
         faults.push(json!({
             "fault": "no_structure",
             "fix": format!("`{head}` has no 结构 section: list the theory's units there, one Link each"),
@@ -1100,7 +1151,7 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
         .collect::<BTreeMap<_, _>>();
     let mut met = BTreeSet::new();
     let mut path = Vec::new();
-    let mut mains = main_results.clone();
+    let mut mains = main_results.to_vec();
     mains.sort_by(|a, b| model::address_order(a, b));
     for main in &mains {
         let mut needed = BTreeSet::new();
@@ -1155,39 +1206,53 @@ pub(crate) fn theory_report(view: &View<'_>, head: &str) -> Value {
 mod tests {
     use super::*;
 
-    fn theory_with_units(body: &str, units: &[(&str, &str)]) -> Value {
-        let head = "book/20";
-        let mut by_address = BTreeMap::new();
-        let mut parsed = BTreeMap::new();
-        let mut inbound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let cards = std::iter::once((head, body, MathForm::Theory)).chain(
-            units.iter().map(|&(address, body)| (address, body, MathForm::Theorem)),
-        );
-        for (row, (address, body, form)) in cards.enumerate() {
-            let text = format!("# {address}\n\n{body}");
-            parsed.insert(address.to_string(), crate::parse_card_text(&text).unwrap());
-            for link in model::read_links(body, str::to_string) {
-                inbound.entry(link.target).or_default().insert(address.to_string());
-            }
-            by_address.insert(address.to_string(), Card {
+    fn model_snapshot<'a>(
+        rows: impl IntoIterator<Item = (&'a str, Option<MathForm>, Option<&'a str>, &'a str)>,
+    ) -> crate::ops::Snapshot {
+        let cards = rows.into_iter().enumerate()
+            .map(|(row, (address, form, facet, body))| Card {
                 row_id: row as i64 + 1,
                 address: address.to_string(),
                 citation_key: None,
                 is_topic: false,
                 is_lit: false,
                 bibtex: None,
-                text,
+                text: format!("# {address}\n\n{body}"),
                 workspace: crate::Workspace::Agent,
                 card_type: CardType::Model,
-                facet: None,
+                facet: facet.map(|facet| Facet::parse(facet).unwrap()),
                 emphasis: None,
                 level: Some(Level::Formal),
                 hub_level: None,
-                form: Some(form),
+                form,
                 term_name: None,
-            });
-        }
-        theory_report(&View { by_address: &by_address, parsed: &parsed, inbound: &inbound }, head)
+            })
+            .collect();
+        crate::ops::Snapshot::from_cards_aliased(
+            cards, crate::tree_lock::LockView::empty(), 0, BTreeMap::new(),
+        ).unwrap()
+    }
+
+    fn theory_with_units(body: &str, units: &[(&str, &str)]) -> Value {
+        let head = "book/20";
+        let cards = std::iter::once((head, Some(MathForm::Theory), None, body)).chain(
+            units.iter().map(|&(address, body)| (address, Some(MathForm::Theorem), None, body)),
+        );
+        model_snapshot(cards).model(head).unwrap()["math"].clone()
+    }
+
+    #[test]
+    fn hypothesis_role_labels_propagate_only_to_direct_targets() {
+        let snapshot = model_snapshot([
+            ("bk/1", Some(MathForm::Theorem), None, "(H1) 与 (H2)。"),
+            ("bk/1|a", None, Some("假设作用：H1"), "见 [[bk/1|b]]。"),
+            ("bk/1|b", None, Some("假设作用：H2"), "见 [[bk/1|c]]。"),
+            ("bk/1|c", None, Some("反例"), "去掉第二条假设时结论不成立。"),
+        ]);
+        let report = snapshot.model("bk/1").unwrap();
+        let labels = &report["math"]["part_labels"];
+        assert_eq!(labels["bk/1|b"], json!(["H2", "H1"]));
+        assert_eq!(labels["bk/1|c"], json!(["H2"]));
     }
 
     #[test]

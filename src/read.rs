@@ -88,28 +88,6 @@ fn text_value(
     Ok(value)
 }
 
-fn model_value(snapshot: &Snapshot, at: &str) -> Option<Value> {
-    if snapshot.by_address.get(at)?.card_type != crate::CardType::Model {
-        return None;
-    }
-    if !snapshot.aliases.values().any(|address| snapshot.by_address.contains_key(address)) {
-        return snapshot.model(at);
-    }
-    // Model reports use ordinary Link sources, including citations made through a Handle.
-    let inbound = snapshot.inbound.keys()
-        .map(|target| {
-            let sources = snapshot.reverse_links(target).into_iter()
-                .filter_map(|source| source["address"].as_str().map(str::to_string))
-                .collect::<BTreeSet<_>>();
-            (target.clone(), sources)
-        })
-        .collect();
-    let resolve_target = |target: &str| snapshot.canonical(target).to_string();
-    crate::model::structure_in_with(
-        at, None, &snapshot.by_address, &snapshot.parsed, &inbound, &resolve_target,
-    )
-}
-
 pub(crate) fn card_value(snapshot: &Snapshot, at: &str, term_links: TermLinks) -> Result<Value> {
     let card = snapshot
         .by_address
@@ -119,7 +97,7 @@ pub(crate) fn card_value(snapshot: &Snapshot, at: &str, term_links: TermLinks) -
     if let Some(literature_type) = snapshot.literature_type(card) {
         value["literature_type"] = json!(literature_type);
     }
-    value["model"] = json!(model_value(snapshot, at));
+    value["model"] = json!(snapshot.model(at));
     value["hubs"] = json!(crate::hub::hubs_of(snapshot, at));
     value["parent"] = json!(snapshot.nav(crate::parent_location(at)));
     value["direct"] = json!(snapshot.nav(crate::direct_successor(at).ok()));
@@ -214,6 +192,15 @@ pub(crate) fn text_facts(
     Ok(value)
 }
 
+const LINK_TARGET_SPELLINGS: &str = "
+    SELECT ?1
+    UNION ALL
+    SELECT h.handle FROM cards c
+    JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
+    JOIN card_handles h ON h.card_id = i.card_id
+    WHERE c.location = ?1 OR c.citation_key = ?1
+";
+
 /// Request-local input collector. Only requested models/theory units expand
 /// into parts. Boundary models supply ownership, citation and title context.
 struct Scope<'a> {
@@ -262,16 +249,10 @@ impl<'a> Scope<'a> {
         Ok(targets)
     }
     fn incoming(&mut self, at: &str) -> Result<Vec<String>> {
-        let mut statement = self.conn.prepare_cached(
-            "SELECT DISTINCT l.source, l.kind FROM links l WHERE l.target IN (
-                 SELECT ?1
-                 UNION ALL
-                 SELECT h.handle FROM cards c
-                 JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
-                 JOIN card_handles h ON h.card_id = i.card_id
-                 WHERE c.location = ?1 OR c.citation_key = ?1
-             )",
-        )?;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT l.source, l.kind FROM links l
+             WHERE l.target IN ({LINK_TARGET_SPELLINGS})"
+        ))?;
         let rows = statement
             .query_map([at], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -342,8 +323,13 @@ impl<'a> Scope<'a> {
         // The Model Cards that link the Card, and those that link a block it lies in or the
         // Model Card it is filed under: a `整块` import of either takes the Card in too (#205).
         let roots = std::iter::once(at.to_string()).chain(chain).collect::<Vec<_>>();
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT l.source FROM links l
+             JOIN cards c ON c.location = l.source OR c.citation_key = l.source
+             WHERE l.target IN ({LINK_TARGET_SPELLINGS}) AND (l.kind IS NULL OR l.kind <> 'term')
+               AND c.card_type = 'model' AND c.model_facet IS NULL"
+        ))?;
         for root in roots {
-            let mut statement=self.conn.prepare_cached("SELECT DISTINCT l.source FROM links l JOIN cards c ON c.location=l.source OR c.citation_key=l.source WHERE l.target=?1 AND (l.kind IS NULL OR l.kind<>'term') AND c.card_type='model' AND c.model_facet IS NULL")?;
             let heads = statement
                 .query_map([&root], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -446,7 +432,12 @@ impl<'a> Scope<'a> {
         Ok(members)
     }
     fn theories(&mut self, at: &str) -> Result<()> {
-        let mut statement=self.conn.prepare_cached("SELECT DISTINCT l.source FROM links l JOIN cards c ON c.location=l.source OR c.citation_key=l.source WHERE l.target=?1 AND (l.kind IS NULL OR l.kind<>'term') AND c.math_form='theory'")?;
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT DISTINCT l.source FROM links l
+             JOIN cards c ON c.location = l.source OR c.citation_key = l.source
+             WHERE l.target IN ({LINK_TARGET_SPELLINGS}) AND (l.kind IS NULL OR l.kind <> 'term')
+               AND c.math_form = 'theory'"
+        ))?;
         let sources = statement
             .query_map([at], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -592,11 +583,10 @@ pub(crate) fn model(root: &Path, at: &str) -> Result<Value> {
     let started = std::time::Instant::now();
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    let snapshot = context(&tx, &[at.to_string()], true)?;
-    if !snapshot.by_address.contains_key(at) {
-        anyhow::bail!("card `{at}` does not exist");
-    }
-    let mut model = model_value(&snapshot, at).with_context(|| {
+    let target = crate::coord::canonical(&tx, at)?
+        .with_context(|| format!("card `{at}` does not exist"))?;
+    let snapshot = context(&tx, std::slice::from_ref(&target), true)?;
+    let mut model = snapshot.model(&target).with_context(|| {
         format!("`{at}` is not a Model Card or Model part; set type `model` first")
     })?;
     let body = |address: &str| {
