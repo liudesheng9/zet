@@ -360,7 +360,7 @@ Location helpers (all pure except where a `conn` is taken):
 
 ### Open and migrate the database (`initialize_database`)
 
-The startup connection uses Writer Epoch 2 while preparing a generation-2 archive, including Card migrations and the Tree Lock guard. It then saves a verified `zt.sqlite3.pre-styles-v3-<stamp>.bak`. One immediate transaction installs the style tables, replaces the writer fences, switches the connection to Epoch 3, records coordinate generation `3`, and verifies coordinate and style foreign keys. A fresh archive or a pre-coordinate backfill installs generation `3` directly.
+The startup connection uses Writer Epoch 2 (for generation 2) or Writer Epoch 3 (for generation 3) while preparing the archive, including Card migrations and the Tree Lock guard. It then saves a verified `zt.sqlite3.pre-styles-v4-<stamp>.bak` (from generation 2) or `zt.sqlite3.pre-multi-styles-v4-<stamp>.bak` (from generation 3). One immediate transaction installs or rebuilds `card_style_assignments` with `(card_id, style_id)` primary key and surface exclusivity triggers (dropping `card_style_retire_cleanup` before rebuilding), replaces the writer fences, switches the connection to Epoch 4, records coordinate generation `4`, and verifies coordinate and style foreign keys. A fresh archive or a pre-coordinate backfill installs generation `4` directly.
 
 1. `initialize_database` in `src/archive.rs` takes `zt.edit.lock` and opens `zt.sqlite3`. It registers the Tree Lock SQL functions, enables foreign keys, checks the coordinate schema generation, and runs `PRAGMA quick_check`. Corruption or an unreadable database fails startup.
 2. If `cards` exists, read its columns. The legacy `[location, is_topic, text]` layout requires a manual migration. The recognized layouts range from the seven-column base to the current layout with `term_name`, `card_title`, and `is_restatement`. An unknown layout fails with `unsupported cards schema; database was not modified`.
@@ -633,7 +633,7 @@ The gate policy adds one `gate.<workspace>.<rule>` row per declared override (`g
 
 `cards.json` uses format `zt-portable-export`. Unified trees use version 4 with one entry per Coordinate in outline order and one body per live Card. The version 2 fallback uses filing order. Both carry `tree`, `exported`, `cards`, `models`, `broken`, `artifacts`, `charts`, and `outside`. Card records carry rendered HTML, authored text, `outbound`, and `ordinary_and_term` when a live target is cited in both forms. The viewer uses these fields to reconstruct its [Portable reads](gui.md#the-gui-in-a-portable-export-portablejs-portable-rulesjs-257).
 
-Version 4 live Cards and Coordinates carry `home_tree_key`, `home_role`, and `style_id` when styled. The `appearance` version 1 object contains definitions keyed by style ID, Card bindings keyed by exported address, and Tree bindings and hues keyed by public key. It covers the host Tree and the live Home trees represented in the package.
+Version 4 live Cards and Coordinates carry `home_tree_key`, `home_role`, and `style_ids` when styled. The `appearance` version 2 object contains definitions keyed by style ID, Card binding arrays keyed by exported address, and Tree bindings and hues keyed by public key. It covers the host Tree and the live Home trees represented in the package.
 
 ### Dump layout (`src/dump.rs`)
 

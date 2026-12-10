@@ -290,8 +290,10 @@
       const hue = (live ? s.home_hue : null) ?? treeHue(homeTreeId || homeTree, role);
       const foreign = live && (homeTreeId && raw.tree_id ? homeTreeId !== raw.tree_id : Boolean(homeTree && own && homeTree !== own));
       const id = coordinateId(s);
-      const style = s.style ?? (s.style_id ? styles[s.style_id] : null) ?? null;
-      const treeStyle = s.tree_style ?? (s.tree_style_id ? styles[s.tree_style_id] : null) ?? null;
+      const styleIds = Array.isArray(s.style_ids) ? s.style_ids.filter((id) => typeof id === 'string') : [];
+      const stationStyles = styleIds.map((id) => Object.hasOwn(styles, id) ? styles[id] : null).filter(Boolean);
+      const treeStyleId = s.tree_style_id ?? null;
+      const treeStyle = treeStyleId && Object.hasOwn(styles, treeStyleId) ? styles[treeStyleId] ?? null : null;
       byCoord.set(s.coord, id);
       return {
         address: s.coord,
@@ -312,9 +314,7 @@
         kind: s.edge === 'root' ? kind : undefined,
         station: {
           id, home, tree: homeTree, role, hue, foreign,
-          cardId: s.card_id, style, treeStyle,
-          styleId: s.style_id ?? style?.style_id ?? null,
-          treeStyleId: s.tree_style_id ?? treeStyle?.style_id ?? null,
+          cardId: s.card_id, styleIds, styles: stationStyles, treeStyle, treeStyleId,
           homeTreeId, homeTreeKey: homeTree,
           canStyleCard: s.can_style_card, canStyleTree: s.can_style_tree,
           origin: s.edge === 'root' ? 'root' : s.origin || 'mount', status: s.status || 'live',

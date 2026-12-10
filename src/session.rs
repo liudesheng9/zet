@@ -441,9 +441,12 @@ fn card_view_lines(conn: &Connection, target: &str, show_neighbors: bool) -> Res
     let mut lines = Vec::new();
     let card = load_card(conn, target)?;
     let marks = card_marks(conn, card.row_id)?;
-    let style = crate::card_style::card_style_name(conn, card.row_id)?
-        .map(|name| format!(" [style: {name}]"))
-        .unwrap_or_default();
+    let style_names = crate::card_style::card_style_names(conn, card.row_id)?;
+    let style = match style_names.as_slice() {
+        [] => String::new(),
+        [name] => format!(" [style: {name}]"),
+        names => format!(" [styles: {}]", names.join(", ")),
+    };
     if card.is_lit {
         let citation_key = card
             .citation_key

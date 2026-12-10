@@ -1630,7 +1630,8 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
         let actual = mcp.ok("get_card", json!({"at":at}));
         for (field, value) in actual.as_object().unwrap() {
             match field.as_str() {
-                "writable" => {}
+                "writable" | "styles" => {}
+                "archive_revision" => assert!(value.is_u64()),
                 "requested" => assert_eq!(value, &serde_json::json!(at)),
                 _ => assert_eq!(
                     value, &oracle[field],
@@ -1654,26 +1655,16 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
             models.insert(at.to_string(), model);
         }
     }
-    let expand_styles = |reply: &Value| -> Value {
-        let styles = &reply["styles"];
-        let mut cards = reply["cards"].as_array().unwrap().clone();
-        for card in &mut cards {
-            let obj = card.as_object_mut().unwrap();
-            let style_id = obj.remove("style_id").unwrap_or(Value::Null);
-            let tree_style_id = obj.remove("tree_style_id").unwrap_or(Value::Null);
-            obj.insert(
-                "style".to_string(),
-                style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
-            );
-            obj.insert(
-                "tree_style".to_string(),
-                tree_style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
-            );
-        }
-        Value::Array(cards)
-    };
+    let bulk = mcp.ok("get_cards", json!({"addresses":addresses}));
+    assert!(bulk["styles"].is_object());
+    assert!(bulk["archive_revision"].is_u64());
+    for card in &mut full_cards {
+        let obj = card.as_object_mut().unwrap();
+        assert_eq!(obj.remove("styles").as_ref(), Some(&bulk["styles"]));
+        assert_eq!(obj.remove("archive_revision").as_ref(), Some(&bulk["archive_revision"]));
+    }
     assert_eq!(
-        expand_styles(&mcp.ok("get_cards", json!({"addresses":addresses}))),
+        bulk["cards"],
         json!(full_cards),
         "a bulk union keeps every full Card projection equivalent"
     );
@@ -1702,19 +1693,11 @@ fn full_card_reads_use_local_context_and_default_bulk_matches_single_card() {
     mcp.ok("create_topic", json!({"title":"Unrelated"}));
     let before = mcp.ok("get_card", json!({"at":"0/1"}));
     let expand_first = |reply: &Value| -> Value {
-        let styles = &reply["styles"];
+        assert!(reply["styles"].is_object());
+        assert!(reply["archive_revision"].is_u64());
         let mut card = reply["cards"][0].clone();
-        let obj = card.as_object_mut().unwrap();
-        let style_id = obj.remove("style_id").unwrap_or(Value::Null);
-        let tree_style_id = obj.remove("tree_style_id").unwrap_or(Value::Null);
-        obj.insert(
-            "style".to_string(),
-            style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
-        );
-        obj.insert(
-            "tree_style".to_string(),
-            tree_style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
-        );
+        card["styles"] = reply["styles"].clone();
+        card["archive_revision"] = reply["archive_revision"].clone();
         card
     };
     assert_eq!(
@@ -1728,10 +1711,13 @@ fn full_card_reads_use_local_context_and_default_bulk_matches_single_card() {
             [],
         )
         .unwrap();
-    assert_eq!(mcp.ok("get_card", json!({"at":"0/1"})), before);
+    let after = mcp.ok("get_card", json!({"at":"0/1"}));
+    let mut expected = before;
+    expected["archive_revision"] = after["archive_revision"].clone();
+    assert_eq!(after, expected);
     assert_eq!(
         expand_first(&mcp.ok("get_cards", json!({"addresses":["0/1"]}))),
-        before
+        after
     );
     assert!(mcp.err("get_card", json!({"at":"1/0"})).contains("heading"));
 }

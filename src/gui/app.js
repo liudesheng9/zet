@@ -264,11 +264,16 @@
     if (!response.ok) {
       // A Tree Lock refusal (409) keeps its structured facts: the message leads with its code, and
       // the error carries the refusal, so a dialog can name the Locked tree and keep its draft.
-      const error = new Error(ZtLock.refusalText(data.refusal, data.error) || data.error || response.statusText);
+      const error = new Error(ZtLock.refusalText(data.refusal, data.error) || data.message || data.error || response.statusText);
       error.status = response.status;
       if (response.status === 409 && data.code === 'spread_conflict') {
         error.code = data.code;
         error.current = data.current;
+      }
+      if (response.status === 409 && data.code === 'surface_style_conflict') {
+        error.code = data.code;
+        error.count = data.count;
+        error.examples = data.examples;
       }
       if (data.refusal) error.refusal = data.refusal;
       // A Card-check refusal (S04, #146) keeps its typed contract, so the desk can show its lines.
@@ -552,7 +557,10 @@
   const nodeWorkspace = (address) => state.byAddress.get(address)?.workspace;
 
   const addressTree = (address) => address?.split('/')[0];
-  const rootSummary = (tree) => ({ ...tree, style_id: null, address: tree.root, edge: 'root', links: [] });
+  const rootSummary = (tree) => ({
+    ...tree, tree_style_id: tree.tree_style_id ?? null,
+    style_ids: [], address: tree.root, edge: 'root', links: [],
+  });
 
   const styleId = (style) => style?.style_id ?? style?.id ?? null;
   const hexColor = (value) => typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
@@ -569,6 +577,14 @@
     state.styles.set(id, style);
   }
 
+  function rememberStyles(styles, revision) {
+    if (Array.isArray(styles)) {
+      for (const style of styles) rememberStyle(style, revision);
+    } else {
+      for (const [id, style] of Object.entries(styles || {})) rememberStyle(style, revision, id);
+    }
+  }
+
   function replaceStyles(styles, revision) {
     if (staleAppearance(revision)) return false;
     for (const id of state.styles.keys()) {
@@ -583,18 +599,14 @@
   function rememberTreeAppearance(tree) {
     const revision = tree.archive_revision;
     if (staleAppearance(revision)) return;
+    rememberStyles(tree.styles, revision);
     const key = treeKey(tree.tree ?? tree.home_tree_key);
     const id = tree.tree_id ?? tree.home_tree_id;
     if (!key && !id) return;
     const old = state.treeMeta.get(id) ?? state.treeMeta.get(key);
-    const inline = tree.tree_style ?? tree.treeStyle;
-    const binding = tree.tree_style_id ?? tree.style_id ?? styleId(inline);
-    rememberStyle(inline, revision, binding);
-    const hasBinding = ['tree_style_id', 'style_id', 'tree_style', 'treeStyle'].some((key) => Object.hasOwn(tree, key));
     const meta = {
       tree_id: id ?? old?.tree_id,
-      style_id: hasBinding ? binding : old?.style_id,
-      tree_style: hasBinding ? (binding ? null : inline) : old?.tree_style,
+      style_id: tree.tree_style_id === undefined ? old?.style_id : tree.tree_style_id,
       archive_revision: revision ?? old?.archive_revision,
       hue: tree.hue ?? tree.home_hue ?? old?.hue,
       kind: tree.tree_role ?? tree.role ?? tree.home_role ?? tree.kind ?? old?.kind,
@@ -608,19 +620,15 @@
   function rememberCardAppearance(card, revision = card?.archive_revision) {
     if (!card || staleAppearance(revision)) return;
     if (revision != null) state.stylesRevision = revision;
-    for (const [id, style] of Object.entries(card.styles || {})) rememberStyle(style, revision, id);
-    rememberStyle(card.style, revision, card.style_id ?? styleId(card.style));
+    rememberStyles(card.styles, revision);
     if (card.home_tree_key || card.home_tree_id) {
       rememberTreeAppearance({
         home_tree_key: card.home_tree_key, home_tree_id: card.home_tree_id,
         home_role: card.home_role, home_hue: card.home_hue, can_style_tree: card.can_style_tree,
         workspace: card.home_workspace ?? card.workspace,
         archive_revision: revision,
-        ...(Object.hasOwn(card, 'tree_style_id') ? { tree_style_id: card.tree_style_id } : {}),
-        ...(Object.hasOwn(card, 'tree_style') ? { tree_style: card.tree_style } : {}),
+        tree_style_id: card.tree_style_id,
       });
-    } else {
-      rememberStyle(card.tree_style, revision, card.tree_style_id ?? styleId(card.tree_style));
     }
   }
 
@@ -629,7 +637,6 @@
     const revision = tree.archive_revision;
     if (staleAppearance(revision)) return;
     if (revision != null) state.stylesRevision = revision;
-    for (const [id, style] of Object.entries(tree.styles || {})) rememberStyle(style, revision, id);
     rememberTreeAppearance(tree);
     for (const card of tree.cards || []) rememberCardAppearance(card, revision);
     for (const card of Object.values(tree.coordinate_cards || {})) rememberCardAppearance(card, revision);
@@ -644,11 +651,25 @@
     return style && id && !styleId(style) ? { ...style, style_id: id } : style;
   }
 
-  function resolveCardStyle(card) {
-    const occurrence = card?.coordinate ?? card?.station;
-    const inline = occurrence?.style ?? card?.style;
-    const id = occurrence?.style_id ?? occurrence?.styleId ?? styleId(occurrence?.style) ?? card?.style_id ?? styleId(inline);
-    return resolveStyle(id, inline, card?.archive_revision);
+  function cardStyleIds(card) {
+    const ids = card?.style_ids ?? card?.styleIds;
+    return Array.isArray(ids) ? ids : null;
+  }
+
+  function resolveCardStyles(card, occurrence = card?.coordinate ?? card?.station) {
+    const ids = cardStyleIds(occurrence) ?? cardStyleIds(card) ?? [];
+    const revision = card?.archive_revision;
+    const definitions = new Map();
+    for (const row of [card, occurrence]) {
+      if (Array.isArray(row?.styles)) {
+        for (const style of row.styles) if (style) definitions.set(styleId(style), style);
+      } else {
+        for (const [id, style] of Object.entries(row?.styles || {})) definitions.set(id, style);
+      }
+    }
+    return [...new Set(ids)].sort()
+      .map((id) => resolveStyle(id, definitions.get(id), revision))
+      .filter(Boolean);
   }
 
   function resolveTreeStyle(treeKeyOrId) {
@@ -656,10 +677,9 @@
     if (tree?.missing) return null;
     const key = treeKey(tree?.tree ?? tree?.home_tree_key ?? treeKeyOrId);
     const meta = state.treeMeta.get(tree?.tree_id ?? tree?.home_tree_id) ?? state.treeMeta.get(key);
-    const inline = tree?.tree_style ?? tree?.treeStyle;
-    const id = tree?.tree_style_id ?? styleId(inline)
-      ?? (tree && !Object.hasOwn(tree, 'tree_style_id') ? tree.style_id : null) ?? (inline ? null : meta?.style_id);
-    return resolveStyle(id, inline ?? (id ? null : meta?.tree_style), tree?.archive_revision ?? meta?.archive_revision);
+    const useMeta = !tree || (meta && staleAppearance(tree.archive_revision));
+    const id = useMeta || tree.tree_style_id === undefined ? meta?.style_id : tree.tree_style_id;
+    return resolveStyle(id);
   }
 
   function treeHueOf(treeKeyOrId, role, explicitHue) {
@@ -703,20 +723,24 @@
     const hostTreeId = host?.tree_id ?? state.treeMeta.get(hostKey)?.tree_id;
     const foreign = !missing && (station?.foreign ?? (homeTreeId && hostTreeId
       ? homeTreeId !== hostTreeId : Boolean(station && homeKey && hostKey && homeKey !== hostKey)));
-    const inline = station?.treeStyle ?? station?.tree_style ?? card.tree_style;
+    const treeStyleId = station?.treeStyleId !== undefined ? station.treeStyleId
+      : station?.tree_style_id !== undefined ? station.tree_style_id : card.tree_style_id;
     const treeStyle = resolveTreeStyle({
-      home_tree_id: homeTreeId, home_tree_key: homeKey, tree_style: inline,
-      tree_style_id: station?.treeStyleId ?? station?.tree_style_id ?? card.tree_style_id,
+      home_tree_id: homeTreeId, home_tree_key: homeKey,
+      tree_style_id: treeStyleId,
       archive_revision: card.archive_revision ?? host?.archive_revision,
     });
     const role = station?.home_role ?? station?.role ?? card.home_role;
     const hue = treeHueOf(homeTreeId ?? homeKey, role, station?.hue ?? station?.home_hue ?? card.home_hue);
-    return { cardStyle: resolveCardStyle(card), treeStyle, homeKey, homeTreeId, hue, foreign, isRoot, missing };
+    const cardStyles = resolveCardStyles(card, station);
+    const surfaceStyle = cardStyles.find((style) => style.svg == null) ?? null;
+    const cardSeals = cardStyles.filter((style) => style.svg != null && (!treeStyle || styleId(style) !== styleId(treeStyle)));
+    return { cardSeals, surfaceStyle, cardStyles, treeStyle, homeKey, homeTreeId, hue, foreign, isRoot, missing };
   }
 
   function appearanceSignature(appearance) {
-    const { cardStyle, treeStyle, homeKey, homeTreeId, hue, foreign, isRoot, missing } = appearance;
-    return JSON.stringify([styleSignature(cardStyle), styleSignature(treeStyle), homeKey, homeTreeId, hue, foreign, isRoot, missing]);
+    const { cardStyles, treeStyle, homeKey, homeTreeId, hue, foreign, isRoot, missing } = appearance;
+    return JSON.stringify([...cardStyles.map(styleSignature), styleSignature(treeStyle), homeKey, homeTreeId, hue, foreign, isRoot, missing]);
   }
 
   function appearanceIcon(style, className = 'zt-style-icon') {
@@ -734,16 +758,27 @@
     if (!icon) return null;
     const edge = hexColor(style.edge);
     const fill = hexColor(style.fill);
+    const ink = edge ?? fill;
     return h('span', {
       class: className, role: 'img', 'aria-label': style.name, title: style.name,
-      style: `--seal-ink:${edge ?? fill ?? 'currentColor'};--seal-body:${edge && fill ? fill : 'transparent'}`,
+      style: ink ? `--seal-ink:${ink};--seal-body:${edge && fill ? fill : 'transparent'}` : null,
     }, icon);
   }
 
-  /** The seal of a Card's home tree, from its coordinates (home first). */
-  function homeSeal(list) {
-    const home = list.find((c) => c.home);
-    return home ? styleSeal(resolveTreeStyle(coordinateTree(home))) : null;
+  /** The Home seal precedes the Card seals. The overflow badge names the full group. */
+  function sealGroup(homeStyle, cardSeals, { maxCardSeals }) {
+    const homeSealEl = homeStyle?.svg ? styleSeal(homeStyle, 'zt-seal zt-home-seal') : null;
+    const visible = cardSeals.slice(0, maxCardSeals).map((style) => styleSeal(style, 'zt-seal zt-card-seal')).filter(Boolean);
+    const hidden = cardSeals.length - Math.min(cardSeals.length, maxCardSeals);
+    let more = null;
+    if (hidden > 0) {
+      const allNames = [homeStyle?.svg ? homeStyle.name ?? styleId(homeStyle) : null,
+        ...cardSeals.map((style) => style.name ?? styleId(style))].filter(Boolean).join(', ');
+      more = h('span', {
+        class: 'zt-seal-more', role: 'img', text: `+${hidden}`, title: allNames, 'aria-label': `All seals: ${allNames}`,
+      });
+    }
+    return homeSealEl || visible.length || more ? h('span', { class: 'zt-seals' }, homeSealEl, visible, more) : null;
   }
 
   const styleTooltips = new WeakMap();
@@ -753,11 +788,7 @@
    * style with an icon is a seal on the card's top row, after its home tree's seal, and its colours
    * are the seal's; a Card style without an icon tints the face and draws the right edge bar.
    */
-  function applyCardAppearance(el, { cardStyle, treeStyle, foreign, isRoot, hue, missing }) {
-    const seal = !missing && styleSeal(cardStyle, 'zt-seal zt-card-seal');
-    const cardFill = !missing && !seal && hexColor(cardStyle?.fill);
-    const fill = cardFill || (!missing && (foreign || isRoot) && hexColor(treeStyle?.fill));
-    const edge = !missing && !seal && hexColor(cardStyle?.edge);
+  function applyCardAppearance(el, { cardSeals, surfaceStyle, cardStyles, treeStyle, foreign, isRoot, hue, missing }) {
     const station = el.matches('.node.station');
     for (const key of ['--zt-fill', '--zt-edge', '--tree-h', '--tree-ink', '--tree-tint']) el.style.removeProperty(key);
     if (el.dataset.ztOrigin === '1') {
@@ -772,18 +803,12 @@
     styleTooltips.delete(el);
     el.querySelector(':scope > .zt-edge-bar')?.remove();
     el.querySelector(':scope > .zt-origin-stripe')?.remove();
-    el.querySelector(':scope > .zt-style-icon')?.remove();
-    for (const old of el.querySelectorAll('.zt-card-seal')) old.remove();
+    el.querySelector('.zt-seals')?.remove();
     for (const pair of el.querySelectorAll('.zt-sealed')) pair.replaceWith(...pair.childNodes);
-    const titleRow = el.querySelector(':scope > .zt-title-row');
-    if (titleRow) {
-      const title = titleRow.firstElementChild;
-      title.style.removeProperty('flex-shrink');
-      title.style.removeProperty('min-width');
-      titleRow.replaceWith(title);
-    }
     if (missing) return;
 
+    const fill = hexColor(surfaceStyle?.fill) || ((foreign || isRoot) && hexColor(treeStyle?.fill));
+    const edge = hexColor(surfaceStyle?.edge);
     if (foreign) {
       el.style.setProperty('--tree-h', hue);
       el.style.setProperty('--tree-tint', automaticTreeInk);
@@ -813,23 +838,25 @@
       if (el.matches('.mbn-node')) bar.style.zIndex = 'auto';
       el.append(bar);
     }
-    if (!cardStyle) return;
-    if (seal) {
-      el.setAttribute('aria-description', `Card style: ${cardStyle.name}`);
-      // The home tree's seal already says it: one seal per style on a top row.
-      if (treeStyle && styleId(treeStyle) === styleId(cardStyle)) return;
-      const row = el.querySelector(':scope > .top > :is(.addrs, .stamps), :scope > :is(.addrs, .stamps), :scope > .card-meta > #coord-stamps');
-      // Beside the coordinate row, never in it: the row redraws itself when its places arrive.
-      // In the reader's wrapping head the seal and the stamps stay together on one line.
+    const maxCardSeals = el.matches('.node.slip, .mbn-node.shrunk') ? 1
+      : el.matches('.node.near, .tcard, .mbn-node') ? 2
+        : el.matches('.node.focus') ? 6 : Infinity;
+    const seals = sealGroup(treeStyle, cardSeals, { maxCardSeals });
+    if (seals) {
+      const row = el.querySelector(':scope > :is(.top, .card-meta, .pullout-head, .sd-head) > :is(.addrs, .stamps), :scope > :is(.addrs, .stamps)');
+      // Beside the coordinate row: the row redraws its own children when its places arrive.
       if (row?.parentElement?.matches('.card-meta')) {
         const pair = h('span', { class: 'zt-sealed' });
         row.before(pair);
-        pair.append(seal, row);
-      } else if (row) row.before(seal);
-      else el.querySelector(':scope > :is(.t, .title, .mbn-title, .mbn-num)')?.before(seal);
-    } else if (cardStyle.name) {
-      el.setAttribute('aria-description', `Card style: ${cardStyle.name}`);
-      const line = `Style: ${cardStyle.name}`;
+        pair.append(seals, row);
+      } else if (row) row.before(seals);
+      else (el.querySelector(':scope > .mbn-head') ?? el).prepend(seals);
+    }
+    if (cardStyles.length) {
+      el.setAttribute('aria-description', `Card styles: ${cardStyles.map((style) => style.name ?? styleId(style)).join(', ')}`);
+    }
+    if (surfaceStyle?.name) {
+      const line = `Style: ${surfaceStyle.name}`;
       if (!el.title.split('\n').includes(line)) {
         const original = el.title;
         const styled = original ? `${original}\n${line}` : line;
@@ -842,8 +869,8 @@
   function coordinateTree(c) {
     return c.home ? {
       tree: c.home_tree_key ?? c.tree, tree_id: c.home_tree_id ?? c.tree_id,
-      home_role: c.home_role ?? c.tree_role, hue: c.home_hue ?? c.hue, tree_style: c.tree_style,
-      tree_style_id: c.tree_style_id, style_id: c.style_id,
+      home_role: c.home_role ?? c.tree_role, hue: c.home_hue ?? c.hue,
+      tree_style_id: c.tree_style_id, archive_revision: c.archive_revision,
     } : {
       tree: c.tree, tree_id: c.tree_id, home_role: c.tree_role, hue: c.hue, missing: c.status === 'missing',
     };
@@ -2040,8 +2067,8 @@
       const card = state.card?.address === home ? state.card : lookupNode(home);
       all.push({
         coord: home, tree: appearance?.homeKey ?? card?.home_tree_key ?? CONN.treeOf(home),
-        tree_id: appearance?.homeTreeId ?? card?.home_tree_id, tree_style: appearance?.treeStyle ?? card?.tree_style,
-        tree_style_id: card?.tree_style_id,
+        tree_id: appearance?.homeTreeId ?? card?.home_tree_id,
+        tree_style_id: appearance ? styleId(appearance.treeStyle) : card?.tree_style_id,
         hue: appearance?.hue ?? card?.home_hue, home: true, current: !here.id && here.coord === home,
       });
     }
@@ -2054,6 +2081,7 @@
   function askPlaces(home) {
     if (placesCache.revision !== state.revision) {
       Object.assign(placesCache, { revision: state.revision, rows: new Map(), asked: new Set() });
+      placesCache.queue.clear();
     }
     if (placesCache.asked.has(home)) return;
     placesCache.asked.add(home);
@@ -2061,15 +2089,27 @@
     if (placesCache.timer) return;
     placesCache.timer = setTimeout(() => {
       placesCache.timer = null;
+      const revision = placesCache.revision;
       const ats = [...placesCache.queue];
       placesCache.queue.clear();
       for (let i = 0; i < ats.length; i += 200) {
         const part = ats.slice(i, i + 200);
+        const forget = () => {
+          if (revision === placesCache.revision) for (const at of part) placesCache.asked.delete(at);
+        };
         api('places?ats=' + part.map(enc).join(',')).then((answer) => {
-          if (answer.archive_revision !== placesCache.revision) return;
-          for (const [at, rows] of Object.entries(answer.places || {})) placesCache.rows.set(at, rows);
+          if (revision !== state.revision || revision !== placesCache.revision
+            || !sameRevision(answer, revision) || staleAppearance(answer.archive_revision)) {
+            forget();
+            return;
+          }
+          rememberStyles(answer.styles, answer.archive_revision);
+          for (const [at, rows] of Object.entries(answer.places || {})) {
+            for (const row of rows) rememberCardAppearance(row, answer.archive_revision);
+            placesCache.rows.set(at, rows.map((row) => ({ ...row, archive_revision: answer.archive_revision })));
+          }
           for (const fill of [...placesCache.waiting]) fill();
-        }).catch(() => { for (const at of part) placesCache.asked.delete(at); });
+        }).catch(forget);
       }
     }, 40);
   }
@@ -2077,13 +2117,14 @@
   /**
    * A card's top row of coordinates that fills itself: `draw(places)` makes its children from
    * `placesOf(home, here)`, and when the page cannot place the Card yet it asks the server and
-   * draws again when the answer comes.
+   * draws again when the answer comes. A face can repaint its seal group beside the row.
    */
-  function placeRow(el, home, here, draw) {
+  function placeRow(el, home, here, draw, repaint) {
     const fill = () => {
       if (!el.isConnected && el.dataset.drawn) { placesCache.waiting.delete(fill); return; }
       const places = placesOf(home, here);
       el.replaceChildren(...draw(places).filter(Boolean));
+      if (el.dataset.drawn && places.complete) repaint?.(places);
       el.dataset.drawn = '1';
       if (places.complete) placesCache.waiting.delete(fill);
       else { placesCache.waiting.add(fill); askPlaces(home); }
@@ -2094,7 +2135,7 @@
 
   /** A small card's coordinates, written small: the place it stands for faint, the others in their tree's ink. */
   function placeLabels(list, shorten = (c) => c.coord) {
-    const labels = list.map((c) => {
+    return list.map((c) => {
       const tree = coordinateTree(c);
       const el = applyTreeInk(h('span', {
         class: 'addr' + (c.current || (c.home && !list.some((p) => p.current)) ? ' here' : ' elsewhere'),
@@ -2105,7 +2146,6 @@
       if (ink) el.style.color = ink;
       return el;
     });
-    return [homeSeal(list), ...labels];
   }
 
   /**
@@ -2113,10 +2153,10 @@
    * preview, the pull-out, the study desk): every coordinate as a stamp, home first, each other
    * place with ↗ to open it there.
    */
-  function placeStamps(address) {
-    return placeRow(h('span', { class: 'stamps' }), address, {}, ({ list }) => [homeSeal(list), ...list.map((c) => (c.home
+  function placeStamps(address, repaint) {
+    return placeRow(h('span', { class: 'stamps' }), address, {}, ({ list }) => list.map((c) => (c.home
       ? coordinateStamp(c)
-      : h('span', { class: 'place' }, coordinateStamp(c), openTab(c))))]);
+      : h('span', { class: 'place' }, coordinateStamp(c), openTab(c)))), repaint);
   }
 
   /** The filing location, the open Coordinate, and every other occurrence of this Card. */
@@ -2147,7 +2187,7 @@
    */
   function coordinateHead(card) {
     const list = cardCoordinates(card);
-    return h('span', { class: 'stamps', id: 'coord-stamps' }, homeSeal(list), ...list.map((c) => h('span', { class: 'place' }, coordinateStamp(c), c.current ? null : openTab(c))));
+    return h('span', { class: 'stamps', id: 'coord-stamps' }, ...list.map((c) => h('span', { class: 'place' }, coordinateStamp(c), c.current ? null : openTab(c))));
   }
 
   /** ↗: show the Card at this coordinate, in its tree. */
@@ -2261,7 +2301,7 @@
       const p = byId.get(end.placement_id) || {};
       const tree = p.edge === 'root' ? conn.tree : {
         tree: p.home_tree_key ?? CONN.treeOf(p.home_address || conn.tree.tree), tree_id: p.home_tree_id,
-        home_role: p.home_role, hue: p.home_hue, tree_style_id: p.tree_style_id, tree_style: p.tree_style,
+        home_role: p.home_role, hue: p.home_hue, tree_style_id: p.tree_style_id,
         archive_revision: conn.tree.archive_revision, missing: p.status === 'missing',
       };
       const seal = styleSeal(resolveTreeStyle(tree));
@@ -2917,11 +2957,13 @@
 
   function cardSummary(card, node) {
     const outbound = (card.outbound || []).filter((link) => !link.broken);
+    const styleIds = cardStyleIds(card);
     return {
       ...node, address: card.address, tree: card.tree, title: card.title, workspace: card.workspace,
       card_id: card.card_id ?? node?.card_id, archive_revision: card.archive_revision,
       kind: card.kind, type: card.type, facet: card.facet, emphasis: card.emphasis, level: card.level, form: card.form,
-      style: card.style, style_id: card.style_id, tree_style: card.tree_style, home_tree_key: card.home_tree_key,
+      ...(styleIds !== null ? { style_ids: styleIds } : {}), styles: card.styles ?? node?.styles,
+      home_tree_key: card.home_tree_key,
       tree_style_id: card.tree_style_id, home_tree_id: card.home_tree_id, home_role: card.home_role, home_hue: card.home_hue,
       can_style_card: card.can_style_card,
       term: card.term, term_role: card.term_facts?.role ?? node?.term_role,
@@ -2941,6 +2983,7 @@
     }
     const node = row?.summary ? { ...row, ...row.summary } : row?.node ? { ...row, ...row.node } : row;
     if (!node?.address || (node.coord_id && !node.kind)) return;
+    rememberCardAppearance(node);
     missingNodes.delete(target);
     const prev = state.resolvedCache.get(node.address);
     const hasSummary = Array.isArray(node.links);
@@ -2995,7 +3038,7 @@
           for (let i = 0; i < missing.length; i += 400) batches.push(missing.slice(i, i + 400));
           results = await Promise.all(batches.map(async (batch) => {
             const data = await api('resolve?ats=' + batch.map(enc).join(','));
-            return { addresses: batch, resolved: data.resolved ?? data, archive_revision: data.archive_revision };
+            return { addresses: batch, resolved: data.resolved ?? data, archive_revision: data.archive_revision, styles: data.styles };
           }));
         } catch (error) {
           if (!resolveUnavailable(error)) throw error;
@@ -3011,8 +3054,9 @@
         }
         if (generation !== resolveGeneration) return false;
         let changed = false;
-        for (const { addresses: batch, resolved, archive_revision } of results) {
+        for (const { addresses: batch, resolved, archive_revision, styles } of results) {
           if (staleAppearance(archive_revision)) continue;
+          rememberStyles(styles, archive_revision);
           for (const [index, at] of batch.entries()) {
             if (Array.isArray(resolved) || Object.hasOwn(resolved, at)) {
               rememberResolved(at, (Array.isArray(resolved) ? resolved[index] : resolved[at]) ?? { exists: false });
@@ -3095,6 +3139,7 @@
     setMapTree(prepared);
     if (card) {
       rememberCardAppearance(card);
+      rememberStyles(homeExtras?.places?.styles, homeExtras?.places?.archive_revision ?? card.archive_revision);
       const summary = cardSummary(card, lookupNode(card.address));
       if (!prepared?.byAddress.has(card.address)) state.resolvedCache.set(card.address, summary);
       nav.remember(CONN.parseHash(hash), summary);
@@ -3236,6 +3281,7 @@
           if (!initial) takeOverview(overview, prints);
           committed = true;
           state.connTrees = listing.trees;
+          rememberStyles(listing.styles, listing.archive_revision);
           for (const tree of listing.trees) rememberTreeAppearance({ ...tree, archive_revision: listing.archive_revision });
           const spreadChanged = remote && spreads.take(remote, spreadStamp);
           if (remote) {
@@ -3274,6 +3320,12 @@
               const card = state.card;
               setTimeout(() => { if (state.card === card) requestDistant(); }, 0);
             }
+          }
+          if (changed) {
+            for (const fill of [...placesCache.waiting]) fill();
+            finder.refreshPreview();
+            refreshPullout();
+            study.refreshAppearance();
           }
           return true;
         } catch (error) {
@@ -3511,12 +3563,18 @@
       built = true;
     }
 
+    function clearPreview() {
+      delete preview.dataset.address;
+      preview.replaceChildren();
+    }
+
     function open(text) {
       // Search turned off (`gui_search off`, S28 #121): the tray opens nothing and asks nothing.
       if (!ZtFeatures.allows(state.features, 'search')) return;
       if (!built) build();
       clearTimeout(closing);
       previews.clear();
+      clearPreview();
       if (typeof text === 'string') input.value = text;
       isOpen = true;
       root.hidden = false;
@@ -3531,6 +3589,7 @@
     function close() {
       if (!isOpen) return;
       isOpen = false;
+      clearPreview();
       root.classList.add('closing');
       closing = setTimeout(() => { root.hidden = true; root.classList.remove('closing'); }, reduceMotion() ? 0 : 170);
       if (document.activeElement && root.contains(document.activeElement)) document.activeElement.blur();
@@ -3767,7 +3826,7 @@
       hits.replaceChildren(...nodes);
       items = [...hits.querySelectorAll('.fslip, .ffold, .fslip-member, .fslip-canon')];
       select(Math.min(selected, items.length - 1), { scroll: false });
-      if (!items.length) preview.replaceChildren();
+      if (!items.length) clearPreview();
     }
 
     function unfold(tree) {
@@ -3809,9 +3868,12 @@
               h('span', { class: 'kind-tag ' + card.kind, text: kindLabel }),
               h('span', { class: 'ws-tag ' + card.workspace, text: wsLabel(card.workspace) }),
               typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form),
-              placeStamps(card.address)),
+              placeStamps(card.address, ({ list }) =>
+                applyCardAppearance(head, cardAppearance(card, { station: list.find((place) => place.home) })))),
             h('h1', { class: 'title' }, titleNodes(card.title || '(untitled)'))),
           md);
+        const head = $('.card-head', face);
+        applyCardAppearance(head, cardAppearance(card));
         if (!partial) wireMarkdown(md);
         const onTable = spreads.has(card.address);
         preview.replaceChildren(face, h('div', { class: 'preview-actions' },
@@ -3821,22 +3883,51 @@
             ? h('span', { class: 'in-tree' }, 'in ', h('span', { class: 'addr', text: rootOf(card.tree) }), ' ', titleNodes(state.byAddress.get(rootOf(card.tree))?.title || '')) : null));
       };
       const load = debounce(async (address) => {
+        if (!isOpen || preview.dataset.address !== address) return;
+        const revision = state.revision;
+        const fingerprint = state.fingerprint;
         try {
           const card = await api('card?at=' + enc(address));
+          if (revision !== state.revision || fingerprint !== state.fingerprint
+            || !sameRevision(card, revision) || staleAppearance(card.archive_revision)) return;
+          rememberCardAppearance(card);
           previews.set(address, card);
           if (preview.dataset.address === address && isOpen) draw(card, false, true);
-        } catch { /* the card may be gone; its slip stays */ }
+        } catch (error) {
+          if (revision === state.revision && fingerprint === state.fingerprint
+            && preview.dataset.address === address && isOpen && missingCardRead(error)) clearPreview();
+          /* non-missing or stale errors keep the current preview */
+        }
       }, 70);
-      return (address, { redraw } = {}) => {
+      return (address, { redraw, reload } = {}) => {
+        if (reload) {
+          if (!isOpen) return;
+          load(address);
+          return;
+        }
         if (preview.dataset.address === address && preview.firstChild && !redraw) return;
         preview.dataset.address = address;
         const card = previews.get(address);
-        if (card) { draw(card); return; }
+        if (card && sameRevision(card, state.revision)) {
+          draw(card);
+          return;
+        }
         const hit = data?.results.find((item) => item.address === address) || nav.meta(address);
         if (hit) draw(hit, true);
         load(address);
       };
     })();
+
+    function refreshPreview() {
+      previews.clear();
+      if (!built) return;
+      if (!isOpen) {
+        delete preview.dataset.address;
+        return;
+      }
+      const address = preview.dataset.address;
+      if (address) showPreview(address, { reload: true });
+    }
 
     function pullHit(address) {
       toggleTable(address);
@@ -3897,7 +3988,7 @@
 
     /** The Cards the last search found, folded members too (the model network marks their blocks). */
     const foundCards = () => new Set(((data && data.results) || []).flatMap((hit) => [hit.address, ...(hit.members || []).map((m) => m.address)]));
-    return { open, close, hits: foundCards, get isOpen() { return isOpen; } };
+    return { open, close, refreshPreview, hits: foundCards, get isOpen() { return isOpen; } };
   })();
 
   // ------------------------------------------------------------------- rail
@@ -4510,7 +4601,7 @@
         onclick: (event) => { event.stopPropagation(); Promise.resolve().then(() => openPlace(c)).catch(fail); },
         onkeydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openPlace(c); } },
       }, '↗'), coordinateTree(c));
-      return h('span', { class: 'stamps mini' }, homeSeal(ordered), ...ordered.flatMap((c) => (c.current ? [stamp(c)] : [stamp(c), tab(c)])));
+      return h('span', { class: 'stamps mini' }, ...ordered.flatMap((c) => (c.current ? [stamp(c)] : [stamp(c), tab(c)])));
     }
 
     /** @N: N places of the Card the page could not draw on the top row; pressing it opens the Card. */
@@ -5753,7 +5844,7 @@
     const rectOf = (card) => ({ x: card.x, y: card.y, w: size.w, h: size.h });
 
     function content(el, address) {
-      const node = lookupNode(address) || { title: address };
+      const node = lookupNode(address) || { address, title: address };
       el.ztCardId = node?.card_id ?? null;
       const links = node.links?.length || 0;
       const appearance = cardAppearance(node);
@@ -5769,7 +5860,8 @@
       el.replaceChildren(
         h('span', { class: 'top' },
           // Every coordinate of the Card, as on every card: home first, then its other places.
-          placeRow(h('span', { class: 'addrs' }), address, {}, ({ list }) => placeLabels(list)),
+          placeRow(h('span', { class: 'addrs' }), address, {}, ({ list }) => placeLabels(list), ({ list }) =>
+            applyCardAppearance(el, cardAppearance(node, { station: list.find((place) => place.home) }))),
           h('span', { class: 'badges' },
             typeStamp(node.type, null, node.facet, node.emphasis, node.level, node.form),
             node.workspace === 'agent' ? h('span', { class: 'ws-tag agent', text: 'agent' }) : null)),
@@ -7122,7 +7214,7 @@
     });
     const rootTree = card.context === 'tree-root' ? {
       tree: appearance.homeKey, tree_id: appearance.homeTreeId, workspace: card.workspace,
-      tree_style: card.tree_style, can_style_tree: card.can_style_tree,
+      tree_style_id: card.tree_style_id, archive_revision: card.archive_revision, can_style_tree: card.can_style_tree,
     } : null;
     // S05 (#128): a write the Card's Lock state refuses stays in its place but disabled, its title
     // naming the Locked tree (or the pinning trees and their source Cards); the lock line under
@@ -7898,7 +7990,7 @@
     function styleBlockTile(node) {
       const at = node.zt.head;
       const summary = at === card.address ? card : at ? lookupNode(at) : null;
-      if (summary) applyCardAppearance(node, { cardStyle: resolveCardStyle(summary) });
+      if (summary) applyCardAppearance(node, cardAppearance(summary));
     }
     // The lines lie under the cards and the stations over them, all on one layer, scaled as a whole
     // when the tree is wider than the board.
@@ -8625,7 +8717,7 @@
   // A cited premise is a tab on the edge of the desk or the board. Opening it brings the unit
   // half out of the box in Look up mode: its statement and chips only. A tab held down drops
   // the unit back when let go; a tab clicked keeps it out until it is clicked again or Esc.
-  const pullout = { node: null, address: null, held: 0 };
+  const pullout = { node: null, address: null, held: 0, card: null, homeStation: null };
   function toolTab(tool, extra) {
     const tab = h('button', {
       class: 'ttab' + (tool.just_in_time ? ' new' : '') + (extra ? ' ' + extra : ''),
@@ -8668,7 +8760,13 @@
       h('div', { class: 'pullout-card' },
         h('header', { class: 'pullout-head' },
           unitHead ? typeStamp(card.type, null, null, null, card.level, card.form) : h('span', { class: 'sd-facet' }, titleNodes(facetLabel(card.facet) || card.type)),
-          placeStamps(address),
+          placeStamps(address, ({ list }) => {
+            if (pullout.node !== node) return;
+            const home = list.find((place) => place.home);
+            if (home && !sameCardIdentity(pullout.card, home)) return;
+            pullout.homeStation = home ? { ...home, archive_revision: home.archive_revision ?? state.revision } : null;
+            applyCardAppearance($('.pullout-card', node), cardAppearance(pullout.card, { station: pullout.homeStation }));
+          }),
           h('button', { class: 'open-btn', type: 'button', title: 'Open this Card in the reader', text: 'Open', onclick: () => { study.close(); dropBack(); go(address); } }),
           h('button', { class: 'pullout-close', title: 'Drop it back into the box (Esc)', 'aria-label': 'Drop back', text: '×', onclick: () => dropBack() })),
         h('h3', { class: 'pullout-title' }, titleNodes(card.title || address)),
@@ -8682,6 +8780,7 @@
         }, 'Study its proof', h('span', { 'aria-hidden': 'true', text: '→' })) : null,
         md),
       h('div', { class: 'pullout-lip', 'aria-hidden': 'true' }));
+    applyCardAppearance($('.pullout-card', node), cardAppearance(card));
     // It rises out of the box under the tab that holds it.
     const rect = from?.getBoundingClientRect();
     const width = Math.min(460, window.innerWidth - 32);
@@ -8691,13 +8790,45 @@
     document.body.append(node);
     wireLabels(node);
     pullout.node = node;
+    pullout.card = card;
     for (const tab of document.querySelectorAll('.ttab')) tab.classList.toggle('out', tab.dataset.at === address);
     requestAnimationFrame(() => node.classList.add('up'));
   }
+
+  const sameCardIdentity = (a, b) => !a?.card_id || !b?.card_id || a.card_id === b.card_id;
+
+  function mergeCardSummary(card, address) {
+    const summary = lookupNode(address);
+    // The Overview root is a placeholder with no Card bindings.
+    return summary && summary !== state.overviewRoots.get(address) && !staleAppearance(summary.archive_revision)
+      && sameCardIdentity(card, summary)
+      ? { ...card, ...summary } : card;
+  }
+
+  function refreshPullout() {
+    const { node, address: addr, card, homeStation } = pullout;
+    if (!node || !addr) return;
+    const face = $('.pullout-card', node);
+    const station = staleAppearance(homeStation?.archive_revision) ? undefined : homeStation ?? undefined;
+    applyCardAppearance(face, cardAppearance(mergeCardSummary(card, addr), { station }));
+    if (PORTABLE || !staleAppearance(card?.archive_revision)) return;
+
+    const fingerprint = state.fingerprint;
+    cardAt(addr).then((fresh) => {
+      if (pullout.address !== addr || pullout.node !== node || !node.isConnected
+        || fingerprint !== state.fingerprint || staleAppearance(fresh.archive_revision)) return;
+      if (!sameCardIdentity(card, fresh)) return;
+      pullout.card = fresh;
+      applyCardAppearance(face, cardAppearance(fresh));
+    }).catch(() => { /* the pull-out keeps its last available face */ });
+  }
+
   function dropBack(now) {
     const node = pullout.node;
     pullout.node = null;
     pullout.address = null;
+    pullout.card = null;
+    pullout.homeStation = null;
     for (const tab of document.querySelectorAll('.ttab.out')) tab.classList.remove('out');
     if (!node) return;
     if (now) { node.remove(); return; }
@@ -9147,7 +9278,12 @@
               head ? typeStamp(card.type, null, null, null, card.level, card.form) : h('span', { class: 'sd-facet' }, titleNodes(facetLabel(facet))),
               crux ? h('span', { class: 'sd-crux', title: 'The crux step: the idea of the proof', text: 'crux' }) : null,
               labels && !head ? h('span', { class: 'sd-uses', title: 'The labels this Card uses' }, labels.split(' ').map((label) => h('span', { class: 'lchip small', tabindex: '0', dataset: { label }, text: label }))) : null,
-              placeStamps(address),
+              placeStamps(address, ({ list }) => {
+                const current = desk.cards.get(address) ?? card;
+                const home = list.find((place) => place.home);
+                if (!node.isConnected || (home && !sameCardIdentity(current, home))) return;
+                applyCardAppearance($('.sd-face.front', node), cardAppearance(current, { station: home }));
+              }),
               h('button', { class: 'open-btn', type: 'button', title: 'Open this Card in the reader', text: 'Open', onclick: () => { close(); go(address); } })),
             h('h3', { class: 'sd-title' }, titleNodes(card.title || address)),
             lean && as !== 'focus' ? null : md),
@@ -9155,8 +9291,36 @@
             h('span', { class: 'sd-back-title' }, back || titleNodes(head ? card.title : bareTitle(card.title))),
             h('span', { class: 'sd-back-hint', text: head ? 'Recall the hypotheses and the conclusion, then turn it over' : 'Recall it, then turn it over' }),
             h('kbd', { text: 'Space' })) : null));
+      applyCardAppearance($('.sd-face.front', node), cardAppearance(card));
       if (down) node.addEventListener('click', (event) => { if (!event.target.closest('button')) turn(address); });
       return node;
+    }
+
+    function refreshAppearance() {
+      const { node, cards } = desk;
+      if (!node) return;
+      const revision = cardRevision();
+      const fingerprint = state.fingerprint;
+      const currentRevision = () => revision === cardRevision() && fingerprint === state.fingerprint;
+      const stale = new Set();
+      for (const el of node.querySelectorAll('.sd-card[data-at]')) {
+        const at = el.dataset.at;
+        const card = cards.get(at);
+        if (!card) continue;
+        applyCardAppearance($('.sd-face.front', el), cardAppearance(mergeCardSummary(card, at)));
+        if (!PORTABLE && staleAppearance(card.archive_revision)) stale.add(at);
+      }
+      for (const at of stale) {
+        cardAt(at, { via: cards.get(at)?.model?.head?.address }).then((card) => {
+          if (desk.node !== node || desk.cards !== cards || !currentRevision() || staleAppearance(card.archive_revision)) return;
+          const prior = cards.get(at);
+          if (!sameCardIdentity(prior, card)) return;
+          cards.set(at, card);
+          for (const el of node.querySelectorAll(`.sd-card[data-at="${CSS.escape(at)}"]`)) {
+            applyCardAppearance($('.sd-face.front', el), cardAppearance(card));
+          }
+        }).catch(() => { /* the desk keeps its last available face */ });
+      }
     }
 
     /** Where the run stands: the run, the units the reader stepped in from, the station's unit. */
@@ -9343,7 +9507,7 @@
       }
     }
 
-    return { open, close, key, isOpen, canEnter, enter };
+    return { open, close, key, isOpen, canEnter, enter, refreshAppearance };
   })();
 
   function wireMarkdown(root, card = state.card) {
@@ -9495,12 +9659,25 @@
     };
   }
 
-  const STARTER_STYLES = [
-    { name: 'Revisit', fill: '#f7d6dc', edge: '#8b1e2f', svg: '<svg viewBox="0 0 24 24"><path d="M12 2L22 12L12 22L2 12Z" fill="currentColor"/></svg>' },
-    { name: 'Compare', fill: '#dbeafe', edge: '#1e40af', svg: '<svg viewBox="0 0 24 24"><path d="M4 8H20M4 16H20" fill="none" stroke="currentColor" stroke-width="3"/></svg>' },
-    { name: 'Question', fill: '#fef3c7', edge: '#92400e', svg: '<svg viewBox="0 0 24 24"><path d="M7 8A5 5 0 1 1 16 11Q12 14 12 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>' },
-    { name: 'Core', fill: '#dcfce7', edge: '#166534', svg: '<svg viewBox="0 0 24 24"><path d="M12 2L15 9L23 9L17 14L19 22L12 17L5 22L7 14L1 9L9 9Z" fill="currentColor"/></svg>' },
+  const STARTER_SURFACES = [
+    { name: 'Revisit', fill: '#f7d6dc', edge: '#8b1e2f', svg: null },
+    { name: 'Compare', fill: '#dbeafe', edge: '#1e40af', svg: null },
+    { name: 'Question', fill: '#fef3c7', edge: '#92400e', svg: null },
+    { name: 'Core', fill: '#dcfce7', edge: '#166534', svg: null },
   ];
+
+  const STARTER_ICONS = [
+    ['Egypt', '<path d="M2 20L12 4L22 20ZM12 4L15 20" fill="none" stroke="currentColor" stroke-width="2"/>'],
+    ['Biography', '<circle cx="12" cy="7" r="4" fill="currentColor"/><path d="M3 21C3 10 21 10 21 21Z" fill="currentColor"/>'],
+    ['Primary Source', '<path d="M5 3H19V16H21V19C21 21 19 22 17 22H6C4 22 3 20 3 18V4C3 2 7 2 7 4V16H19M10 7H16M10 11H16" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'],
+    ['Law', '<path d="M12 3V21M7 21H17M4 7H20M4 7L1 15H7ZM20 7L17 15H23Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'],
+    ['Economy', '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 6V18M8 9H16M8 15H16" fill="none" stroke="currentColor" stroke-width="2"/>'],
+    ['Religion', '<path d="M2 8L12 2L22 8ZM4 21H20M6 11V18M12 11V18M18 11V18" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'],
+    ['Geography', '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 7L14 14L7 17L10 10Z" fill="currentColor"/>'],
+    ['Method', '<path d="M3 19L11 4L19 19ZM11 4L22 12L19 19M3 19H19" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'],
+    ['Diamond', '<path d="M12 2L22 12L12 22L2 12Z" fill="currentColor"/>'],
+    ['Star', '<path d="M12 2L15 9L23 9L17 14L19 22L12 17L5 22L7 14L1 9L9 9Z" fill="currentColor"/>'],
+  ].map(([name, icon]) => ({ name, fill: null, edge: null, svg: `<svg viewBox="0 0 24 24">${icon}</svg>` }));
 
   function canStyleTree(tree) {
     const meta = state.treeMeta.get(tree.tree_id ?? tree.tree);
@@ -9520,8 +9697,7 @@
   function openCardStyle(card) {
     if (PORTABLE || !card?.can_style_card) return;
     return openStylePicker({
-      workspace: card.workspace, selected: styleId(resolveCardStyle(card)),
-      path: 'card/style', target: { at: card.card_id ?? card.address },
+      workspace: card.workspace, card, target: { at: card.card_id ?? card.address },
     });
   }
 
@@ -9560,7 +9736,7 @@
         event.stopPropagation();
         if (!dialog.hasAttribute('aria-busy')) close();
       } else if (event.key === 'Tab') {
-        const controls = [...dialog.querySelectorAll('button:enabled, input:enabled, textarea:enabled')];
+        const controls = [...dialog.querySelectorAll('button:enabled, input:enabled, textarea:enabled')].filter((control) => control.tabIndex >= 0);
         const firstControl = controls[0];
         const last = controls.at(-1);
         if (!firstControl || document.activeElement === (event.shiftKey ? firstControl : last)) {
@@ -9584,10 +9760,15 @@
     requireCoherent(false);
   }
 
-  async function openStylePicker({ tree, workspace, selected, path, target }) {
+  async function openStylePicker({ tree, workspace, selected, path, target, card }) {
     if (!WORKSPACES[workspace]) return;
     let styles = await styleLibrary(workspace);
     if (!styles.some((style) => styleId(style) === selected)) selected = null;
+    if (card && staleAppearance(card.archive_revision)) card = await api('card?at=' + enc(target.at));
+    const boundIds = (current) => new Set(cardStyleIds(current) ?? resolveCardStyles(current).map(styleId));
+    let bound = card ? boundIds(card) : new Set();
+    let writes = Promise.resolve();
+    let pending = 0;
     const title = tree ? 'Tree appearance' : 'Style Card';
     const options = h('ul', { class: 'zt-style-options' });
     const filter = h('input', {
@@ -9596,28 +9777,27 @@
     });
     const message = h('p', { class: 'msg err', role: 'status', hidden: true });
     const cancel = h('button', { class: 'btn', type: 'button', text: 'Close', onclick: () => close() });
-    const actions = h('div', { class: 'zt-style-presets', 'aria-label': 'Starter styles', style: 'gap:8px;margin:8px 0' });
-    const add = h('button', { class: 'btn', type: 'button', text: '+ New style…', onclick: () => edit() });
+    const add = h('button', { class: 'btn', type: 'button', text: '+ New style…', onclick: () => edit(), dataset: { styleEdit: '' } });
     const dialog = h('div', {
       class: tree ? 'zt-tree-appearance' : 'zt-style-picker', role: 'dialog', 'aria-modal': 'true', 'aria-label': title,
-    }, h('div', { class: 'dlg-head' }, h('h3', { text: title }), cancel), filter, options, message, actions, add);
+    }, h('div', { class: 'dlg-head' }, h('h3', { text: title }), cancel), filter, message, options, add);
     const close = openStyleDialog(dialog, filter);
     draw();
 
-    async function apply(id) {
+    async function applyTreeStyle(id) {
       await api(path, { ...target, style_id: id });
       close();
       await refresh();
     }
 
-    async function run(change) {
+    async function runTreeWrite(id) {
       if (dialog.hasAttribute('aria-busy')) return;
       dialog.setAttribute('aria-busy', 'true');
       message.hidden = true;
       filter.disabled = true;
       dialog.querySelectorAll('button').forEach((button) => { button.disabled = true; });
       try {
-        await change();
+        await applyTreeStyle(id);
       } catch (error) {
         message.textContent = error.message;
         message.hidden = false;
@@ -9629,48 +9809,154 @@
       }
     }
 
+    async function applyCardStyle(style, surface) {
+      const id = styleId(style);
+      const route = surface ? 'card/surface' : bound.has(id) ? 'card/styles/remove' : 'card/styles/add';
+      const answer = await api(route, { ...target, style_id: id });
+      bound = new Set(answer.style_ids);
+    }
+
+    function updateCardChoices() {
+      const surfaceId = styleId(styles.find((style) => style.svg == null && bound.has(styleId(style))));
+      const radios = [...options.querySelectorAll('[role="radio"]')];
+      const tabStop = radios.find((button) => button.dataset.boundStyle === surfaceId) ?? radios[0];
+      for (const button of options.querySelectorAll('[data-bound-style]')) {
+        const id = button.dataset.boundStyle || null;
+        const radio = button.getAttribute('role') === 'radio';
+        const checked = radio ? id === surfaceId : bound.has(id);
+        button.setAttribute(radio ? 'aria-checked' : 'aria-pressed', String(checked));
+        if (radio) button.tabIndex = button === tabStop ? 0 : -1;
+        $('.zt-style-mark', button).textContent = checked ? (radio ? '●' : '✓') : '';
+      }
+    }
+
+    function updateStyleEditButtons() {
+      dialog.querySelectorAll('[data-style-edit]').forEach((button) => { button.disabled = pending > 0; });
+    }
+
+    function enqueue(change) {
+      pending++;
+      updateStyleEditButtons();
+      writes = writes.then(async () => {
+        message.hidden = true;
+        const previousStyles = styles;
+        let committed = false;
+        try {
+          await change();
+          committed = true;
+          if (dialog.isConnected) {
+            if (styles !== previousStyles) draw();
+            else updateCardChoices();
+          }
+          await refresh();
+        } catch (error) {
+          if (!committed && styles !== previousStyles) {
+            // Creating a starter can succeed even if attaching it fails.
+            if (dialog.isConnected) draw();
+            await refresh().catch(fail);
+          }
+          if (dialog.isConnected) {
+            message.textContent = error.message;
+            message.hidden = false;
+          } else fail(error);
+        } finally {
+          pending--;
+          if (dialog.isConnected) updateStyleEditButtons();
+        }
+      });
+    }
+
     function edit(style) {
       openStyleEditor(workspace, style, async () => {
         styles = await styleLibrary(workspace);
-        if (!styles.some((entry) => styleId(entry) === selected)) selected = null;
+        if (!tree) bound = boundIds(await api('card?at=' + enc(target.at)));
+        else if (!styles.some((entry) => styleId(entry) === selected)) selected = null;
         draw();
       });
     }
 
     function draw() {
       const search = filter.value.trim().toLocaleLowerCase();
-      const matches = styles.filter((style) => style.name.toLocaleLowerCase().includes(search));
-      const row = (style) => {
+      const active = document.activeElement;
+      const focusKey = active?.dataset.styleFocus;
+      const matches = (style) => style.name.toLocaleLowerCase().includes(search);
+      const starterStyle = (preset) => styles.find((style) => style.name.toLowerCase() === preset.name.toLowerCase());
+      const matchingStyles = styles.filter(matches);
+
+      function swatch(style) {
+        const sample = h('span', { class: 'zt-style-swatch', 'aria-hidden': 'true' });
+        if (hexColor(style?.fill)) sample.style.setProperty('--zt-fill', style.fill);
+        if (hexColor(style?.edge)) sample.style.setProperty('--zt-edge', style.edge);
+        return sample;
+      }
+
+      function row(style, surface = false) {
         const id = styleId(style);
-        const label = style?.name ?? (tree ? 'Automatic palette' : 'Use default');
-        const swatch = h('span', { class: 'zt-style-swatch', 'aria-hidden': 'true' });
-        if (hexColor(style?.fill)) swatch.style.setProperty('--zt-fill', style.fill);
-        if (hexColor(style?.edge)) swatch.style.setProperty('--zt-edge', style.edge);
-        return h('li', { style: 'display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px' },
+        const label = style?.name ?? (tree ? 'Automatic palette' : 'Plain (no surface)');
+        const stateAttrs = surface ? { role: 'radio' } : tree ? { 'aria-pressed': String(id === selected) } : {};
+        return h('li', { class: 'zt-style-row' },
           h('button', {
-            class: 'zt-style-option', type: 'button', 'aria-pressed': String(id === selected),
-            onclick: () => run(() => apply(id)),
-          }, swatch, styleSeal(style), h('span', { text: label, style: 'overflow-wrap:anywhere' })),
-          style ? h('button', { class: 'mini-btn', type: 'button', text: 'Edit…', 'aria-label': `Edit ${label}`, onclick: () => edit(style) }) : null);
-      };
-      options.replaceChildren(row(null), ...matches.map(row));
-      if (search && !matches.length) options.append(h('li', { class: 'empty-hint', text: 'No matching styles' }));
-      if (!tree) actions.replaceChildren(...STARTER_STYLES.filter((preset) =>
-        !styles.some((style) => style.name.toLocaleLowerCase() === preset.name.toLocaleLowerCase())
-        && preset.name.toLocaleLowerCase().includes(search)).map((preset) => h('button', {
-        class: 'mini-btn', type: 'button', title: `Create and apply ${preset.name}`, 'aria-label': `Create and apply ${preset.name}`,
-        style: 'width:auto;padding:0 6px',
-        onclick: () => run(async () => {
-          const { style } = await api('styles/create', { workspace, ...preset });
-          styles = [...styles, style];
-          try { await apply(styleId(style)); }
-          catch (error) {
-            draw();
-            await refresh();
-            throw error;
-          }
-        }),
-      }, appearanceIcon(preset), h('span', { text: preset.name }))));
+            class: 'zt-style-option', type: 'button', 'aria-label': label, ...stateAttrs,
+            dataset: { styleFocus: `choice:${id ?? ''}`, styleName: style?.name, boundStyle: tree ? null : id ?? '' },
+            onclick: () => tree ? runTreeWrite(id) : enqueue(() => applyCardStyle(style, surface)),
+          }, tree ? swatch(style) : h('span', { class: 'zt-style-mark', 'aria-hidden': 'true' }),
+          style?.svg ? styleSeal(style, tree ? 'zt-seal' : 'zt-seal zt-card-seal') : surface ? swatch(style) : null,
+          h('span', { text: label })),
+          style ? h('button', {
+            class: 'mini-btn', type: 'button', text: 'Edit…', 'aria-label': `Edit ${label}`,
+            dataset: { styleEdit: '', styleFocus: `edit:${id}` }, onclick: () => edit(style),
+          }) : null);
+      }
+
+      function section(label, presets, surface) {
+        const rows = matchingStyles.filter((style) => (style.svg == null) === surface).map((style) => row(style, surface));
+        if (surface) rows.unshift(row(null, true));
+        const starters = presets.filter((preset) => matches(preset) && !starterStyle(preset));
+        return h('li', { class: 'zt-style-section' }, h('h4', { text: label }),
+          h('ul', { class: 'zt-style-options', 'aria-label': label, role: surface ? 'radiogroup' : null,
+            onkeydown: surface ? moveSurfaceChoice : null }, rows),
+          starters.length ? h('div', { class: 'zt-style-presets', 'aria-label': surface ? 'Starter surfaces' : 'Starter icons' },
+            starters.map((preset) => h('button', {
+              type: 'button', title: `Create and apply ${preset.name}`, 'aria-label': `Create and apply ${preset.name}`,
+              dataset: { styleFocus: `starter:${preset.name}` },
+              onclick: () => enqueue(async () => {
+                let style = starterStyle(preset);
+                if (!style) {
+                  const result = await api('styles/create', { workspace, ...preset });
+                  style = result.style;
+                  rememberStyle(style, result.archive_revision);
+                  styles = [...styles, style];
+                }
+                if ((style.svg == null) !== surface) throw new Error(`A style named “${preset.name}” already exists.`);
+                // Repeated clicks on a starter apply the same new definition.
+                if (surface || !bound.has(styleId(style))) await applyCardStyle(style, surface);
+              }),
+            }, surface ? swatch(preset) : appearanceIcon(preset), h('span', { text: preset.name })))) : null);
+      }
+
+      options.replaceChildren(...(tree ? [row(null), ...matchingStyles.map((style) => row(style))]
+        : [section('Icons & Seals', STARTER_ICONS, false), section('Card Surface', STARTER_SURFACES, true)]));
+      if (search && !matchingStyles.length && (tree || !options.querySelector('.zt-style-presets'))) {
+        options.append(h('li', { class: 'empty-hint', text: 'No matching styles' }));
+      }
+      if (!tree) updateCardChoices();
+      updateStyleEditButtons();
+      if (focusKey && !active.isConnected) {
+        const control = options.querySelector(`[data-style-focus="${CSS.escape(focusKey)}"]`)
+          ?? (focusKey.startsWith('starter:') ? options.querySelector(`[data-style-name="${CSS.escape(focusKey.slice(8))}"]`) : null);
+        (control ?? filter).focus({ preventScroll: true });
+      }
+    }
+
+    function moveSurfaceChoice(event) {
+      const choices = [...event.currentTarget.querySelectorAll('[role="radio"]')];
+      const index = choices.indexOf(event.target);
+      const direction = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[event.key];
+      if (index === -1 || direction === undefined) return;
+      event.preventDefault();
+      const next = choices[(index + direction + choices.length) % choices.length];
+      next.focus();
+      next.click();
     }
   }
 
@@ -9688,10 +9974,10 @@
     let iconEdit = 0;
     const clearButton = (label, clear) => h('button', { class: 'mini-btn', type: 'button', text: 'Clear', 'aria-label': label, onclick: clear });
 
-    function colorField(label, key) {
-      const text = h('input', { type: 'text', placeholder: '#rrggbb', size: 8, maxlength: 7, spellcheck: 'false', 'aria-label': label });
+    function colorField(key) {
+      const text = h('input', { type: 'text', placeholder: '#rrggbb', size: 8, maxlength: 7, spellcheck: 'false' });
       text.value = style?.[key] ?? '';
-      const picker = h('input', { type: 'color', 'aria-label': `Pick ${label.toLowerCase()}` });
+      const picker = h('input', { type: 'color' });
       picker.value = hexColor(text.value) ?? '#000000';
       text.addEventListener('input', () => {
         const hex = hexColor(text.value);
@@ -9699,13 +9985,20 @@
         draw();
       });
       picker.addEventListener('input', () => { text.value = picker.value; draw(); });
-      const clear = clearButton(`Clear ${label.toLowerCase()}`, () => { text.value = ''; picker.value = '#000000'; draw(); });
-      return { text, element: h('div', {}, h('div', { text: label }),
+      const clear = clearButton(null, () => { text.value = ''; picker.value = '#000000'; draw(); });
+      const caption = h('div');
+      const setLabel = (label) => {
+        caption.textContent = label;
+        text.setAttribute('aria-label', label);
+        picker.setAttribute('aria-label', `Pick ${label.toLowerCase()}`);
+        clear.setAttribute('aria-label', `Clear ${label.toLowerCase()}`);
+      };
+      return { text, setLabel, element: h('div', {}, caption,
         h('div', { class: 'zt-style-color' }, text, picker, clear)) };
     }
 
-    const fill = colorField('Fill color', 'fill');
-    const edge = colorField('Edge color', 'edge');
+    const fill = colorField('fill');
+    const edge = colorField('edge');
     const setIcon = (value) => { iconEdit++; icon.value = value; upload.value = ''; draw(); };
     upload.addEventListener('change', async () => {
       const file = upload.files[0];
@@ -9721,7 +10014,7 @@
     });
     icon.addEventListener('input', () => { iconEdit++; draw(); });
     name.addEventListener('input', draw);
-    const presets = h('div', { class: 'zt-style-presets', 'aria-label': 'Starter icons' }, STARTER_STYLES.map((preset) =>
+    const presets = h('div', { class: 'zt-style-presets', 'aria-label': 'Starter icons' }, STARTER_ICONS.map((preset) =>
       h('button', { type: 'button', title: preset.name, 'aria-label': `Use ${preset.name} icon`, onclick: () => setIcon(preset.svg) },
         appearanceIcon(preset))));
     const form = h('form', { onsubmit: (event) => { event.preventDefault(); save(); }, novalidate: true },
@@ -9745,17 +10038,30 @@
         name: name.value.trim() || 'Card title', fill: hexColor(fill.text.value.trim()), edge: hexColor(edge.text.value.trim()),
         svg: icon.value.trim() || null,
       };
+      fill.setLabel(draft.svg ? 'Seal body' : 'Face tint');
+      edge.setLabel(draft.svg ? 'Seal rim & icon' : 'Right bar');
       const validIcon = buildSafeSvg(draft.svg);
       previewNote.textContent = draft.svg && !validIcon ? 'No icon preview. Use a small SVG with currentColor or none for paint.' : '';
       for (const [index, preview] of previews.entries()) {
         preview.replaceChildren(h('small', { text: index === 0 ? 'Light' : 'Dark' }), h('div', { class: 't', text: draft.name }));
-        applyCardAppearance(preview, { cardStyle: validIcon ? draft : { ...draft, svg: null } });
+        applyCardAppearance(preview, cardAppearance({
+          style_ids: draft.svg && !validIcon ? [] : ['__preview__'],
+          styles: { __preview__: { style_id: '__preview__', ...draft } },
+        }));
       }
     }
 
     function showError(error) {
       message.classList.add('err');
-      message.textContent = error.message;
+      if (error.code === 'surface_style_conflict') {
+        const examples = Array.isArray(error.examples) ? error.examples.map((example) => {
+          if (typeof example === 'string') return example;
+          const name = example?.conflicting_style?.name ?? example?.conflicting_style;
+          return example?.address && `${example.address}${typeof name === 'string' ? ` (${name})` : ''}`;
+        }).filter(Boolean) : [];
+        const count = Number.isInteger(error.count) ? `${error.count} affected Card${error.count === 1 ? '' : 's'}.` : '';
+        message.textContent = [error.message, count, ...examples].filter(Boolean).join('\n');
+      } else message.textContent = error.message;
     }
 
     async function write(change) {

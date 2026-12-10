@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use crate::{Workspace, coord::TreeRole};
 
@@ -30,9 +30,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS card_identity_style_owner
     ON card_identity(card_id, owner_workspace);
 
 CREATE TABLE IF NOT EXISTS card_style_assignments (
-    card_id TEXT NOT NULL PRIMARY KEY,
+    card_id TEXT NOT NULL,
     workspace TEXT NOT NULL,
     style_id TEXT NOT NULL,
+    PRIMARY KEY (card_id, style_id),
     FOREIGN KEY (card_id, workspace)
         REFERENCES card_identity(card_id, owner_workspace) ON DELETE CASCADE,
     FOREIGN KEY (style_id, workspace)
@@ -66,6 +67,40 @@ BEGIN
         WHERE card_id = NEW.card_id AND owner_workspace = NEW.workspace AND status = 'live'
     );
 END;
+CREATE TRIGGER IF NOT EXISTS card_style_assignments_surface_insert
+BEFORE INSERT ON card_style_assignments
+WHEN (SELECT svg FROM card_styles WHERE style_id = NEW.style_id AND workspace = NEW.workspace) IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'zt: a Card can have at most one surface style') WHERE EXISTS (
+        SELECT 1 FROM card_style_assignments a
+        JOIN card_styles s ON s.style_id = a.style_id AND s.workspace = a.workspace
+        WHERE a.card_id = NEW.card_id AND a.workspace = NEW.workspace
+          AND a.style_id <> NEW.style_id AND s.svg IS NULL
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS card_style_assignments_surface_update
+BEFORE UPDATE ON card_style_assignments
+WHEN (SELECT svg FROM card_styles WHERE style_id = NEW.style_id AND workspace = NEW.workspace) IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'zt: a Card can have at most one surface style') WHERE EXISTS (
+        SELECT 1 FROM card_style_assignments a
+        JOIN card_styles s ON s.style_id = a.style_id AND s.workspace = a.workspace
+        WHERE a.card_id = NEW.card_id AND a.workspace = NEW.workspace AND s.svg IS NULL
+          AND NOT (a.card_id = OLD.card_id AND a.style_id = OLD.style_id)
+          AND NOT (a.card_id = NEW.card_id AND a.style_id = NEW.style_id)
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS card_styles_surface_update_conflict
+BEFORE UPDATE OF svg ON card_styles WHEN OLD.svg IS NOT NULL AND NEW.svg IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'zt: removing SVG would give a Card two surface styles') WHERE EXISTS (
+        SELECT 1 FROM card_style_assignments a
+        JOIN card_style_assignments b ON b.card_id = a.card_id AND b.workspace = a.workspace
+                                      AND b.style_id <> a.style_id
+        JOIN card_styles sb ON sb.style_id = b.style_id AND sb.workspace = b.workspace
+        WHERE a.style_id = OLD.style_id AND a.workspace = OLD.workspace AND sb.svg IS NULL
+    );
+END;
 CREATE TRIGGER IF NOT EXISTS card_style_retire_cleanup
 AFTER UPDATE OF status ON card_identity WHEN OLD.status = 'live' AND NEW.status = 'retired'
 BEGIN
@@ -81,10 +116,52 @@ pub(crate) fn verify_tables_exist(conn: &Connection) -> Result<()> {
     for table in TABLES {
         ensure!(
             crate::coord::table_exists(conn, table)?,
-            "coordinate storage integrity error: generation 3 is missing the {table} table"
+            "coordinate storage integrity error: missing the {table} table"
         );
     }
     Ok(())
+}
+
+pub(crate) fn verify_tables_and_keys(conn: &Connection) -> Result<()> {
+    verify_tables_exist(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT name FROM pragma_table_info('card_style_assignments') WHERE pk > 0 ORDER BY pk",
+    )?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        columns == ["card_id", "style_id"],
+        "coordinate storage integrity error: generation 4 requires a (card_id, style_id) primary key on card_style_assignments"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SurfaceStyleConflict {
+    pub(crate) message: String,
+    pub(crate) count: usize,
+    pub(crate) examples: Vec<Value>,
+}
+
+impl fmt::Display for SurfaceStyleConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SurfaceStyleConflict {}
+
+impl SurfaceStyleConflict {
+    pub(crate) fn value(&self) -> Value {
+        json!({
+            "error": "surface_style_conflict",
+            "code": "surface_style_conflict",
+            "message": self.message,
+            "count": self.count,
+            "examples": self.examples,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -185,11 +262,18 @@ fn style_from_row(row: &Row<'_>) -> rusqlite::Result<CardStyle> {
     })
 }
 
+fn has_style_schema(conn: &Connection) -> Result<bool> {
+    Ok(matches!(
+        crate::coord::schema_version(conn)?.as_deref(),
+        Some("3" | crate::coord::SCHEMA_VERSION)
+    ))
+}
+
 pub(crate) fn list_styles(
     conn: &Connection,
     workspace: Option<Workspace>,
 ) -> Result<Vec<StyleSummary>> {
-    if crate::coord::schema_version(conn)?.as_deref() != Some(crate::coord::SCHEMA_VERSION) {
+    if !has_style_schema(conn)? {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare_cached(&format!(
@@ -238,6 +322,36 @@ pub(crate) fn update_style(
         "style `{style_id}` does not exist in the {workspace} Workspace"
     );
     let style = fields.normalized(style_id.to_string(), workspace)?;
+    if style.svg.is_none() {
+        let conflicts = "FROM card_style_assignments a
+             JOIN card_identity i ON i.card_id = a.card_id AND i.status = 'live'
+             JOIN card_style_assignments b ON b.card_id = a.card_id AND b.workspace = a.workspace
+                                           AND b.style_id <> a.style_id
+             JOIN card_styles sb ON sb.style_id = b.style_id AND sb.workspace = b.workspace
+             WHERE a.style_id = ?1 AND a.workspace = ?2 AND sb.svg IS NULL";
+        let count: usize = conn.query_row(
+            &format!("SELECT COUNT(DISTINCT a.card_id) {conflicts}"),
+            params![style_id, workspace.id()],
+            |row| row.get(0),
+        )?;
+        if count > 0 {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT i.last_address, sb.name {conflicts} ORDER BY i.last_address, sb.style_id LIMIT 5"
+            ))?;
+            let examples = stmt
+                .query_map(params![style_id, workspace.id()], surface_conflict_example)?
+                .collect::<rusqlite::Result<_>>()?;
+            return Err(SurfaceStyleConflict {
+                message: format!(
+                    "Removing SVG from style `{}` would give Cards two surface styles ({count} affected)",
+                    style.name
+                ),
+                count,
+                examples,
+            }
+            .into());
+        }
+    }
     let changed = conn.execute(
         "UPDATE card_styles SET name = ?2, fill = ?3, edge = ?4, svg = ?5
          WHERE style_id = ?1 AND (name COLLATE BINARY IS NOT ?2 OR fill IS NOT ?3
@@ -257,13 +371,126 @@ pub(crate) fn delete_style(conn: &Connection, style_id: &str) -> Result<(u64, u6
     Ok(counts)
 }
 
-pub(crate) fn set_card_style(
+fn surface_conflict_example(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "address": row.get::<_, String>(0)?,
+        "conflicting_style": row.get::<_, String>(1)?,
+    }))
+}
+
+fn assignment_style_has_svg(conn: &Connection, workspace: Workspace, style_id: &str) -> Result<bool> {
+    let (owner, has_svg) = conn
+        .query_row(
+            "SELECT workspace, svg IS NOT NULL FROM card_styles WHERE style_id = ?1",
+            [style_id],
+            |row| Ok((Workspace::from_stored(&row.get::<_, String>(0)?), row.get(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("style `{style_id}` does not exist"))?;
+    ensure!(
+        owner == workspace,
+        "style `{style_id}` belongs to the {owner} workspace, expected {workspace}"
+    );
+    Ok(has_svg)
+}
+
+pub(crate) fn card_style_ids_for_card(conn: &Connection, card_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT style_id FROM card_style_assignments WHERE card_id = ?1 ORDER BY style_id",
+    )?;
+    let ids = stmt.query_map([card_id], |row| row.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+fn insert_card_style(
+    conn: &Connection,
+    card_id: &str,
+    workspace: Workspace,
+    style_id: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO card_style_assignments (card_id, workspace, style_id) VALUES (?1, ?2, ?3)",
+        params![card_id, workspace.id(), style_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn add_card_style(
+    conn: &Connection,
+    card_id: &str,
+    workspace: Workspace,
+    style_id: &str,
+) -> Result<(Vec<String>, bool)> {
+    let has_svg = assignment_style_has_svg(conn, workspace, style_id)?;
+    let ids = card_style_ids_for_card(conn, card_id)?;
+    if ids.iter().any(|id| id == style_id) {
+        return Ok((ids, false));
+    }
+    if !has_svg && let Some(example) = conn
+        .query_row(
+            "SELECT i.last_address, s.name FROM card_style_assignments a
+             JOIN card_styles s ON s.style_id = a.style_id AND s.workspace = a.workspace
+             JOIN card_identity i ON i.card_id = a.card_id
+             WHERE a.card_id = ?1 AND a.workspace = ?2 AND a.style_id <> ?3 AND s.svg IS NULL
+             ORDER BY a.style_id LIMIT 1",
+            params![card_id, workspace.id(), style_id],
+            surface_conflict_example,
+        )
+        .optional()?
+    {
+        return Err(SurfaceStyleConflict {
+            message: "A Card can have at most one surface style".to_string(),
+            count: 1,
+            examples: vec![example],
+        }
+        .into());
+    }
+    insert_card_style(conn, card_id, workspace, style_id)?;
+    Ok((card_style_ids_for_card(conn, card_id)?, true))
+}
+
+pub(crate) fn remove_card_style(
+    conn: &Connection,
+    card_id: &str,
+    style_id: &str,
+) -> Result<(Vec<String>, bool)> {
+    let rows = conn.execute(
+        "DELETE FROM card_style_assignments WHERE card_id = ?1 AND style_id = ?2",
+        params![card_id, style_id],
+    )?;
+    Ok((card_style_ids_for_card(conn, card_id)?, rows != 0))
+}
+
+pub(crate) fn set_card_surface(
     conn: &Connection,
     card_id: &str,
     workspace: Workspace,
     style_id: Option<&str>,
-) -> Result<bool> {
-    set_assignment(conn, "card_style_assignments", "card_id", card_id, workspace, style_id)
+) -> Result<(Vec<String>, bool)> {
+    if let Some(id) = style_id && assignment_style_has_svg(conn, workspace, id)? {
+        bail!("not_a_surface_style: style `{id}` has an SVG icon and cannot be used as a Card surface");
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.style_id FROM card_style_assignments a
+         JOIN card_styles s ON s.style_id = a.style_id AND s.workspace = a.workspace
+         WHERE a.card_id = ?1 AND s.svg IS NULL",
+    )?;
+    let current = stmt
+        .query_map([card_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if current.iter().map(String::as_str).eq(style_id) {
+        return Ok((card_style_ids_for_card(conn, card_id)?, false));
+    }
+    conn.execute(
+        "DELETE FROM card_style_assignments WHERE card_id = ?1 AND style_id IN (
+             SELECT style_id FROM card_styles WHERE workspace = ?2 AND svg IS NULL
+         )",
+        params![card_id, workspace.id()],
+    )?;
+    if let Some(id) = style_id {
+        insert_card_style(conn, card_id, workspace, id)?;
+    }
+    Ok((card_style_ids_for_card(conn, card_id)?, true))
 }
 
 pub(crate) fn set_tree_style(
@@ -272,32 +499,16 @@ pub(crate) fn set_tree_style(
     workspace: Workspace,
     style_id: Option<&str>,
 ) -> Result<bool> {
-    set_assignment(conn, "tree_style_assignments", "tree_id", tree_id, workspace, style_id)
-}
-
-fn set_assignment(
-    conn: &Connection,
-    table: &str,
-    id_column: &str,
-    id: &str,
-    workspace: Workspace,
-    style_id: Option<&str>,
-) -> Result<bool> {
     let rows = if let Some(style_id) = style_id {
-        let owner = style_workspace(conn, style_id)?
-            .with_context(|| format!("style `{style_id}` does not exist"))?;
-        ensure!(
-            owner == workspace,
-            "style `{style_id}` belongs to the {owner} workspace, expected {workspace}"
-        );
+        assignment_style_has_svg(conn, workspace, style_id)?;
         conn.execute(
-            &format!("INSERT INTO {table} ({id_column}, workspace, style_id) VALUES (?1, ?2, ?3)
-                      ON CONFLICT({id_column}) DO UPDATE SET style_id = excluded.style_id
-                      WHERE {table}.style_id <> excluded.style_id"),
-            params![id, workspace.id(), style_id],
+            "INSERT INTO tree_style_assignments (tree_id, workspace, style_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(tree_id) DO UPDATE SET style_id = excluded.style_id
+             WHERE tree_style_assignments.style_id <> excluded.style_id",
+            params![tree_id, workspace.id(), style_id],
         )?
     } else {
-        conn.execute(&format!("DELETE FROM {table} WHERE {id_column} = ?1"), [id])?
+        conn.execute("DELETE FROM tree_style_assignments WHERE tree_id = ?1", [tree_id])?
     };
     Ok(rows != 0)
 }
@@ -305,13 +516,20 @@ fn set_assignment(
 #[derive(Default)]
 pub(crate) struct ArchiveStyles {
     pub(crate) styles: BTreeMap<String, CardStyle>,
-    pub(crate) card_styles: BTreeMap<String, String>,
+    pub(crate) card_styles: BTreeMap<String, Vec<String>>,
     pub(crate) tree_styles: BTreeMap<String, String>,
 }
 
 impl ArchiveStyles {
-    pub(crate) fn card_style(&self, card_id: &str) -> Option<&CardStyle> {
-        self.styles.get(self.card_styles.get(card_id)?)
+    pub(crate) fn card_style_ids(&self, card_id: &str) -> &[String] {
+        self.card_styles.get(card_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn card_styles(&self, card_id: &str) -> Vec<&CardStyle> {
+        self.card_style_ids(card_id)
+            .iter()
+            .filter_map(|id| self.styles.get(id))
+            .collect()
     }
 
     pub(crate) fn tree_style(&self, tree_id: &str) -> Option<&CardStyle> {
@@ -319,23 +537,17 @@ impl ArchiveStyles {
     }
 
     pub(crate) fn decorate_card(&self, value: &mut Value, filing: Option<&CardFiling>) {
-        value["style"] = json!(filing
-            .and_then(|home| self.card_style(&home.card_id))
-            .map(CardStyle::value));
-        value["tree_style"] = json!(filing
-            .and_then(|home| self.tree_style(&home.tree_id))
-            .map(CardStyle::value));
-        Self::decorate_filing(value, filing);
-    }
-
-    pub(crate) fn decorate_station(&self, value: &mut Value, filing: Option<&CardFiling>) {
-        value["style_id"] = json!(filing
-            .and_then(|home| self.card_style(&home.card_id))
-            .map(|style| &style.style_id));
+        value["style_ids"] = json!(filing
+            .map(|home| self.card_style_ids(&home.card_id))
+            .unwrap_or(&[]));
         value["tree_style_id"] = json!(filing
             .and_then(|home| self.tree_style(&home.tree_id))
             .map(|style| &style.style_id));
         Self::decorate_filing(value, filing);
+    }
+
+    pub(crate) fn decorate_station(&self, value: &mut Value, filing: Option<&CardFiling>) {
+        self.decorate_card(value, filing);
     }
 
     fn decorate_filing(value: &mut Value, filing: Option<&CardFiling>) {
@@ -351,9 +563,12 @@ impl ArchiveStyles {
         value: &Value,
     ) {
         include_styles(dictionary, value);
-        for id in ["style_id", "tree_style_id"]
+        for id in value["style_ids"]
+            .as_array()
             .into_iter()
-            .filter_map(|field| value[field].as_str())
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(value["tree_style_id"].as_str())
         {
             if let Some(style) = self.styles.get(id) {
                 dictionary.entry(id).or_insert_with(|| style.value());
@@ -438,24 +653,33 @@ pub(crate) fn resolve_card(conn: &Connection, target: &str) -> Result<Option<cra
 /// Dump rows preserve the side-table values, including unused definitions and binding owners.
 pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
     let styles = read_archive_styles(conn)?;
-    let bindings = |rows: &BTreeMap<String, String>, key: &str| -> Result<Vec<Value>> {
-        rows.iter().map(|(id, style_id)| {
-            let style = styles.styles.get(style_id).context("binding names an unknown style")?;
-            let mut row = json!({"style_id": style_id, "workspace": style.workspace});
-            row[key] = json!(id);
-            Ok(row)
-        }).collect()
+    let binding = |key: &str, id: &str, style_id: &str| -> Result<Value> {
+        let style = styles.styles.get(style_id).context("binding names an unknown style")?;
+        let mut row = json!({"style_id": style_id, "workspace": style.workspace});
+        row[key] = json!(id);
+        Ok(row)
     };
+    let card_styles = styles
+        .card_styles
+        .iter()
+        .flat_map(|(card_id, ids)| ids.iter().map(move |id| (card_id, id)))
+        .map(|(card_id, id)| binding("card_id", card_id, id))
+        .collect::<Result<Vec<_>>>()?;
+    let tree_styles = styles
+        .tree_styles
+        .iter()
+        .map(|(tree_id, id)| binding("tree_id", tree_id, id))
+        .collect::<Result<Vec<_>>>()?;
     Ok(json!({
         "styles": styles.styles.values().map(CardStyle::value).collect::<Vec<_>>(),
-        "card_styles": bindings(&styles.card_styles, "card_id")?,
-        "tree_styles": bindings(&styles.tree_styles, "tree_id")?,
+        "card_styles": card_styles,
+        "tree_styles": tree_styles,
     }))
 }
 
 /// Read the palette and bindings in three bulk queries in the caller's read transaction.
 pub(crate) fn read_archive_styles(conn: &Connection) -> Result<ArchiveStyles> {
-    if crate::coord::schema_version(conn)?.as_deref() != Some(crate::coord::SCHEMA_VERSION) {
+    if !has_style_schema(conn)? {
         return Ok(ArchiveStyles::default());
     }
     let mut stmt = conn.prepare_cached(&format!("SELECT {STYLE_COLUMNS} FROM card_styles"))?;
@@ -465,28 +689,38 @@ pub(crate) fn read_archive_styles(conn: &Connection) -> Result<ArchiveStyles> {
             Ok((style.style_id.clone(), style))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let assignments = |sql| -> Result<BTreeMap<String, String>> {
-        let mut stmt = conn.prepare_cached(sql)?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    };
+    let mut stmt = conn.prepare_cached(
+        "SELECT card_id, style_id FROM card_style_assignments ORDER BY card_id, style_id",
+    )?;
+    let mut card_styles = BTreeMap::<String, Vec<String>>::new();
+    for assignment in stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+        let (card_id, style_id) = assignment?;
+        card_styles.entry(card_id).or_default().push(style_id);
+    }
+    let mut stmt = conn.prepare_cached("SELECT tree_id, style_id FROM tree_style_assignments")?;
+    let tree_styles = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(ArchiveStyles {
         styles,
-        card_styles: assignments("SELECT card_id, style_id FROM card_style_assignments")?,
-        tree_styles: assignments("SELECT tree_id, style_id FROM tree_style_assignments")?,
+        card_styles,
+        tree_styles,
     })
 }
 
-pub(crate) fn card_style_name(conn: &Connection, row_id: i64) -> Result<Option<String>> {
-    if crate::coord::schema_version(conn)?.as_deref() != Some(crate::coord::SCHEMA_VERSION) {
-        return Ok(None);
+pub(crate) fn card_style_names(conn: &Connection, row_id: i64) -> Result<Vec<String>> {
+    if !has_style_schema(conn)? {
+        return Ok(Vec::new());
     }
-    Ok(conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(
         "SELECT s.name FROM card_identity i
          JOIN card_style_assignments a ON a.card_id = i.card_id
-         JOIN card_styles s ON s.style_id = a.style_id
-         WHERE i.card_row = ?1 AND i.status = 'live'",
-    )?.query_row([row_id], |row| row.get(0)).optional()?)
+         JOIN card_styles s ON s.style_id = a.style_id AND s.workspace = a.workspace
+         WHERE i.card_row = ?1 AND i.status = 'live'
+         ORDER BY s.name COLLATE NOCASE, s.style_id",
+    )?;
+    let names = stmt.query_map([row_id], |row| row.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn tree_hue(tree_id: &str, role: TreeRole) -> u16 {

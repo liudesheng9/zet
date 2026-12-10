@@ -827,6 +827,8 @@ pub(crate) fn card(root: &Path, at: &str, term_links: TermLinks, scope: &WriteSc
         .with_card_styles(&tx)?;
     let mut result = card_value(&snapshot, &live.address, term_links)?;
     snapshot.decorate_appearance(&mut result, live.row_id);
+    let mut styles = serde_json::Map::new();
+    snapshot.collect_styles(&mut styles, &result);
     add_read_identity(&mut result, at, live, coord_id);
     if let Some(card) = snapshot.by_address.get(&live.address) {
         decorate_style_permissions(&mut result, scope, card, snapshot.filing(card.row_id));
@@ -835,16 +837,14 @@ pub(crate) fn card(root: &Path, at: &str, term_links: TermLinks, scope: &WriteSc
     if let Some(id) = coord_id {
         let station = crate::coord::coordinate(&tx, id)?.context("Coordinate is missing")?;
         let coordinate = crate::connection::station_context(&tx, Access::Agent, &station, scope)?;
+        snapshot.collect_styles(&mut styles, &coordinate);
         result["station"] = coordinate.clone();
         result["coordinate"] = coordinate;
     }
-    log_large_context(
-        root,
-        "get_card",
-        &snapshot,
-        started,
-        crate::link_index::revision(&tx)?,
-    );
+    result["styles"] = Value::Object(styles);
+    let revision = crate::link_index::revision(&tx)?;
+    result["archive_revision"] = json!(revision);
+    log_large_context(root, "get_card", &snapshot, started, revision);
     tx.commit()?;
     Ok(result)
 }
@@ -991,6 +991,7 @@ fn cards_at(
                 missing_coordinates.push(json!({
                     "requested": at, "coord_id": coord_id, "card_id": card_id,
                     "host_tree": host_tree, "last_address": last_address, "last_title": last_title,
+                    "style_ids": [], "tree_style_id": null,
                 }));
             }
             ReadTarget::Missing { removed_coord_id: Some(id) } => {
@@ -1074,6 +1075,7 @@ pub(crate) fn tree(root: &Path, tree: &str, bodies: bool, term_links: TermLinks)
         cards.push(value);
     }
     let mut value = json!({"tree":tree,"root":root_address,"workspace":root_card.workspace.id(),"zone":crate::ops::zone(root_card),"title":snapshot.title(&root_address),"cards":cards,"complete":true,"archive_revision":crate::link_index::revision(&tx)?});
+    // The root supplies the Card bindings and the Home Tree binding in separate fields.
     snapshot.decorate_station(&mut value, root_card.row_id);
     snapshot.collect_styles(&mut styles, &value);
     value["styles"] = json!(styles);
@@ -2040,6 +2042,8 @@ mod tests {
         let result = cards(root, &[format!("place:{missing}"), format!("place:{removed}")], true, TermLinks::Raw, &WriteScope::default()).unwrap();
         assert_eq!(result["complete"], false);
         assert_eq!(result["missing_coordinates"][0]["coord_id"], missing);
+        assert_eq!(result["missing_coordinates"][0]["style_ids"], json!([]));
+        assert_eq!(result["missing_coordinates"][0].get("tree_style_id"), Some(&Value::Null));
         assert_eq!(result["removed_coordinates"][0]["coord_id"], removed);
 
         conn.execute("ALTER TABLE coordinates RENAME COLUMN gloss TO renamed_gloss", []).unwrap();

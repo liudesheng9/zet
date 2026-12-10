@@ -203,7 +203,8 @@ fn writes_on_post(path: &str, body: &Value) -> bool {
         | "/api/metadata" | "/api/delete" | "/api/move" | "/api/batch" | "/api/export"
         | "/api/insert" | "/api/reply" | "/api/lock" | "/api/unlock" | "/api/lock/note"
         | "/api/scholar/artifact" | "/api/spreads" | "/api/styles/create"
-        | "/api/styles/update" | "/api/styles/delete" | "/api/card/style" | "/api/tree/style" => true,
+        | "/api/styles/update" | "/api/styles/delete" | "/api/card/styles/add"
+        | "/api/card/styles/remove" | "/api/card/surface" | "/api/tree/style" => true,
         _ => false,
     }
 }
@@ -1007,6 +1008,7 @@ struct ApiError {
     refusal: Option<Value>,
     check: Option<Value>,
     spread_current: Option<Value>,
+    conflict: Option<Value>,
 }
 
 impl ApiError {
@@ -1016,6 +1018,7 @@ impl ApiError {
             refusal: None,
             check: None,
             spread_current: None,
+            conflict: None,
         }
     }
 }
@@ -1028,6 +1031,7 @@ impl From<anyhow::Error> for ApiError {
                 refusal: Some(refusal.value()),
                 check: None,
                 spread_current: None,
+                conflict: None,
             };
         }
         if let Some(refusal) = error.downcast_ref::<crate::tree_lock::IndexRefusal>() {
@@ -1036,6 +1040,7 @@ impl From<anyhow::Error> for ApiError {
                 refusal: Some(refusal.value()),
                 check: None,
                 spread_current: None,
+                conflict: None,
             };
         }
         if let Some(refusal) = error.downcast_ref::<crate::gate::Refusal>() {
@@ -1044,6 +1049,7 @@ impl From<anyhow::Error> for ApiError {
                 refusal: None,
                 check: Some(refusal.value()),
                 spread_current: None,
+                conflict: None,
             };
         }
         if let Some(incomplete) = error.downcast_ref::<crate::gate::Incomplete>() {
@@ -1052,6 +1058,16 @@ impl From<anyhow::Error> for ApiError {
                 refusal: None,
                 check: Some(incomplete.value()),
                 spread_current: None,
+                conflict: None,
+            };
+        }
+        if let Some(conflict) = error.downcast_ref::<card_style::SurfaceStyleConflict>() {
+            return Self {
+                message: conflict.to_string(),
+                refusal: None,
+                check: None,
+                spread_current: None,
+                conflict: Some(conflict.value()),
             };
         }
         Self::new(format!("{error:#}"))
@@ -1421,9 +1437,20 @@ impl App {
             (Method::Post, "/api/styles/delete") => Ok(ops::delete_card_style(
                 &self.root, ACCESS, &str_field(body, "style_id")?,
             )?),
-            (Method::Post, "/api/card/style") => {
+            (Method::Post, "/api/card/styles/add") => {
                 let target = str_field(body, if body.get("at").is_some() { "at" } else { "target" })?;
-                Ok(ops::set_card_style(&self.root, ACCESS, &target, card_style::optional_arg(body, "style_id")?)?)
+                Ok(ops::add_card_style(&self.root, ACCESS, &target, &str_field(body, "style_id")?)?)
+            }
+            (Method::Post, "/api/card/styles/remove") => {
+                let target = str_field(body, if body.get("at").is_some() { "at" } else { "target" })?;
+                Ok(ops::remove_card_style(&self.root, ACCESS, &target, &str_field(body, "style_id")?)?)
+            }
+            (Method::Post, "/api/card/surface") => {
+                let target = str_field(body, if body.get("at").is_some() { "at" } else { "target" })?;
+                body.get("style_id").ok_or_else(|| ApiError::new("missing `style_id` (pass null for Plain)"))?;
+                Ok(ops::set_card_surface(
+                    &self.root, ACCESS, &target, card_style::optional_arg(body, "style_id")?,
+                )?)
             }
             (Method::Post, "/api/tree/style") => Ok(ops::set_tree_style(
                 &self.root,
@@ -1587,11 +1614,10 @@ impl App {
             snapshot.collect_styles(&mut styles, coordinate);
         }
         for card in snapshot.cards.iter().filter(|card| snapshot.filing_tree(card) == filing_tree) {
-            if let Some(style) = snapshot
-                .filing(card.row_id)
-                .and_then(|home| snapshot.card_style(&home.card_id))
-            {
-                styles.entry(&style.style_id).or_insert_with(|| style.value());
+            if let Some(home) = snapshot.filing(card.row_id) {
+                for style in snapshot.card_styles(&home.card_id) {
+                    styles.entry(&style.style_id).or_insert_with(|| style.value());
+                }
             }
         }
         let head = json!({
@@ -1686,7 +1712,8 @@ impl App {
                         .is_some_and(|home| ACCESS.can_write(home.workspace)));
                 } else {
                     coordinate["title"] = json!(title);
-                    for field in ["style_id", "tree_style_id", "home_tree_id", "home_tree_key", "home_role", "home_hue"] {
+                    coordinate["style_ids"] = json!([]);
+                    for field in ["tree_style_id", "home_tree_id", "home_tree_key", "home_role", "home_hue"] {
                         coordinate[field] = Value::Null;
                     }
                     coordinate["can_style_card"] = json!(false);
@@ -1734,6 +1761,7 @@ impl App {
             if crate::link_index::revision(&read)? == snapshot.revision() {
                 let styles = card_style::read_archive_styles(&read)?;
                 let mut places = serde_json::Map::new();
+                let mut dictionary = serde_json::Map::new();
                 for at in &targets {
                     let rows = match snapshot.by_address.get(snapshot.canonical(at)) {
                         Some(card) => crate::connection::card_places_lightweight_with_styles(
@@ -1744,10 +1772,17 @@ impl App {
                         )?,
                         None => Vec::new(),
                     };
+                    for row in &rows {
+                        styles.collect_styles(&mut dictionary, row);
+                    }
                     places.insert((*at).to_string(), json!(rows));
                 }
                 read.finish()?;
-                return Ok(json!({"archive_revision": snapshot.revision(), "places": places}));
+                return Ok(json!({
+                    "archive_revision": snapshot.revision(),
+                    "places": places,
+                    "styles": dictionary,
+                }));
             }
             drop(read);
             if attempt < 2 {
@@ -1780,7 +1815,13 @@ impl App {
                     (at.to_string(), summary)
                 })
                 .collect();
-            return Ok(json!({"resolved": resolved, "archive_revision": snapshot.revision()}));
+            let mut styles = serde_json::Map::new();
+            for summary in resolved.values().filter(|summary| !summary.is_null()) {
+                snapshot.collect_styles(&mut styles, summary);
+            }
+            return Ok(json!({
+                "resolved": resolved, "styles": styles, "archive_revision": snapshot.revision(),
+            }));
         }
 
         let target = query.get("at").ok_or_else(|| ApiError::new("missing `at` parameter"))?;
@@ -2016,41 +2057,65 @@ impl App {
     /// `all_sides` asks for every Side successor (the reorder step); the reader gets the count and
     /// the first one only (#242), so a Cited list of 1,589 works does not travel with each read.
     fn card(&self, target: &str, via: Option<&str>, parts: CardParts) -> ApiResult {
+        fn resolve_card_target<'a>(
+            snapshot: &'a GuiSnapshot,
+            target: &str,
+            identity_exists: impl FnOnce() -> Result<bool>,
+        ) -> Result<&'a crate::Card, ApiError> {
+            let missing = || ApiError::new(format!("card `{target}` does not exist"));
+            if crate::coord::is_uuid(target) {
+                if let Some(card) = snapshot
+                    .cards
+                    .iter()
+                    .find(|card| snapshot.snapshot.card_id(card.row_id) == Some(target))
+                {
+                    return Ok(card);
+                }
+                // A retired identity still takes precedence over a matching citation key.
+                if identity_exists()? {
+                    return Err(missing());
+                }
+            }
+            snapshot.by_address.get(snapshot.canonical(target)).ok_or_else(missing)
+        }
+
         let (mut snapshot, current) = self.snapshots.read(false)?;
-        // A Card the previous Snapshot lacks may be the change being read: wait for it (#251).
-        if !current && !snapshot.by_address.contains_key(snapshot.canonical(target)) {
+        // Wait for newly filed Cards and resolve UUIDs against a current Snapshot (#251).
+        if !current
+            && (crate::coord::is_uuid(target)
+                || !snapshot.by_address.contains_key(snapshot.canonical(target)))
+        {
             snapshot = self.snapshots.fresh()?;
         }
-        let mut places = None;
-        if parts.places {
+        let (card, places) = if parts.places {
             // Match the Places to the Card revision, including when a filing moved its address.
-            for attempt in 0..3 {
+            let mut retries = 2;
+            loop {
                 let conn = crate::open_existing_db(&self.root)?;
                 let read = conn.unchecked_transaction()?;
                 if crate::link_index::revision(&read)? == snapshot.revision() {
-                    let at = snapshot.canonical(target);
-                    let card = snapshot.by_address.get(at)
-                        .ok_or_else(|| ApiError::new(format!("card `{at}` does not exist")))?;
+                    let card = resolve_card_target(&snapshot, target, || {
+                        Ok(crate::coord::identity(&read, target)?.is_some())
+                    })?;
                     let card_id = snapshot.card_id(card.row_id)?;
-                    places = Some(crate::connection::card_places_lightweight(&read, ACCESS, card_id)?);
+                    let places = crate::connection::card_places_lightweight(&read, ACCESS, card_id)?;
                     read.finish()?;
-                    break;
+                    break (card, Some(places));
+                }
+                if retries == 0 {
+                    return Err(ApiError::new("the archive kept changing while the Card's places were read; read it again"));
                 }
                 drop(read);
-                if attempt < 2 {
-                    snapshot = self.snapshots.fresh()?;
-                }
+                snapshot = self.snapshots.fresh()?;
+                retries -= 1;
             }
-            if places.is_none() {
-                return Err(ApiError::new("the archive kept changing while the Card's places were read; read it again"));
-            }
-        }
-        // A promoted Card cited by its permanent handle opens at its current address.
-        let target = snapshot.canonical(target);
-        let card = snapshot
-            .by_address
-            .get(target)
-            .ok_or_else(|| ApiError::new(format!("card `{target}` does not exist")))?;
+        } else {
+            let card = resolve_card_target(&snapshot, target, || {
+                let read = crate::open_existing_db(&self.root)?;
+                Ok(crate::coord::identity(&read, target)?.is_some())
+            })?;
+            (card, None)
+        };
         let parsed = &snapshot.parsed[&card.address];
         let card_id = snapshot.card_id(card.row_id)?;
         let context = if crate::is_tree_root(card) {
@@ -2116,6 +2181,8 @@ impl App {
             "outbound": snapshot.outbound(&card.address),
         });
         snapshot.decorate_appearance(&mut value, card.row_id);
+        let mut styles = serde_json::Map::new();
+        snapshot.collect_styles(&mut styles, &value);
         value["can_style_tree"] = json!(snapshot.filing(card.row_id)
             .is_some_and(|home| ACCESS.can_write(home.workspace)));
         if let Some(literature_type) = snapshot.literature_type(card) {
@@ -2127,8 +2194,12 @@ impl App {
             value["text"] = json!(card.text);
         }
         if let Some(places) = places {
+            for place in &places {
+                snapshot.collect_styles(&mut styles, place);
+            }
             value["places"] = json!(places);
         }
+        value["styles"] = Value::Object(styles);
         // The Card's own Lock facts (R201-R204, S03-AC01): the reader learns here whether an active
         // Lock governs this Card and which Locked trees pin it. `writable` is the GUI's own Owner
         // access and no active Lock.
@@ -4166,7 +4237,7 @@ fn tree_prints(snapshot: &Snapshot) -> Vec<Value> {
                 .and_then(|at| snapshot.by_address.get(at))
                 .and_then(|card| snapshot.filing(card.row_id));
             tree["tree_id"] = json!(home.map(|home| &home.tree_id));
-            tree["style_id"] = json!(home.and_then(|home| snapshot.tree_style(&home.tree_id))
+            tree["tree_style_id"] = json!(home.and_then(|home| snapshot.tree_style(&home.tree_id))
                 .map(|style| &style.style_id));
             tree["hue"] = json!(home.map(|home| snapshot.tree_hue(&home.tree_id, home.role)));
             tree["can_style_tree"] = json!(home.is_some_and(|home| ACCESS.can_write(home.workspace)));
@@ -4180,11 +4251,14 @@ fn respond_result(request: Request, result: ApiResult) {
     respond_json(request, status, &value);
 }
 
-/// An API answer with its HTTP status, including the current Spread document after a conflict.
+/// An API answer with its HTTP status, including structured conflict details.
 fn api_response(result: ApiResult) -> (u16, Value) {
     match result {
         Ok(value) => (200, value),
         Err(error) => {
+            if let Some(conflict) = error.conflict {
+                return (409, conflict);
+            }
             let mut value = json!({ "error": error.message });
             if let Some(current) = error.spread_current {
                 value["code"] = json!("spread_conflict");
@@ -4435,11 +4509,13 @@ mod tests {
                const hostId = '00000000-0000-4000-8000-000000000003';
                const homeId = '00000000-0000-4000-8000-0000000000ab';
                const otherId = '00000000-0000-4000-8000-00000000002b';
-               const tree = { tree: '~3', tree_id: hostId, title: 'T', placements: [
+               const tree = { tree: '~3', tree_id: hostId, title: 'T', styles: {
+                 revisit: { style_id: 'revisit', fill: '#f7d6dc' }, teal: { style_id: 'teal', edge: '#0f766e' },
+               }, placements: [
                  { placement_id: 'r', edge: 'root', coord: '~3/0', home_address: '~3', title: 'T' },
                  { placement_id: 'a', edge: 'direct', parent_id: 'r', coord: '~3/1', home_address: '~2#1',
                    home_tree_key: 'Hart1995', home_tree_id: homeId, home_role: 'literature', home_hue: 190,
-                   style: { style_id: 'revisit', fill: '#f7d6dc' }, tree_style: { style_id: 'teal', edge: '#0f766e' },
+                   style_ids: ['revisit'], tree_style_id: 'teal',
                    type: 'model', facet: '结果', emphasis: 'core', level: 'E3', form: 'theory',
                    origin: 'mount', status: 'live', gloss: 'why' },
                  { placement_id: 'b', edge: 'direct', parent_id: 'a', coord: '~3/2', home_address: 'Will1985/1',
@@ -4463,7 +4539,7 @@ mod tests {
                  roles: m.cards.map((c) => c.station.role),
                  own: [by['~3/0'].station.hue, by['~3/2|a'].station.hue, C.OWN_HUE],
                  appearance: { home: station.home, key: station.homeTreeKey, id: station.homeTreeId, hue: station.hue,
-                   foreign: station.foreign, style: station.style, treeStyle: station.treeStyle, facet, emphasis, level, form },
+                   foreign: station.foreign, facet, emphasis, level, form },
                  repeatForeign: by['~3/2|a'].station.foreign,
                  hashed: [hue, by['~3/2'].station.hue, C.treeHue(homeId.toUpperCase(), 'literature'), C.treeHue(homeId, 'literature')],
                  gloss: by['~3/1'].station.gloss, missing: by['~3/3'].station.status,
@@ -4492,8 +4568,6 @@ mod tests {
         assert_eq!(value["hashed"], json!([hue, other_hue, hue, hue]));
         assert_eq!(value["appearance"], json!({
             "home": "~2#1", "key": "Hart1995", "id": home, "hue": 190, "foreign": true,
-            "style": { "style_id": "revisit", "fill": "#f7d6dc" },
-            "treeStyle": { "style_id": "teal", "edge": "#0f766e" },
             "facet": "结果", "emphasis": "core", "level": "E3", "form": "theory",
         }));
         assert_eq!(value["gloss"], "why");
@@ -4507,8 +4581,11 @@ mod tests {
         let body = r##"
             const diamond = '<svg viewBox="0 0 24 24"><path d="M12 2 L22 12 L12 22 L2 12 Z" fill="currentColor"/></svg>';
             const book = '<svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" fill="currentColor"/></svg>';
+            const icon = { name: 'Diamond', svg: diamond };
             const revisit = { name: 'Revisit', fill: '#f7d6dc', edge: '#8b1e2f', svg: diamond };
+            const surface = { name: 'Focus', fill: '#fef3c7' };
             const teal = { name: 'Teal', fill: '#99f6e4', edge: '#0f766e', svg: book };
+            const bindings = ['icon', 'revisit', 'surface'];
             const host = { id: '~7', tree_id: 'host', root: '~7', kind: 'connection', title: 'Example', workspace: 'agent' };
             const home = { home_tree_key: 'Smith2024', home_tree_id: 'smith', home_role: 'literature' };
             const model = { type: 'model', facet: '结果', emphasis: 'core', level: 'E3', form: 'theory' };
@@ -4521,50 +4598,78 @@ mod tests {
             const data = {
               format: 'zt-portable-export', version: 4, tree: host,
               cards: [{ address: '~7', title: 'Example', text: '# Example\n' }, card], coordinates: coords,
-              appearance: { styles: { revisit, teal }, card_styles: { [card.address]: 'revisit' },
+              appearance: { version: 2, styles: { icon, revisit, surface, teal },
+                card_styles: { [card.address]: bindings },
                 tree_styles: { Smith2024: 'teal' }, tree_hues: { Smith2024: 164, '~7': 36 } },
             };
             const ask = (ix, path, method = 'GET', body) => R.respond(ix, method, '/api/' + path, body);
             const offline = (data) => ask(R.open(data), 'connection', 'POST', {
               tool: 'get_connection_tree', args: { tree: '~7' },
             }).body;
-            const style = (s) => s && [s.style_id ?? s.id, s.name, s.fill, s.edge, s.svg];
-            const mounts = (tree) => C.mapTree(tree).cards.filter((c) => c.station.foreign).map((c) => ({
-              coord: c.address, parent: c.parent, edge: c.edge, gloss: c.station.gloss, home: c.station.home,
-              key: c.station.homeTreeKey, role: c.station.role, hue: c.station.hue, style: style(c.station.style),
-              treeStyle: style(c.station.treeStyle), model: [c.type, c.facet, c.emphasis, c.level, c.form],
-            }));
-            const live = { tree: '~7', tree_id: host.tree_id, coordinates: coords.map((p) => ({
+            const style = (styles, id) => {
+              const s = styles[id];
+              return s ? [id, s.name, s.fill ?? null, s.edge ?? null, s.svg ?? null] : null;
+            };
+            const cardStyles = (row, styles) => row.style_ids.map((id) => style(styles, id));
+            const mounts = (tree) => {
+              const rows = new Map(tree.coordinates.map((p) => [p.coord, p]));
+              return C.mapTree(tree).cards.filter((c) => c.station.foreign).map((c) => {
+                const row = rows.get(c.address);
+                return {
+                  coord: c.address, parent: c.parent, edge: c.edge, gloss: c.station.gloss, home: c.station.home,
+                  key: c.station.homeTreeKey, role: c.station.role, hue: c.station.hue,
+                  cardStyles: cardStyles(row, tree.styles), treeStyle: style(tree.styles, row.tree_style_id),
+                  model: [c.type, c.facet, c.emphasis, c.level, c.form],
+                };
+              });
+            };
+            const definitions = Object.fromEntries(Object.entries({ icon, revisit, surface, teal })
+              .map(([id, style]) => [id, { style_id: id, ...style }]));
+            const live = { tree: '~7', tree_id: host.tree_id, styles: definitions, coordinates: coords.map((p) => ({
               ...p, parent_coord_id: p.parent, home_address: p.address, status: 'live',
               ...(p.edge !== 'root' ? { ...model, home_hue: 164,
-                style: { style_id: 'revisit', ...revisit }, tree_style: { style_id: 'teal', ...teal } } : {}),
-            })) };
-            const deduplicated = { ...live, styles: {
-              revisit: { style_id: 'revisit', ...revisit }, teal: { style_id: 'teal', ...teal },
-            }, coordinates: live.coordinates.map(({ style, tree_style, ...p }) => ({
-              ...p, style_id: style?.style_id ?? null, tree_style_id: tree_style?.style_id ?? null,
+                style_ids: bindings, tree_style_id: 'teal' } : { style_ids: [], tree_style_id: null }),
             })) };
             const ix = R.open(data);
             const read = (ix) => ask(ix, 'card?at=Smith2024%2F3');
+            const before = read(ix);
+            const v1Data = { ...data, appearance: {
+              version: 1, styles: { surface, teal },
+              card_styles: { 'Smith2024/3': 'surface' },
+              tree_styles: { Smith2024: 'teal' },
+            } };
             const rejected = [
               '<svg viewBox="0 0 24 24"><script>bad()</script></svg>',
               '<svg viewBox="0 0 0 24"><path d="M0 0"/></svg>',
               '<svg viewBox="0 0 24 24"><path d="M0 0" fill="url(#paint)"/></svg>',
             ].map((svg) => {
               const tampered = R.open({ ...data, appearance: {
-                ...data.appearance, styles: { teal, revisit: { ...revisit, fill: 'url(bad)', edge: '#xyzxyz', svg } },
+                ...data.appearance, styles: {
+                  icon, surface, teal, revisit: { ...revisit, svg },
+                },
               } });
               const answer = read(tampered);
-              return [answer.status, answer.body.html, style(answer.body.style), tampered.warnings.length];
+              return [answer.status, answer.body.html, cardStyles(answer.body, answer.body.styles).filter(Boolean),
+                !Object.hasOwn(answer.body.styles || {}, 'revisit'), tampered.warnings.length > 0];
             });
+            const resolvedBatch = ask(ix, 'resolve?ats=Smith2024%2F3');
+            const emptyOverrideData = {
+              ...data,
+              cards: data.cards.map((c) => (c.address === 'Smith2024/3' ? { ...c, style_id: 'revisit' } : c)),
+              coordinates: coords.map((p) => (p.address === 'Smith2024/3' ? { ...p, style_id: 'revisit' } : p)),
+              appearance: { ...data.appearance, card_styles: { 'Smith2024/3': [] } },
+            };
             const cleared = { ...data, appearance: { ...data.appearance, card_styles: {} } };
             return {
-              projected: mounts(offline(data)), live: mounts(live), deduplicated: mounts(deduplicated), rejected,
-              before: [read(ix).status, read(ix).body.html, style(read(ix).body.style)],
+              projected: mounts(offline(data)), live: mounts(live), v1: mounts(offline(v1Data)), rejected,
+              before: [before.status, before.body.html, cardStyles(before.body, before.body.styles)],
               cleared: mounts(offline(cleared)),
-              readonly: ['styles/create', 'styles/update', 'styles/delete', 'card/style', 'tree/style']
+              batchStyleKeys: Object.keys(resolvedBatch.body.styles || {}).sort(),
+              emptyOverride: mounts(offline(emptyOverrideData)),
+              readonly: ['styles/create', 'styles/update', 'styles/delete', 'card/styles/add',
+                'card/styles/remove', 'card/surface', 'tree/style']
                 .map((route) => ask(ix, route, 'POST', {}).status),
-              permission: [read(ix).body.can_style_card, read(ix).body.can_style_tree],
+              permission: [before.body.can_style_card, before.body.can_style_tree],
             };
         "##;
         let expression = format!(
@@ -4576,12 +4681,15 @@ mod tests {
         let mounts = value["projected"].as_array().unwrap();
         assert_eq!(mounts.len(), 2);
         assert_eq!(value["projected"], value["live"]);
-        assert_eq!(value["deduplicated"], value["live"]);
         for mount in mounts {
             assert_eq!(mount["key"], "Smith2024");
             assert_eq!(mount["hue"], 164);
-            assert_eq!(mount["style"][2], "#f7d6dc");
-            assert_eq!(mount["style"][3], "#8b1e2f");
+            assert_eq!(mount["cardStyles"][0][0], "icon");
+            assert_eq!(mount["cardStyles"][0][2], Value::Null);
+            assert_eq!(mount["cardStyles"][1][2], "#f7d6dc");
+            assert_eq!(mount["cardStyles"][1][3], "#8b1e2f");
+            assert_eq!(mount["cardStyles"][2][2], "#fef3c7");
+            assert_eq!(mount["cardStyles"][2][4], Value::Null);
             assert_eq!(mount["treeStyle"][2], "#99f6e4");
             assert_eq!(mount["treeStyle"][3], "#0f766e");
             assert_eq!(mount["model"], json!(["model", "结果", "core", "E3", "theory"]));
@@ -4589,17 +4697,29 @@ mod tests {
         assert_eq!(mounts[0]["edge"], "direct");
         assert_eq!(mounts[1]["edge"], "side");
         assert_eq!(mounts[1]["gloss"], "Second mount");
+        let legacy_mounts = value["v1"].as_array().unwrap();
+        assert_eq!(legacy_mounts.len(), mounts.len());
+        for (legacy, current) in legacy_mounts.iter().zip(mounts) {
+            assert_eq!(legacy["coord"], current["coord"]);
+            assert_eq!(legacy["cardStyles"], json!([current["cardStyles"][2]]));
+            assert_eq!(legacy["treeStyle"], current["treeStyle"]);
+        }
         assert_eq!(value["before"][0], 200);
         assert_eq!(value["before"][1], "<p>Evidence.</p>");
-        assert_eq!(value["before"][2][1], "Revisit");
+        assert_eq!(value["before"][2], mounts[0]["cardStyles"]);
+        let surviving_styles = json!([mounts[0]["cardStyles"][0], mounts[0]["cardStyles"][2]]);
         for rejected in value["rejected"].as_array().unwrap() {
-            assert_eq!(rejected, &json!([200, "<p>Evidence.</p>", ["revisit", "Revisit", null, null, null], 3]));
+            assert_eq!(rejected, &json!([200, "<p>Evidence.</p>", surviving_styles, true, true]));
         }
         for mount in value["cleared"].as_array().unwrap() {
-            assert!(mount["style"].is_null());
+            assert_eq!(mount["cardStyles"], json!([]));
             assert_eq!(mount["treeStyle"], mounts[0]["treeStyle"]);
         }
-        assert_eq!(value["readonly"], json!([409, 409, 409, 409, 409]));
+        for mount in value["emptyOverride"].as_array().unwrap() {
+            assert_eq!(mount["cardStyles"], json!([]));
+        }
+        assert_eq!(value["batchStyleKeys"], json!(["icon", "revisit", "surface", "teal"]));
+        assert_eq!(value["readonly"], json!([409, 409, 409, 409, 409, 409, 409]));
         assert_eq!(value["permission"], json!([false, false]));
     }
 
@@ -4647,9 +4767,9 @@ return module.exports; }})();"#,
                   tree: {{ id: '~7', tree_id: 'h', root: '~7', kind: 'connection', title: 'X', workspace: 'agent' }},
                   cards: [{{ address: '~7', title: 'X', text: '# X' }}, {{ address: 'B/1', title: 'C', text: '# C', home_tree_key: 'B', home_role: 'literature' }}],
                   coordinates: [{{ coord_id: 'r', coord: '~7/0', edge: 'root', address: '~7' }}, {{ coord_id: 'm', coord: '~7/1', edge: 'direct', parent: 'r', address: 'B/1', home_tree_key: 'B', home_role: 'literature' }}],
-                  appearance: {{ styles: {{ s: {{ name: 'S', fill: '#f7d6dc', svg }} }}, card_styles: {{ 'B/1': 's' }} }}
+                  appearance: {{ version: 2, styles: {{ s: {{ name: 'S', svg }} }}, card_styles: {{ 'B/1': ['s'] }} }}
                 }});
-                const check = (svg) => R.respond(R.open(data(svg)), 'GET', '/api/card?at=B%2F1').body.style.svg;
+                const check = (svg) => R.respond(R.open(data(svg)), 'GET', '/api/card?at=B%2F1').body.styles?.s?.svg ?? null;
                 return {{
                   opacity: check({}),
                   giant: check({}),
@@ -5445,7 +5565,7 @@ return module.exports; }})();"#,
         assert_eq!(APP_JS.matches("placeTop(places, n.lod)").count(), 4, "the Map's cards and stations, slip and full");
         assert!(!APP_JS.contains("? mapStamps(coords)") && !APP_JS.contains("mapStamps([{"), "the lifted card stamps every place");
         // The Table's cards and the previews stand outside the open tree: they ask `/api/places`.
-        assert!(APP_JS.contains("placeRow(h('span', { class: 'addrs' }), address, {}, ({ list }) => placeLabels(list))"), "the Table's cards");
+        assert!(APP_JS.contains("placeRow(h('span', { class: 'addrs' }), address, {}, ({ list }) => placeLabels(list), ({ list }) =>"), "the Table's cards");
         assert!(APP_JS.contains("api('places?ats=' + part.map(enc).join(','))"), "one batched ask");
         assert!(PORTABLE_RULES_JS.contains("case 'places': return ok(placesAnswer(ix, query));"), "a portable export answers it offline");
     }
@@ -6579,31 +6699,25 @@ return module.exports; }})();"#,
     /// inside a coordinate stamp. Stamp ink takes the better-reading of the two colours per paper.
     #[test]
     fn a_tree_style_icon_is_a_seal_in_its_own_box() {
-        let seal = js_function("  function styleSeal(style, className = 'zt-seal') {");
-        assert!(seal.contains("class: className, role: 'img'"), "{seal}");
-        assert!(seal.contains("--seal-ink:${edge ?? fill ?? 'currentColor'}"), "{seal}");
-        assert!(seal.contains("--seal-body:${edge && fill ? fill : 'transparent'}"), "{seal}");
+        let seal = js_function("  function styleSeal(");
+        assert!(seal.contains("role: 'img'"), "{seal}");
+        assert!(seal.contains("edge ?? fill"), "{seal}");
+        assert!(seal.contains("--seal-ink"), "{seal}");
+        assert!(!seal.contains("?? 'currentColor'"), "pure icons inherit CSS ink: {seal}");
+        assert!(seal.contains("--seal-body"), "{seal}");
         assert!(!APP_JS.contains("zt-tree-icon"), "no tree icon is drawn inside a stamp any more");
-        for row in [
-            "return [homeSeal(list), ...labels];",
-            "h('span', { class: 'stamps', id: 'coord-stamps' }, homeSeal(list),",
-            "h('span', { class: 'stamps mini' }, homeSeal(ordered),",
-        ] {
-            assert!(APP_JS.contains(row), "the top row starts with the home seal: {row}");
-        }
-        // A Card style with an icon is a seal too, beside the coordinate row (which redraws itself),
-        // and its colours go to the seal, not to the face.
-        let face = js_function("  function applyCardAppearance(el, {");
-        assert!(face.contains("const seal = !missing && styleSeal(cardStyle, 'zt-seal zt-card-seal');"), "{face}");
-        assert!(face.contains("const cardFill = !missing && !seal && hexColor(cardStyle?.fill);"), "{face}");
-        assert!(face.contains("const edge = !missing && !seal && hexColor(cardStyle?.edge);"), "{face}");
-        assert!(face.contains("} else if (row) row.before(seal);"), "{face}");
-        assert!(face.contains("pair.append(seal, row);"), "the reader keeps seal and stamps on one line");
-        assert!(face.contains("if (treeStyle && styleId(treeStyle) === styleId(cardStyle)) return;"), "one seal per style");
+        // Card icons and tinted seals share a row. The separate surface supplies the face colours.
+        let face = js_function("  function applyCardAppearance(");
+        assert!(face.contains("cardSeals"), "{face}");
+        assert!(face.contains("surfaceStyle"), "{face}");
+        assert!(face.contains("zt-seals"), "{face}");
         let css = css_rule(".zt-seal");
         assert!(css.contains("border: 1.3px solid var(--seal-ink);"), "{css}");
         assert!(css.contains("background: var(--seal-body);"), "{css}");
         assert!(css.contains("color: var(--seal-ink);"), "{css}");
+        let card_seal = css_rule(".zt-card-seal");
+        assert!(card_seal.contains("--seal-ink: var(--ink)"), "{card_seal}");
+        assert!(APP_CSS.contains(".zt-seals"), "Card seals have a shared layout");
         let start = APP_JS.find("  const luminance = (hex) => {").expect("the ink rule");
         let rule = &APP_JS[start..];
         let rule = &rule[..rule.find("  /**\n   * A Tree style's ink").expect("ink doc")];
@@ -6623,6 +6737,508 @@ return module.exports; }})();"#,
                 r##"["light-dark(#1f3f8a, #d4a72c)","#1b7f74","#c9a15a",null]"##
             );
         }
+    }
+
+    #[test]
+    fn multi_style_seals_pure_icons_and_overflow_render_in_dom() {
+        let mut script = String::new();
+        script.push_str(
+            "const state = { styles: new Map(), deletedStyles: new Set(), treeMeta: new Map(), stylesRevision: 0 };\n\
+             const styleId = (s) => s?.style_id ?? s?.id ?? null;\n\
+             const staleAppearance = () => false;\n\
+             const hexColor = (v) => typeof v === 'string' && /^[#][\\da-f]{6}$/i.test(v) ? v.toLowerCase() : null;\n\
+             const treeKey = (v) => typeof v === 'string' ? v : v?.tree ?? '';\n\
+             const CONN = { treeOf: (a) => (a || '').split('/')[0], roleOf: () => 'literature' };\n\
+             const treeHueOf = () => 164;\n\
+             const automaticTreeInk = 'oklch(var(--tree-l) var(--tree-c) var(--tree-h))';\n\
+             const styleTooltips = new WeakMap();\n\
+             class NodeShim {\n\
+               constructor(tag) { this.tag = tag; this.className = ''; this.attributes = {}; this.children = []; this.dataset = {}; this.title = ''; this.parentElement = null;\n\
+                 this.style = { _p: {}, setProperty(k,v){this._p[k]=v;}, removeProperty(k){delete this._p[k];} }; }\n\
+               get childNodes() { return this.children; }\n\
+               get classList() { const self = this; return { add(c){ const parts = new Set(self.className.split(/\\s+/).filter(Boolean)); parts.add(c); self.className = [...parts].join(' '); }, contains(c){ return self.className.split(/\\s+/).includes(c); } }; }\n\
+               setAttribute(k, v) { if (k === 'class') this.className = String(v); else this.attributes[k] = String(v); }\n\
+               getAttribute(k) { return k === 'class' ? this.className : this.attributes[k] ?? null; }\n\
+               removeAttribute(k) { delete this.attributes[k]; }\n\
+               append(...xs) { for (const x of xs.flat()) if (x != null) { if (typeof x === 'string') this.children.push({ text: x }); else { x.parentElement = this; this.children.push(x); } } }\n\
+               prepend(...xs) { const add = xs.flat().filter(Boolean).map((x) => typeof x === 'string' ? { text: x } : (x.parentElement = this, x)); this.children = [...add, ...this.children]; }\n\
+               before(...xs) { if (!this.parentElement) return; const i = this.parentElement.children.indexOf(this); const add = xs.flat().filter(Boolean).map((x) => (x.parentElement = this.parentElement, x)); this.parentElement.children.splice(i, 0, ...add); }\n\
+               remove() { if (!this.parentElement) return; const i = this.parentElement.children.indexOf(this); if (i >= 0) this.parentElement.children.splice(i, 1); this.parentElement = null; }\n\
+               replaceWith(...xs) { if (!this.parentElement) return; const i = this.parentElement.children.indexOf(this); const add = xs.flat().filter(Boolean).map((x) => (x.parentElement = this.parentElement, x)); this.parentElement.children.splice(i, 1, ...add); this.parentElement = null; }\n\
+               matches(sel) { return sel.split(',').some((p) => { const req = p.trim().split('.').filter(Boolean); return req.every((c) => this.classList.contains(c)); }); }\n\
+               _match(sel, direct) {\n\
+                 if (sel.includes(':scope > ')) {\n\
+                   const parts = sel.split(':scope > ').pop().split(',').map((s) => s.trim());\n\
+                   return this.children.filter((c) => c instanceof NodeShim && parts.some((p) => p.includes(':is(') ? true : c.matches(p)));\n\
+                 }\n\
+                 const out = []; const walk = (n) => { for (const c of n.children) if (c instanceof NodeShim) { if (c.matches(sel)) out.push(c); if (!direct) walk(c); } }; walk(this); return out;\n\
+               }\n\
+               querySelector(sel) {\n\
+                 if (sel.startsWith(':scope > :is(')) {\n\
+                   const top = this.children.find((c) => c instanceof NodeShim && ['top','card-meta','pullout-head','sd-head','addrs','stamps'].some((cls) => c.classList.contains(cls)));\n\
+                   if (!top) return null;\n\
+                   if (top.classList.contains('addrs') || top.classList.contains('stamps')) return top;\n\
+                   return top.children.find((c) => c instanceof NodeShim && (c.classList.contains('addrs') || c.classList.contains('stamps'))) ?? null;\n\
+                 }\n\
+                 return this._match(sel, sel.startsWith(':scope >'))[0] ?? null;\n\
+               }\n\
+               querySelectorAll(sel) { return this._match(sel, false); }\n\
+             }\n\
+             const document = { createElement: (t) => new NodeShim(t), createElementNS: (_, t) => new NodeShim(t), createTextNode: (t) => ({ text: t }) };\n\
+             const h = (tag, props = {}, ...kids) => { const el = new NodeShim(tag); for (const [k, v] of Object.entries(props || {})) { if (v == null) continue; if (k === 'class') el.className = v; else if (k === 'text') el.textContent = v; else if (k === 'style') el.setAttribute('style', v); else el.setAttribute(k, v); } el.append(...kids); return el; };\n\
+             const buildSafeSvg = (svg) => svg ? new NodeShim('svg') : null;\n",
+        );
+        for head in [
+            "  function resolveStyle(",
+            "  function cardStyleIds(",
+            "  function resolveCardStyles(",
+            "  function resolveTreeStyle(",
+            "  const luminance = (hex) => {",
+            "  function explicitTreeInk(",
+            "  function cardAppearance(",
+            "  function appearanceSignature(",
+            "  function styleSeal(",
+            "  function sealGroup(",
+            "  function applyCardAppearance(",
+        ] {
+            if head == "  const luminance = (hex) => {" {
+                let start = APP_JS.find(head).expect(head);
+                let end = APP_JS[start..].find("  /**\n   * A Tree style's ink").unwrap();
+                script.push_str(&APP_JS[start..start + end]);
+                script.push('\n');
+            } else if head == "  function explicitTreeInk(" {
+                script.push_str(js_function("  function explicitTreeInk("));
+                script.push_str("\n  const styleSignature = (style) => style ? [styleId(style), style.name, style.fill, style.edge, style.svg] : null;\n");
+            } else {
+                script.push_str(js_function(head));
+                script.push('\n');
+            }
+        }
+        script.push_str(
+            "const mkStyle = (id, name, extra = {}) => ({ style_id: id, name, ...extra });\n\
+             const svg = '<svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"6\"/></svg>';\n\
+             const homeTree = mkStyle('t_egypt', 'EgyptTree', { fill: '#1e3a8a', edge: '#d4af37', svg });\n\
+             const bio = mkStyle('s_bio', 'Biography', { svg });\n\
+             const egyptCard = mkStyle('t_egypt', 'EgyptTree', { fill: '#1e3a8a', edge: '#d4af37', svg });\n\
+             const law = mkStyle('s_law', 'Law', { fill: '#e0f2fe', edge: '#0369a1', svg });\n\
+             const econ = mkStyle('s_econ', 'Economy', { svg });\n\
+             const meth = mkStyle('s_meth', 'Method', { svg });\n\
+             const pri = mkStyle('s_pri', 'Primary', { svg });\n\
+             const rel = mkStyle('s_rel', 'Religion', { svg });\n\
+             const rev = mkStyle('s_rev', 'Revisit', { fill: '#f7d6dc', edge: '#8b1e2f' });\n\
+             for (const s of [homeTree, bio, law, econ, meth, pri, rel, rev]) state.styles.set(s.style_id, s);\n\
+             const card = { address: 'Book/1', home_tree_key: 'Book', home_tree_id: 'tree-1', tree_style_id: 't_egypt', style_ids: ['s_rev', 's_law', 's_econ', 's_bio', 't_egypt'] };\n\
+             const app = cardAppearance(card);\n\
+             const mkEl = (cls, innerCls, rowCls) => { const el = h('div', { class: cls }); el.append(h('div', { class: innerCls }, rowCls ? h('span', { class: rowCls }) : null)); return el; };\n\
+             const slip = mkEl('node slip', 'top', 'addrs'); applyCardAppearance(slip, app);\n\
+             const near = mkEl('node near', 'top', 'addrs'); applyCardAppearance(near, app);\n\
+             const head = mkEl('card-head', 'card-meta', 'stamps'); applyCardAppearance(head, app);\n\
+             const sixCard = { ...card, style_ids: ['s_rev', 's_law', 's_econ', 's_bio', 's_meth', 's_pri', 's_rel', 't_egypt'] };\n\
+             const sixApp = cardAppearance(sixCard);\n\
+             const slip6 = mkEl('node slip', 'top', 'addrs'); applyCardAppearance(slip6, sixApp);\n\
+             const near6 = mkEl('node near', 'top', 'addrs'); applyCardAppearance(near6, sixApp);\n\
+             const tcard = mkEl('tcard', 'top', 'addrs'); applyCardAppearance(tcard, sixApp);\n\
+             const focus = mkEl('node focus', 'top', 'addrs'); applyCardAppearance(focus, sixApp);\n\
+             const mbn = mkEl('mbn-node', 'mbn-head'); applyCardAppearance(mbn, sixApp);\n\
+             const mbnShrunk = mkEl('mbn-node shrunk', 'mbn-head'); applyCardAppearance(mbnShrunk, sixApp);\n\
+             const sixHead = mkEl('card-head', 'card-meta', 'stamps'); applyCardAppearance(sixHead, sixApp);\n\
+             const labels = (el) => el.querySelector('.zt-seals').children.map((c) => [c.className, c.getAttribute('aria-label'), c.getAttribute('style')]);\n\
+             const sigBefore = appearanceSignature(app);\n\
+             state.styles.set('s_bio', { ...bio, name: 'Person Bio' });\n\
+             const sigAfter = appearanceSignature(cardAppearance(card));\n\
+             applyCardAppearance(head, cardAppearance(card));\n\
+             console.log(JSON.stringify({\n\
+               hasHomeSealProp: 'homeSeal' in app,\n\
+               slip: labels(slip),\n\
+               near: labels(near),\n\
+               slip6: labels(slip6),\n\
+               near6: labels(near6),\n\
+               head: labels(head),\n\
+               tcard: labels(tcard),\n\
+               mbn: labels(mbn),\n\
+               mbnShrunk: labels(mbnShrunk),\n\
+               focusCount: labels(focus).length,\n\
+               sixHeadCount: labels(sixHead).length,\n\
+               slipMore: slip.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               nearMore: near.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               slip6More: slip6.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               near6More: near6.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               headMore: head.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               tcardMore: tcard.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               tcardTitle: tcard.querySelector('.zt-seal-more')?.getAttribute('title') ?? null,\n\
+               mbnMore: mbn.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               mbnShrunkMore: mbnShrunk.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               focusMore: focus.querySelector('.zt-seal-more')?.textContent ?? null,\n\
+               fill: head.style._p['--zt-fill'],\n\
+               edge: head.style._p['--zt-edge'],\n\
+               sigChanged: sigBefore !== sigAfter,\n\
+             }));\n",
+        );
+        let Ok(out) = std::process::Command::new("node").arg("-e").arg(&script).output() else {
+            return;
+        };
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let value: Value = serde_json::from_slice(&out.stdout).expect("DOM test JSON");
+        assert_eq!(value["hasHomeSealProp"], false);
+        // Home seal comes first; duplicate Home Card seal (t_egypt) is suppressed; Card seals follow sorted by style_id.
+        // Pure-icon seals omit inline --seal-ink so .zt-card-seal CSS var(--ink) applies; tinted seals emit inline --seal-ink.
+        assert_eq!(
+            value["slip"],
+            json!([
+                ["zt-seal zt-home-seal", "EgyptTree", "--seal-ink:#d4af37;--seal-body:#1e3a8a"],
+                ["zt-seal zt-card-seal", "Biography", null],
+                ["zt-seal-more", "All seals: EgyptTree, Biography, Economy, Law", null],
+            ])
+        );
+        assert_eq!(value["slipMore"], "+2");
+        assert_eq!(value["nearMore"], "+1");
+        let all_seals = "All seals: EgyptTree, Biography, Economy, Law, Method, Primary, Religion";
+        assert_eq!(
+            value["slip6"],
+            json!([
+                ["zt-seal zt-home-seal", "EgyptTree", "--seal-ink:#d4af37;--seal-body:#1e3a8a"],
+                ["zt-seal zt-card-seal", "Biography", null],
+                ["zt-seal-more", all_seals, null],
+            ])
+        );
+        assert_eq!(
+            value["near6"],
+            json!([
+                ["zt-seal zt-home-seal", "EgyptTree", "--seal-ink:#d4af37;--seal-body:#1e3a8a"],
+                ["zt-seal zt-card-seal", "Biography", null],
+                ["zt-seal zt-card-seal", "Economy", null],
+                ["zt-seal-more", all_seals, null],
+            ])
+        );
+        assert_eq!(value["slip6More"], "+5");
+        assert_eq!(value["near6More"], "+4");
+        assert_eq!(value["headMore"], Value::Null);
+        assert_eq!(
+            value["head"],
+            json!([
+                ["zt-seal zt-home-seal", "EgyptTree", "--seal-ink:#d4af37;--seal-body:#1e3a8a"],
+                ["zt-seal zt-card-seal", "Person Bio", null],
+                ["zt-seal zt-card-seal", "Economy", null],
+                ["zt-seal zt-card-seal", "Law", "--seal-ink:#0369a1;--seal-body:#e0f2fe"],
+            ])
+        );
+        assert_eq!(value["tcardMore"], "+4");
+        assert_eq!(value["tcardTitle"], "EgyptTree, Biography, Economy, Law, Method, Primary, Religion");
+        assert_eq!(
+            value["tcard"],
+            json!([
+                ["zt-seal zt-home-seal", "EgyptTree", "--seal-ink:#d4af37;--seal-body:#1e3a8a"],
+                ["zt-seal zt-card-seal", "Biography", null],
+                ["zt-seal zt-card-seal", "Economy", null],
+                ["zt-seal-more", all_seals, null],
+            ])
+        );
+        assert_eq!(value["mbnMore"], "+4");
+        assert_eq!(value["mbnShrunkMore"], "+5");
+        assert_eq!(value["focusMore"], Value::Null);
+        assert_eq!(value["focusCount"], 7);
+        assert_eq!(value["sixHeadCount"], 7);
+        assert!(APP_CSS.contains(":is(.card-head, .pullout-head, .sd-head) .zt-seals { flex-wrap: wrap;"));
+        assert_eq!(value["fill"], "#f7d6dc");
+        assert_eq!(value["edge"], "#8b1e2f");
+        assert_eq!(value["sigChanged"], true);
+    }
+
+    #[test]
+    fn live_refresh_pullout_identity_and_finder_preview_update_in_dom() {
+        use std::io::Write;
+
+        let mut script = String::from(
+            r##"const PORTABLE = false;
+             const state = {
+               revision: 1, stylesRevision: 1, fingerprint: 'fp1', features: {}, overviewRoots: new Map(),
+               styles: new Map(), deletedStyles: new Set(), treeMeta: new Map(), byAddress: new Map(),
+             };
+             const nodes = new Map();
+             const lookupNode = (at) => nodes.get(at) ?? null;
+             const staleAppearance = (rev) => rev != null && (rev < state.stylesRevision || rev < state.revision);
+             const sameRevision = (row, rev) => row?.archive_revision == null || rev == null || row.archive_revision >= rev;
+             const styleId = (s) => s?.style_id ?? s?.id ?? null;
+             const hexColor = (v) => typeof v === 'string' && /^#[\da-f]{6}$/i.test(v) ? v.toLowerCase() : null;
+             const treeKey = (v) => typeof v === 'string' ? v : v?.tree ?? '';
+             const CONN = { treeOf: (a) => (a || '').split('/')[0] };
+             const treeHueOf = () => 164;
+             const automaticTreeInk = 'oklch(var(--tree-l) var(--tree-c) var(--tree-h))';
+             const styleTooltips = new WeakMap();
+             const styleSignature = (s) => s ? [styleId(s), s.name, s.fill, s.edge, s.svg] : null;
+             const rememberCardAppearance = () => {};
+             const missingCardRead = (e) => e.status === 404;
+             const enc = encodeURIComponent;
+             const fail = (e) => { throw e; };
+             const ZtFeatures = { allows: () => true };
+             const ZtStyles = { buildSafeSvg: (svg) => svg ? new NodeShim('svg') : null };
+             const ZT = {};
+             const CSS = { escape: (s) => s };
+             const wsLabel = (w) => w;
+             const bareTitle = (t) => t;
+             const titleNodes = (t) => t;
+             const typeStamp = () => h('span', { class: 'type' });
+             const hubClass = () => '';
+             const wireMarkdown = () => {};
+             const wireLabels = () => {};
+             const facetLabel = (facet) => facet;
+             const study = { canEnter: () => false };
+             const desk = { cards: new Map(), labels: new Map() };
+             const labelsOf = () => [];
+             const window = { innerWidth: 1024 };
+             const requestAnimationFrame = (fn) => fn();
+             const placeRepaints = new Map();
+             const placeStamps = (address, repaint) => {
+               placeRepaints.set(address, repaint);
+               return h('span', { class: 'stamps' });
+             };
+             const openRail = () => {};
+             const reduceMotion = () => true;
+             const spreads = new Set();
+             const nav = { recent: () => [{ address: 'Book/1', kind: 'regular', workspace: 'agent', title: 'One', snippet: 'hit' }], meta: () => null };
+             const debounce = (fn) => (...args) => fn(...args);
+             class NodeShim {
+               constructor(tag) {
+                 this.tag = tag; this.className = ''; this.attributes = {}; this.children = [];
+                 this.dataset = {}; this.title = ''; this.parentElement = null; this.isConnected = true;
+                 this.hidden = false; this.value = ''; this.innerHTML = ''; this.textContent = '';
+                 this.style = { _p: {}, setProperty(k,v){this._p[k]=v;}, removeProperty(k){delete this._p[k];} };
+               }
+               get childNodes() { return this.children; }
+               get firstChild() { return this.children[0] ?? null; }
+               get classList() {
+                 const self = this;
+                 return {
+                   add(...cs) { const parts = new Set(self.className.split(/\s+/).filter(Boolean)); for (const c of cs) parts.add(c); self.className = [...parts].join(' '); },
+                   remove(...cs) { const rm = new Set(cs); self.className = self.className.split(/\s+/).filter((c) => c && !rm.has(c)).join(' '); },
+                   toggle(c, force) { const has = this.contains(c); const on = force === undefined ? !has : Boolean(force); if (on) this.add(c); else this.remove(c); return on; },
+                   contains(c) { return self.className.split(/\s+/).includes(c); },
+                 };
+               }
+               setAttribute(k, v) { if (k === 'class') this.className = String(v); else this.attributes[k] = String(v); }
+               getAttribute(k) { return k === 'class' ? this.className : this.attributes[k] ?? null; }
+               removeAttribute(k) { delete this.attributes[k]; }
+               addEventListener() {}
+               focus() {}
+               select() {}
+               blur() {}
+               scrollIntoView() {}
+               append(...xs) { for (const x of xs.flat()) if (x != null) { if (typeof x === 'string') this.children.push({ text: x }); else { x.parentElement = this; this.children.push(x); } } }
+               prepend(...xs) { const add = xs.flat().filter(Boolean).map((x) => typeof x === 'string' ? { text: x } : (x.parentElement = this, x)); this.children = [...add, ...this.children]; }
+               replaceChildren(...xs) { this.children = []; this.append(...xs); }
+               before(...xs) { if (!this.parentElement) return; const i = this.parentElement.children.indexOf(this); const add = xs.flat().filter(Boolean).map((x) => (x.parentElement = this.parentElement, x)); this.parentElement.children.splice(i, 0, ...add); }
+               remove() { if (!this.parentElement) return; const i = this.parentElement.children.indexOf(this); if (i >= 0) this.parentElement.children.splice(i, 1); this.parentElement = null; }
+               replaceWith(...xs) { if (!this.parentElement) return; const i = this.parentElement.children.indexOf(this); const add = xs.flat().filter(Boolean).map((x) => (x.parentElement = this.parentElement, x)); this.parentElement.children.splice(i, 1, ...add); this.parentElement = null; }
+               matches(sel) {
+                 return sel.split(',').some((p) => {
+                   const selector = p.trim();
+                   if (selector.startsWith('#')) return this.getAttribute('id') === selector.slice(1);
+                   return selector.split('.').filter(Boolean).every((c) => this.classList.contains(c));
+                 });
+               }
+               _match(sel, direct) {
+                 if (sel.includes(':scope > ')) {
+                   const parts = sel.split(':scope > ').pop().split(',').map((s) => s.trim());
+                   return this.children.filter((c) => c instanceof NodeShim && parts.some((p) => p.includes(':is(') ? true : c.matches(p)));
+                 }
+                 const out = []; const walk = (n) => { for (const c of n.children) if (c instanceof NodeShim) { if (c.matches(sel)) out.push(c); if (!direct) walk(c); } }; walk(this); return out;
+               }
+               querySelector(sel) {
+                 if (sel.startsWith(':scope > :is(')) {
+                   const top = this.children.find((c) => c instanceof NodeShim && ['top','card-meta','pullout-head','sd-head','addrs','stamps'].some((cls) => c.classList.contains(cls)));
+                   if (!top) return null;
+                   if (top.classList.contains('addrs') || top.classList.contains('stamps')) return top;
+                   return top.children.find((c) => c instanceof NodeShim && (c.classList.contains('addrs') || c.classList.contains('stamps'))) ?? null;
+                 }
+                 return this._match(sel, sel.startsWith(':scope >'))[0] ?? null;
+               }
+               querySelectorAll(sel) { return this._match(sel, false); }
+             }
+             const bodyEl = new NodeShim('body');
+             const document = { body: bodyEl, activeElement: null, querySelectorAll: (sel) => bodyEl.querySelectorAll(sel), createElement: (t) => new NodeShim(t), createElementNS: (_, t) => new NodeShim(t), createTextNode: (t) => ({ text: t }) };
+             const h = (tag, props = {}, ...kids) => {
+               const el = new NodeShim(tag);
+               for (const [k, v] of Object.entries(props || {})) {
+                 if (v == null) continue;
+                 if (k === 'class') el.className = v;
+                 else if (k === 'text') el.textContent = v;
+                 else if (k === 'dataset') Object.assign(el.dataset, v);
+                 else if (k === 'style') el.setAttribute('style', v);
+                 else el.setAttribute(k, v);
+               }
+               el.append(...kids); return el;
+             };
+             const buildSafeSvg = (svg) => svg ? new NodeShim('svg') : null;
+             const $ = (sel, root = document.body) => root.querySelector(sel);
+             const pullout = { node: null, address: null, card: null, homeStation: null };
+             let nextCard = null;
+             const api = () => nextCard();
+             const cardAt = () => nextCard();
+             const flush = () => new Promise((resolve) => setImmediate(resolve));
+             const sealNames = (el) => (el.querySelector('.zt-seals')?.children ?? []).map((c) => c.getAttribute('aria-label'));
+             const missingError = () => Object.assign(new Error('card does not exist'), { status: 404 });
+             "##,
+        );
+        for head in [
+            "  function resolveStyle(",
+            "  function cardStyleIds(",
+            "  function resolveCardStyles(",
+            "  function resolveTreeStyle(",
+            "  const luminance = (hex) => {",
+            "  function explicitTreeInk(",
+            "  function cardAppearance(",
+            "  function appearanceSignature(",
+            "  function styleSeal(",
+            "  function sealGroup(",
+            "  function applyCardAppearance(",
+            "  function mergeCardSummary(",
+            "  function refreshPullout(",
+            "  async function pullOut(",
+            "  function dropBack(",
+        ] {
+            if head == "  const luminance = (hex) => {" {
+                let start = APP_JS.find(head).expect(head);
+                let end = APP_JS[start..].find("  /**\n   * A Tree style's ink").unwrap();
+                script.push_str(&APP_JS[start..start + end]);
+                script.push('\n');
+            } else {
+                script.push_str(js_function(head));
+                script.push('\n');
+            }
+        }
+        let same_id_start = APP_JS.find("  const sameCardIdentity =").unwrap();
+        let same_id_end = same_id_start + APP_JS[same_id_start..].find('\n').unwrap() + 1;
+        script.push_str(&APP_JS[same_id_start..same_id_end]);
+        let desk_card = &APP_JS[APP_JS.find("    function deskCard(").expect("deskCard")..];
+        let desk_card_end = desk_card.find("\n    }\n").expect("end of deskCard") + "\n    }\n".len();
+        script.push_str(&desk_card[..desk_card_end]);
+        let finder_start = APP_JS.find("  const finder = (() => {").unwrap();
+        let finder_tail = "\n  })();\n";
+        let finder_end = finder_start
+            + APP_JS[finder_start..].find(finder_tail).expect("end of finder")
+            + finder_tail.len();
+        script.push_str(&APP_JS[finder_start..finder_end]);
+        script.push_str(
+            r##"(async () => {
+              const svg = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg>';
+              const bio = { style_id: 's_bio', name: 'Biography', svg };
+              const law = { style_id: 's_law', name: 'Law', fill: '#e0f2fe', edge: '#0369a1', svg };
+              const rev = { style_id: 's_rev', name: 'Revisit', fill: '#f7d6dc', edge: '#8b1e2f' };
+              for (const s of [bio, law, rev]) state.styles.set(s.style_id, s);
+
+              // Pull-out identity check: a replacement Card occupying Book/1 never paints Revisit onto cid-orig.
+              const pullCardEl = h('div', { class: 'pullout-card' }, h('header', { class: 'pullout-head' }, h('span', { class: 'stamps' })));
+              const pullNode = h('aside', { class: 'pullout' }, pullCardEl);
+              const pullOrig = { address: 'Book/1', card_id: 'cid-orig', home_tree_key: 'Book', style_ids: ['s_bio'], archive_revision: 1 };
+              applyCardAppearance(pullCardEl, cardAppearance(pullOrig));
+              Object.assign(pullout, { node: pullNode, address: 'Book/1', card: pullOrig });
+              state.revision = 2; state.stylesRevision = 2;
+              nodes.set('Book/1', { address: 'Book/1', card_id: 'cid-other', style_ids: ['s_rev'], archive_revision: 2 });
+              nextCard = async () => ({ address: 'Book/1', card_id: 'cid-other', style_ids: ['s_rev'], archive_revision: 2 });
+              refreshPullout();
+              await flush();
+              const pullAfterMismatch = [pullCardEl.style._p['--zt-fill'] ?? null, sealNames(pullCardEl)];
+
+              // Legitimate matching card_id updates Pull-out seals live when styles change.
+              nodes.set('Book/1', { address: 'Book/1', card_id: 'cid-orig', style_ids: ['s_bio', 's_law'], archive_revision: 2 });
+              nextCard = async () => ({ address: 'Book/1', card_id: 'cid-orig', style_ids: ['s_bio', 's_law'], archive_revision: 2 });
+              refreshPullout();
+              await flush();
+              const pullAfterMatch = sealNames(pullCardEl);
+
+              // Finder live repaint and missing-Card cleanup.
+              const card = { address: 'Book/1', card_id: 'cid-orig', kind: 'regular', workspace: 'agent', tree: 'Book', title: 'One', body: 'B', html: '<p>B</p>' };
+              bodyEl.append(h('div', { id: 'finder' }));
+              nextCard = async () => ({ ...card, style_ids: ['s_bio'], archive_revision: 2 });
+              finder.open();
+              await flush();
+              const previewEl = bodyEl.querySelector('.finder-preview');
+              const previewAppearance = () => [previewEl.dataset.address, sealNames(previewEl)];
+              const finderInitial = previewAppearance();
+
+              state.revision = 3; state.stylesRevision = 3;
+              const styledCard = { ...card, style_ids: ['s_bio', 's_law'], archive_revision: 3 };
+              nextCard = async () => styledCard;
+              nodes.set('Book/1', styledCard);
+              finder.refreshPreview();
+              await flush();
+              const finderRefreshed = previewAppearance();
+
+              state.styles.set('s_bio', { ...bio, name: 'Scholar Bio' });
+              state.revision = 4; state.stylesRevision = 4;
+              const renamedCard = { ...styledCard, archive_revision: 4 };
+              nextCard = async () => renamedCard;
+              nodes.set('Book/1', renamedCard);
+              finder.refreshPreview();
+              refreshPullout();
+              await flush();
+              const finderRenamed = previewAppearance();
+              const pullRenamed = sealNames(pullCardEl);
+
+              let rejectOldRead;
+              nextCard = () => new Promise((_, reject) => { rejectOldRead = reject; });
+              finder.refreshPreview();
+              state.revision = 5; state.stylesRevision = 5;
+              rejectOldRead(missingError());
+              await flush();
+              const finderAfterStaleMissing = previewAppearance();
+
+              nextCard = () => Promise.reject(missingError());
+              finder.refreshPreview();
+              await flush();
+              const finderAfterMissing = [previewEl.dataset.address ?? null, previewEl.children.length];
+
+              // The delayed Places response can describe a replacement Card at the same address.
+              const current = { ...renamedCard, archive_revision: 5 };
+              const otherHome = { home: true, home_tree_key: 'Book', card_id: 'cid-other', style_ids: ['s_rev'], archive_revision: 5 };
+              const matchingHome = { ...otherHome, card_id: current.card_id, style_ids: ['s_law'] };
+              nextCard = async () => current;
+              await pullOut('Book/1');
+              const pullFace = $('.pullout-card', pullout.node);
+              const repaintPull = placeRepaints.get('Book/1');
+              repaintPull({ list: [otherHome] });
+              const pullAfterWrongHome = [pullout.homeStation?.card_id ?? null, pullFace.style._p['--zt-fill'] ?? null, sealNames(pullFace)];
+              repaintPull({ list: [matchingHome] });
+              const pullAfterMatchingHome = [pullout.homeStation?.card_id ?? null, sealNames(pullFace)];
+
+              desk.cards.set('Book/1', current);
+              const deskFace = $('.sd-face.front', deskCard('Book/1', 'companion', {}));
+              const repaintDesk = placeRepaints.get('Book/1');
+              repaintDesk({ list: [otherHome] });
+              const deskAfterWrongHome = [deskFace.style._p['--zt-fill'] ?? null, sealNames(deskFace)];
+              repaintDesk({ list: [matchingHome] });
+              const deskAfterMatchingHome = sealNames(deskFace);
+
+              console.log(JSON.stringify({ pullAfterMismatch, pullAfterMatch, finderInitial, finderRefreshed,
+                finderRenamed, pullRenamed, finderAfterStaleMissing, finderAfterMissing,
+                pullAfterWrongHome, pullAfterMatchingHome, deskAfterWrongHome, deskAfterMatchingHome }));
+            })();"##,
+        );
+        let Ok(mut node) = Command::new("node")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        node.stdin.take().expect("Node stdin").write_all(script.as_bytes()).expect("write DOM script");
+        let out = node.wait_with_output().expect("read Node output");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let value: Value = serde_json::from_slice(&out.stdout).expect("DOM refresh JSON");
+        assert_eq!(value["pullAfterMismatch"], json!([null, ["Biography"]]));
+        assert_eq!(value["pullAfterMatch"], json!(["Biography", "Law"]));
+        assert_eq!(value["finderInitial"], json!(["Book/1", ["Biography"]]));
+        assert_eq!(value["finderRefreshed"], json!(["Book/1", ["Biography", "Law"]]));
+        assert_eq!(value["finderRenamed"], json!(["Book/1", ["Scholar Bio", "Law"]]));
+        assert_eq!(value["pullRenamed"], json!(["Scholar Bio", "Law"]));
+        assert_eq!(value["finderAfterStaleMissing"], json!(["Book/1", ["Scholar Bio", "Law"]]));
+        assert_eq!(value["finderAfterMissing"], json!([null, 0]));
+        assert_eq!(value["pullAfterWrongHome"], json!([null, null, ["Scholar Bio", "Law"]]));
+        assert_eq!(value["pullAfterMatchingHome"], json!(["cid-orig", ["Law"]]));
+        assert_eq!(value["deskAfterWrongHome"], json!([null, ["Scholar Bio", "Law"]]));
+        assert_eq!(value["deskAfterMatchingHome"], json!(["Law"]));
     }
 
     /// The CSS rule that starts with `selector`, up to its closing brace.
@@ -6669,8 +7285,8 @@ return module.exports; }})();"#,
         // One stamp for every coordinate (zt 0.68.0): it copies what it prints and never navigates.
         // Owner, 2026-12-09: the search preview, the pull-out and the study desk stamp every
         // coordinate of the Card too (`placeStamps`), home first, as the reader's head does.
-        assert_eq!(APP_JS.matches("placeStamps(card.address)").count(), 1, "the search preview");
-        assert_eq!(APP_JS.matches("placeStamps(address),").count(), 2, "the pulled-out card and the study desk");
+        assert_eq!(APP_JS.matches("placeStamps(card.address,").count(), 1, "the search preview");
+        assert_eq!(APP_JS.matches("placeStamps(address,").count(), 3, "placeStamps definition, the pulled-out card and the study desk");
         assert_eq!(APP_JS.matches("addressStamp(c.coord)").count(), 1, "coordinateStamp wraps the single addressStamp call");
         assert_eq!(APP_JS.matches("coordinateStamp(c)").count(), 4, "coordinateStamp definition plus reader head and placeStamps");
         assert_eq!(APP_JS.matches("class: 'open-btn'").count(), 2, "opening is a button of its own beside those stamps");
@@ -7764,7 +8380,7 @@ return module.exports; }})();"#,
         assert!(blocks.contains("class: 'mbk-switch lens-toggle', 'aria-pressed': String(refersOn)"));
         assert!(blocks.contains("Unanchored: nothing in ${nameOf(b.id)} rests on an earlier block."), "an unanchored block carries its mark and fix");
         assert!(blocks.contains("if (bridgeOpen && (bridgeOpen.head !== model.head.address || !bridgeOpen.cards.includes(here))) bridgeOpen = null;"));
-        assert!(APP_JS.contains("return { open, close, hits: foundCards, get isOpen() { return isOpen; } };"));
+        assert!(APP_JS.contains("return { open, close, refreshPreview, hits: foundCards, get isOpen() { return isOpen; } };"));
         assert!(blocks.contains("(holdsHit(b) ? ' found' : '')"), "a search marks the blocks that hold a hit");
         // The two-block view: one row per Link, the two Cards side by side.
         let bridge = app_function("bridgeView");
@@ -8897,6 +9513,9 @@ mod render_tests {
         }
         assert!(writes_on_post("/api/batch", &json!({ "preview": true })));
         assert!(writes_on_post("/api/spreads", &Value::Null));
+        for path in ["/api/card/styles/add", "/api/card/styles/remove", "/api/card/surface"] {
+            assert!(writes_on_post(path, &Value::Null), "{path}");
+        }
     }
 
     #[test]

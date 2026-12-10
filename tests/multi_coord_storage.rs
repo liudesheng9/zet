@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 #[test]
-fn fresh_archive_installs_schema_v3_epoch_3_and_enforces_filing_floor_at_commit() {
+fn fresh_archive_installs_schema_v4_epoch_4_and_enforces_filing_floor_at_commit() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
 
@@ -30,14 +30,14 @@ fn fresh_archive_installs_schema_v3_epoch_3_and_enforces_filing_floor_at_commit(
     );
     assert_eq!(lit["address"], "Smith2024");
 
-    // Verify generation 3 metadata, tables, and writer epoch 3.
+    // Verify generation 4 metadata, tables, and writer epoch 4.
     let db_path = scratch.archive_root.join("zt.sqlite3");
     let conn = writer::open(&db_path).expect("open db");
     conn.pragma_update(None, "foreign_keys", "ON").expect("fk on");
     let version: String = conn
         .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
         .expect("schema version");
-    assert_eq!(version, "3", "fresh archive must install coordinates_schema_version = 3");
+    assert_eq!(version, "4", "fresh archive must install coordinates_schema_version = 4");
 
     // Both Topic and Literature trees exist in unified `trees` and `coordinates`.
     let tree_count: i64 = conn
@@ -65,23 +65,27 @@ fn fresh_archive_installs_schema_v3_epoch_3_and_enforces_filing_floor_at_commit(
     let _ = conn.execute_batch("ROLLBACK;");
     drop(conn);
 
-    // An epoch-2 writer is refused on both legacy and newly added tables.
-    let old = Connection::open(&db_path).expect("open old");
-    old.create_scalar_function(
-        "zt_writer_epoch",
-        0,
-        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-        |_| Ok(2_i64),
-    )
-    .expect("register epoch 2");
-    for sql in [
-        "UPDATE metadata SET value = '2' WHERE key = 'coordinates_schema_version'",
-        "INSERT INTO card_styles (style_id, workspace, name, fill) VALUES ('old', 'agent', 'Old', '#112233')",
-    ] {
-        let error = old.execute(sql, []).expect_err("epoch-3 fence refused an epoch-2 writer");
-        assert!(error.to_string().contains("this archive needs a newer zt writer"), "{error}");
+    // Epoch-2 and epoch-3 writers are refused on both metadata and Card Styles.
+    for epoch in [2_i64, 3] {
+        let old = Connection::open(&db_path).expect("open old writer");
+        old.create_scalar_function(
+            "zt_writer_epoch",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(epoch),
+        )
+        .expect("register old writer epoch");
+        for sql in [
+            "UPDATE metadata SET value = '2' WHERE key = 'coordinates_schema_version'",
+            "INSERT INTO card_styles (style_id, workspace, name, fill) VALUES ('old', 'agent', 'Old', '#112233')",
+        ] {
+            let error = old.execute(sql, []).expect_err("epoch-4 fence must refuse old writers");
+            assert!(
+                error.to_string().contains("this archive needs a newer zt writer"),
+                "writer epoch {epoch}, statement {sql}: {error}"
+            );
+        }
     }
-    drop(old);
 
     // `zt status` reports coordinates: ok.
     let status = scratch.cmd().arg("status").output().expect("zt status");
@@ -89,17 +93,22 @@ fn fresh_archive_installs_schema_v3_epoch_3_and_enforces_filing_floor_at_commit(
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(stdout.contains("coordinates: ok"), "expected coordinates: ok, got:\n{stdout}");
 
-    // Unknown future schema version ('4') is refused without modifying the database.
+    // Unknown future schema version ('5') is refused without modifying the database.
     drop(mcp);
     scratch.cmd().arg("down").assert().success();
     let conn = writer::open(&db_path).expect("open db");
-    conn.execute("UPDATE metadata SET value = '4' WHERE key = 'coordinates_schema_version'", [])
+    conn.execute("UPDATE metadata SET value = '5' WHERE key = 'coordinates_schema_version'", [])
         .expect("set future version");
     drop(conn);
-    let refused = scratch.cmd().arg("up").output().expect("zt up on v4");
-    assert!(!refused.status.success(), "future schema version 4 must be refused on startup");
+    let refused = scratch.cmd().arg("up").output().expect("zt up on v5");
+    assert!(!refused.status.success(), "future schema version 5 must be refused on startup");
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("unsupported coordinate storage generation 4"), "{stderr}");
+    assert!(stderr.contains("unsupported coordinate storage generation 5"), "{stderr}");
+    let conn = writer::open(&db_path).expect("reopen db");
+    let version: String = conn
+        .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
+        .expect("schema version after refusal");
+    assert_eq!(version, "5");
 }
 
 #[test]

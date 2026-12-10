@@ -964,9 +964,8 @@ fn collect_coordinates(
             let home = snapshot.filing(card.row_id).context("exported Card has no Home tree")?;
             coordinate["home_tree_key"] = json!(home.tree_key);
             coordinate["home_role"] = json!(home.role.id());
-            if let Some(style) = snapshot.card_style(&p.card_id) {
-                coordinate["style_id"] = json!(style.style_id);
-            }
+            let ids = snapshot.card_style_ids(&p.card_id);
+            coordinate["style_ids"] = json!(ids);
             home_trees.insert(home.tree_key.as_str(), (home.tree_id.as_str(), home.role));
             if included_set.insert(card.address.clone()) {
                 included.push(card);
@@ -1008,7 +1007,7 @@ fn collect_coordinates(
     let inside = |at: &str| included_set.contains(at);
     let hubs = crate::hub::hub_index(snapshot);
     let mut styles = BTreeMap::new();
-    let mut card_styles = BTreeMap::new();
+    let mut card_styles: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut tree_styles = BTreeMap::new();
     let mut tree_hues = BTreeMap::new();
     for (key, (id, role)) in home_trees {
@@ -1025,10 +1024,14 @@ fn collect_coordinates(
         let home = snapshot.filing(card.row_id).context("exported Card has no Home tree")?;
         value["home_tree_key"] = json!(home.tree_key);
         value["home_role"] = json!(home.role.id());
-        if let Some(style) = snapshot.card_style(&home.card_id) {
-            value["style_id"] = json!(style.style_id);
-            styles.insert(style.style_id.as_str(), style);
-            card_styles.insert(card.address.as_str(), style.style_id.as_str());
+        let card_styles_for_card = snapshot.card_styles(&home.card_id);
+        let ids: Vec<&str> = card_styles_for_card.iter().map(|s| s.style_id.as_str()).collect();
+        value["style_ids"] = json!(ids);
+        if !card_styles_for_card.is_empty() {
+            for style in &card_styles_for_card {
+                styles.insert(style.style_id.as_str(), *style);
+            }
+            card_styles.insert(card.address.as_str(), ids);
         }
         // Search and card reads inherit the host Workspace only for Cards owned there.
         if card.workspace != tree.workspace {
@@ -1091,7 +1094,7 @@ fn collect_coordinates(
         "outside": outside,
         "coordinates": coordinates,
         "appearance": {
-            "version": 1,
+            "version": 2,
             "styles": styles.into_iter().map(|(id, style)| (id, json!({
                 "name": style.name, "fill": style.fill, "edge": style.edge, "svg": style.svg,
             }))).collect::<BTreeMap<_, _>>(),

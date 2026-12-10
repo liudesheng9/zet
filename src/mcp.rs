@@ -152,7 +152,12 @@ renders. delete_card, move_card, insert_card, move_span, delete_span, indent, ou
 Citation key renames return a plan first; \
 repeat the call with the `confirm` text the plan names to apply it. The scholar_archive_* tools read the local Scholar Archive \
 (scholars, Works, abstracts, journals, workspaces, PDF/Markdown documents) through its read-only \
-bridge; file a paper you use as a Literature Card and cite its DOI. To show a paper's figure in a Card, list the Work's figures with scholar_archive_read `list_work_artifacts`, take one with scholar_archive_artifact, and paste the `![caption](artifact:<sha256>)` Markdown it returns. To point a reader at the source document itself (a PDF or Markdown the archive manages), write a Document link `[label](scholar:<file_id>)` (add `#page=12` for a PDF page); scholar_archive_file returns one as `link`. A style changes only how a Card or tree looks, never its type, Links, checks or Locks: list_card_styles reads both Workspace libraries (reuse a style whose meaning fits), create_card_style makes a named agent style with any of `fill`, `edge` (#RRGGBB) and a small monochrome `svg` icon, update_card_style replaces a whole definition, set_card_style binds one agent Card (its face, right bar and title icon), and set_tree_style binds one agent tree (its icon and ink on every coordinate stamp of its Cards, its root Card, and its mounts in other trees); a null `style_id` clears a binding.";
+bridge. File a paper you use as a Literature Card and cite its DOI. To show a paper's figure in a Card, list the Work's figures with scholar_archive_read `list_work_artifacts`, take one with scholar_archive_artifact, and paste the `![caption](artifact:<sha256>)` Markdown it returns. To point a reader at the source document itself (a PDF or Markdown the archive manages), write a Document link `[label](scholar:<file_id>)` (add `#page=12` for a PDF page). scholar_archive_file returns one as `link`. \
+Styles control the appearance of Cards and trees. list_card_styles reads both Workspace libraries. create_card_style makes a named agent style, and update_card_style replaces its definition. \
+A pure icon uses `svg` alone. A tinted seal uses `svg` with `fill`, `edge`, or both (#RRGGBB). A Card can stack pure icons and tinted seals. \
+A style with colors and no `svg` is an exclusive Card surface. Each Card can have at most one surface. \
+Use add_card_style and remove_card_style to add or remove a binding on an agent Card. Use set_card_surface to replace its surface or pass an explicit null `style_id` for Plain. \
+set_tree_style binds one style to an agent tree for its root, coordinate stamps, and mounts. Pass a null `style_id` to clear a Tree style.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut scope = crate::scope::WriteScope::from_args(args)?;
@@ -432,6 +437,7 @@ impl Server {
                             .or_else(|| error.downcast_ref::<crate::term::Placement>().map(crate::term::Placement::value))
                             .or_else(|| error.downcast_ref::<crate::scope::Refusal>().map(crate::scope::Refusal::value))
                             .or_else(|| error.downcast_ref::<crate::scope::TopicExists>().map(crate::scope::TopicExists::value))
+                            .or_else(|| error.downcast_ref::<crate::card_style::SurfaceStyleConflict>().map(crate::card_style::SurfaceStyleConflict::value))
                             .unwrap_or_else(|| json!({ "error": format!("{error:#}") })),
                         true,
                     ),
@@ -532,11 +538,23 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
         "delete_card_style" => ops::delete_card_style_scoped(
             &root, ACCESS, &ops::string_arg(args, "style_id")?, Some(scope),
         ),
-        "set_card_style" => ops::set_card_style_scoped(
+        "add_card_style" => ops::add_card_style_scoped(
             &root, ACCESS,
             crate::scope::card_style_target(args).context("missing string argument `at`")?,
-            crate::card_style::optional_arg(args, "style_id")?, Some(scope),
+            &ops::string_arg(args, "style_id")?, Some(scope),
         ),
+        "remove_card_style" => ops::remove_card_style_scoped(
+            &root, ACCESS,
+            crate::scope::card_style_target(args).context("missing string argument `at`")?,
+            &ops::string_arg(args, "style_id")?, Some(scope),
+        ),
+        "set_card_surface" => {
+            let target = crate::scope::card_style_target(args).context("missing string argument `at`")?;
+            args.get("style_id").context("missing argument `style_id` (pass null for Plain)")?;
+            ops::set_card_surface_scoped(
+                &root, ACCESS, target, crate::card_style::optional_arg(args, "style_id")?, Some(scope),
+            )
+        }
         "set_tree_style" => ops::set_tree_style_scoped(
             &root, ACCESS, &ops::string_arg(args, "tree")?,
             crate::card_style::optional_arg(args, "style_id")?, Some(scope),
@@ -912,13 +930,19 @@ fn tool_definitions() -> Vec<Value> {
     let style_name = json!({"type": "string", "description": "The style's name within its Workspace."});
     let style_color = json!({"type": ["string", "null"], "description": "A color in #RRGGBB form."});
     let style_svg = json!({"type": ["string", "null"], "description": "A small monochrome SVG icon made of geometric primitives."});
-    let mut set_card_style = tool(
-        "set_card_style", "Set Card style",
-        "Set or clear the style of a live agent Card. Supply at or its alias target.",
-        json!({"at": style_target, "target": style_target, "style_id": style_binding}),
-        &[], false, false,
-    );
-    set_card_style["inputSchema"]["anyOf"] = json!([{"required": ["at"]}, {"required": ["target"]}]);
+    let card_style_tool = |name, title, description, binding: &Value| {
+        let mut definition = tool(
+            name, title, description,
+            json!({"at": style_target, "target": style_target, "style_id": binding}),
+            &["style_id"], false, false,
+        );
+        definition["inputSchema"]["anyOf"] = json!([{"required": ["at"]}, {"required": ["target"]}]);
+        definition
+    };
+    let surface_binding = json!({
+        "type": ["string", "null"],
+        "description": "The surface style's stable ID. Pass null for Plain.",
+    });
     let workspace_filter = json!({
         "type": "string",
         "enum": ["human", "agent", "all"],
@@ -1387,7 +1411,21 @@ fn tool_definitions() -> Vec<Value> {
             "Delete an agent style definition and clear all of its bindings.",
             json!({"style_id": style_id}), &["style_id"], false, true,
         ),
-        set_card_style,
+        card_style_tool(
+            "add_card_style", "Add Card style",
+            "Add a pure icon, a tinted seal, or a surface to a live agent Card. Supply at or its alias target. A Card can have one surface.",
+            &style_id,
+        ),
+        card_style_tool(
+            "remove_card_style", "Remove Card style",
+            "Remove one style from a live agent Card. Supply at or its alias target.",
+            &style_id,
+        ),
+        card_style_tool(
+            "set_card_surface", "Set Card surface",
+            "Replace the surface of a live agent Card or pass null for Plain. Supply at or its alias target.",
+            &surface_binding,
+        ),
         tool(
             "set_tree_style", "Set Tree style",
             "Set or clear the style of an agent Tree.",

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::card_style::{self, ArchiveStyles, CardFiling, CardStyle};
+use crate::card_style::{self, ArchiveStyles, CardFiling};
 use crate::coord::{
     self, ConnTree, EdgeKind, FilingChange, Handle, Placement, TreeRecord, TreeRole, TreeShape,
 };
@@ -3807,7 +3807,6 @@ fn tree_page(
     let mut value = tree_summary_with_lock(conn, access, tree, locked)?;
     value["tree_id"] = json!(tree.tree_id);
     let tree_style = styles.tree_style(&tree.tree_id);
-    value["tree_style"] = json!(tree_style.map(CardStyle::value));
     value["tree_style_id"] = json!(tree_style.map(|style| &style.style_id));
     value["hue"] = json!(card_style::tree_hue(&tree.tree_id, tree.role));
     value["can_style_tree"] = json!(scope.is_some_and(|scope| scope.can_style_tree(access, tree.workspace)));
@@ -4282,7 +4281,7 @@ pub(crate) fn card_places_lightweight_with_styles(
     let home = host_of(conn, &filing)?;
     let home_editable = can_edit_host(conn, access, &home)?;
     let home_hue = card_style::tree_hue(home.key(), home.0.role);
-    let style_id = styles.card_style(card_id).map(|style| &style.style_id);
+    let style_ids = styles.card_style_ids(card_id);
     let tree_style_id = styles.tree_style(home.key()).map(|style| &style.style_id);
     let rows = coord::coordinates_of_card(conn, card_id)?;
     let mut repeats = BTreeMap::new();
@@ -4312,7 +4311,7 @@ pub(crate) fn card_places_lightweight_with_styles(
             "repeat_count": repeats[row.tree_id.as_str()], "card_id": card_id,
             "home_tree_id": home.key(), "home_tree_key": home.0.public_key,
             "home_role": home.0.role.id(), "home_hue": home_hue,
-            "style_id": style_id, "tree_style_id": tree_style_id,
+            "style_ids": style_ids, "tree_style_id": tree_style_id,
         }));
     }
     places.sort_by(|a, b| a["coord"].as_str().cmp(&b["coord"].as_str()));

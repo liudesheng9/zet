@@ -500,30 +500,88 @@ pub(crate) fn delete_card_style_scoped(
     })
 }
 
-pub(crate) fn set_card_style(
+pub(crate) fn add_card_style(
+    root: &Path,
+    access: Access,
+    target: &str,
+    style_id: &str,
+) -> Result<Value> {
+    add_card_style_scoped(root, access, target, style_id, None)
+}
+
+pub(crate) fn add_card_style_scoped(
+    root: &Path,
+    access: Access,
+    target: &str,
+    style_id: &str,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    card_style_transaction(
+        root, access, target, "add_card_style", scope,
+        |conn, card_id, workspace| card_style::add_card_style(conn, card_id, workspace, style_id),
+    )
+}
+
+pub(crate) fn remove_card_style(
+    root: &Path,
+    access: Access,
+    target: &str,
+    style_id: &str,
+) -> Result<Value> {
+    remove_card_style_scoped(root, access, target, style_id, None)
+}
+
+pub(crate) fn remove_card_style_scoped(
+    root: &Path,
+    access: Access,
+    target: &str,
+    style_id: &str,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    card_style_transaction(
+        root, access, target, "remove_card_style", scope,
+        |conn, card_id, _| card_style::remove_card_style(conn, card_id, style_id),
+    )
+}
+
+pub(crate) fn set_card_surface(
     root: &Path,
     access: Access,
     target: &str,
     style_id: Option<&str>,
 ) -> Result<Value> {
-    set_card_style_scoped(root, access, target, style_id, None)
+    set_card_surface_scoped(root, access, target, style_id, None)
 }
 
-pub(crate) fn set_card_style_scoped(
+pub(crate) fn set_card_surface_scoped(
     root: &Path,
     access: Access,
     target: &str,
     style_id: Option<&str>,
     scope: Option<&mut WriteScope>,
 ) -> Result<Value> {
-    style_transaction(root, "set_card_style", scope, json!({ "at": target }), |conn| {
+    card_style_transaction(
+        root, access, target, "set_card_surface", scope,
+        |conn, card_id, workspace| card_style::set_card_surface(conn, card_id, workspace, style_id),
+    )
+}
+
+fn card_style_transaction(
+    root: &Path,
+    access: Access,
+    target: &str,
+    tool: &'static str,
+    scope: Option<&mut WriteScope>,
+    apply: impl FnOnce(&Connection, &str, Workspace) -> Result<(Vec<String>, bool)>,
+) -> Result<Value> {
+    style_transaction(root, tool, scope, json!({ "at": target }), |conn| {
         let identity = card_style::resolve_card(conn, target)?
             .with_context(|| format!("`{target}` does not name a live Card"))?;
         let workspace = identity.live_owner_workspace()?;
         access.ensure_writable(workspace)?;
-        let changed = card_style::set_card_style(conn, &identity.card_id, workspace, style_id)?;
+        let (style_ids, changed) = apply(conn, &identity.card_id, workspace)?;
         Ok((json!({ "card_id": identity.card_id, "address": identity.last_address,
-                    "style_id": style_id, "changed": changed }), changed))
+                    "style_ids": style_ids, "changed": changed }), changed))
     })
 }
 
@@ -2226,8 +2284,12 @@ impl Snapshot {
         self.lock.is_locked(row_id)
     }
 
-    pub(crate) fn card_style(&self, card_id: &str) -> Option<&CardStyle> {
-        self.styles.card_style(card_id)
+    pub(crate) fn card_style_ids(&self, card_id: &str) -> &[String] {
+        self.styles.card_style_ids(card_id)
+    }
+
+    pub(crate) fn card_styles(&self, card_id: &str) -> Vec<&CardStyle> {
+        self.styles.card_styles(card_id)
     }
 
     pub(crate) fn tree_style(&self, tree_id: &str) -> Option<&CardStyle> {
@@ -2540,9 +2602,12 @@ impl Snapshot {
         value["home_tree_id"] = json!(filing.map(|home| &home.tree_id));
         value["home_tree_key"] = json!(filing.map(|home| &home.tree_key));
         value["home_role"] = json!(filing.map(|home| home.role.id()));
-        if let Some(style) = filing.and_then(|home| self.card_style(&home.card_id)) {
-            value["style_id"] = json!(style.style_id);
-        }
+        value["style_ids"] = json!(filing
+            .map(|home| self.card_style_ids(&home.card_id))
+            .unwrap_or(&[]));
+        value["tree_style_id"] = json!(filing
+            .and_then(|home| self.tree_style(&home.tree_id))
+            .map(|style| &style.style_id));
         if let Some(literature_type) = self.literature_type(card) {
             value["literature_type"] = json!(literature_type);
         }
@@ -4532,6 +4597,108 @@ The model"
         )
         .unwrap();
         assert_eq!(lying(), ["0/2", "0/3", "Lit2021"]);
+    }
+
+    #[test]
+    fn read_projections_accept_unupgraded_generation_3_archive() {
+        let temp = archive();
+        let root = temp.path();
+        let access = Access::Owner;
+        create_topic(root, access, Workspace::Agent, "# Topic\n\nBody.\n").unwrap();
+        create_successor(root, access, Successor::Direct, "0/0", CardType::Idea, None, "# First\n\nOne.\n")
+            .unwrap();
+        create_successor(root, access, Successor::Direct, "0/1", CardType::Idea, None, "# Second\n\nTwo.\n")
+            .unwrap();
+
+        let seal = create_card_style(
+            root,
+            access,
+            Workspace::Agent,
+            card_style::StyleFields {
+                name: "Seal".to_string(),
+                fill: Some("#fde68a".to_string()),
+                edge: None,
+                svg: Some(r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/></svg>"#.to_string()),
+            },
+        ).unwrap();
+        let surface = create_card_style(
+            root,
+            access,
+            Workspace::Agent,
+            card_style::StyleFields {
+                name: "Surface".to_string(),
+                fill: Some("#f7d6dc".to_string()),
+                edge: Some("#8b1e2f".to_string()),
+                svg: None,
+            },
+        ).unwrap();
+        let tree_style = create_card_style(
+            root,
+            access,
+            Workspace::Agent,
+            card_style::StyleFields {
+                name: "TreeEdge".to_string(),
+                fill: None,
+                edge: Some("#0f766e".to_string()),
+                svg: None,
+            },
+        ).unwrap();
+        let seal_id = seal["style"]["style_id"].as_str().unwrap().to_string();
+        let surface_id = surface["style"]["style_id"].as_str().unwrap().to_string();
+        let tree_style_id = tree_style["style"]["style_id"].as_str().unwrap().to_string();
+        add_card_style(root, access, "0/1", &seal_id).unwrap();
+        add_card_style(root, access, "0/2", &surface_id).unwrap();
+        set_tree_style(root, access, "0", Some(&tree_style_id)).unwrap();
+
+        // Downgrade card_style_assignments and generation to an un-upgraded generation-3 schema.
+        let conn = crate::open_existing_db(root).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS card_style_retire_cleanup;
+             DROP TRIGGER IF EXISTS card_styles_surface_update_conflict;
+             CREATE TEMP TABLE saved_card_styles AS SELECT card_id, workspace, style_id FROM card_style_assignments;
+             DROP TABLE card_style_assignments;
+             CREATE TABLE card_style_assignments (
+                 card_id TEXT NOT NULL PRIMARY KEY,
+                 workspace TEXT NOT NULL,
+                 style_id TEXT NOT NULL,
+                 FOREIGN KEY (card_id, workspace) REFERENCES card_identity(card_id, owner_workspace) ON DELETE CASCADE,
+                 FOREIGN KEY (style_id, workspace) REFERENCES card_styles(style_id, workspace) ON DELETE CASCADE
+             );
+             INSERT INTO card_style_assignments SELECT card_id, workspace, style_id FROM saved_card_styles;
+             DROP TABLE saved_card_styles;
+             UPDATE metadata SET value = '3' WHERE key = 'coordinates_schema_version';",
+        ).unwrap();
+        drop(conn);
+
+        let library = list_card_styles(root, Some(Workspace::Agent)).unwrap();
+        let listed = library["styles"].as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        for (id, cards, trees) in [(&seal_id, 1_u64, 0_u64), (&surface_id, 1, 0), (&tree_style_id, 0, 1)] {
+            let entry = listed.iter().find(|item| item["style_id"] == *id).unwrap();
+            assert_eq!(entry["card_count"], cards, "{entry}");
+            assert_eq!(entry["tree_count"], trees, "{entry}");
+        }
+
+        let scope = crate::scope::WriteScope::default();
+        for (at, id) in [("0/1", &seal_id), ("0/2", &surface_id)] {
+            let card = crate::read::card(root, at, crate::read::TermLinks::Label, &scope).unwrap();
+            assert_eq!(card["style_ids"], json!([id]));
+            assert_eq!(card["tree_style_id"], tree_style_id);
+        }
+        let tree = crate::read::tree(root, "0", false, crate::read::TermLinks::Label).unwrap();
+        assert_eq!(tree["tree_style_id"], tree_style_id);
+        assert_eq!(tree["styles"].as_object().unwrap().len(), 3);
+
+        let snapshot = Snapshot::read(root).unwrap();
+        let summary = snapshot.summary(&snapshot.by_address["0/1"]);
+        assert_eq!(summary["style_ids"], json!([seal_id]));
+        assert_eq!(summary["tree_style_id"], tree_style_id);
+
+        let verify = crate::open_existing_db(root).unwrap();
+        let generation: String = verify
+            .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(generation, "3", "read-only gen-3 reads must not mutate schema generation");
     }
 }
 

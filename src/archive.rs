@@ -53,9 +53,11 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
     tree_lock::register_sql_functions(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     coord::check_generation(&conn)?;
-    if coord::schema_version(&conn)?.as_deref() == Some("2") {
-        // These startup migrations still write under the generation-2 fence.
-        coord::register_writer_epoch(&conn, 2)?;
+    // Startup migrations before coordinate installation still write under the existing fence.
+    match coord::schema_version(&conn)?.as_deref() {
+        Some("2") => coord::register_writer_epoch(&conn, 2)?,
+        Some("3") => coord::register_writer_epoch(&conn, 3)?,
+        _ => {}
     }
     let integrity: String = conn
         .query_row("PRAGMA quick_check", [], |row| row.get(0))

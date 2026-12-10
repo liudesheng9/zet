@@ -327,7 +327,7 @@ impl WriteScope {
                 ));
             }
         }
-        if self.kind == Kind::Literature && tool == "set_card_style" {
+        if self.kind == Kind::Literature && is_card_style_tool(tool) {
             // A mount or permanent Handle may have a prefix different from the live Home.
             self.check_literature(conn, tool, args)?;
         } else if self.kind == Kind::Literature {
@@ -363,8 +363,12 @@ impl WriteScope {
         }
         if let Some(allowed) = &self.allow {
             self.check_allowed(conn, tool, args, allowed, made_here)?;
-        } else if self.beneath.is_some() && matches!(tool,
-            "create_card_style" | "update_card_style" | "delete_card_style" | "set_tree_style" | "set_card_style")
+        } else if self.beneath.is_some()
+            && (is_card_style_tool(tool)
+                || matches!(
+                    tool,
+                    "create_card_style" | "update_card_style" | "delete_card_style" | "set_tree_style"
+                ))
         {
             self.check_allowed(conn, tool, args, &BTreeSet::new(), made_here)?;
         }
@@ -421,7 +425,7 @@ impl WriteScope {
                 return Err(self.refuse(tool, tree, "tree_style",
                     "this connection cannot change a Tree style".to_string()));
             }
-            "set_card_style" => {
+            tool if is_card_style_tool(tool) => {
                 let at = card_style_target(args).context("missing string argument `at`")?;
                 let card = crate::card_style::resolve_card(conn, at)?
                     .with_context(|| format!("`{at}` does not name a live Card"))?;
@@ -536,7 +540,7 @@ impl WriteScope {
                     .to_string(),
             ));
         }
-        if tool == "set_card_style" {
+        if is_card_style_tool(tool) {
             let at = card_style_target(args).unwrap_or_default();
             if let Some(card) = crate::card_style::resolve_card(conn, at)?
                 && (self.style_card_listed(&card.card_id) || made_here.contains(&card.card_id))
@@ -580,6 +584,10 @@ impl WriteScope {
             format!("`{at}` is not one of this connection's Cards; it may change only its listed Cards and the Cards it made"),
         ))
     }
+}
+
+fn is_card_style_tool(tool: &str) -> bool {
+    matches!(tool, "add_card_style" | "remove_card_style" | "set_card_surface")
 }
 
 pub(crate) fn card_style_target(args: &Value) -> Option<&str> {

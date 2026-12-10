@@ -299,6 +299,7 @@
       return [];
     };
     const styles = new Map();
+    const anonymousStyles = new Map();
     function readStyle(entry, id, context) {
       if (!record(entry)) {
         warnings.push(`Ignored malformed style in ${context}.`);
@@ -311,9 +312,14 @@
         if (safe === null) warnings.push(`Ignored invalid ${field} in style "${id ?? context}".`);
         return safe;
       };
+      const fill = decoration('fill', hexColor);
+      const edge = decoration('edge', hexColor);
+      const svg = decoration('svg', safeStyleSvg);
+      // A rejected SVG must not turn a tinted seal into a Card surface.
+      if (entry.svg != null && svg === null) return null;
       return {
         id, name: decoration('name', (value) => typeof value === 'string' && value.trim() ? value : null) ?? id,
-        fill: decoration('fill', hexColor), edge: decoration('edge', hexColor), svg: decoration('svg', safeStyleSvg),
+        fill, edge, svg,
       };
     }
     if (raw != null && !record(raw)) warnings.push('Ignored malformed appearance data.');
@@ -321,30 +327,54 @@
       for (const [id, entry] of entries(dictionary, 'style dictionary')) {
         const style = readStyle(entry, id, `"${id}"`);
         if (style) styles.set(id, style);
+        else styles.delete(id);
       }
     }
-    function resolveStyle(inline, id, context) {
-      if (inline != null) {
-        const inlineId = inline.style_id ?? inline.id ?? id;
-        const style = readStyle(inline, typeof inlineId === 'string' ? inlineId : null, context);
-        if (style) return style;
+    function resolveStyle(entry, context, fallbackId) {
+      if (record(entry)) {
+        const inlineId = entry.style_id ?? entry.id ?? fallbackId;
+        const style = readStyle(entry, typeof inlineId === 'string' ? inlineId : null, context);
+        if (!style) return null;
+        if (style.id == null) {
+          const key = JSON.stringify(style);
+          if (anonymousStyles.has(key)) return anonymousStyles.get(key);
+          let index = anonymousStyles.size + 1;
+          while (styles.has(`portable-inline-${index}`)) index++;
+          style.id = `portable-inline-${index}`;
+          style.name ??= style.id;
+          anonymousStyles.set(key, style);
+        }
+        if (!styles.has(style.id)) styles.set(style.id, style);
+        return styles.get(style.id);
       }
-      if (id == null) return null;
-      if (styles.has(id)) return styles.get(id);
+      if (entry == null) return null;
+      if (typeof entry === 'string' && styles.has(entry)) return styles.get(entry);
       warnings.push(`Ignored unknown style reference in ${context}.`);
       return null;
     }
-    const styleRefs = (value, field) => {
-      const refs = new Map();
-      for (const [key, entry] of entries(value, field)) {
-        const style = record(entry) ? resolveStyle(entry, null, `${field} "${key}"`)
-          : resolveStyle(null, entry, `${field} "${key}"`);
-        if (style) refs.set(key, style);
+    function resolveStyles(values, context, idsOnly = false) {
+      const resolved = new Map();
+      for (const value of values) {
+        if (idsOnly && typeof value !== 'string') {
+          warnings.push(`Ignored invalid style ID in ${context}.`);
+          continue;
+        }
+        const style = resolveStyle(value, context);
+        if (style) resolved.set(style.id, style);
       }
-      return refs;
-    };
-    const cardStyles = styleRefs(raw?.card_styles, 'Card styles');
-    const treeStyles = styleRefs(raw?.tree_styles, 'Tree styles');
+      return [...resolved.keys()].sort().map((id) => resolved.get(id));
+    }
+    const cardStyles = new Map();
+    // Version 1 used a single reference or inline style. Version 2 uses reference arrays.
+    for (const [key, entry] of entries(raw?.card_styles, 'Card styles')) {
+      const idsOnly = Array.isArray(entry);
+      cardStyles.set(key, resolveStyles(idsOnly ? entry : [entry], `Card styles "${key}"`, idsOnly));
+    }
+    const treeStyles = new Map();
+    for (const [key, entry] of entries(raw?.tree_styles, 'Tree styles')) {
+      const style = resolveStyle(entry, `Tree styles "${key}"`);
+      if (style) treeStyles.set(key, style);
+    }
     const treeHues = new Map();
     for (const [key, hue] of entries(raw?.tree_hues, 'Tree hues')) {
       if (Number.isFinite(hue) && hue >= 0 && hue <= 360) treeHues.set(key, hue);
@@ -354,9 +384,21 @@
     for (const row of [data.tree, data.connection_tree, ...data.cards, ...(packageStations(data) || [])]) {
       if (!record(row) || rows.has(row)) continue;
       const context = row.coord ?? row.address ?? data.tree.id;
+      const cardContext = `Card "${context}"`;
+      const isTree = row === data.tree || row === data.connection_tree;
+      const explicitIds = Array.isArray(row.style_ids);
+      let resolvedStyles;
+      if (explicitIds) resolvedStyles = resolveStyles(row.style_ids, cardContext, true);
+      else if (!isTree && Array.isArray(row.styles)) resolvedStyles = resolveStyles(row.styles, cardContext);
+      else if (!isTree && (row.style != null || row.style_id != null)) {
+        const style = resolveStyle(row.style ?? row.style_id, cardContext, row.style_id);
+        if (style) resolvedStyles = [style];
+        else if (record(row.style) && row.style.svg != null) resolvedStyles = [];
+      }
       rows.set(row, {
-        style: resolveStyle(row.style, row.style_id, `Card "${context}"`),
-        treeStyle: resolveStyle(row.tree_style, row.tree_style_id, `Tree for "${context}"`),
+        resolvedStyles, explicitIds,
+        treeStyle: resolveStyle(row.tree_style ?? row.tree_style_id ?? (isTree ? row.style_id : null),
+          `Tree for "${context}"`, row.tree_style_id),
       });
     }
     const hostStyle = rows.get(data.connection_tree)?.treeStyle ?? rows.get(data.tree)?.treeStyle;
@@ -364,7 +406,7 @@
       treeStyles.set(data.tree.id, hostStyle);
       if (data.tree.tree_id) treeStyles.set(data.tree.tree_id, hostStyle);
     }
-    return { styles, rows, cardStyles, treeStyles, treeHues };
+    return { styles, rows, cardStyles, treeStyles, treeHues, v2: Number(raw?.version ?? 1) >= 2 };
   }
 
   const treeKey = (address) => /^(~\d+)/.exec(address || '')?.[1] ?? (address || '').split('/')[0];
@@ -380,7 +422,6 @@
       home_role: homeRole,
       home_hue: hue ?? appearance.treeHues.get(id) ?? appearance.treeHues.get(key) ?? null,
       tree_style_id: treeStyle?.id ?? null,
-      tree_style: treeStyle,
       can_style_tree: false,
     };
   }
@@ -393,12 +434,16 @@
     const homeRole = station?.home_role || card?.home_role || role(key || address);
     const row = appearance.rows.get(station);
     const authored = appearance.rows.get(card);
-    const style = row?.style ?? authored?.style ?? appearance.cardStyles.get(card?.card_id)
-      ?? appearance.cardStyles.get(station?.card_id) ?? appearance.cardStyles.get(address) ?? null;
+    const dictEntry = appearance.cardStyles.get(card?.card_id)
+      ?? appearance.cardStyles.get(station?.card_id)
+      ?? appearance.cardStyles.get(address);
+    const styles = (row?.explicitIds ? row.resolvedStyles : undefined)
+      ?? (authored?.explicitIds ? authored.resolvedStyles : undefined)
+      ?? (appearance.v2 ? dictEntry : undefined)
+      ?? row?.resolvedStyles ?? authored?.resolvedStyles ?? dictEntry ?? [];
     return {
       ...treeAppearance(appearance, home, id, homeRole, row?.treeStyle ?? authored?.treeStyle, station?.home_hue ?? card?.home_hue),
-      style_id: style?.id ?? null,
-      style,
+      style_ids: styles.map((style) => style.id),
       can_style_card: false,
     };
   }
@@ -436,7 +481,7 @@
     }
     const inboundCount = (address) => new Set([...(refers.get(address) || []), ...(uses.get(address) || [])]).size;
     const summaries = data.cards.map((card) => {
-      const { text, html, bibtex, hubs, broken, models, model, outbound, ...summary } = card;
+      const { text, html, bibtex, hubs, broken, models, model, outbound, style, style_id, styles, ...summary } = card;
       // A Card can keep its own Workspace when it appears in another tree.
       return {
         ...summary, ...cardAppearance(appearance, data.tree, card, homeStations.get(card.address)),
@@ -510,7 +555,10 @@
     const sides = ix.sides.get(address) || [];
     const answer = {
       ...cardAppearance(ix.appearance, ix.data.tree, card, ix.homeStations.get(address)),
+      styles: Object.fromEntries(ix.appearance.styles),
+      archive_revision: ix.data.exported?.archive_revision ?? 0,
       address,
+      card_id: card.card_id,
       tree: ix.data.tree.id,
       workspace: workspaceOf(ix, card),
       kind: card.kind,
@@ -561,6 +609,7 @@
       ? coordTree.coordinates.filter((place) => place.status === 'live'
         && (place.home_address === address || (card.card_id != null && place.card_id === card.card_id)))
       : [{ coord_id: address, coord: address, tree: ix.data.tree.id, tree_role: ix.data.tree.kind,
+          ...(ix.data.version >= 4 || ix.data.appearance != null ? cardAppearance(ix.appearance, ix.data.tree, card) : {}),
           is_filing: true, can_edit_coordinate: false, status: 'live' }];
   }
 
@@ -571,7 +620,7 @@
       const card = ix.byAddress.get(at);
       places[at] = card ? placesOf(ix, card, at) : [];
     }
-    return { archive_revision: ix.data.exported?.archive_revision ?? 0, places };
+    return { archive_revision: ix.data.exported?.archive_revision ?? 0, styles: Object.fromEntries(ix.appearance.styles), places };
   }
 
   function treeRow(ix) {
@@ -659,7 +708,16 @@
     if (ats != null) {
       const targets = ats.split(',').filter(Boolean);
       if (targets.length > 400) return { status: 400, body: { error: '`ats` accepts up to 400 targets' } };
-      return { status: 200, body: { resolved: Object.fromEntries(targets.map((at) => [at, ix.summaryByAddress.get(at) ?? null])) } };
+      const resolved = Object.fromEntries(targets.map((at) => [at, ix.summaryByAddress.get(at) ?? null]));
+      const styles = new Map();
+      for (const card of Object.values(resolved)) {
+        if (!card) continue;
+        for (const id of [...card.style_ids, card.tree_style_id]) {
+          const style = ix.appearance.styles.get(id);
+          if (style) styles.set(id, style);
+        }
+      }
+      return { status: 200, body: { resolved, styles: Object.fromEntries(styles) } };
     }
     const at = query.get('at');
     if (!at) return { status: 400, body: { error: 'missing `at` parameter' } };
@@ -798,7 +856,7 @@
       const workspace = s.home_workspace === undefined ? (home?.workspace ?? meta.workspace) : s.home_workspace;
       return {
         ...(missing
-          ? { home_role: role(s.address), can_style_card: false, can_style_tree: false }
+          ? { style_ids: [], tree_style_id: null, home_role: role(s.address), can_style_card: false, can_style_tree: false }
           : cardAppearance(ix.appearance, meta, home, s)),
         station: id, coord_id: id, placement_id: id, coord: s.coord,
         card_id: s.card_id ?? (missing ? `missing:${id}` : home?.card_id ?? s.address),
@@ -876,10 +934,12 @@
         p.card_id === resolvedCardId || (!bookmark && p.status === 'live' && p.home_address === at));
       const [first] = coordinates;
       const home = first ? (first.status === 'live' ? first.home_address : null) : (ix.byAddress.has(at) ? at : null);
-      if (tool === 'list_placements' && !first) return ok({ placements: [], home });
+      const styles = Object.fromEntries(ix.appearance.styles);
+      if (tool === 'list_placements' && !first) return ok({ placements: [], home, styles });
       return ok({
         card_id: first?.card_id, home, placements: coordinates, coordinates, places: coordinates.length,
         filing_coord_id: coordinates.find((p) => p.is_filing)?.coord_id ?? null,
+        styles,
         archive_revision: tree?.archive_revision ?? ix.data.exported?.archive_revision ?? 0,
       });
     }
@@ -888,8 +948,8 @@
     }
     switch (tool) {
       case 'list_connection_trees': {
-        const { coordinates, placements, connections, ...summary } = tree;
-        return ok({ trees: [{ ...summary, connections: connections.length }] });
+        const { coordinates, placements, connections, styles, ...summary } = tree;
+        return ok({ trees: [{ ...summary, connections: connections.length }], styles, archive_revision: tree.archive_revision });
       }
       case 'get_connection_tree':
       case 'get_tree_coordinates':
@@ -1011,6 +1071,7 @@
             ...treeAppearance(ix.appearance, tree.id, tree.tree_id, tree.kind),
             tree: tree.id, tree_id: tree.tree_id, root: tree.root, workspace: tree.workspace, kind: tree.kind, title: tree.title, cards: ix.summaries,
             styles: Object.fromEntries(ix.appearance.styles),
+            archive_revision: ix.data.exported?.archive_revision ?? 0,
           };
           if (ix.data.version === 4) {
             const view = connectionTree(ix);
@@ -1031,7 +1092,8 @@
         default:
       }
     }
-    if (method === 'POST' && (route === 'styles' || route.startsWith('styles/') || route === 'card/style' || route === 'tree/style')) {
+    if (method === 'POST' && (route === 'styles' || route.startsWith('styles/') || ['card/style', 'card/styles/add',
+      'card/styles/remove', 'card/surface', 'tree/style'].includes(route))) {
       return { status: 409, body: { error: 'Card and tree styles are read-only in portable exports.', portable: true } };
     }
     if (method === 'POST' && route === 'connection') return connectionAnswer(ix, body);

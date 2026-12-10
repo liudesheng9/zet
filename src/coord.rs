@@ -2,7 +2,7 @@
 //! Each live Card's filing pointer is enforced by a deferred foreign key. Secondary Coordinates
 //! can recur in the same Tree and keep their own paths, children, glosses, and connections.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -11,11 +11,11 @@ use std::path::Path;
 use crate::Workspace;
 
 /// The coordinate storage generation this binary installs and understands.
-pub(crate) const SCHEMA_VERSION: &str = "3";
+pub(crate) const SCHEMA_VERSION: &str = "4";
 const SCHEMA_KEY: &str = "coordinates_schema_version";
 /// The writer capability an upgraded archive requires of every writing connection. A connection
 /// of an older `zt` lacks the SQL function, so every guarded write it attempts fails.
-pub(crate) const WRITER_EPOCH: i64 = 3;
+pub(crate) const WRITER_EPOCH: i64 = 4;
 pub(crate) const DUMP_VERSION: u64 = 3;
 
 /// The longest positional gloss, placement note and connection label, in Unicode scalar values.
@@ -447,7 +447,7 @@ const COORD_TRIGGERS: &str = "
     name GLOB 'writer_epoch_*' OR name GLOB 'identity_*'
     OR name GLOB 'coord_lock_*' OR name GLOB 'coord_pin_*'
     OR name GLOB 'lock_source_reviews_*'
-    OR name GLOB 'card_style_*'
+    OR name GLOB 'card_style_*' OR name = 'card_styles_surface_update_conflict'
     OR name IN ('cards_row_id_immutable', 'card_identity_id_immutable',
                 'card_identity_never_deleted', 'card_handles_permanent_update',
                 'card_handles_permanent_delete')";
@@ -497,10 +497,10 @@ pub(crate) fn schema_version(conn: &Connection) -> Result<Option<String>> {
 
 pub(crate) fn check_generation(conn: &Connection) -> Result<()> {
     match schema_version(conn)?.as_deref() {
-        None | Some("2" | SCHEMA_VERSION) => Ok(()),
+        None | Some("2" | "3" | SCHEMA_VERSION) => Ok(()),
         Some(other) => {
             bail!(
-                "unsupported coordinate storage generation {other}; this binary supports generations 2 and 3 only; database was not modified"
+                "unsupported coordinate storage generation {other}; this binary supports generations 2, 3, and 4 only; database was not modified"
             )
         }
     }
@@ -645,17 +645,58 @@ pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
     check_generation(conn)?;
     match schema_version(conn)?.as_deref() {
         Some(SCHEMA_VERSION) => immediate(conn, || {
-            crate::card_style::verify_tables_exist(conn)?;
+            crate::card_style::verify_tables_and_keys(conn)?;
             install_current_schema(conn)
         }),
         Some("2") => {
-            backup_archive(conn, root, "pre-styles-v3")?;
+            backup_archive(conn, root, "pre-styles-v4")?;
             immediate(conn, || {
                 conn.execute_batch(&drop_triggers_sql(conn, WRITER_TRIGGERS)?)?;
                 install_current_schema(conn)?;
                 register_writer_epoch(conn, WRITER_EPOCH)?;
                 record_generation(conn)?;
                 verify_coordinate_fks(conn, "style migration")
+            })
+        }
+        Some("3") => {
+            crate::card_style::verify_tables_exist(conn)?;
+            backup_archive(conn, root, "pre-multi-styles-v4")?;
+            immediate(conn, || {
+                conn.execute_batch(&drop_triggers_sql(conn, WRITER_TRIGGERS)?)?;
+                // This trigger belongs to card_identity and must be recreated against the new table.
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS card_style_retire_cleanup;
+                     CREATE TEMP TABLE _mig_card_styles AS
+                         SELECT card_id, workspace, style_id FROM card_style_assignments;
+                     DROP TABLE card_style_assignments;",
+                )?;
+                let expected: usize = conn.query_row(
+                    "SELECT COUNT(*) FROM _mig_card_styles",
+                    [],
+                    |row| row.get(0),
+                )?;
+                crate::card_style::ensure_schema(conn)?;
+                let copied = conn.execute(
+                    "INSERT INTO card_style_assignments (card_id, workspace, style_id)
+                     SELECT card_id, workspace, style_id FROM _mig_card_styles",
+                    [],
+                )?;
+                conn.execute_batch("DROP TABLE _mig_card_styles;")?;
+                let live: usize = conn.query_row(
+                    "SELECT COUNT(*) FROM card_style_assignments a
+                     JOIN card_identity i ON i.card_id = a.card_id
+                        AND i.owner_workspace = a.workspace AND i.status = 'live'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    copied == expected && live == copied,
+                    "multi-style migration expected {expected} Card bindings, copied {copied}, and found {live} live bindings"
+                );
+                install_current_schema(conn)?;
+                register_writer_epoch(conn, WRITER_EPOCH)?;
+                record_generation(conn)?;
+                verify_coordinate_fks(conn, "multi-style migration")
             })
         }
         None => {
