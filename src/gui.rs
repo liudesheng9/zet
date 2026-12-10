@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use crate::card_style::{self, StyleFields};
 use crate::connection::optional_plan_hash;
 use crate::link::{BrokenReason, ClassifiedLink, LinkBody, LinkForm, LinkStatus};
 use crate::model::{Emphasis, Facet};
@@ -201,7 +202,8 @@ fn writes_on_post(path: &str, body: &Value) -> bool {
         "/api/create" | "/api/literature" | "/api/literature/type" | "/api/edit"
         | "/api/metadata" | "/api/delete" | "/api/move" | "/api/batch" | "/api/export"
         | "/api/insert" | "/api/reply" | "/api/lock" | "/api/unlock" | "/api/lock/note"
-        | "/api/scholar/artifact" | "/api/spreads" => true,
+        | "/api/scholar/artifact" | "/api/spreads" | "/api/styles/create"
+        | "/api/styles/update" | "/api/styles/delete" | "/api/card/style" | "/api/tree/style" => true,
         _ => false,
     }
 }
@@ -784,30 +786,15 @@ struct Cached {
 
 struct GuiSnapshot {
     snapshot: Snapshot,
-    card_ids: BTreeMap<i64, String>,
 }
 
 impl GuiSnapshot {
     fn read(root: &Path) -> Result<Self> {
-        let conn = crate::open_existing_db(root)?;
-        let read = conn.unchecked_transaction()?;
-        let snapshot = Snapshot::load(&read)?;
-        // SQLite can reuse a deleted Card row. Read identities with the Card text and revision.
-        let card_ids = if crate::coord::installed(&read) {
-            read.prepare("SELECT card_row, card_id FROM card_identity WHERE status = 'live'")?
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            BTreeMap::new()
-        };
-        read.commit()?;
-        Ok(Self { snapshot, card_ids })
+        Ok(Self { snapshot: Snapshot::read(root)? })
     }
 
     fn card_id(&self, row: i64) -> Result<&str> {
-        self.card_ids
-            .get(&row)
-            .map(String::as_str)
+        self.snapshot.card_id(row)
             .with_context(|| format!("Card row {row} has no live identity"))
     }
 }
@@ -1375,6 +1362,15 @@ impl App {
             (Method::Get, "/api/ping") => Ok(json!({ "ok": true })),
             (Method::Get, "/api/overview") => self.overview(),
             (Method::Get, "/api/tree") => self.tree(&param("id")?),
+            (Method::Get, "/api/styles") => {
+                let workspace = match query.get("workspace").map(String::as_str) {
+                    None | Some("all") => None,
+                    Some("human") => Some(Workspace::Human),
+                    Some("agent") => Some(Workspace::Agent),
+                    Some(_) => return Err(ApiError::new("workspace must be human, agent, or all")),
+                };
+                Ok(ops::list_card_styles(&self.root, workspace)?)
+            }
             (Method::Get, "/api/card") => self.card(
                 &param("at")?,
                 query.get("via").map(String::as_str),
@@ -1410,6 +1406,31 @@ impl App {
             (Method::Post, "/api/literature/check") => self.literature_check(body),
             (Method::Post, "/api/literature") => self.create_literature(body),
             (Method::Post, "/api/literature/type") => self.set_literature_type(body),
+            (Method::Post, "/api/styles/create") => Ok(ops::create_card_style(
+                &self.root,
+                ACCESS,
+                Workspace::parse(&str_field(body, "workspace")?)?,
+                StyleFields::from_args(body)?,
+            )?),
+            (Method::Post, "/api/styles/update") => Ok(ops::update_card_style(
+                &self.root,
+                ACCESS,
+                &str_field(body, "style_id")?,
+                StyleFields::from_args(body)?,
+            )?),
+            (Method::Post, "/api/styles/delete") => Ok(ops::delete_card_style(
+                &self.root, ACCESS, &str_field(body, "style_id")?,
+            )?),
+            (Method::Post, "/api/card/style") => {
+                let target = str_field(body, if body.get("at").is_some() { "at" } else { "target" })?;
+                Ok(ops::set_card_style(&self.root, ACCESS, &target, card_style::optional_arg(body, "style_id")?)?)
+            }
+            (Method::Post, "/api/tree/style") => Ok(ops::set_tree_style(
+                &self.root,
+                ACCESS,
+                &str_field(body, "tree")?,
+                card_style::optional_arg(body, "style_id")?,
+            )?),
             (Method::Post, "/api/edit") => self.edit(body),
             (Method::Post, "/api/metadata") => self.edit_metadata(body),
             (Method::Post, "/api/delete") => self.delete(body),
@@ -1459,7 +1480,7 @@ impl App {
         let ordinal = ordinal.parse().ok()?;
         let snapshot = self.snapshots.fresh().ok()?;
         let card = snapshot.cards.iter().find(|card| {
-            snapshot.card_ids.get(&card.row_id).is_some_and(|stored| stored == card_id)
+            snapshot.snapshot.card_id(card.row_id) == Some(card_id)
         })?;
         let source = chart_source_at(&snapshot.parsed.get(&card.address)?.body, ordinal)?;
         let page = chart_page(&source, &snapshot, None);
@@ -1505,6 +1526,7 @@ impl App {
                 "broken": broken,
                 "workspaces": workspaces,
                 "trees": tree_prints(snapshot),
+                "styles": snapshot.styles_dictionary(),
                 "locks": locks.fingerprint,
                 "active_locks": locks.active_locks,
                 "lock_integrity": locks.integrity,
@@ -1550,16 +1572,39 @@ impl App {
         let Some(root_card) = snapshot.by_address.get(&root) else {
             return Err(ApiError::new(format!("tree `{tree}` does not exist")));
         };
+        let filing_tree = snapshot.filing_tree(root_card);
         let cards = snapshot
-            .tree_cards_raw(snapshot.filing_tree(root_card))
+            .tree_cards_raw(filing_tree)
             .unwrap_or_else(|| "[]".to_string());
         let role = role.unwrap_or(if root_card.is_lit { "literature" } else { "topic" });
+        let home = snapshot.filing(root_card.row_id);
+        let tree_style = home.and_then(|home| snapshot.tree_style(&home.tree_id));
+        let mut styles = serde_json::Map::new();
+        if let Some(style) = tree_style {
+            styles.insert(style.style_id.clone(), style.value());
+        }
+        for coordinate in coordinates.as_array().into_iter().flatten() {
+            snapshot.collect_styles(&mut styles, coordinate);
+        }
+        for card in snapshot.cards.iter().filter(|card| snapshot.filing_tree(card) == filing_tree) {
+            if let Some(style) = snapshot
+                .filing(card.row_id)
+                .and_then(|home| snapshot.card_style(&home.card_id))
+            {
+                styles.entry(&style.style_id).or_insert_with(|| style.value());
+            }
+        }
         let head = json!({
             "tree": tree,
             "root": root,
             "workspace": root_card.workspace.id(),
             "kind": role,
             "role": role,
+            "tree_id": home.map(|home| &home.tree_id),
+            "tree_style_id": tree_style.map(|style| &style.style_id),
+            "hue": home.map(|home| snapshot.tree_hue(&home.tree_id, home.role)),
+            "can_style_tree": home.is_some_and(|home| ACCESS.can_write(home.workspace)),
+            "styles": styles,
             "title": snapshot.title(&root),
             "archive_revision": snapshot.revision(),
         })
@@ -1617,9 +1662,11 @@ impl App {
             .map(|id| {
                 let row = &shape.by_id[id];
                 let (filing, address, title, status, places) = &identities[&row.card_id];
-                if status == "live"
+                let card = snapshot.by_address.get(address).filter(|card| {
+                    status == "live" && snapshot.card_id(card.row_id) == Some(row.card_id.as_str())
+                });
+                if let Some(card) = card
                     && !cards.contains_key(address)
-                    && let Some(card) = snapshot.by_address.get(address)
                     && snapshot.filing_tree(card) != tree.public_key.as_str()
                 {
                     cards.insert(address.clone(), snapshot.summary(card));
@@ -1632,8 +1679,18 @@ impl App {
                     "status": if status == "live" { "live" } else { "missing" },
                     "can_edit_coordinate": editable,
                 });
-                if status != "live" {
+                if let Some(card) = card {
+                    snapshot.decorate_station(&mut coordinate, card.row_id);
+                    coordinate["can_style_card"] = json!(ACCESS.can_write(card.workspace));
+                    coordinate["can_style_tree"] = json!(snapshot.filing(card.row_id)
+                        .is_some_and(|home| ACCESS.can_write(home.workspace)));
+                } else {
                     coordinate["title"] = json!(title);
+                    for field in ["style_id", "tree_style_id", "home_tree_id", "home_tree_key", "home_role", "home_hue"] {
+                        coordinate[field] = Value::Null;
+                    }
+                    coordinate["can_style_card"] = json!(false);
+                    coordinate["can_style_tree"] = json!(false);
                 }
                 coordinate
             })
@@ -1675,13 +1732,15 @@ impl App {
             let conn = crate::open_existing_db(&self.root)?;
             let read = conn.unchecked_transaction()?;
             if crate::link_index::revision(&read)? == snapshot.revision() {
+                let styles = card_style::read_archive_styles(&read)?;
                 let mut places = serde_json::Map::new();
                 for at in &targets {
                     let rows = match snapshot.by_address.get(snapshot.canonical(at)) {
-                        Some(card) => crate::connection::card_places_lightweight(
+                        Some(card) => crate::connection::card_places_lightweight_with_styles(
                             &read,
                             ACCESS,
                             snapshot.card_id(card.row_id)?,
+                            &styles,
                         )?,
                         None => Vec::new(),
                     };
@@ -1721,7 +1780,7 @@ impl App {
                     (at.to_string(), summary)
                 })
                 .collect();
-            return Ok(json!({"resolved": resolved}));
+            return Ok(json!({"resolved": resolved, "archive_revision": snapshot.revision()}));
         }
 
         let target = query.get("at").ok_or_else(|| ApiError::new("missing `at` parameter"))?;
@@ -1754,7 +1813,7 @@ impl App {
                 let identity = crate::coord::identity(&read, &row.card_id)?;
                 let mut value = identity.filter(|identity| identity.live)
                     .and_then(|identity| snapshot.by_address.get(&identity.last_address))
-                    .filter(|card| snapshot.card_ids.get(&card.row_id) == Some(&row.card_id))
+                    .filter(|card| snapshot.snapshot.card_id(card.row_id) == Some(row.card_id.as_str()))
                     .map_or_else(|| json!({"exists": true, "address": target}), resolved);
                 value["coord_id"] = json!(row.coord_id);
                 return Ok(value);
@@ -2015,6 +2074,7 @@ impl App {
             "archive_revision": snapshot.revision(),
             "tree": tree,
             "workspace": card.workspace.id(),
+            "can_style_card": ACCESS.can_write(card.workspace),
             "kind": ops::kind(card),
             "type": card.card_type.id(),
             "term": card.term_name,
@@ -2055,6 +2115,9 @@ impl App {
             "term_use_count": term_use_count,
             "outbound": snapshot.outbound(&card.address),
         });
+        snapshot.decorate_appearance(&mut value, card.row_id);
+        value["can_style_tree"] = json!(snapshot.filing(card.row_id)
+            .is_some_and(|home| ACCESS.can_write(home.workspace)));
         if let Some(literature_type) = snapshot.literature_type(card) {
             value["literature_type"] = json!(literature_type);
         }
@@ -4099,6 +4162,14 @@ fn tree_prints(snapshot: &Snapshot) -> Vec<Value> {
                 .as_str()
                 .and_then(|id| prints.get(id));
             tree["fingerprint"] = json!(print);
+            let home = tree["root"].as_str()
+                .and_then(|at| snapshot.by_address.get(at))
+                .and_then(|card| snapshot.filing(card.row_id));
+            tree["tree_id"] = json!(home.map(|home| &home.tree_id));
+            tree["style_id"] = json!(home.and_then(|home| snapshot.tree_style(&home.tree_id))
+                .map(|style| &style.style_id));
+            tree["hue"] = json!(home.map(|home| snapshot.tree_hue(&home.tree_id, home.role)));
+            tree["can_style_tree"] = json!(home.is_some_and(|home| ACCESS.can_write(home.workspace)));
             tree
         })
         .collect()
@@ -4355,18 +4426,26 @@ mod tests {
     }
 
     /// One Map for every tree role: a Connection tree's stations become Map cards keyed by
-    /// coordinate, each on the colour of its home tree; two trees never share a colour in one view,
-    /// a tree keeps its colour across views, and the tree's own Cards wear the Literature colour
-    /// (docs/connection-trees-free-proposal.md D6).
+    /// coordinate, each with its Home appearance. Automatic hues are stable across views and
+    /// can collide. The tree's own Cards wear the Literature colour.
     #[test]
     fn a_connection_tree_maps_onto_the_card_map_coloured_by_home_tree() {
         let Some(value) = connections_js(
             "(() => {
-               const tree = { tree: '~3', title: 'T', placements: [
+               const hostId = '00000000-0000-4000-8000-000000000003';
+               const homeId = '00000000-0000-4000-8000-0000000000ab';
+               const otherId = '00000000-0000-4000-8000-00000000002b';
+               const tree = { tree: '~3', tree_id: hostId, title: 'T', placements: [
                  { placement_id: 'r', edge: 'root', coord: '~3/0', home_address: '~3', title: 'T' },
-                 { placement_id: 'a', edge: 'direct', parent_id: 'r', coord: '~3/1', home_address: 'Hart1995/2', origin: 'mount', status: 'live', gloss: 'why' },
-                 { placement_id: 'b', edge: 'direct', parent_id: 'a', coord: '~3/2', home_address: 'Will1985/1', origin: 'mount', status: 'live' },
-                 { placement_id: 's', edge: 'side', parent_id: 'b', ordinal: 1, coord: '~3/2|a', home_address: '~3#1', origin: 'native', status: 'live' },
+                 { placement_id: 'a', edge: 'direct', parent_id: 'r', coord: '~3/1', home_address: '~2#1',
+                   home_tree_key: 'Hart1995', home_tree_id: homeId, home_role: 'literature', home_hue: 190,
+                   style: { style_id: 'revisit', fill: '#f7d6dc' }, tree_style: { style_id: 'teal', edge: '#0f766e' },
+                   type: 'model', facet: '结果', emphasis: 'core', level: 'E3', form: 'theory',
+                   origin: 'mount', status: 'live', gloss: 'why' },
+                 { placement_id: 'b', edge: 'direct', parent_id: 'a', coord: '~3/2', home_address: 'Will1985/1',
+                   home_tree_key: 'Will1985', home_tree_id: otherId, home_role: 'literature', origin: 'mount', status: 'live' },
+                 { placement_id: 's', edge: 'side', parent_id: 'b', ordinal: 1, coord: '~3/2|a', home_address: '~3#1',
+                   home_tree_key: '~3', home_tree_id: hostId, home_role: 'connection', origin: 'mount', status: 'live' },
                  { placement_id: 'm', edge: 'direct', parent_id: 'b', coord: '~3/3', home_address: 'Gone/4', origin: 'mount', status: 'missing' },
                ], connections: [
                  { direction: 'directed', from: { placement_id: 'b' }, to: { placement_id: 'a' } },
@@ -4375,14 +4454,18 @@ mod tests {
                const m = C.mapTree(tree);
                const by = Object.fromEntries(m.cards.map((c) => [c.address, c]));
                const f = C.focusCard(m, '~3/1');
+               const {station, facet, emphasis, level, form} = by['~3/1'];
+               const hue = C.treeHue(homeId, 'literature');
                return {
                  tree: m.tree, root: m.root,
                  outline: m.cards.map((c) => [c.address, c.parent, c.edge]),
                  links: [by['~3/2'].links, by['~3/1'].links, by['~3/1'].inbound],
                  roles: m.cards.map((c) => c.station.role),
                  own: [by['~3/0'].station.hue, by['~3/2|a'].station.hue, C.OWN_HUE],
-                 apart: new Set(m.cards.filter((c) => c.station.role !== 'connection').map((c) => c.station.hue)).size,
-                 stable: C.treeHue('Hart1995') === C.treeHue('Hart1995') && C.PALETTE.includes(C.treeHue('Hart1995')),
+                 appearance: { home: station.home, key: station.homeTreeKey, id: station.homeTreeId, hue: station.hue,
+                   foreign: station.foreign, style: station.style, treeStyle: station.treeStyle, facet, emphasis, level, form },
+                 repeatForeign: by['~3/2|a'].station.foreign,
+                 hashed: [hue, by['~3/2'].station.hue, C.treeHue(homeId.toUpperCase(), 'literature'), C.treeHue(homeId, 'literature')],
                  gloss: by['~3/1'].station.gloss, missing: by['~3/3'].station.status,
                  focus: [f.address, f.outbound.map((l) => l.address), f.inbound_near],
                  trees: [C.treeOf('~3#1'), C.treeOf('Hart1995/2|a'), C.roleOf('12'), C.roleOf('~9')],
@@ -4400,13 +4483,212 @@ mod tests {
         assert_eq!(value["links"], json!([["~3/1"], ["~3/2|a"], 2]), "a neutral connection runs both ways");
         assert_eq!(value["roles"], json!(["connection", "literature", "literature", "connection", "literature"]));
         assert_eq!(value["own"][0], value["own"][2]);
-        assert_eq!(value["own"][1], value["own"][2], "a native Card wears its tree's own colour");
-        assert_eq!(value["apart"], 3, "three home trees, three colours");
-        assert_eq!(value["stable"], true);
+        assert_eq!(value["own"][1], value["own"][2], "same-tree repeats wear their tree's own hue");
+        assert_eq!(value["repeatForeign"], false);
+        let home = "00000000-0000-4000-8000-0000000000ab";
+        let other = "00000000-0000-4000-8000-00000000002b";
+        let hue = card_style::tree_hue(home, crate::coord::TreeRole::Literature);
+        let other_hue = card_style::tree_hue(other, crate::coord::TreeRole::Literature);
+        assert_eq!(value["hashed"], json!([hue, other_hue, hue, hue]));
+        assert_eq!(value["appearance"], json!({
+            "home": "~2#1", "key": "Hart1995", "id": home, "hue": 190, "foreign": true,
+            "style": { "style_id": "revisit", "fill": "#f7d6dc" },
+            "treeStyle": { "style_id": "teal", "edge": "#0f766e" },
+            "facet": "结果", "emphasis": "core", "level": "E3", "form": "theory",
+        }));
         assert_eq!(value["gloss"], "why");
         assert_eq!(value["missing"], "missing");
         assert_eq!(value["focus"], json!(["~3/1", ["~3/2|a"], ["~3/2", "~3/2|a"]]));
         assert_eq!(value["trees"], json!(["~3", "Hart1995", "topic", "connection"]));
+    }
+
+    #[test]
+    fn portable_styles_preserve_the_live_smith_mounts_and_ignore_invalid_decorations() {
+        let body = r##"
+            const diamond = '<svg viewBox="0 0 24 24"><path d="M12 2 L22 12 L12 22 L2 12 Z" fill="currentColor"/></svg>';
+            const book = '<svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" fill="currentColor"/></svg>';
+            const revisit = { name: 'Revisit', fill: '#f7d6dc', edge: '#8b1e2f', svg: diamond };
+            const teal = { name: 'Teal', fill: '#99f6e4', edge: '#0f766e', svg: book };
+            const host = { id: '~7', tree_id: 'host', root: '~7', kind: 'connection', title: 'Example', workspace: 'agent' };
+            const home = { home_tree_key: 'Smith2024', home_tree_id: 'smith', home_role: 'literature' };
+            const model = { type: 'model', facet: '结果', emphasis: 'core', level: 'E3', form: 'theory' };
+            const card = { address: 'Smith2024/3', title: 'Claim', text: '# Claim\n\nEvidence.', html: '<p>Evidence.</p>', ...model, ...home };
+            const coords = [
+              { coord_id: 'root', coord: '~7/0', edge: 'root', address: '~7', title: 'Example' },
+              { coord_id: 'first', coord: '~7/1', edge: 'direct', parent: 'root', address: card.address, title: card.title, ...home },
+              { coord_id: 'second', coord: '~7/1|a', edge: 'side', parent: 'first', address: card.address, title: card.title, gloss: 'Second mount', ...home },
+            ];
+            const data = {
+              format: 'zt-portable-export', version: 4, tree: host,
+              cards: [{ address: '~7', title: 'Example', text: '# Example\n' }, card], coordinates: coords,
+              appearance: { styles: { revisit, teal }, card_styles: { [card.address]: 'revisit' },
+                tree_styles: { Smith2024: 'teal' }, tree_hues: { Smith2024: 164, '~7': 36 } },
+            };
+            const ask = (ix, path, method = 'GET', body) => R.respond(ix, method, '/api/' + path, body);
+            const offline = (data) => ask(R.open(data), 'connection', 'POST', {
+              tool: 'get_connection_tree', args: { tree: '~7' },
+            }).body;
+            const style = (s) => s && [s.style_id ?? s.id, s.name, s.fill, s.edge, s.svg];
+            const mounts = (tree) => C.mapTree(tree).cards.filter((c) => c.station.foreign).map((c) => ({
+              coord: c.address, parent: c.parent, edge: c.edge, gloss: c.station.gloss, home: c.station.home,
+              key: c.station.homeTreeKey, role: c.station.role, hue: c.station.hue, style: style(c.station.style),
+              treeStyle: style(c.station.treeStyle), model: [c.type, c.facet, c.emphasis, c.level, c.form],
+            }));
+            const live = { tree: '~7', tree_id: host.tree_id, coordinates: coords.map((p) => ({
+              ...p, parent_coord_id: p.parent, home_address: p.address, status: 'live',
+              ...(p.edge !== 'root' ? { ...model, home_hue: 164,
+                style: { style_id: 'revisit', ...revisit }, tree_style: { style_id: 'teal', ...teal } } : {}),
+            })) };
+            const deduplicated = { ...live, styles: {
+              revisit: { style_id: 'revisit', ...revisit }, teal: { style_id: 'teal', ...teal },
+            }, coordinates: live.coordinates.map(({ style, tree_style, ...p }) => ({
+              ...p, style_id: style?.style_id ?? null, tree_style_id: tree_style?.style_id ?? null,
+            })) };
+            const ix = R.open(data);
+            const read = (ix) => ask(ix, 'card?at=Smith2024%2F3');
+            const rejected = [
+              '<svg viewBox="0 0 24 24"><script>bad()</script></svg>',
+              '<svg viewBox="0 0 0 24"><path d="M0 0"/></svg>',
+              '<svg viewBox="0 0 24 24"><path d="M0 0" fill="url(#paint)"/></svg>',
+            ].map((svg) => {
+              const tampered = R.open({ ...data, appearance: {
+                ...data.appearance, styles: { teal, revisit: { ...revisit, fill: 'url(bad)', edge: '#xyzxyz', svg } },
+              } });
+              const answer = read(tampered);
+              return [answer.status, answer.body.html, style(answer.body.style), tampered.warnings.length];
+            });
+            const cleared = { ...data, appearance: { ...data.appearance, card_styles: {} } };
+            return {
+              projected: mounts(offline(data)), live: mounts(live), deduplicated: mounts(deduplicated), rejected,
+              before: [read(ix).status, read(ix).body.html, style(read(ix).body.style)],
+              cleared: mounts(offline(cleared)),
+              readonly: ['styles/create', 'styles/update', 'styles/delete', 'card/style', 'tree/style']
+                .map((route) => ask(ix, route, 'POST', {}).status),
+              permission: [read(ix).body.can_style_card, read(ix).body.can_style_tree],
+            };
+        "##;
+        let expression = format!(
+            "(() => {{ const R = (() => {{ const module = {{ exports: {{}} }};\n{PORTABLE_RULES_JS}\nreturn module.exports; }})(); {body} }})()"
+        );
+        let Some(value) = connections_js(&expression) else {
+            return;
+        };
+        let mounts = value["projected"].as_array().unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(value["projected"], value["live"]);
+        assert_eq!(value["deduplicated"], value["live"]);
+        for mount in mounts {
+            assert_eq!(mount["key"], "Smith2024");
+            assert_eq!(mount["hue"], 164);
+            assert_eq!(mount["style"][2], "#f7d6dc");
+            assert_eq!(mount["style"][3], "#8b1e2f");
+            assert_eq!(mount["treeStyle"][2], "#99f6e4");
+            assert_eq!(mount["treeStyle"][3], "#0f766e");
+            assert_eq!(mount["model"], json!(["model", "结果", "core", "E3", "theory"]));
+        }
+        assert_eq!(mounts[0]["edge"], "direct");
+        assert_eq!(mounts[1]["edge"], "side");
+        assert_eq!(mounts[1]["gloss"], "Second mount");
+        assert_eq!(value["before"][0], 200);
+        assert_eq!(value["before"][1], "<p>Evidence.</p>");
+        assert_eq!(value["before"][2][1], "Revisit");
+        for rejected in value["rejected"].as_array().unwrap() {
+            assert_eq!(rejected, &json!([200, "<p>Evidence.</p>", ["revisit", "Revisit", null, null, null], 3]));
+        }
+        for mount in value["cleared"].as_array().unwrap() {
+            assert!(mount["style"].is_null());
+            assert_eq!(mount["treeStyle"], mounts[0]["treeStyle"]);
+        }
+        assert_eq!(value["readonly"], json!([409, 409, 409, 409, 409]));
+        assert_eq!(value["permission"], json!([false, false]));
+    }
+
+    #[test]
+    fn svg_sanitization_and_edge_fill_css_rules_match_across_rust_live_and_portable_js() {
+        // Check edge-only tree styles never set --zt-fill, Topic Map handles missing mounts,
+        // Model Board concrete chapter b.head shows styles, CSS preserves focus/model/hub borders,
+        // and SVG rules reject unsafe opacity / tiny polygons / excessive path commands everywhere.
+        let opacity_svg = r#"<svg viewBox="0 0 24 24"><path d="M2 2L22 22" opacity="0.5"/></svg>"#;
+        let giant_coord_svg = r#"<svg viewBox="0 0 24 24"><circle cx="1000000001" cy="12" r="2"/></svg>"#;
+        let single_point_poly = r#"<svg viewBox="0 0 24 24"><polygon points="12,12"/></svg>"#;
+        let long_path = format!(
+            r#"<svg viewBox="0 0 24 24"><path d="{}"/></svg>"#,
+            std::iter::repeat_n("L 1 1", 260).collect::<Vec<_>>().join(" ")
+        );
+        let hex_stroke_svg = r##"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="#123456" stroke-width="2"/></svg>"##;
+        let points = std::iter::repeat_n("2 2 8 2 8 8 2 8", 250).collect::<Vec<_>>().join(" ");
+        let polygon_svg = format!(
+            r#"<svg viewBox="0 0 24 24"><polygon fill="currentColor" points="{points}"/></svg>"#
+        );
+        assert_eq!(polygon_svg.len(), 4070);
+        // The non-ASCII padding exceeds the byte limit while staying below the UTF-16 length limit.
+        let oversized_svg = format!("{}{polygon_svg}", "\u{00a0}".repeat(8192));
+        assert!(oversized_svg.len() > 16 * 1024);
+        assert!(oversized_svg.encode_utf16().count() <= 16 * 1024);
+
+        // Rust validator expectations:
+        assert!(crate::card_style::sanitize_svg(opacity_svg).is_ok(), "Rust accepts valid opacity");
+        assert!(crate::card_style::sanitize_svg(hex_stroke_svg).is_ok(), "Rust accepts hex stroke");
+        assert!(crate::card_style::sanitize_svg(single_point_poly).is_err(), "Rust must reject < 2 point polygon");
+        assert!(crate::card_style::sanitize_svg(&long_path).is_err(), "Rust must reject > 256 path commands");
+        assert_eq!(crate::card_style::sanitize_svg(&polygon_svg).unwrap(), polygon_svg);
+        let oversized_error = crate::card_style::sanitize_svg(&oversized_svg).unwrap_err();
+        assert_eq!(oversized_error.to_string(), "SVG input exceeds 16 KiB");
+
+        let rules_body = format!(
+            r#"(() => {{
+                const R = (() => {{ const module = {{ exports: {{}} }};
+{PORTABLE_RULES_JS}
+return module.exports; }})();"#,
+        ) + &format!(
+            r#"
+                const data = (svg) => ({{
+                  format: 'zt-portable-export', version: 4,
+                  tree: {{ id: '~7', tree_id: 'h', root: '~7', kind: 'connection', title: 'X', workspace: 'agent' }},
+                  cards: [{{ address: '~7', title: 'X', text: '# X' }}, {{ address: 'B/1', title: 'C', text: '# C', home_tree_key: 'B', home_role: 'literature' }}],
+                  coordinates: [{{ coord_id: 'r', coord: '~7/0', edge: 'root', address: '~7' }}, {{ coord_id: 'm', coord: '~7/1', edge: 'direct', parent: 'r', address: 'B/1', home_tree_key: 'B', home_role: 'literature' }}],
+                  appearance: {{ styles: {{ s: {{ name: 'S', fill: '#f7d6dc', svg }} }}, card_styles: {{ 'B/1': 's' }} }}
+                }});
+                const check = (svg) => R.respond(R.open(data(svg)), 'GET', '/api/card?at=B%2F1').body.style.svg;
+                return {{
+                  opacity: check({}),
+                  giant: check({}),
+                  singlePoly: check({}),
+                  longPath: check({}),
+                  hexStroke: check({}),
+                  largePolygon: check({}),
+                  oversizedUtf8: check({}),
+                }};
+            }})()"#,
+            serde_json::to_string(opacity_svg).unwrap(),
+            serde_json::to_string(giant_coord_svg).unwrap(),
+            serde_json::to_string(single_point_poly).unwrap(),
+            serde_json::to_string(&long_path).unwrap(),
+            serde_json::to_string(hex_stroke_svg).unwrap(),
+            serde_json::to_string(&polygon_svg).unwrap(),
+            serde_json::to_string(&oversized_svg).unwrap(),
+        );
+        let Some(rules_out) = connections_js(&rules_body) else {
+            return;
+        };
+        assert_eq!(rules_out["opacity"], Value::String(opacity_svg.to_string()), "portable-rules.js must accept opacity=0.5");
+        assert_eq!(
+            rules_out["hexStroke"],
+            Value::String(hex_stroke_svg.replace("#123456", "currentColor")),
+            "portable-rules.js must canonicalize the hex stroke to currentColor"
+        );
+        assert!(rules_out["singlePoly"].is_null(), "portable-rules.js must reject single-point polygon");
+        assert!(rules_out["longPath"].is_null(), "portable-rules.js must reject >256 path commands");
+        assert_eq!(rules_out["largePolygon"], polygon_svg);
+        assert!(rules_out["oversizedUtf8"].is_null(), "portable-rules.js must apply the input limit in UTF-8 bytes");
+
+        // Live app.js helper checks: edge-only tree style must NOT feed --zt-fill, chapter b.head allowed,
+        // and SVG validator parity in app.js matches Rust/portable-rules.js.
+        assert!(!APP_JS.contains("resolveTreeStyle(card)?.edge"), "edge-only tree style must never leak into face fill");
+        assert!(!APP_JS.contains("!(b.chaptered && b.kind === 'chapter')"), "chaptered Model Board head must accept concrete Card style");
+        assert!(APP_CSS.contains(".node.focus.station"), "CSS must keep focus highlight over .node.station");
+        assert!(APP_CSS.contains(".node.station.model-part"), "CSS must keep model-part border over .node.station");
+        assert!(APP_CSS.contains(".node.station.type-hub"), "CSS must keep type-hub border over .node.station");
     }
 
     /// D6 and D4 of docs/connection-trees-free-proposal.md: a Connection tree's own hue is the
@@ -5461,7 +5743,7 @@ mod tests {
         let rail = app_function("renderRail");
         assert!(rail.contains("lockBand('drawer', tree, lock),") && rail.contains("treeMenu.wire(el, tree);"));
         let desk = app_function("renderDesk");
-        assert!(desk.contains("const stack = (tree) => treeMenu.wire(h('button', {"));
+        assert!(desk.contains("const stack = (tree) => {") && desk.contains("treeMenu.wire(el, tree);"));
         assert!(desk.contains("lockBand('desk', tree, tree.locked ? ZtLock.activeLock(effectiveLocks(), tree.root) : null),"));
         let band = app_function("lockBand");
         assert!(band.contains("h('span', { class: 'lbl', text: 'locked' })"), "visible text, not colour alone");
@@ -6338,7 +6620,8 @@ mod tests {
         // coordinate of the Card too (`placeStamps`), home first, as the reader's head does.
         assert_eq!(APP_JS.matches("placeStamps(card.address)").count(), 1, "the search preview");
         assert_eq!(APP_JS.matches("placeStamps(address),").count(), 2, "the pulled-out card and the study desk");
-        assert_eq!(APP_JS.matches("addressStamp(c.coord)").count(), 2, "every coordinate on the reader's head and on placeStamps");
+        assert_eq!(APP_JS.matches("addressStamp(c.coord)").count(), 1, "coordinateStamp wraps the single addressStamp call");
+        assert_eq!(APP_JS.matches("coordinateStamp(c)").count(), 4, "coordinateStamp definition plus reader head and placeStamps");
         assert_eq!(APP_JS.matches("class: 'open-btn'").count(), 2, "opening is a button of its own beside those stamps");
         assert!(!stamp.contains("onclick: open"), "a stamp never navigates: {stamp}");
 

@@ -683,7 +683,7 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
     {
         let conn = Connection::open_with_flags(&copy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let ver: String = conn.query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, "2");
+        assert_eq!(ver, "3");
         let post_cards: i64 = conn.query_row("SELECT count(*) FROM cards", [], |r| r.get(0)).unwrap();
         let post_live_ids: i64 = conn.query_row("SELECT count(*) FROM card_identity WHERE status = 'live'", [], |r| r.get(0)).unwrap();
         let post_retired_ids: i64 = conn.query_row("SELECT count(*) FROM card_identity WHERE status = 'retired'", [], |r| r.get(0)).unwrap();

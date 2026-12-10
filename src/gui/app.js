@@ -32,6 +32,198 @@
     return node;
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const SVG_NUMBER = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
+  const SVG_SCALAR = new RegExp('^' + SVG_NUMBER.source + '(?![\\s\\S])');
+  const svgNumber = (value) => SVG_SCALAR.test(value) && Number.isFinite(Number(value));
+  const trimSvg = (value) => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  const svgNumbers = (value) => trimSvg(value).split(/[ \t\r\n]*,[ \t\r\n]*|[ \t\r\n]+/);
+
+  function svgNumberText(value) {
+    const number = Number(value);
+    const magnitude = Math.abs(number);
+    const plain = magnitude >= 1e-6 && magnitude < 1e9;
+    if (number === 0 || (plain && Number.isInteger(number))) return String(number);
+
+    const [significand, exponentText] = magnitude.toExponential().split('e');
+    const exponent = Number(exponentText);
+    const sign = number < 0 ? '-' : '';
+    const digits = significand.replace('.', '');
+    const power = exponent - digits.length + 1;
+
+    // JavaScript chooses the even decimal on a tie. Rust chooses the larger magnitude.
+    // Below 10^-24, the power of five already exceeds the midpoint numerator.
+    if (/[02468]$/.test(digits) && power >= -24) {
+      const coefficient = BigInt(digits);
+      const midpoint = 2n * coefficient + 1n;
+      let tied;
+      if (power > 0) {
+        tied = Number.isInteger(magnitude) && 2n * BigInt(magnitude) === midpoint * 10n ** BigInt(power);
+      } else {
+        const divisor = 5n ** BigInt(-power);
+        const numerator = midpoint / divisor;
+        tied = midpoint % divisor === 0n && numerator <= BigInt(Number.MAX_SAFE_INTEGER)
+          && magnitude === Number(numerator) * 2 ** (power - 1);
+      }
+      if (tied) {
+        const upper = String(coefficient + 1n);
+        const mantissa = upper.length === 1 ? upper : upper[0] + '.' + upper.slice(1);
+        const rounded = mantissa + 'e' + exponent;
+        if (Number(rounded) === magnitude) {
+          if (!plain) return sign + rounded;
+          const point = exponent + 1;
+          const decimal = point > 0 ? upper.slice(0, point) + '.' + upper.slice(point)
+            : '0.' + '0'.repeat(-point) + upper;
+          return sign + decimal;
+        }
+      }
+    }
+    return plain ? String(number) : sign + significand + 'e' + exponent;
+  }
+  const SVG_GEOMETRY = {
+    path: ['d'], circle: ['cx', 'cy', 'r'], rect: ['x', 'y', 'width', 'height', 'rx', 'ry'],
+    line: ['x1', 'y1', 'x2', 'y2'], polyline: ['points'], polygon: ['points'],
+  };
+  const SVG_ARITY = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+
+  const SVG_NAMED_COLORS = new Set(`aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond
+    blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk
+    crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta
+    darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray
+    darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick
+    floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey
+    honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon
+    lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink
+    lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow
+    lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple
+    mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue
+    mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid
+    palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum
+    powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen
+    seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal
+    thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen`.split(/\s+/));
+
+  const svgPaint = (value) => {
+    if (/[^#a-z0-9]/i.test(value)) return null;
+    const color = value.toLowerCase();
+    if (color === 'none' || color === 'transparent') return 'none';
+    if (color === 'currentcolor' || /^#(?:[\da-f]{3}|[\da-f]{6})$/.test(color) || SVG_NAMED_COLORS.has(color)) return 'currentColor';
+    return null;
+  };
+
+  function safePathData(raw) {
+    const number = new RegExp(SVG_NUMBER.source, 'y');
+    const input = trimSvg(raw);
+    if (!/^[Mm]/.test(input)) return null;
+    const output = [];
+    let at = 0;
+    let repeat = '';
+    let count = 0;
+    while (at < input.length) {
+      const explicit = /^[a-z]/i.test(input[at]);
+      const command = explicit ? input[at++] : repeat;
+      const kind = command.toUpperCase();
+      const arity = SVG_ARITY[kind];
+      if (arity === undefined || ++count > 256) return null;
+      output.push(command);
+      for (let i = 0; i < arity; i++) {
+        const separator = explicit && i === 0 ? /^[ \t\r\n]*/ : /^[ \t\r\n]*,?[ \t\r\n]*/;
+        at += input.slice(at).match(separator)[0].length;
+        if (kind === 'A' && (i === 3 || i === 4)) {
+          if (input[at] !== '0' && input[at] !== '1') return null;
+          output.push(input[at++]);
+        } else {
+          number.lastIndex = at;
+          const match = number.exec(input);
+          if (!match || !svgNumber(match[0]) || (kind === 'A' && i < 2 && Number(match[0]) < 0)) return null;
+          output.push(svgNumberText(match[0]));
+          at = number.lastIndex;
+        }
+      }
+      repeat = command === 'M' ? 'L' : command === 'm' ? 'l' : kind === 'Z' ? '' : command;
+      at += input.slice(at).match(/^[ \t\r\n]*/)[0].length;
+    }
+    return output.join(' ');
+  }
+
+  function canonicalSvgAttr(tag, name, value) {
+    if (name === 'fill' || name === 'stroke') return svgPaint(value);
+    if (name === 'fill-rule') return ['nonzero', 'evenodd'].includes(value) ? value : null;
+    if (name === 'stroke-linecap') return ['butt', 'round', 'square'].includes(value) ? value : null;
+    if (name === 'stroke-linejoin') return ['miter', 'round', 'bevel'].includes(value) ? value : null;
+    if (name === 'opacity') return svgNumber(value) && Number(value) >= 0 && Number(value) <= 1 ? svgNumberText(value) : null;
+    if (name === 'stroke-width') return svgNumber(value) && Number(value) >= 0 ? svgNumberText(value) : null;
+    if (!SVG_GEOMETRY[tag]?.includes(name)) return null;
+    if (name === 'd') return safePathData(value);
+    if (name === 'points') {
+      const points = svgNumbers(value);
+      return points.length >= 4 && points.length % 2 === 0 && points.every(svgNumber)
+        ? points.map(svgNumberText).join(' ') : null;
+    }
+    return svgNumber(value) && (!['width', 'height', 'r', 'rx', 'ry'].includes(name) || Number(value) >= 0)
+      ? svgNumberText(value) : null;
+  }
+
+  /** Parse off-document and copy only the geometry and paint we can render safely. */
+  function buildSafeSvg(svgText) {
+    const encoder = new TextEncoder();
+    if (typeof svgText !== 'string' || encoder.encode(svgText).length > 16 * 1024 || /<!|<\?|&/.test(svgText)) return null;
+    const doc = new DOMParser().parseFromString(trimSvg(svgText), 'image/svg+xml');
+    const root = doc.documentElement;
+    if (root?.tagName !== 'svg' || (root.namespaceURI !== SVG_NS && root.namespaceURI !== null)) return null;
+    const box = svgNumbers(root.getAttribute('viewBox') || '');
+    if (box.length !== 4 || !box.every(svgNumber) || Number(box[2]) <= 0 || Number(box[3]) <= 0) return null;
+    const blank = (node) => node.nodeType === Node.TEXT_NODE && !trimSvg(node.textContent);
+    if (root.children.length < 1 || root.children.length > 16) return null;
+    const viewBox = box.map(svgNumberText).join(' ');
+    const icon = svg('svg', { viewBox, fill: 'currentColor', 'aria-hidden': 'true' });
+    const rootPaint = root.hasAttribute('fill') || root.hasAttribute('stroke');
+    const copy = (from, to) => {
+      const attrs = new Map();
+      for (const attr of from.attributes) {
+        const { name, namespaceURI } = attr;
+        const value = trimSvg(attr.value);
+        if (from === root) {
+          if (name === 'viewBox' || (name === 'xmlns' && attr.value === SVG_NS)) continue;
+          if (['width', 'height'].includes(name) && svgNumber(value.replace(/px$/, ''))
+            && Number(value.replace(/px$/, '')) >= 0) continue;
+        }
+        const safe = namespaceURI ? null : canonicalSvgAttr(from.tagName, name, value);
+        if (safe === null) return null;
+        attrs.set(name, safe);
+      }
+      if (from !== root && !rootPaint && !attrs.has('stroke') && !attrs.has('fill')) {
+        attrs.set('fill', 'currentColor');
+      }
+      let markup = '';
+      for (const name of [...attrs.keys()].sort()) {
+        const value = attrs.get(name);
+        to.setAttribute(name, value);
+        markup += ` ${name}="${value}"`;
+      }
+      return markup;
+    };
+    const rootAttrs = copy(root, icon);
+    if (rootAttrs === null) return null;
+    // Size the same geometry the service stores, before the live element's presentation attributes.
+    let canonical = `<svg viewBox="${viewBox}"${rootAttrs}>`;
+    for (const child of root.childNodes) {
+      if (blank(child)) continue;
+      const tag = child.tagName;
+      if (!Object.hasOwn(SVG_GEOMETRY, tag) || child.namespaceURI !== root.namespaceURI
+        || ![...child.childNodes].every(blank)) return null;
+      if ((tag === 'path' && !child.hasAttribute('d'))
+        || (['polyline', 'polygon'].includes(tag) && !child.hasAttribute('points'))) return null;
+      const shape = svg(tag);
+      const attrs = copy(child, shape);
+      if (attrs === null) return null;
+      canonical += `<${tag}${attrs}/>`;
+      icon.append(shape);
+    }
+    canonical += '</svg>';
+    return encoder.encode(canonical).length <= 4096 ? icon : null;
+  }
+
   // A portable export runs this same page with no service behind it (#257): `portable.js` answers
   // `/api/*` from the export, and a function that needs the service says so when it is reached.
   const PORTABLE = window.ZtPortable || null;
@@ -308,6 +500,10 @@
   // ------------------------------------------------------------------ state
   const state = {
     overview: null,
+    styles: new Map(),
+    stylesRevision: null,
+    deletedStyles: new Set(),
+    treeMeta: new Map(),
     // The reader features the service has on (S28, #121): `/api/overview.features`, taken at boot
     // and on every overview read, so a switch shows on the next 4 s poll without a reload.
     features: ZtFeatures.read(null),
@@ -356,7 +552,283 @@
   const nodeWorkspace = (address) => state.byAddress.get(address)?.workspace;
 
   const addressTree = (address) => address?.split('/')[0];
-  const rootSummary = (tree) => ({ ...tree, address: tree.root, edge: 'root', links: [] });
+  const rootSummary = (tree) => ({ ...tree, style_id: null, address: tree.root, edge: 'root', links: [] });
+
+  const styleId = (style) => style?.style_id ?? style?.id ?? null;
+  const hexColor = (value) => typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+  const treeKey = (key) => typeof key === 'string' ? key.replace(/^conn:/, '') : key;
+
+  const staleAppearance = (revision) => revision != null
+    && (revision < state.stylesRevision || revision < state.revision);
+
+  function rememberStyle(style, revision, id = styleId(style)) {
+    if (!style || !id || staleAppearance(revision)) return;
+    if (revision == null && (state.styles.has(id) || state.deletedStyles.has(id))) return;
+    if (revision != null) state.stylesRevision = revision;
+    state.deletedStyles.delete(id);
+    state.styles.set(id, style);
+  }
+
+  function replaceStyles(styles, revision) {
+    if (staleAppearance(revision)) return false;
+    for (const id of state.styles.keys()) {
+      if (!styles.has(id)) state.deletedStyles.add(id);
+    }
+    for (const id of styles.keys()) state.deletedStyles.delete(id);
+    state.styles = styles;
+    if (revision != null) state.stylesRevision = revision;
+    return true;
+  }
+
+  function rememberTreeAppearance(tree) {
+    const revision = tree.archive_revision;
+    if (staleAppearance(revision)) return;
+    const key = treeKey(tree.tree ?? tree.home_tree_key);
+    const id = tree.tree_id ?? tree.home_tree_id;
+    if (!key && !id) return;
+    const old = state.treeMeta.get(id) ?? state.treeMeta.get(key);
+    const inline = tree.tree_style ?? tree.treeStyle;
+    const binding = tree.tree_style_id ?? tree.style_id ?? styleId(inline);
+    rememberStyle(inline, revision, binding);
+    const hasBinding = ['tree_style_id', 'style_id', 'tree_style', 'treeStyle'].some((key) => Object.hasOwn(tree, key));
+    const meta = {
+      tree_id: id ?? old?.tree_id,
+      style_id: hasBinding ? binding : old?.style_id,
+      tree_style: hasBinding ? (binding ? null : inline) : old?.tree_style,
+      archive_revision: revision ?? old?.archive_revision,
+      hue: tree.hue ?? tree.home_hue ?? old?.hue,
+      kind: tree.tree_role ?? tree.role ?? tree.home_role ?? tree.kind ?? old?.kind,
+      workspace: tree.workspace ?? old?.workspace,
+      can_style_tree: tree.can_style_tree ?? old?.can_style_tree,
+    };
+    if (key) state.treeMeta.set(key, meta);
+    if (meta.tree_id) state.treeMeta.set(meta.tree_id, meta);
+  }
+
+  function rememberCardAppearance(card, revision = card?.archive_revision) {
+    if (!card || staleAppearance(revision)) return;
+    if (revision != null) state.stylesRevision = revision;
+    for (const [id, style] of Object.entries(card.styles || {})) rememberStyle(style, revision, id);
+    rememberStyle(card.style, revision, card.style_id ?? styleId(card.style));
+    if (card.home_tree_key || card.home_tree_id) {
+      rememberTreeAppearance({
+        home_tree_key: card.home_tree_key, home_tree_id: card.home_tree_id,
+        home_role: card.home_role, home_hue: card.home_hue, can_style_tree: card.can_style_tree,
+        workspace: card.home_workspace ?? card.workspace,
+        archive_revision: revision,
+        ...(Object.hasOwn(card, 'tree_style_id') ? { tree_style_id: card.tree_style_id } : {}),
+        ...(Object.hasOwn(card, 'tree_style') ? { tree_style: card.tree_style } : {}),
+      });
+    } else {
+      rememberStyle(card.tree_style, revision, card.tree_style_id ?? styleId(card.tree_style));
+    }
+  }
+
+  function rememberTreeResponse(tree) {
+    if (!tree) return;
+    const revision = tree.archive_revision;
+    if (staleAppearance(revision)) return;
+    if (revision != null) state.stylesRevision = revision;
+    for (const [id, style] of Object.entries(tree.styles || {})) rememberStyle(style, revision, id);
+    rememberTreeAppearance(tree);
+    for (const card of tree.cards || []) rememberCardAppearance(card, revision);
+    for (const card of Object.values(tree.coordinate_cards || {})) rememberCardAppearance(card, revision);
+    for (const row of coordinateRows(tree)) {
+      if (row.status !== 'missing') rememberCardAppearance(row, revision);
+    }
+  }
+
+  function resolveStyle(id, inline, revision) {
+    if (state.deletedStyles.has(id)) return null;
+    const style = state.styles.get(id) ?? (staleAppearance(revision) ? null : inline) ?? null;
+    return style && id && !styleId(style) ? { ...style, style_id: id } : style;
+  }
+
+  function resolveCardStyle(card) {
+    const occurrence = card?.coordinate ?? card?.station;
+    const inline = occurrence?.style ?? card?.style;
+    const id = occurrence?.style_id ?? occurrence?.styleId ?? styleId(occurrence?.style) ?? card?.style_id ?? styleId(inline);
+    return resolveStyle(id, inline, card?.archive_revision);
+  }
+
+  function resolveTreeStyle(treeKeyOrId) {
+    const tree = typeof treeKeyOrId === 'object' ? treeKeyOrId : null;
+    if (tree?.missing) return null;
+    const key = treeKey(tree?.tree ?? tree?.home_tree_key ?? treeKeyOrId);
+    const meta = state.treeMeta.get(tree?.tree_id ?? tree?.home_tree_id) ?? state.treeMeta.get(key);
+    const inline = tree?.tree_style ?? tree?.treeStyle;
+    const id = tree?.tree_style_id ?? styleId(inline)
+      ?? (tree && !Object.hasOwn(tree, 'tree_style_id') ? tree.style_id : null) ?? (inline ? null : meta?.style_id);
+    return resolveStyle(id, inline ?? (id ? null : meta?.tree_style), tree?.archive_revision ?? meta?.archive_revision);
+  }
+
+  function treeHueOf(treeKeyOrId, role, explicitHue) {
+    const key = treeKey(treeKeyOrId);
+    const meta = state.treeMeta.get(key);
+    return explicitHue ?? meta?.hue ?? CONN.treeHue(meta?.tree_id ?? key, role ?? meta?.kind);
+  }
+
+  const automaticTreeInk = 'oklch(var(--tree-l) var(--tree-c) var(--tree-h))';
+  const explicitTreeInk = (style) => hexColor(style?.edge) ?? hexColor(style?.fill);
+  const styleSignature = (style) => style ? [styleId(style), style.name, style.fill, style.edge, style.svg] : null;
+
+  function cardAppearance(card, { host, station = card.station ?? card.coordinate,
+    isRoot = card.edge === 'root' || card.context === 'tree-root', missing = station?.status === 'missing' } = {}) {
+    const homeTreeId = station?.homeTreeId ?? station?.home_tree_id ?? card.home_tree_id;
+    const homeKey = station?.homeTreeKey ?? station?.home_tree_key ?? card.home_tree_key
+      ?? CONN.treeOf(station?.home ?? card.homeAddress ?? card.address);
+    const hostKey = treeKey(host?.handle ?? host?.tree);
+    const hostTreeId = host?.tree_id ?? state.treeMeta.get(hostKey)?.tree_id;
+    const foreign = !missing && (station?.foreign ?? (homeTreeId && hostTreeId
+      ? homeTreeId !== hostTreeId : Boolean(station && homeKey && hostKey && homeKey !== hostKey)));
+    const inline = station?.treeStyle ?? station?.tree_style ?? card.tree_style;
+    const treeStyle = resolveTreeStyle({
+      home_tree_id: homeTreeId, home_tree_key: homeKey, tree_style: inline,
+      tree_style_id: station?.treeStyleId ?? station?.tree_style_id ?? card.tree_style_id,
+      archive_revision: card.archive_revision ?? host?.archive_revision,
+    });
+    const role = station?.home_role ?? station?.role ?? card.home_role;
+    const hue = treeHueOf(homeTreeId ?? homeKey, role, station?.hue ?? station?.home_hue ?? card.home_hue);
+    return { cardStyle: resolveCardStyle(card), treeStyle, homeKey, homeTreeId, hue, foreign, isRoot, missing };
+  }
+
+  function appearanceSignature(appearance) {
+    const { cardStyle, treeStyle, homeKey, homeTreeId, hue, foreign, isRoot, missing } = appearance;
+    return JSON.stringify([styleSignature(cardStyle), styleSignature(treeStyle), homeKey, homeTreeId, hue, foreign, isRoot, missing]);
+  }
+
+  function appearanceIcon(style, className = 'zt-style-icon') {
+    const icon = buildSafeSvg(style?.svg);
+    return icon ? h('span', { class: className, role: 'img', 'aria-label': style.name, title: style.name }, icon) : null;
+  }
+
+  const styleTooltips = new WeakMap();
+
+  /** These marks belong to the index card's face, independently of its layout and ruling. */
+  function applyCardAppearance(el, { cardStyle, treeStyle, foreign, isRoot, hue, missing }) {
+    const cardFill = !missing && hexColor(cardStyle?.fill);
+    const fill = cardFill || (!missing && (foreign || isRoot) && hexColor(treeStyle?.fill));
+    const edge = !missing && hexColor(cardStyle?.edge);
+    const station = el.matches('.node.station');
+    for (const key of ['--zt-fill', '--zt-edge', '--tree-h', '--tree-ink', '--tree-tint']) el.style.removeProperty(key);
+    if (el.dataset.ztOrigin === '1') {
+      el.style.removeProperty('background-color');
+      el.style.removeProperty('position');
+      delete el.dataset.ztOrigin;
+    }
+    delete el.dataset.styledFill;
+    el.removeAttribute('aria-description');
+    const tooltip = styleTooltips.get(el);
+    if (tooltip && el.title === tooltip.styled) el.title = tooltip.original;
+    styleTooltips.delete(el);
+    el.querySelector(':scope > .zt-edge-bar')?.remove();
+    el.querySelector(':scope > .zt-origin-stripe')?.remove();
+    el.querySelector(':scope > .zt-style-icon')?.remove();
+    const titleRow = el.querySelector(':scope > .zt-title-row');
+    if (titleRow) {
+      const title = titleRow.firstElementChild;
+      title.style.removeProperty('flex-shrink');
+      title.style.removeProperty('min-width');
+      titleRow.replaceWith(title);
+    }
+    if (missing) return;
+
+    if (foreign) {
+      el.style.setProperty('--tree-h', hue);
+      el.style.setProperty('--tree-tint', automaticTreeInk);
+      el.style.setProperty('--tree-ink', explicitTreeInk(treeStyle) ?? automaticTreeInk);
+      if (!station) {
+        el.dataset.ztOrigin = '1';
+        if (el.matches('.card-head')) el.style.position = 'relative';
+        if (!fill) {
+          const stock = el.matches('.slip') ? 'color-mix(in srgb, var(--stock) 82%, var(--desk))' : 'var(--stock)';
+          el.style.backgroundColor = `color-mix(in oklab, var(--tree-tint) var(--tree-stock), ${stock})`;
+        }
+      }
+      if (!station || el.matches('.focus, .type-hub, .in, .out')) {
+        el.append(h('span', {
+          class: 'zt-origin-stripe', 'aria-hidden': 'true',
+          style: 'position:absolute;inset:0 0 auto;height:3px;border-radius:inherit;background:var(--tree-ink);pointer-events:none',
+        }));
+      }
+    }
+    if (fill) {
+      el.style.setProperty('--zt-fill', fill);
+      el.dataset.styledFill = '1';
+    }
+    if (edge) {
+      el.style.setProperty('--zt-edge', edge);
+      const bar = h('span', { class: 'zt-edge-bar', 'aria-hidden': 'true' });
+      if (el.matches('.mbn-node')) bar.style.zIndex = 'auto';
+      el.append(bar);
+    }
+    if (!cardStyle) return;
+    const icon = appearanceIcon(cardStyle);
+    const title = el.querySelector(':scope > :is(.t, .title, .mbn-title, .mbn-num)');
+    if (icon && title) {
+      if (el.matches('.slip, .mbn-node.level-far')) title.before(icon);
+      else {
+        const row = h(title.matches('h1') ? 'div' : 'span', { class: 'zt-title-row', style: 'display:flex;align-items:baseline;gap:.35em;min-width:0;flex:none' });
+        title.before(row);
+        title.style.minWidth = '0';
+        title.style.flexShrink = '1';
+        row.append(title, icon);
+      }
+    } else if (cardStyle.name) {
+      el.setAttribute('aria-description', `Card style: ${cardStyle.name}`);
+      const line = `Style: ${cardStyle.name}`;
+      if (!icon && !el.title.split('\n').includes(line)) {
+        const original = el.title;
+        const styled = original ? `${original}\n${line}` : line;
+        el.title = styled;
+        styleTooltips.set(el, { original, styled });
+      }
+    }
+  }
+
+  function coordinateTree(c) {
+    return c.home ? {
+      tree: c.home_tree_key ?? c.tree, tree_id: c.home_tree_id ?? c.tree_id,
+      home_role: c.home_role ?? c.tree_role, hue: c.home_hue ?? c.hue, tree_style: c.tree_style,
+      tree_style_id: c.tree_style_id, style_id: c.style_id,
+    } : {
+      tree: c.tree, tree_id: c.tree_id, home_role: c.tree_role, hue: c.hue, missing: c.status === 'missing',
+    };
+  }
+
+  function applyTreeInk(el, tree) {
+    const key = tree.tree_id ?? tree.tree;
+    const meta = state.treeMeta.get(key);
+    const role = tree.home_role ?? tree.tree_role ?? tree.role ?? tree.kind ?? meta?.kind ?? CONN.roleOf(tree.tree);
+    el.style.setProperty('--tree-h', treeHueOf(key, role, tree.hue ?? tree.home_hue));
+    const ink = explicitTreeInk(resolveTreeStyle(tree));
+    if (ink) el.style.setProperty('--tree-ink', ink);
+    return el;
+  }
+
+  function decorateTreeSurface(el, tree, label) {
+    const style = resolveTreeStyle(tree);
+    applyTreeInk(el, tree);
+    const ink = explicitTreeInk(style);
+    if (ink) {
+      el.style.setProperty(tree.kind === 'topic' ? '--topic' : '--lit', ink);
+      label.style.color = ink;
+    }
+    const icon = appearanceIcon(style, 'zt-tree-icon');
+    if (icon) {
+      label.prepend(icon, ' ');
+      icon.style.color = ink ?? automaticTreeInk;
+    }
+    return el;
+  }
+
+  function treeAppearanceSignature(tree) {
+    return [styleSignature(resolveTreeStyle(tree)), treeHueOf(tree.tree_id ?? tree.tree, tree.kind ?? tree.tree_role, tree.hue), tree.can_style_tree];
+  }
+
+  const placesKey = (places) => JSON.stringify(places.list.map((c) => [
+    c.coord, c.id, c.home, c.current, c.gloss, c.tree, treeAppearanceSignature(coordinateTree(c)),
+  ]));
 
   function lookupNode(address) {
     if (!address) return undefined;
@@ -1176,6 +1648,7 @@
   }
 
   function setMapTree(entry) {
+    if (entry) rememberTreeResponse(entry.rawTree);
     state.prepared = entry;
     state.tree = entry?.preparedTree ?? null;
     state.byCoordId = entry?.byCoordId || new Map();
@@ -1224,7 +1697,10 @@
 
   async function readTree(id, revision, signal, overview = state.overview) {
     const cached = cachedTree(id, revision);
-    if (cached) return { ...lruGet(preparedTrees, id), fromCache: true };
+    if (cached) {
+      if (!signal?.aborted) rememberTreeResponse(cached.rawTree);
+      return { ...lruGet(preparedTrees, id), fromCache: true };
+    }
     const rawTree = await api('tree?id=' + enc(id), undefined, signal);
     const catalog = state.overview?.revision === rawTree.archive_revision ? state.overview : overview;
     const fingerprint = rawTree.fingerprint ?? (catalog && catalog.revision === rawTree.archive_revision
@@ -1233,6 +1709,7 @@
     if (!signal?.aborted && !(rawTree.archive_revision < state.revision)
       && !(rawTree.archive_revision < preparedTrees.get(id)?.archive_revision)) {
       lruSet(preparedTrees, id, entry, MAX_PREPARED_TREES);
+      if (sameRevision(rawTree, state.revision)) rememberTreeResponse(rawTree);
     }
     return { ...entry, fromCache: false };
   }
@@ -1393,6 +1870,7 @@
     }
     const first = await connApi('get_connection_tree', { tree: treeName, limit: 5000 }, signal);
     const rows = [...coordinateRows(first)];
+    const styles = { ...first.styles };
     for (let cursor = first.next_cursor; cursor; ) {
       let page;
       try {
@@ -1403,9 +1881,10 @@
       }
       requireCoherent(sameRevision(page, first.archive_revision));
       rows.push(...coordinateRows(page));
+      Object.assign(styles, page.styles);
       cursor = page.next_cursor;
     }
-    const tree = { ...first, coordinates: rows, placements: rows, next_cursor: null };
+    const tree = { ...first, styles, coordinates: rows, placements: rows, next_cursor: null };
     if (parsed.kind === 'conn') {
       const coord = parsed.value.includes('/') ? parsed.value : `${tree.tree}/0`;
       const found = rows.find((p) => p.coord === coord);
@@ -1433,7 +1912,7 @@
     const tree = connMenuTree(conn.tree);
     bar.replaceChildren(h('button', {
       class: 'mini-btn', text: 'Tree ▾', 'aria-haspopup': 'menu',
-      title: 'This Connection tree: export it, lock or unlock it, or delete it',
+      title: 'This Connection tree: change its appearance, export it, lock or unlock it, or delete it',
       onclick: (event) => { const box = event.currentTarget.getBoundingClientRect(); treeMenu.open(tree, box.left, box.top - 8, 'actions', true); },
     }));
   }
@@ -1500,14 +1979,22 @@
   }
 
   /** One Card's coordinates in stamp order: home, the place this card stands for, then the rest. */
-  function placesOf(home, here = {}) {
+  function placesOf(home, here = {}, appearance = null) {
     const { rows, complete } = knownPlaces(home);
     const all = rows.map((p) => ({
       ...p, id: coordId(p), tree: p.tree || CONN.treeOf(p.host || p.coord),
       home: p.is_filing ?? (home === p.coord || (p.origin === 'native' || p.origin === 'root')),
     }));
     for (const c of all) c.current = here.id ? c.id === here.id : !!here.coord && c.coord === here.coord;
-    if (home && !all.some((p) => p.home)) all.push({ coord: home, tree: CONN.treeOf(home), home: true, current: !here.id && here.coord === home });
+    if (home && !all.some((p) => p.home)) {
+      const card = state.card?.address === home ? state.card : lookupNode(home);
+      all.push({
+        coord: home, tree: appearance?.homeKey ?? card?.home_tree_key ?? CONN.treeOf(home),
+        tree_id: appearance?.homeTreeId ?? card?.home_tree_id, tree_style: appearance?.treeStyle ?? card?.tree_style,
+        tree_style_id: card?.tree_style_id,
+        hue: appearance?.hue ?? card?.home_hue, home: true, current: !here.id && here.coord === home,
+      });
+    }
     if (here.coord && !all.some((p) => p.current)) all.push({ coord: here.coord, id: here.id, tree: here.tree || CONN.treeOf(here.coord), home: false, current: true });
     const rank = (c) => (c.home ? 0 : c.current ? 1 : 2);
     return { list: all.sort((a, b) => rank(a) - rank(b) || a.coord.localeCompare(b.coord)), complete };
@@ -1557,12 +2044,20 @@
 
   /** A small card's coordinates, written small: the place it stands for faint, the others in their tree's ink. */
   function placeLabels(list, shorten = (c) => c.coord) {
-    return list.map((c) => h('span', {
-      class: 'addr' + (c.current || (c.home && !list.some((p) => p.current)) ? ' here' : ' elsewhere'),
-      style: `--tree-h:${CONN.treeHue(c.tree, CONN.roleOf(c.tree))}`,
-      title: `${c.coord}${c.home ? ' · home' : ''}${c.current ? ' · this place' : ''}`,
-      text: shorten(c),
-    }));
+    return list.map((c) => {
+      const tree = coordinateTree(c);
+      const el = applyTreeInk(h('span', {
+        class: 'addr' + (c.current || (c.home && !list.some((p) => p.current)) ? ' here' : ' elsewhere'),
+        title: `${c.coord}${c.home ? ' · home' : ''}${c.current ? ' · this place' : ''}`,
+        text: shorten(c),
+      }), tree);
+      const style = resolveTreeStyle(tree);
+      const ink = explicitTreeInk(style);
+      if (ink) el.style.color = ink;
+      const icon = appearanceIcon(style, 'zt-tree-icon');
+      if (icon) el.prepend(icon);
+      return el;
+    });
   }
 
   /**
@@ -1572,7 +2067,7 @@
    */
   function placeStamps(address) {
     return placeRow(h('span', { class: 'stamps' }), address, {}, ({ list }) => list.map((c) => (c.home
-      ? addressStamp(c.coord)
+      ? coordinateStamp(c)
       : h('span', { class: 'place' }, coordinateStamp(c), openTab(c)))));
   }
 
@@ -1585,14 +2080,18 @@
 
   /** One coordinate as the address stamp, in its tree's ink; the place being read carries a dot. */
   function coordinateStamp(c) {
-    const role = CONN.roleOf(c.tree);
-    const stamp = addressStamp(c.coord);
+    const tree = coordinateTree(c);
+    const role = tree.home_role ?? CONN.roleOf(tree.tree);
+    const stamp = applyTreeInk(addressStamp(c.coord), tree);
     stamp.classList.add('coord', role);
     if (c.current) stamp.classList.add('current');
-    stamp.style.setProperty('--tree-h', CONN.treeHue(c.tree, role));
     const where = c.home ? `home, in ${treeName(c.tree)}` : `in ${treeName(c.tree)}`;
     stamp.title = `${c.coord} · ${where}${c.current ? ' · you are reading it here' : ''}${c.gloss ? `\n✎ ${c.gloss}` : ''}\nPress to copy`;
-    stamp.querySelector('.addr-whole').setAttribute('aria-label', `Copy ${c.coord}, ${where}${c.current ? ', current location' : ''}`);
+    const button = stamp.querySelector('.addr-whole');
+    const style = resolveTreeStyle(tree);
+    const icon = appearanceIcon(style, 'zt-tree-icon');
+    if (icon) button.insertBefore(icon, $('.addr-text', button));
+    button.setAttribute('aria-label', `Copy ${c.coord}, ${where}${c.current ? ', current location' : ''}${style?.name ? `, ${style.name}` : ''}`);
     return stamp;
   }
 
@@ -1607,11 +2106,11 @@
 
   /** ↗: show the Card at this coordinate, in its tree. */
   function openTab(c) {
-    return h('button', {
-      class: 'open-tab', type: 'button', style: `--tree-h:${CONN.treeHue(c.tree, CONN.roleOf(c.tree))}`,
+    return applyTreeInk(h('button', {
+      class: 'open-tab', type: 'button',
       title: `Show ${c.coord} in ${treeName(c.tree)}`, 'aria-label': `Show ${c.coord} in ${treeName(c.tree)}`,
       onclick: (event) => { event.stopPropagation(); Promise.resolve().then(() => openPlace(c)).catch(fail); },
-    }, '↗');
+    }, '↗'), coordinateTree(c));
   }
 
   /** Open the exact Coordinate, with a way back when leaving a Connection station for its filing. */
@@ -1714,10 +2213,15 @@
     const chipOf = ([way, e]) => {
       const end = e.from.placement_id === s.placement_id ? e.to : e.from;
       const p = byId.get(end.placement_id) || {};
-      const tree = p.edge === 'root' ? conn.tree.tree : CONN.treeOf(p.home_address || conn.tree.tree);
-      const role = CONN.roleOf(tree);
+      const tree = p.edge === 'root' ? conn.tree : {
+        tree: p.home_tree_key ?? CONN.treeOf(p.home_address || conn.tree.tree), tree_id: p.home_tree_id,
+        home_role: p.home_role, hue: p.home_hue, tree_style_id: p.tree_style_id, tree_style: p.tree_style,
+        archive_revision: conn.tree.archive_revision, missing: p.status === 'missing',
+      };
+      const icon = appearanceIcon(resolveTreeStyle(tree), 'zt-tree-icon');
+      if (icon) icon.style.color = 'var(--tree-ink)';
       const word = e.relation_label || e.relation_kind;
-      return h('span', { class: 'conn-chip ' + way, style: `--tree-h:${CONN.treeHue(tree, role)};--coord-h:${CONN.OWN_HUE}` },
+      return applyTreeInk(h('span', { class: 'conn-chip ' + way, style: `--coord-h:${CONN.OWN_HUE}` },
         h('button', {
           class: 'chip', type: 'button',
           title: CONN.sentence(e) + (e.note ? `\n\n${e.note}` : '') + '\n\nA connection recorded in this tree, not a Link in either Card',
@@ -1725,7 +2229,7 @@
         },
           h('span', { class: 'way', text: way === 'out' ? '→' : way === 'in' ? '←' : '↔' }),
           word ? h('span', { class: 'rel', text: word }) : null,
-          h('span', { class: 'addr', text: p.coord || '' }),
+          h('span', { class: 'addr' }, icon, p.coord || ''),
           h('span', { class: 't', text: end.title || p.title || p.home_address || '' })),
         editable ? h('span', { class: 'conn-tools' },
           h('button', { type: 'button', title: 'Change the label or the note', text: '✎', onclick: () => { if (stationAction(s)()) editConnection(e).catch(fail); } }),
@@ -1734,7 +2238,7 @@
             if (!current()) return;
             connWrite('Delete connection', 'delete_connection', { connection_id: e.connection_id }, current)
               .then((done) => { if (done && current()) openStation(s.placement_id); }).catch(fail);
-          } })) : null);
+          } })) : null), tree);
     };
     return [h('div', { class: 'section-label', text: `Connections in ${conn.tree.tree} · ${all.length}` }), h('div', { class: 'chips conn-chips' }, all.map(chipOf))];
   }
@@ -1819,7 +2323,8 @@
       h('header', { class: 'card-head' },
         h('div', { class: 'card-meta' }, h('span', { class: 'kind-tag', text: conn ? 'Missing mount' : 'Missing Coordinate' }), coordinateHead(null)),
         h('h1', { class: 'title' }, s.title || s.last_title || previous || s.coord),
-        conn ? stationNote() : s.gloss ? h('p', { class: 'station-note', text: s.gloss }) : null),
+      conn ? stationNote() : s.gloss ? h('p', { class: 'station-note', text: s.gloss }) : null,
+      actionButton('Style Card', null, null, { disabled: true, title: 'This mount has no live Card' })),
       h('div', { class: 'md' }, h('p', { class: 'empty', text: `Its Card ${previous} was deleted at home.` }))),
     conn
       ? h('div', { class: 'card-tools' }, connectionChips(), h('div', { class: 'actions' }, ...stationTreeActions()))
@@ -2145,16 +2650,12 @@
 
   /** The cabinet's third section: the Connection trees of the current Workspace. */
   let connectionRailKey;
-  let listedConnections;
   let connectionTreesSig = '';
   let activeConnectionDrawer;
 
   function syncConnectionDrawers() {
-    if (listedConnections !== state.connTrees) {
-      listedConnections = state.connTrees;
-      connectionTreesSig = JSON.stringify((listedConnections || []).map((tree) =>
-        [tree.workspace, tree.tree, tree.title, tree.untitled, tree.locked, tree.mounted, tree.native, tree.purpose, tree.counts]));
-    }
+    connectionTreesSig = JSON.stringify((state.connTrees || []).map((tree) =>
+      [tree.workspace, tree.tree, tree.title, tree.untitled, tree.locked, tree.mounted, tree.native, tree.purpose, tree.counts, treeAppearanceSignature(tree)]));
     const filter = $('#connection-filter')?.value.toLowerCase() || '';
     const key = `${state.workspace}\0${filter}\0${connectionTreesSig}`;
     if (key !== connectionRailKey) {
@@ -2176,23 +2677,28 @@
     const trees = (state.connTrees || []).filter((t) => t.workspace === state.workspace)
       .filter((t) => !filter || `${t.tree} ${t.title} ${t.purpose || ''}`.toLowerCase().includes(filter));
     // The same drawer and the same tree menu as a Topic or Literature tree (D5).
-    box.replaceChildren(...(trees.length ? trees.map((t) => treeMenu.wire(h('button', {
-      class: 'drawer connection' + (t.locked ? ' locked' : ''),
-      title: `${CONN.treeLabel(t)}${t.locked ? ' — locked tree' : ''} · right-click for the tree menu`,
-      'aria-haspopup': 'menu',
-      dataset: { tree: t.tree },
-      onclick: () => { openConnTree(t.tree); openRail(false); },
-    },
-      h('span', { class: 'addr', text: t.tree }),
-      h('span', { class: 't' + (t.untitled ? ' untitled' : ''), text: t.untitled ? '(untitled)' : (t.title || '(untitled)') }),
-      h('span', { class: 'n', text: t.locked ? 'locked' : String(t.mounted + t.native) }),
-      h('span', { class: 'x', text: (t.purpose ? `${t.purpose} · ` : '') + t.counts }),
-    ), connMenuTree(t))) : [h('div', { class: 'empty-hint', text: 'No Connection trees yet — press + c.' })]));
+    box.replaceChildren(...(trees.length ? trees.map((t) => {
+      const el = h('button', {
+        class: 'drawer connection' + (t.locked ? ' locked' : ''),
+        title: `${CONN.treeLabel(t)}${t.locked ? ' — locked tree' : ''} · right-click for the tree menu`,
+        'aria-haspopup': 'menu',
+        dataset: { tree: t.tree },
+        onclick: () => { openConnTree(t.tree); openRail(false); },
+      },
+        h('span', { class: 'addr', text: t.tree }),
+        h('span', { class: 't' + (t.untitled ? ' untitled' : ''), text: t.untitled ? '(untitled)' : (t.title || '(untitled)') }),
+        h('span', { class: 'n', text: t.locked ? 'locked' : String(t.mounted + t.native) }),
+        h('span', { class: 'x', text: (t.purpose ? `${t.purpose} · ` : '') + t.counts }),
+      );
+      const tree = connMenuTree(t);
+      decorateTreeSurface(el, tree, $('.addr', el));
+      return treeMenu.wire(el, tree);
+    }) : [h('div', { class: 'empty-hint', text: 'No Connection trees yet — press + c.' })]));
   }
 
   /** A Connection tree as the tree menu takes it: its root, role, Lock state and name. */
   function connMenuTree(t) {
-    return { root: t.tree, tree: t.tree, kind: 'connection', locked: !!t.locked, title: CONN.treeLabel(t), count: (t.mounted || 0) + (t.native || 0) };
+    return { ...t, root: t.tree, kind: 'connection', locked: !!t.locked, title: CONN.treeLabel(t), count: (t.mounted || 0) + (t.native || 0) };
   }
 
   /** The Coordinate list is read with the Card and host tree. */
@@ -2368,7 +2874,11 @@
     const outbound = (card.outbound || []).filter((link) => !link.broken);
     return {
       ...node, address: card.address, tree: card.tree, title: card.title, workspace: card.workspace,
+      card_id: card.card_id ?? node?.card_id, archive_revision: card.archive_revision,
       kind: card.kind, type: card.type, facet: card.facet, emphasis: card.emphasis, level: card.level, form: card.form,
+      style: card.style, style_id: card.style_id, tree_style: card.tree_style, home_tree_key: card.home_tree_key,
+      tree_style_id: card.tree_style_id, home_tree_id: card.home_tree_id, home_role: card.home_role, home_hue: card.home_hue,
+      can_style_card: card.can_style_card,
       term: card.term, term_role: card.term_facts?.role ?? node?.term_role,
       edge: node?.edge ?? (card.context === 'tree-root' ? 'root' : undefined),
       parent: node?.parent ?? card.parent?.address, excerpt: node?.excerpt ?? card.body?.trim().slice(0, 200),
@@ -2433,32 +2943,36 @@
     if (missing.length) {
       const generation = resolveGeneration;
       const flight = (async () => {
-        let rows;
+        let results;
         try {
           const batches = [];
           // The service bounds a resolve request to 400 targets.
           for (let i = 0; i < missing.length; i += 400) batches.push(missing.slice(i, i + 400));
-          const results = await Promise.all(batches.map(async (batch) => {
+          results = await Promise.all(batches.map(async (batch) => {
             const data = await api('resolve?ats=' + batch.map(enc).join(','));
-            return data.resolved ?? data;
+            return { addresses: batch, resolved: data.resolved ?? data, archive_revision: data.archive_revision };
           }));
-          rows = Object.assign({}, ...results);
         } catch (error) {
           if (!resolveUnavailable(error)) throw error;
           const portableTree = PORTABLE && state.overview?.trees[0]?.tree;
+          let resolved;
           if (portableTree) {
             const entry = await readTree(portableTree, state.revision);
-            rows = missing.map((at) => entry.byAddress.get(at));
+            resolved = missing.map((at) => entry.byAddress.get(at));
           } else {
-            rows = await Promise.all(missing.map((at) => legacyResolve(at, undefined, false)));
+            resolved = await Promise.all(missing.map((at) => legacyResolve(at, undefined, false)));
           }
+          results = [{ addresses: missing, resolved }];
         }
         if (generation !== resolveGeneration) return false;
         let changed = false;
-        for (const [index, at] of missing.entries()) {
-          if (Array.isArray(rows) || Object.hasOwn(rows, at)) {
-            rememberResolved(at, (Array.isArray(rows) ? rows[index] : rows[at]) ?? { exists: false });
-            changed ||= Boolean(lookupNode(at)) || missingNodes.has(at);
+        for (const { addresses: batch, resolved, archive_revision } of results) {
+          if (staleAppearance(archive_revision)) continue;
+          for (const [index, at] of batch.entries()) {
+            if (Array.isArray(resolved) || Object.hasOwn(resolved, at)) {
+              rememberResolved(at, (Array.isArray(resolved) ? resolved[index] : resolved[at]) ?? { exists: false });
+              changed ||= Boolean(lookupNode(at)) || missingNodes.has(at);
+            }
           }
         }
         return changed;
@@ -2535,6 +3049,7 @@
     Object.assign(state, { card, conn, pointer, activeCoordId, homeExtras, routeHash: hash, lensHome: null, companionHome: null });
     setMapTree(prepared);
     if (card) {
+      rememberCardAppearance(card);
       const summary = cardSummary(card, lookupNode(card.address));
       if (!prepared?.byAddress.has(card.address)) state.resolvedCache.set(card.address, summary);
       nav.remember(CONN.parseHash(hash), summary);
@@ -2597,6 +3112,11 @@
     state.activeLocks = overview.active_locks || [];
     state.lockIntegrity = overview.lock_integrity;
     state.overview = overview;
+    if (!staleAppearance(overview.revision)) {
+      if (overview.styles) replaceStyles(new Map(Object.entries(overview.styles)), overview.revision);
+      if (changed) state.treeMeta = new Map();
+      for (const tree of overview.trees) rememberTreeAppearance({ ...tree, archive_revision: overview.revision });
+    }
     state.overviewTreesById = new Map(overview.trees.map((tree) => [tree.tree, tree]));
     state.overviewRoots = new Map(overview.trees.map((tree) => [tree.root, rootSummary(tree)]));
     state.prints = prints;
@@ -2671,6 +3191,7 @@
           if (!initial) takeOverview(overview, prints);
           committed = true;
           state.connTrees = listing.trees;
+          for (const tree of listing.trees) rememberTreeAppearance({ ...tree, archive_revision: listing.archive_revision });
           const spreadChanged = remote && spreads.take(remote, spreadStamp);
           if (remote) {
             hydrateSpreads(true);
@@ -3362,7 +3883,7 @@
     const trees = state.overview.trees.filter((tree) => (tree.workspace || 'human') === state.workspace);
     const locks = effectiveLocks();
     const treesSig = JSON.stringify([state.overview.workspaces, trees.map((tree) =>
-      [tree.tree, tree.root, tree.kind, tree.title, tree.excerpt, tree.count, tree.locked, tree.literature_type, tree.literature_types])]);
+      [tree.tree, tree.root, tree.kind, tree.title, tree.excerpt, tree.count, tree.locked, tree.literature_type, tree.literature_types, treeAppearanceSignature(tree)])]);
     const locksSig = JSON.stringify([locks.locks.filter((lock) => !lock.unlocked_at)
       .map((lock) => [lock.root, lock.lock_id, lock.seal, lock.seal_intact]), locks.integrity]);
     const railKey = `${state.workspace}\0${treesSig}\0${locksSig}`;
@@ -3399,8 +3920,8 @@
         tree.excerpt ? h('span', { class: 'x', text: tree.excerpt }) : null,
         lockBand('drawer', tree, lock),
       );
-      treeMenu.wire(el, tree);
-      return el;
+      decorateTreeSurface(el, tree, $('.addr', el));
+      return treeMenu.wire(el, tree);
     };
     const fill = (id, kind, hint) => {
       const list = trees.filter((tree) => tree.kind === kind);
@@ -3623,9 +4144,15 @@
     }
   }
 
+  let deskSignature;
   function renderDesk() {
     const agent = state.workspace === 'agent';
     const trees = state.overview.trees.filter((tree) => (tree.workspace || 'human') === state.workspace);
+    const connections = (state.connTrees || []).filter((tree) => tree.workspace === state.workspace);
+    const signature = JSON.stringify([state.workspace, state.locksPrint, [...trees, ...connections].map((tree) =>
+      [tree, treeAppearanceSignature(tree)])]);
+    if (signature === deskSignature) return;
+    deskSignature = signature;
     const zone = (kind) => trees.filter((tree) => tree.kind === kind);
     const largest = Math.max(1, ...trees.map((tree) => tree.count));
     // A stack shows a stamp for each kind of non-Idea Card it holds, with a tally past one.
@@ -3635,32 +4162,36 @@
     // A bigger tree is a thicker stack: up to four sheets under the face. A Locked tree's stack wears
     // a paper band with its seal across every sheet and the root's face (S05, #128); the band says
     // `locked` and the seal's 12 characters in words. The stack opens the same tree menu as its drawer.
-    const stack = (tree) => treeMenu.wire(h('button', {
-      class: 'stack ' + tree.kind + (tree.locked ? ' locked' : ''), onclick: () => go(tree.root),
-      dataset: { shelved: 'stack:' + tree.root },
-      title: `${tree.title}${tree.locked ? ' — locked tree' : ''} · right-click for the tree menu`, 'aria-haspopup': 'menu',
-    },
-      tree.count > 6 ? h('span', { class: 'sheet s4' }) : null,
-      tree.count > 2 ? h('span', { class: 'sheet s3' }) : null,
-      tree.count > 1 ? h('span', { class: 'sheet s2' }) : null,
-      h('span', { class: 'face' },
-        h('span', { class: 'kind', text: `${tree.kind === 'literature' ? 'Literature' : 'Topic'} · ${tree.root}` }),
-        h('span', { class: 't', text: tree.title || '(untitled)' }),
-        tree.excerpt ? h('span', { class: 'x', text: tree.excerpt }) : null,
-        h('span', { class: 'foot' },
-          h('span', { class: 'types' },
-            h('span', { class: 'count', text: `${tree.count} card${tree.count === 1 ? '' : 's'}` }),
-            tally('event', tree.events),
-            tally('finding', tree.findings),
-            tally('model', tree.models),
-            tally('term', tree.terms),
+    const stack = (tree) => {
+      const el = h('button', {
+        class: 'stack ' + tree.kind + (tree.locked ? ' locked' : ''), onclick: () => go(tree.root),
+        dataset: { shelved: 'stack:' + tree.root },
+        title: `${tree.title}${tree.locked ? ' — locked tree' : ''} · right-click for the tree menu`, 'aria-haspopup': 'menu',
+      },
+        tree.count > 6 ? h('span', { class: 'sheet s4' }) : null,
+        tree.count > 2 ? h('span', { class: 'sheet s3' }) : null,
+        tree.count > 1 ? h('span', { class: 'sheet s2' }) : null,
+        h('span', { class: 'face' },
+          h('span', { class: 'kind', text: `${tree.kind === 'literature' ? 'Literature' : 'Topic'} · ${tree.root}` }),
+          h('span', { class: 't', text: tree.title || '(untitled)' }),
+          tree.excerpt ? h('span', { class: 'x', text: tree.excerpt }) : null,
+          h('span', { class: 'foot' },
+            h('span', { class: 'types' },
+              h('span', { class: 'count', text: `${tree.count} card${tree.count === 1 ? '' : 's'}` }),
+              tally('event', tree.events),
+              tally('finding', tree.findings),
+              tally('model', tree.models),
+              tally('term', tree.terms),
+            ),
+            h('span', { class: 'gauge', title: `${tree.count} of the ${largest} cards in the largest tree` },
+              h('i', { style: `width: ${Math.max(6, Math.round(100 * tree.count / largest))}%` })),
           ),
-          h('span', { class: 'gauge', title: `${tree.count} of the ${largest} cards in the largest tree` },
-            h('i', { style: `width: ${Math.max(6, Math.round(100 * tree.count / largest))}%` })),
         ),
-      ),
-      lockBand('desk', tree, tree.locked ? ZtLock.activeLock(effectiveLocks(), tree.root) : null),
-    ), tree);
+        lockBand('desk', tree, tree.locked ? ZtLock.activeLock(effectiveLocks(), tree.root) : null),
+      );
+      decorateTreeSurface(el, tree, $('.kind', el));
+      return treeMenu.wire(el, tree);
+    };
     const newStack = (label, key, action) => h('button', { class: 'stack new', onclick: action },
       h('span', { class: 'face' }, h('span', { class: 'plus', text: '+' }), h('span', { text: label }), h('kbd', { text: key })));
     const zoneHead = (kind, label) => h('h2', { class: 'zone-head ' + kind }, h('span', { text: label }), h('span', { class: 'n', text: String(zone(kind).length) }));
@@ -3701,7 +4232,7 @@
       .slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
     const stack = (t) => {
       const count = (t.mounted || 0) + (t.native || 0);
-      return treeMenu.wire(h('button', {
+      const el = h('button', {
         class: 'stack connection' + (t.locked ? ' locked' : ''), onclick: () => openConnTree(t.tree),
         title: `${CONN.treeLabel(t)}${t.locked ? ' — locked tree' : ''} · right-click for the tree menu`, 'aria-haspopup': 'menu',
       },
@@ -3715,7 +4246,10 @@
           h('span', { class: 'foot' }, h('span', { class: 'types' },
             h('span', { class: 'count', text: `${count} station${count === 1 ? '' : 's'}` }))),
         ),
-      ), connMenuTree(t));
+      );
+      const tree = connMenuTree(t);
+      decorateTreeSurface(el, tree, $('.kind', el));
+      return treeMenu.wire(el, tree);
     };
     const blank = h('button', { class: 'stack new', onclick: () => newConnectionTree().catch(fail) },
       h('span', { class: 'face' }, h('span', { class: 'plus', text: '+' }), h('span', { text: 'New Connection tree' }), h('kbd', { text: 'c' })));
@@ -3774,14 +4308,18 @@
 
     function content(el, card, n, outline) {
       if (card.station) { stationContent(el, card, n); return; }
+      el.ztCardId = card?.card_id ?? card?.coordinate?.card_id ?? card?.station?.cardId ?? null;
       const external = card.links.filter((target) => !outline.card.has(target)).length;
       const occurrence = card.coordinate;
       const home = card.homeAddress || card.address;
+      const appearance = cardAppearance(card, { host: state.tree });
       // Every coordinate of the Card on its top row; @N only for places the page could not draw.
-      const places = placesOf(home, { id: coordId(occurrence), coord: card.address, tree: state.tree.tree });
+      const places = appearance.missing ? { list: [{ coord: card.address, tree: state.tree.tree, current: true, status: 'missing' }] }
+        : placesOf(home, { id: coordId(occurrence), coord: card.address, tree: state.tree.tree }, appearance);
       const others = Math.max(0, (occurrence?.places ?? places.list.length) - places.list.length);
-      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.inbound, external, card.excerpt, occurrence?.repeatCount, others, placesKey(places)].join('\u0001');
+      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, external, card.excerpt, occurrence?.repeatCount, occurrence?.gloss, others, placesKey(places), appearanceSignature(appearance)].join('\u0001');
       setClass(el, ['node', n.lod, 'role-' + n.role,
+        appearance.missing ? 'missing' : '',
         card.edge === 'root' ? 'root ' + card.kind : '',
         card.type && card.type !== 'idea' ? 'type-' + card.type + hubClass(card) : '',
         card.facet ? 'model-part' : '',
@@ -3798,29 +4336,31 @@
         text: '+' + n.folded,
       }) : null;
       const title = h('span', { class: 't' + (card.title ? '' : ' untitled') }, card.title ? titleNodes(card.title) : 'untitled');
+      const gone = appearance.missing ? h('span', { class: 'badge missing', text: 'missing' }) : null;
+      const gloss = appearance.missing && occurrence?.gloss ? h('span', { class: 'gloss', text: occurrence.gloss }) : null;
+      const type = appearance.missing ? null : typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form);
       const repeat = repeatBadge(occurrence?.repeatCount);
       if (n.lod === 'slip') {
-        el.replaceChildren(...[placeTop(places, n.lod), title, repeat, morePlaces(card.address, others, coordId(occurrence)), typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form), fold].filter(Boolean));
+        el.replaceChildren(...[placeTop(places, n.lod), title, gone, gloss, repeat, morePlaces(card.address, others, coordId(occurrence)), type, fold].filter(Boolean));
+        applyCardAppearance(el, appearance);
         return;
       }
       el.replaceChildren(...[
         h('span', { class: 'top' },
           placeTop(places, n.lod),
           h('span', { class: 'badges' },
-            repeat, morePlaces(card.address, others, coordId(occurrence)),
-            typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form),
+            gone, repeat, morePlaces(card.address, others, coordId(occurrence)), type,
             card.inbound ? h('span', { class: 'badge in', title: `Referred by ${card.inbound}`, text: '←' + card.inbound }) : null,
             external ? h('span', { class: 'badge', title: 'Links to other trees', text: '↗' + external }) : null,
             fold,
           ),
         ),
         title,
+        gloss,
         n.lod === 'focus' && card.excerpt ? h('span', { class: 'x', text: card.excerpt }) : null,
       ].filter(Boolean));
+      applyCardAppearance(el, appearance);
     }
-
-    /** What a Map card's top row shows, for its repaint signature. */
-    const placesKey = (places) => places.list.map((c) => c.coord + (c.home ? '^' : '') + (c.current ? '*' : '')).join(',');
 
     /**
      * A Map card's top row: every coordinate of its Card, home first, then the place drawn here,
@@ -3844,23 +4384,26 @@
      * mounted tree root as a portal that names its tree.
      */
     function stationContent(el, card, n) {
+      el.ztCardId = card?.card_id ?? card?.coordinate?.card_id ?? card?.station?.cardId ?? null;
       const st = card.station;
-      setClass(el, ['node', n.lod, 'role-' + n.role, 'station', st.origin, st.role,
-        st.status === 'missing' ? 'missing' : '', st.portal ? 'portal' : '', st.gloss ? 'glossed' : '',
-        card.type && card.type !== 'idea' ? 'type-' + card.type : '',
+      const appearance = cardAppearance(card, { host: state.conn?.tree });
+      const { missing } = appearance;
+      const origin = missing || appearance.foreign || st.origin === 'root' ? st.origin : 'native';
+      setClass(el, ['node', n.lod, 'role-' + n.role, 'station', origin, st.role,
+        missing ? 'missing' : '', st.portal ? 'portal' : '', st.gloss ? 'glossed' : '',
+        card.type && card.type !== 'idea' ? 'type-' + card.type + hubClass(card) : '',
+        card.facet ? 'model-part' : '',
         n.folded ? 'folded' : '',
         state.linkedIn && state.linkedIn.has(n.address) ? 'in' : '',
         state.linkedOut && state.linkedOut.has(n.address) ? 'out' : '',
       ].filter(Boolean).join(' '));
-      const missing = st.status === 'missing';
       // Every coordinate of the Card on its top row, as on any card; a missing mount has only its own.
       const here = { id: st.id, coord: card.address, tree: thisTree() };
-      const places = missing ? { list: [{ ...here, home: false, current: true }], complete: true } : placesOf(st.home, here);
+      const places = missing ? { list: [{ ...here, home: false, current: true, status: 'missing' }], complete: true } : placesOf(st.home, here, appearance);
       const others = missing ? 0 : Math.max(0, (st.places || 1) - places.list.length);
-      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.inbound, card.excerpt, st.home, st.status, st.gloss, st.hue, st.places, st.repeatCount, st.isFiling, others, placesKey(places)].join('\u0001');
+      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, card.excerpt, st.home, st.status, st.gloss, st.portal?.kind, st.portal?.tree, st.places, st.repeatCount, st.isFiling, others, placesKey(places), appearanceSignature(appearance)].join('\u0001');
       if (el.dataset.sig === signature) return;
       el.dataset.sig = signature;
-      el.style.setProperty('--tree-h', st.hue);
       el.title = (missing ? `Missing mount: ${st.home} was deleted at home` : `${card.title} · from ${st.home}`)
         + (st.gloss ? `\n\n${st.gloss}` : '') + (card.excerpt ? `\n\n${card.excerpt}` : '');
       const fold = n.folded ? h('span', { class: 'badge fold', title: `${n.folded} more station${n.folded === 1 ? '' : 's'} filed behind`, text: '+' + n.folded }) : null;
@@ -3868,8 +4411,10 @@
       const gone = missing ? h('span', { class: 'badge missing', title: 'Its Card was deleted at home; the station keeps its place, note and connections', text: 'missing' }) : null;
       const portal = st.portal ? h('span', { class: 'badge portal', text: CONN.portalLabel({ portal: st.portal }) }) : null;
       const repeat = repeatBadge(st.repeatCount);
+      const type = missing ? null : typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form);
       if (n.lod === 'slip') {
-        el.replaceChildren(...[placeTop(places, n.lod), title, gone, repeat, morePlaces(card.address, others, st.id), fold].filter(Boolean));
+        el.replaceChildren(...[placeTop(places, n.lod), title, gone, repeat, morePlaces(card.address, others, st.id), type, fold].filter(Boolean));
+        applyCardAppearance(el, appearance);
         return;
       }
       el.replaceChildren(...[
@@ -3877,7 +4422,7 @@
           placeTop(places, n.lod),
           h('span', { class: 'badges' },
             gone, portal, repeat, morePlaces(card.address, others, st.id),
-            typeStamp(card.type, null),
+            type,
             card.inbound ? h('span', { class: 'badge in', title: `${card.inbound} tree connection(s) point here`, text: '←' + card.inbound }) : null,
             fold,
           ),
@@ -3886,6 +4431,7 @@
         n.lod === 'focus' && st.gloss ? h('span', { class: 'gloss', text: st.gloss }) : null,
         n.lod === 'focus' && card.excerpt ? h('span', { class: 'x', text: card.excerpt }) : null,
       ].filter(Boolean));
+      applyCardAppearance(el, appearance);
     }
 
     /** The Connection tree being drawn, for the coordinates of its stations. */
@@ -3899,24 +4445,26 @@
      */
     function mapStamps(coords, shorten = (c) => c.coord) {
       const stamp = (c) => {
-        const role = CONN.roleOf(c.tree);
+        const tree = coordinateTree(c);
+        const role = tree.home_role ?? CONN.roleOf(tree.tree);
+        const style = resolveTreeStyle(tree);
         const el = h('span', {
           class: 'stamp mini coord ' + role + (c.current ? ' current' : ''), role: 'button', tabindex: '0',
-          dataset: { address: c.coord }, style: `--tree-h:${CONN.treeHue(c.tree, role)}`,
+          dataset: { address: c.coord },
           title: `${c.coord}${c.home ? ' · home' : ''}${c.current ? ' · this place' : ''} · press to copy`,
-          'aria-label': `Copy ${c.coord}${c.home ? ', home' : ''}${c.current ? ', current location' : ''}`,
+          'aria-label': `Copy ${c.coord}${c.home ? ', home' : ''}${c.current ? ', current location' : ''}${style?.name ? `, ${style.name}` : ''}`,
           onclick: (event) => { event.stopPropagation(); copyAddress(c.coord, el).catch(fail); },
           onkeydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); copyAddress(c.coord, el).catch(fail); } },
-        }, h('span', { class: 'addr-text', text: shorten(c) }), h('span', { class: 'addr-said', role: 'status' }));
-        return el;
+        }, appearanceIcon(style, 'zt-tree-icon'), h('span', { class: 'addr-text', text: shorten(c) }), h('span', { class: 'addr-said', role: 'status' }));
+        return applyTreeInk(el, tree);
       };
       const ordered = [...coords].sort((a, b) => (a.home ? 0 : 1) - (b.home ? 0 : 1));
-      const tab = (c) => h('span', {
-        class: 'open-tab mini', role: 'button', tabindex: '0', style: `--tree-h:${CONN.treeHue(c.tree, CONN.roleOf(c.tree))}`,
+      const tab = (c) => applyTreeInk(h('span', {
+        class: 'open-tab mini', role: 'button', tabindex: '0',
         title: `Show ${c.coord} in ${treeName(c.tree)}`, 'aria-label': `Show ${c.coord} in ${treeName(c.tree)}`,
         onclick: (event) => { event.stopPropagation(); Promise.resolve().then(() => openPlace(c)).catch(fail); },
         onkeydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openPlace(c); } },
-      }, '↗');
+      }, '↗'), coordinateTree(c));
       return h('span', { class: 'stamps mini' }, ...ordered.flatMap((c) => (c.current ? [stamp(c)] : [stamp(c), tab(c)])));
     }
 
@@ -3980,6 +4528,12 @@
         onpointerleave: bundle ? null : () => { if (hovered === address) { hovered = null; paintEdges(drawn); } },
       });
       if (!bundle && !state.conn) wireDrag(el, address);
+      if (!bundle) wireCardStyle(el, () => {
+        const card = state.outline?.card.get(address);
+        const place = card?.station ?? card?.coordinate;
+        const home = place?.status === 'missing' ? null : place?.home ?? card?.homeAddress ?? card?.address;
+        return { at: home, cardId: el.ztCardId ?? lookupNode(home)?.card_id ?? null };
+      });
       els.set(address, el);
       $('#nodes').append(el);
       return el;
@@ -5155,8 +5709,10 @@
 
     function content(el, address) {
       const node = lookupNode(address) || { title: address };
+      el.ztCardId = node?.card_id ?? null;
       const links = node.links?.length || 0;
-      const signature = [node.title, node.type, node.facet, node.emphasis, node.level, node.excerpt, links, node.inbound, node.workspace, node.edge, node.kind].join('\u0001');
+      const appearance = cardAppearance(node);
+      const signature = [node.title, node.type, node.facet, node.emphasis, node.level, node.form, node.excerpt, links, node.inbound, node.workspace, node.edge, node.kind, placesKey(placesOf(address)), appearanceSignature(appearance)].join('\u0001');
       if (el.dataset.sig === signature) return;
       el.dataset.sig = signature;
       const stock = (node.edge === 'root' ? ['root', node.kind] : [])
@@ -5183,6 +5739,7 @@
           onclick: (event) => { event.stopPropagation(); sendToBox(address); },
         }, '↩'),
       );
+      applyCardAppearance(el, appearance);
     }
 
     function make(address) {
@@ -5194,6 +5751,7 @@
       el.addEventListener('pointerenter', () => { if (!drag) { hovered = address; paintThreads(); } });
       el.addEventListener('pointerleave', () => { if (hovered === address) { hovered = null; paintThreads(); } });
       el.addEventListener('keydown', (event) => { if (event.key === 'Enter') go(address); });
+      wireCardStyle(el, () => ({ at: address, cardId: el.ztCardId ?? lookupNode(address)?.card_id ?? null }));
       return el;
     }
 
@@ -6514,6 +7072,13 @@
     const kindLabel = { topic: 'Topic', literature: 'Literature', regular: 'Card' }[card.kind];
     const md = renderedBody(card);
     const regular = card.context === 'regular';
+    const appearance = cardAppearance(card, {
+      host: state.conn?.tree ?? state.tree, station: subject.station ?? currentCoordinate(),
+    });
+    const rootTree = card.context === 'tree-root' ? {
+      tree: appearance.homeKey, tree_id: appearance.homeTreeId, workspace: card.workspace,
+      tree_style: card.tree_style, can_style_tree: card.can_style_tree,
+    } : null;
     // S05 (#128): a write the Card's Lock state refuses stays in its place but disabled, its title
     // naming the Locked tree (or the pinning trees and their source Cards); the lock line under
     // the actions says it in words and offers the lock panel. Reading, linking, the Table and
@@ -6532,8 +7097,9 @@
     // Back brings the card in from the left, forward from the right; one carried from the
     // search tray is already in the hand and just lands.
     const arrival = state.landing ? ' landed' : nav.step < 0 ? ' from-back' : nav.step > 0 ? ' from-fwd' : '';
+    const rootClass = card.context === 'tree-root' ? ' root' : '';
     state.landing = false;
-    reader.replaceChildren(h('article', { class: 'card' + arrival + ' ' + card.kind + (card.workspace === 'agent' ? ' agent-ws' : '') + (card.type && card.type !== 'idea' ? ' type-' + card.type + hubClass(card) : '') + (card.model ? ' in-model' : '') },
+    reader.replaceChildren(h('article', { class: 'card' + arrival + ' ' + card.kind + rootClass + (card.workspace === 'agent' ? ' agent-ws' : '') + (card.type && card.type !== 'idea' ? ' type-' + card.type + hubClass(card) : '') + (card.model ? ' in-model' : '') },
       card.model ? modelTabs(card) : null,
       card.type === 'hub' ? h('div', { class: 'guide-tab' + hubClass(card), title: `${(HUB_LEVELS[card.level] || {}).label || 'hub'} hub — ${(HUB_LEVELS[card.level] || {}).note || 'set its level with lv'}`, text: (HUB_LEVELS[card.level] || {}).label || 'hub' }) : null,
       h('header', { class: 'card-head' },
@@ -6602,6 +7168,12 @@
           cls: 'study-btn',
         }) : null,
         actionButton('Edit', 'e', editCard, writeOpts('edit', { primary: true })),
+        actionButton(rootTree ? 'Style Card' : 'Style', null, () => openCardStyle(card), {
+          disabled: !!PORTABLE || !card.can_style_card || appearance.missing, title: 'Choose a style for this Card',
+        }),
+        rootTree ? actionButton('Tree appearance', null, () => openTreeAppearance(rootTree), {
+          disabled: !canStyleTree(rootTree), title: 'Choose the appearance of this Tree',
+        }) : null,
         card.workspace === 'agent' && ZtFeatures.allows(state.features, 'reply') ? actionButton('Reply', 'r', replyTo, {
           title: 'Answer this agent Card with a human Card: 印证, 反驳, 放宽, or 对应, then the Link back',
           cls: 'reply-btn',
@@ -6637,6 +7209,7 @@
         },
       }, h('summary', { text: 'Stored Markdown' })),
     ));
+    applyCardAppearance($('.card-head', reader), appearance);
     reader.scrollTop = 0;
     // Paint the distant slot from the answer already read for this Card, and ask for one when the
     // read has none yet: the request resolves on its own and repaints only the slot. A tree root
@@ -7261,13 +7834,26 @@
             headline(b),
             lentFlag(),
           ]);
-      node.zt = { level: lv, full: lv === 'far' ? null : [...node.childNodes], tab: lv === 'far' ? null : asTab() };
+      // Blocks with a concrete head Card carry that Card's style.
+      const head = b.head && !PLAIN[b.kind] ? b.head : null;
+      node.zt = { level: lv, head, full: lv === 'far' ? null : [...node.childNodes], tab: lv === 'far' ? null : asTab() };
+      styleBlockTile(node);
       node.style.setProperty('--tilt', `${ZtLayout.tilt(b.head)}deg`);
       // Pointing at a card draws its own lines and lifts every card it is linked with.
       const linked = new Set([b.id, ...(flags ? [...flags.left, ...flags.right].map((f) => f.block) : [])]);
       node.addEventListener('mouseenter', () => { clearTimeout(hideTimer); lift(linked); if (drawnFor !== b.id) draw(b.id); });
       node.addEventListener('mouseleave', () => { if (!pairsCard.classList.contains('shown')) { unlift(); if (drawnFor != null) draw(null); } });
       nodes.set(b.id, node);
+    }
+    const unread = [...nodes.values()].map((node) => node.zt.head).filter((at) => at && needsSummary(at));
+    if (unread.length) hydrateNodes(unread).then(() => {
+      for (const node of nodes.values()) if (node.isConnected) styleBlockTile(node);
+    }).catch(fail);
+
+    function styleBlockTile(node) {
+      const at = node.zt.head;
+      const summary = at === card.address ? card : at ? lookupNode(at) : null;
+      if (summary) applyCardAppearance(node, { cardStyle: resolveCardStyle(summary) });
     }
     // The lines lie under the cards and the stations over them, all on one layer, scaled as a whole
     // when the tree is wider than the board.
@@ -7643,6 +8229,7 @@
           node.classList.toggle('level-far', small);
           node.classList.toggle('shrunk', small);
           node.replaceChildren(...(small ? node.zt.tab : node.zt.full).filter(Boolean));
+          styleBlockTile(node);
         }
         node.style.left = `${p.x}px`;
         node.style.top = `${p.y}px`;
@@ -7821,7 +8408,10 @@
     const pending = api(cardReadPath(address, via) + '&places=1', undefined, signal);
     const card = await pending;
     if (cards && !signal?.aborted && revision === cardRevision() && cards === cardCache.cards
-      && sameRevision(card, revision) && !cards.has(key)) lruSet(cards, key, pending, MAX_CARD_CACHE);
+      && sameRevision(card, revision)) {
+      rememberCardAppearance(card);
+      if (!cards.has(key)) lruSet(cards, key, pending, MAX_CARD_CACHE);
+    }
     return card;
   }
 
@@ -7833,6 +8423,7 @@
     if (cached) return cached;
     const pending = api(cardReadPath(address, via)).then((card) => {
       requireCoherent(sameRevision(card, revision) && cardRevision() === revision && cards === cardCache.cards);
+      rememberCardAppearance(card);
       return card;
     });
     pending.catch(discard);
@@ -8859,6 +9450,316 @@
     };
   }
 
+  const STARTER_STYLES = [
+    { name: 'Revisit', fill: '#f7d6dc', edge: '#8b1e2f', svg: '<svg viewBox="0 0 24 24"><path d="M12 2L22 12L12 22L2 12Z" fill="currentColor"/></svg>' },
+    { name: 'Compare', fill: '#dbeafe', edge: '#1e40af', svg: '<svg viewBox="0 0 24 24"><path d="M4 8H20M4 16H20" fill="none" stroke="currentColor" stroke-width="3"/></svg>' },
+    { name: 'Question', fill: '#fef3c7', edge: '#92400e', svg: '<svg viewBox="0 0 24 24"><path d="M7 8A5 5 0 1 1 16 11Q12 14 12 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="20" r="1" fill="currentColor"/></svg>' },
+    { name: 'Core', fill: '#dcfce7', edge: '#166534', svg: '<svg viewBox="0 0 24 24"><path d="M12 2L15 9L23 9L17 14L19 22L12 17L5 22L7 14L1 9L9 9Z" fill="currentColor"/></svg>' },
+  ];
+
+  function canStyleTree(tree) {
+    const meta = state.treeMeta.get(tree.tree_id ?? tree.tree);
+    return !PORTABLE && (tree.can_style_tree ?? meta?.can_style_tree) === true;
+  }
+
+  function openTreeAppearance(tree) {
+    if (!canStyleTree(tree)) return;
+    const meta = state.treeMeta.get(tree.tree_id ?? tree.tree);
+    return openStylePicker({
+      tree: true, workspace: tree.workspace ?? meta?.workspace,
+      selected: styleId(resolveTreeStyle(tree)),
+      path: 'tree/style', target: { tree: tree.tree_id ?? meta?.tree_id ?? tree.tree },
+    });
+  }
+
+  function openCardStyle(card) {
+    if (PORTABLE || !card?.can_style_card) return;
+    return openStylePicker({
+      workspace: card.workspace, selected: styleId(resolveCardStyle(card)),
+      path: 'card/style', target: { at: card.card_id ?? card.address },
+    });
+  }
+
+  function wireCardStyle(el, targetOf) {
+    if (PORTABLE) return;
+    const open = (event) => {
+      if (event.target.closest('.open-tab, .stamp, .put-back, .more-places')) return;
+      const target = targetOf();
+      const verifyIdentity = typeof target !== 'string';
+      const { at, cardId: expectedCardId } = verifyIdentity ? target ?? {} : { at: target };
+      if (!at) return;
+      event.preventDefault();
+      event.stopPropagation();
+      api('card?at=' + enc(at)).then((card) => {
+        if (verifyIdentity && (!expectedCardId || card?.card_id !== expectedCardId)) return;
+        rememberCardAppearance(card);
+        return openCardStyle(card);
+      }).catch(fail);
+    };
+    el.addEventListener('contextmenu', open);
+    el.addEventListener('keydown', (event) => {
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) open(event);
+    });
+  }
+
+  function openStyleDialog(dialog, first) {
+    const previous = document.activeElement;
+    const remove = openOverlay(dialog);
+    const close = () => {
+      remove();
+      if (previous?.isConnected) previous.focus();
+    };
+    dialog.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!dialog.hasAttribute('aria-busy')) close();
+      } else if (event.key === 'Tab') {
+        const controls = [...dialog.querySelectorAll('button:enabled, input:enabled, textarea:enabled')];
+        const firstControl = controls[0];
+        const last = controls.at(-1);
+        if (!firstControl || document.activeElement === (event.shiftKey ? firstControl : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : firstControl)?.focus();
+        }
+      }
+    });
+    first.focus();
+    return close;
+  }
+
+  async function styleLibrary(workspace) {
+    // The full library also tells the appearance cache which definitions were deleted.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { styles, archive_revision: revision } = await api('styles');
+      if (replaceStyles(new Map(styles.map((style) => [styleId(style), style])), revision)) {
+        return styles.filter((style) => style.workspace === workspace);
+      }
+    }
+    requireCoherent(false);
+  }
+
+  async function openStylePicker({ tree, workspace, selected, path, target }) {
+    if (!WORKSPACES[workspace]) return;
+    let styles = await styleLibrary(workspace);
+    if (!styles.some((style) => styleId(style) === selected)) selected = null;
+    const title = tree ? 'Tree appearance' : 'Style Card';
+    const options = h('ul', { class: 'zt-style-options' });
+    const filter = h('input', {
+      type: 'search', placeholder: 'Search styles', 'aria-label': 'Search styles',
+      autocomplete: 'off', style: 'width:100%;margin:6px 0 8px', oninput: draw,
+    });
+    const message = h('p', { class: 'msg err', role: 'status', hidden: true });
+    const cancel = h('button', { class: 'btn', type: 'button', text: 'Close', onclick: () => close() });
+    const actions = h('div', { class: 'zt-style-presets', 'aria-label': 'Starter styles', style: 'gap:8px;margin:8px 0' });
+    const add = h('button', { class: 'btn', type: 'button', text: '+ New style…', onclick: () => edit() });
+    const dialog = h('div', {
+      class: tree ? 'zt-tree-appearance' : 'zt-style-picker', role: 'dialog', 'aria-modal': 'true', 'aria-label': title,
+    }, h('div', { class: 'dlg-head' }, h('h3', { text: title }), cancel), filter, options, message, actions, add);
+    const close = openStyleDialog(dialog, filter);
+    draw();
+
+    async function apply(id) {
+      await api(path, { ...target, style_id: id });
+      close();
+      await refresh();
+    }
+
+    async function run(change) {
+      if (dialog.hasAttribute('aria-busy')) return;
+      dialog.setAttribute('aria-busy', 'true');
+      message.hidden = true;
+      filter.disabled = true;
+      dialog.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+      try {
+        await change();
+      } catch (error) {
+        message.textContent = error.message;
+        message.hidden = false;
+      } finally {
+        dialog.removeAttribute('aria-busy');
+        filter.disabled = false;
+        dialog.querySelectorAll('button').forEach((button) => { button.disabled = false; });
+        if (dialog.isConnected && !dialog.contains(document.activeElement)) filter.focus();
+      }
+    }
+
+    function edit(style) {
+      openStyleEditor(workspace, style, async () => {
+        styles = await styleLibrary(workspace);
+        if (!styles.some((entry) => styleId(entry) === selected)) selected = null;
+        draw();
+      });
+    }
+
+    function draw() {
+      const search = filter.value.trim().toLocaleLowerCase();
+      const matches = styles.filter((style) => style.name.toLocaleLowerCase().includes(search));
+      const row = (style) => {
+        const id = styleId(style);
+        const label = style?.name ?? (tree ? 'Automatic palette' : 'Use default');
+        const swatch = h('span', { class: 'zt-style-swatch', 'aria-hidden': 'true' });
+        if (hexColor(style?.fill)) swatch.style.setProperty('--zt-fill', style.fill);
+        if (hexColor(style?.edge)) swatch.style.setProperty('--zt-edge', style.edge);
+        return h('li', { style: 'display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px' },
+          h('button', {
+            class: 'zt-style-option', type: 'button', 'aria-pressed': String(id === selected),
+            onclick: () => run(() => apply(id)),
+          }, swatch, appearanceIcon(style), h('span', { text: label, style: 'overflow-wrap:anywhere' })),
+          style ? h('button', { class: 'mini-btn', type: 'button', text: 'Edit…', 'aria-label': `Edit ${label}`, onclick: () => edit(style) }) : null);
+      };
+      options.replaceChildren(row(null), ...matches.map(row));
+      if (search && !matches.length) options.append(h('li', { class: 'empty-hint', text: 'No matching styles' }));
+      if (!tree) actions.replaceChildren(...STARTER_STYLES.filter((preset) =>
+        !styles.some((style) => style.name.toLocaleLowerCase() === preset.name.toLocaleLowerCase())
+        && preset.name.toLocaleLowerCase().includes(search)).map((preset) => h('button', {
+        class: 'mini-btn', type: 'button', title: `Create and apply ${preset.name}`, 'aria-label': `Create and apply ${preset.name}`,
+        style: 'width:auto;padding:0 6px',
+        onclick: () => run(async () => {
+          const { style } = await api('styles/create', { workspace, ...preset });
+          styles = [...styles, style];
+          try { await apply(styleId(style)); }
+          catch (error) {
+            draw();
+            await refresh();
+            throw error;
+          }
+        }),
+      }, appearanceIcon(preset), h('span', { text: preset.name }))));
+    }
+  }
+
+  function openStyleEditor(workspace, style, onChange) {
+    const id = styleId(style);
+    const title = id ? 'Edit style' : 'New style';
+    const name = h('input', { type: 'text', required: true, autocomplete: 'off' });
+    name.value = style?.name ?? '';
+    const icon = h('textarea', { rows: 4, spellcheck: 'false', placeholder: '<svg viewBox="0 0 24 24">…</svg>' });
+    icon.value = style?.svg ?? '';
+    const upload = h('input', { type: 'file', accept: '.svg,image/svg+xml', 'aria-label': 'Upload an SVG icon' });
+    const message = h('span', { class: 'msg', role: 'status' });
+    const previewNote = h('div', { role: 'status' });
+    const previews = ['Light', 'Dark'].map((label) => h('div', { class: 'zt-style-preview', dataset: { theme: label.toLowerCase() } }));
+    let iconEdit = 0;
+    const clearButton = (label, clear) => h('button', { class: 'mini-btn', type: 'button', text: 'Clear', 'aria-label': label, onclick: clear });
+
+    function colorField(label, key) {
+      const text = h('input', { type: 'text', placeholder: '#rrggbb', size: 8, maxlength: 7, spellcheck: 'false', 'aria-label': label });
+      text.value = style?.[key] ?? '';
+      const picker = h('input', { type: 'color', 'aria-label': `Pick ${label.toLowerCase()}` });
+      picker.value = hexColor(text.value) ?? '#000000';
+      text.addEventListener('input', () => {
+        const hex = hexColor(text.value);
+        if (hex) picker.value = hex;
+        draw();
+      });
+      picker.addEventListener('input', () => { text.value = picker.value; draw(); });
+      const clear = clearButton(`Clear ${label.toLowerCase()}`, () => { text.value = ''; picker.value = '#000000'; draw(); });
+      return { text, element: h('div', {}, h('div', { text: label }),
+        h('div', { class: 'zt-style-color' }, text, picker, clear)) };
+    }
+
+    const fill = colorField('Fill color', 'fill');
+    const edge = colorField('Edge color', 'edge');
+    const setIcon = (value) => { iconEdit++; icon.value = value; upload.value = ''; draw(); };
+    upload.addEventListener('change', async () => {
+      const file = upload.files[0];
+      if (!file) return;
+      const edit = ++iconEdit;
+      try {
+        if (file.size > 16 * 1024) throw new Error('The SVG file exceeds 16 KiB.');
+        const text = await file.text();
+        if (edit === iconEdit && dialog.isConnected) setIcon(text);
+      } catch (error) {
+        if (edit === iconEdit && dialog.isConnected) showError(error);
+      }
+    });
+    icon.addEventListener('input', () => { iconEdit++; draw(); });
+    name.addEventListener('input', draw);
+    const presets = h('div', { class: 'zt-style-presets', 'aria-label': 'Starter icons' }, STARTER_STYLES.map((preset) =>
+      h('button', { type: 'button', title: preset.name, 'aria-label': `Use ${preset.name} icon`, onclick: () => setIcon(preset.svg) },
+        appearanceIcon(preset))));
+    const form = h('form', { onsubmit: (event) => { event.preventDefault(); save(); }, novalidate: true },
+      h('div', { class: 'dlg-head' }, h('h3', { text: title })),
+      h('div', { class: 'zt-style-fields' },
+        h('label', {}, 'Name', name),
+        h('div', { class: 'zt-style-colors' }, fill.element, edge.element),
+        h('label', {}, 'Small SVG', icon),
+        h('div', { class: 'zt-style-color' }, upload, clearButton('Clear SVG icon', () => setIcon(''))),
+        presets, previewNote, h('div', { class: 'zt-style-previews' }, previews)),
+      h('div', { class: 'dlg-foot', style: 'flex-wrap:wrap' }, message,
+        id ? h('button', { class: 'btn danger', type: 'button', text: 'Delete style', onclick: removeStyle }) : null,
+        h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => close() }),
+        h('button', { class: 'btn primary', type: 'submit', text: 'Save style' })));
+    const dialog = h('div', { class: 'sheet-dlg zt-style-editor', role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, form);
+    const close = openStyleDialog(dialog, name);
+    draw();
+
+    function draw() {
+      const draft = {
+        name: name.value.trim() || 'Card title', fill: hexColor(fill.text.value.trim()), edge: hexColor(edge.text.value.trim()),
+        svg: icon.value.trim() || null,
+      };
+      const validIcon = buildSafeSvg(draft.svg);
+      previewNote.textContent = draft.svg && !validIcon ? 'No icon preview. Use a small SVG with currentColor or none for paint.' : '';
+      for (const [index, preview] of previews.entries()) {
+        preview.replaceChildren(h('small', { text: index === 0 ? 'Light' : 'Dark' }), h('div', { class: 't', text: draft.name }));
+        applyCardAppearance(preview, { cardStyle: validIcon ? draft : { ...draft, svg: null } });
+      }
+    }
+
+    function showError(error) {
+      message.classList.add('err');
+      message.textContent = error.message;
+    }
+
+    async function write(change) {
+      if (dialog.hasAttribute('aria-busy')) return;
+      dialog.setAttribute('aria-busy', 'true');
+      message.textContent = '';
+      const fields = [...form.querySelectorAll('button, input, textarea')];
+      for (const field of fields) field.disabled = true;
+      try {
+        if (await change() === false) return;
+        close();
+        await refresh();
+        await onChange();
+      } catch (error) {
+        if (dialog.isConnected) showError(error);
+        else fail(error);
+      } finally {
+        dialog.removeAttribute('aria-busy');
+        for (const field of fields) field.disabled = false;
+        if (dialog.isConnected && !dialog.contains(document.activeElement)) name.focus();
+      }
+    }
+
+    function save() {
+      const label = name.value.trim().normalize('NFC');
+      if (!label || [...label].length > 64) { showError(new Error('Enter a name with 1–64 characters.')); name.focus(); return; }
+      for (const field of [fill.text, edge.text]) {
+        if (field.value.trim() && !hexColor(field.value.trim())) {
+          showError(new Error('Enter a hex color in #rrggbb format or clear the field.'));
+          field.focus();
+          return;
+        }
+      }
+      const draft = { name: label, fill: hexColor(fill.text.value.trim()), edge: hexColor(edge.text.value.trim()), svg: icon.value.trim() || null };
+      if (!draft.fill && !draft.edge && !draft.svg) { showError(new Error('Set a fill color, edge color, or small SVG.')); return; }
+      write(() => id ? api('styles/update', { style_id: id, ...draft }) : api('styles/create', { workspace, ...draft }));
+    }
+
+    function removeStyle() {
+      write(async () => {
+        const current = (await styleLibrary(workspace)).find((item) => styleId(item) === id);
+        if (!current) throw new Error('This style was already deleted.');
+        const { card_count: cards, tree_count: trees } = current;
+        if (cards + trees > 0 && !window.confirm(`Used by ${cards} cards and ${trees} trees. Delete “${current.name}” and clear those assignments?`)) return false;
+        return api('styles/delete', { style_id: id });
+      });
+    }
+  }
+
   /** Type-to-confirm, exactly like the CLI's `type ... to confirm` prompt. */
   function confirmPlan(title, lines, expected) {
     return new Promise((resolve) => {
@@ -9487,6 +10388,7 @@
 
     async function run(id, tree, x, y) {
       if (id === 'open') { if (tree.kind === 'connection') openConnTree(tree.root); else go(tree.root); openRail(false); return; }
+      if (id === 'appearance') { await openTreeAppearance(tree); return; }
       if (id === 'delete') { await deleteTree(tree); return; }
       if (id === 'shelf') { open(tree, x, y, 'shelf'); return; }
       if (id.startsWith('shelf:')) { await setLiteratureType(tree.root, id.slice(6)); return; }
@@ -9509,6 +10411,7 @@
       }
       const [first, ...lockRows] = ZtLock.treeActions(tree.root, tree.locked, effectiveLocks());
       return [first, { id: 'export', label: 'Export tree', note: 'a folder that reads by itself' },
+        { id: 'appearance', label: 'Tree appearance…', disabled: !canStyleTree(tree) },
         ...(tree.kind === 'literature' ? [{ id: 'shelf', label: 'Literature type', note: current.label }] : []), ...lockRows,
         { id: 'delete', label: 'Delete tree…', note: tree.locked ? 'unlock first' : 'review, then delete', danger: true, disabled: !!tree.locked }];
     }

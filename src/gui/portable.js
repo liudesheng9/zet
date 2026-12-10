@@ -114,6 +114,19 @@ window.ZtPortable = (() => {
     rules.restoreSpreads(index, stored.read());
     document.title = `${data.tree.title} · portable`;
     byId('zt-slip').hidden = true;
+    const dropped = index.warnings.length;
+    if (dropped) {
+      const notice = document.createElement('div');
+      notice.className = 'toast warn';
+      notice.textContent = `This export opened with ${dropped} invalid or unsupported appearance ${dropped === 1 ? 'item' : 'items'} ignored.`;
+      const dismiss = document.createElement('button');
+      dismiss.className = 'toast-act';
+      dismiss.type = 'button';
+      dismiss.textContent = 'Dismiss';
+      dismiss.addEventListener('click', () => notice.remove());
+      notice.append(' ', dismiss);
+      byId('toasts').append(notice);
+    }
     if (!/^#\/(card|place|conn)\/.+/.test(location.hash)) {
       history.replaceState(null, '', `#/card/${encodeURIComponent(data.tree.root)}`);
     }

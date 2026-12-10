@@ -16,6 +16,7 @@ mod artifact;
 mod autostart;
 mod batch;
 mod card;
+mod card_style;
 mod card_type;
 mod cited;
 mod connection;

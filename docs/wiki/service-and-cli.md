@@ -360,6 +360,8 @@ Location helpers (all pure except where a `conn` is taken):
 
 ### Open and migrate the database (`initialize_database`)
 
+The startup connection uses Writer Epoch 2 while preparing a generation-2 archive, including Card migrations and the Tree Lock guard. It then saves a verified `zt.sqlite3.pre-styles-v3-<stamp>.bak`. One immediate transaction installs the style tables, replaces the writer fences, switches the connection to Epoch 3, records coordinate generation `3`, and verifies coordinate and style foreign keys. A fresh archive or a pre-coordinate backfill installs generation `3` directly.
+
 1. `initialize_database` in `src/archive.rs` takes `zt.edit.lock` and opens `zt.sqlite3`. It registers the Tree Lock SQL functions, enables foreign keys, checks the coordinate schema generation, and runs `PRAGMA quick_check`. Corruption or an unreadable database fails startup.
 2. If `cards` exists, read its columns. The legacy `[location, is_topic, text]` layout requires a manual migration. The recognized layouts range from the seven-column base to the current layout with `term_name`, `card_title`, and `is_restatement`. An unknown layout fails with `unsupported cards schema; database was not modified`.
 3. `CREATE TABLE IF NOT EXISTS cards` (`cards_table`), the `cards_citation_key_nocase` index, and `metadata`; set `journal_mode=WAL`.
@@ -455,6 +457,8 @@ Refuses Literature Cards (`Literature Card cannot be moved; edit metadata to cha
 6. Compress in the private staging directory and verify the format. `publish_archive` syncs the completed file and hard-links it to the final name. If another run already owns that name, publication fails and the existing archive stays intact. The temporary directory is cleaned up when its owner drops it.
 
 `locks.json` is written unconditionally, so a dump of an archive that holds no Lock still proves the archive was inspected for Locks.
+
+`coordinates.json` version 3 includes `appearance` with three arrays. `styles` holds all definitions, including unused ones. `card_styles` and `tree_styles` hold bindings keyed by their target identities. The three arrays are sorted by their stable IDs and captured in the same read transaction as the Cards.
 
 Command plans (`command_plan`):
 
@@ -628,6 +632,8 @@ The gate policy adds one `gate.<workspace>.<rule>` row per declared override (`g
 6. For a new destination, `src/export.rs` stages both files privately beside it and renames the directory into place without replacing an existing path. For an existing empty directory, it publishes each staged file without replacing an existing file. If publishing `index.html` fails, it attempts to remove the `cards.json` this run published. An interruption between those publications can leave only `cards.json`.
 
 `cards.json` uses format `zt-portable-export`. Unified trees use version 4 with one entry per Coordinate in outline order and one body per live Card. The version 2 fallback uses filing order. Both carry `tree`, `exported`, `cards`, `models`, `broken`, `artifacts`, `charts`, and `outside`. Card records carry rendered HTML, authored text, `outbound`, and `ordinary_and_term` when a live target is cited in both forms. The viewer uses these fields to reconstruct its [Portable reads](gui.md#the-gui-in-a-portable-export-portablejs-portable-rulesjs-257).
+
+Version 4 live Cards and Coordinates carry `home_tree_key`, `home_role`, and `style_id` when styled. The `appearance` version 1 object contains definitions keyed by style ID, Card bindings keyed by exported address, and Tree bindings and hues keyed by public key. It covers the host Tree and the live Home trees represented in the package.
 
 ### Dump layout (`src/dump.rs`)
 
@@ -846,6 +852,10 @@ Gaps:
 - **Case:** a Citation key is unique case-insensitively but found case-sensitively; `[[deletelit]]` does not reach `DeleteLit`.
 
 ## Change history
+
+- `2026-12-10` — Dump v3 carries the complete appearance library and bindings. Portable v4 carries referenced appearance and authoritative Home tree keys.
+
+- `2026-12-09` — Added the startup writer handoff for coordinate generation 3 and its pre-upgrade backup.
 
 - `2026-12-08` — GUI performance redesign (`src/tree_lock.rs`): added `ActiveLockSummary` and `active_summary(conn)` for slim `/api/overview`, hashing `SCHEMA_VERSION`, lock rows, `(MAX(event_id), COUNT(*))` from `lock_events`, and integrity without calling `export_with()` / `retained_snapshot()`.
 

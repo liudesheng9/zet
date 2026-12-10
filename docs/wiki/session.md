@@ -237,7 +237,7 @@ n
 `view_lines(conn, pointer, workspace)` builds the content for both front ends:
 
 1. ROOT: `ROOT`; hint `workspace: <ws> (switch with ws <other>)`; `topics:` then one `Entry` per Topic of the current Workspace, or the hint `(none yet; create one with t <title>)`; `literature:` then one `Entry` per Literature Card, or `(none yet; create one with l)`. Order is `load_cards` order.
-2. Literature Card: `citation key: <key>`, `metadata:`, the BibTeX lines; other Cards: `location: <address>` plus a bracket after it for non-Idea Cards: `[<type> · <facet> · <emphasis>]` for a Model part, `[<type> · <form> · <level>]` (either part optional) for a Model Card, `[<type>]` otherwise. That title row then appends the Lock marks (see [Locks in the Session](#locks-in-the-session)).
+2. A Literature Card starts with `citation key: <key>`, followed by its BibTeX metadata. Other Cards start with `location: <address>`. Non-Idea Cards append `[<type> · <facet> · <emphasis>]` for a Model part, `[<type> · <form> · <level>]` for a Model Card (form and level are optional), or `[<type>]` for other types. The header appends any Lock marks and `[style: <name>]` when the Card has a custom style. See [Locks in the Session](#locks-in-the-session).
 3. The Card's stored Markdown verbatim, one `Linked` line per text line; lines inside fenced code blocks are `Plain`, so `[[...]]` there is not a Link (`markdown_view_lines`, `link::fenced_code_ranges`). A Term use reads as its authored label (S15, #157): the read view never shows the `@address` bytes; edit mode shows the whole macro.
 4. `parent: [[<parent>]]` if the parent exists; `direct: [[<direct>]]` if the Direct successor exists; `side: [[<loc>]]` for each immediate Side successor, ordered by label (not for Tree roots).
 5. Hint `workspace: <ws>`.
@@ -478,6 +478,8 @@ Gaps: the PTY fixtures need `powershell` for the fake editor, so the suite is ef
 - PTY tests match against all frames ever drawn: wait for "one more" occurrence than before a key, never only for a string that an earlier frame already showed.
 
 ## Change history
+
+- `2026-12-10` — Card detail headers show the name of the Card's custom style.
 
 - `2026-12-08` — Session admission rechecks service readiness before recording the PID. Station writes bind the checked Visit, connection and archive revision to their write request.
 

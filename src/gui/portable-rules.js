@@ -69,9 +69,351 @@
   const isOrdinary = (card, target, terms, mixed) =>
     !terms.has(target) || mixed.has(target) || Object.hasOwn(card.kinds || {}, target);
 
+  const SVG_NUMBER = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
+  const SVG_SCALAR = new RegExp('^' + SVG_NUMBER.source + '(?![\\s\\S])');
+  const svgNumber = (value) => SVG_SCALAR.test(value) && Number.isFinite(Number(value));
+  const trimSvg = (value) => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  const svgNumbers = (value) => trimSvg(value).split(/[ \t\r\n]*,[ \t\r\n]*|[ \t\r\n]+/);
+
+  function svgNumberText(value) {
+    const number = Number(value);
+    const magnitude = Math.abs(number);
+    const plain = magnitude >= 1e-6 && magnitude < 1e9;
+    if (number === 0 || (plain && Number.isInteger(number))) return String(number);
+
+    const [significand, exponentText] = magnitude.toExponential().split('e');
+    const exponent = Number(exponentText);
+    const sign = number < 0 ? '-' : '';
+    const digits = significand.replace('.', '');
+    const power = exponent - digits.length + 1;
+
+    // JavaScript chooses the even decimal on a tie. Rust chooses the larger magnitude.
+    // Below 10^-24, the power of five already exceeds the midpoint numerator.
+    if (/[02468]$/.test(digits) && power >= -24) {
+      const coefficient = BigInt(digits);
+      const midpoint = 2n * coefficient + 1n;
+      let tied;
+      if (power > 0) {
+        tied = Number.isInteger(magnitude) && 2n * BigInt(magnitude) === midpoint * 10n ** BigInt(power);
+      } else {
+        const divisor = 5n ** BigInt(-power);
+        const numerator = midpoint / divisor;
+        tied = midpoint % divisor === 0n && numerator <= BigInt(Number.MAX_SAFE_INTEGER)
+          && magnitude === Number(numerator) * 2 ** (power - 1);
+      }
+      if (tied) {
+        const upper = String(coefficient + 1n);
+        const mantissa = upper.length === 1 ? upper : upper[0] + '.' + upper.slice(1);
+        const rounded = mantissa + 'e' + exponent;
+        if (Number(rounded) === magnitude) {
+          if (!plain) return sign + rounded;
+          const point = exponent + 1;
+          const decimal = point > 0 ? upper.slice(0, point) + '.' + upper.slice(point)
+            : '0.' + '0'.repeat(-point) + upper;
+          return sign + decimal;
+        }
+      }
+    }
+    return plain ? String(number) : sign + significand + 'e' + exponent;
+  }
+  const SVG_GEOMETRY = {
+    path: ['d'],
+    circle: ['cx', 'cy', 'r'],
+    rect: ['x', 'y', 'width', 'height', 'rx', 'ry'],
+    line: ['x1', 'y1', 'x2', 'y2'],
+    polyline: ['points'],
+    polygon: ['points'],
+  };
+  const SVG_ARITY = { M: 2, L: 2, H: 1, V: 1, C: 6, S: 4, Q: 4, T: 2, A: 7, Z: 0 };
+
+  const SVG_NAMED_COLORS = new Set(`aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond
+    blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk
+    crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta
+    darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray
+    darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick
+    floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey
+    honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon
+    lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink
+    lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow
+    lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple
+    mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue
+    mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid
+    palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum
+    powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen
+    seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal
+    thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen`.split(/\s+/));
+
+  const svgPaint = (value) => {
+    if (/[^#a-z0-9]/i.test(value)) return null;
+    const color = value.toLowerCase();
+    if (color === 'none' || color === 'transparent') return 'none';
+    if (color === 'currentcolor' || /^#(?:[\da-f]{3}|[\da-f]{6})$/.test(color) || SVG_NAMED_COLORS.has(color)) return 'currentColor';
+    return null;
+  };
+
+  function safePathData(raw) {
+    const number = new RegExp(SVG_NUMBER.source, 'y');
+    const input = trimSvg(raw);
+    if (!/^[Mm]/.test(input)) return null;
+    const output = [];
+    let at = 0;
+    let repeat = '';
+    let count = 0;
+    while (at < input.length) {
+      const explicit = /^[a-z]/i.test(input[at]);
+      const command = explicit ? input[at++] : repeat;
+      const kind = command.toUpperCase();
+      const arity = SVG_ARITY[kind];
+      if (arity === undefined || ++count > 256) return null;
+      output.push(command);
+      for (let i = 0; i < arity; i++) {
+        const separator = explicit && i === 0 ? /^[ \t\r\n]*/ : /^[ \t\r\n]*,?[ \t\r\n]*/;
+        at += input.slice(at).match(separator)[0].length;
+        if (kind === 'A' && (i === 3 || i === 4)) {
+          if (input[at] !== '0' && input[at] !== '1') return null;
+          output.push(input[at++]);
+        } else {
+          number.lastIndex = at;
+          const match = number.exec(input);
+          if (!match || !svgNumber(match[0]) || (kind === 'A' && i < 2 && Number(match[0]) < 0)) return null;
+          output.push(svgNumberText(match[0]));
+          at = number.lastIndex;
+        }
+      }
+      repeat = command === 'M' ? 'L' : command === 'm' ? 'l' : kind === 'Z' ? '' : command;
+      at += input.slice(at).match(/^[ \t\r\n]*/)[0].length;
+    }
+    return output.join(' ');
+  }
+
+  function svgAttributes(source) {
+    source = source.replace(/[ \t\r\n]+$/, '');
+    const attrs = new Map();
+    const attr = /[ \t\r\n]+([a-zA-Z][a-zA-Z0-9-]*)[ \t\r\n]*=[ \t\r\n]*(?:"([^"]*)"|'([^']*)')/y;
+    let at = 0;
+    while (at < source.length) {
+      attr.lastIndex = at;
+      const match = attr.exec(source);
+      if (!match || attrs.has(match[1])) return null;
+      attrs.set(match[1], match[2] ?? match[3]);
+      at = attr.lastIndex;
+    }
+    return attrs;
+  }
+
+  function canonicalSvgAttr(tag, name, value) {
+    if (name === 'fill' || name === 'stroke') return svgPaint(value);
+    if (name === 'fill-rule') return ['nonzero', 'evenodd'].includes(value) ? value : null;
+    if (name === 'stroke-linecap') return ['butt', 'round', 'square'].includes(value) ? value : null;
+    if (name === 'stroke-linejoin') return ['miter', 'round', 'bevel'].includes(value) ? value : null;
+    if (name === 'opacity') return svgNumber(value) && Number(value) >= 0 && Number(value) <= 1 ? svgNumberText(value) : null;
+    if (name === 'stroke-width') return svgNumber(value) && Number(value) >= 0 ? svgNumberText(value) : null;
+    if (!SVG_GEOMETRY[tag]?.includes(name)) return null;
+    if (name === 'd') return safePathData(value);
+    if (name === 'points') {
+      const points = svgNumbers(value);
+      return points.length >= 4 && points.length % 2 === 0 && points.every(svgNumber)
+        ? points.map(svgNumberText).join(' ') : null;
+    }
+    return svgNumber(value) && (!['width', 'height', 'r', 'rx', 'ry'].includes(name) || Number(value) >= 0)
+      ? svgNumberText(value) : null;
+  }
+
+  function shapeMarkup(tag, attrs, defaultFill = false) {
+    let markup = '';
+    const normalized = new Map();
+    for (const [name, raw] of attrs) {
+      const value = trimSvg(raw);
+      if (tag === 'svg') {
+        if (name === 'viewBox' || (name === 'xmlns' && raw === 'http://www.w3.org/2000/svg')) {
+          markup += ` ${name}="${value}"`;
+          continue;
+        }
+        if (name === 'width' || name === 'height') {
+          const size = value.replace(/px$/, '');
+          if (!svgNumber(size) || Number(size) < 0) return null;
+          continue;
+        }
+      }
+      const safe = canonicalSvgAttr(tag, name, value);
+      if (safe === null) return null;
+      normalized.set(name, safe);
+      const paint = name === 'fill' || name === 'stroke';
+      markup += ` ${name}="${paint ? safe : value}"`;
+    }
+    if (defaultFill && !attrs.has('stroke') && !attrs.has('fill')) normalized.set('fill', 'currentColor');
+    const canonical = [...normalized.keys()].sort().map((name) => ` ${name}="${normalized.get(name)}"`).join('');
+    return { markup, canonical };
+  }
+
+  /** Validate the complete fragment and keep only the allowed geometry and monochrome paint. */
+  function safeStyleSvg(raw) {
+    const encoder = new TextEncoder();
+    if (typeof raw !== 'string' || encoder.encode(raw).length > 16 * 1024 || /<!|<\?|&/.test(raw)) return null;
+    const root = /^<svg([ \t\r\n][^<>]*)>([\s\S]*)<\/svg[ \t\r\n]*>(?![\s\S])/.exec(trimSvg(raw));
+    if (!root) return null;
+    const attrs = svgAttributes(root[1]);
+    if (!attrs?.has('viewBox')) return null;
+    const box = svgNumbers(attrs.get('viewBox'));
+    if (box.length !== 4 || !box.every(svgNumber) || Number(box[2]) <= 0 || Number(box[3]) <= 0) return null;
+    const rootAttrs = shapeMarkup('svg', attrs);
+    if (rootAttrs === null) return null;
+    const rootPaint = attrs.has('fill') || attrs.has('stroke');
+    let svg = `<svg${rootAttrs.markup}>`;
+    let canonical = `<svg viewBox="${box.map(svgNumberText).join(' ')}"${rootAttrs.canonical}>`;
+    const children = root[2].replace(/^[ \t\r\n]+/, '');
+    const shape = /<(path|circle|rect|line|polyline|polygon)(?=[ \t\r\n/>])([^<>]*?)(?:\/>|>[ \t\r\n]*<\/\1[ \t\r\n]*>)[ \t\r\n]*/y;
+    let at = 0;
+    let count = 0;
+    while (at < children.length) {
+      shape.lastIndex = at;
+      const match = shape.exec(children);
+      if (!match || ++count > 16) return null;
+      const geometry = svgAttributes(match[2]);
+      if (!geometry) return null;
+      const tag = match[1];
+      const required = tag === 'path' ? 'd' : ['polyline', 'polygon'].includes(tag) ? 'points' : null;
+      if (required && !geometry.has(required)) return null;
+      const shapeAttrs = shapeMarkup(tag, geometry, !rootPaint);
+      if (shapeAttrs === null) return null;
+      svg += `<${tag}${shapeAttrs.markup}/>`;
+      canonical += `<${tag}${shapeAttrs.canonical}/>`;
+      at = shape.lastIndex;
+    }
+    svg += '</svg>';
+    canonical += '</svg>';
+    if (!count || encoder.encode(canonical).length > 4096) return null;
+    // Retain the portable projection's formatting when it fits within the same limit.
+    return encoder.encode(svg).length <= 4096 ? svg : canonical;
+  }
+
+  const record = (value) => value && typeof value === 'object' && !Array.isArray(value);
+  const hexColor = (value) => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+
+  function readAppearance(data, warnings) {
+    const raw = data.appearance;
+    const entries = (value, field) => {
+      if (value == null) return [];
+      if (record(value)) return Object.entries(value);
+      warnings.push(`Ignored malformed ${field}.`);
+      return [];
+    };
+    const styles = new Map();
+    function readStyle(entry, id, context) {
+      if (!record(entry)) {
+        warnings.push(`Ignored malformed style in ${context}.`);
+        return null;
+      }
+      const decoration = (field, validate) => {
+        const value = entry[field];
+        if (value == null) return null;
+        const safe = validate(value);
+        if (safe === null) warnings.push(`Ignored invalid ${field} in style "${id ?? context}".`);
+        return safe;
+      };
+      return {
+        id, name: decoration('name', (value) => typeof value === 'string' && value.trim() ? value : null) ?? id,
+        fill: decoration('fill', hexColor), edge: decoration('edge', hexColor), svg: decoration('svg', safeStyleSvg),
+      };
+    }
+    if (raw != null && !record(raw)) warnings.push('Ignored malformed appearance data.');
+    for (const dictionary of [data.styles, data.connection_tree?.styles, raw?.styles]) {
+      for (const [id, entry] of entries(dictionary, 'style dictionary')) {
+        const style = readStyle(entry, id, `"${id}"`);
+        if (style) styles.set(id, style);
+      }
+    }
+    function resolveStyle(inline, id, context) {
+      if (inline != null) {
+        const inlineId = inline.style_id ?? inline.id ?? id;
+        const style = readStyle(inline, typeof inlineId === 'string' ? inlineId : null, context);
+        if (style) return style;
+      }
+      if (id == null) return null;
+      if (styles.has(id)) return styles.get(id);
+      warnings.push(`Ignored unknown style reference in ${context}.`);
+      return null;
+    }
+    const styleRefs = (value, field) => {
+      const refs = new Map();
+      for (const [key, entry] of entries(value, field)) {
+        const style = record(entry) ? resolveStyle(entry, null, `${field} "${key}"`)
+          : resolveStyle(null, entry, `${field} "${key}"`);
+        if (style) refs.set(key, style);
+      }
+      return refs;
+    };
+    const cardStyles = styleRefs(raw?.card_styles, 'Card styles');
+    const treeStyles = styleRefs(raw?.tree_styles, 'Tree styles');
+    const treeHues = new Map();
+    for (const [key, hue] of entries(raw?.tree_hues, 'Tree hues')) {
+      if (Number.isFinite(hue) && hue >= 0 && hue <= 360) treeHues.set(key, hue);
+      else warnings.push(`Ignored invalid hue in Tree "${key}".`);
+    }
+    const rows = new Map();
+    for (const row of [data.tree, data.connection_tree, ...data.cards, ...(packageStations(data) || [])]) {
+      if (!record(row) || rows.has(row)) continue;
+      const context = row.coord ?? row.address ?? data.tree.id;
+      rows.set(row, {
+        style: resolveStyle(row.style, row.style_id, `Card "${context}"`),
+        treeStyle: resolveStyle(row.tree_style, row.tree_style_id, `Tree for "${context}"`),
+      });
+    }
+    const hostStyle = rows.get(data.connection_tree)?.treeStyle ?? rows.get(data.tree)?.treeStyle;
+    if (hostStyle) {
+      treeStyles.set(data.tree.id, hostStyle);
+      if (data.tree.tree_id) treeStyles.set(data.tree.tree_id, hostStyle);
+    }
+    return { styles, rows, cardStyles, treeStyles, treeHues };
+  }
+
+  const treeKey = (address) => /^(~\d+)/.exec(address || '')?.[1] ?? (address || '').split('/')[0];
+  const role = (address) => /^~/.test(address || '') ? 'connection' : /^\d+(?:\/|$)/.test(address || '') ? 'topic' : 'literature';
+  const missingStation = (station) => (station.status ?? station.state) === 'missing';
+  const packageStations = (data) => data.coordinates ?? data.connection_tree?.stations;
+
+  function treeAppearance(appearance, key, id, homeRole, preferredStyle, hue) {
+    const treeStyle = preferredStyle ?? appearance.treeStyles.get(id) ?? appearance.treeStyles.get(key) ?? null;
+    return {
+      home_tree_key: key || null,
+      home_tree_id: id ?? null,
+      home_role: homeRole,
+      home_hue: hue ?? appearance.treeHues.get(id) ?? appearance.treeHues.get(key) ?? null,
+      tree_style_id: treeStyle?.id ?? null,
+      tree_style: treeStyle,
+      can_style_tree: false,
+    };
+  }
+
+  function cardAppearance(appearance, meta, card, station) {
+    const address = station?.address ?? card?.address;
+    const key = station?.home_tree_key || card?.home_tree_key;
+    const home = key || treeKey(address);
+    const id = station?.home_tree_id || card?.home_tree_id || (home === meta.id ? meta.tree_id : null);
+    const homeRole = station?.home_role || card?.home_role || role(key || address);
+    const row = appearance.rows.get(station);
+    const authored = appearance.rows.get(card);
+    const style = row?.style ?? authored?.style ?? appearance.cardStyles.get(card?.card_id)
+      ?? appearance.cardStyles.get(station?.card_id) ?? appearance.cardStyles.get(address) ?? null;
+    return {
+      ...treeAppearance(appearance, home, id, homeRole, row?.treeStyle ?? authored?.treeStyle, station?.home_hue ?? card?.home_hue),
+      style_id: style?.id ?? null,
+      style,
+      can_style_card: false,
+    };
+  }
+
   /** Everything the routes read, made once when an export opens. */
   function open(data) {
+    const warnings = [];
+    const appearance = readAppearance(data, warnings);
     const byAddress = new Map(data.cards.map((card) => [card.address, card]));
+    const homeStations = new Map();
+    for (const station of packageStations(data) || []) {
+      if (!missingStation(station) && (!homeStations.has(station.address) || station.home_tree_key)) {
+        homeStations.set(station.address, station);
+      }
+    }
     const outside = new Map((data.outside || []).map((row) => [row.address, row]));
     const direct = new Map();
     const sides = new Map();
@@ -96,14 +438,17 @@
     const summaries = data.cards.map((card) => {
       const { text, html, bibtex, hubs, broken, models, model, outbound, ...summary } = card;
       // A Card can keep its own Workspace when it appears in another tree.
-      return { ...summary, tree: data.tree.id, workspace: card.workspace ?? data.tree.workspace, inbound: inboundCount(card.address), lock: null, pinned_by: [] };
+      return {
+        ...summary, ...cardAppearance(appearance, data.tree, card, homeStations.get(card.address)),
+        tree: data.tree.id, workspace: card.workspace ?? data.tree.workspace, inbound: inboundCount(card.address), lock: null, pinned_by: [],
+      };
     });
     const summaryByAddress = new Map(summaries.map((summary) => [summary.address, summary]));
     const search = data.cards.map((card) => {
       const text = visibleText(card.text);
       return { card, text, foldedTitle: (card.title || '').toLowerCase(), foldedText: text.toLowerCase() };
     });
-    return { data, byAddress, outside, direct, sides, refers, uses, summaries, summaryByAddress, search, spreads: { current: null, spreads: [] } };
+    return { data, appearance, warnings, byAddress, homeStations, outside, direct, sides, refers, uses, summaries, summaryByAddress, search, spreads: { current: null, spreads: [] } };
   }
 
   function reference(ix, address) {
@@ -164,6 +509,7 @@
     const head = (list) => (all ? list : list.slice(0, INBOUND_HEAD));
     const sides = ix.sides.get(address) || [];
     const answer = {
+      ...cardAppearance(ix.appearance, ix.data.tree, card, ix.homeStations.get(address)),
       address,
       tree: ix.data.tree.id,
       workspace: workspaceOf(ix, card),
@@ -233,6 +579,7 @@
     const count = (type) => cards.filter((card) => card.type === type).length;
     return {
       ...tree,
+      ...treeAppearance(ix.appearance, tree.id, tree.tree_id, tree.kind),
       tree: tree.id,
       literature_type: cards[0].literature_type ?? null,
       count: cards.length,
@@ -356,6 +703,7 @@
       broken: (broken || []).length,
       workspaces: [workspace('human'), workspace('agent')],
       trees: [treeRow(ix)],
+      styles: Object.fromEntries(ix.appearance.styles),
       locks: 'portable',
       features: { search: true, ask: true, reply: true },
     };
@@ -386,6 +734,7 @@
     const types = Object.create(null);
     const workspaces = Object.create(null);
     const row = (card, field, excerpt) => ({
+      ...cardAppearance(ix.appearance, tree, card, ix.homeStations.get(card.address)),
       address: card.address,
       title: card.title,
       kind: card.kind ?? tree.kind,
@@ -427,12 +776,12 @@
    */
   function connectionTree(ix) {
     const ct = ix.data.connection_tree;
-    const stations = ix.data.coordinates ?? ct?.stations;
+    const stations = packageStations(ix.data);
     if (!stations) return null;
     if (ix.connection) return ix.connection;
     const meta = ix.data.tree;
     const handle = ct?.handle ?? meta.id;
-    const role = (address) => /^~/.test(address || '') ? 'connection' : /^\d+(?:\/|$)/.test(address || '') ? 'topic' : 'literature';
+    const treeId = meta.tree_id ?? handle;
     const ordinals = new Map();
     const coordinates = stations.map((s) => {
       const id = s.coord_id ?? s.station ?? s.placement_id;
@@ -443,18 +792,24 @@
         ordinals.set(parent, n);
         ordinal = n;
       }
-      const missing = s.state === 'missing';
+      const missing = missingStation(s);
       const slot = s.slot ?? ordinal;
       const home = missing ? null : ix.byAddress.get(s.address);
       const workspace = s.home_workspace === undefined ? (home?.workspace ?? meta.workspace) : s.home_workspace;
       return {
+        ...(missing
+          ? { home_role: role(s.address), can_style_card: false, can_style_tree: false }
+          : cardAppearance(ix.appearance, meta, home, s)),
         station: id, coord_id: id, placement_id: id, coord: s.coord,
-        card_id: s.card_id ?? (missing ? `missing:${id}` : s.address),
+        card_id: s.card_id ?? (missing ? `missing:${id}` : home?.card_id ?? s.address),
         edge: s.edge, parent, parent_coord_id: parent, parent_id: parent, slot, ordinal: slot,
         is_filing: s.is_filing ?? (s.edge === 'root' || s.origin === 'native'),
-        gloss: s.gloss ?? null, host: handle, tree: handle, tree_id: handle, tree_role: meta.kind, host_workspace: meta.workspace,
+        gloss: s.gloss ?? null, host: handle, tree: handle, tree_id: treeId, tree_role: meta.kind, host_workspace: meta.workspace,
         address: s.address, title: s.title, state: s.state, status: missing ? 'missing' : 'live',
-        home_address: s.address, home_role: role(s.address),
+        home_address: s.address,
+        type: home?.type ?? s.type,
+        facet: home?.facet ?? s.facet ?? null, emphasis: home?.emphasis ?? s.emphasis ?? null,
+        level: home?.level ?? s.level ?? null, form: home?.form ?? s.form ?? null,
         home_workspace: workspace, origin: s.origin || 'mount',
         can_edit_card: false, can_edit_coordinate: false, can_edit_placement: false, citation: `[[${s.address}]]`,
         bookmark: `place:${id}`, offline_state: missing ? (s.detail || 'Missing mount (deleted in archive)') : 'in-package',
@@ -485,9 +840,11 @@
     const mounted = coordinates.filter((p) => !p.is_filing && p.edge !== 'root').length;
     const untitled = meta.kind === 'connection' && meta.title === handle;
     const tree = {
+      ...treeAppearance(ix.appearance, handle, meta.tree_id, meta.kind, null, ct?.hue ?? meta.hue),
       // An untitled root (its title is its own handle) reads as untitled offline too (D2).
-      tree: handle, tree_id: handle, tree_role: meta.kind, title: untitled ? '' : meta.title, untitled,
+      tree: handle, tree_id: treeId, tree_role: meta.kind, title: untitled ? '' : meta.title, untitled,
       workspace: meta.workspace, purpose: ct?.purpose ?? null,
+      styles: Object.fromEntries(ix.appearance.styles),
       root_coord_id: rootId, root_placement_id: rootId, coordinates, placements: coordinates,
       total_coordinates: coordinates.length, total_placements: coordinates.length,
       archive_revision: ix.data.exported?.archive_revision ?? 0,
@@ -650,7 +1007,11 @@
         case 'tree': {
           const { tree } = ix.data;
           if (query.get('id') !== tree.id) return { status: 400, body: { error: elsewhere(query.get('id')) } };
-          const answer = { tree: tree.id, root: tree.root, workspace: tree.workspace, kind: tree.kind, title: tree.title, cards: ix.summaries };
+          const answer = {
+            ...treeAppearance(ix.appearance, tree.id, tree.tree_id, tree.kind),
+            tree: tree.id, tree_id: tree.tree_id, root: tree.root, workspace: tree.workspace, kind: tree.kind, title: tree.title, cards: ix.summaries,
+            styles: Object.fromEntries(ix.appearance.styles),
+          };
           if (ix.data.version === 4) {
             const view = connectionTree(ix);
             if (view) Object.assign(answer, { coordinates: view.coordinates, connections: view.connections, archive_revision: view.archive_revision });
@@ -669,6 +1030,9 @@
         }
         default:
       }
+    }
+    if (method === 'POST' && (route === 'styles' || route.startsWith('styles/') || route === 'card/style' || route === 'tree/style')) {
+      return { status: 409, body: { error: 'Card and tree styles are read-only in portable exports.', portable: true } };
     }
     if (method === 'POST' && route === 'connection') return connectionAnswer(ix, body);
     if (method === 'POST' && route === 'spreads') return saveSpreads(ix, body);

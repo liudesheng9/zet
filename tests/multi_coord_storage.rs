@@ -1,6 +1,5 @@
-//! Seam 1 TDD tests: Schema v2, Writer Epoch 2, PRAGMA foreign_keys = ON, commit-enforced >= 1
-//! filing_coord_id floor, sparse Side slot preservation, and atomic v1 -> v2 migration
-//! (docs/multi-coordinate-cards-proposal.md §§3, 5, 11 P1-P2).
+//! Coordinate generation and writer fencing, the commit-enforced Filing Coordinate floor,
+//! and sparse Side slot preservation (docs/multi-coordinate-cards-proposal.md §§3, 5, 11).
 
 #[path = "support/mcp_client.rs"]
 mod mcp_client;
@@ -12,7 +11,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 #[test]
-fn fresh_archive_installs_schema_v2_epoch_2_and_enforces_filing_floor_at_commit() {
+fn fresh_archive_installs_schema_v3_epoch_3_and_enforces_filing_floor_at_commit() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
 
@@ -31,14 +30,14 @@ fn fresh_archive_installs_schema_v2_epoch_2_and_enforces_filing_floor_at_commit(
     );
     assert_eq!(lit["address"], "Smith2024");
 
-    // Verify schema v2 metadata, tables, and writer epoch 2.
+    // Verify generation 3 metadata, tables, and writer epoch 3.
     let db_path = scratch.archive_root.join("zt.sqlite3");
     let conn = writer::open(&db_path).expect("open db");
     conn.pragma_update(None, "foreign_keys", "ON").expect("fk on");
     let version: String = conn
         .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
         .expect("schema version");
-    assert_eq!(version, "2", "fresh archive must install coordinates_schema_version = 2");
+    assert_eq!(version, "3", "fresh archive must install coordinates_schema_version = 3");
 
     // Both Topic and Literature trees exist in unified `trees` and `coordinates`.
     let tree_count: i64 = conn
@@ -66,17 +65,22 @@ fn fresh_archive_installs_schema_v2_epoch_2_and_enforces_filing_floor_at_commit(
     let _ = conn.execute_batch("ROLLBACK;");
     drop(conn);
 
-    // An older epoch-1 writer MUST be refused by the epoch-2 writer fence.
+    // An epoch-2 writer is refused on both legacy and newly added tables.
     let old = Connection::open(&db_path).expect("open old");
     old.create_scalar_function(
         "zt_writer_epoch",
         0,
         rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-        |_| Ok(1_i64),
+        |_| Ok(2_i64),
     )
-    .expect("register epoch 1");
-    let old_write = old.execute("UPDATE metadata SET value = '1' WHERE key = 'coordinates_schema_version'", []);
-    assert!(old_write.is_err(), "epoch-1 writer must be blocked by epoch-2 fence");
+    .expect("register epoch 2");
+    for sql in [
+        "UPDATE metadata SET value = '2' WHERE key = 'coordinates_schema_version'",
+        "INSERT INTO card_styles (style_id, workspace, name, fill) VALUES ('old', 'agent', 'Old', '#112233')",
+    ] {
+        let error = old.execute(sql, []).expect_err("epoch-3 fence refused an epoch-2 writer");
+        assert!(error.to_string().contains("this archive needs a newer zt writer"), "{error}");
+    }
     drop(old);
 
     // `zt status` reports coordinates: ok.
@@ -85,20 +89,21 @@ fn fresh_archive_installs_schema_v2_epoch_2_and_enforces_filing_floor_at_commit(
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(stdout.contains("coordinates: ok"), "expected coordinates: ok, got:\n{stdout}");
 
-    // Unknown future schema version ('3') is refused without modifying the database.
+    // Unknown future schema version ('4') is refused without modifying the database.
     drop(mcp);
+    scratch.cmd().arg("down").assert().success();
     let conn = writer::open(&db_path).expect("open db");
-    conn.execute("UPDATE metadata SET value = '3' WHERE key = 'coordinates_schema_version'", [])
+    conn.execute("UPDATE metadata SET value = '4' WHERE key = 'coordinates_schema_version'", [])
         .expect("set future version");
     drop(conn);
-    let _ = std::fs::remove_file(scratch.archive_root.join("zt.pid"));
-    std::thread::sleep(std::time::Duration::from_millis(80));
-    let refused = scratch.cmd().arg("up").output().expect("zt up on v3");
-    assert!(!refused.status.success(), "future schema version 3 must be refused on startup");
+    let refused = scratch.cmd().arg("up").output().expect("zt up on v4");
+    assert!(!refused.status.success(), "future schema version 4 must be refused on startup");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("unsupported coordinate storage generation 4"), "{stderr}");
 }
 
 #[test]
-fn v2_only_binary_refuses_legacy_v1_generation_and_preserves_sparse_side_slots() {
+fn current_binary_refuses_legacy_v1_generation_and_preserves_sparse_side_slots() {
     let scratch = ScratchBox::up();
     let db = scratch.archive_root.join("zt.sqlite3");
     let mut mcp = scratch.mcp(&[]);
@@ -128,7 +133,7 @@ fn v2_only_binary_refuses_legacy_v1_generation_and_preserves_sparse_side_slots()
         }),
     );
 
-    // Verify sparse slot 3 (0/1|c) is preserved in v2 `coordinates` without compaction.
+    // Verify sparse slot 3 (0/1|c) is preserved in `coordinates` without compaction.
     let conn = writer::open(&db).expect("open db");
     let slot_c: i64 = conn
         .query_row(
@@ -140,7 +145,7 @@ fn v2_only_binary_refuses_legacy_v1_generation_and_preserves_sparse_side_slots()
     assert_eq!(slot_c, 3, "sparse slot of 0/1|c MUST remain 3 (never compacted)");
     drop(conn);
 
-    // Stop service and verify a pure v2-only binary cleanly refuses generation '1' without mutating the DB.
+    // Stop the service and verify startup refuses generation '1' without mutating the DB.
     drop(mcp);
     scratch.cmd().arg("down").assert().success();
     {
@@ -151,7 +156,7 @@ fn v2_only_binary_refuses_legacy_v1_generation_and_preserves_sparse_side_slots()
     let refused = scratch.cmd().arg("up").output().expect("zt up on v1");
     assert!(
         !refused.status.success(),
-        "v2-only binary must refuse legacy generation 1"
+        "the current binary must refuse legacy generation 1"
     );
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(

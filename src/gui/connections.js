@@ -219,10 +219,8 @@
   // ------------------------------------------------------------ one Map for every tree role
   // A Connection tree is drawn on the same desk as a Topic or Literature tree: its stations are
   // index cards in the same focus lens. Cards pulled from different drawers keep the colour of their
-  // drawer: each home tree has one hue, the same in every view, from a palette of ten that stay
-  // apart at a glance and leave out the pointer's gold and the Link's blue. A Connection tree's own
-  // Cards wear the Literature colour (docs/connection-trees-free-proposal.md D6). In one page no two
-  // trees share a hue (up to nine).
+  // drawer: each home tree has a stable hue, from a palette that leaves out the pointer's gold
+  // and the Link's blue. Connection trees use the Literature colour by default.
 
   /** The tree a Card lives in: `~7` for `~7` and `~7#4`, else the part before the first `/`. */
   function treeOf(address) {
@@ -243,33 +241,15 @@
   const PALETTE = [112, 140, 164, 190, 214, 280, 300, 328, 354];
   const OWN_HUE = 36;
 
-  /** A tree's place in the palette: a hash of its id, the same in every view. */
-  function paletteSlot(tree) {
+  /** The default OKLCH hue of a tree, using the same FNV-1a hash as the service. */
+  function treeHue(treeId, role) {
+    if ((role || roleOf(treeId)) === 'connection') return OWN_HUE;
     let hash = 2166136261;
-    for (const ch of String(tree || '')) {
-      hash ^= ch.codePointAt(0);
+    for (const byte of new TextEncoder().encode(String(treeId || '').toLowerCase())) {
+      hash ^= byte;
       hash = Math.imul(hash, 16777619) >>> 0;
     }
-    return hash % PALETTE.length;
-  }
-
-  // One hue per tree for the whole page: the Map's card stock, its colour key, the stamps and the
-  // chips all read it here, so a tree never shows in two colours. A tree keeps the first hue it is
-  // given; a tree whose hash meets a hue already given takes the next free one (past nine trees two
-  // share one). A Connection tree wears the Literature colour.
-  const given = new Map();
-
-  /** The hue (OKLCH degrees) of one tree in this page. */
-  function treeHue(tree, role) {
-    if ((role || roleOf(tree)) === 'connection') return OWN_HUE;
-    const id = String(tree || '');
-    if (given.has(id)) return given.get(id);
-    const taken = new Set(given.values());
-    const start = paletteSlot(id);
-    let hue = PALETTE[start];
-    for (let step = 1; step < PALETTE.length && taken.has(hue); step += 1) hue = PALETTE[(start + step) % PALETTE.length];
-    given.set(id, hue);
-    return hue;
+    return PALETTE[hash % PALETTE.length];
   }
 
   /**
@@ -278,8 +258,9 @@
    * runs both ways) and `inbound` counts, and `station`: the home address, home tree, role, hue,
    * origin, status, gloss and portal of what stands there.
    */
-  function mapTree(tree) {
-    const stations = outline(tree?.coordinates || tree?.placements || []);
+  function mapTree(raw) {
+    const styles = raw?.styles || {};
+    const stations = outline(raw?.coordinates || raw?.placements || []);
     const byId = new Map(stations.map((s) => [coordinateId(s), s]));
     const coordOf = (id) => (byId.has(id) ? byId.get(id).coord : null);
     const out = new Map();
@@ -288,23 +269,29 @@
       if (!map.has(key)) map.set(key, []);
       if (!map.get(key).includes(value)) map.get(key).push(value);
     };
-    for (const e of (tree && tree.connections) || []) {
+    for (const e of raw?.connections || []) {
       const a = coordOf(coordinateId(e.from));
       const b = coordOf(coordinateId(e.to));
       if (!a || !b || a === b) continue;
       add(out, a, b); add(inn, b, a);
       if (e.direction !== 'directed') { add(out, b, a); add(inn, a, b); }
     }
-    const own = tree && tree.tree;
-    const kind = tree?.role || tree?.tree_role || 'connection';
+    const own = raw?.tree;
+    const kind = raw?.role || raw?.tree_role || 'connection';
     let root = null;
     const byCoord = new Map();
     const cards = stations.map((s) => {
       if (s.edge === 'root') root = s.coord;
       const home = s.home_address || '';
-      const homeTree = s.edge === 'root' ? own : treeOf(home);
+      const live = s.status !== 'missing';
+      const homeTree = s.edge === 'root' ? own : ((live && s.home_tree_key) || treeOf(home));
+      const homeTreeId = (live && s.home_tree_id) || null;
       const role = s.home_role || roleOf(homeTree);
+      const hue = (live ? s.home_hue : null) ?? treeHue(homeTreeId || homeTree, role);
+      const foreign = live && (homeTreeId && raw.tree_id ? homeTreeId !== raw.tree_id : Boolean(homeTree && own && homeTree !== own));
       const id = coordinateId(s);
+      const style = s.style ?? (s.style_id ? styles[s.style_id] : null) ?? null;
+      const treeStyle = s.tree_style ?? (s.tree_style_id ? styles[s.tree_style_id] : null) ?? null;
       byCoord.set(s.coord, id);
       return {
         address: s.coord,
@@ -312,22 +299,31 @@
         edge: s.edge,
         slot: slotOf(s),
         // An untitled root (its title is its own handle) reads as untitled (D2).
-        title: s.edge === 'root' && (tree.untitled || s.title === own) ? '' : (s.title || home),
+        title: s.edge === 'root' && (raw.untitled || s.title === own) ? '' : (s.title || home),
         type: s.type || 'idea',
+        facet: s.facet ?? null,
+        emphasis: s.emphasis ?? null,
+        level: s.level ?? null,
+        form: s.form ?? null,
         excerpt: s.excerpt || '',
         links: out.get(s.coord) || [],
         kinds: {},
         inbound: (inn.get(s.coord) || []).length,
         kind: s.edge === 'root' ? kind : undefined,
         station: {
-          id, home, tree: homeTree, role, hue: treeHue(homeTree, role),
+          id, home, tree: homeTree, role, hue, foreign,
+          cardId: s.card_id, style, treeStyle,
+          styleId: s.style_id ?? style?.style_id ?? null,
+          treeStyleId: s.tree_style_id ?? treeStyle?.style_id ?? null,
+          homeTreeId, homeTreeKey: homeTree,
+          canStyleCard: s.can_style_card, canStyleTree: s.can_style_tree,
           origin: s.edge === 'root' ? 'root' : s.origin || 'mount', status: s.status || 'live',
           gloss: s.gloss || '', portal: s.portal || null, places: s.places ?? s.repeatCount,
           repeatCount: s.repeatCount, isFiling: s.isFiling,
         },
       };
     });
-    return { tree: kind === 'connection' ? 'conn:' + own : own, handle: own, kind, title: (tree && tree.title) || own, root, cards, byId, byCoord, inbound: inn };
+    return { tree: kind === 'connection' ? 'conn:' + own : own, handle: own, kind, title: raw?.title || own, root, cards, byId, byCoord, inbound: inn };
   }
 
   /** The focus the Map lays out at one station: its coordinate and its connections as Links. */

@@ -53,6 +53,10 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
     tree_lock::register_sql_functions(&conn)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     coord::check_generation(&conn)?;
+    if coord::schema_version(&conn)?.as_deref() == Some("2") {
+        // These startup migrations still write under the generation-2 fence.
+        coord::register_writer_epoch(&conn, 2)?;
+    }
     let integrity: String = conn
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .context("failed to run SQLite integrity check")?;
@@ -209,7 +213,7 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
             log_event(root, &format!("tree lock {}", integrity.summary())).ok();
         }
     }
-    // Install fresh coordinate storage after the Lock tables and fence all writer tables.
+    // Install or upgrade coordinate storage after the Lock tables, then fence all writer tables.
     coord::ensure_schema(&conn, root)?;
     Ok(())
 }
@@ -352,6 +356,39 @@ fn ensure_model_facet_column(conn: &Connection, root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn rebuild_cards(conn: &Connection, rebuild: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+    let foreign_keys: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    let suspend_foreign_keys = foreign_keys || coord::installed(conn);
+    if suspend_foreign_keys {
+        // SQLite applies this setting only outside a transaction. The rebuild preserves row IDs,
+        // so references must survive the DROP until the replacement table is in place.
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+    }
+    let result = (|| {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        rebuild(&tx)?;
+        let violation = tx
+            .query_row("PRAGMA foreign_key_check", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(2)?))
+            })
+            .optional()?;
+        if let Some((table, parent)) = violation {
+            bail!("Card rebuild left a foreign-key violation in {table} referencing {parent}");
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    let restore = if suspend_foreign_keys {
+        let setting = if foreign_keys { "ON" } else { "OFF" };
+        conn.pragma_update(None, "foreign_keys", setting)
+            .with_context(|| format!("failed to restore foreign_keys to {setting}"))
+    } else {
+        Ok(())
+    };
+    result.and(restore)
+}
+
 /// Archives written before a model's author chose its facets allow only the
 /// eight common facets and have no emphasis. SQLite cannot drop a CHECK, so
 /// the cards table is rebuilt in one transaction after a backup copy; every
@@ -378,20 +415,18 @@ fn ensure_open_model_parts(conn: &Connection, root: &Path) -> Result<()> {
             .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
     }
     let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_open_models ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_open_models RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_open_models")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
+    rebuild_cards(conn, |conn| {
+        conn.execute_batch(&format!(
+            "{}
+             INSERT INTO cards_open_models ({columns}) SELECT {columns} FROM cards;
+             DROP TABLE cards;
+             ALTER TABLE cards_open_models RENAME TO cards;
+             CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
+                 ON cards(citation_key COLLATE NOCASE)
+                 WHERE citation_key IS NOT NULL;",
+            cards_table("cards_open_models")
+        ))?;
+        Ok(())
     })
     .context("failed to let Model parts take any facet")?;
     log_event(
@@ -456,20 +491,18 @@ fn ensure_hub_cards(conn: &Connection, root: &Path) -> Result<()> {
             .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
     }
     let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_hubs ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_hubs RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_hubs")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
+    rebuild_cards(conn, |conn| {
+        conn.execute_batch(&format!(
+            "{}
+             INSERT INTO cards_hubs ({columns}) SELECT {columns} FROM cards;
+             DROP TABLE cards;
+             ALTER TABLE cards_hubs RENAME TO cards;
+             CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
+                 ON cards(citation_key COLLATE NOCASE)
+                 WHERE citation_key IS NOT NULL;",
+            cards_table("cards_hubs")
+        ))?;
+        Ok(())
     })
     .context("failed to add Hub Cards to the archive")?;
     log_event(root, "added hub cards; no card is a hub card yet").ok();
@@ -505,20 +538,18 @@ fn ensure_finding_cards(conn: &Connection, root: &Path) -> Result<()> {
             .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
     }
     let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_findings ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_findings RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_findings")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
+    rebuild_cards(conn, |conn| {
+        conn.execute_batch(&format!(
+            "{}
+             INSERT INTO cards_findings ({columns}) SELECT {columns} FROM cards;
+             DROP TABLE cards;
+             ALTER TABLE cards_findings RENAME TO cards;
+             CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
+                 ON cards(citation_key COLLATE NOCASE)
+                 WHERE citation_key IS NOT NULL;",
+            cards_table("cards_findings")
+        ))?;
+        Ok(())
     })
     .context("failed to add Finding Cards to the archive")?;
     log_event(root, "added finding cards; no card is a finding card yet").ok();
@@ -549,20 +580,18 @@ fn ensure_cited_cards(conn: &Connection, root: &Path) -> Result<()> {
             .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
     }
     let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_cited ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_cited RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_cited")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
+    rebuild_cards(conn, |conn| {
+        conn.execute_batch(&format!(
+            "{}
+             INSERT INTO cards_cited ({columns}) SELECT {columns} FROM cards;
+             DROP TABLE cards;
+             ALTER TABLE cards_cited RENAME TO cards;
+             CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
+                 ON cards(citation_key COLLATE NOCASE)
+                 WHERE citation_key IS NOT NULL;",
+            cards_table("cards_cited")
+        ))?;
+        Ok(())
     })
     .context("failed to add Cited Cards to the archive")?;
     log_event(root, "added cited cards; no card is a cited card yet").ok();
@@ -595,20 +624,18 @@ fn ensure_empirical_level(conn: &Connection, root: &Path) -> Result<()> {
             .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
     }
     let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name";
-    conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE;
-         {}
-         INSERT INTO cards_empirical ({columns}) SELECT {columns} FROM cards;
-         DROP TABLE cards;
-         ALTER TABLE cards_empirical RENAME TO cards;
-         CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
-             ON cards(citation_key COLLATE NOCASE)
-             WHERE citation_key IS NOT NULL;
-         COMMIT;",
-        cards_table("cards_empirical")
-    ))
-    .inspect_err(|_| {
-        let _ = conn.execute_batch("ROLLBACK;");
+    rebuild_cards(conn, |conn| {
+        conn.execute_batch(&format!(
+            "{}
+             INSERT INTO cards_empirical ({columns}) SELECT {columns} FROM cards;
+             DROP TABLE cards;
+             ALTER TABLE cards_empirical RENAME TO cards;
+             CREATE UNIQUE INDEX IF NOT EXISTS cards_citation_key_nocase
+                 ON cards(citation_key COLLATE NOCASE)
+                 WHERE citation_key IS NOT NULL;",
+            cards_table("cards_empirical")
+        ))?;
+        Ok(())
     })
     .context("failed to add empirical models to the archive")?;
     log_event(root, "added empirical models (level 3); no model is empirical yet").ok();
@@ -706,9 +733,7 @@ fn ensure_term_cards(conn: &Connection, root: &Path) -> Result<()> {
     let before_rows = card_identity_rows(conn)?;
     let before_locks = tree_lock::check(conn)?;
     let columns = "row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form";
-    let migrated = (|| -> Result<()> {
-        conn.execute_batch("BEGIN IMMEDIATE;")
-            .context("failed to start the Term Card migration")?;
+    rebuild_cards(conn, |conn| {
         conn.execute_batch(&format!(
             "{}
              INSERT INTO cards_terms ({columns}) SELECT {columns} FROM cards;
@@ -745,16 +770,8 @@ fn ensure_term_cards(conn: &Connection, root: &Path) -> Result<()> {
             bail!("the Term Card migration did not install generation 2; archive was not modified");
         }
         Ok(())
-    })();
-    match migrated {
-        Ok(()) => conn
-            .execute_batch("COMMIT;")
-            .context("failed to commit the Term Card migration")?,
-        Err(error) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            return Err(error);
-        }
-    }
+    })
+    .context("failed to migrate the archive to Term Cards")?;
     log_event(
         root,
         "added Term Cards; no card is a term card yet, and Lock generation 2 protects the new name",
@@ -1496,6 +1513,40 @@ fn bump_next_topic_id(conn: &Connection, topic_location: &str) -> Result<()> {
 #[cfg(test)]
 mod startup_and_topic_tests {
     use super::*;
+
+    #[test]
+    fn cards_rebuild_preserves_references_and_restores_foreign_keys_after_rollback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let conn = open_db(temp.path())?;
+        conn.execute_batch(
+            "CREATE TABLE cards (row_id INTEGER PRIMARY KEY);
+             CREATE TABLE card_identity (card_row INTEGER REFERENCES cards(row_id) ON DELETE CASCADE);
+             INSERT INTO cards VALUES (1);
+             INSERT INTO card_identity VALUES (1);",
+        )?;
+        rebuild_cards(&conn, |conn| {
+            conn.execute_batch(
+                "CREATE TABLE cards_rebuilt (row_id INTEGER PRIMARY KEY);
+                 INSERT INTO cards_rebuilt SELECT row_id FROM cards;
+                 DROP TABLE cards;
+                 ALTER TABLE cards_rebuilt RENAME TO cards;",
+            )?;
+            Ok(())
+        })?;
+        assert!(conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))?);
+        let error = rebuild_cards(&conn, |conn| {
+            conn.execute("DELETE FROM cards WHERE row_id = 1", [])?;
+            Ok(())
+        })
+        .expect_err("a rebuild cannot leave a dangling reference");
+        assert!(error.to_string().contains("foreign-key violation in card_identity"));
+        assert!(conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, bool>(0))?);
+        assert_eq!(conn.query_row(
+            "SELECT COUNT(*) FROM cards JOIN card_identity ON card_row = row_id", [],
+            |row| row.get::<_, i64>(0),
+        )?, 1);
+        Ok(())
+    }
 
     #[test]
     fn startup_owns_the_edit_lock_before_opening_the_database() {

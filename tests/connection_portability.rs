@@ -69,7 +69,7 @@ fn strip_front_matter(markdown: &str) -> &str {
 }
 
 /// The test's loader (the product has no restore command): rebuild the Cards, then the coordinate
-/// storage with its original identities, from the dump alone, and let `zt up` reinstall triggers.
+/// storage with its original identities, from the dump alone, and let `zt up` upgrade it.
 fn install(target: &ScratchBox, source: &ScratchBox, dump: &Dump) {
     target.cmd().arg("down").assert().success();
     let conn = writer::open(target.archive_root.join("zt.sqlite3")).unwrap();
@@ -95,14 +95,15 @@ fn install(target: &ScratchBox, source: &ScratchBox, dump: &Dump) {
         .unwrap();
     }
     tx.execute("UPDATE metadata SET value = ?1 WHERE key = 'next_topic_id'", [dump.manifest["next_topic_id"].to_string()]).unwrap();
-    // The coordinate tables (v2), as the source archive defines them.
+    // The coordinate tables, as the source archive defines them.
     let source_db = writer::open(source.archive_root.join("zt.sqlite3")).unwrap();
     for table in ["trees", "card_identity", "card_handles", "coordinates", "coordinate_edges", "retired_coordinates"] {
         let sql: String = source_db.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0)).unwrap();
         tx.execute_batch(&sql).unwrap();
     }
     let c = &dump.coordinates;
-    assert_eq!(c["version"], 2);
+    let generation = c["version"].as_u64().unwrap();
+    assert!(matches!(generation, 2 | 3));
     let insert_all = |table: &str, rows: &Value| {
         for row in rows.as_array().unwrap() {
             let map = row.as_object().unwrap();
@@ -151,11 +152,42 @@ fn install(target: &ScratchBox, source: &ScratchBox, dump: &Dump) {
     insert_all("coordinates", &c["coordinates"]);
     insert_all("coordinate_edges", &c["coordinate_edges"]);
     insert_all("retired_coordinates", &c["retired_coordinates"]);
-    tx.execute("INSERT INTO metadata(key, value) VALUES('coordinates_schema_version', '2')", []).unwrap();
+    if generation == 3 {
+        tx.execute_batch("CREATE UNIQUE INDEX card_identity_style_owner ON card_identity(card_id, owner_workspace)").unwrap();
+        for (table, key) in [
+            ("card_styles", "styles"),
+            ("card_style_assignments", "card_styles"),
+            ("tree_style_assignments", "tree_styles"),
+        ] {
+            let sql: String = source_db.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table], |row| row.get(0),
+            ).unwrap();
+            tx.execute_batch(&sql).unwrap();
+            insert_all(table, &c["appearance"][key]);
+        }
+    }
+    tx.execute(
+        "INSERT INTO metadata(key, value) VALUES('coordinates_schema_version', ?1)",
+        [generation.to_string()],
+    ).unwrap();
     tx.execute("INSERT INTO metadata(key, value) VALUES('next_connection_id', ?1)", [c["next_connection_id"].as_str().unwrap()]).unwrap();
+    // Rebuilding the chart index during startup writes metadata with the archive's fence in place.
+    tx.execute_batch(&format!(
+        "DELETE FROM metadata WHERE key = 'chart_index_version';
+         CREATE TRIGGER writer_epoch_metadata_insert BEFORE INSERT ON metadata
+         WHEN zt_writer_epoch() IS NOT {generation}
+         BEGIN SELECT RAISE(ABORT, 'zt: this archive needs a newer zt writer'); END;",
+    )).unwrap();
     tx.commit().unwrap();
     drop(conn);
     target.cmd().arg("up").assert().success();
+    let db = writer::open(target.archive_root.join("zt.sqlite3")).unwrap();
+    let generation: String = db.query_row(
+        "SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(generation, "3");
+    drop(db);
     target.cmd().arg("reindex").assert().success();
 }
 
@@ -177,12 +209,20 @@ fn a_dump_rebuilds_an_archive_where_handles_bookmarks_and_connections_resolve() 
     let gui = Gui::connect(source.cmd());
     let bookmark = format!("place:{}", hart["placement_id"].as_str().unwrap());
     gui.post("/api/create", &json!({"kind": "topic", "workspace": "human", "text": format!("# Human\n\nCites [[~1#1]] and bookmarks [the book's station]({bookmark}).\n")}));
+    let style = mcp.ok("create_card_style", json!({"name": "Marked", "fill": "#aabbcc"}));
+    let style_id = style["style"]["style_id"].as_str().unwrap();
+    let unused = mcp.ok("create_card_style", json!({"name": "Unused", "edge": "#315780"}));
+    mcp.ok("set_card_style", json!({"at": "Hart1995", "style_id": style_id}));
+    mcp.ok("set_tree_style", json!({"tree": "~1", "style_id": style_id}));
     let before = mcp.ok("get_connection_tree", json!({"tree": "~1"}));
     drop(mcp);
 
     let d = dump(&source);
     let c = &d.coordinates;
-    assert_eq!(c["version"], 2, "{c}");
+    assert_eq!(c["version"], 3, "{c}");
+    assert_eq!(c["appearance"]["styles"].as_array().unwrap().len(), 2);
+    assert_eq!(c["appearance"]["card_styles"][0]["style_id"], style_id);
+    assert_eq!(c["appearance"]["tree_styles"][0]["style_id"], style_id);
     assert_eq!(c["card_handles"].as_array().unwrap().len(), 3, "~1, ~1#1, ~1#2: {c}");
     assert_eq!(c["coordinate_edges"][0]["connection_id"], edge["connection_id"]);
     assert!(d.mapping.contains_key("0/2") && d.mapping.contains_key("~1#2") && d.mapping.contains_key("~1"), "{:?}", d.mapping.keys());
@@ -191,8 +231,17 @@ fn a_dump_rebuilds_an_archive_where_handles_bookmarks_and_connections_resolve() 
     install(&target, &source, &d);
     let mut mcp = target.mcp(&[]);
     assert_eq!(mcp.ok("get_card", json!({"at": "~1#1"}))["address"], "0/2", "the promoted handle resolves");
-    assert_eq!(mcp.ok("get_card", json!({"at": &bookmark}))["address"], "Hart1995", "the bookmark resolves");
+    let mounted = mcp.ok("get_card", json!({"at": &bookmark}));
+    assert_eq!(mounted["address"], "Hart1995", "the bookmark resolves");
+    assert_eq!(mounted["style"]["style_id"], style_id);
     let after = mcp.ok("get_connection_tree", json!({"tree": "~1"}));
+    assert_eq!(after["tree_style"]["style_id"], style_id);
+    let listed = mcp.ok("list_card_styles", json!({}));
+    assert!(listed["styles"].as_array().unwrap().iter().any(|style| {
+        style["style_id"] == unused["style"]["style_id"]
+            && style["card_count"] == 0
+            && style["tree_count"] == 0
+    }));
     let ids = |v: &Value| -> Vec<(String, String)> {
         v["placements"].as_array().unwrap().iter().map(|p| (p["placement_id"].as_str().unwrap().to_string(), p["coord"].as_str().unwrap().to_string())).collect()
     };
@@ -224,6 +273,13 @@ fn a_connection_tree_exports_in_placement_order_with_its_connections() {
     mcp.ok("connect_placements", json!({"tree": "~1", "from_placement_id": b["placement_id"], "to_placement_id": a["placement_id"], "direction": "directed", "relation_label": "uses"}));
     let plan = mcp.ok("delete_card", json!({"at": "Gone2020/1"}));
     mcp.ok("delete_card", json!({"at": "Gone2020/1", "confirm": plan["confirm"]}));
+    let marked = mcp.ok("create_card_style", json!({"name": "Exported", "fill": "#aabbcc"}));
+    let marked_id = marked["style"]["style_id"].as_str().unwrap();
+    let excluded = mcp.ok("create_card_style", json!({"name": "Outside", "edge": "#315780"}));
+    let excluded_id = excluded["style"]["style_id"].as_str().unwrap();
+    mcp.ok("set_card_style", json!({"at": "Kept2020", "style_id": marked_id}));
+    mcp.ok("set_tree_style", json!({"tree": "Kept2020", "style_id": marked_id}));
+    mcp.ok("set_tree_style", json!({"tree": "Gone2020", "style_id": excluded_id}));
     let out_dir = scratch.archive_root.join("exported");
     let out = scratch.cmd().args(["export", "~1", "--out"]).arg(&out_dir).output().expect("export");
     assert!(out.status.success(), "{} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -239,6 +295,23 @@ fn a_connection_tree_exports_in_placement_order_with_its_connections() {
     assert_eq!(coords, vec!["~1/0", "~1/1", "~1/2", "~1/3"]);
     assert_eq!(stations[2]["state"], "missing", "{data}");
     assert_eq!(stations[1]["state"], "in-package");
+    assert_eq!(stations[1]["home_tree_key"], "Kept2020");
+    assert_eq!(stations[1]["home_role"], "literature");
+    assert_eq!(stations[1]["style_id"], marked_id);
+    assert!(stations[2].get("style_id").is_none());
+    let mounted = data["cards"].as_array().unwrap().iter()
+        .find(|card| card["address"] == "Kept2020").unwrap();
+    assert_eq!(mounted["home_tree_key"], "Kept2020");
+    assert_eq!(mounted["home_role"], "literature");
+    assert_eq!(mounted["style_id"], marked_id);
+    let appearance = &data["appearance"];
+    assert_eq!(appearance["version"], 1);
+    assert_eq!(appearance["card_styles"]["Kept2020"], marked_id);
+    assert_eq!(appearance["tree_styles"]["Kept2020"], marked_id);
+    assert_eq!(appearance["tree_hues"]["~1"], 36);
+    assert!(appearance["tree_hues"]["Kept2020"].is_number());
+    assert!(appearance["tree_hues"].get("Gone2020").is_none());
+    assert!(appearance["styles"].get(excluded_id).is_none());
     let conn = &tree["connections"][0];
     assert_eq!(conn["from"], stations[2]["station"]);
     assert_eq!(conn["state"], "in-package local assertion");

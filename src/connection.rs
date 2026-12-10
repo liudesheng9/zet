@@ -9,10 +9,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::card_style::{self, ArchiveStyles, CardFiling, CardStyle};
 use crate::coord::{
     self, ConnTree, EdgeKind, FilingChange, Handle, Placement, TreeRecord, TreeRole, TreeShape,
 };
-use crate::{Access, CardType, Workspace};
+use crate::{Access, Card, CardType, Workspace, scope::WriteScope};
 
 /// The MCP and batch-free write tools of this module.
 pub(crate) const WRITE_TOOLS: [&str; 22] = [
@@ -206,7 +207,7 @@ pub(crate) fn run_scoped(
         // One read transaction: every row of the answer belongs to one archive revision.
         let conn = crate::open_existing_db(root)?;
         let view = conn.unchecked_transaction()?;
-        let value = read(&view, access, tool, args)?;
+        let value = read(&view, access, tool, args, scope)?;
         view.rollback()?;
         return Ok(value);
     }
@@ -526,29 +527,9 @@ fn ensure_host_writable(conn: &Connection, access: Access, host: &Host) -> Resul
     crate::coord_lock::ensure_host_unlocked(conn, host.key(), &host.label())
 }
 
-/// Whether `access` may edit the Card's own text now: its home Workspace and home Lock.
-pub(crate) fn can_edit_card(conn: &Connection, access: Access, card: &crate::Card) -> bool {
-    access.can_write(card.workspace)
-        && crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Edit(card.row_id))
-            .is_ok()
-}
-
 // ---------------------------------------------------------------------------------------------
 // Station views
 // ---------------------------------------------------------------------------------------------
-
-/// The citable address of a Card: its permanent handle when it has one (a native Card keeps
-/// `~7#4` across promotion), else its canonical home address.
-pub(crate) fn citation_address(conn: &Connection, card_id: &str, address: &str) -> Result<String> {
-    let handle: Option<String> = conn
-        .query_row(
-            "SELECT handle FROM card_handles WHERE card_id = ?1",
-            [card_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(handle.unwrap_or_else(|| address.to_string()))
-}
 
 pub(crate) fn card_by_row(conn: &Connection, row: i64) -> Result<crate::Card> {
     let address: String = conn.query_row(
@@ -3661,16 +3642,16 @@ fn reattach_identity_delete_children(
     Ok(())
 }
 
-fn read(conn: &Connection, access: Access, tool: &str, args: &Value) -> Result<Value> {
+fn read(conn: &Connection, access: Access, tool: &str, args: &Value, scope: &WriteScope) -> Result<Value> {
     match tool {
         "list_connection_trees" => list_trees(conn, access, args),
-        "get_connection_tree" => get_tree(conn, access, args),
+        "get_connection_tree" => get_tree(conn, access, args, scope),
         "get_tree_coordinates" => {
             let tree = coord::resolve_any_tree(conn, arg_str(args, "tree")?)?;
-            tree_page(conn, access, args, &tree)
+            tree_page(conn, access, args, &tree, scope)
         }
         "list_placements" | "list_coordinates" => {
-            list_coordinates(conn, access, args, tool == "list_placements")
+            list_coordinates(conn, access, args, tool == "list_placements", scope)
         }
         "list_connections" => list_connections(conn, args),
         "list_side_mounts" => list_side_mounts(conn, access, args),
@@ -3691,6 +3672,15 @@ pub(crate) fn root_title(conn: &Connection, tree: &ConnTree) -> Result<(String, 
 }
 
 pub(crate) fn tree_summary(conn: &Connection, access: Access, tree: &ConnTree) -> Result<Value> {
+    tree_summary_with_lock(conn, access, tree, crate::coord_lock::host_locked(conn, &tree.tree_id)?)
+}
+
+fn tree_summary_with_lock(
+    conn: &Connection,
+    access: Access,
+    tree: &ConnTree,
+    locked: bool,
+) -> Result<Value> {
     let (title, untitled) = root_title(conn, tree)?;
     let (total, distinct, native, mounted, missing): (i64, i64, i64, i64, i64) = conn.query_row(
         "SELECT COUNT(*), COUNT(DISTINCT c.card_id),
@@ -3712,8 +3702,8 @@ pub(crate) fn tree_summary(conn: &Connection, access: Access, tree: &ConnTree) -
         "role": tree.role.id(), "workspace": tree.workspace.id(), "purpose": tree.purpose,
         "root_card_id": tree.root_card_id, "mounted": mounted, "native": native, "missing": missing,
         "connections": connections, "distinct_cards": distinct, "total_coordinates": total,
-        "locked": crate::coord_lock::host_locked(conn, &tree.tree_id)?,
-        "can_edit_tree": can_edit_host(conn, access, &Host(tree.clone()))?, "created_at": tree.created_at,
+        "locked": locked,
+        "can_edit_tree": access.can_write(tree.workspace) && !locked, "created_at": tree.created_at,
         "counts": format!("{mounted} mounted · {native} native · {connections} connections"),
     }))
 }
@@ -3755,15 +3745,22 @@ fn list_trees(conn: &Connection, access: Access, args: &Value) -> Result<Value> 
     Ok(json!({"trees": out, "archive_revision": crate::link_index::revision(conn)?}))
 }
 
-pub(crate) fn get_tree(conn: &Connection, access: Access, args: &Value) -> Result<Value> {
+fn get_tree(conn: &Connection, access: Access, args: &Value, scope: &WriteScope) -> Result<Value> {
     let tree = coord::resolve_tree(conn, arg_str(args, "tree")?)?;
-    tree_page(conn, access, args, &tree)
+    tree_page(conn, access, args, &tree, scope)
 }
 
-fn tree_page(conn: &Connection, access: Access, args: &Value, tree: &TreeRecord) -> Result<Value> {
+fn tree_page(
+    conn: &Connection,
+    access: Access,
+    args: &Value,
+    tree: &TreeRecord,
+    scope: &WriteScope,
+) -> Result<Value> {
     let shape = shape_of(conn, tree)?;
+    let styles = card_style::read_archive_styles(conn)?;
+    let scope = scope.style_scope(conn)?;
     let host = Host(tree.clone());
-    let editable = can_edit_host(conn, access, &host)?;
     let revision = crate::link_index::revision(conn)?;
     let limit = args
         .get("limit")
@@ -3786,22 +3783,40 @@ fn tree_page(conn: &Connection, access: Access, args: &Value, tree: &TreeRecord)
     for row in shape.by_id.values() {
         *repeats.entry(row.card_id.as_str()).or_insert(0) += 1;
     }
-    let mut stations = Vec::new();
-    for id in shape.order.iter().skip(start).take(limit) {
+    let page = shape.order.iter().skip(start).take(limit).collect::<Vec<_>>();
+    let data = StationRead::load(conn, page.iter().map(|&id| &shape.by_id[id]))?;
+    let locked = data.locked_roots.contains(&tree.root_address());
+    let editable = access.can_write(tree.workspace) && !locked;
+    let mut stations = Vec::with_capacity(page.len());
+    for id in page {
         let row = &shape.by_id[id];
         stations.push(station_value(
-            conn,
+            &data,
             access,
+            scope,
             &host,
             editable,
             row,
             &shape.coord[id],
             repeats[row.card_id.as_str()],
+            &styles,
         )?);
     }
     let end = start.saturating_add(limit);
     let next = (end < shape.order.len()).then(|| format!("{revision}:{end}"));
-    let mut value = tree_summary(conn, access, tree)?;
+    let mut value = tree_summary_with_lock(conn, access, tree, locked)?;
+    value["tree_id"] = json!(tree.tree_id);
+    let tree_style = styles.tree_style(&tree.tree_id);
+    value["tree_style"] = json!(tree_style.map(CardStyle::value));
+    value["tree_style_id"] = json!(tree_style.map(|style| &style.style_id));
+    value["hue"] = json!(card_style::tree_hue(&tree.tree_id, tree.role));
+    value["can_style_tree"] = json!(scope.is_some_and(|scope| scope.can_style_tree(access, tree.workspace)));
+    let mut dictionary = serde_json::Map::new();
+    styles.collect_styles(&mut dictionary, &value);
+    for station in &stations {
+        styles.collect_styles(&mut dictionary, station);
+    }
+    value["styles"] = json!(dictionary);
     value["root_coord_id"] = json!(shape.root);
     value["root_placement_id"] = json!(shape.root);
     value["coordinates"] = json!(stations);
@@ -3840,34 +3855,48 @@ fn list_coordinates(
     access: Access,
     args: &Value,
     legacy_placements: bool,
+    scope: &WriteScope,
 ) -> Result<Value> {
     let card_id = named_target_id(conn, args, "at")?;
     let identity = coord::identity(conn, &card_id)?
         .with_context(|| format!("Card `{card_id}` does not exist"))?;
     let coordinates = coord::coordinates_of_card(conn, &card_id)?;
+    let data = StationRead::load(conn, &coordinates)?;
+    let scope = scope.style_scope(conn)?;
     let mut shapes = BTreeMap::new();
     let mut repeats = BTreeMap::new();
     for row in &coordinates {
         *repeats.entry(row.tree_id.as_str()).or_insert(0) += 1;
         if !shapes.contains_key(&row.tree_id) {
             let host = host_of(conn, row)?;
-            let editable = can_edit_host(conn, access, &host)?;
+            let editable = access.can_write(host.workspace()) && !data.locked_roots.contains(&host.label());
             let shape = shape_of(conn, &host.0)?;
             shapes.insert(row.tree_id.clone(), (host, editable, shape));
+        }
+    }
+    let styles = card_style::read_archive_styles(conn)?;
+    let mut dictionary = serde_json::Map::new();
+    for tree_id in shapes.keys() {
+        if let Some(style) = styles.tree_style(tree_id) {
+            dictionary.entry(&style.style_id).or_insert_with(|| style.value());
         }
     }
     let mut stations = Vec::new();
     for row in &coordinates {
         let (host, editable, shape) = &shapes[&row.tree_id];
-        stations.push(station_value(
-            conn,
+        let station = station_value(
+            &data,
             access,
+            scope,
             host,
             *editable,
             row,
             &shape.coord[&row.coord_id],
             repeats[row.tree_id.as_str()],
-        )?);
+            &styles,
+        )?;
+        styles.collect_styles(&mut dictionary, &station);
+        stations.push(station);
     }
     stations.sort_by(|a, b| a["coord"].as_str().cmp(&b["coord"].as_str()));
     let placements: Vec<_> = stations
@@ -3895,21 +3924,151 @@ fn list_coordinates(
         "card_id": card_id, "status": if identity.live { "live" } else { "retired" }, "home": home,
         "home_role": role, "last_address": identity.last_address, "title": identity.last_title,
         "handle": handle, "filing_coord_id": identity.filing_coord_id, "coordinates": stations,
-        "placements": placements, "places": stations.len(), "archive_revision": crate::link_index::revision(conn)?,
+        "placements": placements, "places": stations.len(), "styles": dictionary,
+        "archive_revision": crate::link_index::revision(conn)?,
     }))
 }
 
+struct StationCard {
+    card_row: Option<i64>,
+    owner_workspace: Option<Workspace>,
+    filing_coord_id: Option<String>,
+    last_address: String,
+    last_title: String,
+    places: i64,
+    handle: Option<String>,
+    home: Option<CardFiling>,
+    filing_workspace: Option<Workspace>,
+    portal_cards: Option<i64>,
+}
+
+struct StationRead {
+    identities: BTreeMap<String, StationCard>,
+    cards: BTreeMap<i64, Card>,
+    lock: crate::tree_lock::LockView,
+    locked_roots: BTreeSet<String>,
+    drift: BTreeMap<String, Value>,
+}
+
+impl StationRead {
+    fn load<'a>(conn: &Connection, rows: impl IntoIterator<Item = &'a Placement>) -> Result<Self> {
+        let rows = rows.into_iter().collect::<Vec<_>>();
+        let card_ids = rows.iter().map(|row| &row.card_id).collect::<BTreeSet<_>>();
+        let ids = serde_json::to_string(&card_ids)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT i.card_id, CASE WHEN i.status = 'live' THEN i.card_row END, i.owner_workspace,
+                    i.filing_coord_id, i.last_address, i.last_title,
+                    (SELECT COUNT(*) FROM coordinates WHERE card_id = i.card_id),
+                    h.handle, f.card_id, f.host_workspace, t.tree_id, t.public_key, t.role, t.workspace,
+                    CASE WHEN f.edge = 'root' THEN
+                        (SELECT COUNT(*) FROM coordinates p JOIN card_identity pi ON pi.filing_coord_id = p.coord_id
+                         WHERE p.tree_id = f.tree_id)
+                    END
+             FROM card_identity i
+             LEFT JOIN card_handles h ON h.card_id = i.card_id
+             LEFT JOIN coordinates f ON f.coord_id = i.filing_coord_id
+             LEFT JOIN trees t ON t.tree_id = f.tree_id
+             WHERE i.card_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let identities = stmt.query_map([ids], |row| {
+            let home = if let Some(tree_id) = row.get::<_, Option<String>>(10)? {
+                Some(CardFiling {
+                    card_id: row.get(8)?,
+                    tree_id,
+                    tree_key: row.get(11)?,
+                    role: TreeRole::from_stored(&row.get::<_, String>(12)?),
+                    workspace: Workspace::from_stored(&row.get::<_, String>(13)?),
+                })
+            } else {
+                None
+            };
+            Ok((row.get(0)?, StationCard {
+                card_row: row.get(1)?,
+                owner_workspace: row.get::<_, Option<String>>(2)?.as_deref().map(Workspace::from_stored),
+                filing_coord_id: row.get(3)?,
+                last_address: row.get(4)?,
+                last_title: row.get(5)?,
+                places: row.get(6)?,
+                handle: row.get(7)?,
+                home,
+                filing_workspace: row.get::<_, Option<String>>(9)?.as_deref().map(Workspace::from_stored),
+                portal_cards: row.get(14)?,
+            }))
+        })?.collect::<rusqlite::Result<BTreeMap<String, StationCard>>>()?;
+        let card_rows = identities.values().filter_map(|identity| identity.card_row).collect::<Vec<_>>();
+        let mut stmt = conn.prepare_cached(
+            "SELECT row_id, COALESCE(location, citation_key), citation_key,
+                    is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis,
+                    model_level, hub_level, math_form, term_name
+             FROM cards WHERE row_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let cards = stmt.query_map([serde_json::to_string(&card_rows)?], crate::card_from_row)?
+            .map(|card| card.map(|card| (card.row_id, card)))
+            .collect::<rusqlite::Result<_>>()?;
+        let lock = crate::tree_lock::LockView::read(conn, Some(&card_rows))?;
+        let mut stmt = conn.prepare_cached("SELECT root_address FROM locks WHERE unlocked_at IS NULL")?;
+        let locked_roots = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let drift = Self::read_drift(conn, &rows, &cards)?;
+        Ok(Self { identities, cards, lock, locked_roots, drift })
+    }
+
+    fn read_drift(
+        conn: &Connection,
+        rows: &[&Placement],
+        cards: &BTreeMap<i64, Card>,
+    ) -> Result<BTreeMap<String, Value>> {
+        let mut drift = BTreeMap::new();
+        if rows.is_empty() || !crate::coord_lock::installed(conn) {
+            return Ok(drift);
+        }
+        let coord_ids = rows.iter().map(|row| &row.coord_id).collect::<Vec<_>>();
+        let ids = serde_json::to_string(&coord_ids)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.placement_id, p.lock_id, p.card_id, p.target_row, p.observed_authored_fp,
+                    (SELECT reviewed_fp FROM lock_source_reviews r
+                     WHERE r.lock_id = p.lock_id AND r.placement_id = p.placement_id
+                     ORDER BY review_id DESC LIMIT 1)
+             FROM lock_placement_pins p JOIN locks l ON l.lock_id = p.lock_id
+             WHERE l.unlocked_at IS NULL AND p.placement_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let pins = stmt.query_map([ids], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        for pin in pins {
+            let (coord_id, lock_id, card_id, row, observed, reviewed) = pin?;
+            let card = cards.get(&row).context("pinned Card is missing from its Coordinate")?;
+            let current = crate::card::authored_fingerprint(card)?;
+            let differs = current != observed;
+            drift.insert(coord_id, json!({
+                "lock_id": lock_id, "card_id": card_id, "observed_fp": observed,
+                "current_fp": current, "differs": differs,
+                "reviewed": differs && reviewed.as_deref() == Some(current.as_str()),
+                "label": if differs { "Source differs from lock-time version" } else { "Source as at lock time" },
+            }));
+        }
+        Ok(drift)
+    }
+}
+
 fn station_value(
-    conn: &Connection,
+    data: &StationRead,
     access: Access,
+    scope: Option<&WriteScope>,
     host: &Host,
     editable: bool,
     row: &Placement,
     path: &str,
     repeats: usize,
+    styles: &ArchiveStyles,
 ) -> Result<Value> {
-    let identity =
-        coord::identity(conn, &row.card_id)?.context("Coordinate names an unknown Card")?;
+    let identity = data.identities.get(&row.card_id).context("Coordinate names an unknown Card")?;
     let is_filing = identity.filing_coord_id.as_deref() == Some(row.coord_id.as_str());
     let origin = match (row.edge, is_filing, host.0.role) {
         (EdgeKind::Root, _, TreeRole::Connection) | (_, true, TreeRole::Connection) => "native",
@@ -3918,11 +4077,6 @@ fn station_value(
         (_, false, TreeRole::Connection) => "mount",
         _ => "secondary",
     };
-    let places: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM coordinates WHERE card_id = ?1",
-        [&row.card_id],
-        |r| r.get(0),
-    )?;
     let mut value = json!({
         "coord_id": row.coord_id, "placement_id": row.coord_id, "coord": path,
         "card_id": row.card_id, "edge": row.edge.id(), "parent_coord_id": row.parent_coord_id,
@@ -3930,42 +4084,47 @@ fn station_value(
         "host": host.label(), "tree": host.0.handle(), "tree_id": host.key(), "tree_role": host.0.role.id(),
         "host_workspace": host.workspace().id(), "can_edit_coordinate": editable, "can_edit_placement": editable,
         "bookmark": format!("place:{}", row.coord_id), "is_filing": is_filing, "origin": origin,
-        "places": places, "repeat_count": repeats, "home_address": identity.last_address,
+        "places": identity.places, "repeat_count": repeats, "home_address": identity.last_address,
         "home_workspace": identity.owner_workspace.map(Workspace::id),
     });
-    if let Some(card_row) = identity.card_row.filter(|_| identity.live) {
-        let card = card_by_row(conn, card_row)?;
-        let filing = filing_row(conn, &identity)?;
-        let home = if filing.tree_id == row.tree_id {
-            host.0.clone()
-        } else {
-            host_of(conn, &filing)?.0
-        };
+    if let Some(card_row) = identity.card_row {
+        let card = data.cards.get(&card_row).context("live Card row is missing")?;
+        let home = identity.home.as_ref().context("Card's Filing Coordinate or tree is missing")?;
+        let workspace = identity.owner_workspace.context("live Card identity missing owner_workspace")?;
+        if home.card_id != row.card_id || identity.filing_workspace != Some(workspace) {
+            bail!("Card's Filing Coordinate disagrees with its identity or Workspace");
+        }
         let parsed = crate::parse_card_text(&card.text)?;
         value["status"] = json!("live");
-        value["home_role"] = json!(home.role.id());
+        styles.decorate_station(&mut value, Some(home));
         value["title"] = json!(parsed.title);
         value["excerpt"] = json!(crate::ops::excerpt(&parsed.body));
         value["type"] = json!(card.card_type.id());
+        value["facet"] = json!(card.facet.as_ref().map(crate::model::Facet::id));
+        value["emphasis"] = json!(card.emphasis.map(crate::model::Emphasis::id));
+        value["level"] = json!(card.level_id());
+        value["form"] = json!(card.form.map(crate::math::MathForm::id));
+        value["can_style_card"] = json!(scope.is_some_and(|scope| {
+            scope.can_style_card(access, &row.card_id, workspace, card.card_type, home.role)
+        }));
+        value["can_style_tree"] = json!(scope.is_some_and(|scope| scope.can_style_tree(access, home.workspace)));
         value["can_edit_card"] = json!(
-            can_edit_card(conn, access, &card)
-                && !crate::coord_lock::host_locked(conn, &home.tree_id)?
+            access.can_write(card.workspace) && !data.lock.is_locked(card_row)
+                && !data.locked_roots.contains(&crate::tree_root_address(&home.tree_key))
         );
         value["citation"] = json!(format!(
             "[[{}]]",
-            citation_address(conn, &row.card_id, &card.address)?
+            identity.handle.as_deref().unwrap_or(&card.address)
         ));
-        if filing.edge == EdgeKind::Root && row.edge != EdgeKind::Root {
-            let cards: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM coordinates AS p JOIN card_identity AS i ON i.filing_coord_id = p.coord_id
-                 WHERE p.tree_id = ?1",
-                [&home.tree_id], |r| r.get(0),
-            )?;
+        if let Some(cards) = identity.portal_cards && row.edge != EdgeKind::Root {
             value["portal"] =
-                json!({"tree": home.handle(), "role": home.role.id(), "cards": cards});
+                json!({"tree": home.tree_key, "role": home.role.id(), "cards": cards});
         }
     } else {
         value["status"] = json!("missing");
+        styles.decorate_station(&mut value, None);
+        value["can_style_card"] = json!(false);
+        value["can_style_tree"] = json!(false);
         value["title"] = json!(identity.last_title);
         value["home_role"] = json!(TreeRole::of_address(&identity.last_address).id());
         value["excerpt"] = json!("");
@@ -3973,8 +4132,8 @@ fn station_value(
         value["citation"] = Value::Null;
         value["can_edit_card"] = json!(false);
     }
-    if let Some(drift) = crate::coord_lock::drift(conn, &row.coord_id)? {
-        value["drift"] = drift;
+    if let Some(drift) = data.drift.get(&row.coord_id) {
+        value["drift"] = drift.clone();
     }
     Ok(value)
 }
@@ -4034,19 +4193,28 @@ fn incident_values(
     Ok(json!({"incoming": incoming, "outgoing": outgoing, "neutral": neutral}))
 }
 
-pub(crate) fn station_context(conn: &Connection, access: Access, row: &Placement) -> Result<Value> {
+pub(crate) fn station_context(
+    conn: &Connection,
+    access: Access,
+    row: &Placement,
+    scope: Option<&WriteScope>,
+) -> Result<Value> {
     let host = host_of(conn, row)?;
     let shape = shape_of(conn, &host.0)?;
-    let editable = can_edit_host(conn, access, &host)?;
+    let data = StationRead::load(conn, [row])?;
+    let editable = access.can_write(host.workspace()) && !data.locked_roots.contains(&host.label());
     let repeats = shape.coords_of_card(&row.card_id).len();
+    let styles = card_style::read_archive_styles(conn)?;
     let mut value = station_value(
-        conn,
+        &data,
         access,
+        scope,
         &host,
         editable,
         row,
         &shape.coord[&row.coord_id],
         repeats,
+        &styles,
     )?;
     value["parent"] = json!(
         row.parent_coord_id
@@ -4094,19 +4262,36 @@ pub(crate) fn card_places_lightweight(
     access: Access,
     card_id: &str,
 ) -> Result<Vec<Value>> {
+    let styles = card_style::read_archive_styles(conn)?;
+    card_places_lightweight_with_styles(conn, access, card_id, &styles)
+}
+
+pub(crate) fn card_places_lightweight_with_styles(
+    conn: &Connection,
+    access: Access,
+    card_id: &str,
+    styles: &ArchiveStyles,
+) -> Result<Vec<Value>> {
     if !coord::installed(conn) {
         return Ok(Vec::new());
     }
     let identity = coord::identity(conn, card_id)?
         .filter(|identity| identity.live)
         .context("no live Card for these places")?;
+    let filing = filing_row(conn, &identity)?;
+    let home = host_of(conn, &filing)?;
+    let home_editable = can_edit_host(conn, access, &home)?;
+    let home_hue = card_style::tree_hue(home.key(), home.0.role);
+    let style_id = styles.card_style(card_id).map(|style| &style.style_id);
+    let tree_style_id = styles.tree_style(home.key()).map(|style| &style.style_id);
     let rows = coord::coordinates_of_card(conn, card_id)?;
     let mut repeats = BTreeMap::new();
     for row in &rows {
         *repeats.entry(row.tree_id.as_str()).or_insert(0usize) += 1;
     }
-    let mut hosts = BTreeMap::new();
-    let mut places = Vec::with_capacity(rows.len());
+    let mut hosts = BTreeMap::from([(filing.tree_id.as_str(), (home.clone(), home_editable))]);
+    let total_places = rows.len();
+    let mut places = Vec::with_capacity(total_places);
     for row in &rows {
         let (host, editable) = match hosts.entry(row.tree_id.as_str()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -4118,7 +4303,6 @@ pub(crate) fn card_places_lightweight(
         };
         let path = coord::coordinate_path(conn, row)?;
         let is_filing = identity.filing_coord_id.as_deref() == Some(row.coord_id.as_str());
-        let total_places = rows.len();
         places.push(json!({
             "coord_id": row.coord_id, "placement_id": row.coord_id, "coord": path,
             "tree": host.0.handle(), "host": host.label(), "tree_id": host.key(), "tree_role": host.0.role.id(),
@@ -4126,6 +4310,9 @@ pub(crate) fn card_places_lightweight(
             "can_edit_coordinate": *editable, "can_edit_placement": *editable,
             "status": "live", "gloss": row.gloss, "places": total_places,
             "repeat_count": repeats[row.tree_id.as_str()], "card_id": card_id,
+            "home_tree_id": home.key(), "home_tree_key": home.0.public_key,
+            "home_role": home.0.role.id(), "home_hue": home_hue,
+            "style_id": style_id, "tree_style_id": tree_style_id,
         }));
     }
     places.sort_by(|a, b| a["coord"].as_str().cmp(&b["coord"].as_str()));

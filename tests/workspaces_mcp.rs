@@ -1654,8 +1654,26 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
             models.insert(at.to_string(), model);
         }
     }
+    let expand_styles = |reply: &Value| -> Value {
+        let styles = &reply["styles"];
+        let mut cards = reply["cards"].as_array().unwrap().clone();
+        for card in &mut cards {
+            let obj = card.as_object_mut().unwrap();
+            let style_id = obj.remove("style_id").unwrap_or(Value::Null);
+            let tree_style_id = obj.remove("tree_style_id").unwrap_or(Value::Null);
+            obj.insert(
+                "style".to_string(),
+                style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "tree_style".to_string(),
+                tree_style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
+            );
+        }
+        Value::Array(cards)
+    };
     assert_eq!(
-        mcp.ok("get_cards", json!({"addresses":addresses}))["cards"],
+        expand_styles(&mcp.ok("get_cards", json!({"addresses":addresses}))),
         json!(full_cards),
         "a bulk union keeps every full Card projection equivalent"
     );
@@ -1683,8 +1701,24 @@ fn full_card_reads_use_local_context_and_default_bulk_matches_single_card() {
     );
     mcp.ok("create_topic", json!({"title":"Unrelated"}));
     let before = mcp.ok("get_card", json!({"at":"0/1"}));
+    let expand_first = |reply: &Value| -> Value {
+        let styles = &reply["styles"];
+        let mut card = reply["cards"][0].clone();
+        let obj = card.as_object_mut().unwrap();
+        let style_id = obj.remove("style_id").unwrap_or(Value::Null);
+        let tree_style_id = obj.remove("tree_style_id").unwrap_or(Value::Null);
+        obj.insert(
+            "style".to_string(),
+            style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "tree_style".to_string(),
+            tree_style_id.as_str().and_then(|id| styles.get(id).cloned()).unwrap_or(Value::Null),
+        );
+        card
+    };
     assert_eq!(
-        mcp.ok("get_cards", json!({"addresses":["0/1"]}))["cards"][0],
+        expand_first(&mcp.ok("get_cards", json!({"addresses":["0/1"]}))),
         before
     );
     // A malformed unrelated Card must not make a local read parse the archive.
@@ -1696,7 +1730,7 @@ fn full_card_reads_use_local_context_and_default_bulk_matches_single_card() {
         .unwrap();
     assert_eq!(mcp.ok("get_card", json!({"at":"0/1"})), before);
     assert_eq!(
-        mcp.ok("get_cards", json!({"addresses":["0/1"]}))["cards"][0],
+        expand_first(&mcp.ok("get_cards", json!({"addresses":["0/1"]}))),
         before
     );
     assert!(mcp.err("get_card", json!({"at":"1/0"})).contains("heading"));

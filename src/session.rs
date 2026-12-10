@@ -441,13 +441,16 @@ fn card_view_lines(conn: &Connection, target: &str, show_neighbors: bool) -> Res
     let mut lines = Vec::new();
     let card = load_card(conn, target)?;
     let marks = card_marks(conn, card.row_id)?;
+    let style = crate::card_style::card_style_name(conn, card.row_id)?
+        .map(|name| format!(" [style: {name}]"))
+        .unwrap_or_default();
     if card.is_lit {
         let citation_key = card
             .citation_key
             .as_deref()
             .context("Literature Card is missing its Citation key")?;
         lines.push(ViewLine::Plain(format!(
-            "citation key: {citation_key}{marks}"
+            "citation key: {citation_key}{marks}{style}"
         )));
         lines.push(ViewLine::Plain("metadata:".to_string()));
         let bibtex = card
@@ -472,7 +475,7 @@ fn card_view_lines(conn: &Connection, target: &str, show_neighbors: bool) -> Res
             },
         };
         lines.push(ViewLine::Plain(format!(
-            "location: {}{card_type}{marks}",
+            "location: {}{card_type}{marks}{style}",
             card.address
         )));
     }

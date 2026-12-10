@@ -1,6 +1,6 @@
 //! Seam 4 TDD tests: MCP discovery for Coordinate tools, Terminal Session unified coordinate
 //! navigation/verbs & stale bookmark recovery, GUI `connections.js` coord_id-keyed rules,
-//! Dump v2 (`coordinates.json`), and Portable v4 export with repeated occurrences
+//! Dump v3 (`coordinates.json`), and Portable v4 export with repeated occurrences
 //! (docs/multi-coordinate-cards-proposal.md §§8.9, 11 P4).
 
 #[path = "support/gui_client.rs"]
@@ -113,7 +113,7 @@ fn dump_v2_and_portable_v4_export_preserve_repeated_coordinates_and_owner_worksp
     let topic_json: Value = serde_json::from_str(&fs::read_to_string(topic_out.join("cards.json")).unwrap()).unwrap();
     assert_eq!(topic_json["version"], 4, "Topic tree with Secondary Coordinates must export Portable v4");
 
-    // 3. `zt dp` writes coordinates.json version 2 with unified trees, coordinates, coordinate_edges!
+    // 3. `zt dp` writes coordinates.json v3 with unified coordinates and appearance.
     scratch.cmd().arg("dp").write_stdin("1\n").assert().success();
     let zip_path = fs::read_dir(scratch.archive_root.join("dump"))
         .unwrap()
@@ -132,7 +132,7 @@ fn dump_v2_and_portable_v4_export_preserve_repeated_coordinates_and_owner_worksp
     }
     assert!(!raw.is_empty(), "coordinates.json not found in dump zip");
     let coord_dump: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(coord_dump["version"], 2, "dump coordinates.json must be version 2");
+    assert_eq!(coord_dump["version"], 3, "dump coordinates.json must be version 3");
     assert!(coord_dump["trees"].as_array().unwrap().len() >= 3);
     assert!(coord_dump["coordinates"].as_array().unwrap().len() >= 5);
     assert_eq!(coord_dump["coordinate_edges"].as_array().unwrap().len(), 1);

@@ -11,12 +11,12 @@ use std::path::Path;
 use crate::Workspace;
 
 /// The coordinate storage generation this binary installs and understands.
-pub(crate) const SCHEMA_VERSION: &str = "2";
+pub(crate) const SCHEMA_VERSION: &str = "3";
 const SCHEMA_KEY: &str = "coordinates_schema_version";
 /// The writer capability an upgraded archive requires of every writing connection. A connection
 /// of an older `zt` lacks the SQL function, so every guarded write it attempts fails.
-pub(crate) const WRITER_EPOCH: i64 = 2;
-pub(crate) const DUMP_VERSION: u64 = 2;
+pub(crate) const WRITER_EPOCH: i64 = 3;
+pub(crate) const DUMP_VERSION: u64 = 3;
 
 /// The longest positional gloss, placement note and connection label, in Unicode scalar values.
 pub(crate) const GLOSS_MAX: usize = 240;
@@ -244,11 +244,16 @@ pub(crate) fn register_sql_functions(conn: &Connection) -> Result<()> {
         },
     )
     .context("failed to register zt_card_title")?;
+    register_writer_epoch(conn, WRITER_EPOCH)
+}
+
+pub(crate) fn register_writer_epoch(conn: &Connection, epoch: i64) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
     conn.create_scalar_function(
         "zt_writer_epoch",
         0,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |_| Ok(WRITER_EPOCH),
+        move |_| Ok(epoch),
     )
     .context("failed to register zt_writer_epoch")?;
     Ok(())
@@ -442,6 +447,7 @@ const COORD_TRIGGERS: &str = "
     name GLOB 'writer_epoch_*' OR name GLOB 'identity_*'
     OR name GLOB 'coord_lock_*' OR name GLOB 'coord_pin_*'
     OR name GLOB 'lock_source_reviews_*'
+    OR name GLOB 'card_style_*'
     OR name IN ('cards_row_id_immutable', 'card_identity_id_immutable',
                 'card_identity_never_deleted', 'card_handles_permanent_update',
                 'card_handles_permanent_delete')";
@@ -491,10 +497,10 @@ pub(crate) fn schema_version(conn: &Connection) -> Result<Option<String>> {
 
 pub(crate) fn check_generation(conn: &Connection) -> Result<()> {
     match schema_version(conn)?.as_deref() {
-        None | Some(SCHEMA_VERSION) => Ok(()),
+        None | Some("2" | SCHEMA_VERSION) => Ok(()),
         Some(other) => {
             bail!(
-                "unsupported coordinate storage generation {other}; this binary supports generation 2 only; database was not modified"
+                "unsupported coordinate storage generation {other}; this binary supports generations 2 and 3 only; database was not modified"
             )
         }
     }
@@ -538,11 +544,11 @@ pub(crate) fn has_topic_allocation_evidence(conn: &Connection) -> Result<bool> {
     )?)
 }
 
-fn backup_archive(conn: &Connection, root: &Path) -> Result<()> {
+fn backup_archive(conn: &Connection, root: &Path, label: &str) -> Result<()> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    let backup = root.join(format!("zt.sqlite3.pre-coordinates-v2-{stamp}.bak"));
+    let backup = root.join(format!("zt.sqlite3.{label}-{stamp}.bak"));
     conn.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
         .with_context(|| format!("failed to back up the archive to {}", backup.display()))?;
     let verified =
@@ -578,15 +584,13 @@ fn install_protection(conn: &Connection) -> Result<()> {
 /// SQLite's deferred foreign-key checks. Inspect all rows, including edges left untouched
 /// when one of their endpoints changes.
 pub(crate) fn verify_deferred_fks_in_preview(conn: &Connection) -> Result<()> {
+    verify_coordinate_fks(conn, "preview")
+}
+
+fn verify_coordinate_fks(conn: &Connection, operation: &str) -> Result<()> {
     let mut check =
         conn.prepare_cached("SELECT rowid, parent, fkid FROM pragma_foreign_key_check(?1)")?;
-    for table in [
-        "trees",
-        "card_identity",
-        "card_handles",
-        "coordinates",
-        "coordinate_edges",
-    ] {
+    for table in COORDINATE_TABLES.into_iter().chain(crate::card_style::TABLES) {
         let violation = check
             .query_row([table], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
@@ -594,7 +598,7 @@ pub(crate) fn verify_deferred_fks_in_preview(conn: &Connection) -> Result<()> {
             .optional()?;
         if let Some((rowid, parent, fkid)) = violation {
             bail!(
-                "preview foreign-key violation in {table} (rowid {rowid}, foreign key {fkid}) referencing {parent}"
+                "{operation} foreign-key violation in {table} (rowid {rowid}, foreign key {fkid}) referencing {parent}"
             );
         }
     }
@@ -604,11 +608,7 @@ pub(crate) fn verify_deferred_fks_in_preview(conn: &Connection) -> Result<()> {
 fn finish_install(conn: &Connection) -> Result<()> {
     conn.execute_batch(POST_BACKFILL_INDEXES_SQL)?;
     install_protection(conn)?;
-    conn.execute(
-        "INSERT INTO metadata(key, value) VALUES(?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![SCHEMA_KEY, SCHEMA_VERSION],
-    )?;
+    record_generation(conn)?;
     conn.execute(
         "INSERT OR IGNORE INTO metadata(key, value) VALUES('next_connection_id', '1')",
         [],
@@ -631,28 +631,47 @@ fn finish_install(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn record_generation(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![SCHEMA_KEY, SCHEMA_VERSION],
+    )?;
+    Ok(())
+}
+
 /// Install coordinate storage under the startup owner's edit lock.
 pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
     check_generation(conn)?;
     match schema_version(conn)?.as_deref() {
         Some(SCHEMA_VERSION) => immediate(conn, || {
-            conn.execute_batch(INDEXES_SQL)?;
-            conn.execute_batch(POST_BACKFILL_INDEXES_SQL)?;
-            install_protection(conn)
+            crate::card_style::verify_tables_exist(conn)?;
+            install_current_schema(conn)
         }),
-        _ => {
+        Some("2") => {
+            backup_archive(conn, root, "pre-styles-v3")?;
+            immediate(conn, || {
+                conn.execute_batch(&drop_triggers_sql(conn, WRITER_TRIGGERS)?)?;
+                install_current_schema(conn)?;
+                register_writer_epoch(conn, WRITER_EPOCH)?;
+                record_generation(conn)?;
+                verify_coordinate_fks(conn, "style migration")
+            })
+        }
+        None => {
             if installed(conn) {
                 bail!("coordinate storage is incomplete; no generation was recorded");
             }
             let cards: bool =
                 conn.query_row("SELECT EXISTS(SELECT 1 FROM cards)", [], |r| r.get(0))?;
             if cards {
-                backup_archive(conn, root)?;
+                backup_archive(conn, root, "pre-coordinates-v3")?;
             }
             immediate(conn, || {
                 conn.execute_batch(TABLES_SQL)?;
                 conn.execute_batch(INDEXES_SQL)?;
                 materialize_filing_coordinates(conn)?;
+                crate::card_style::ensure_schema(conn)?;
                 finish_install(conn)?;
                 if table_exists(conn, "locks")? {
                     let active: Vec<(i64, String)> = {
@@ -676,7 +695,15 @@ pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
                 Ok(())
             })
         }
+        Some(_) => unreachable!("coordinate generation was checked under the startup lock"),
     }
+}
+
+fn install_current_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(INDEXES_SQL)?;
+    conn.execute_batch(POST_BACKFILL_INDEXES_SQL)?;
+    crate::card_style::ensure_schema(conn)?;
+    install_protection(conn)
 }
 
 struct FilingCard {
@@ -902,6 +929,9 @@ pub(crate) fn strip_for_legacy_fixture(conn: &Connection) {
         .expect("drop coordinate triggers");
     conn.execute_batch(
         "
+        DROP TABLE IF EXISTS tree_style_assignments;
+        DROP TABLE IF EXISTS card_style_assignments;
+        DROP TABLE IF EXISTS card_styles;
         DROP TABLE IF EXISTS lock_source_reviews;
         DROP TABLE IF EXISTS lock_placement_pins;
         DROP TABLE IF EXISTS lock_connections;
@@ -2843,7 +2873,7 @@ fn table_rows(conn: &Connection, sql: &str) -> Result<Vec<Value>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         [name],
@@ -2856,8 +2886,9 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
 /// connections, retired station IDs, the allocators, and the coordinate Lock evidence, read in the
 /// dump's one read transaction. The Card bodies travel once, in the dump's Card files.
 pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
+    let appearance = crate::card_style::dump_export(conn)?;
     if !installed(conn) {
-        return Ok(json!({"version": DUMP_VERSION, "installed": false}));
+        return Ok(json!({"version": DUMP_VERSION, "installed": false, "appearance": appearance}));
     }
     let metadata = |key: &str| -> Result<Option<String>> {
         Ok(conn
@@ -2898,6 +2929,7 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
         "coordinate_edges": table_rows(conn, "SELECT * FROM coordinate_edges ORDER BY tree_id, connection_id")?,
         "retired_coordinates": table_rows(conn, "SELECT * FROM retired_coordinates ORDER BY coord_id")?,
         "lock_evidence": Value::Object(lock_evidence),
+        "appearance": appearance,
     }))
 }
 

@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use zt_check::scope::{literature_violation, similarity, title_key};
 
-use crate::CardType;
+use crate::{Access, CardType, Workspace};
 use crate::coord::{self, TreeRole};
 
 pub(crate) type CardId = String;
@@ -145,24 +145,6 @@ pub(crate) const SIMILARITY_KEY: &str = "scope.topic_similarity";
 /// sequences (Topic 0, Topic 1) and contained titles (Related, Unrelated 0).
 pub(crate) const DEFAULT_SIMILARITY: f64 = 1.0;
 
-/// The tools a connection under an allow list may not run: each makes a tree, renames Cards, or
-/// deletes one, so its effect reaches Cards the list does not name.
-const STRUCTURAL: [&str; 13] = [
-    "create_topic",
-    "create_literature",
-    "edit_literature_metadata",
-    "set_literature_type",
-    "move_card",
-    "insert_card",
-    "delete_card",
-    "move_span",
-    "delete_span",
-    "indent",
-    "outdent",
-    "reorder",
-    "relink",
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Open,
@@ -185,7 +167,7 @@ pub(crate) struct WriteScope {
     /// `None`: no allow list. `Some`: only these Cards, and the Cards this connection made.
     allow: Option<BTreeSet<CardId>>,
     /// Earlier Cards that may take one new Side successor, never an edit (S06, #103).
-    beneath: BTreeSet<CardId>,
+    beneath: Option<BTreeSet<CardId>>,
     made: BTreeSet<CardId>,
     archive_id: Option<String>,
     declared_allow: Option<BTreeSet<String>>,
@@ -197,7 +179,7 @@ impl Default for WriteScope {
         Self {
             kind: Kind::Open,
             allow: None,
-            beneath: BTreeSet::new(),
+            beneath: None,
             made: BTreeSet::new(),
             archive_id: None,
             declared_allow: None,
@@ -243,6 +225,44 @@ impl WriteScope {
         self.declared_allow.is_some() || self.declared_beneath.is_some()
     }
 
+    /// Resolve scope binding once for a read that may advertise several styling permissions.
+    pub(crate) fn style_scope(&self, conn: &Connection) -> Result<Option<&Self>> {
+        if let Some(bound) = &self.archive_id
+            && bound != &crate::tree_lock::archive_identity(conn)?
+        {
+            return Ok(None);
+        }
+        Ok((!self.has_declarations()).then_some(self))
+    }
+
+    pub(crate) fn can_style_card(
+        &self,
+        access: Access,
+        card_id: &str,
+        owner_workspace: Workspace,
+        card_type: CardType,
+        home_role: TreeRole,
+    ) -> bool {
+        access.can_write(owner_workspace)
+            && !self.has_declarations()
+            && (self.kind == Kind::Open
+                || (home_role == TreeRole::Literature && card_type != CardType::Hub))
+            && ((self.allow.is_none() && self.beneath.is_none()) || self.style_card_listed(card_id))
+    }
+
+    pub(crate) fn can_style_tree(&self, access: Access, workspace: Workspace) -> bool {
+        self.kind == Kind::Open
+            && self.allow.is_none()
+            && self.beneath.is_none()
+            && !self.has_declarations()
+            && access.can_write(workspace)
+    }
+
+    fn style_card_listed(&self, card_id: &str) -> bool {
+        self.allow.as_ref().is_some_and(|allowed| allowed.contains(card_id))
+            || self.made.contains(card_id)
+    }
+
     /// Bind the declared names once, using one archive read view at connection startup.
     pub(crate) fn bind(&mut self, conn: &Connection) -> Result<()> {
         let archive_id = crate::tree_lock::archive_identity(conn)?;
@@ -262,7 +282,7 @@ impl WriteScope {
             .map(|names| resolve_list(conn, names))
             .transpose()?;
         self.allow = allow;
-        self.beneath = beneath.unwrap_or_default();
+        self.beneath = beneath;
         self.archive_id = Some(archive_id);
         self.declared_allow = None;
         self.declared_beneath = None;
@@ -307,7 +327,10 @@ impl WriteScope {
                 ));
             }
         }
-        if self.kind == Kind::Literature {
+        if self.kind == Kind::Literature && tool == "set_card_style" {
+            // A mount or permanent Handle may have a prefix different from the live Home.
+            self.check_literature(conn, tool, args)?;
+        } else if self.kind == Kind::Literature {
             let mut targets = args.clone();
             for field in ["at", "before", "into", "from", "through", "after", "side_of", "parent",
                 "to", "coord_id", "placement_id", "target_coord_id", "to_coord_id"] {
@@ -340,6 +363,10 @@ impl WriteScope {
         }
         if let Some(allowed) = &self.allow {
             self.check_allowed(conn, tool, args, allowed, made_here)?;
+        } else if self.beneath.is_some() && matches!(tool,
+            "create_card_style" | "update_card_style" | "delete_card_style" | "set_tree_style" | "set_card_style")
+        {
+            self.check_allowed(conn, tool, args, &BTreeSet::new(), made_here)?;
         }
         Ok(())
     }
@@ -382,6 +409,45 @@ impl WriteScope {
     }
 
     fn check_literature(&self, conn: &Connection, tool: &str, args: &Value) -> Result<()> {
+        match tool {
+            "list_card_styles" => return Ok(()),
+            "create_card_style" | "update_card_style" | "delete_card_style" => {
+                let id = args["style_id"].as_str().unwrap_or_default();
+                return Err(self.refuse(tool, id, "library",
+                    "this connection cannot change the Workspace style library".to_string()));
+            }
+            "set_tree_style" => {
+                let tree = args["tree"].as_str().unwrap_or_default();
+                return Err(self.refuse(tool, tree, "tree_style",
+                    "this connection cannot change a Tree style".to_string()));
+            }
+            "set_card_style" => {
+                let at = card_style_target(args).context("missing string argument `at`")?;
+                let card = crate::card_style::resolve_card(conn, at)?
+                    .with_context(|| format!("`{at}` does not name a live Card"))?;
+                let address = coord::address_of_card_id(conn, &card.card_id)?
+                    .context("live Card has no filing address")?;
+                let home = coord::home_tree_of_address(conn, &address)?
+                    .context("live Card has no Home tree")?;
+                let reason = match home.role {
+                    TreeRole::Topic => Some("topic_tree"),
+                    TreeRole::Connection => Some("connection_tree"),
+                    TreeRole::Literature => None,
+                };
+                if let Some(reason) = reason {
+                    return Err(self.refuse(tool, at, reason, format!(
+                        "this connection writes only Literature trees: `{at}` is filed in {} tree `{}`",
+                        home.role.id(), home.public_key
+                    )));
+                }
+                if stored_hub(conn, &address)? {
+                    return Err(self.refuse(tool, at, "hub",
+                        "this connection cannot style a Hub Card".to_string()));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         if let Some(violation) = literature_violation(tool, args) {
             return Err(self.refuse(tool, &violation.at, violation.reason, violation.message));
         }
@@ -452,18 +518,15 @@ impl WriteScope {
         allowed: &BTreeSet<CardId>,
         made_here: &BTreeSet<CardId>,
     ) -> Result<()> {
+        if tool == "list_card_styles" {
+            return Ok(());
+        }
         let target = args.get("at").and_then(Value::as_str);
         let at = target
             .or_else(|| args.get("card_id").and_then(Value::as_str))
+            .or_else(|| args.get("tree").and_then(Value::as_str))
+            .or_else(|| args.get("style_id").and_then(Value::as_str))
             .unwrap_or_default();
-        if STRUCTURAL.contains(&tool) {
-            return Err(self.refuse(
-                tool,
-                at,
-                "structural",
-                format!("{tool} is not allowed under this connection's allow list"),
-            ));
-        }
         if tool == "create_successor" && args.get("before").is_some_and(|b| !b.is_null()) {
             return Err(self.refuse(
                 tool,
@@ -473,15 +536,30 @@ impl WriteScope {
                     .to_string(),
             ));
         }
+        if tool == "set_card_style" {
+            let at = card_style_target(args).unwrap_or_default();
+            if let Some(card) = crate::card_style::resolve_card(conn, at)?
+                && (self.style_card_listed(&card.card_id) || made_here.contains(&card.card_id))
+            {
+                return Ok(());
+            }
+            return Err(self.refuse(tool, at, "not_listed",
+                format!("`{at}` is not one of this connection's listed or newly made Cards")));
+        }
         if !matches!(tool, "create_successor" | "edit_card") {
-            return Ok(());
+            return Err(self.refuse(
+                tool,
+                at,
+                "structural",
+                format!("{tool} is not allowed under this connection's Write scope"),
+            ));
         }
         // These two writers consume `at`. Other destination fields belong to structural tools.
         if let Some(target) = target && let Some(id) = resolve_card_id(conn, target)? {
             if allowed.contains(&id) || self.made.contains(&id) || made_here.contains(&id) {
                 return Ok(());
             }
-            if self.beneath.contains(&id) {
+            if self.beneath.as_ref().is_some_and(|anchors| anchors.contains(&id)) {
                 if tool == "create_successor" && args["kind"].as_str() == Some("side") {
                     return Ok(());
                 }
@@ -502,6 +580,10 @@ impl WriteScope {
             format!("`{at}` is not one of this connection's Cards; it may change only its listed Cards and the Cards it made"),
         ))
     }
+}
+
+pub(crate) fn card_style_target(args: &Value) -> Option<&str> {
+    args.get("at").or_else(|| args.get("target")).and_then(Value::as_str)
 }
 
 fn stored_hub(conn: &Connection, address: &str) -> Result<bool> {
@@ -751,6 +833,26 @@ mod tests {
             .expect_err("a moving Topic source survives and rewrites its chart");
         assert_eq!(refusal.downcast_ref::<Refusal>().unwrap().reason, "topic_tree");
         ensure_rewrites_allowed(&conn, &mapping, &BTreeSet::from(["0/1".to_string()]))?;
+        Ok(())
+    }
+
+    #[test]
+    fn allow_scope_refuses_unknown_tools_instead_of_failing_open() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO metadata VALUES ('archive_id', 'arch-1');",
+        )?;
+        let scope = WriteScope {
+            kind: Kind::Open,
+            allow: Some(BTreeSet::from(["c1".to_string()])),
+            archive_id: Some("arch-1".to_string()),
+            ..WriteScope::default()
+        };
+        let refusal = scope
+            .check(&conn, "hypothetical_new_write_tool", &json!({"at": "0/1"}), &BTreeSet::new())
+            .expect_err("unknown tool under --allow must be refused");
+        assert_eq!(refusal.downcast_ref::<Refusal>().unwrap().reason, "structural");
         Ok(())
     }
 }

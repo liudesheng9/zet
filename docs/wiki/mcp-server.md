@@ -12,6 +12,7 @@ paths:
   - "tests/term_structure.rs"
   - "tests/term_projection.rs"
   - "tests/term_editing.rs"
+  - "tests/card_styles_mcp.rs"
   - ".mcp.json"
 synced: cbd3c82ebe3b
 updated: 2026-12-08
@@ -184,6 +185,8 @@ One connection's limit on which agent Cards it may change, on top of Access and 
 - **Allow list** (`--allow <file>`, one address per line): a Card may change when it is listed, when this connection made it (`made`: creates of committed requests and replayed create receipts), or when an earlier item of the same request made it (`made_here`). `create_topic`, `create_literature`, `edit_literature_metadata`, `set_literature_type`, `move_card`, `insert_card` and `delete_card` are refused (`structural`), and so is `create_successor` with `before` (`renumbers`). Other cases answer `not_listed`.
 - **Beneath list** (`--beneath <file>`): a listed earlier Card takes only a new Side successor; a Direct successor or an edit answers `beside_only`.
 
+Style writes check the scope in the same transaction as the mutation. Literature scope permits a Card style binding when the live Filing Coordinate is in a Literature tree and the stored Card type permits it. It refuses Hub Cards with `hub`, other Home trees with `topic_tree` or `connection_tree`, definition writes with `library`, and Tree style writes with `tree_style`. An allow or beneath list limits styling to listed or newly made Cards. A beneath anchor alone receives `not_listed`. Definition and Tree style mutations receive `structural` under those lists.
+
 A refusal is the typed `scope_refused`: `{error, message, tool, at, scope, reason}`, carried in `structuredContent` with `isError: true` and mapped by downcasting `scope::Refusal` beside `card_locked`. A real batch stops on it, adds `item {index, tool, op_key}`, prefixes the message with `batch item N (tool): ` and rolls back; a preview collects it as one `refusals` entry, keeps simulating independent items and names dependents in `blocked`. Nothing a refused call names is stored. The made Cards belong to one connection only: a new `zt mcp` with the same list starts with none, except the creates it replays.
 
 ### The Topic title rule (D7, #225)
@@ -251,6 +254,10 @@ A tool that runs and fails is **not** a JSON-RPC error. `tool_result` returns `{
 The text partly repeats `skills/zt/SKILL.md` and `CONTEXT.md`. When a Card rule or a tool changes, update the three together. The Lock paragraph names no GUI route and no token: the owner's own unlock action stays outside the agent's instructions.
 
 ### Tools
+
+`list_card_styles(workspace?)` lists both Workspace libraries by default and reports assignment counts. `create_card_style`, `update_card_style`, and `delete_card_style` manage agent definitions (`create_card_style` refuses `workspace: "human"` explicitly). `set_card_style` accepts a Location, Citation key, Handle, `place:<coord_id>`, or live Card ID in `at` or its alias `target`. `set_tree_style` accepts a Tree key or stable ID. With either binding tool, an omitted or null `style_id` clears the binding.
+
+`get_card`, both `get_cards` views, `get_tree`, `get_connection_tree`, and `list_coordinates` report style and live Home tree facts. Single-Card `get_card` includes inline `style`/`tree_style` objects, whereas `get_cards`, `get_tree`, `get_connection_tree`, and `list_coordinates` emit deduplicated `style_id`/`tree_style_id` resolved from a top-level `styles` dictionary. `can_style_card` and `can_style_tree` reflect both Workspace Access and any active `WriteScope` (`--scope literature`, `--allow`, `--beneath`).
 
 Every tool's `inputSchema` is an object with `additionalProperties: false`. `tool()` sets the annotations `readOnlyHint` and `idempotentHint` to the `read_only` flag, `destructiveHint` to the `destructive` flag, and `openWorldHint: false`; `scholar_tool()` makes a read-only tool with `openWorldHint: true`. "RO" below means `readOnlyHint: true`; "D" means `destructiveHint: true`. Unless a row says otherwise, every Card tool first calls `archive_root()` and fails with "the ZT service is not available; run `zt up`: …" when the service is down.
 
@@ -563,6 +570,9 @@ The Lock paragraph itself is checked end to end by `scripts/book-digest/tests/ag
 - **`INSTRUCTIONS` breaks its own Card-language rule** in one place ("use insert_card with `before`; A Hub Card"): a semicolon joins two sentences and the next one starts with a capital.
 
 ## Change history
+
+- `2026-12-10` — zt 0.73.0: the server instructions name the six style tools, what a Card style and a Tree style mark, and that a null `style_id` clears a binding.
+- `2026-12-10` — Added six style tools, transactional scope checks, and appearance projections for Card and Tree reads.
 
 - `2026-12-09` — `Scope::owners`, `Scope::theories`, and `read::model` resolve promoted Handle aliases to canonical filing addresses cleanly (`docs/model-math-highlighting-lag-proposal.en.md`).
 - `2026-12-08` — Batch edit guards, live replay bindings, scoped Link pagination, and version-specific JSON-RPC response shapes match the current server.

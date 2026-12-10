@@ -152,7 +152,7 @@ renders. delete_card, move_card, insert_card, move_span, delete_span, indent, ou
 Citation key renames return a plan first; \
 repeat the call with the `confirm` text the plan names to apply it. The scholar_archive_* tools read the local Scholar Archive \
 (scholars, Works, abstracts, journals, workspaces, PDF/Markdown documents) through its read-only \
-bridge; file a paper you use as a Literature Card and cite its DOI. To show a paper's figure in a Card, list the Work's figures with scholar_archive_read `list_work_artifacts`, take one with scholar_archive_artifact, and paste the `![caption](artifact:<sha256>)` Markdown it returns. To point a reader at the source document itself (a PDF or Markdown the archive manages), write a Document link `[label](scholar:<file_id>)` (add `#page=12` for a PDF page); scholar_archive_file returns one as `link`.";
+bridge; file a paper you use as a Literature Card and cite its DOI. To show a paper's figure in a Card, list the Work's figures with scholar_archive_read `list_work_artifacts`, take one with scholar_archive_artifact, and paste the `![caption](artifact:<sha256>)` Markdown it returns. To point a reader at the source document itself (a PDF or Markdown the archive manages), write a Document link `[label](scholar:<file_id>)` (add `#page=12` for a PDF page); scholar_archive_file returns one as `link`. A style changes only how a Card or tree looks, never its type, Links, checks or Locks: list_card_styles reads both Workspace libraries (reuse a style whose meaning fits), create_card_style makes a named agent style with any of `fill`, `edge` (#RRGGBB) and a small monochrome `svg` icon, update_card_style replaces a whole definition, set_card_style binds one agent Card (its face, right bar and title icon), and set_tree_style binds one agent tree (its icon and ink on every coordinate stamp of its Cards, its root Card, and its mounts in other trees); a null `style_id` clears a binding.";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut scope = crate::scope::WriteScope::from_args(args)?;
@@ -513,6 +513,34 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
             crate::batch::apply_with_patience(&root, ACCESS, args, scope, edit_patience())
         }
         "list_workspaces" => crate::read::workspaces(&root),
+        "list_card_styles" => ops::list_card_styles(&root, ops::optional_workspace(args)?),
+        "create_card_style" => {
+            match args.get("workspace") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(workspace)) if workspace == "agent" => {}
+                Some(other) => bail!("create_card_style accepts only \"agent\" or null for workspace (received {other})"),
+            }
+            ops::create_card_style_scoped(
+                &root, ACCESS, crate::Workspace::Agent,
+                crate::card_style::StyleFields::from_args(args)?, Some(scope),
+            )
+        }
+        "update_card_style" => ops::update_card_style_scoped(
+            &root, ACCESS, &ops::string_arg(args, "style_id")?,
+            crate::card_style::StyleFields::from_args(args)?, Some(scope),
+        ),
+        "delete_card_style" => ops::delete_card_style_scoped(
+            &root, ACCESS, &ops::string_arg(args, "style_id")?, Some(scope),
+        ),
+        "set_card_style" => ops::set_card_style_scoped(
+            &root, ACCESS,
+            crate::scope::card_style_target(args).context("missing string argument `at`")?,
+            crate::card_style::optional_arg(args, "style_id")?, Some(scope),
+        ),
+        "set_tree_style" => ops::set_tree_style_scoped(
+            &root, ACCESS, &ops::string_arg(args, "tree")?,
+            crate::card_style::optional_arg(args, "style_id")?, Some(scope),
+        ),
         "list_trees" => {
             crate::read::trees(&root, ops::optional_workspace(args)?, optional_zone(args)?)
         }
@@ -534,7 +562,7 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
         "export_titles" => {
             crate::read::titles(&root, ops::optional_workspace(args)?, optional_zone(args)?)
         }
-        "get_card" | "get_cards" => card_read(&root, name, args),
+        "get_card" | "get_cards" => card_read(&root, name, args, scope),
         "get_model" => {
             let at = ops::string_arg(args, "at")?;
             crate::read::model(&root, &at)
@@ -791,10 +819,15 @@ fn plan_or_done(outcome: Outcome) -> Value {
     }
 }
 
-fn card_read(root: &std::path::Path, name: &str, args: &Value) -> Result<Value> {
+fn card_read(
+    root: &std::path::Path,
+    name: &str,
+    args: &Value,
+    scope: &crate::scope::WriteScope,
+) -> Result<Value> {
     if name == "get_card" {
         let at = ops::string_arg(args, "at")?;
-        return crate::read::card(root, &at, term_links_arg(args)?);
+        return crate::read::card(root, &at, term_links_arg(args)?, scope);
     }
     let addresses = args
         .get("addresses")
@@ -813,7 +846,7 @@ fn card_read(root: &std::path::Path, name: &str, args: &Value) -> Result<Value> 
         "text" => true,
         other => bail!("unknown Card view `{other}`; expected full or text"),
     };
-    crate::read::cards(root, &addresses, text, term_links_arg(args)?)
+    crate::read::cards(root, &addresses, text, term_links_arg(args)?, scope)
 }
 
 /// R0273 (S12, #154): the optional label projection of `get_card`, `get_cards` and `get_tree`. An
@@ -873,6 +906,19 @@ fn tool(
 }
 
 fn tool_definitions() -> Vec<Value> {
+    let style_id = json!({"type": "string", "description": "The style's stable ID."});
+    let style_binding = json!({"type": ["string", "null"], "description": "Style ID. Omit or pass null to clear the binding."});
+    let style_target = json!({"type": "string", "description": "A Location, Citation key, Handle, place bookmark, or live Card ID."});
+    let style_name = json!({"type": "string", "description": "The style's name within its Workspace."});
+    let style_color = json!({"type": ["string", "null"], "description": "A color in #RRGGBB form."});
+    let style_svg = json!({"type": ["string", "null"], "description": "A small monochrome SVG icon made of geometric primitives."});
+    let mut set_card_style = tool(
+        "set_card_style", "Set Card style",
+        "Set or clear the style of a live agent Card. Supply at or its alias target.",
+        json!({"at": style_target, "target": style_target, "style_id": style_binding}),
+        &[], false, false,
+    );
+    set_card_style["inputSchema"]["anyOf"] = json!([{"required": ["at"]}, {"required": ["target"]}]);
     let workspace_filter = json!({
         "type": "string",
         "enum": ["human", "agent", "all"],
@@ -1317,6 +1363,36 @@ fn tool_definitions() -> Vec<Value> {
             &["at", "literature_type"],
             false,
             false,
+        ),
+        tool(
+            "list_card_styles", "List Card styles",
+            "List style definitions and their Card and Tree usage counts.",
+            json!({"workspace": workspace_filter}), &[], true, false,
+        ),
+        tool(
+            "create_card_style", "Create Card style",
+            "Create a named style in the agent Workspace. Supply a fill, edge, or SVG.",
+            json!({"workspace": {"type": ["string", "null"], "enum": ["agent", null], "default": "agent"},
+                   "name": style_name, "fill": style_color, "edge": style_color, "svg": style_svg}),
+            &["name"], false, false,
+        ),
+        tool(
+            "update_card_style", "Update Card style",
+            "Replace an agent style definition. Omitted optional fields are cleared.",
+            json!({"style_id": style_id, "name": style_name, "fill": style_color, "edge": style_color, "svg": style_svg}),
+            &["style_id", "name"], false, false,
+        ),
+        tool(
+            "delete_card_style", "Delete Card style",
+            "Delete an agent style definition and clear all of its bindings.",
+            json!({"style_id": style_id}), &["style_id"], false, true,
+        ),
+        set_card_style,
+        tool(
+            "set_tree_style", "Set Tree style",
+            "Set or clear the style of an agent Tree.",
+            json!({"tree": {"type": "string", "description": "Tree key, Handle, or Tree ID."}, "style_id": style_binding}),
+            &["tree"], false, false,
         ),
         tool(
             "delete_card",
@@ -1903,8 +1979,9 @@ mod tests {
         let card_id = crate::coord::card_id_of(&conn, &address).unwrap();
         let filing = crate::coord::identity(&conn, &card_id).unwrap().unwrap().filing_coord_id.unwrap();
         let bookmark = format!("place:{filing}");
-        let single = card_read(root, "get_card", &json!({"at":bookmark})).unwrap();
-        let bulk = card_read(root, "get_cards", &json!({"addresses":[address, bookmark]})).unwrap();
+        let scope = crate::scope::WriteScope::default();
+        let single = card_read(root, "get_card", &json!({"at":bookmark}), &scope).unwrap();
+        let bulk = card_read(root, "get_cards", &json!({"addresses":[address, bookmark]}), &scope).unwrap();
         assert_eq!(single["requested"], bookmark);
         assert_eq!(single["station"]["coord_id"], filing);
         assert_eq!(bulk["cards"][0]["requested"], address);

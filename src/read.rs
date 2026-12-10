@@ -1,5 +1,5 @@
 //! Per-request Card projections. Bodies and domain calculations remain authoritative.
-use crate::{Access, Card, ops::Snapshot};
+use crate::{Access, Card, card_style::CardFiling, ops::Snapshot, scope::WriteScope};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -88,7 +88,7 @@ fn text_value(
     Ok(value)
 }
 
-pub(crate) fn card_value(snapshot: &Snapshot, at: &str, term_links: TermLinks) -> Result<Value> {
+fn card_value(snapshot: &Snapshot, at: &str, term_links: TermLinks) -> Result<Value> {
     let card = snapshot
         .by_address
         .get(at)
@@ -547,17 +547,9 @@ fn context_with_cards(
     let rows = cards.iter().map(|card| card.row_id).collect::<Vec<_>>();
     let lock = crate::tree_lock::LockView::read(conn, Some(&rows))?;
     let revision = crate::link_index::revision(conn)?;
-    let mut filing_trees = BTreeMap::new();
-    if crate::coord::installed(conn) {
-        for card in cards.iter().filter(|card| card.address.starts_with('~')) {
-            if let Some(tree) = filing_tree_key(conn, card.row_id)? {
-                filing_trees.insert(card.row_id, tree);
-            }
-        }
-    }
-    Ok(Snapshot::from_cards_aliased(cards, lock, revision, scope.aliases)?
-        .with_filing_trees(filing_trees)
-        .with_literature_types(crate::literature::stored_types(conn)?))
+    Snapshot::from_cards_aliased(cards, lock, revision, scope.aliases)?
+        .with_literature_types(crate::literature::stored_types(conn)?)
+        .with_filings(conn, Some(&rows))
 }
 
 fn log_large_context(
@@ -802,21 +794,47 @@ pub(crate) fn read_address(
     Ok((card.address.clone(), coordinate))
 }
 
-pub(crate) fn card(root: &Path, at: &str, term_links: TermLinks) -> Result<Value> {
+fn decorate_style_permissions(
+    value: &mut Value,
+    scope: Option<&WriteScope>,
+    card: &Card,
+    filing: Option<&CardFiling>,
+) {
+    let style_card = scope.zip(filing).is_some_and(|(scope, home)| {
+        scope.can_style_card(
+            Access::Agent,
+            &home.card_id,
+            home.workspace,
+            card.card_type,
+            home.role,
+        )
+    });
+    let style_tree = scope.zip(filing).is_some_and(|(scope, home)| {
+        scope.can_style_tree(Access::Agent, home.workspace)
+    });
+    value["can_style_card"] = json!(style_card);
+    value["can_style_tree"] = json!(style_tree);
+}
+
+pub(crate) fn card(root: &Path, at: &str, term_links: TermLinks, scope: &WriteScope) -> Result<Value> {
     let started = std::time::Instant::now();
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
+    let scope = scope.style_scope(&tx)?;
     let target = resolve(&tx, at)?;
     let (live, coord_id) = target.require_live(at)?;
-    let snapshot = context(&tx, std::slice::from_ref(&live.address), true)?;
+    let snapshot = context(&tx, std::slice::from_ref(&live.address), true)?
+        .with_card_styles(&tx)?;
     let mut result = card_value(&snapshot, &live.address, term_links)?;
+    snapshot.decorate_appearance(&mut result, live.row_id);
     add_read_identity(&mut result, at, live, coord_id);
     if let Some(card) = snapshot.by_address.get(&live.address) {
+        decorate_style_permissions(&mut result, scope, card, snapshot.filing(card.row_id));
         attach_term_facts(&tx, &mut result, card)?;
     }
     if let Some(id) = coord_id {
         let station = crate::coord::coordinate(&tx, id)?.context("Coordinate is missing")?;
-        let coordinate = crate::connection::station_context(&tx, crate::Access::Agent, &station)?;
+        let coordinate = crate::connection::station_context(&tx, Access::Agent, &station, scope)?;
         result["station"] = coordinate.clone();
         result["coordinate"] = coordinate;
     }
@@ -877,6 +895,7 @@ pub(crate) fn cards(
     addresses: &[String],
     text: bool,
     term_links: TermLinks,
+    scope: &WriteScope,
 ) -> Result<Value> {
     let started = std::time::Instant::now();
     if addresses.len() > 200 {
@@ -889,7 +908,7 @@ pub(crate) fn cards(
     }
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    let (mut result, snapshot) = cards_at(&tx, addresses, text, term_links)?;
+    let (mut result, snapshot) = cards_at(&tx, addresses, text, term_links, scope)?;
     let identity = archive_identity(&tx, root)?;
     result["check_contract"] = contract_value(&tx, &identity)?;
     result["archive_identity"] = identity;
@@ -907,7 +926,9 @@ fn cards_at(
     addresses: &[String],
     text: bool,
     term_links: TermLinks,
+    scope: &WriteScope,
 ) -> Result<(Value, Option<Snapshot>)> {
+    let scope = scope.style_scope(conn)?;
     let mut targets = BTreeMap::new();
     let mut cards = BTreeMap::new();
     let mut loaded_rows = BTreeSet::new();
@@ -921,21 +942,33 @@ fn cards_at(
         targets.insert(at, target);
     }
     let mut projections = BTreeMap::new();
+    let mut dictionary = serde_json::Map::new();
     let snapshot = if text {
         let rows = cards.values().map(|card| card.row_id).collect::<Vec<_>>();
         let lock = crate::tree_lock::LockView::read(conn, Some(&rows))?;
+        let filings = crate::card_style::read_filings(conn, Some(&rows))?;
+        let styles = crate::card_style::read_archive_styles(conn)?;
         for (address, card) in &cards {
             let mut value = text_facts(conn, card, &lock, term_links)?;
+            let filing = filings.get(&card.row_id);
+            styles.decorate_station(&mut value, filing);
+            decorate_style_permissions(&mut value, scope, card, filing);
             attach_term_facts(conn, &mut value, card)?;
+            styles.collect_styles(&mut dictionary, &value);
             projections.insert(address.clone(), value);
         }
         None
     } else {
         let resolved = cards.keys().cloned().collect::<Vec<_>>();
-        let snapshot = context_with_cards(conn, &resolved, true, cards)?;
+        let snapshot = context_with_cards(conn, &resolved, true, cards)?
+            .with_card_styles(conn)?;
         for address in resolved {
             let mut value = card_value(&snapshot, &address, term_links)?;
-            attach_term_facts(conn, &mut value, &snapshot.by_address[&address])?;
+            let card = &snapshot.by_address[&address];
+            snapshot.decorate_station(&mut value, card.row_id);
+            decorate_style_permissions(&mut value, scope, card, snapshot.filing(card.row_id));
+            attach_term_facts(conn, &mut value, card)?;
+            snapshot.collect_styles(&mut dictionary, &value);
             projections.insert(address, value);
         }
         Some(snapshot)
@@ -968,7 +1001,7 @@ fn cards_at(
     }
     let mut result = json!({
         "cards": values, "complete": missing.is_empty(), "missing": missing,
-        "missing_coordinates": missing_coordinates,
+        "missing_coordinates": missing_coordinates, "styles": dictionary,
     });
     if !removed_coordinates.is_empty() {
         result["removed_coordinates"] = json!(removed_coordinates);
@@ -1019,13 +1052,16 @@ pub(crate) fn tree(root: &Path, tree: &str, bodies: bool, term_links: TermLinks)
     };
     let tree = named_tree.as_str();
     let addresses = tree_addresses(&tx, tree)?;
-    let snapshot = context(&tx, &addresses, false)?;
+    let snapshot = context(&tx, &addresses, false)?.with_card_styles(&tx)?;
     let root_address = crate::tree_root_address(tree);
     let root_card = &snapshot.by_address[&root_address];
     let mut cards = Vec::new();
+    let mut styles = serde_json::Map::new();
     for at in &addresses {
         let card = &snapshot.by_address[at];
         let mut value = snapshot.summary(card);
+        snapshot.decorate_station(&mut value, card.row_id);
+        snapshot.collect_styles(&mut styles, &value);
         value["tree"] = json!(tree);
         value["excerpt"] = json!(term_links.project(value["excerpt"].as_str().unwrap_or_default()));
         if bodies {
@@ -1038,6 +1074,9 @@ pub(crate) fn tree(root: &Path, tree: &str, bodies: bool, term_links: TermLinks)
         cards.push(value);
     }
     let mut value = json!({"tree":tree,"root":root_address,"workspace":root_card.workspace.id(),"zone":crate::ops::zone(root_card),"title":snapshot.title(&root_address),"cards":cards,"complete":true,"archive_revision":crate::link_index::revision(&tx)?});
+    snapshot.decorate_station(&mut value, root_card.row_id);
+    snapshot.collect_styles(&mut styles, &value);
+    value["styles"] = json!(styles);
     term_links.mark(&mut value);
     tx.commit()?;
     Ok(value)
@@ -1528,7 +1567,7 @@ fn hub_read(conn: &Connection) -> Result<HubRead> {
     let revision = crate::link_index::revision(conn)?;
     let lock = crate::tree_lock::LockView::read(conn, None)?;
     let snapshot = Snapshot::from_cards_aliased(cards, lock, revision, crate::coord::aliases(conn)?)?
-        .with_filing_trees(Snapshot::load_filing_trees(conn)?);
+        .with_filings(conn, None)?;
     let mut query = conn.prepare(
         "SELECT source,target FROM links GROUP BY source,target ORDER BY source,MIN(ord)",
     )?;
@@ -1931,13 +1970,14 @@ mod tests {
             root, Access::Agent, crate::Workspace::Agent, "# Citing Card\n\nSee [[~7#4]].\n",
         ).unwrap();
 
-        let citing = card(root, &source, TermLinks::Raw).unwrap();
+        let scope = WriteScope::default();
+        let citing = card(root, &source, TermLinks::Raw, &scope).unwrap();
         assert_eq!(citing["outbound"][0]["address"], "~9#4");
         assert_eq!(citing["outbound"][0]["broken"], false);
-        let target = card(root, "~9#4", TermLinks::Raw).unwrap();
+        let target = card(root, "~9#4", TermLinks::Raw, &scope).unwrap();
         assert_eq!(target["tree"], "~9");
         assert_eq!(target["inbound"][0]["address"], source);
-        let bulk = cards(root, &["~9#4".to_string()], false, TermLinks::Raw).unwrap();
+        let bulk = cards(root, &["~9#4".to_string()], false, TermLinks::Raw, &scope).unwrap();
         assert_eq!(bulk["cards"][0]["inbound"], target["inbound"]);
     }
 
@@ -1997,7 +2037,7 @@ mod tests {
         assert!(matches!(resolve(&conn, &format!("{host_key}/999")).unwrap(),
             ReadTarget::Missing { removed_coord_id: None }));
 
-        let result = cards(root, &[format!("place:{missing}"), format!("place:{removed}")], true, TermLinks::Raw).unwrap();
+        let result = cards(root, &[format!("place:{missing}"), format!("place:{removed}")], true, TermLinks::Raw, &WriteScope::default()).unwrap();
         assert_eq!(result["complete"], false);
         assert_eq!(result["missing_coordinates"][0]["coord_id"], missing);
         assert_eq!(result["removed_coordinates"][0]["coord_id"], removed);
@@ -2031,7 +2071,7 @@ mod tests {
         conn.trace(Some(trace));
         for text in [true, false] {
             QUERIES.with_borrow_mut(Vec::clear);
-            let (result, _) = cards_at(&conn, &requested, text, TermLinks::Raw).unwrap();
+            let (result, _) = cards_at(&conn, &requested, text, TermLinks::Raw, &WriteScope::default()).unwrap();
             let queries = QUERIES.with_borrow(std::clone::Clone::clone);
             assert_eq!(queries.iter().filter(|sql| sql.contains("bibtex, text, workspace, card_type")).count(), 1, "{queries:?}");
             assert_eq!(queries.iter().filter(|sql| sql.contains(&format!("WHERE h.handle = '{handle}'"))).count(), 1);

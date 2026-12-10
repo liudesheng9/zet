@@ -25,7 +25,7 @@ pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
 
 /// Register the current writer functions on an existing connection.
 pub fn register(conn: &Connection) {
-    conn.create_scalar_function("zt_writer_epoch", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(2_i64))
+    conn.create_scalar_function("zt_writer_epoch", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3_i64))
         .expect("register zt_writer_epoch");
     conn.create_scalar_function("zt_uuid_v4", 0, FunctionFlags::SQLITE_UTF8, |_| {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
@@ -71,6 +71,7 @@ pub fn strip_coordinates(conn: &Connection) {
                  AND (name GLOB 'writer_epoch_*' OR name GLOB 'identity_*'
                       OR name GLOB 'coord_lock_*' OR name GLOB 'coord_pin_*'
                       OR name GLOB 'lock_source_reviews_*'
+                      OR name GLOB 'card_style_*'
                       OR name IN ('cards_row_id_immutable', 'card_identity_id_immutable',
                                   'card_identity_never_deleted', 'card_handles_permanent_update',
                                   'card_handles_permanent_delete'))",
@@ -86,6 +87,9 @@ pub fn strip_coordinates(conn: &Connection) {
         conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{trigger}\";")).expect("drop trigger");
     }
     for table in [
+        "tree_style_assignments",
+        "card_style_assignments",
+        "card_styles",
         "lock_source_reviews",
         "lock_placement_pins",
         "lock_connections",

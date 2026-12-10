@@ -3,6 +3,7 @@ block: card-operations
 title: Card operations
 paths:
   - "src/ops.rs"
+  - "src/card_style.rs"
   - "src/batch.rs"
   - "src/place.rs"
   - "src/tree_ops.rs"
@@ -145,7 +146,15 @@ All items are `pub(crate)`. ZT is one binary crate, with no library API.
 - `resolve_level`, `resolve_hub_level`, `resolve_form`: the level, hub level, or form after the change. Each one is kept only while the Card stays a Model Card without a facet (for a hub level: a Hub Card). Setting one on a Card that will not qualify fails before anything is written.
 - `resolve_term(card) -> Result<Option<String>>` (S07, #149): the Term name after the change. Omitted keeps the stored name only while the Card stays a Term Card, so retyping away clears it; `Some(None)` clears; a string is trimmed and validated (`src/term.rs`) and must be empty or sit on a Term Card, otherwise the edit fails before any write. `ops::edit_tx` clears a removed name before a type change and sets a new one after it, so the table's `term_name IS NULL OR card_type = 'term'` check never sees half of the pair. The same name travels in the gate's `Candidate.term`.
 
+### Free Card Styles (`src/card_style.rs` and `src/ops.rs`)
+
+Each Workspace has a library of named styles with a fill color, edge color, or a small SVG icon. Card bindings follow the live Card ID across moves and refiles. Tree bindings follow the Tree ID. The stored colors use lowercase `#rrggbb`. SVG icons use a validated geometry subset and inherit their paint from `currentColor` wherever paint is enabled.
+
+The shared style operations list definitions with usage counts, create or replace a definition, delete it, and set or clear a Card or Tree binding. Listing uses a deferred read transaction. Each mutation takes the edit lock and begins an immediate transaction, where the scoped entry points bind and check the MCP Write scope before writing. Changes advance the archive revision once. Repeating an assignment, clear, update, or delete with the same result keeps its revision. Owner Access covers both Workspaces. A binding always uses the target's Workspace, including when a Card is selected through a mount in another Workspace. Tree Locks and pins do not govern appearance.
+
 ### Snapshot (`src/ops.rs`)
+
+Full Snapshots read the library, both binding maps, and the live Card and Home tree identities within the Card read transaction. `card_style` and `tree_style` resolve definitions by stable ID, and `styles_dictionary` produces a dictionary keyed by style ID. Card summaries report the Home tree ID, public key, and role, plus the Card's style ID when bound. The Snapshot fingerprint incorporates the definitions and both binding maps.
 
 | Method | Returns |
 |---|---|
@@ -553,6 +562,10 @@ Pitfalls:
 - `rustfmt --check --edition 2024 src/place.rs` already reports drift (the long `set(&[...])` lines in its tests). Format only what you change.
 
 ## Change history
+
+- `2026-12-10` — Style writes enforce MCP scope in the transaction, listing uses a read transaction, and SVGs preserve validated root presentation attributes.
+
+- `2026-12-09` — Added Free Card Styles storage, Workspace-checked operations, and Snapshot appearance data.
 
 - `2026-12-09` — Replaced `Snapshot::model_heads` with `Snapshot::model_index` (`ModelIndex`) and added `Snapshot::math_index` (`MathIndex`, built lazily only for `MathForm` models); non-model Card reads do not trigger either index (`docs/model-math-highlighting-lag-proposal.en.md`).
 - `2026-12-08` — GUI performance redesign (`src/ops.rs`): added `Snapshot::tree_prints()` (per-tree SHA-256 directly from Card/inbound/lock fields without allocating `Summaries`), replaced `Snapshot::sides()` full-archive scan with `by_address` range scan (`sides_head_and_count`, preserving Snapshot order), and added bounded `inbound_head_and_count`, `reverse_links_head_and_count`, `term_uses_head_and_count`, and `inbound_near` (capped at 17 matches).

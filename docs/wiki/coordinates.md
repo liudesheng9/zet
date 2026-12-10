@@ -25,7 +25,7 @@ This block implements ZET's **First-Class Multi-Coordinate Card** architecture (
 
 Each path identifies one Coordinate in its host Tree. A Card is cited by its current canonical address or permanent Handle. A `place:<coord_id>` bookmark follows one occurrence. Model, Math, Term, Cited, and Hub reports use the filing topology.
 
-**Owns:** Pure Schema v2 (`coordinates_schema_version = "2"`, Writer Epoch 2, `PRAGMA foreign_keys = ON`) and its unified tables (`trees`, `card_identity`, `card_handles`, `coordinates`, `coordinate_edges`, `retired_coordinates`, `applied_ops`), centralized transactional Card+Coordinate registration, unified Coordinate reads/writes (`connection::run`), the filing displacement guard, pure v2 Locks (`lock_coordinate_seals` `evidence_version = 2`, dual `OLD`/`NEW` SQL triggers, per-`coord_id` pins/drift/reviews), the `coord_id`-keyed Dependency Lens & seeding (`mode: "occurrences"`), the Session unified Coordinate pointer & verbs, the GUI `coord_id`-keyed Map/Crossings/repeat badges (`connections.js`), Dump v2 (`coordinates.json`), and Portable v4 export (`portable-rules.js`). All v1 structures and v1 → v2 migration code were removed after migrating `D:\zt` to v2.
+**Owns:** Schema generation 3 (`coordinates_schema_version = "3"`, Writer Epoch 3, `PRAGMA foreign_keys = ON`) and its unified tables (`trees`, `card_identity`, `card_handles`, `coordinates`, `coordinate_edges`, `retired_coordinates`, `applied_ops`), centralized transactional Card+Coordinate registration, unified Coordinate reads/writes (`connection::run`), the filing displacement guard, v2 Locks (`lock_coordinate_seals` `evidence_version = 2`, dual `OLD`/`NEW` SQL triggers, per-`coord_id` pins/drift/reviews), the `coord_id`-keyed Dependency Lens & seeding (`mode: "occurrences"`), the Session unified Coordinate pointer & verbs, the GUI `coord_id`-keyed Map/Crossings/repeat badges (`connections.js`), Dump v3 (`coordinates.json`), and Portable v4 export (`portable-rules.js`).
 
 **Does not own:** Card prose rules and Links ([Cards, Workspaces and Links](cards-and-links.md)), legacy Topic/Literature Location arithmetic ([Service, CLI and storage](service-and-cli.md)), legacy Lock catalog and seal (`src/tree_lock.rs`), and Model/Math build semantics ([Models and math](models-and-math.md)).
 
@@ -41,7 +41,7 @@ Each path identifies one Coordinate in its host Tree. A Card is cited by its cur
 
 ## Concepts
 
-- **Unified Coordinate table (Schema v2).** Every Topic, Literature, and Connection tree has one row in `trees(tree_id, role, workspace, public_key, display_num, root_card_id, ...)` and every occurrence of every Card (Filing or Secondary) has one row in `coordinates(coord_id, tree_id, host_workspace, card_id, parent_coord_id, edge, slot, gloss)`. There is **no** `UNIQUE(tree_id, card_id)` constraint; same-tree repeats and self-ancestry by `card_id` are first-class while `parent_coord_id` stays strictly acyclic.
+- **Unified Coordinate table.** Every Topic, Literature, and Connection tree has one row in `trees(tree_id, role, workspace, public_key, display_num, root_card_id, ...)` and every occurrence of every Card (Filing or Secondary) has one row in `coordinates(coord_id, tree_id, host_workspace, card_id, parent_coord_id, edge, slot, gloss)`. There is **no** `UNIQUE(tree_id, card_id)` constraint; same-tree repeats and self-ancestry by `card_id` are first-class while `parent_coord_id` stays strictly acyclic.
 - **Home and Handles.** `src/coord.rs` resolves `card_identity.filing_coord_id` through `coordinates.tree_id` to the Home Tree record. A Link can cite `[[~7#4]]` after that Card is refiled into `~8`. The read reports `~8` as Home, and the Lock on root `~8` governs the Card. The Handle records the issuing tree.
 - **Projection (`crossings`) and `elsewhere`.** Both use `coord_id`. `elsewhere` lists every other Coordinate of a Card including same-tree siblings. `crossings` preserves parallel assertions, equal-Card/different-`coord_id` lines, Missing hops, and `exits_by_coord` without Cartesian expansion.
 
@@ -109,8 +109,10 @@ The export assigns package-local station IDs (`s1`, `s2`, …) in outline order.
 - `src/coord.rs` defines `coordinates_one_direct` on `(tree_id, parent_coord_id)` and `coordinates_side_slot` on `(tree_id, parent_coord_id, slot)`. It also defines `coordinate_edges_by_from` on `(tree_id, from_coord_id)` and `coordinate_edges_by_to` on `(tree_id, to_coord_id)`.
 - **Commit-enforced `>= 1` Filing floor.** `card_identity` stores `owner_workspace` and `filing_coord_id` with `CHECK((status = 'live' AND card_row IS NOT NULL AND filing_coord_id IS NOT NULL AND retired_at_rev IS NULL) OR ...)` and `FOREIGN KEY (filing_coord_id, card_id, owner_workspace) REFERENCES coordinates(coord_id, card_id, host_workspace) DEFERRABLE INITIALLY DEFERRED`. SQLite enforces at `COMMIT` that every live Card retains at least one live Coordinate in its `owner_workspace`.
 - `PRAGMA foreign_keys = ON` is enabled in both `initialize_database` and `open_db`.
-- **Pure v2 generation gate:** `coord::check_generation` accepts only generation `2` (or fresh pre-coordinates backfill) and rejects legacy generation `1` or future generations without modifying the database. **Writer Epoch 2** (`WRITER_EPOCH = 2`) fences all tables against older writers.
-- **Dump v2 and Portable v4.** `zt dp` writes `coordinates.json` version `2` with `trees`, `coordinates`, `coordinate_edges`, `retired_coordinates`, `card_identity`, and `card_handles`. `zt export` writes one row per occurrence and one body per live Card. Coordinate rows carry `home_workspace`. A Card includes an explicit `workspace` when its owner Workspace differs from the exported Tree's Workspace.
+- `coord::check_generation` accepts generations `2` and `3` and archives that predate coordinate storage. It rejects generation `1` and future markers before migration. Generation `3` verifies the presence of `card_styles`, `card_style_assignments`, and `tree_style_assignments` before restoring indexes and fences. Writer Epoch 3 fences every table, including these style tables.
+- Composite foreign keys keep Card and Tree bindings in their respective owner Workspaces. Retiring a Card removes its binding, and deleting a Tree or a style definition cascades to its bindings.
+- **Dump v3 and Portable v4.** `zt dp` writes `coordinates.json` version `3` with identities, handles, trees, coordinates, edges, and retired coordinates. Its required `appearance` object includes every style definition and both binding lists. `zt export` writes one row per occurrence and one body per live Card, with Home tree keys and roles, and includes the appearance used by the package.
+- **Station appearance.** `connection::station_value` reads a live Card's Home from its Filing Coordinate and reports the Home tree ID, key, role, and deterministic hue. Live stations carry Card and Home tree style definitions and separate Workspace permission flags. Missing stations have null style and Home tree IDs and both style permission flags are false.
 
 ## Configuration
 
@@ -143,6 +145,10 @@ cargo test --bin zt gui::tests::the_connection
 - Resolve Locks and filing admission from the current Home Tree record. A Handle can keep the issuing tree's number after a refile.
 
 ## Change history
+
+- `2026-12-10` — Added appearance to station reads and dump v3. The dump reconstruction fixture restores both kinds of binding and unused styles.
+
+- `2026-12-09` — Installed the style tables under coordinate generation 3 and Writer Epoch 3. Coordinate dumps use format version 2.
 
 - `2026-12-08` — GUI performance redesign (`src/connection.rs`): added `tree_coordinates_with_shape` so `App::tree_raw` reuses one loaded `TreeShape` between coordinate projection and connection summaries, and added `card_places_lightweight` for `/api/card?places=1` (walks each occurrence's parent chain via `coord::coordinate_path` without loading a full `TreeShape`).
 

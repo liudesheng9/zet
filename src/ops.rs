@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::card_style::{self, ArchiveStyles, CardFiling, CardStyle, StyleFields};
 use crate::link::{LinkBody, LinkForm, LinkLifecycle};
 use crate::literature::LiteratureType;
 use crate::model::{Emphasis, Facet, Level, Part};
@@ -390,6 +391,165 @@ pub(crate) fn set_literature_type_scoped(
         "literature_type": literature_type.id(),
         "changed": changed,
     }))
+}
+
+fn style_transaction(
+    root: &Path,
+    tool: &'static str,
+    scope: Option<&mut WriteScope>,
+    args: Value,
+    apply: impl FnOnce(&Connection) -> Result<(Value, bool)>,
+) -> Result<Value> {
+    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, tool)?;
+    let mut conn = crate::open_db(root)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(scope) = scope {
+        scope.bind(&tx)?;
+        scope.check(&tx, tool, &args, &BTreeSet::new())?;
+    }
+    let (mut result, changed) = apply(&tx)?;
+    if changed {
+        crate::link_index::bump_revision(&tx)?;
+    }
+    result["archive_revision"] = json!(crate::link_index::revision(&tx)?);
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn list_card_styles(root: &Path, workspace: Option<Workspace>) -> Result<Value> {
+    let conn = crate::open_existing_db(root)?;
+    let tx = conn.unchecked_transaction()?;
+    let styles: Vec<Value> = card_style::list_styles(&tx, workspace)?
+        .iter()
+        .map(card_style::StyleSummary::value)
+        .collect();
+    let revision = crate::link_index::revision(&tx)?;
+    tx.commit()?;
+    Ok(json!({ "styles": styles, "archive_revision": revision }))
+}
+
+pub(crate) fn create_card_style(
+    root: &Path,
+    access: Access,
+    workspace: Workspace,
+    fields: StyleFields,
+) -> Result<Value> {
+    create_card_style_scoped(root, access, workspace, fields, None)
+}
+
+pub(crate) fn create_card_style_scoped(
+    root: &Path,
+    access: Access,
+    workspace: Workspace,
+    fields: StyleFields,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    style_transaction(root, "create_card_style", scope, json!({}), |conn| {
+        access.ensure_writable(workspace)?;
+        let style = card_style::create_style(conn, workspace, fields)?;
+        Ok((json!({ "style": style.value() }), true))
+    })
+}
+
+pub(crate) fn update_card_style(
+    root: &Path,
+    access: Access,
+    style_id: &str,
+    fields: StyleFields,
+) -> Result<Value> {
+    update_card_style_scoped(root, access, style_id, fields, None)
+}
+
+pub(crate) fn update_card_style_scoped(
+    root: &Path,
+    access: Access,
+    style_id: &str,
+    fields: StyleFields,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    style_transaction(root, "update_card_style", scope, json!({ "style_id": style_id }), |conn| {
+        let workspace = card_style::style_workspace(conn, style_id)?
+            .with_context(|| format!("style `{style_id}` does not exist"))?;
+        access.ensure_writable(workspace)?;
+        let (style, changed) = card_style::update_style(conn, style_id, workspace, fields)?;
+        Ok((json!({ "style": style.value(), "changed": changed }), changed))
+    })
+}
+
+pub(crate) fn delete_card_style(root: &Path, access: Access, style_id: &str) -> Result<Value> {
+    delete_card_style_scoped(root, access, style_id, None)
+}
+
+pub(crate) fn delete_card_style_scoped(
+    root: &Path,
+    access: Access,
+    style_id: &str,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    style_transaction(root, "delete_card_style", scope, json!({ "style_id": style_id }), |conn| {
+        let workspace = card_style::style_workspace(conn, style_id)?;
+        let (affected_cards, affected_trees) = if let Some(workspace) = workspace {
+            access.ensure_writable(workspace)?;
+            card_style::delete_style(conn, style_id)?
+        } else {
+            (0, 0)
+        };
+        let changed = workspace.is_some();
+        Ok((json!({ "style_id": style_id, "changed": changed,
+                    "affected_cards": affected_cards, "affected_trees": affected_trees }), changed))
+    })
+}
+
+pub(crate) fn set_card_style(
+    root: &Path,
+    access: Access,
+    target: &str,
+    style_id: Option<&str>,
+) -> Result<Value> {
+    set_card_style_scoped(root, access, target, style_id, None)
+}
+
+pub(crate) fn set_card_style_scoped(
+    root: &Path,
+    access: Access,
+    target: &str,
+    style_id: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    style_transaction(root, "set_card_style", scope, json!({ "at": target }), |conn| {
+        let identity = card_style::resolve_card(conn, target)?
+            .with_context(|| format!("`{target}` does not name a live Card"))?;
+        let workspace = identity.live_owner_workspace()?;
+        access.ensure_writable(workspace)?;
+        let changed = card_style::set_card_style(conn, &identity.card_id, workspace, style_id)?;
+        Ok((json!({ "card_id": identity.card_id, "address": identity.last_address,
+                    "style_id": style_id, "changed": changed }), changed))
+    })
+}
+
+pub(crate) fn set_tree_style(
+    root: &Path,
+    access: Access,
+    tree: &str,
+    style_id: Option<&str>,
+) -> Result<Value> {
+    set_tree_style_scoped(root, access, tree, style_id, None)
+}
+
+pub(crate) fn set_tree_style_scoped(
+    root: &Path,
+    access: Access,
+    tree: &str,
+    style_id: Option<&str>,
+    scope: Option<&mut WriteScope>,
+) -> Result<Value> {
+    style_transaction(root, "set_tree_style", scope, json!({ "tree": tree }), |conn| {
+        let tree = crate::coord::resolve_any_tree(conn, tree)?;
+        access.ensure_writable(tree.workspace)?;
+        let changed = card_style::set_tree_style(conn, &tree.tree_id, tree.workspace, style_id)?;
+        Ok((json!({ "tree_id": tree.tree_id, "public_key": tree.public_key,
+                    "style_id": style_id, "changed": changed }), changed))
+    })
 }
 
 /// A change to a Card's type, Model facet, emphasis, elaboration level, hub
@@ -1781,8 +1941,8 @@ pub(crate) struct Snapshot {
     pub(crate) aliases: BTreeMap<String, String>,
     pub(crate) cards: Vec<Card>,
     pub(crate) by_address: BTreeMap<String, Card>,
-    /// Each live Card's filing tree public key, by Card row.
-    filing_trees: BTreeMap<i64, String>,
+    /// Stable Card and Home tree identities, by the Card row of this read.
+    filings: BTreeMap<i64, CardFiling>,
     pub(crate) parsed: BTreeMap<String, crate::ParsedCard>,
     pub(crate) lifecycle: LinkLifecycle,
     pub(crate) inbound: BTreeMap<String, BTreeSet<String>>,
@@ -1795,6 +1955,7 @@ pub(crate) struct Snapshot {
     /// The active Lock facts of the same read: which Cards an active Lock promises and which it
     /// pins. It arrives with the Cards and the revision, so a projection never mixes revisions.
     lock: crate::tree_lock::LockView,
+    styles: ArchiveStyles,
     /// The archive revision this Snapshot was read at. The GUI fingerprint carries it, so a Lock,
     /// note or fault that changes no Card text still reaches an open browser (R210, S03-AC06).
     revision: u64,
@@ -1873,8 +2034,7 @@ impl Snapshot {
         Self::load(&conn)
     }
 
-    /// The Cards, their active Lock facts and the archive revision, read in one SQLite read
-    /// transaction (R210, S03-AC06).
+    /// Read Cards, Locks, styles and the archive revision in one SQLite read transaction.
     pub(crate) fn load(conn: &Connection) -> Result<Self> {
         if !conn.is_autocommit() {
             return Self::from_connection(conn);
@@ -1889,34 +2049,54 @@ impl Snapshot {
         let cards = crate::load_cards(conn)?;
         let lock = crate::tree_lock::LockView::read(conn, None)?;
         let revision = crate::link_index::revision(conn)?;
-        Ok(Self::from_cards_aliased(cards, lock, revision, crate::coord::aliases(conn)?)?
-            .with_filing_trees(Self::load_filing_trees(conn)?)
-            .with_literature_types(crate::literature::stored_types(conn)?))
+        Self::from_cards_aliased(cards, lock, revision, crate::coord::aliases(conn)?)?
+            .with_literature_types(crate::literature::stored_types(conn)?)
+            .with_filings(conn, None)?
+            .with_card_styles(conn)
     }
 
-    pub(crate) fn load_filing_trees(conn: &Connection) -> Result<BTreeMap<i64, String>> {
-        if !crate::coord::installed(conn) {
-            return Ok(BTreeMap::new());
-        }
-        let mut stmt = conn.prepare_cached(
-            "SELECT i.card_row, t.public_key FROM card_identity i
-             JOIN coordinates f ON f.coord_id = i.filing_coord_id
-             JOIN trees t ON t.tree_id = f.tree_id
-             WHERE i.status = 'live' AND i.card_row IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    pub(crate) fn with_filings(mut self, conn: &Connection, rows: Option<&[i64]>) -> Result<Self> {
+        self.filings = card_style::read_filings(conn, rows)?;
+        Ok(self)
     }
 
-    pub(crate) fn with_filing_trees(mut self, filing_trees: BTreeMap<i64, String>) -> Self {
-        self.filing_trees = filing_trees;
+    pub(crate) fn with_card_styles(mut self, conn: &Connection) -> Result<Self> {
+        self.styles = card_style::read_archive_styles(conn)?;
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_filing_trees(mut self, trees: BTreeMap<i64, String>) -> Self {
+        self.filings = trees
+            .into_iter()
+            .map(|(row_id, tree_key)| {
+                let role = crate::coord::TreeRole::of_address(&tree_key);
+                (
+                    row_id,
+                    CardFiling {
+                        card_id: String::new(),
+                        tree_id: tree_key.clone(),
+                        tree_key,
+                        role,
+                        workspace: Workspace::Human,
+                    },
+                )
+            })
+            .collect();
         self
     }
 
+    pub(crate) fn filing(&self, row_id: i64) -> Option<&CardFiling> {
+        self.filings.get(&row_id)
+    }
+
+    pub(crate) fn card_id(&self, row_id: i64) -> Option<&str> {
+        self.filing(row_id).map(|home| home.card_id.as_str())
+    }
+
     pub(crate) fn filing_tree<'a>(&'a self, card: &'a Card) -> &'a str {
-        self.filing_trees
-            .get(&card.row_id)
-            .map(String::as_str)
+        self.filing(card.row_id)
+            .map(|home| home.tree_key.as_str())
             .unwrap_or_else(|| crate::tree_id(&card.address))
     }
 
@@ -1992,13 +2172,14 @@ impl Snapshot {
             aliases,
             cards,
             by_address,
-            filing_trees: BTreeMap::new(),
+            filings: BTreeMap::new(),
             parsed,
             lifecycle,
             inbound,
             reverse_inbound,
             term_inbound,
             lock,
+            styles: ArchiveStyles::default(),
             revision,
             folded: OnceLock::new(),
             fingerprint: OnceLock::new(),
@@ -2045,7 +2226,41 @@ impl Snapshot {
         self.lock.is_locked(row_id)
     }
 
-    /// Changes whenever any Card changes, or a Lock, note, reseal or recorded fault advances the
+    pub(crate) fn card_style(&self, card_id: &str) -> Option<&CardStyle> {
+        self.styles.card_style(card_id)
+    }
+
+    pub(crate) fn tree_style(&self, tree_id: &str) -> Option<&CardStyle> {
+        self.styles.tree_style(tree_id)
+    }
+
+    pub(crate) fn tree_hue(&self, tree_id: &str, role: crate::coord::TreeRole) -> u16 {
+        card_style::tree_hue(tree_id, role)
+    }
+
+    pub(crate) fn decorate_appearance(&self, value: &mut Value, row_id: i64) {
+        self.styles.decorate_card(value, self.filing(row_id));
+    }
+
+    pub(crate) fn decorate_station(&self, value: &mut Value, row_id: i64) {
+        self.styles.decorate_station(value, self.filing(row_id));
+    }
+
+    pub(crate) fn collect_styles(
+        &self,
+        dictionary: &mut serde_json::Map<String, Value>,
+        value: &Value,
+    ) {
+        self.styles.collect_styles(dictionary, value);
+    }
+
+    pub(crate) fn styles_dictionary(&self) -> Value {
+        Value::Object(
+            self.styles.styles.iter().map(|(id, style)| (id.clone(), style.value())).collect(),
+        )
+    }
+
+    /// Changes whenever a Card or style changes, or a Lock, note, reseal or recorded fault advances the
     /// archive revision, so open windows can follow edits and metadata-only changes made from the
     /// shell, a Session, the MCP server or another browser. Made once per Snapshot and kept.
     pub(crate) fn fingerprint(&self) -> String {
@@ -2054,6 +2269,13 @@ impl Snapshot {
                 use sha2::{Digest, Sha256};
                 let mut hasher = Sha256::new();
                 hasher.update(self.revision.to_le_bytes());
+                hasher.update([0]);
+                let appearance = json!({
+                    "styles": self.styles_dictionary(),
+                    "card_styles": self.styles.card_styles,
+                    "tree_styles": self.styles.tree_styles,
+                });
+                hasher.update(appearance.to_string().as_bytes());
                 hasher.update([0]);
                 for card in &self.cards {
                     hasher.update(card.address.as_bytes());
@@ -2313,6 +2535,14 @@ impl Snapshot {
             "term_use_targets": term_use_targets,
             "inbound": self.inbound.get(&card.address).map_or(0, BTreeSet::len),
         });
+        let filing = self.filing(card.row_id);
+        value["card_id"] = json!(filing.map(|home| &home.card_id));
+        value["home_tree_id"] = json!(filing.map(|home| &home.tree_id));
+        value["home_tree_key"] = json!(filing.map(|home| &home.tree_key));
+        value["home_role"] = json!(filing.map(|home| home.role.id()));
+        if let Some(style) = filing.and_then(|home| self.card_style(&home.card_id)) {
+            value["style_id"] = json!(style.style_id);
+        }
         if let Some(literature_type) = self.literature_type(card) {
             value["literature_type"] = json!(literature_type);
         }

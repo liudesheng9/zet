@@ -557,6 +557,14 @@ pub(crate) fn run(
     locks: &serde_json::Value,
     coordinates: &serde_json::Value,
 ) -> Result<()> {
+    if coordinates["version"].as_u64() == Some(crate::coord::DUMP_VERSION) {
+        for key in ["styles", "card_styles", "tree_styles"] {
+            anyhow::ensure!(
+                coordinates["appearance"][key].is_array(),
+                "coordinates.json v3 needs an appearance.{key} array"
+            );
+        }
+    }
     let options = require_detected_options(detect_compression_options())?;
 
     println!("compression options:");
@@ -600,7 +608,7 @@ pub(crate) fn run(
     // immediately after the manifest, so a reader can inspect every Lock promise after old roots
     // disappear (R315/R316, S13-AC02/S13-AC04).
     fs::write(staging.join(LOCKS), serde_json::to_vec(locks)?)?;
-    // Preserve the coordinate payload and its independent version as captured by dump_view.
+    // Preserve the coordinate payload and appearance from the same view as the Cards.
     fs::write(staging.join(COORDINATES), serde_json::to_vec(coordinates)?)?;
     for (filename, text) in &payload.files {
         fs::write(staging.join(filename), text.as_bytes())?;
