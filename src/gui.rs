@@ -6574,6 +6574,48 @@ return module.exports; }})();"#,
         assert!(APP_CSS.contains(".chip .term-fact { flex: none;"), "the fact is never cut off");
     }
 
+    /// A Tree style with an icon is a seal: one box at the head of the card's top row, in the home
+    /// tree's colours (edge draws the rim and icon, fill the box when both are set), never an icon
+    /// inside a coordinate stamp. Stamp ink takes the better-reading of the two colours per paper.
+    #[test]
+    fn a_tree_style_icon_is_a_seal_in_its_own_box() {
+        let seal = js_function("  function styleSeal(style) {");
+        assert!(seal.contains("class: 'zt-seal'"), "{seal}");
+        assert!(seal.contains("--seal-ink:${edge ?? fill ?? 'currentColor'}"), "{seal}");
+        assert!(seal.contains("--seal-body:${edge && fill ? fill : 'transparent'}"), "{seal}");
+        assert!(!APP_JS.contains("zt-tree-icon"), "no tree icon is drawn inside a stamp any more");
+        for row in [
+            "return [homeSeal(list), ...labels];",
+            "h('span', { class: 'stamps', id: 'coord-stamps' }, homeSeal(list),",
+            "h('span', { class: 'stamps mini' }, homeSeal(ordered),",
+        ] {
+            assert!(APP_JS.contains(row), "the top row starts with the home seal: {row}");
+        }
+        let css = css_rule(".zt-seal");
+        assert!(css.contains("border: 1.3px solid var(--seal-ink);"), "{css}");
+        assert!(css.contains("background: var(--seal-body);"), "{css}");
+        assert!(css.contains("color: var(--seal-ink);"), "{css}");
+        let start = APP_JS.find("  const luminance = (hex) => {").expect("the ink rule");
+        let rule = &APP_JS[start..];
+        let rule = &rule[..rule.find("  /**\n   * A Tree style's ink").expect("ink doc")];
+        let ink = js_function("  function explicitTreeInk(style) {");
+        let script = format!(
+            "const hexColor = (v) => typeof v === 'string' && /^#[\\da-f]{{6}}$/i.test(v) ? v.toLowerCase() : null;\n\
+             {rule}{ink}\nconsole.log(JSON.stringify([\
+             explicitTreeInk({{fill: '#1f3f8a', edge: '#d4a72c'}}),\
+             explicitTreeInk({{edge: '#1b7f74'}}),\
+             explicitTreeInk({{fill: '#c9a15a'}}),\
+             explicitTreeInk(null)]));"
+        );
+        if let Ok(out) = std::process::Command::new("node").arg("-e").arg(&script).output() {
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                r##"["light-dark(#1f3f8a, #d4a72c)","#1b7f74","#c9a15a",null]"##
+            );
+        }
+    }
+
     /// The CSS rule that starts with `selector`, up to its closing brace.
     fn css_rule<'a>(selector: &str) -> &'a str {
         let start = APP_CSS

@@ -3325,10 +3325,6 @@ button.station-note { display: block; width: 100%; text-align: left; border: 0; 
 .addrs { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; flex: 0 1 auto; max-width: 70%; }
 .node.slip .addrs { max-width: 50%; }
 .addrs .addr { flex: none; max-width: none; }
-.addrs .zt-tree-icon, .conn-chip .zt-tree-icon {
-  display: inline-flex; align-items: center; justify-content: center; width: 11px; height: 11px;
-  flex: none; vertical-align: -1px; margin-right: 2px;
-}
 .addrs .addr.elsewhere {
   flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: oklch(var(--tree-l) var(--tree-c) var(--tree-h, 40));
@@ -3359,13 +3355,24 @@ button.station-note { display: block; width: 100%; text-align: left; border: 0; 
   border-radius: 0 2px 2px 0; background: var(--zt-edge); pointer-events: none; z-index: 1;
 }
 .node.station.missing .zt-edge-bar { display: none; }
-.zt-style-icon, :is(.stamp, .drawer, .stack) .zt-tree-icon {
-  display: inline-flex; align-items: center; justify-content: center; flex: none;
-}
-.zt-style-icon { width: 14px; height: 14px; color: var(--ink-soft); }
+.zt-style-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 14px; height: 14px; color: var(--ink-soft); }
 .node.slip .zt-style-icon { width: 10px; height: 10px; }
-:is(.stamp, .drawer, .stack) .zt-tree-icon { width: 11px; height: 11px; }
-:is(.zt-style-icon, .zt-tree-icon) > svg { display: block; width: 100%; height: 100%; }
+.zt-style-icon > svg { display: block; width: 100%; height: 100%; }
+/* A Tree style with an icon is a seal: its own small box at the head of the card's top row, cut
+   like the coordinate stamp beside it and tilted the other way. The edge colour draws the rim and
+   the icon; with an edge, the fill colour fills the box (gold on lapis); one colour draws an
+   outline seal on bare paper. Its colours are the style's own in both themes. */
+.zt-seal {
+  display: inline-grid; place-items: center; flex: none; box-sizing: border-box;
+  width: 16px; height: 16px; border: 1.3px solid var(--seal-ink); border-radius: 3.5px;
+  background: var(--seal-body); color: var(--seal-ink); transform: rotate(3deg);
+}
+.zt-seal > svg { display: block; width: 74%; height: 74%; }
+.stamps .zt-seal { width: 26px; height: 26px; border-width: 1.5px; border-radius: 5px; }
+.stamps.mini .zt-seal { width: 18px; height: 18px; border-width: 1.3px; border-radius: 4px; }
+.node.slip .zt-seal { width: 12px; height: 12px; border-width: 1px; border-radius: 2.5px; }
+:is(.drawer, .stack, .conn-chip, .zt-style-option, .zt-style-preview) .zt-seal { width: 15px; height: 15px; vertical-align: -3px; }
+.conn-chip .zt-seal { margin-right: 3px; }
 
 /* Style Picker and Tree Appearance share the same list of choices. */
 :is(.zt-style-picker, .zt-tree-appearance, .zt-style-editor) {

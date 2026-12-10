@@ -669,7 +669,29 @@
   }
 
   const automaticTreeInk = 'oklch(var(--tree-l) var(--tree-c) var(--tree-h))';
-  const explicitTreeInk = (style) => hexColor(style?.edge) ?? hexColor(style?.fill);
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  /**
+   * A Tree style's ink for text on the card stock (stamps, drawer labels, origin stripe): its edge
+   * colour, or its fill colour on the paper where the fill reads better. Gold on lapis writes
+   * lapis on light stock and gold on dark stock; the seal keeps both colours as designed.
+   */
+  function explicitTreeInk(style) {
+    const edge = hexColor(style?.edge);
+    const fill = hexColor(style?.fill);
+    if (!edge || !fill) return edge ?? fill;
+    const pick = (paper) => (contrast(fill, paper) > contrast(edge, paper) ? fill : edge);
+    const light = pick('#fdfaf2');
+    const dark = pick('#292722');
+    return light === dark ? light : `light-dark(${light}, ${dark})`;
+  }
   const styleSignature = (style) => style ? [styleId(style), style.name, style.fill, style.edge, style.svg] : null;
 
   function cardAppearance(card, { host, station = card.station ?? card.coordinate,
@@ -700,6 +722,28 @@
   function appearanceIcon(style, className = 'zt-style-icon') {
     const icon = buildSafeSvg(style?.svg);
     return icon ? h('span', { class: className, role: 'img', 'aria-label': style.name, title: style.name }, icon) : null;
+  }
+
+  /**
+   * A style's seal: a small box of its own on a card's top row, cut like the coordinate stamp
+   * beside it. The edge colour draws the rim and the icon; with an edge, the fill colour fills the
+   * box (gold on lapis, teal on sand); a style with one colour draws an outline seal on bare paper.
+   */
+  function styleSeal(style) {
+    const icon = buildSafeSvg(style?.svg);
+    if (!icon) return null;
+    const edge = hexColor(style.edge);
+    const fill = hexColor(style.fill);
+    return h('span', {
+      class: 'zt-seal', role: 'img', 'aria-label': style.name, title: style.name,
+      style: `--seal-ink:${edge ?? fill ?? 'currentColor'};--seal-body:${edge && fill ? fill : 'transparent'}`,
+    }, icon);
+  }
+
+  /** The seal of a Card's home tree, from its coordinates (home first). */
+  function homeSeal(list) {
+    const home = list.find((c) => c.home);
+    return home ? styleSeal(resolveTreeStyle(coordinateTree(home))) : null;
   }
 
   const styleTooltips = new WeakMap();
@@ -814,11 +858,8 @@
       el.style.setProperty(tree.kind === 'topic' ? '--topic' : '--lit', ink);
       label.style.color = ink;
     }
-    const icon = appearanceIcon(style, 'zt-tree-icon');
-    if (icon) {
-      label.prepend(icon, ' ');
-      icon.style.color = ink ?? automaticTreeInk;
-    }
+    const seal = styleSeal(style);
+    if (seal) label.prepend(seal, ' ');
     return el;
   }
 
@@ -2044,20 +2085,18 @@
 
   /** A small card's coordinates, written small: the place it stands for faint, the others in their tree's ink. */
   function placeLabels(list, shorten = (c) => c.coord) {
-    return list.map((c) => {
+    const labels = list.map((c) => {
       const tree = coordinateTree(c);
       const el = applyTreeInk(h('span', {
         class: 'addr' + (c.current || (c.home && !list.some((p) => p.current)) ? ' here' : ' elsewhere'),
         title: `${c.coord}${c.home ? ' · home' : ''}${c.current ? ' · this place' : ''}`,
         text: shorten(c),
       }), tree);
-      const style = resolveTreeStyle(tree);
-      const ink = explicitTreeInk(style);
+      const ink = explicitTreeInk(resolveTreeStyle(tree));
       if (ink) el.style.color = ink;
-      const icon = appearanceIcon(style, 'zt-tree-icon');
-      if (icon) el.prepend(icon);
       return el;
     });
+    return [homeSeal(list), ...labels];
   }
 
   /**
@@ -2066,9 +2105,9 @@
    * place with ↗ to open it there.
    */
   function placeStamps(address) {
-    return placeRow(h('span', { class: 'stamps' }), address, {}, ({ list }) => list.map((c) => (c.home
+    return placeRow(h('span', { class: 'stamps' }), address, {}, ({ list }) => [homeSeal(list), ...list.map((c) => (c.home
       ? coordinateStamp(c)
-      : h('span', { class: 'place' }, coordinateStamp(c), openTab(c)))));
+      : h('span', { class: 'place' }, coordinateStamp(c), openTab(c))))]);
   }
 
   /** The filing location, the open Coordinate, and every other occurrence of this Card. */
@@ -2089,8 +2128,6 @@
     stamp.title = `${c.coord} · ${where}${c.current ? ' · you are reading it here' : ''}${c.gloss ? `\n✎ ${c.gloss}` : ''}\nPress to copy`;
     const button = stamp.querySelector('.addr-whole');
     const style = resolveTreeStyle(tree);
-    const icon = appearanceIcon(style, 'zt-tree-icon');
-    if (icon) button.insertBefore(icon, $('.addr-text', button));
     button.setAttribute('aria-label', `Copy ${c.coord}, ${where}${c.current ? ', current location' : ''}${style?.name ? `, ${style.name}` : ''}`);
     return stamp;
   }
@@ -2101,7 +2138,7 @@
    */
   function coordinateHead(card) {
     const list = cardCoordinates(card);
-    return h('span', { class: 'stamps', id: 'coord-stamps' }, ...list.map((c) => h('span', { class: 'place' }, coordinateStamp(c), c.current ? null : openTab(c))));
+    return h('span', { class: 'stamps', id: 'coord-stamps' }, homeSeal(list), ...list.map((c) => h('span', { class: 'place' }, coordinateStamp(c), c.current ? null : openTab(c))));
   }
 
   /** ↗: show the Card at this coordinate, in its tree. */
@@ -2218,8 +2255,7 @@
         home_role: p.home_role, hue: p.home_hue, tree_style_id: p.tree_style_id, tree_style: p.tree_style,
         archive_revision: conn.tree.archive_revision, missing: p.status === 'missing',
       };
-      const icon = appearanceIcon(resolveTreeStyle(tree), 'zt-tree-icon');
-      if (icon) icon.style.color = 'var(--tree-ink)';
+      const seal = styleSeal(resolveTreeStyle(tree));
       const word = e.relation_label || e.relation_kind;
       return applyTreeInk(h('span', { class: 'conn-chip ' + way, style: `--coord-h:${CONN.OWN_HUE}` },
         h('button', {
@@ -2229,7 +2265,7 @@
         },
           h('span', { class: 'way', text: way === 'out' ? '→' : way === 'in' ? '←' : '↔' }),
           word ? h('span', { class: 'rel', text: word }) : null,
-          h('span', { class: 'addr' }, icon, p.coord || ''),
+          h('span', { class: 'addr' }, seal, p.coord || ''),
           h('span', { class: 't', text: end.title || p.title || p.home_address || '' })),
         editable ? h('span', { class: 'conn-tools' },
           h('button', { type: 'button', title: 'Change the label or the note', text: '✎', onclick: () => { if (stationAction(s)()) editConnection(e).catch(fail); } }),
@@ -4455,7 +4491,7 @@
           'aria-label': `Copy ${c.coord}${c.home ? ', home' : ''}${c.current ? ', current location' : ''}${style?.name ? `, ${style.name}` : ''}`,
           onclick: (event) => { event.stopPropagation(); copyAddress(c.coord, el).catch(fail); },
           onkeydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); copyAddress(c.coord, el).catch(fail); } },
-        }, appearanceIcon(style, 'zt-tree-icon'), h('span', { class: 'addr-text', text: shorten(c) }), h('span', { class: 'addr-said', role: 'status' }));
+        }, h('span', { class: 'addr-text', text: shorten(c) }), h('span', { class: 'addr-said', role: 'status' }));
         return applyTreeInk(el, tree);
       };
       const ordered = [...coords].sort((a, b) => (a.home ? 0 : 1) - (b.home ? 0 : 1));
@@ -4465,7 +4501,7 @@
         onclick: (event) => { event.stopPropagation(); Promise.resolve().then(() => openPlace(c)).catch(fail); },
         onkeydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openPlace(c); } },
       }, '↗'), coordinateTree(c));
-      return h('span', { class: 'stamps mini' }, ...ordered.flatMap((c) => (c.current ? [stamp(c)] : [stamp(c), tab(c)])));
+      return h('span', { class: 'stamps mini' }, homeSeal(ordered), ...ordered.flatMap((c) => (c.current ? [stamp(c)] : [stamp(c), tab(c)])));
     }
 
     /** @N: N places of the Card the page could not draw on the top row; pressing it opens the Card. */
@@ -9605,7 +9641,7 @@
           h('button', {
             class: 'zt-style-option', type: 'button', 'aria-pressed': String(id === selected),
             onclick: () => run(() => apply(id)),
-          }, swatch, appearanceIcon(style), h('span', { text: label, style: 'overflow-wrap:anywhere' })),
+          }, swatch, tree ? styleSeal(style) : appearanceIcon(style), h('span', { text: label, style: 'overflow-wrap:anywhere' })),
           style ? h('button', { class: 'mini-btn', type: 'button', text: 'Edit…', 'aria-label': `Edit ${label}`, onclick: () => edit(style) }) : null);
       };
       options.replaceChildren(row(null), ...matches.map(row));
@@ -9703,7 +9739,7 @@
       const validIcon = buildSafeSvg(draft.svg);
       previewNote.textContent = draft.svg && !validIcon ? 'No icon preview. Use a small SVG with currentColor or none for paint.' : '';
       for (const [index, preview] of previews.entries()) {
-        preview.replaceChildren(h('small', { text: index === 0 ? 'Light' : 'Dark' }), h('div', { class: 't', text: draft.name }));
+        preview.replaceChildren(h('small', { text: index === 0 ? 'Light' : 'Dark' }, validIcon ? ' ' : null, validIcon ? styleSeal(draft) : null), h('div', { class: 't', text: draft.name }));
         applyCardAppearance(preview, { cardStyle: validIcon ? draft : { ...draft, svg: null } });
       }
     }

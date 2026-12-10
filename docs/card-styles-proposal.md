@@ -253,6 +253,12 @@ Six operations (`list_card_styles` runs in a read-only transaction without takin
 
 ---
 
+### 10. Addendum (zt 0.74.0): Tree icons are seals
+
+The owner reviewed six seal designs. A Tree style with an `svg` now draws a **seal**: its own small box at the head of each Card's top row, in the Home tree's colours, tilted against the coordinate stamp beside it. The `edge` colour draws the rim and the icon. When the style also has a `fill`, the fill colour fills the box. A one-colour style draws an outline seal. The three chosen designs (A outline, C faience tile, E gold on lapis) are therefore one rule with different colours, and no schema field was added. The icon no longer sits inside the coordinate stamp. Text ink on the stock takes whichever of the style's two colours contrasts better with the paper, per theme (`light-dark()`), so a gold edge never writes a coordinate in gold on cream.
+
+---
+
 ## Part III. Astra Discussion & Refutation Summary
 
 1. **Refuted Overdesign #1 (Custom `badge_json` Path AST):** Replaced Astra's bespoke `[["M",12,2]]` JSON command-array dialect (which dropped `<circle>`, `<rect>`, `<line>`, `<polygon>`, `<polyline>`, and `A/S/T`) with canonical sanitized SVG subset text validated by a zero-dependency Rust parser and rendered via `createElementNS`.
