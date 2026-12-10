@@ -82,6 +82,21 @@ static DEPENDS_LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"依赖\s*\[\[").expect("depends link regex"));
 static INLINE_TEX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$[^$]+\$").expect("inline tex regex"));
+static SCRIPT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<script\b[^>]*>.*?</script>").expect("script regex"));
+static FENCE_LINE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*```[^\n]*$").expect("fence line regex"));
+static ZK_CAP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<p class="zk-cap">.*?</p>"#).expect("caption regex"));
+static DIV_EDGE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<div\b|</div>").expect("div edge regex"));
+static OPEN_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<(/?)([a-zA-Z][\w-]*)([^>]*)>").expect("open tag regex"));
+static DATA_PART_ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\sdata-part=").expect("data-part attr regex"));
+static ZK_LAYOUT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\sclass="(zk-row|zk-col|zk-cell)""#).expect("layout class regex"));
+static SPACES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("spaces regex"));
 static CHART_FENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)```(?:chart|html[^\n]*chart)[^\n]*\n(.*?)\n```").expect("chart fence regex")
 });
@@ -339,6 +354,58 @@ pub fn lint_chart(src: &str, setting: bool, model: bool) -> Vec<ChartFault> {
         add(
             "html-math",
             format!("HTML text with math outside $…$: {}", m.as_str()),
+        );
+    }
+
+    // svg-only (owner 2026-12-09; mirrors lint.mjs): a figure is drawn in svg only. Besides the svg blocks,
+    // a chart holds the frame the kit writes: <style>, <script>, the part sections, the caption (zk-cap),
+    // the slider and step controls (zk-ctl) and the layout wrappers row()/column() (zk-row, zk-col, zk-cell),
+    // which hold no text.
+    let no_script = SCRIPT_RE.replace_all(&no_style, " ");
+    let no_fence = FENCE_LINE_RE.replace_all(&no_script, " ");
+    let mut frame = ZK_CAP_RE.replace_all(&no_fence, " ").into_owned();
+    while let Some(i) = frame.find("<div class=\"zk-ctl\"") {
+        let mut depth = 0i32;
+        let mut end = None;
+        for m in DIV_EDGE_RE.find_iter(&frame[i..]) {
+            depth += if m.as_str() == "</div>" { -1 } else { 1 };
+            if depth == 0 {
+                end = Some(i + m.end());
+                break;
+            }
+        }
+        let Some(e) = end else { break };
+        frame.replace_range(i..e, " ");
+    }
+    let mut bad_tags: Vec<String> = Vec::new();
+    for cap in OPEN_TAG_RE.captures_iter(&frame) {
+        if &cap[1] == "/" {
+            continue;
+        }
+        let (name, attrs) = (&cap[2], &cap[3]);
+        let ok = (name == "section" && DATA_PART_ATTR_RE.is_match(attrs))
+            || (name == "div" && ZK_LAYOUT_RE.is_match(attrs));
+        let tag: String = cap[0].chars().take(50).collect();
+        if !ok && !bad_tags.contains(&tag) {
+            bad_tags.push(tag);
+        }
+    }
+    for tag in bad_tags {
+        add(
+            "svg-only",
+            format!(
+                "HTML element {tag} in the figure: draw it in svg (panels, table, notes, legend, heading from the kit); only the part sections, the caption, the controls and row()/column() may be HTML"
+            ),
+        );
+    }
+    let loose_tags = ANY_TAG_RE.replace_all(&frame, " ");
+    let loose = SPACES_RE.replace_all(&loose_tags, " ");
+    let loose = loose.trim();
+    if !loose.is_empty() {
+        let clip: String = loose.chars().take(60).collect();
+        add(
+            "svg-only",
+            format!("HTML text in the figure: \"{clip}\": put it in an svg block (notes(), panels()) or in the caption"),
         );
     }
 
@@ -610,10 +677,22 @@ pub fn lint_intuition(
 
 /// Offline chart + intuition coverage and content-lint audit (used by live `--model <head> --charts`).
 /// `cards`: `(address, facet, title, body)`.
+/// As [`audit_charts_offline_form`] for a head with no math form.
 pub fn audit_charts_offline(
     head: &str,
     cards: &[(String, String, String, String)],
     target_exists: &HashMap<String, bool>,
+) -> Value {
+    audit_charts_offline_form(head, cards, target_exists, "")
+}
+
+/// `head_form` is the head's math form: a theory card's figure is its chapter map, one figure, so the
+/// Model Card figure's three parts (game, causal structure, changes) are not asked of it.
+pub fn audit_charts_offline_form(
+    head: &str,
+    cards: &[(String, String, String, String)],
+    target_exists: &HashMap<String, bool>,
+    head_form: &str,
 ) -> Value {
     let mut charts = 0usize;
     let mut lint_faults: Vec<Value> = Vec::new();
@@ -674,7 +753,7 @@ pub fn audit_charts_offline(
 
         for src in fences {
             charts += 1;
-            for f in lint_chart(src, setting_like, is_head) {
+            for f in lint_chart(src, setting_like, is_head && head_form != "theory") {
                 lint_faults.push(json!({ "card": at, "rule": f.rule, "text": f.text }));
             }
             let mut seen_targets = HashSet::new();
@@ -824,7 +903,8 @@ pub fn run_live(zt: &mut Zt, head: &str, json_out: bool) -> Result<(Vec<String>,
         bail!("incomplete checker inputs: changing read view");
     }
 
-    let report = audit_charts_offline(head, &cards, &target_exists);
+    let head_form = by_addr.get(head).and_then(|c| c.get("form")).and_then(Value::as_str).unwrap_or("");
+    let report = audit_charts_offline_form(head, &cards, &target_exists, head_form);
     let fault_count = report["faults"].as_array().map_or(0, Vec::len)
         + report["missing"].as_array().map_or(0, Vec::len)
         + report["no_intuition"].as_array().map_or(0, Vec::len);
@@ -1009,6 +1089,40 @@ mod tests {
     }
 
     #[test]
+    fn a_theory_cards_chapter_map_needs_no_three_parts() {
+        let map = "```chart\n<svg viewBox=\"0 0 720 80\" aria-label=\"本章依赖图\"><text x=\"1\" y=\"12\">定理</text></svg>\n<p class=\"zk-cap\">依赖图</p>\n```";
+        let cards = vec![("K/6|a".to_string(), String::new(), "理论".to_string(), map.to_string())];
+        let rules = |form: &str| {
+            audit_charts_offline_form("K/6|a", &cards, &HashMap::new(), form)["faults"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f["rule"].as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert!(rules("").contains(&"parts".to_string()), "a model's head figure still needs its parts");
+        assert!(!rules("theory").contains(&"parts".to_string()), "a theory card's map is one figure");
+    }
+
+    #[test]
+    fn lint_chart_svg_only_allows_the_kit_frame_and_refuses_other_html() {
+        let svg = r#"<svg viewBox="0 0 400 100" aria-label="x"><text x="1" y="1">甲</text></svg>"#;
+        let kit = format!(
+            "<style>.a{{}}</style>\n<script>var a=1</script>\n<section class=\"zpart\" data-part=\"一\">\n<div class=\"zk-col\" style=\"gap:10px\">{svg}<div class=\"zk-row\"><div class=\"zk-cell\">{svg}<div class=\"zk-ctl\"><label>成本 <input type=\"range\"></label><span>0.4</span></div></div></div></div>\n</section>\n<p class=\"zk-cap\">说明 $x$。</p>"
+        );
+        let rules = |src: &str| lint_chart(src, false, false).into_iter().filter(|f| f.rule == "svg-only").map(|f| f.text).collect::<Vec<_>>();
+        assert!(rules(&kit).is_empty(), "the kit frame is allowed: {:?}", rules(&kit));
+        let html = format!("<div style=\"padding:8px\"><div class=\"zh\">标题</div>{svg}</div>");
+        let faults = rules(&html);
+        assert!(faults.iter().any(|t| t.contains("<div style=\"padding:8px\">")), "{faults:?}");
+        assert!(faults.iter().any(|t| t.contains("HTML text in the figure: \"标题\"")), "{faults:?}");
+        let table = rules("<table><tr><td>a</td></tr></table>");
+        assert!(table.iter().any(|t| t.contains("<table>")) && table.iter().any(|t| t.contains("\"a\"")), "{table:?}");
+        let figure = rules(&format!("<figure>{svg}<figcaption>图</figcaption></figure>"));
+        assert!(figure.iter().any(|t| t.contains("<figure>")) && figure.iter().any(|t| t.contains("<figcaption>")), "{figure:?}");
+    }
+
+    #[test]
     fn lint_intuition_catches_semicolon_light_verb_links_and_bare_assumptions_respecting_self() {
         let faults = lint_intuition(
             "在假设 (B) 与假设 1.2 下成立；并进行计算。",
@@ -1071,7 +1185,7 @@ mod tests {
             json!({
                 "head": "K/2|a",
                 "settings": [],
-                "figures": { "K/2|a|a": "<p>由假设 1 得出</p>" }
+                "figures": { "K/2|a|a": "<p class=\"zk-cap\">由假设 1 得出</p>" }
             })
             .to_string(),
         )
@@ -1088,7 +1202,7 @@ mod tests {
             &omitted_set,
             json!({
                 "head": "K/2|a",
-                "figures": { "K/2|a|a": "```chart\n<p>由假设 1 得出</p>\n```" }
+                "figures": { "K/2|a|a": "```chart\n<p class=\"zk-cap\">由假设 1 得出</p>\n```" }
             })
             .to_string(),
         )
@@ -1104,7 +1218,7 @@ mod tests {
                 "head": "K/2|a",
                 "settings": ["K/2|a|a"],
                 "figures": {
-                    "K/2|a|a": "```chart\n<svg viewBox=\"0 0 400 100\"><text>ok</text></svg><p>由假设 1 得出</p>\n```"
+                    "K/2|a|a": "```chart\n<svg viewBox=\"0 0 400 100\"><text>ok</text></svg><p class=\"zk-cap\">由假设 1 得出</p>\n```"
                 }
             })
             .to_string(),
