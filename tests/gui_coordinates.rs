@@ -39,6 +39,17 @@ fn a_tree_answer_names_where_its_cards_also_stand() {
     // Another book with the same prefix of letters is not read into this one.
     let other = gui.get("/api/tree?id=Other2020");
     assert_eq!(other["elsewhere"], json!({}));
+
+    // A card outside the open tree (the Table, a preview) asks for every coordinate of its Card.
+    let places = gui.get("/api/places?ats=Coord2020/2,Coord2020/1,Missing2020/9");
+    assert_eq!(places["archive_revision"], tree["archive_revision"], "{places}");
+    let coords = |at: &str| -> Vec<(String, bool)> {
+        places["places"][at].as_array().unwrap().iter()
+            .map(|p| (p["coord"].as_str().unwrap().to_string(), p["is_filing"].as_bool().unwrap())).collect()
+    };
+    assert_eq!(coords("Coord2020/2"), vec![("0/1|a".into(), false), ("Coord2020/2".into(), true), ("~1/2".into(), false)]);
+    assert_eq!(coords("Coord2020/1"), vec![("Coord2020/1".into(), true)]);
+    assert_eq!(places["places"]["Missing2020/9"], json!([]), "an address with no Card has no places");
 }
 
 #[test]

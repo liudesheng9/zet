@@ -204,15 +204,28 @@
       writable: true,
     };
     if (query.get('text')) answer.text = card.text;
-    if (query.get('places') === '1') {
-      const coordTree = connectionTree(ix);
-      answer.places = coordTree
-        ? coordTree.coordinates.filter((place) => place.status === 'live'
-          && (place.home_address === address || (card.card_id != null && place.card_id === card.card_id)))
-        : [{ coord_id: address, coord: address, tree: ix.data.tree.id, tree_role: ix.data.tree.kind,
-            is_filing: true, can_edit_coordinate: false, status: 'live' }];
-    }
+    if (query.get('places') === '1') answer.places = placesOf(ix, card, address);
     return { status: 200, body: answer };
+  }
+
+  /** Every coordinate of one packaged Card, as `/api/card?places=1` and `/api/places` answer it. */
+  function placesOf(ix, card, address) {
+    const coordTree = connectionTree(ix);
+    return coordTree
+      ? coordTree.coordinates.filter((place) => place.status === 'live'
+        && (place.home_address === address || (card.card_id != null && place.card_id === card.card_id)))
+      : [{ coord_id: address, coord: address, tree: ix.data.tree.id, tree_role: ix.data.tree.kind,
+          is_filing: true, can_edit_coordinate: false, status: 'live' }];
+  }
+
+  /** `/api/places?ats=…`: the coordinates of each packaged Card; a Card outside the package has none. */
+  function placesAnswer(ix, query) {
+    const places = {};
+    for (const at of (query.get('ats') || '').split(',').filter(Boolean)) {
+      const card = ix.byAddress.get(at);
+      places[at] = card ? placesOf(ix, card, at) : [];
+    }
+    return { archive_revision: ix.data.exported?.archive_revision ?? 0, places };
   }
 
   function treeRow(ix) {
@@ -632,6 +645,7 @@
         case 'overview': return ok(overview(ix));
         case 'graph': return ok({ nodes: ix.summaries });
         case 'resolve': return resolve(ix, query);
+        case 'places': return ok(placesAnswer(ix, query));
         case 'sky': return ok(sky(ix));
         case 'tree': {
           const { tree } = ix.data;

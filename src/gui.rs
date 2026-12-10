@@ -1387,6 +1387,7 @@ impl App {
             ),
             (Method::Get, "/api/graph") => self.graph(),
             (Method::Get, "/api/resolve") => self.resolve(query),
+            (Method::Get, "/api/places") => self.places(query),
             (Method::Get, "/api/sky") => self.sky(),
             (Method::Get, "/api/register") => self.register(query),
             (Method::Post, "/api/ask") => self.ask(body),
@@ -1652,6 +1653,49 @@ impl App {
         let snapshot = self.snapshot()?;
         serde_json::from_str(snapshot.summaries().graph())
             .map_err(|error| ApiError::new(error.to_string()))
+    }
+
+    /// Every coordinate of up to 200 Cards (`ats`, comma-separated addresses), for the card views
+    /// that stamp a Card outside the open tree (the Table, the previews). One read transaction at
+    /// the Snapshot's revision; an address that names no live Card answers an empty list.
+    fn places(&self, query: &BTreeMap<String, String>) -> ApiResult {
+        const MAX_TARGETS: usize = 200;
+        let targets: Vec<&str> = query
+            .get("ats")
+            .ok_or_else(|| ApiError::new("missing `ats` parameter"))?
+            .split(',')
+            .filter(|at| !at.is_empty())
+            .take(MAX_TARGETS + 1)
+            .collect();
+        if targets.len() > MAX_TARGETS {
+            return Err(ApiError::new(format!("`ats` accepts up to {MAX_TARGETS} targets")));
+        }
+        let (mut snapshot, _) = self.snapshots.read(false)?;
+        for attempt in 0..3 {
+            let conn = crate::open_existing_db(&self.root)?;
+            let read = conn.unchecked_transaction()?;
+            if crate::link_index::revision(&read)? == snapshot.revision() {
+                let mut places = serde_json::Map::new();
+                for at in &targets {
+                    let rows = match snapshot.by_address.get(snapshot.canonical(at)) {
+                        Some(card) => crate::connection::card_places_lightweight(
+                            &read,
+                            ACCESS,
+                            snapshot.card_id(card.row_id)?,
+                        )?,
+                        None => Vec::new(),
+                    };
+                    places.insert((*at).to_string(), json!(rows));
+                }
+                read.finish()?;
+                return Ok(json!({"archive_revision": snapshot.revision(), "places": places}));
+            }
+            drop(read);
+            if attempt < 2 {
+                snapshot = self.snapshots.fresh()?;
+            }
+        }
+        Err(ApiError::new("the archive kept changing while the places were read; read them again"))
     }
 
     fn resolve(&self, query: &BTreeMap<String, String>) -> ApiResult {
@@ -5110,6 +5154,16 @@ mod tests {
         let inspector = app_function("coordinateInspector");
         assert!(!inspector.contains("Also at"), "the reader lists no coordinate below the Card");
         assert!(!inspector.contains("coordinate-list"), "the reader lists no coordinate below the Card");
+        // Owner, 2026-12-09: the same on every card of every view and every kind of tree. A Map
+        // card (lifted or small, Topic, Literature or Connection) draws every coordinate on its top
+        // row through `placeTop`; nothing draws a coordinate inside the card's body any more.
+        assert!(!APP_JS.contains("exitMarks") && !APP_JS.contains("class: 'exits'"), "no coordinate tab in a card's body");
+        assert_eq!(APP_JS.matches("placeTop(places, n.lod)").count(), 4, "the Map's cards and stations, slip and full");
+        assert!(!APP_JS.contains("? mapStamps(coords)") && !APP_JS.contains("mapStamps([{"), "the lifted card stamps every place");
+        // The Table's cards and the previews stand outside the open tree: they ask `/api/places`.
+        assert!(APP_JS.contains("placeRow(h('span', { class: 'addrs' }), address, {}, ({ list }) => placeLabels(list))"), "the Table's cards");
+        assert!(APP_JS.contains("api('places?ats=' + part.map(enc).join(','))"), "one batched ask");
+        assert!(PORTABLE_RULES_JS.contains("case 'places': return ok(placesAnswer(ix, query));"), "a portable export answers it offline");
     }
 
     /// S03 (#126): a Card's own `lock` and `pinned_by` read as one quiet line. A member names its
@@ -6278,9 +6332,11 @@ mod tests {
         assert_eq!(APP_JS.matches("class: 'stamp'").count(), 1, "no stamp is built outside addressStamp");
         assert!(stamp.contains("class: 'stamp'"), "{stamp}");
         // One stamp for every coordinate (zt 0.68.0): it copies what it prints and never navigates.
-        assert_eq!(APP_JS.matches("addressStamp(card.address").count(), 1, "the search preview");
-        assert_eq!(APP_JS.matches("addressStamp(c.coord)").count(), 1, "every coordinate on the reader's card head");
-        assert_eq!(APP_JS.matches("addressStamp(address),").count(), 2, "the pulled-out card and the study desk");
+        // Owner, 2026-12-09: the search preview, the pull-out and the study desk stamp every
+        // coordinate of the Card too (`placeStamps`), home first, as the reader's head does.
+        assert_eq!(APP_JS.matches("placeStamps(card.address)").count(), 1, "the search preview");
+        assert_eq!(APP_JS.matches("placeStamps(address),").count(), 2, "the pulled-out card and the study desk");
+        assert_eq!(APP_JS.matches("addressStamp(c.coord)").count(), 2, "every coordinate on the reader's head and on placeStamps");
         assert_eq!(APP_JS.matches("class: 'open-btn'").count(), 2, "opening is a button of its own beside those stamps");
         assert!(!stamp.contains("onclick: open"), "a stamp never navigates: {stamp}");
 

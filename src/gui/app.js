@@ -1464,27 +1464,112 @@
     return known ? `${known.title} (${tree})` : tree;
   }
 
+  /**
+   * Every coordinate of a Card stands on the top of every card that shows it: the reader, every
+   * Map card in every tree, the Table, the previews. The rows come from what the page holds (the
+   * open tree's coordinates and `elsewhere`, the reader's places) and, for a Card outside the open
+   * tree, from `/api/places`, asked in batches and kept for one archive revision.
+   */
+  const placesCache = { revision: null, rows: new Map(), asked: new Set(), queue: new Set(), timer: null, waiting: new Set() };
+
+  /** What the page knows of one Card's coordinates; `complete` when that is all of them. */
+  function knownPlaces(home) {
+    const known = new Map();
+    const add = (p) => { const id = coordId(p) || p.coord; if (id && p.status !== 'missing') known.set(id, p); };
+    const here = state.coordinatesByCard.get(home);
+    const elsewhere = state.tree?.elsewhere || state.prepared?.rawTree?.elsewhere;
+    for (const p of elsewhere?.[home] || []) add(p);
+    for (const p of here || []) add(p);
+    const read = state.homeExtras?.address === home;
+    if (read) coordinateRows(state.homeExtras.places).forEach(add);
+    if (state.card?.address === home && state.conn?.places) coordinateRows(state.conn.places).forEach(add);
+    const fetched = placesCache.revision === state.revision ? placesCache.rows.get(home) : null;
+    (fetched || []).forEach(add);
+    return { rows: [...known.values()], complete: !!(here || read || fetched) };
+  }
+
+  /** One Card's coordinates in stamp order: home, the place this card stands for, then the rest. */
+  function placesOf(home, here = {}) {
+    const { rows, complete } = knownPlaces(home);
+    const all = rows.map((p) => ({
+      ...p, id: coordId(p), tree: p.tree || CONN.treeOf(p.host || p.coord),
+      home: p.is_filing ?? (home === p.coord || (p.origin === 'native' || p.origin === 'root')),
+    }));
+    for (const c of all) c.current = here.id ? c.id === here.id : !!here.coord && c.coord === here.coord;
+    if (home && !all.some((p) => p.home)) all.push({ coord: home, tree: CONN.treeOf(home), home: true, current: !here.id && here.coord === home });
+    if (here.coord && !all.some((p) => p.current)) all.push({ coord: here.coord, id: here.id, tree: here.tree || CONN.treeOf(here.coord), home: false, current: true });
+    const rank = (c) => (c.home ? 0 : c.current ? 1 : 2);
+    return { list: all.sort((a, b) => rank(a) - rank(b) || a.coord.localeCompare(b.coord)), complete };
+  }
+
+  /** Ask `/api/places` for Cards the page cannot place yet; the answer repaints their rows. */
+  function askPlaces(home) {
+    if (placesCache.revision !== state.revision) {
+      Object.assign(placesCache, { revision: state.revision, rows: new Map(), asked: new Set() });
+    }
+    if (placesCache.asked.has(home)) return;
+    placesCache.asked.add(home);
+    placesCache.queue.add(home);
+    if (placesCache.timer) return;
+    placesCache.timer = setTimeout(() => {
+      placesCache.timer = null;
+      const ats = [...placesCache.queue];
+      placesCache.queue.clear();
+      for (let i = 0; i < ats.length; i += 200) {
+        const part = ats.slice(i, i + 200);
+        api('places?ats=' + part.map(enc).join(',')).then((answer) => {
+          if (answer.archive_revision !== placesCache.revision) return;
+          for (const [at, rows] of Object.entries(answer.places || {})) placesCache.rows.set(at, rows);
+          for (const fill of [...placesCache.waiting]) fill();
+        }).catch(() => { for (const at of part) placesCache.asked.delete(at); });
+      }
+    }, 40);
+  }
+
+  /**
+   * A card's top row of coordinates that fills itself: `draw(places)` makes its children from
+   * `placesOf(home, here)`, and when the page cannot place the Card yet it asks the server and
+   * draws again when the answer comes.
+   */
+  function placeRow(el, home, here, draw) {
+    const fill = () => {
+      if (!el.isConnected && el.dataset.drawn) { placesCache.waiting.delete(fill); return; }
+      const places = placesOf(home, here);
+      el.replaceChildren(...draw(places).filter(Boolean));
+      el.dataset.drawn = '1';
+      if (places.complete) placesCache.waiting.delete(fill);
+      else { placesCache.waiting.add(fill); askPlaces(home); }
+    };
+    fill();
+    return el;
+  }
+
+  /** A small card's coordinates, written small: the place it stands for faint, the others in their tree's ink. */
+  function placeLabels(list, shorten = (c) => c.coord) {
+    return list.map((c) => h('span', {
+      class: 'addr' + (c.current || (c.home && !list.some((p) => p.current)) ? ' here' : ' elsewhere'),
+      style: `--tree-h:${CONN.treeHue(c.tree, CONN.roleOf(c.tree))}`,
+      title: `${c.coord}${c.home ? ' · home' : ''}${c.current ? ' · this place' : ''}`,
+      text: shorten(c),
+    }));
+  }
+
+  /**
+   * The coordinates on the head of a card shown outside the tree it stands in (the search
+   * preview, the pull-out, the study desk): every coordinate as a stamp, home first, each other
+   * place with ↗ to open it there.
+   */
+  function placeStamps(address) {
+    return placeRow(h('span', { class: 'stamps' }), address, {}, ({ list }) => list.map((c) => (c.home
+      ? addressStamp(c.coord)
+      : h('span', { class: 'place' }, coordinateStamp(c), openTab(c)))));
+  }
+
   /** The filing location, the open Coordinate, and every other occurrence of this Card. */
   function cardCoordinates(card) {
     const station = currentCoordinate();
-    const listed = state.conn?.places || (state.homeExtras?.address === card?.address ? state.homeExtras?.places : null);
-    const known = new Map();
-    if (card) {
-      for (const p of state.tree?.elsewhere?.[card.address] || []) known.set(coordId(p) || p.coord, p);
-      for (const p of state.coordinatesByCard.get(card.address) || []) known.set(coordId(p) || p.coord, p);
-    }
-    if (station) known.set(coordId(station), station);
-    for (const p of coordinateRows(listed)) known.set(coordId(p) || p.coord, p);
-    const all = [...known.values()].map((p) => ({
-      ...p, id: coordId(p), tree: p.tree || CONN.treeOf(p.host || p.coord),
-      home: p.is_filing ?? (card?.address === p.coord || (p.origin === 'native' || p.origin === 'root')),
-      current: station ? coordId(p) === coordId(station) : p.coord === card?.address,
-    }));
-    if (card && !all.some((p) => p.home)) {
-      all.push({ coord: card.address, tree: CONN.treeOf(card.address), home: true, current: !station });
-    }
-    const rank = (c) => (c.home ? 0 : c.current ? 1 : 2);
-    return all.sort((a, b) => rank(a) - rank(b) || a.coord.localeCompare(b.coord));
+    if (!card) return station ? [{ ...station, id: coordId(station), tree: station.tree || CONN.treeOf(station.host || station.coord), home: false, current: true }] : [];
+    return placesOf(card.address, station ? { id: coordId(station), coord: station.coord } : { coord: card.address }).list;
   }
 
   /** One coordinate as the address stamp, in its tree's ink; the place being read carries a dot. */
@@ -3130,7 +3215,7 @@
               h('span', { class: 'kind-tag ' + card.kind, text: kindLabel }),
               h('span', { class: 'ws-tag ' + card.workspace, text: wsLabel(card.workspace) }),
               typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form),
-              addressStamp(card.address)),
+              placeStamps(card.address)),
             h('h1', { class: 'title' }, titleNodes(card.title || '(untitled)'))),
           md);
         if (!partial) wireMarkdown(md);
@@ -3658,9 +3743,10 @@
       const external = card.links.filter((target) => !outline.card.has(target)).length;
       const occurrence = card.coordinate;
       const home = card.homeAddress || card.address;
-      const others = occurrence ? Math.max(0, occurrence.places - 1) : (state.tree.elsewhere?.[home]?.length || 0);
-      const exits = n.lod === 'focus' ? projectionExits(home, n.address) : [];
-      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.inbound, external, card.excerpt, occurrence?.repeatCount, others, ...exits.map((e) => `${e.tree}:${e.id}:${e.n}`)].join('\u0001');
+      // Every coordinate of the Card on its top row; @N only for places the page could not draw.
+      const places = placesOf(home, { id: coordId(occurrence), coord: card.address, tree: state.tree.tree });
+      const others = Math.max(0, (occurrence?.places ?? places.list.length) - places.list.length);
+      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.inbound, external, card.excerpt, occurrence?.repeatCount, others, placesKey(places)].join('\u0001');
       setClass(el, ['node', n.lod, 'role-' + n.role,
         card.edge === 'root' ? 'root ' + card.kind : '',
         card.type && card.type !== 'idea' ? 'type-' + card.type + hubClass(card) : '',
@@ -3678,17 +3764,14 @@
         text: '+' + n.folded,
       }) : null;
       const title = h('span', { class: 't' + (card.title ? '' : ' untitled') }, card.title ? titleNodes(card.title) : 'untitled');
-      const slash = card.address.indexOf('/');
-      // Inside a Literature tree the long Citation key is known, so cards show the rest.
-      const short = card.edge !== 'root' && slash > 4 ? '…' + card.address.slice(slash) : card.address;
       const repeat = repeatBadge(occurrence?.repeatCount);
       if (n.lod === 'slip') {
-        el.replaceChildren(...[h('span', { class: 'addr', text: short }), title, repeat, morePlaces(card.address, others, coordId(occurrence)), typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form), fold].filter(Boolean));
+        el.replaceChildren(...[placeTop(places, n.lod), title, repeat, morePlaces(card.address, others, coordId(occurrence)), typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form), fold].filter(Boolean));
         return;
       }
       el.replaceChildren(...[
         h('span', { class: 'top' },
-          n.lod === 'focus' ? mapStamps([{ coord: card.address, tree: state.tree.tree, current: true }]) : h('span', { class: 'addr', text: short }),
+          placeTop(places, n.lod),
           h('span', { class: 'badges' },
             repeat, morePlaces(card.address, others, coordId(occurrence)),
             typeStamp(card.type, null, card.facet, card.emphasis, card.level, card.form),
@@ -3699,39 +3782,25 @@
         ),
         title,
         n.lod === 'focus' && card.excerpt ? h('span', { class: 'x', text: card.excerpt }) : null,
-        exits.length ? exitMarks(exits) : null,
       ].filter(Boolean));
     }
 
-    /** A crossing may leave from several distinct stations of the same Card. */
-    function projectionExits(home, key) {
-      const exits = [];
-      for (const [tree, cross] of Object.entries(state.tree.crossings || {})) {
-        const stations = (cross.stations || []).filter((s) => s.target_coord_ids
-          ? s.target_coord_ids.includes(key) : s.address === home);
-        if (!cross.exits_by_coord) {
-          const n = cross.exits?.[home];
-          if (n) exits.push({ tree, n, id: coordId(stations[0]), coord: stations[0]?.coord });
-          continue;
-        }
-        for (const s of stations) {
-          const id = coordId(s);
-          const n = cross.exits_by_coord[id];
-          if (n) exits.push({ tree, n, id, coord: s.coord });
-        }
-      }
-      return exits;
-    }
+    /** What a Map card's top row shows, for its repaint signature. */
+    const placesKey = (places) => places.list.map((c) => c.coord + (c.home ? '^' : '') + (c.current ? '*' : '')).join(',');
 
-    function exitMarks(exits) {
-      return h('span', { class: 'exits' }, ...exits.map((e) => {
-        return h('span', {
-          class: 'exit', role: e.id ? 'button' : null, tabindex: e.id ? '0' : null,
-          title: `${CONN.treeLabel(state.tree.crossings[e.tree])} goes on outside this tree here (${e.n} step${e.n === 1 ? '' : 's'}): open ${e.coord || e.tree}`,
-          onclick: (event) => { event.stopPropagation(); if (e.id) openStation(e.id); },
-          onkeydown: (event) => { if ((event.key === 'Enter' || event.key === ' ') && e.id) { event.preventDefault(); event.stopPropagation(); openStation(e.id); } },
-        }, `${e.coord || e.tree} ↗`);
-      }));
+    /**
+     * A Map card's top row: every coordinate of its Card, home first, then the place drawn here,
+     * then the rest. The lifted card stamps them (press to copy, ↗ to open); every other card
+     * writes them small, a coordinate in the tree drawn without its long Citation key.
+     */
+    function placeTop(places, lod) {
+      const own = state.tree?.handle || state.tree?.tree || '';
+      const shorten = (c) => {
+        const slash = c.coord.indexOf('/');
+        return slash > 4 && c.coord.slice(0, slash) === own ? '…' + c.coord.slice(slash) : c.coord;
+      };
+      if (lod === 'focus') return mapStamps(places.list, shorten);
+      return h('span', { class: 'addrs' }, ...placeLabels(places.list, shorten));
     }
 
     /**
@@ -3749,33 +3818,29 @@
         state.linkedIn && state.linkedIn.has(n.address) ? 'in' : '',
         state.linkedOut && state.linkedOut.has(n.address) ? 'out' : '',
       ].filter(Boolean).join(' '));
-      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.inbound, card.excerpt, st.home, st.status, st.gloss, st.hue, st.places, st.repeatCount, st.isFiling].join('\u0001');
+      const missing = st.status === 'missing';
+      // Every coordinate of the Card on its top row, as on any card; a missing mount has only its own.
+      const here = { id: st.id, coord: card.address, tree: thisTree() };
+      const places = missing ? { list: [{ ...here, home: false, current: true }], complete: true } : placesOf(st.home, here);
+      const others = missing ? 0 : Math.max(0, (st.places || 1) - places.list.length);
+      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.inbound, card.excerpt, st.home, st.status, st.gloss, st.hue, st.places, st.repeatCount, st.isFiling, others, placesKey(places)].join('\u0001');
       if (el.dataset.sig === signature) return;
       el.dataset.sig = signature;
       el.style.setProperty('--tree-h', st.hue);
-      const missing = st.status === 'missing';
       el.title = (missing ? `Missing mount: ${st.home} was deleted at home` : `${card.title} · from ${st.home}`)
         + (st.gloss ? `\n\n${st.gloss}` : '') + (card.excerpt ? `\n\n${card.excerpt}` : '');
       const fold = n.folded ? h('span', { class: 'badge fold', title: `${n.folded} more station${n.folded === 1 ? '' : 's'} filed behind`, text: '+' + n.folded }) : null;
       const title = h('span', { class: 't' + (card.title ? '' : ' untitled') }, card.title ? titleNodes(card.title) : 'untitled');
-      // The Card's coordinates: its home and this station, which the lifted card stamps; @N counts
-      // only the places beyond those two, so a plain mount carries no mark.
-      const places = missing ? 0 : st.places || 1;
-      const coords = [
-        missing || st.isFiling ? null : { coord: st.home, tree: st.tree, home: true, current: false },
-        { coord: card.address, tree: thisTree(), home: false, current: true },
-      ].filter(Boolean);
-      const others = missing ? 0 : Math.max(0, places - 1);
       const gone = missing ? h('span', { class: 'badge missing', title: 'Its Card was deleted at home; the station keeps its place, note and connections', text: 'missing' }) : null;
       const portal = st.portal ? h('span', { class: 'badge portal', text: CONN.portalLabel({ portal: st.portal }) }) : null;
       const repeat = repeatBadge(st.repeatCount);
       if (n.lod === 'slip') {
-        el.replaceChildren(...[h('span', { class: 'addr', text: card.address }), title, gone, repeat, morePlaces(card.address, others, st.id), fold].filter(Boolean));
+        el.replaceChildren(...[placeTop(places, n.lod), title, gone, repeat, morePlaces(card.address, others, st.id), fold].filter(Boolean));
         return;
       }
       el.replaceChildren(...[
         h('span', { class: 'top' },
-          n.lod === 'focus' ? mapStamps(coords) : h('span', { class: 'addr', text: card.address }),
+          placeTop(places, n.lod),
           h('span', { class: 'badges' },
             gone, portal, repeat, morePlaces(card.address, others, st.id),
             typeStamp(card.type, null),
@@ -3795,10 +3860,10 @@
     }
 
     /**
-     * The lifted card's head: the same stamps as the reader's, smaller (its home, then where it
-     * stands here), each copying what it prints; @N in the badges counts every other coordinate.
+     * The lifted card's head: the same stamps as the reader's, smaller (its home, where it stands
+     * here, then every other coordinate), each copying what it prints, each other place with ↗.
      */
-    function mapStamps(coords) {
+    function mapStamps(coords, shorten = (c) => c.coord) {
       const stamp = (c) => {
         const role = CONN.roleOf(c.tree);
         const el = h('span', {
@@ -3808,7 +3873,7 @@
           'aria-label': `Copy ${c.coord}${c.home ? ', home' : ''}${c.current ? ', current location' : ''}`,
           onclick: (event) => { event.stopPropagation(); copyAddress(c.coord, el).catch(fail); },
           onkeydown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); copyAddress(c.coord, el).catch(fail); } },
-        }, h('span', { class: 'addr-text', text: c.coord }), h('span', { class: 'addr-said', role: 'status' }));
+        }, h('span', { class: 'addr-text', text: shorten(c) }), h('span', { class: 'addr-said', role: 'status' }));
         return el;
       };
       const ordered = [...coords].sort((a, b) => (a.home ? 0 : 1) - (b.home ? 0 : 1));
@@ -3821,7 +3886,7 @@
       return h('span', { class: 'stamps mini' }, ...ordered.flatMap((c) => (c.current ? [stamp(c)] : [stamp(c), tab(c)])));
     }
 
-    /** @N: the Card stands in N more places; pressing it opens the Card, whose head lists them all. */
+    /** @N: N places of the Card the page could not draw on the top row; pressing it opens the Card. */
     function morePlaces(address, count, id) {
       if (!count) return null;
       const open = () => id ? openStation(id) : go(address);
@@ -5062,7 +5127,8 @@
       el.title = (node.title || address) + (node.excerpt ? '\n\n' + node.excerpt : '');
       el.replaceChildren(
         h('span', { class: 'top' },
-          h('span', { class: 'addr', text: address }),
+          // Every coordinate of the Card, as on every card: home first, then its other places.
+          placeRow(h('span', { class: 'addrs' }), address, {}, ({ list }) => placeLabels(list)),
           h('span', { class: 'badges' },
             typeStamp(node.type, null, node.facet, node.emphasis, node.level, node.form),
             node.workspace === 'agent' ? h('span', { class: 'ws-tag agent', text: 'agent' }) : null)),
@@ -7852,7 +7918,7 @@
       h('div', { class: 'pullout-card' },
         h('header', { class: 'pullout-head' },
           unitHead ? typeStamp(card.type, null, null, null, card.level, card.form) : h('span', { class: 'sd-facet' }, titleNodes(facetLabel(card.facet) || card.type)),
-          addressStamp(address),
+          placeStamps(address),
           h('button', { class: 'open-btn', type: 'button', title: 'Open this Card in the reader', text: 'Open', onclick: () => { study.close(); dropBack(); go(address); } }),
           h('button', { class: 'pullout-close', title: 'Drop it back into the box (Esc)', 'aria-label': 'Drop back', text: '×', onclick: () => dropBack() })),
         h('h3', { class: 'pullout-title' }, titleNodes(card.title || address)),
@@ -8298,7 +8364,7 @@
               head ? typeStamp(card.type, null, null, null, card.level, card.form) : h('span', { class: 'sd-facet' }, titleNodes(facetLabel(facet))),
               crux ? h('span', { class: 'sd-crux', title: 'The crux step: the idea of the proof', text: 'crux' }) : null,
               labels && !head ? h('span', { class: 'sd-uses', title: 'The labels this Card uses' }, labels.split(' ').map((label) => h('span', { class: 'lchip small', tabindex: '0', dataset: { label }, text: label }))) : null,
-              addressStamp(address),
+              placeStamps(address),
               h('button', { class: 'open-btn', type: 'button', title: 'Open this Card in the reader', text: 'Open', onclick: () => { close(); go(address); } })),
             h('h3', { class: 'sd-title' }, titleNodes(card.title || address)),
             lean && as !== 'focus' ? null : md),
