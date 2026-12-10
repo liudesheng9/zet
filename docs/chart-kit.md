@@ -40,6 +40,15 @@ Since 2026-12-09 a model figure is SVG only (owner's decision). Everything a rea
 
 The first SVG-only model is `hart1995firms/2|c` (2026-12-09), which is also the skill's worked example.
 
+The conversion to SVG only added these blocks and options, each from a piece several agents had drawn by hand:
+
+- `chain()`: boxes joined by operators or arrows (an identity G − C = F, an order of moves, numbered voters, a row of tools with some struck out).
+- `split()`: bars cut into parts of set widths on one shared scale, with under-labels on leader lines and dashed `marks` (a 50 % threshold).
+- `table()` cells `{text, tone, bold, zt, fill}` and toned head cells (a coloured matrix of outcomes, ✓ / ✗ in colour, a cell that opens its own Card).
+- `notes()`: `align: 'center'` (each plain line, or a legend as one block), `bold`, and an inset so a leading italic formula is not cut.
+- `row()`: a cell holding a plot with sliders is as wide as the plot, so the sliders wrap under it and a side column stays beside it.
+- Line breaking: closing punctuation after a formula moves to the next line with the formula.
+
 ## Graph options added during the rollout
 
 The rollout to all formal models (2026-12-08/09) met layouts that ELK alone did not draw well. The kit's `graph()` gained these options, each recorded in `KIT.md`, "Notes from the rollout":
@@ -56,3 +65,5 @@ The rollout to all formal models (2026-12-08/09) met layouts that ELK alone did 
 Every chart inside a formal model is rebuilt; charts outside formal models are left alone. The procedure is `PORT.md` in the skill folder. A porting agent prepares one job (`scripts/port-prep.mjs`), writes one module per model, and proves it with `preview.mjs` (0 faults), a dry run of `apply.mjs`, and `port-targets.mjs` (all links kept). It never writes to the box. A plotted number must be stated by the card or the book's cards; otherwise the shape is drawn as 示意. The main session then writes the modules in serial batches with `scripts/port-write.mjs`, which runs the dry run, the write, `qa-box.mjs --head` and `zt-check --model --charts` for each model and prints one line per model. The job list and its states are `rollout/jobs.json` and `rollout/jobs-status.json`.
 
 State on 2026-12-09: all 56 jobs (213 formal models) are ported. 186 models are written to the box, with 0 write errors, 0 geometry faults and 0 lint faults (the only `CHECK` lines are the math units' cards without a figure, as before the rollout). The last 27 models of the final batch (from `klette2004innovating/3|a` on) were not written when the batch process stopped; they are held to be written once, in the SVG-only form. 164 of the 214 kit modules still hold HTML blocks and must be rebuilt with the svg blocks before they are run again. Backups: `D:\zt\backups\zt-before-formal-kit-illustrate.sqlite3`, `…-formal-kit-batch4.sqlite3`, `…-svg-only-pilot.sqlite3`.
+
+SVG-only conversion, 2026-12-09: 33 agent jobs (`CONVERT.md`, `rollout/svg-jobs.json`) rebuilt the 163 modules that held HTML, 1,139 charts, each with 0 preview faults, a clean dry run and all card links kept. All 163 were written, the 16 held models among them, with 0 write errors; with the pilot and the 11 held Rudin units, 175 models were written in SVG-only form. The writes ran with `port-write.mjs --fast` (the write lints and guards itself; `zt-check --model --charts` after each; the geometry check once over the box at the end), in parallel streams. The box now holds 1,208 charts inside formal models; none of them fails `svg-only`, and the box-wide geometry check (`qa-box.mjs`, after the writes) finds no fault in any of them. Its 30 faulty charts (of 1,276) are all outside formal models: the chapter dependency maps of the Rudin and Stein units (small text) and a few charts of math units and concept models (a line through text, clipped). 40 charts outside formal models still hold HTML: 19 chapter dependency maps of the Rudin and Stein units (a `<figure>`/`<figcaption>` wrapper), 16 cards in models that are not formal (concept and empirical models), and 5 idea cards in `brandimarti2026reorganizing/5|d`. Backup before these writes: `D:\zt\backups\zt-before-svg-convert-write.sqlite3`.
