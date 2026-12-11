@@ -11,11 +11,11 @@ use std::path::Path;
 use crate::Workspace;
 
 /// The coordinate storage generation this binary installs and understands.
-pub(crate) const SCHEMA_VERSION: &str = "4";
+pub(crate) const SCHEMA_VERSION: &str = "5";
 const SCHEMA_KEY: &str = "coordinates_schema_version";
 /// The writer capability an upgraded archive requires of every writing connection. A connection
 /// of an older `zt` lacks the SQL function, so every guarded write it attempts fails.
-pub(crate) const WRITER_EPOCH: i64 = 4;
+pub(crate) const WRITER_EPOCH: i64 = 5;
 pub(crate) const DUMP_VERSION: u64 = 3;
 
 /// The longest positional gloss, placement note and connection label, in Unicode scalar values.
@@ -68,7 +68,7 @@ impl TreeRole {
 
     /// The Home role of a stored address (a Location, a Citation key or a Connection handle).
     pub(crate) fn of_address(address: &str) -> TreeRole {
-        if address.starts_with('~') {
+        if Handle::parse(address).is_some() || Coordinate::parse(address).is_some() {
             return TreeRole::Connection;
         }
         let tree = crate::tree_id(address);
@@ -93,35 +93,38 @@ fn positive(value: &str) -> Option<u64> {
     value.parse::<u64>().ok()
 }
 
-/// A parsed permanent handle: `~n` (the root of Connection tree n) or `~n#k` (native Card k).
+/// A permanent Connection handle issued by a standalone or Literature-attached tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Handle {
-    pub(crate) tree: u64,
+pub(crate) struct Handle<'a> {
+    tree_key: &'a str,
     pub(crate) local: Option<u64>,
 }
 
-impl Handle {
-    pub(crate) fn parse(text: &str) -> Option<Handle> {
-        let rest = text.strip_prefix('~')?;
-        match rest.split_once('#') {
-            Some((tree, local)) => Some(Handle {
-                tree: positive(tree)?,
-                local: Some(positive(local)?),
-            }),
-            None => Some(Handle {
-                tree: positive(rest)?,
-                local: None,
-            }),
+impl<'a> Handle<'a> {
+    pub(crate) fn parse(text: &'a str) -> Option<Self> {
+        let (tree_key, local) = match text.split_once('#') {
+            Some((tree, local)) => (tree, Some(handle_number(local)?)),
+            None => (text, None),
+        };
+        let (citation_key, number) = tree_key.split_once('~')?;
+        handle_number(number)?;
+        if !citation_key.is_empty() {
+            crate::literature::validate_citation_key(citation_key).ok()?;
         }
+        Some(Self { tree_key, local })
+    }
+
+    pub(crate) fn tree_key(self) -> &'a str {
+        self.tree_key
     }
 
     pub(crate) fn root(tree: u64) -> String {
         format!("~{tree}")
     }
+}
 
-    pub(crate) fn native(tree: u64, local: u64) -> String {
-        format!("~{tree}#{local}")
-    }
+fn handle_number(value: &str) -> Option<u64> {
+    positive(value).filter(|&number| number <= i64::MAX as u64)
 }
 
 pub(crate) fn is_handle(text: &str) -> bool {
@@ -135,23 +138,19 @@ pub(crate) fn is_card_address(text: &str) -> bool {
         || is_handle(text)
 }
 
-/// A Connection tree's navigation path.
+/// The tree key from a validated Connection navigation path.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Coordinate {
-    /// `~n/0` (the root) or `~n/<path>` with Direct and Side segments.
-    Connection { tree: u64, path: String },
+pub(crate) struct Coordinate<'a> {
+    pub(crate) tree_key: &'a str,
 }
 
-impl Coordinate {
-    pub(crate) fn parse(text: &str) -> Option<Coordinate> {
-        let (tree, path) = text.strip_prefix('~')?.split_once('/')?;
-        let tree = positive(tree)?;
-        (path == "0" || crate::is_valid_regular_location(&format!("0/{path}"))).then(|| {
-            Coordinate::Connection {
-                tree,
-                path: path.to_string(),
-            }
-        })
+impl<'a> Coordinate<'a> {
+    pub(crate) fn parse(text: &'a str) -> Option<Self> {
+        let (tree_key, path) = text.split_once('/')?;
+        if Handle::parse(tree_key)?.local.is_some() {
+            return None;
+        }
+        (path == "0" || crate::archive::is_valid_regular_path(path)).then_some(Self { tree_key })
     }
 }
 
@@ -259,7 +258,7 @@ pub(crate) fn register_writer_epoch(conn: &Connection, epoch: i64) -> Result<()>
     Ok(())
 }
 
-const TABLES_SQL: &str = "
+const TREES_SQL: &str = "
 CREATE TABLE trees (
     tree_id TEXT NOT NULL PRIMARY KEY,
     role TEXT NOT NULL CHECK(role IN ('literature', 'topic', 'connection')),
@@ -272,10 +271,23 @@ CREATE TABLE trees (
         AND instr(purpose, char(10)) = 0 AND instr(purpose, char(13)) = 0)),
     next_local_seq INTEGER NOT NULL DEFAULT 1 CHECK(next_local_seq >= 1),
     created_at TEXT NOT NULL,
+    attached_tree_id TEXT REFERENCES trees(tree_id) DEFERRABLE INITIALLY DEFERRED,
+    subtree_num INTEGER,
+    next_subtree_seq INTEGER NOT NULL DEFAULT 1
+        CHECK(typeof(next_subtree_seq) = 'integer' AND next_subtree_seq >= 1),
     UNIQUE(tree_id, workspace),
-    CHECK((role = 'literature' AND display_num IS NULL)
-       OR (role IN ('topic', 'connection') AND display_num IS NOT NULL AND display_num >= 0))
+    CHECK((role = 'literature' AND display_num IS NULL AND attached_tree_id IS NULL AND subtree_num IS NULL)
+       OR (role = 'topic' AND display_num IS NOT NULL AND display_num >= 0
+           AND attached_tree_id IS NULL AND subtree_num IS NULL AND next_subtree_seq = 1)
+       OR (role = 'connection' AND attached_tree_id IS NULL AND display_num IS NOT NULL AND display_num >= 1
+           AND subtree_num IS NULL AND next_subtree_seq = 1)
+       OR (role = 'connection' AND attached_tree_id IS NOT NULL AND display_num IS NULL
+           AND subtree_num IS NOT NULL AND typeof(subtree_num) = 'integer' AND subtree_num >= 1
+           AND next_subtree_seq = 1))
 );
+";
+
+const TABLES_SQL: &str = "
 CREATE TABLE card_identity (
     card_id TEXT NOT NULL PRIMARY KEY,
     card_row INTEGER UNIQUE REFERENCES cards(row_id),
@@ -361,6 +373,10 @@ CREATE INDEX IF NOT EXISTS card_identity_by_filing
 const POST_BACKFILL_INDEXES_SQL: &str = "
 CREATE UNIQUE INDEX IF NOT EXISTS trees_role_num
     ON trees(role, display_num) WHERE display_num IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS trees_attached_num
+    ON trees(attached_tree_id, subtree_num) WHERE attached_tree_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS trees_by_attached
+    ON trees(attached_tree_id) WHERE attached_tree_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS card_identity_live_address
     ON card_identity(last_address) WHERE status = 'live';
 CREATE UNIQUE INDEX IF NOT EXISTS coordinates_one_root
@@ -410,6 +426,33 @@ CREATE TRIGGER IF NOT EXISTS card_handles_permanent_update BEFORE UPDATE ON card
 BEGIN SELECT RAISE(ABORT, 'zt: an issued handle is permanent'); END;
 CREATE TRIGGER IF NOT EXISTS card_handles_permanent_delete BEFORE DELETE ON card_handles
 BEGIN SELECT RAISE(ABORT, 'zt: an issued handle is permanent'); END;
+";
+
+const TREE_ATTACHMENT_TRIGGERS_SQL: &str = "
+CREATE TRIGGER IF NOT EXISTS trees_attachment_insert BEFORE INSERT ON trees
+BEGIN
+    SELECT RAISE(ABORT, 'zt: an attached tree requires a Literature parent')
+    WHERE NEW.attached_tree_id IS NOT NULL AND (
+        NEW.attached_tree_id = NEW.tree_id OR NOT EXISTS (
+            SELECT 1 FROM trees WHERE tree_id = NEW.attached_tree_id AND role = 'literature'
+        )
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS trees_attachment_update BEFORE UPDATE ON trees
+BEGIN
+    SELECT RAISE(ABORT, 'zt: a tree attachment and its number are immutable')
+    WHERE NEW.attached_tree_id IS NOT OLD.attached_tree_id OR NEW.subtree_num IS NOT OLD.subtree_num;
+    SELECT RAISE(ABORT, 'zt: an attached tree requires a Literature parent')
+    WHERE (NEW.attached_tree_id IS NOT NULL AND (
+        NEW.attached_tree_id = NEW.tree_id OR NOT EXISTS (
+            SELECT 1 FROM trees WHERE tree_id = NEW.attached_tree_id AND role = 'literature'
+        )
+    )) OR (OLD.role = 'literature' AND NEW.role <> 'literature' AND EXISTS (
+        SELECT 1 FROM trees WHERE attached_tree_id = OLD.tree_id
+    ));
+    SELECT RAISE(ABORT, 'zt: a tree subtree counter must be an integer and cannot decrease')
+    WHERE NOT (typeof(NEW.next_subtree_seq) = 'integer' AND NEW.next_subtree_seq >= OLD.next_subtree_seq);
+END;
 ";
 
 const COORDINATE_TABLES: [&str; 6] = [
@@ -497,10 +540,10 @@ pub(crate) fn schema_version(conn: &Connection) -> Result<Option<String>> {
 
 pub(crate) fn check_generation(conn: &Connection) -> Result<()> {
     match schema_version(conn)?.as_deref() {
-        None | Some("2" | "3" | SCHEMA_VERSION) => Ok(()),
+        None | Some("2" | "3" | "4" | SCHEMA_VERSION) => Ok(()),
         Some(other) => {
             bail!(
-                "unsupported coordinate storage generation {other}; this binary supports generations 2, 3, and 4 only; database was not modified"
+                "unsupported coordinate storage generation {other}; this binary supports generations 2, 3, 4, and 5 only; database was not modified"
             )
         }
     }
@@ -574,6 +617,7 @@ fn immediate(conn: &Connection, work: impl FnOnce() -> Result<()>) -> Result<()>
 
 fn install_protection(conn: &Connection) -> Result<()> {
     conn.execute_batch(IDENTITY_TRIGGERS_SQL)?;
+    conn.execute_batch(TREE_ATTACHMENT_TRIGGERS_SQL)?;
     crate::coord_lock::ensure_schema(conn)?;
     conn.execute_batch(APPLIED_OPS_SQL)?;
     conn.execute_batch(&writer_fence_sql(conn)?)?;
@@ -648,57 +692,7 @@ pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
             crate::card_style::verify_tables_and_keys(conn)?;
             install_current_schema(conn)
         }),
-        Some("2") => {
-            backup_archive(conn, root, "pre-styles-v4")?;
-            immediate(conn, || {
-                conn.execute_batch(&drop_triggers_sql(conn, WRITER_TRIGGERS)?)?;
-                install_current_schema(conn)?;
-                register_writer_epoch(conn, WRITER_EPOCH)?;
-                record_generation(conn)?;
-                verify_coordinate_fks(conn, "style migration")
-            })
-        }
-        Some("3") => {
-            crate::card_style::verify_tables_exist(conn)?;
-            backup_archive(conn, root, "pre-multi-styles-v4")?;
-            immediate(conn, || {
-                conn.execute_batch(&drop_triggers_sql(conn, WRITER_TRIGGERS)?)?;
-                // This trigger belongs to card_identity and must be recreated against the new table.
-                conn.execute_batch(
-                    "DROP TRIGGER IF EXISTS card_style_retire_cleanup;
-                     CREATE TEMP TABLE _mig_card_styles AS
-                         SELECT card_id, workspace, style_id FROM card_style_assignments;
-                     DROP TABLE card_style_assignments;",
-                )?;
-                let expected: usize = conn.query_row(
-                    "SELECT COUNT(*) FROM _mig_card_styles",
-                    [],
-                    |row| row.get(0),
-                )?;
-                crate::card_style::ensure_schema(conn)?;
-                let copied = conn.execute(
-                    "INSERT INTO card_style_assignments (card_id, workspace, style_id)
-                     SELECT card_id, workspace, style_id FROM _mig_card_styles",
-                    [],
-                )?;
-                conn.execute_batch("DROP TABLE _mig_card_styles;")?;
-                let live: usize = conn.query_row(
-                    "SELECT COUNT(*) FROM card_style_assignments a
-                     JOIN card_identity i ON i.card_id = a.card_id
-                        AND i.owner_workspace = a.workspace AND i.status = 'live'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                ensure!(
-                    copied == expected && live == copied,
-                    "multi-style migration expected {expected} Card bindings, copied {copied}, and found {live} live bindings"
-                );
-                install_current_schema(conn)?;
-                register_writer_epoch(conn, WRITER_EPOCH)?;
-                record_generation(conn)?;
-                verify_coordinate_fks(conn, "multi-style migration")
-            })
-        }
+        Some(generation @ ("2" | "3" | "4")) => migrate_to_v5(conn, root, generation),
         None => {
             if installed(conn) {
                 bail!("coordinate storage is incomplete; no generation was recorded");
@@ -709,6 +703,7 @@ pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
                 backup_archive(conn, root, "pre-coordinates-v3")?;
             }
             immediate(conn, || {
+                conn.execute_batch(TREES_SQL)?;
                 conn.execute_batch(TABLES_SQL)?;
                 conn.execute_batch(INDEXES_SQL)?;
                 materialize_filing_coordinates(conn)?;
@@ -738,6 +733,116 @@ pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
         }
         Some(_) => unreachable!("coordinate generation was checked under the startup lock"),
     }
+}
+
+fn migrate_to_v5(conn: &Connection, root: &Path, generation: &str) -> Result<()> {
+    let backup_label = match generation {
+        "2" => "pre-styles-v4",
+        "3" => {
+            crate::card_style::verify_tables_exist(conn)?;
+            "pre-multi-styles-v4"
+        }
+        "4" => {
+            crate::card_style::verify_tables_and_keys(conn)?;
+            "pre-attached-subtrees-v5"
+        }
+        _ => unreachable!("the startup migration accepts generations 2 through 4"),
+    };
+    backup_archive(conn, root, backup_label)?;
+    let foreign_keys: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    // SQLite applies this setting only outside the transaction. Tree IDs and their references
+    // must survive the DROP of the old table until the replacement is populated.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let result = immediate(conn, || {
+        let lock_faults = crate::coord_lock::faults(conn)?;
+        conn.execute_batch(&drop_triggers_sql(conn, WRITER_TRIGGERS)?)?;
+        crate::coord_lock::drop_triggers(conn)?;
+        if generation == "3" {
+            migrate_card_style_bindings(conn)?;
+        } else if generation == "2" {
+            crate::card_style::ensure_schema(conn)?;
+        }
+        rebuild_trees(conn)?;
+        record_generation(conn)?;
+        install_current_schema(conn)?;
+        verify_coordinate_fks(conn, "attached subtree migration")?;
+        ensure!(
+            crate::coord_lock::faults(conn)? == lock_faults,
+            "attached subtree migration changed coordinate Lock evidence"
+        );
+        Ok(())
+    });
+    let restore = conn
+        .pragma_update(None, "foreign_keys", if foreign_keys { "ON" } else { "OFF" })
+        .context("failed to restore foreign_keys after rebuilding trees");
+    result.and(restore)?;
+    register_writer_epoch(conn, WRITER_EPOCH)
+}
+
+fn rebuild_trees(conn: &Connection) -> Result<()> {
+    let fields = if has_tree_attachment_columns(conn)? {
+        TREE_ATTACHMENT_COLUMNS
+    } else {
+        LEGACY_TREE_ATTACHMENT_COLUMNS
+    };
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE _mig_trees AS SELECT {TREE_COLUMNS}, {fields} FROM trees;
+         CREATE TEMP TABLE _mig_tree_styles AS
+             SELECT tree_id, workspace, style_id FROM tree_style_assignments;
+         DROP TABLE tree_style_assignments;
+         DROP TABLE trees;"
+    ))?;
+    conn.execute_batch(TREES_SQL)?;
+    conn.execute_batch(TREE_ATTACHMENT_TRIGGERS_SQL)?;
+    conn.execute_batch(&format!(
+        "INSERT INTO trees ({TREE_COLUMNS}, {TREE_ATTACHMENT_COLUMNS})
+         SELECT {TREE_COLUMNS}, {TREE_ATTACHMENT_COLUMNS} FROM _mig_trees
+         ORDER BY attached_tree_id IS NOT NULL;
+         DROP TABLE _mig_trees;"
+    ))?;
+    crate::card_style::ensure_schema(conn)?;
+    let expected: usize = conn.query_row("SELECT COUNT(*) FROM _mig_tree_styles", [], |r| r.get(0))?;
+    let copied = conn.execute(
+        "INSERT INTO tree_style_assignments (tree_id, workspace, style_id)
+         SELECT tree_id, workspace, style_id FROM _mig_tree_styles",
+        [],
+    )?;
+    ensure!(
+        copied == expected,
+        "tree rebuild expected {expected} Tree bindings, copied {copied}"
+    );
+    conn.execute_batch("DROP TABLE _mig_tree_styles;")?;
+    Ok(())
+}
+
+fn migrate_card_style_bindings(conn: &Connection) -> Result<()> {
+    // This trigger belongs to card_identity and must be recreated against the new table.
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS card_style_retire_cleanup;
+         CREATE TEMP TABLE _mig_card_styles AS
+             SELECT card_id, workspace, style_id FROM card_style_assignments;
+         DROP TABLE card_style_assignments;",
+    )?;
+    let expected: usize = conn.query_row("SELECT COUNT(*) FROM _mig_card_styles", [], |r| r.get(0))?;
+    crate::card_style::ensure_schema(conn)?;
+    let copied = conn.execute(
+        "INSERT INTO card_style_assignments (card_id, workspace, style_id)
+         SELECT card_id, workspace, style_id FROM _mig_card_styles",
+        [],
+    )?;
+    conn.execute_batch("DROP TABLE _mig_card_styles;")?;
+    let live: usize = conn.query_row(
+        "SELECT COUNT(*) FROM card_style_assignments a
+         JOIN card_identity i ON i.card_id = a.card_id
+            AND i.owner_workspace = a.workspace AND i.status = 'live'",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        copied == expected && live == copied,
+        "multi-style migration expected {expected} Card bindings, copied {copied}, and found {live} live bindings"
+    );
+    Ok(())
 }
 
 fn install_current_schema(conn: &Connection) -> Result<()> {
@@ -818,7 +923,9 @@ fn insert_filing_cards(
                 public_key,
                 display_num,
                 card.card_id,
-                Option::<&str>::None
+                Option::<&str>::None,
+                Option::<&str>::None,
+                Option::<i64>::None,
             ])?;
             tree_ids.insert(public_key.to_string(), tree_id.clone());
             (tree_id, None, EdgeKind::Root, None)
@@ -930,6 +1037,31 @@ pub(crate) fn check(conn: &Connection) -> Result<Value> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for tree in all_trees(conn)? {
+        if let Some(parent_id) = &tree.attached_tree_id {
+            let parent = tree_by_id(conn, parent_id)?;
+            if tree.role != TreeRole::Connection || tree.display_num.is_some() {
+                faults.push(json!({"kind": "attachment_tree_kind", "tree": tree.public_key}));
+            }
+            if !parent.as_ref().is_some_and(|parent| parent.role == TreeRole::Literature) {
+                faults.push(json!({"kind": "attachment_parent", "tree": tree.public_key, "attached_tree_id": parent_id}));
+            }
+            if let Some(number) = tree.subtree_num.filter(|&number| number >= 1) {
+                if parent.is_some_and(|parent| parent.next_subtree_seq <= number) {
+                    faults.push(json!({"kind": "attachment_counter", "tree": tree.public_key, "attached_tree_id": parent_id}));
+                }
+            } else {
+                faults.push(json!({"kind": "attachment_number", "tree": tree.public_key}));
+            }
+            let root_handle: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM card_handles WHERE handle = ?1 AND card_id = ?2
+                    AND origin_tree_id = ?3 AND local_seq = 0)",
+                params![tree.public_key, tree.root_card_id, tree.tree_id],
+                |r| r.get(0),
+            )?;
+            if !root_handle {
+                faults.push(json!({"kind": "attachment_root_handle", "tree": tree.public_key}));
+            }
+        }
         let shape = match load_tree_shape(conn, &tree) {
             Ok(shape) => shape,
             Err(error) => {
@@ -1155,6 +1287,9 @@ pub(crate) struct TreeRecord {
     pub(crate) purpose: Option<String>,
     pub(crate) next_local_seq: u64,
     pub(crate) created_at: String,
+    pub(crate) attached_tree_id: Option<String>,
+    pub(crate) subtree_num: Option<i64>,
+    pub(crate) next_subtree_seq: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -1218,30 +1353,76 @@ fn tree_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TreeRecord> {
         purpose: r.get(6)?,
         next_local_seq: r.get(7)?,
         created_at: r.get(8)?,
+        attached_tree_id: r.get(9)?,
+        subtree_num: r.get(10)?,
+        next_subtree_seq: r.get(11)?,
     })
 }
 
 const TREE_COLUMNS: &str = "tree_id, role, workspace, public_key, display_num, root_card_id, purpose, next_local_seq, created_at";
+const TREE_ATTACHMENT_COLUMNS: &str = "attached_tree_id, subtree_num, next_subtree_seq";
+const LEGACY_TREE_ATTACHMENT_COLUMNS: &str =
+    "NULL AS attached_tree_id, NULL AS subtree_num, 1 AS next_subtree_seq";
+
+fn has_tree_attachment_columns(conn: &Connection) -> Result<bool> {
+    let count: usize = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('trees')
+         WHERE name IN ('attached_tree_id', 'subtree_num', 'next_subtree_seq')",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        count == 0 || count == 3,
+        "coordinate storage integrity error: incomplete tree attachment columns"
+    );
+    Ok(count == 3)
+}
+
+fn tree_select<'a>(conn: &'a Connection, tail: &str) -> Result<rusqlite::CachedStatement<'a>> {
+    let select = |fields| format!("SELECT {TREE_COLUMNS}, {fields} FROM trees {tail}");
+    match conn.prepare_cached(&select(TREE_ATTACHMENT_COLUMNS)) {
+        Ok(stmt) => Ok(stmt),
+        // The Lock startup guard and read-only status also read un-migrated trees.
+        Err(_) if !has_tree_attachment_columns(conn)? => {
+            Ok(conn.prepare_cached(&select(LEGACY_TREE_ATTACHMENT_COLUMNS))?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 pub(crate) fn all_trees(conn: &Connection) -> Result<Vec<TreeRecord>> {
     if !table_exists(conn, "trees")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {TREE_COLUMNS} FROM trees ORDER BY role, display_num, public_key"
-    ))?;
+    let mut stmt = tree_select(conn, "ORDER BY role, display_num, public_key")?;
     Ok(stmt
         .query_map([], tree_from_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn trees(conn: &Connection) -> Result<Vec<TreeRecord>> {
+pub(crate) fn trees(
+    conn: &Connection,
+    attached_to: Option<&str>,
+    recent: bool,
+) -> Result<Vec<TreeRecord>> {
     if !table_exists(conn, "trees")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {TREE_COLUMNS} FROM trees WHERE role = 'connection' ORDER BY display_num"
-    ))?;
+    if let Some(parent_id) = attached_to {
+        let mut stmt = tree_select(
+            conn,
+            "WHERE role = 'connection' AND attached_tree_id = ?1 ORDER BY subtree_num ASC",
+        )?;
+        return Ok(stmt
+            .query_map([parent_id], tree_from_row)?
+            .collect::<rusqlite::Result<_>>()?);
+    }
+    let order = if recent {
+        "ORDER BY created_at DESC, tree_id DESC"
+    } else {
+        "ORDER BY display_num IS NULL, display_num, public_key"
+    };
+    let mut stmt = tree_select(conn, &format!("WHERE role = 'connection' {order}"))?;
     Ok(stmt
         .query_map([], tree_from_row)?
         .collect::<rusqlite::Result<_>>()?)
@@ -1251,10 +1432,7 @@ pub(crate) fn tree_by_num(conn: &Connection, num: u64) -> Result<Option<TreeReco
     if !table_exists(conn, "trees")? {
         return Ok(None);
     }
-    Ok(conn
-        .prepare_cached(&format!(
-            "SELECT {TREE_COLUMNS} FROM trees WHERE role = 'connection' AND display_num = ?1"
-        ))?
+    Ok(tree_select(conn, "WHERE role = 'connection' AND display_num = ?1")?
         .query_row([num], tree_from_row)
         .optional()?)
 }
@@ -1263,33 +1441,61 @@ pub(crate) fn tree_by_id(conn: &Connection, tree_id: &str) -> Result<Option<Tree
     if !table_exists(conn, "trees")? {
         return Ok(None);
     }
-    Ok(conn
-        .prepare_cached(&format!(
-            "SELECT {TREE_COLUMNS} FROM trees WHERE tree_id = ?1"
-        ))?
+    Ok(tree_select(conn, "WHERE tree_id = ?1")?
         .query_row([tree_id], tree_from_row)
         .optional()?)
+}
+
+pub(crate) fn attached_subtrees(conn: &Connection, parent_tree_id: &str) -> Result<Vec<TreeRecord>> {
+    if !table_exists(conn, "trees")? || !has_tree_attachment_columns(conn)? {
+        return Ok(Vec::new());
+    }
+    trees(conn, Some(parent_tree_id), false)
 }
 
 pub(crate) fn tree_by_public_key(conn: &Connection, key: &str) -> Result<Option<TreeRecord>> {
     if !table_exists(conn, "trees")? {
         return Ok(None);
     }
-    Ok(conn
-        .prepare_cached(&format!(
-            "SELECT {TREE_COLUMNS} FROM trees WHERE public_key = ?1"
-        ))?
+    Ok(tree_select(conn, "WHERE public_key = ?1")?
         .query_row([key], tree_from_row)
         .optional()?)
 }
 
+pub(crate) fn ensure_no_attached_subtrees(conn: &Connection, tree_public_key: &str) -> Result<()> {
+    let Some(tree) = tree_by_public_key(conn, tree_public_key)?
+        .filter(|tree| tree.role == TreeRole::Literature)
+    else {
+        return Ok(());
+    };
+    let children = attached_subtrees(conn, &tree.tree_id)?;
+    if children.is_empty() {
+        return Ok(());
+    }
+
+    let mut blockers = Vec::with_capacity(children.len());
+    for child in children {
+        let lock_state = if crate::coord_lock::host_locked(conn, &child.tree_id)? {
+            "locked"
+        } else {
+            "unlocked"
+        };
+        blockers.push(format!("  `{}` ({}, {lock_state})", child.public_key, child.workspace));
+    }
+    bail!(
+        "cannot delete Literature book `{tree_public_key}` while attached subtrees exist\n{}",
+        blockers.join("\n")
+    );
+}
+
 pub(crate) fn resolve_tree(conn: &Connection, name: &str) -> Result<TreeRecord> {
+    let key = crate::tree_id(name);
     let tree = if is_uuid(name) {
         tree_by_id(conn, name)?
-    } else if let Some(num) = positive(crate::tree_id(name).trim_start_matches('~')) {
+    } else if let Some(num) = handle_number(key.strip_prefix('~').unwrap_or(key)) {
         tree_by_num(conn, num)?
     } else {
-        None
+        tree_by_public_key(conn, key)?
     };
     tree.filter(|tree| tree.role == TreeRole::Connection)
         .with_context(|| format!("Connection tree {name} does not exist"))
@@ -1698,8 +1904,8 @@ const INSERT_IDENTITY_SQL: &str =
     "INSERT INTO card_identity(card_id, card_row, owner_workspace, status, filing_coord_id,
                                last_address, last_title) VALUES(?1, ?2, ?3, 'live', ?4, ?5, ?6)";
 const INSERT_TREE_SQL: &str =
-    "INSERT INTO trees(tree_id, role, workspace, public_key, display_num, root_card_id, purpose, created_at)
-     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))";
+    "INSERT INTO trees(tree_id, role, workspace, public_key, display_num, root_card_id, purpose, created_at, attached_tree_id, subtree_num)
+     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?8, ?9)";
 const INSERT_COORDINATE_SQL: &str =
     "INSERT INTO coordinates(coord_id, tree_id, host_workspace, card_id, parent_coord_id, edge, slot, gloss)
      VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
@@ -1729,6 +1935,8 @@ pub(crate) fn register_root_card_tx(
     workspace: Workspace,
     title: &str,
     purpose: Option<&str>,
+    attached_tree_id: Option<&str>,
+    subtree_num: Option<i64>,
 ) -> Result<(String, String, String)> {
     registration(conn, || {
         let card_id = new_uuid()?;
@@ -1759,7 +1967,9 @@ pub(crate) fn register_root_card_tx(
                 public_key,
                 display_num,
                 card_id,
-                purpose
+                purpose,
+                attached_tree_id,
+                subtree_num,
             ],
         )?;
         conn.execute(
@@ -2828,8 +3038,8 @@ fn delete_impact_lines_in(
         let Some(handle) = Handle::parse(address).filter(|handle| handle.local.is_some()) else {
             continue;
         };
-        let root = Handle::root(handle.tree);
-        if delete_set.contains(&root) || keep_root == Some(root.as_str()) {
+        let root = handle.tree_key();
+        if delete_set.contains(root) || keep_root == Some(root) {
             continue;
         }
         let id: Option<String> = home_station
@@ -2837,8 +3047,7 @@ fn delete_impact_lines_in(
             .optional()?;
         if id.is_some_and(|id| missing.remove(&id)) {
             lines.push(format!(
-                "{address} leaves its home station in ~{} as a Missing mount (unplace or rebind it there)",
-                handle.tree,
+                "{address} leaves its home station in {root} as a Missing mount (unplace or rebind it there)",
             ));
         }
     }
@@ -2965,7 +3174,7 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
         "next_topic_id": metadata("next_topic_id")?,
         "card_identity": table_rows(conn, "SELECT * FROM card_identity ORDER BY card_id")?,
         "card_handles": table_rows(conn, "SELECT * FROM card_handles ORDER BY handle")?,
-        "trees": table_rows(conn, "SELECT * FROM trees ORDER BY role, public_key")?,
+        "trees": table_rows(conn, "SELECT * FROM trees ORDER BY role <> 'literature', role, public_key")?,
         "coordinates": table_rows(conn, "SELECT * FROM coordinates ORDER BY tree_id, coord_id")?,
         "coordinate_edges": table_rows(conn, "SELECT * FROM coordinate_edges ORDER BY tree_id, connection_id")?,
         "retired_coordinates": table_rows(conn, "SELECT * FROM retired_coordinates ORDER BY coord_id")?,
@@ -2977,11 +3186,104 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_host_delete, classify_delete, identity, resolve_coord, verify_deferred_fks_in_preview,
+        Coordinate, Handle, SCHEMA_VERSION, TREE_COLUMNS, TreeRole, apply_host_delete,
+        classify_delete, identity, is_card_address, resolve_coord, schema_version,
+        tree_by_public_key, verify_deferred_fks_in_preview, writer_fence_sql,
     };
     use crate::{Access, Workspace, connection, tree_lock};
     use rusqlite::params;
     use serde_json::json;
+
+    #[test]
+    fn attached_connection_addresses_keep_navigation_out_of_citations() {
+        for at in ["~7", "~7#4", "Hart1995~1", "Hart1995~1#4"] {
+            assert!(is_card_address(at), "{at}");
+            assert_eq!(TreeRole::of_address(at), TreeRole::Connection);
+        }
+        for at in ["~7/0", "Hart1995~1/0", "Hart1995~1/2|a"] {
+            assert!(Coordinate::parse(at).is_some(), "{at}");
+            assert_eq!(TreeRole::of_address(at), TreeRole::Connection);
+            assert!(!is_card_address(at), "{at}");
+        }
+        for at in [
+            "~0",
+            "~01",
+            "Hart1995~1~2",
+            "Hart1995~1#4#5",
+            "Hart1995~1#4/1",
+            "CON~1",
+            "Hart1995~9223372036854775808",
+            "Hart1995~1#9223372036854775808",
+        ] {
+            assert!(Handle::parse(at).is_none(), "{at}");
+            assert!(Coordinate::parse(at).is_none(), "{at}");
+        }
+    }
+
+    #[test]
+    fn locked_v4_literature_tree_survives_startup_and_can_issue_subtrees() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        crate::initialize_database(root)?;
+        let (book, _) = crate::ops::create_literature(
+            root,
+            Access::Owner,
+            Workspace::Human,
+            "@book{A999, title={A book}, author={Author}, year={1999}}",
+            "",
+        )?;
+        let mut conn = crate::open_db(root)?;
+        let tx = conn.transaction()?;
+        let plan = tree_lock::plan(&tx, &book, None)?;
+        tree_lock::lock_tx(&tx, &plan)?;
+        let before = tree_by_public_key(&tx, &book)?.expect("Literature tree");
+        tx.commit()?;
+
+        // Use a trees table with the actual v4 column set and writer fence. The Lock and its
+        // coordinate evidence still refer to the same tree, which the startup guard must read.
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        crate::coord_lock::drop_triggers(&conn)?;
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE saved_trees AS SELECT {TREE_COLUMNS} FROM trees;
+             DROP TABLE trees;
+             CREATE TABLE trees (
+                 tree_id TEXT NOT NULL PRIMARY KEY, role TEXT NOT NULL, workspace TEXT NOT NULL,
+                 public_key TEXT NOT NULL UNIQUE, display_num INTEGER,
+                 root_card_id TEXT NOT NULL UNIQUE REFERENCES card_identity(card_id)
+                     DEFERRABLE INITIALLY DEFERRED,
+                 purpose TEXT, next_local_seq INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL,
+                 UNIQUE(tree_id, workspace)
+             );
+             INSERT INTO trees ({TREE_COLUMNS}) SELECT {TREE_COLUMNS} FROM saved_trees;
+             DROP TABLE saved_trees;
+             UPDATE metadata SET value = '4' WHERE key = 'coordinates_schema_version';"
+        ))?;
+        let legacy_fences = writer_fence_sql(&conn)?
+            .replace("zt_writer_epoch() IS NOT 5", "zt_writer_epoch() IS NOT 4");
+        conn.execute_batch(&legacy_fences)?;
+        drop(conn);
+
+        crate::initialize_database(root)?;
+        let attached = connection::run(
+            root,
+            Access::Owner,
+            "create_connection_tree",
+            &json!({"attached_to": before.tree_id, "workspace": "agent"}),
+        )?;
+        assert_eq!(attached["tree"], "A999~1");
+        assert_eq!(attached["attached_tree_id"], before.tree_id);
+        let standalone = connection::run(root, Access::Owner, "create_connection_tree", &json!({}))?;
+        assert_eq!(standalone["tree"], "~1");
+        let conn = crate::open_db(root)?;
+        assert_eq!(schema_version(&conn)?.as_deref(), Some(SCHEMA_VERSION));
+        assert!(tree_lock::check(&conn)?.ok());
+        let sealed_update = conn.execute(
+            "UPDATE trees SET created_at = created_at WHERE public_key = ?1",
+            [&book],
+        );
+        assert!(sealed_update.unwrap_err().to_string().contains("locked tree"));
+        Ok(())
+    }
 
     #[test]
     fn preview_rejects_a_coordinate_edge_to_another_tree() {

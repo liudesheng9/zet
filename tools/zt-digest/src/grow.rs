@@ -112,9 +112,17 @@ fn cut(text: &str, chars: usize) -> String {
     format!("{}……", t.chars().take(chars).collect::<String>())
 }
 
-/// The tree part of an address: `12` of `12/3|a`, `Key` of `Key/3`, `Key` of `Key`.
+/// The tree part of a Location, Citation key, or Connection Handle.
 fn tree_of(address: &str) -> &str {
-    address.split('/').next().unwrap_or(address)
+    if address.contains('~') {
+        address.split(['/', '#']).next().unwrap_or(address)
+    } else {
+        address.split('/').next().unwrap_or(address)
+    }
+}
+
+fn is_literature_tree(tree: &str) -> bool {
+    !tree.chars().all(|ch| ch.is_ascii_digit()) && !tree.contains('~')
 }
 
 /// A Topic tree's id: a number.
@@ -447,7 +455,7 @@ fn plan(a: &Args) -> Result<()> {
                 ""
             };
             topics_md.push_str(&format!("- [[{}]] {}（{side}，{} 张{locked}）：{}\n", s(&t["root"]), s(&t["title"]), s(&t["count"]), cut(&s(&t["excerpt"]), 80)));
-        } else {
+        } else if s(&t["kind"]) == "literature" {
             literature_md.push_str(&format!("- [[{}]] 《{}》（{side}，{} 张）\n", s(&t["root"]), s(&t["title"]), s(&t["count"])));
         }
     }
@@ -455,7 +463,13 @@ fn plan(a: &Args) -> Result<()> {
     util::write_text(work.path("topics.md"), &topics_md)?;
 
     let topic_cards: Vec<&Value> = titles.iter().filter(|t| in_topic_tree(&s(&t["address"])) && !is_root(&s(&t["address"]))).collect();
-    let literature_cards: Vec<&Value> = titles.iter().filter(|t| !in_topic_tree(&s(&t["address"])) && s(&t["address"]).contains('/')).collect();
+    let literature_cards: Vec<&Value> = titles
+        .iter()
+        .filter(|t| {
+            let address = s(&t["address"]);
+            address.contains('/') && is_literature_tree(tree_of(&address))
+        })
+        .collect();
     let state = work.state()?;
     let mut sections = Vec::new();
     let mut jobs = Vec::new();
@@ -1329,7 +1343,7 @@ fn term_tables(titles: &Value) -> BTreeMap<String, (String, String)> {
     let mut names: HashMap<String, String> = HashMap::new();
     for row in titles["titles"].as_array().into_iter().flatten() {
         let tree = s(&row["tree"]);
-        if s(&row["workspace"]) != "agent" || tree.is_empty() || topic_number(&tree) {
+        if s(&row["workspace"]) != "agent" || !is_literature_tree(&tree) {
             continue;
         }
         let at = s(&row["address"]);
@@ -2538,6 +2552,22 @@ fn check(a: &Args) -> Result<()> {
 
 // --- report -------------------------------------------------------------------------------------
 
+/// Cards that cite two or more distinct Literature trees.
+fn bridge_addresses(cards: &[Value]) -> Vec<String> {
+    cards.iter()
+        .filter(|card| {
+            let body = s(&card["body"]);
+            let trees: HashSet<String> = LINK.captures_iter(&body)
+                .map(|link| tree_of(link.get(1).unwrap().as_str().trim()))
+                .filter(|tree| is_literature_tree(tree))
+                .map(str::to_lowercase)
+                .collect();
+            trees.len() >= 2
+        })
+        .map(|card| s(&card["address"]))
+        .collect()
+}
+
 fn report(a: &Args) -> Result<()> {
     let work = Work::open(&a.required("Work")?)?;
     let plan = work.read("plan.json")?;
@@ -2555,16 +2585,8 @@ fn report(a: &Args) -> Result<()> {
     let run_cards: Vec<String> = state["cards"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     let ctx = Ctx::load(&work)?;
     let left = faults_by_book(&work, &mut zt, &ctx, &run_cards)?;
-    // Bridges: the run's Cards that cite two or more Literature trees (an idea read across sources).
     let read = if run_cards.is_empty() { Vec::new() } else { zt.cards(&run_cards, "text")?.cards };
-    let bridges: Vec<String> = read
-        .iter()
-        .filter(|c| {
-            let trees: HashSet<String> = LINK.captures_iter(&s(&c["body"])).map(|m| tree_of(m[1].trim()).to_lowercase()).filter(|t| !t.chars().all(|ch| ch.is_ascii_digit())).collect();
-            trees.len() >= 2
-        })
-        .map(|c| s(&c["address"]))
-        .collect();
+    let bridges = bridge_addresses(&read);
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut totals: Map<String, Value> = Map::new();
@@ -2780,6 +2802,19 @@ mod tests {
     }
 
     #[test]
+    fn the_report_counts_bridges_only_between_literature_trees() {
+        for address in ["Hart1995~1", "Hart1995~1#4", "Hart1995~1/2"] {
+            assert_eq!(tree_of(address), "Hart1995~1");
+        }
+        let cards = [
+            json!({"address": "12/1", "body": "[[Hart1995~1]] [[Hart1995~1#4]]"}),
+            json!({"address": "12/2", "body": "[[Hart1995/1]] [[hart1995/2]] [[Hart1995~1#4]] [[~1#4]] [[13/1]]"}),
+            json!({"address": "12/3", "body": "[[Hart1995/1]] [[Other2020/2]] [[Hart1995~1#4]]"}),
+        ];
+        assert_eq!(bridge_addresses(&cards), vec!["12/3".to_string()]);
+    }
+
+    #[test]
     fn a_source_is_cited_with_a_real_relation() {
         let src = vec!["K/3|a".to_string()];
         assert!(cites_with_kind("一般地说，事后议价压低投资。例示 [[K/3|a]]：本书……", &src, &CITE_KINDS));
@@ -2905,7 +2940,8 @@ mod tests {
             { "address": "Key/1|a", "tree": "Key", "workspace": "agent", "title": " 术语表：《书名》的 3 个术语" },
             { "address": "Other", "tree": "Other", "workspace": "agent", "title": "无术语表" },
             { "address": "Human/1|a", "tree": "Human", "workspace": "human", "title": "术语表：人写的" },
-            { "address": "5/1", "tree": "5", "workspace": "agent", "title": "术语表：主题里的卡" }
+            { "address": "5/1", "tree": "5", "workspace": "agent", "title": "术语表：主题里的卡" },
+            { "address": "Key~1#4", "tree": "Key~1", "workspace": "agent", "title": "术语表：连接树里的卡" }
         ] });
         let tables = term_tables(&titles);
         assert_eq!(tables.len(), 1);

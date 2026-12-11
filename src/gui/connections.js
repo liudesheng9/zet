@@ -222,17 +222,28 @@
   // drawer: each home tree has a stable hue, from a palette that leaves out the pointer's gold
   // and the Link's blue. Connection trees use the Literature colour by default.
 
-  /** The tree a Card lives in: `~7` for `~7` and `~7#4`, else the part before the first `/`. */
+  const CONNECTION_ADDRESS = /^(?<handle>(?<key>[A-Za-z][A-Za-z0-9_-]{0,127})?~(?<tree>[1-9]\d*))(?:#(?<card>[1-9]\d*)|\/(?:0|[1-9]\d*(?:\|[a-z]+)*))?$/;
+  const RESERVED_KEY = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+  const MAX_I64 = 9223372036854775807n;
+
+  function connectionAddress(address) {
+    const parts = CONNECTION_ADDRESS.exec(address)?.groups;
+    if (!parts || RESERVED_KEY.test(parts.key ?? '')) return null;
+    if (BigInt(parts.tree) > MAX_I64 || (parts.card && BigInt(parts.card) > MAX_I64)) return null;
+    return parts;
+  }
+
+  /** The tree of a Card or station, including an attached handle such as `Hart1995~1#4`. */
   function treeOf(address) {
     const text = String(address || '');
-    const handle = text.match(/^~\d+/);
-    return handle ? handle[0] : text.split('/')[0];
+    const key = text.split('/', 1)[0];
+    return connectionAddress(text)?.handle ?? (key.includes('~') ? text : key.split('|', 1)[0]);
   }
 
   /** A tree's role from its id: a handle, a Topic number, or a Citation key. */
   function roleOf(tree) {
     const text = String(tree || '');
-    return text.startsWith('~') ? 'connection' : /^\d/.test(text) ? 'topic' : 'literature';
+    return connectionAddress(text) ? 'connection' : /^\d/.test(text) ? 'topic' : 'literature';
   }
 
   // OKLCH hues: lime, green, teal, cyan, sky, indigo, violet, plum, rose. Gold (the pointer, ~85)
@@ -362,7 +373,7 @@
         const occurrence = used.get(key) || 0;
         used.set(key, occurrence + 1);
         out.push({
-          ...line, tree, title: cross.title || '', key: `x${key}|${occurrence}`, fromId, toId,
+          ...line, tree, treeId: cross.tree_id, title: cross.title || '', key: `x${key}|${occurrence}`, fromId, toId,
           fromTargets: targets.get(fromId) || [], toTargets: targets.get(toId) || [],
         });
       }
@@ -396,13 +407,17 @@
 
   /**
    * The projection lines the Map draws now: with `all` every line; otherwise those that touch the
-   * focused or the hovered address or Coordinate ID, each once. Takes the `crossings` field or its index.
+   * focused or the hovered address or Coordinate ID, each once. An optional source Tree ID
+   * filters the visible lines after their lanes have been assigned in the full index.
    */
-  function visibleCrossings(crossings, focus, hovered, all) {
+  function visibleCrossings(crossings, focus, hovered, all, sourceTreeId) {
     const index = crossings && crossings.byEnd ? crossings : crossingIndex(crossings);
-    if (all) return index.all;
-    const out = new Set([...(index.byEnd.get(focus) || []), ...(hovered ? index.byEnd.get(hovered) || [] : [])]);
-    return index.all.filter((line) => out.has(line));
+    let visible = index.all;
+    if (!all) {
+      const touching = new Set([...(index.byEnd.get(focus) || []), ...(hovered ? index.byEnd.get(hovered) || [] : [])]);
+      visible = visible.filter((line) => touching.has(line));
+    }
+    return sourceTreeId ? visible.filter((line) => line.treeId === sourceTreeId) : visible;
   }
 
   /** How a projection line reads in its tooltip: its tree, what it is, and its hops outside. */
@@ -417,11 +432,20 @@
     return `In ${tree}: ${line.to_coord} stands ${how} ${line.from_coord}${through}`;
   }
 
-  /** The crossing trees that leave the plane at one address: [{ tree, n }] by tree. */
-  function exitsAt(crossings, address) {
+  /** Exits at a plane occurrence, with the crossing station IDs that project onto it. */
+  function exitsAt(crossings, addressOrCoordId) {
     const out = [];
     for (const [tree, cross] of Object.entries(crossings || {})) {
-      const n = cross?.exits_by_coord?.[address] ?? cross?.exits?.[address];
+      const projected = (cross?.stations || []).filter((s) => Array.isArray(s.target_coord_ids));
+      if (projected.length) {
+        const stations = projected.filter((s) => s.target_coord_ids.includes(addressOrCoordId))
+          .map((s) => s.placement_id ?? s.coord_id)
+          .filter((id) => (cross.exits_by_coord?.[id] ?? 0) > 0);
+        const n = stations.reduce((total, id) => total + (cross.exits_by_coord?.[id] ?? 0), 0);
+        if (n > 0) out.push({ tree, n, stations });
+        continue;
+      }
+      const n = cross?.exits_by_coord?.[addressOrCoordId] ?? cross?.exits?.[addressOrCoordId];
       if (n) out.push({ tree, n });
     }
     return out.sort((a, b) => a.tree.localeCompare(b.tree, undefined, { numeric: true }));

@@ -281,12 +281,10 @@ impl Vocabulary {
 }
 
 /// The Literature tree a Term-link target names: the Citation key before the first `/` (or the
-/// whole target), and `None` for a numbered Topic address. This is the same tree test the digest's
-/// Literature scope uses, so a Term head at `key/1|b|a` belongs to the book `key`, while `12/3` is
-/// no book at all.
+/// whole target). Numbered Topics and Connection trees have no Literature owner.
 pub(crate) fn literature_owner(target: &str) -> Option<&str> {
     let tree = target.split_once('/').map_or(target, |(tree, _)| tree);
-    (!tree.is_empty() && !tree.bytes().all(|byte| byte.is_ascii_digit())).then_some(tree)
+    (!tree.bytes().all(|byte| byte.is_ascii_digit()) && !tree.contains('~')).then_some(tree)
 }
 
 /// The exact link word for one spelling, when it has one valid head and automatic linking on.
@@ -336,6 +334,14 @@ fn char_len(body: &str, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_targets_have_no_literature_owner() {
+        for target in ["12/3", "~1", "~1#4", "Hart1995~1", "Hart1995~1#4", "Hart1995~1/2"] {
+            assert_eq!(literature_owner(target), None, "{target}");
+        }
+        assert_eq!(literature_owner("Hart1995/2|a"), Some("Hart1995"));
+    }
 
     fn term(row: usize, name: &str, avoid: &[&str], heads: &[&str], auto_link: bool) -> Term {
         Term {

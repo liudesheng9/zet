@@ -20,8 +20,8 @@ use std::fs;
 use std::io::Read;
 
 const COORDINATE_DUMP_VERSION: u64 = 3;
-const COORDINATE_SCHEMA_VERSION: &str = "4";
-const WRITER_EPOCH: i64 = 4;
+const COORDINATE_SCHEMA_VERSION: &str = "5";
+const WRITER_EPOCH: i64 = 5;
 
 struct Dump {
     mapping: BTreeMap<String, String>,

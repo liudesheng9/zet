@@ -353,7 +353,7 @@ pub(crate) fn final_tree_root(address: &str) -> Option<String> {
     }
     // A Connection-tree root `~7` and its native Cards `~7#k` belong to the tree of `~7`.
     if let Some(handle) = crate::coord::Handle::parse(address) {
-        return Some(crate::coord::Handle::root(handle.tree));
+        return Some(handle.tree_key().to_string());
     }
     let tree = crate::tree_id(address);
     let is_literal_address =
@@ -1695,7 +1695,7 @@ fn hash_json(value: &Value) -> String {
 
 /// Connection handles can retain the number of their original tree after a refile.
 fn filing_member_rows(conn: &Connection, tree: &str) -> Result<Option<BTreeSet<i64>>> {
-    if !tree.starts_with('~') || !crate::coord::installed(conn) {
+    if !crate::coord::is_handle(tree) || !crate::coord::installed(conn) {
         return Ok(None);
     }
     let Some(tree) = crate::coord::tree_by_public_key(conn, tree)? else {
@@ -1738,7 +1738,7 @@ pub(crate) fn plan(
     let aliases = crate::coord::aliases(conn)?;
     let zone = if target.is_lit {
         "literature"
-    } else if target.address.starts_with('~') {
+    } else if crate::coord::is_handle(&target.address) {
         "connection"
     } else {
         "topic"
@@ -3076,7 +3076,7 @@ fn latched_faults(conn: &Connection) -> Result<Vec<Latched>> {
 /// every other member is a Regular Card. Regular Cards carry neither flag in either tree kind:
 /// `is_lit` marks only the Literature root (the Citation-key row), as the cards table requires.
 fn member_kind_ok(lock: &StoredLock, card: &StoredCard) -> bool {
-    if lock.tree.starts_with('~') {
+    if crate::coord::is_handle(&lock.tree) {
         // A Connection tree: its root `~7` and native Cards `~7#k` carry neither flag.
         return card.is_topic == 0 && card.is_lit == 0;
     }
@@ -3086,7 +3086,7 @@ fn member_kind_ok(lock: &StoredLock, card: &StoredCard) -> bool {
 }
 
 fn member_kind_expected(lock: &StoredLock, address: &str) -> &'static str {
-    if lock.tree.starts_with('~') {
+    if crate::coord::is_handle(&lock.tree) {
         return if address == lock.root {
             "the Connection root"
         } else {

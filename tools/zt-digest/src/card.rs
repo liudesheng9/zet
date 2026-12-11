@@ -493,8 +493,8 @@ fn unique_temp(prefix: &str) -> String {
 }
 
 /// Attach each catalogue Card's outgoing Links (and their kinds) from the scoped Link list. The
-/// catalogue holds the Literature trees only (docs/literature-only-digest-design.md), so a Link
-/// from or to a Topic-tree Card is skipped; any other Card missing from it is an incomplete read.
+/// catalogue holds the Literature trees only (docs/literature-only-digest-design.md). Skip Topic
+/// Cards and Connection Cards outside the catalogue. A missing Literature endpoint is incomplete.
 fn attach_book_links(
     metadata: &mut [Value],
     positions: &BTreeMap<String, usize>,
@@ -505,7 +505,10 @@ fn attach_book_links(
         card["kinds"] = json!({});
     }
     let mut aliases = HashMap::new();
-    let topic = zt_check::mcp::scope::is_topic_address;
+    let outside_catalogue = |address: &str| {
+        zt_check::mcp::scope::is_topic_address(address)
+            || (address.contains('~') && !positions.contains_key(address))
+    };
     for link in graph["links"].as_array().context("incomplete book relationship list")? {
         let source = link["source_address"]
             .as_str()
@@ -517,7 +520,7 @@ fn attach_book_links(
             .filter(|s| !s.is_empty())
             .or_else(|| link["target"].as_str())
             .context("incomplete book Link target")?;
-        if topic(source) || topic(target) {
+        if outside_catalogue(source) || outside_catalogue(target) {
             continue;
         }
         let source_index = *positions.get(source).context("incomplete book relationship source catalogue")?;
@@ -3390,15 +3393,18 @@ mod tests {
     }
 
     #[test]
-    fn book_links_skip_topic_trees_outside_the_literature_catalogue() {
-        // docs/literature-only-digest-design.md: the card cycle reads only Literature trees, so a
-        // Link from or to a Topic-tree Card is outside its catalogue, not an incomplete read.
+    fn book_links_skip_topic_and_connection_trees_outside_the_literature_catalogue() {
         let mut metadata = vec![json!({"address": "Book2020/1"}), json!({"address": "Book2020/1|a"})];
         let positions: BTreeMap<String, usize> =
             [("Book2020/1".to_string(), 0), ("Book2020/1|a".to_string(), 1)].into_iter().collect();
         let graph = json!({"links": [
             {"source": "3/1", "target": "Book2020/1", "broken": false},
             {"source": "Book2020/1|a", "target": "3/1", "broken": false, "kind": "rests-on"},
+            {"source": "Book2020/1", "target": "~1", "broken": false},
+            {"source": "Book2020/1", "target": "~1#4", "broken": false},
+            {"source": "Book2020/1", "target": "Hart1995~1", "broken": false},
+            {"source": "Book2020/1", "target": "Hart1995~1#4", "broken": false},
+            {"source": "Hart1995~1#4", "target": "Book2020/1", "broken": false},
             {"source": "source-handle", "source_address": "Book2020/1|a",
              "target": "target-handle", "target_address": "Book2020/1", "broken": false, "kind": "rests-on"}
         ]});
@@ -3411,6 +3417,9 @@ mod tests {
         let missing = json!({"links": [{"source": "Other2021/1", "target": "Book2020/1", "broken": false}]});
         let error = attach_book_links(&mut metadata, &positions, &missing).unwrap_err().to_string();
         assert_eq!(error, "incomplete book relationship source catalogue");
+        let missing = json!({"links": [{"source": "Book2020/1", "target": "Other2021/1", "broken": false}]});
+        let error = attach_book_links(&mut metadata, &positions, &missing).unwrap_err().to_string();
+        assert_eq!(error, "incomplete book relationship target catalogue `Other2021/1`");
     }
 
     #[test]

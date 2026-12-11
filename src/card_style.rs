@@ -132,7 +132,7 @@ pub(crate) fn verify_tables_and_keys(conn: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
         columns == ["card_id", "style_id"],
-        "coordinate storage integrity error: generation 4 requires a (card_id, style_id) primary key on card_style_assignments"
+        "coordinate storage integrity error: generations 4 and 5 require a (card_id, style_id) primary key on card_style_assignments"
     );
     Ok(())
 }
@@ -265,7 +265,7 @@ fn style_from_row(row: &Row<'_>) -> rusqlite::Result<CardStyle> {
 fn has_style_schema(conn: &Connection) -> Result<bool> {
     Ok(matches!(
         crate::coord::schema_version(conn)?.as_deref(),
-        Some("3" | crate::coord::SCHEMA_VERSION)
+        Some("3" | "4" | crate::coord::SCHEMA_VERSION)
     ))
 }
 

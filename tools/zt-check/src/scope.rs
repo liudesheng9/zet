@@ -28,7 +28,7 @@ fn authored_slice(text: &str) -> &str {
     text
 }
 
-/// The Topic-tree Link targets of authored text, ignoring the generated Reverse links section.
+/// The Topic and Connection Link targets in authored text, excluding the generated Reverse links.
 /// R0272 (S12, #154): each macro's actual target comes from the shared Link scan, so a Term use
 /// names the address after `@`, never the `label@target` text the old bracket regex reported. A
 /// malformed Term-like macro is no Link; the strict write path refuses it on its own.
@@ -40,8 +40,8 @@ pub fn topic_links(text: &str) -> Vec<String> {
             LinkForm::Term => occurrence.is_valid_term_macro(),
         })
         .map(|occurrence| occurrence.target.trim().to_string())
-        // A Connection-tree Card (`~7`, `~7#4`) is outside the Literature trees too.
-        .filter(|target| is_topic_address(target) || target.starts_with('~'))
+        // Standalone and attached Connection-tree Cards are outside the Literature trees too.
+        .filter(|target| is_topic_address(target) || target.contains('~'))
         .collect()
 }
 
@@ -178,6 +178,17 @@ mod tests {
         let body = "依赖 [[Smith2024/1]]。对照 [[408/1]]。\n\n<!-- zt:reverse-links -->\n## Reverse links\n\n- [[411/1]] 索引";
         assert_eq!(topic_links(body), vec!["408/1".to_string()]);
         assert!(topic_links("only [[Smith2024/1|a]] here").is_empty());
+    }
+
+    #[test]
+    fn literature_scope_refuses_authored_links_to_attached_connection_cards() {
+        for target in ["Hart1995~1", "Hart1995~1#4"] {
+            let refusal = literature_violation("edit_card", &json!({
+                "at": "Hart1995/1", "body": format!("See [[{target}]]."),
+            })).unwrap();
+            assert_eq!(refusal.reason, "topic_link");
+            assert!(refusal.message.contains(target));
+        }
     }
 
     #[test]

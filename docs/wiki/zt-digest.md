@@ -2123,5 +2123,6 @@ estate`, and prepare failed with a missing path; `restate.tests.ps1` no longer p
 - `2026-10-16` — The model tools: `model` (model-compiler.ps1, every step), `model-context`, and `list-models`, with `model::ps` for the PowerShell semantics they keep; the three scripts are forwarders. The 19 steps of `model-compiler.tests.ps1` take 1.3 s in the tool, 11.6 s through the forwarders, and 34 s in the old script.
 - `2026-10-16` — `audit` and `card`: the ports of `digest-audit.ps1` and `card-compiler.ps1` (with `relatedness.ps1` and the audit's part of `book-of.ps1`), `audit/ps.rs` for PowerShell and .NET semantics, and `util::bind_positional`; the two scripts forward to the tools.
 - `2026-10-16` — zt-digest created: the crate, the `call` tool (the zt helper in Rust), `Invoke-Zt` and `Invoke-ZtCheck` in Rust, `zt-mcp.ps1` as a forwarder, `scripts/install-zt-digest.ps1`.
+- `2026-12-11` — zt-digest 0.67.2. **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`): `tools/zt-digest/src/{snapshot,link_gap,term_link/matches,card,model/compiler,grow}.rs` recognize attached Connection handles (`<key>~<n>`, `#`, `/`), excluding them from Literature owners/bridge counts/term tables and teaching `compiler::resolve` the difference between `<key>~<n>#<m>` (card handle) and `X#A` (model reference).
 
 

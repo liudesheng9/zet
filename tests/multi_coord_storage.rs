@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 #[test]
-fn fresh_archive_installs_schema_v4_epoch_4_and_enforces_filing_floor_at_commit() {
+fn fresh_archive_installs_schema_v5_epoch_5_and_enforces_filing_floor_at_commit() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
 
@@ -30,14 +30,14 @@ fn fresh_archive_installs_schema_v4_epoch_4_and_enforces_filing_floor_at_commit(
     );
     assert_eq!(lit["address"], "Smith2024");
 
-    // Verify generation 4 metadata, tables, and writer epoch 4.
+    // Verify generation 5 metadata, tables, and writer epoch 5.
     let db_path = scratch.archive_root.join("zt.sqlite3");
     let conn = writer::open(&db_path).expect("open db");
     conn.pragma_update(None, "foreign_keys", "ON").expect("fk on");
     let version: String = conn
         .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
         .expect("schema version");
-    assert_eq!(version, "4", "fresh archive must install coordinates_schema_version = 4");
+    assert_eq!(version, "5", "fresh archive must install coordinates_schema_version = 5");
 
     // Both Topic and Literature trees exist in unified `trees` and `coordinates`.
     let tree_count: i64 = conn
@@ -65,8 +65,8 @@ fn fresh_archive_installs_schema_v4_epoch_4_and_enforces_filing_floor_at_commit(
     let _ = conn.execute_batch("ROLLBACK;");
     drop(conn);
 
-    // Epoch-2 and epoch-3 writers are refused on both metadata and Card Styles.
-    for epoch in [2_i64, 3] {
+    // Epoch-2 through epoch-4 writers are refused on both metadata and Card Styles.
+    for epoch in [2_i64, 3, 4] {
         let old = Connection::open(&db_path).expect("open old writer");
         old.create_scalar_function(
             "zt_writer_epoch",
@@ -79,7 +79,7 @@ fn fresh_archive_installs_schema_v4_epoch_4_and_enforces_filing_floor_at_commit(
             "UPDATE metadata SET value = '2' WHERE key = 'coordinates_schema_version'",
             "INSERT INTO card_styles (style_id, workspace, name, fill) VALUES ('old', 'agent', 'Old', '#112233')",
         ] {
-            let error = old.execute(sql, []).expect_err("epoch-4 fence must refuse old writers");
+            let error = old.execute(sql, []).expect_err("epoch-5 fence must refuse old writers");
             assert!(
                 error.to_string().contains("this archive needs a newer zt writer"),
                 "writer epoch {epoch}, statement {sql}: {error}"
@@ -93,22 +93,22 @@ fn fresh_archive_installs_schema_v4_epoch_4_and_enforces_filing_floor_at_commit(
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(stdout.contains("coordinates: ok"), "expected coordinates: ok, got:\n{stdout}");
 
-    // Unknown future schema version ('5') is refused without modifying the database.
+    // Unknown future schema version ('6') is refused without modifying the database.
     drop(mcp);
     scratch.cmd().arg("down").assert().success();
     let conn = writer::open(&db_path).expect("open db");
-    conn.execute("UPDATE metadata SET value = '5' WHERE key = 'coordinates_schema_version'", [])
+    conn.execute("UPDATE metadata SET value = '6' WHERE key = 'coordinates_schema_version'", [])
         .expect("set future version");
     drop(conn);
-    let refused = scratch.cmd().arg("up").output().expect("zt up on v5");
-    assert!(!refused.status.success(), "future schema version 5 must be refused on startup");
+    let refused = scratch.cmd().arg("up").output().expect("zt up on v6");
+    assert!(!refused.status.success(), "future schema version 6 must be refused on startup");
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("unsupported coordinate storage generation 5"), "{stderr}");
+    assert!(stderr.contains("unsupported coordinate storage generation 6"), "{stderr}");
     let conn = writer::open(&db_path).expect("reopen db");
     let version: String = conn
         .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
         .expect("schema version after refusal");
-    assert_eq!(version, "5");
+    assert_eq!(version, "6");
 }
 
 #[test]

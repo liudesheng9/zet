@@ -480,6 +480,7 @@ Gaps: the PTY fixtures need `powershell` for the fake editor, so the suite is ef
 ## Change history
 
 - `2026-12-10` — Card detail headers show the name of the Card's custom style.
+- `2026-12-11` — **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`): `src/session.rs` updates Session root/card view and command handling so attached Connection subtrees (`<key>~<n>`) are excluded from Literature tree listings and follow host/handle Permanence cleanly.
 
 - `2026-12-08` — Session admission rechecks service readiness before recording the PID. Station writes bind the checked Visit, connection and archive revision to their write request.
 

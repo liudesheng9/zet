@@ -621,6 +621,10 @@ pub(crate) fn seed(
         },
     };
     access.ensure_writable(workspace)?;
+    let attached_to = crate::connection::opt_str(args, "attached_to")?;
+    let parent = attached_to
+        .map(|name| crate::connection::resolve_attachment_parent(conn, name))
+        .transpose()?;
     let mut source_state = json!(null);
     let candidates: Vec<String> = match from {
         "hub" => {
@@ -749,6 +753,9 @@ pub(crate) fn seed(
     }
     let effects = json!({
         "mode": mode,
+        "workspace": workspace.id(),
+        "attached_tree_id": parent.as_ref().map(|tree| &tree.tree_id),
+        "attached_to": parent.as_ref().map(|tree| &tree.public_key),
         "order": ordered.iter().map(|(a, id, _)| json!([a, id])).collect::<Vec<_>>(),
         "duplicates": duplicates,
         "missing": missing,
@@ -757,7 +764,9 @@ pub(crate) fn seed(
     if let Some(plan) = confirm("seed", &lines, &effects)? {
         return Ok(plan);
     }
-    let created = crate::connection::create_tree_tx(conn, access, workspace, title, "", opt_str(args, "purpose"))?;
+    let created = crate::connection::create_tree_tx(
+        conn, access, workspace, title, "", opt_str(args, "purpose"), attached_to,
+    )?;
     let tree = coord::resolve_tree(conn, created["tree"].as_str().unwrap_or_default())?;
     let mut parent = created["root_placement_id"].as_str().unwrap_or_default().to_string();
     let mut stations = Vec::new();
@@ -784,6 +793,11 @@ pub(crate) fn seed(
         "applied": true,
         "tree": tree.handle(),
         "tree_id": tree.tree_id,
+        "role": tree.role.id(),
+        "workspace": tree.workspace.id(),
+        "attached_tree_id": tree.attached_tree_id,
+        "attached_to": created["attached_to"],
+        "subtree_num": tree.subtree_num,
         "stations": stations,
         "mode": mode,
         "duplicates": duplicates,

@@ -101,7 +101,9 @@ CREATE TRIGGER IF NOT EXISTS coord_lock_edge_update BEFORE UPDATE ON coordinate_
 WHEN {old_tree} OR {new_tree} {refuse}
 CREATE TRIGGER IF NOT EXISTS coord_lock_edge_delete BEFORE DELETE ON coordinate_edges
 WHEN {old_tree} {refuse}
-CREATE TRIGGER IF NOT EXISTS coord_lock_tree_change BEFORE UPDATE ON trees
+CREATE TRIGGER IF NOT EXISTS coord_lock_tree_change BEFORE UPDATE OF
+    tree_id, role, workspace, public_key, display_num, root_card_id,
+    purpose, next_local_seq, created_at, attached_tree_id, subtree_num ON trees
 WHEN {old_tree} {refuse}
 CREATE TRIGGER IF NOT EXISTS coord_lock_tree_delete BEFORE DELETE ON trees
 WHEN {old_tree} {refuse}
@@ -127,11 +129,11 @@ WHEN (NEW.location IS NOT OLD.location OR NEW.citation_key IS NOT OLD.citation_k
              WHERE p.target_row = OLD.row_id AND l.unlocked_at IS NULL)
 BEGIN SELECT RAISE(ABORT, 'zt: card is pinned by a locked tree (pinned-move)'); END;
 CREATE TRIGGER IF NOT EXISTS coord_lock_native_insert BEFORE INSERT ON cards
-WHEN NEW.location LIKE '~%#%' AND EXISTS (SELECT 1 FROM locks l WHERE l.unlocked_at IS NULL
+WHEN NEW.location GLOB '*~*#*' AND EXISTS (SELECT 1 FROM locks l WHERE l.unlocked_at IS NULL
       AND l.root_address = substr(NEW.location, 1, instr(NEW.location, '#') - 1))
 BEGIN SELECT RAISE(ABORT, 'zt: locked tree takes no new cards'); END;
 CREATE TRIGGER IF NOT EXISTS coord_lock_native_move_in BEFORE UPDATE OF location ON cards
-WHEN NEW.location IS NOT OLD.location AND (NEW.location GLOB '~*#*' OR NEW.location LIKE '~%/%')
+WHEN NEW.location IS NOT OLD.location AND (NEW.location GLOB '*~*#*' OR NEW.location GLOB '*~*/*')
  AND EXISTS (SELECT 1 FROM card_identity i JOIN coordinates c ON c.coord_id = i.filing_coord_id
              JOIN trees t ON t.tree_id = c.tree_id
              JOIN locks l ON l.root_address = t.public_key AND l.unlocked_at IS NULL

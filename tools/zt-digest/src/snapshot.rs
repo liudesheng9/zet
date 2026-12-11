@@ -38,7 +38,7 @@ fn title_trees(export: Value) -> Result<Vec<Value>> {
         row["edge"]=json!(if root{"root"}else{"direct"});
         let kind = if !root {
             "regular"
-        } else if at.starts_with('~') {
+        } else if at.contains('~') {
             "connection"
         } else if at == tree {
             "literature"
@@ -161,6 +161,20 @@ pub(crate) fn render(details: &[Value], title_chars: usize) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attached_connection_roots_have_the_connection_zone() {
+        let trees = title_trees(json!({"complete": true, "count": 3, "archive_revision": 1, "titles": [
+            {"address": "Hart1995", "tree": "Hart1995", "workspace": "agent"},
+            {"address": "Hart1995~1", "tree": "Hart1995~1", "workspace": "agent"},
+            {"address": "Hart1995~1#4", "tree": "Hart1995~1", "workspace": "agent"},
+        ]})).unwrap();
+        assert_eq!(trees[0]["zone"], "literature");
+        assert_eq!(trees[1]["zone"], "connection");
+        assert_eq!(trees[1]["cards"][0]["kind"], "connection");
+        assert_eq!(trees[1]["cards"][1]["address"], "Hart1995~1#4");
+        assert_eq!(trees[1]["cards"][1]["kind"], "regular");
+    }
 
     #[test]
     fn marks_and_cuts() {

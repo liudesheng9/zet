@@ -3180,6 +3180,9 @@ mod tests {
             purpose: None,
             next_local_seq: 1,
             created_at: String::new(),
+            attached_tree_id: None,
+            subtree_num: None,
+            next_subtree_seq: 1,
         };
         let smith = tree("Smith2024", TreeRole::Literature);
         let jones = tree("Jones2025", TreeRole::Literature);

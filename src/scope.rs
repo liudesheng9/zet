@@ -96,7 +96,10 @@ pub(crate) fn rewrite_sources(
 }
 
 fn ensure_literature_rewrite_source(conn: &Connection, tool: &str, source: &str) -> Result<()> {
-    let (reason, description) = match TreeRole::of_address(source) {
+    let role = coord::home_tree_of_address(conn, source)?
+        .map(|tree| tree.role)
+        .unwrap_or_else(|| TreeRole::of_address(source));
+    let (reason, description) = match role {
         TreeRole::Topic => ("topic_tree", "Topic-tree Card"),
         TreeRole::Connection => ("connection_tree", "Connection-tree Card"),
         TreeRole::Literature if stored_hub(conn, source)? => ("hub", "Hub Card"),
@@ -225,6 +228,10 @@ impl WriteScope {
         self.declared_allow.is_some() || self.declared_beneath.is_some()
     }
 
+    pub(crate) fn is_literature_only(&self) -> bool {
+        self.kind == Kind::Literature
+    }
+
     /// Resolve scope binding once for a read that may advertise several styling permissions.
     pub(crate) fn style_scope(&self, conn: &Connection) -> Result<Option<&Self>> {
         if let Some(bound) = &self.archive_id
@@ -337,10 +344,13 @@ impl WriteScope {
                 let Some(named) = args.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
                 targets[field] = json!(self.literature_target(conn, tool, named)?);
             }
-            if tool == "delete_card" && let Some(id) = args.get("card_id").and_then(Value::as_str) {
+            if let Some(id) = args.get("card_id").and_then(Value::as_str) {
                 let address = coord::address_of_card_id(conn, id)?
                     .with_context(|| format!("Card identity `{id}` is retired or does not exist"))?;
-                targets["at"] = json!(self.literature_target(conn, tool, &address)?);
+                let address = self.literature_target(conn, tool, &address)?;
+                if tool == "delete_card" || targets["at"].as_str().is_none_or(str::is_empty) {
+                    targets["at"] = json!(address);
+                }
             }
             for field in ["side", "sources", "direct"] {
                 let Some(items) = targets.get_mut(field).and_then(Value::as_array_mut) else { continue };
@@ -376,8 +386,19 @@ impl WriteScope {
     }
 
     fn literature_target(&self, conn: &Connection, tool: &str, named: &str) -> Result<String> {
+        if let Some(coord_id) = coord::place_bookmark(named)
+            .or_else(|| coord::is_uuid(named).then_some(named))
+        {
+            let row = coord::resolve_coord(conn, coord_id)?;
+            self.check_literature_host(conn, tool, named, &row.tree_id)?;
+        }
         let (address, _) = crate::read::read_address(conn, named)?;
-        if coord::is_handle(named) || TreeRole::of_address(&address) == TreeRole::Connection {
+        if coord::is_handle(named)
+            || TreeRole::of_address(named) == TreeRole::Connection
+            || TreeRole::of_address(&address) == TreeRole::Connection
+            || coord::home_tree_of_address(conn, &address)?
+                .is_some_and(|home| home.role == TreeRole::Connection)
+        {
             return Err(self.refuse(tool, named, "connection_tree",
                 format!("this connection writes only Literature trees: `{named}` is a Connection-tree Card")));
         }
@@ -387,6 +408,25 @@ impl WriteScope {
             )));
         }
         Ok(address)
+    }
+
+    fn check_literature_host(
+        &self,
+        conn: &Connection,
+        tool: &str,
+        at: &str,
+        tree_id: &str,
+    ) -> Result<()> {
+        let host = coord::tree_by_id(conn, tree_id)?.context("Coordinate's host Tree is missing")?;
+        let reason = match host.role {
+            TreeRole::Connection => "connection_tree",
+            TreeRole::Topic => "topic_tree",
+            TreeRole::Literature => return Ok(()),
+        };
+        Err(self.refuse(tool, at, reason, format!(
+            "this connection writes only Literature trees: `{at}` is in {} tree `{}`",
+            host.role.id(), host.public_key
+        )))
     }
 
     /// Check `tool`'s rewrites and identity-delete hosts until the guard drops. Create it inside
@@ -427,6 +467,11 @@ impl WriteScope {
             }
             tool if is_card_style_tool(tool) => {
                 let at = card_style_target(args).context("missing string argument `at`")?;
+                if let Some(coord_id) = coord::place_bookmark(at) {
+                    let row = coord::coordinate(conn, coord_id)?
+                        .with_context(|| format!("`{at}` does not name a live Card"))?;
+                    self.check_literature_host(conn, tool, at, &row.tree_id)?;
+                }
                 let card = crate::card_style::resolve_card(conn, at)?
                     .with_context(|| format!("`{at}` does not name a live Card"))?;
                 let address = coord::address_of_card_id(conn, &card.card_id)?

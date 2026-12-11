@@ -112,13 +112,14 @@ fn a_root_has_no_meaning_and_may_stay_empty() {
 
     // D3: newest first on request, numbers by default; a filter reads the handle too.
     let listed = mcp.ok("list_connection_trees", json!({"sort": "recent"}));
-    let order: Vec<&str> = listed["trees"]
+    let order: Vec<(&str, &str)> = listed["trees"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|t| t["tree"].as_str().unwrap())
+        .map(|t| (t["created_at"].as_str().unwrap(), t["tree_id"].as_str().unwrap()))
         .collect();
-    assert_eq!(order, ["~3", "~2", "~1"], "{listed}");
+    assert_eq!(order.len(), 3, "{listed}");
+    assert!(order.windows(2).all(|pair| pair[0] > pair[1]), "{listed}");
     let listed = mcp.ok("list_connection_trees", json!({}));
     let order: Vec<&str> = listed["trees"]
         .as_array()

@@ -554,8 +554,8 @@ fn install_fixture_writer_fences(
 ) {
     for (name, sql) in fences {
         let name = name.replace('"', "\"\"");
-        assert!(sql.contains("zt_writer_epoch() IS NOT 4"), "{name}: {sql}");
-        let legacy_sql = sql.replace("zt_writer_epoch() IS NOT 4", &format!("zt_writer_epoch() IS NOT {epoch}"));
+        assert!(sql.contains("zt_writer_epoch() IS NOT 5"), "{name}: {sql}");
+        let legacy_sql = sql.replace("zt_writer_epoch() IS NOT 5", &format!("zt_writer_epoch() IS NOT {epoch}"));
         conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\"; {legacy_sql};")).unwrap();
     }
 }
@@ -815,7 +815,7 @@ fn combined_legacy_cards_table_upgrade_and_gen2_appearance_upgrade_succeeds() {
         entry.unwrap().file_name().to_string_lossy().starts_with("zt.sqlite3.pre-term-cards-")
     }));
     let conn = writer::open(&db_path).unwrap();
-    assert_eq!(coordinate_generation(&conn), "4");
+    assert_eq!(coordinate_generation(&conn), "5");
     assert_eq!(assignment_pk(&conn), ["card_id", "style_id"]);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
 
@@ -888,7 +888,7 @@ fn install_singleton_assignment_fixture(conn: &Connection, generation: i64) {
 }
 
 #[test]
-fn generation_3_to_4_migration_preserves_bindings_creates_backup_and_rejects_bad_pk() {
+fn generation_3_to_5_migration_preserves_bindings_creates_backup_and_rejects_bad_pk() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
     mcp.ok("create_topic", json!({"title": "Topic", "body": "Root."}));
@@ -954,11 +954,11 @@ fn generation_3_to_4_migration_preserves_bindings_creates_backup_and_rejects_bad
     assert!(backup_fences.iter().all(|(_, sql)| sql.contains("zt_writer_epoch() IS NOT 3")));
 
     let conn = writer::open(&db_path).unwrap();
-    assert_eq!(coordinate_generation(&conn), "4");
+    assert_eq!(coordinate_generation(&conn), "5");
     assert_eq!(assignment_pk(&conn), ["card_id", "style_id"]);
     let migrated_fences = writer_fences(&conn);
     assert!(!migrated_fences.is_empty());
-    assert!(migrated_fences.iter().all(|(_, sql)| sql.contains("zt_writer_epoch() IS NOT 4")));
+    assert!(migrated_fences.iter().all(|(_, sql)| sql.contains("zt_writer_epoch() IS NOT 5")));
     let gui = Gui::connect(scratch.cmd());
     let batch = gui.get("/api/resolve?ats=0/1,0/2");
     assert_eq!(batch["styles"], json!({
@@ -1002,8 +1002,8 @@ fn generation_3_to_4_migration_preserves_bindings_creates_backup_and_rejects_bad
     drop(mcp);
     drop(gui);
     scratch.cmd().arg("down").assert().success();
-    install_singleton_assignment_fixture(&conn, 4);
-    assert_eq!(coordinate_generation(&conn), "4");
+    install_singleton_assignment_fixture(&conn, 5);
+    assert_eq!(coordinate_generation(&conn), "5");
     assert_eq!(assignment_pk(&conn), ["card_id"]);
     let refused = scratch.cmd().arg("up").assert().failure();
     let error = String::from_utf8_lossy(&refused.get_output().stderr);

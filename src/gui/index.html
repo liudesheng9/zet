@@ -116,12 +116,16 @@
         </div>
         <button class="lens-toggle" id="file-spread" title="Write a card that lists these cards, filed after the card you hold">File as card</button>
         <button class="lens-toggle" id="tree-spread" title="Start a new Connection tree with these cards, top to bottom, then left to right">Connection tree</button>
+        <button class="lens-toggle" id="subtree-spread" type="button" aria-haspopup="dialog" hidden>Subtree ▾</button>
         <button class="lens-toggle" id="ask-open" title="Ask the box a question: the cards it can justify lie on a temporary Table until you Keep or Cancel them (ask)">Ask the box</button>
       </div>
       <button class="lens-toggle cross-toggle" id="cross-toggle" type="button" aria-pressed="false" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="4" width="10" height="5" rx="1"/><rect x="9" y="15" width="10" height="5" rx="1"/><path class="cross-arc" d="M9 6.5C3 6.5 3 17.5 9 17.5"/></svg>
         <span>Crossings</span>
       </button>
+      <select class="cross-source" id="cross-source" aria-label="Crossings source" hidden>
+        <option value="">All crossings</option>
+      </select>
       <button class="lens-toggle term-toggle" id="term-toggle" type="button" aria-pressed="false" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="7" height="10" rx="1"/><circle cx="19" cy="12" r="2"/><path class="term-dots" d="M10.5 12H16"/></svg>
         <span>Term uses</span>
@@ -132,6 +136,7 @@
         <button class="icon-btn" data-zoom="in" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
       </div>
     </div>
+    <nav class="subtree-switcher" id="subtree-switcher" aria-label="Literature subtrees" hidden></nav>
     <div class="viewport" id="viewport">
       <div class="desk" id="desk" hidden></div>
       <div class="conn-bar" id="conn-bar" hidden></div>

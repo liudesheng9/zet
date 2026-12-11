@@ -2,7 +2,7 @@
 //! Writes run under the archive edit lock in one transaction. Host authority covers Coordinates,
 //! while owner authority covers Cards. Destructive operations bind their plans to the revision.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,7 +79,7 @@ fn arg_str<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("missing string argument `{name}`"))
 }
 
-fn opt_str<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>> {
+pub(crate) fn opt_str<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s.is_empty() => Ok(None),
@@ -520,6 +520,10 @@ pub(crate) fn host_of(conn: &Connection, coordinate: &Placement) -> Result<Host>
 /// active Lock on the host tree.
 pub(crate) fn can_edit_host(conn: &Connection, access: Access, host: &Host) -> Result<bool> {
     Ok(access.can_write(host.workspace()) && !crate::coord_lock::host_locked(conn, host.key())?)
+}
+
+fn scope_allows_tree(scope: Option<&WriteScope>, role: TreeRole) -> bool {
+    role == TreeRole::Literature || !scope.is_some_and(WriteScope::is_literature_only)
 }
 
 fn ensure_host_writable(conn: &Connection, access: Access, host: &Host) -> Result<()> {
@@ -1189,20 +1193,57 @@ fn next_connection_number(conn: &Connection) -> Result<u64> {
     let next = next.and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
     // Never below a number already issued: a handle survives its tree.
     let issued: Option<i64> = conn.query_row(
-        "SELECT MAX(CAST(substr(handle, 2) AS INTEGER)) FROM card_handles WHERE instr(handle, '#') = 0",
+        "SELECT MAX(CAST(substr(handle, 2) AS INTEGER)) FROM card_handles
+         WHERE handle GLOB '~[0-9]*' AND instr(handle, '#') = 0",
         [],
         |r| r.get(0),
     )?;
     let next = next.max(issued.map(|v| v as u64 + 1).unwrap_or(1));
-    let after = next
-        .checked_add(1)
-        .context("Connection tree numbers exhausted")?;
+    ensure!(next <= i64::MAX as u64, "Connection tree numbers exhausted");
+    let after = next + 1;
     conn.execute(
         "INSERT INTO metadata(key, value) VALUES('next_connection_id', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [after.to_string()],
     )?;
     Ok(next)
+}
+
+pub(crate) fn resolve_attachment_parent(conn: &Connection, name: &str) -> Result<TreeRecord> {
+    let by_id = if coord::is_uuid(name) {
+        coord::tree_by_id(conn, name)?
+    } else {
+        None
+    };
+    let tree = match by_id {
+        Some(tree) => Some(tree),
+        None => coord::tree_by_public_key(conn, name)?,
+    };
+    tree.filter(|tree| tree.role == TreeRole::Literature)
+        .with_context(|| format!("attached_to must name an existing Literature tree: `{name}`"))
+}
+
+fn allocate_subtree(conn: &Connection, parent: &TreeRecord) -> Result<(String, i64)> {
+    let mut number = parent.next_subtree_seq;
+    let mut collision = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM card_handles WHERE handle = ?1)
+             OR EXISTS(SELECT 1 FROM trees WHERE public_key = ?1)",
+    )?;
+    loop {
+        let next = number
+            .checked_add(1)
+            .context("Connection subtree numbers exhausted")?;
+        let handle = format!("{}~{number}", parent.public_key);
+        let taken: bool = collision.query_row([&handle], |row| row.get(0))?;
+        if !taken {
+            conn.execute(
+                "UPDATE trees SET next_subtree_seq = ?2 WHERE tree_id = ?1",
+                params![parent.tree_id, next],
+            )?;
+            return Ok((handle, number));
+        }
+        number = next;
+    }
 }
 
 /// Create a Connection tree. The root is an ordinary Card with no special meaning
@@ -1216,11 +1257,22 @@ pub(crate) fn create_tree_tx(
     title: &str,
     body: &str,
     purpose: Option<&str>,
+    attached_to: Option<&str>,
 ) -> Result<Value> {
     access.ensure_writable(workspace)?;
     let purpose = validate_purpose(purpose)?;
-    let num = next_connection_number(conn)?;
-    let handle = Handle::root(num);
+    let parent = attached_to
+        .map(|name| resolve_attachment_parent(conn, name))
+        .transpose()?;
+    let (handle, display_num, subtree_num) = if let Some(parent) = &parent {
+        let (handle, number) = allocate_subtree(conn, parent)?;
+        (handle, None, Some(number))
+    } else {
+        let number = next_connection_number(conn)?;
+        (Handle::root(number), Some(number), None)
+    };
+    let attached_tree_id = parent.as_ref().map(|tree| tree.tree_id.as_str());
+    let attached_to = parent.as_ref().map(|tree| tree.public_key.as_str());
     let title = match title.trim() {
         "" => handle.as_str(),
         given => given,
@@ -1251,10 +1303,12 @@ pub(crate) fn create_tree_tx(
         row,
         TreeRole::Connection,
         &handle,
-        Some(num),
+        display_num,
         workspace,
         &parsed.title,
         purpose.as_deref(),
+        attached_tree_id,
+        subtree_num,
     )?;
     crate::link_index::sync_source(conn, &handle)?;
     let mut value = json!({
@@ -1265,8 +1319,12 @@ pub(crate) fn create_tree_tx(
         "root_coord_id": root_placement,
         "root_placement_id": root_placement,
         "coord": format!("{handle}/0"),
+        "role": TreeRole::Connection.id(),
         "workspace": workspace.id(),
         "purpose": purpose,
+        "attached_tree_id": attached_tree_id,
+        "attached_to": attached_to,
+        "subtree_num": subtree_num,
     });
     accepted.attach(&mut value);
     Ok(value)
@@ -1295,6 +1353,7 @@ fn create_tree(ctx: &mut Ctx) -> Result<Value> {
         title,
         body,
         opt_str(ctx.args, "purpose")?,
+        opt_str(ctx.args, "attached_to")?,
     )?;
     ctx.changed = true;
     Ok(value)
@@ -1524,9 +1583,6 @@ pub(crate) fn ensure_native_type(card_type: CardType) -> Result<()> {
 }
 
 fn allocate_native_handle(conn: &Connection, tree: &TreeRecord) -> Result<(u64, String)> {
-    let num = tree
-        .display_num
-        .context("Connection tree is missing its display number")?;
     let local = tree.next_local_seq;
     let next = local
         .checked_add(1)
@@ -1536,7 +1592,7 @@ fn allocate_native_handle(conn: &Connection, tree: &TreeRecord) -> Result<(u64, 
         "UPDATE trees SET next_local_seq = ?2 WHERE tree_id = ?1",
         params![tree.tree_id, next],
     )?;
-    Ok((local, Handle::native(num, local)))
+    Ok((local, format!("{}#{local}", tree.public_key)))
 }
 
 fn create_native(ctx: &mut Ctx) -> Result<Value> {
@@ -2790,6 +2846,7 @@ fn extract(ctx: &mut Ctx) -> Result<Value> {
         title,
         "",
         opt_str(ctx.args, "purpose")?,
+        None,
     )?;
     let new_tree = coord::resolve_tree(conn, created["tree"].as_str().unwrap_or_default())?;
     let new_root = created["root_placement_id"]
@@ -3644,7 +3701,7 @@ fn reattach_identity_delete_children(
 
 fn read(conn: &Connection, access: Access, tool: &str, args: &Value, scope: &WriteScope) -> Result<Value> {
     match tool {
-        "list_connection_trees" => list_trees(conn, access, args),
+        "list_connection_trees" => list_trees(conn, access, args, scope),
         "get_connection_tree" => get_tree(conn, access, args, scope),
         "get_tree_coordinates" => {
             let tree = coord::resolve_any_tree(conn, arg_str(args, "tree")?)?;
@@ -3671,8 +3728,14 @@ pub(crate) fn root_title(conn: &Connection, tree: &ConnTree) -> Result<(String, 
     Ok((title, false))
 }
 
-pub(crate) fn tree_summary(conn: &Connection, access: Access, tree: &ConnTree) -> Result<Value> {
-    tree_summary_with_lock(conn, access, tree, crate::coord_lock::host_locked(conn, &tree.tree_id)?)
+fn tree_summary_scoped(
+    conn: &Connection,
+    access: Access,
+    tree: &ConnTree,
+    scope: Option<&WriteScope>,
+) -> Result<Value> {
+    let locked = crate::coord_lock::host_locked(conn, &tree.tree_id)?;
+    tree_summary_with_lock(conn, access, tree, locked, scope)
 }
 
 fn tree_summary_with_lock(
@@ -3680,6 +3743,7 @@ fn tree_summary_with_lock(
     access: Access,
     tree: &ConnTree,
     locked: bool,
+    scope: Option<&WriteScope>,
 ) -> Result<Value> {
     let (title, untitled) = root_title(conn, tree)?;
     let (total, distinct, native, mounted, missing): (i64, i64, i64, i64, i64) = conn.query_row(
@@ -3697,26 +3761,45 @@ fn tree_summary_with_lock(
         [&tree.tree_id],
         |r| r.get(0),
     )?;
+    let attached_to = tree
+        .attached_tree_id
+        .as_ref()
+        .map(|id| {
+            conn.query_row("SELECT public_key FROM trees WHERE tree_id = ?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+        })
+        .transpose()?;
     Ok(json!({
         "tree": tree.handle(), "tree_id": tree.tree_id, "title": title, "untitled": untitled,
         "role": tree.role.id(), "workspace": tree.workspace.id(), "purpose": tree.purpose,
+        "attached_tree_id": tree.attached_tree_id, "attached_to": attached_to, "subtree_num": tree.subtree_num,
         "root_card_id": tree.root_card_id, "mounted": mounted, "native": native, "missing": missing,
         "connections": connections, "distinct_cards": distinct, "total_coordinates": total,
         "locked": locked,
-        "can_edit_tree": access.can_write(tree.workspace) && !locked, "created_at": tree.created_at,
+        "can_edit_tree": access.can_write(tree.workspace) && !locked && scope_allows_tree(scope, tree.role),
+        "created_at": tree.created_at,
         "counts": format!("{mounted} mounted · {native} native · {connections} connections"),
     }))
 }
 
-fn list_trees(conn: &Connection, access: Access, args: &Value) -> Result<Value> {
+fn list_trees(conn: &Connection, access: Access, args: &Value, scope: &WriteScope) -> Result<Value> {
     let workspace = match opt_str(args, "workspace")? {
         None | Some("all") => None,
         Some(w) => Some(Workspace::parse(w)?),
     };
     let purpose = opt_str(args, "purpose")?;
     let filter = opt_str(args, "query")?.map(str::to_lowercase);
+    let parent = opt_str(args, "attached_to")?
+        .map(|name| resolve_attachment_parent(conn, name))
+        .transpose()?;
+    let recent = match opt_str(args, "sort")? {
+        None | Some("number") => false,
+        Some("recent") => true,
+        Some(other) => bail!("unknown sort `{other}`; expected number or recent"),
+    };
     let mut out = Vec::new();
-    for tree in coord::trees(conn)? {
+    for tree in coord::trees(conn, parent.as_ref().map(|tree| tree.tree_id.as_str()), recent)? {
         if workspace.is_some_and(|w| w != tree.workspace)
             || purpose.is_some_and(|p| tree.purpose.as_deref() != Some(p))
         {
@@ -3735,12 +3818,7 @@ fn list_trees(conn: &Connection, access: Access, args: &Value) -> Result<Value> 
                 continue;
             }
         }
-        out.push(tree_summary(conn, access, &tree)?);
-    }
-    match opt_str(args, "sort")? {
-        None | Some("number") => {}
-        Some("recent") => out.reverse(),
-        Some(other) => bail!("unknown sort `{other}`; expected number or recent"),
+        out.push(tree_summary_scoped(conn, access, &tree, Some(scope))?);
     }
     Ok(json!({"trees": out, "archive_revision": crate::link_index::revision(conn)?}))
 }
@@ -3759,7 +3837,7 @@ fn tree_page(
 ) -> Result<Value> {
     let shape = shape_of(conn, tree)?;
     let styles = card_style::read_archive_styles(conn)?;
-    let scope = scope.style_scope(conn)?;
+    let style_scope = scope.style_scope(conn)?;
     let host = Host(tree.clone());
     let revision = crate::link_index::revision(conn)?;
     let limit = args
@@ -3793,7 +3871,8 @@ fn tree_page(
         stations.push(station_value(
             &data,
             access,
-            scope,
+            Some(scope),
+            style_scope,
             &host,
             editable,
             row,
@@ -3804,12 +3883,12 @@ fn tree_page(
     }
     let end = start.saturating_add(limit);
     let next = (end < shape.order.len()).then(|| format!("{revision}:{end}"));
-    let mut value = tree_summary_with_lock(conn, access, tree, locked)?;
+    let mut value = tree_summary_with_lock(conn, access, tree, locked, Some(scope))?;
     value["tree_id"] = json!(tree.tree_id);
     let tree_style = styles.tree_style(&tree.tree_id);
     value["tree_style_id"] = json!(tree_style.map(|style| &style.style_id));
     value["hue"] = json!(card_style::tree_hue(&tree.tree_id, tree.role));
-    value["can_style_tree"] = json!(scope.is_some_and(|scope| scope.can_style_tree(access, tree.workspace)));
+    value["can_style_tree"] = json!(style_scope.is_some_and(|scope| scope.can_style_tree(access, tree.workspace)));
     let mut dictionary = serde_json::Map::new();
     styles.collect_styles(&mut dictionary, &value);
     for station in &stations {
@@ -3861,7 +3940,7 @@ fn list_coordinates(
         .with_context(|| format!("Card `{card_id}` does not exist"))?;
     let coordinates = coord::coordinates_of_card(conn, &card_id)?;
     let data = StationRead::load(conn, &coordinates)?;
-    let scope = scope.style_scope(conn)?;
+    let style_scope = scope.style_scope(conn)?;
     let mut shapes = BTreeMap::new();
     let mut repeats = BTreeMap::new();
     for row in &coordinates {
@@ -3886,7 +3965,8 @@ fn list_coordinates(
         let station = station_value(
             &data,
             access,
-            scope,
+            Some(scope),
+            style_scope,
             host,
             *editable,
             row,
@@ -4060,6 +4140,7 @@ fn station_value(
     data: &StationRead,
     access: Access,
     scope: Option<&WriteScope>,
+    style_scope: Option<&WriteScope>,
     host: &Host,
     editable: bool,
     row: &Placement,
@@ -4067,6 +4148,8 @@ fn station_value(
     repeats: usize,
     styles: &ArchiveStyles,
 ) -> Result<Value> {
+    let scope_allows_host = scope_allows_tree(scope, host.0.role);
+    let editable = editable && scope_allows_host;
     let identity = data.identities.get(&row.card_id).context("Coordinate names an unknown Card")?;
     let is_filing = identity.filing_coord_id.as_deref() == Some(row.coord_id.as_str());
     let origin = match (row.edge, is_filing, host.0.role) {
@@ -4103,13 +4186,14 @@ fn station_value(
         value["emphasis"] = json!(card.emphasis.map(crate::model::Emphasis::id));
         value["level"] = json!(card.level_id());
         value["form"] = json!(card.form.map(crate::math::MathForm::id));
-        value["can_style_card"] = json!(scope.is_some_and(|scope| {
+        value["can_style_card"] = json!(style_scope.is_some_and(|scope| {
             scope.can_style_card(access, &row.card_id, workspace, card.card_type, home.role)
         }));
-        value["can_style_tree"] = json!(scope.is_some_and(|scope| scope.can_style_tree(access, home.workspace)));
+        value["can_style_tree"] = json!(style_scope.is_some_and(|scope| scope.can_style_tree(access, home.workspace)));
         value["can_edit_card"] = json!(
             access.can_write(card.workspace) && !data.lock.is_locked(card_row)
                 && !data.locked_roots.contains(&crate::tree_root_address(&home.tree_key))
+                && scope_allows_host && scope_allows_tree(scope, home.role)
         );
         value["citation"] = json!(format!(
             "[[{}]]",
@@ -4207,6 +4291,7 @@ pub(crate) fn station_context(
     let mut value = station_value(
         &data,
         access,
+        scope,
         scope,
         &host,
         editable,
@@ -4693,6 +4778,9 @@ mod tests {
             purpose: None,
             next_local_seq: 1,
             created_at: String::new(),
+            attached_tree_id: None,
+            subtree_num: None,
+            next_subtree_seq: 1,
         }
     }
 

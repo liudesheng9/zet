@@ -626,4 +626,5 @@ Pitfalls:
 - `2026-10-10` to `2026-10-11` `09f7e46`, `eec0940`, `2b05ba6` — Event and Model Cards: `TypeChange` with type, facet, and emphasis, Model parts and `Snapshot::model`.
 - `2026-10-10` `d52b4ae` — `src/ops.rs` created: shared GUI/MCP operations with `Access` and two-step `Outcome`, and `Snapshot`.
 - `2026-10-16` — Wiki doc created.
+- `2026-12-11` — **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`): `ops` delete/rename and `tree_ops` handle attached subtree coordinates (`<key>~<n>#<m>`); `Snapshot::literature_key`, `Snapshot::model_head`, and `Snapshot::trees` keep attached subtrees distinct from Literature trees; `src/card_style.rs` migrates `tree_style_assignments` cleanly during v4->v5 upgrades; `src/place.rs` allows host-preserving Literature refiles across subtrees.
 

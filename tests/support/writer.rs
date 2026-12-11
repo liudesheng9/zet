@@ -25,7 +25,7 @@ pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
 
 /// Register the current writer functions on an existing connection.
 pub fn register(conn: &Connection) {
-    conn.create_scalar_function("zt_writer_epoch", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(4_i64))
+    conn.create_scalar_function("zt_writer_epoch", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(5_i64))
         .expect("register zt_writer_epoch");
     conn.create_scalar_function("zt_uuid_v4", 0, FunctionFlags::SQLITE_UTF8, |_| {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);

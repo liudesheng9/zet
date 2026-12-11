@@ -409,8 +409,24 @@
     return { styles, rows, cardStyles, treeStyles, treeHues, v2: Number(raw?.version ?? 1) >= 2 };
   }
 
-  const treeKey = (address) => /^(~\d+)/.exec(address || '')?.[1] ?? (address || '').split('/')[0];
-  const role = (address) => /^~/.test(address || '') ? 'connection' : /^\d+(?:\/|$)/.test(address || '') ? 'topic' : 'literature';
+  const CONNECTION_ADDRESS = /^(?<handle>(?<key>[A-Za-z][A-Za-z0-9_-]{0,127})?~(?<tree>[1-9]\d*))(?:#(?<card>[1-9]\d*)|\/(?:0|[1-9]\d*(?:\|[a-z]+)*))?$/;
+  const RESERVED_KEY = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+  const MAX_I64 = 9223372036854775807n;
+  const withoutVariant = (address) => String(address ?? '').split('|', 1)[0];
+
+  function connectionAddress(address) {
+    const parts = CONNECTION_ADDRESS.exec(address)?.groups;
+    if (!parts || RESERVED_KEY.test(parts.key ?? '')) return null;
+    if (BigInt(parts.tree) > MAX_I64 || (parts.card && BigInt(parts.card) > MAX_I64)) return null;
+    return parts;
+  }
+
+  const treeKey = (address) => {
+    const text = String(address ?? '');
+    const key = text.split('/', 1)[0];
+    return connectionAddress(text)?.handle ?? (key.includes('~') ? text : withoutVariant(key));
+  };
+  const role = (address) => connectionAddress(address) ? 'connection' : /^\d+(?:\/|$)/.test(withoutVariant(address)) ? 'topic' : 'literature';
   const missingStation = (station) => (station.status ?? station.state) === 'missing';
   const packageStations = (data) => data.coordinates ?? data.connection_tree?.stations;
 
@@ -684,8 +700,8 @@
     if (!address) return null;
     const parts = /^([^/]+)\/([1-9]\d*(?:\|(?:[1-9]\d*|[a-z]+))*)$/.exec(address);
     if (!parts) {
-      const root = /^(~[1-9]\d*)#[1-9]\d*$/.exec(address)?.[1];
-      return ix.byAddress.has(root) ? root : null;
+      const handle = connectionAddress(address);
+      return handle?.card && ix.byAddress.has(handle.handle) ? handle.handle : null;
     }
     const [, tree, path] = parts;
     const segments = path.split('|');
@@ -923,6 +939,17 @@
     }
     const isConnection = Boolean(ix.data.connection_tree) || ix.data.tree.kind === 'connection';
     if (tool === 'list_connection_trees' && !isConnection) return ok({ trees: [] });
+    if (args.tree != null && ['get_connection_tree', 'get_tree_coordinates', 'list_connections'].includes(tool)) {
+      const meta = ix.data.tree;
+      const aliases = [meta.id, meta.root, meta.tree_id, ix.data.connection_tree?.handle];
+      const name = typeof args.tree === 'string' ? args.tree : '';
+      const requested = treeKey(name);
+      const handle = ix.data.connection_tree?.handle ?? meta.id;
+      const shorthand = isConnection && /^[1-9]\d*$/.test(name) && handle === `~${name}` && connectionAddress(handle);
+      if (!shorthand && (!requested || !aliases.some((alias) => alias != null && treeKey(alias) === requested))) {
+        return { status: 404, body: { error: `Tree \`${name}\` is outside this portable export.` } };
+      }
+    }
     const tree = connectionTree(ix);
     if (tool === 'list_coordinates' || tool === 'list_placements') {
       const at = String(args.card_id ?? (args.target_coord_id ? `place:${args.target_coord_id}` : args.at) ?? '');
@@ -1137,7 +1164,7 @@
     const sep = title ? title.lastIndexOf(' · ') : -1;
     if (sep >= 0) return { target: title.slice(sep + 3) || target, meaning: title.slice(0, sep) };
     const handle = (title ?? '').trim();
-    return { target: /^(?:~[1-9]\d*(?:#[1-9]\d*)?)$/.test(handle) ? handle : target, meaning: '' };
+    return { target: connectionAddress(handle) ? handle : target, meaning: '' };
   }
 
   /** The `data:` address of a stored figure, or `null` for anything that is not plainly an image. */

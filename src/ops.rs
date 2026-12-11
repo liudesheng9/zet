@@ -2655,7 +2655,7 @@ impl Snapshot {
         let mut by_tree: BTreeMap<&str, Vec<&Card>> = BTreeMap::new();
         for member in &self.cards {
             let tree = self.filing_tree(member);
-            if tree.starts_with('~') || crate::is_tree_member(&member.address, tree) {
+            if crate::coord::is_handle(tree) || crate::is_tree_member(&member.address, tree) {
                 by_tree.entry(tree).or_default().push(member);
             }
         }
@@ -2713,7 +2713,7 @@ impl Snapshot {
     pub(crate) fn model_in(&self, address: &str, prefer: Option<&str>) -> Option<Value> {
         let at = self.canonical(address);
         let card = self.by_address.get(at)?;
-        if card.card_type != CardType::Model || at.starts_with('~') {
+        if card.card_type != CardType::Model || crate::coord::is_handle(at) {
             return None;
         }
         let membership = self.model_index();
@@ -2753,7 +2753,7 @@ impl Snapshot {
         let Some(card) = self.by_address.get(canon) else {
             return &[];
         };
-        if card.card_type != CardType::Model || canon.starts_with('~') {
+        if card.card_type != CardType::Model || crate::coord::is_handle(canon) {
             return &[];
         }
         if card.facet.is_none() {
@@ -3293,7 +3293,7 @@ pub(crate) fn kind(card: &Card) -> &'static str {
 
 /// The Zone a tree root opens: Topic trees or Literature trees.
 pub(crate) fn zone(card: &Card) -> &'static str {
-    if card.address.starts_with('~') {
+    if crate::coord::is_handle(&card.address) {
         "connection"
     } else if crate::is_literature_tree_id(crate::tree_id(&card.address)) {
         "literature"

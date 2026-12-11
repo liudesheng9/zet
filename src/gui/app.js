@@ -534,6 +534,8 @@
     // Map, the Table and the Constellation leave its edge out until the reader shows them.
     termEdges: store.get('zt-term-edges') === '1',
     crossEdges: store.get('zt-cross-edges') === '1',
+    crossSourceTreeId: null,
+    connTreesRevision: null,
     mode: ['constellation', 'table'].includes(store.get('zt-mode')) ? store.get('zt-mode') : 'map',
     // The Workspace shown at ROOT and given new trees; it follows the Pointer.
     workspace: store.get('zt-workspace') === 'agent' ? 'agent' : 'human',
@@ -556,7 +558,7 @@
   const wsLabel = (id) => (WORKSPACES[id] || WORKSPACES.human).label;
   const nodeWorkspace = (address) => state.byAddress.get(address)?.workspace;
 
-  const addressTree = (address) => address?.split('/')[0];
+  const addressTree = (address) => address ? CONN.treeOf(address) : undefined;
   const rootSummary = (tree) => ({
     ...tree, tree_style_id: tree.tree_style_id ?? null,
     style_ids: [], address: tree.root, edge: 'root', links: [],
@@ -1693,6 +1695,7 @@
   // `/api/connection` with the MCP tool names; a plan answer asks for its confirmation word.
   const CONN = window.ZtConnections;
   const coordId = (row) => row?.coord_id || row?.placement_id;
+  const canEditCoordinate = (row) => row?.can_edit_coordinate ?? row?.can_edit_placement;
   const coordParent = (row) => row.parent_coord_id ?? row.parent_id;
   const coordinateRows = (answer) => answer?.coordinates || answer?.placements || [];
   const currentCoordinate = () => state.conn?.station || state.byCoordId.get(state.activeCoordId || state.tree?.byCoord?.get(state.card?.address));
@@ -1884,6 +1887,7 @@
   }
 
   function openConnTree(handle) {
+    if (handle.includes('#') && CONN.roleOf(handle) === 'connection') return go(handle);
     const hash = CONN.treeHash(handle);
     if (location.hash === hash) route();
     else location.hash = hash;
@@ -1926,7 +1930,7 @@
 
   /** Stage the host and Card named by a Coordinate route. Missing stations have no Card to read. */
   async function readStation(parsed, readTree, signal) {
-    let treeName = parsed.value.split('/')[0];
+    let treeName = CONN.treeOf(parsed.value);
     let stationId = parsed.value;
     let listed = null;
     if (parsed.kind === 'place') {
@@ -1982,14 +1986,12 @@
     return { tree: map, prepared, station, conn, card, workspace: tree.workspace, hash: CONN.stationHash(stationId) };
   }
 
-  /** The Connection tree's own tools above the Map: mount a Card after the station, lock the tree. */
-  function renderConnBar() {
-    const conn = state.conn;
+  /** The Map's tree menu acts on the displayed host. */
+  function renderMapTreeMenu(tree) {
     const bar = $('#conn-bar');
-    const tree = connMenuTree(conn.tree);
     bar.replaceChildren(h('button', {
       class: 'mini-btn', text: 'Tree ▾', 'aria-haspopup': 'menu',
-      title: 'This Connection tree: change its appearance, export it, lock or unlock it, or delete it',
+      title: `Actions for ${tree.root}`,
       onclick: (event) => { const box = event.currentTarget.getBoundingClientRect(); treeMenu.open(tree, box.left, box.top - 8, 'actions', true); },
     }));
   }
@@ -2022,7 +2024,8 @@
   // chips like the Links, and the station's actions stand in the action row.
 
   /** A Connection root whose title is its own handle: written without a title (D2). */
-  const untitledRoot = (card) => !!card && /^~\d+$/.test(card.address) && (!card.title || card.title === card.address);
+  const untitledRoot = (card) => !!card && CONN.roleOf(card.address) === 'connection'
+    && CONN.treeOf(card.address) === card.address && (!card.title || card.title === card.address);
 
   /** A tree's name for a tooltip: its title when the cabinet knows it, else its id. */
   function treeName(tree) {
@@ -2276,7 +2279,7 @@
   function stationNote() {
     const s = state.conn && state.conn.station;
     if (!s) return null;
-    const editable = s.can_edit_placement && s.edge !== 'root';
+    const editable = canEditCoordinate(s) && s.edge !== 'root';
     if (!s.gloss && !editable) return null;
     return h(editable ? 'button' : 'p', {
       class: 'station-note' + (editable ? ' editable' : '') + (s.gloss ? '' : ' empty'), type: editable ? 'button' : null,
@@ -2295,7 +2298,7 @@
     const all = [...lists.outgoing.map((e) => ['out', e]), ...lists.incoming.map((e) => ['in', e]), ...lists.neutral.map((e) => ['both', e])];
     if (!all.length) return null;
     const byId = new Map((conn.tree.placements || []).map((p) => [p.placement_id, p]));
-    const editable = s.can_edit_placement;
+    const editable = canEditCoordinate(s);
     const chipOf = ([way, e]) => {
       const end = e.from.placement_id === s.placement_id ? e.to : e.from;
       const p = byId.get(end.placement_id) || {};
@@ -2335,8 +2338,7 @@
     const subject = actionSubject();
     const s = subject.station;
     if (!subject.connection) return [];
-    const card = subject.card;
-    const editHost = s.can_edit_placement;
+    const editHost = canEditCoordinate(s);
     const root = s.edge === 'root';
     const live = s.status === 'live';
     const readOnly = 'This tree is read-only here';
@@ -2344,31 +2346,29 @@
     const more = [
       ['Move this station', () => moveStation(s), false, editHost && !root ? null : root ? 'The root stays' : readOnly],
       s.status === 'missing' ? ['Rebind to another Card', () => rebindStation(s), false, editHost ? null : readOnly] : null,
-      s.origin === 'native' && !root && live ? ['Promote to a Topic home', () => promoteNative(s)] : null,
+      s.origin === 'native' && !root && live ? ['Promote to a Topic home', () => promoteNative(s), false, editHost ? null : readOnly] : null,
       ['Copy station bookmark', async () => { if (await copyText(`place:${s.placement_id}`)) toast('station bookmark copied'); }],
-      live && card && !PORTABLE ? ['New Connection tree from this Card', () => treeFromCard(card)] : null,
-      root && live && card && !untitledRoot(card) && !PORTABLE ? ['Clear title', () => clearRootTitle(card), false, editHost ? null : readOnly] : null,
     ].filter(Boolean);
     return [
       actionButton('Connect', null, () => connectDialog(), editHost ? { title: 'Record a connection from this station to another station of the tree' } : off(readOnly)),
       actionButton('Mount', 'n', () => runCommand('n'), editHost ? { title: 'Mount a Card after this station' } : off(readOnly)),
       actionButton('Side', 'b', () => runCommand('b'), editHost && !root ? { title: 'Mount a Card as a Side branch of this station' } : off(root ? 'The root takes no Side branch' : readOnly)),
-      moreButton(more),
+      moreButton(more, 'Station ▾'),
     ];
   }
 
   /** More ▾: the occasional actions, in a small menu beside the frequent ones; the same menu at home
    *  and at a station. An entry is [label, run, danger, why-not]: with a reason it stays, greyed. */
   let closeMore = null;
-  function moreButton(entries) {
+  function moreButton(entries, label = 'More ▾') {
     entries = entries.filter(Boolean);
-    const button = h('button', { class: 'btn more-btn', type: 'button', 'aria-haspopup': 'menu', title: 'The occasional actions: ' + entries.map((e) => e[0]).join(', '), text: 'More ▾' });
+    const button = h('button', { class: 'btn more-btn', type: 'button', 'aria-haspopup': 'menu', title: 'The occasional actions: ' + entries.map((e) => e[0]).join(', '), text: label });
     button.addEventListener('click', (event) => {
       event.stopPropagation();
       if (actionSubject().kind === 'pending') return;
       if (closeMore) closeMore();
       const close = () => { menu.remove(); document.removeEventListener('pointerdown', outside, true); window.removeEventListener('hashchange', close); closeMore = null; };
-      const menu = h('div', { class: 'more-menu', role: 'menu', 'aria-label': 'More actions' },
+      const menu = h('div', { class: 'more-menu', role: 'menu', 'aria-label': `${label.replace(' ▾', '')} actions` },
         ...entries.map(([label, run, danger, why]) => h('button', {
           class: 'pm-item' + (danger ? ' danger' : ''), type: 'button', role: 'menuitem', disabled: why ? true : null, title: why || null,
           onclick: () => { close(); if (actionSubject().kind !== 'pending') Promise.resolve().then(run).catch(fail); },
@@ -2668,12 +2668,16 @@
 
   /** A new Connection tree, at once: its root is an ordinary Card, untitled until you write in it
    *  (docs/connection-trees-free-proposal.md D2). */
-  async function newConnectionTree() {
+  async function newConnectionTree(book = null) {
     if (notInPortable('Creating a Connection tree')) return;
-    const answer = await connApi('create_connection_tree', { workspace: state.workspace });
+    if (book && !attachmentReady(book)) return;
+    const navigation = state.navigation;
+    const answer = await connApi('create_connection_tree', {
+      workspace: state.workspace, ...(book && { attached_to: book.id }),
+    });
     await refresh();
     toast(`${answer.tree} is ready: mount Cards with Mount (n), or write in its root with Edit (e)`);
-    openConnTree(answer.tree);
+    if (!book || state.navigation === navigation) openConnTree(answer.tree);
   }
 
   /** Clear a Connection root's title: the root keeps its body and is titled with its own handle
@@ -2697,40 +2701,326 @@
   }
 
   /** A new untitled Connection tree that starts from this Card, mounted as its first station. */
-  async function treeFromCard(card) {
+  async function treeFromCard(card, book = null) {
     if (notInPortable('Creating a Connection tree')) return;
-    const answer = await connWrite(`New Connection tree from ${card.address}`, 'seed_connection_tree',
-      { from: 'search', source_params: { cards: [card.address] }, workspace: state.workspace });
-    if (!answer || !answer.tree) return;
-    await refresh();
-    openConnTree(answer.tree);
+    if (book && !attachmentReady(book)) return;
+    await seedFromCards(`${book ? 'New subtree' : 'New Connection tree'} from ${card.address}`, [card.address], book);
   }
 
   /** A new untitled Connection tree from the Cards on the Table, top to bottom, then left to right. */
-  async function treeFromTable() {
+  async function treeFromTable(book = null) {
     if (notInPortable('Creating a Connection tree')) return;
-    // The reading order of a Spread: top to bottom, then left to right (as `seed` reads a Spread).
-    const cards = spreads.cards().slice().sort((a, b) => (a.y - b.y) || (a.x - b.x) || a.at.localeCompare(b.at)).map((card) => card.at);
+    if (book && !attachmentReady(book)) return;
+    const cards = tableCardAddresses();
     if (!cards.length) { toast('The Table is empty: lay Cards on it first (p)'); return; }
-    const answer = await connWrite(`New Connection tree from the Table (${cards.length} cards)`, 'seed_connection_tree',
-      { from: 'search', source_params: { cards }, workspace: state.workspace });
+    await seedFromCards(`${book ? 'New subtree from Table' : 'New Connection tree from the Table'} (${cards.length} cards)`, cards, book);
+  }
+
+  // The reading order of a Spread: top to bottom, then left to right (as `seed` reads a Spread).
+  function tableCardAddresses() {
+    return spreads.cards().slice().sort((a, b) => (a.y - b.y) || (a.x - b.x) || a.at.localeCompare(b.at)).map((card) => card.at);
+  }
+
+  async function seedFromCards(title, cards, book) {
+    const navigation = state.navigation;
+    const current = () => !book || (state.navigation === navigation && attachmentReady(book));
+    const answer = await connWrite(title, 'seed_connection_tree', {
+      from: 'search', source_params: { cards }, workspace: state.workspace, ...(book && { attached_to: book.id }),
+    }, current);
     if (!answer || !answer.tree) return;
     await refresh();
+    if (book) {
+      if (state.navigation !== navigation) return;
+      setMode('map');
+    }
     openConnTree(answer.tree);
+  }
+
+  function literatureBook(treeId, key) {
+    const book = state.overviewTreesById.get(key);
+    if (book?.kind === 'literature' && (!treeId || book.tree_id === treeId)) return book;
+    if (treeId) return state.overview?.trees.find((tree) => tree.kind === 'literature' && tree.tree_id === treeId);
+  }
+
+  function literatureContext() {
+    const host = state.conn?.tree || state.tree;
+    if (host?.role === 'literature') return { id: host.tree_id, key: host.tree, revision: host.archive_revision };
+    if (state.conn && host.attached_tree_id) {
+      return { id: host.attached_tree_id, key: host.attached_to, revision: host.archive_revision };
+    }
+    return null;
+  }
+
+  // The live GUI uses Owner Access in both Workspaces. The Portable viewer has no write access.
+  const attachmentReady = (book) => !PORTABLE && book?.key && book.revision != null
+    && state.connTreesRevision === book.revision && literatureContext()?.id === book.id
+    && actionSubject().kind !== 'pending';
+
+  function attachedSubtrees(book) {
+    if (book?.id == null || book.revision == null || state.connTreesRevision !== book.revision) return [];
+    return state.connTrees.filter((tree) => tree.attached_tree_id === book.id)
+      .sort((a, b) => a.subtree_num - b.subtree_num);
+  }
+
+  function subtreeCounts() {
+    const counts = new Map();
+    if (state.connTreesRevision !== state.overview?.revision) return counts;
+    for (const tree of state.connTrees || []) {
+      if (tree.attached_tree_id) counts.set(tree.attached_tree_id, (counts.get(tree.attached_tree_id) || 0) + 1);
+    }
+    return counts;
+  }
+
+  function subtreeCountPill(count) {
+    return count ? h('span', { class: 'subtree-count', text: `${count} subtree${count === 1 ? '' : 's'}` }) : null;
+  }
+
+  const connectionTitle = (tree) => tree.untitled || untitledRoot({ address: tree.tree, title: tree.title }) ? '(untitled)' : tree.title;
+
+  function connectionTooltip(tree) {
+    const parent = literatureBook(tree.attached_tree_id, tree.attached_to);
+    const book = tree.attached_to ? ` · Book ${tree.attached_to}${parent?.title ? ` · ${parent.title}` : ''}` : '';
+    return `${tree.tree} · ${connectionTitle(tree) || '(untitled)'}${book}${tree.locked ? ' — locked tree' : ''} · right-click for the tree menu`;
+  }
+
+  let subtreePicker;
+  function closeSubtreePicker() {
+    subtreePicker?.remove();
+    subtreePicker = null;
+  }
+
+  /** One small sheet of choices under the control that opened it: a lead row (a new subtree), an
+   *  optional heading, then one row per subtree with its handle number in the subtree's own ink. */
+  function openSubtreePicker(anchor, label, choices, filter = false) {
+    closeSubtreePicker();
+    const box = anchor.getBoundingClientRect();
+    const rows = h('div', { class: 'subtree-options' });
+    const row = (choice) => {
+      if (choice.heading) return h('div', { class: 'st-heading', text: choice.heading });
+      const el = h('button', {
+        class: 'pm-item st-row' + (choice.lead ? ' lead' : ''), type: 'button',
+        onclick: () => { closeSubtreePicker(); Promise.resolve().then(choice.run).catch(fail); },
+      }, choice.icon ? stIcon(choice.icon)
+        : choice.tree ? h('span', { class: 'st-num', text: `~${choice.tree.subtree_num}` }) : null,
+      h('span', { class: 'pm-label' + (choice.untitled ? ' untitled' : ''), text: choice.label }),
+      choice.detail ? h('span', { class: 'subtree-option-detail', text: choice.detail }) : null);
+      if (choice.tree) applyTreeInk(el, { ...choice.tree, kind: 'connection' });
+      return el;
+    };
+    const fill = (query = '') => {
+      const matches = choices.filter((choice) => !query ? true : !choice.heading && !choice.lead
+        && `${choice.label} ${choice.detail || ''} ${choice.search || ''}`.toLowerCase().includes(query));
+      rows.replaceChildren(...(matches.some((choice) => !choice.heading) ? matches.map(row)
+        : [h('div', { class: 'empty-hint', text: 'No matching subtrees.' })]));
+    };
+    const input = filter ? h('input', {
+      type: 'search', placeholder: 'Find by handle, title or purpose', 'aria-label': 'Filter subtrees',
+      oninput: (event) => fill(event.target.value.trim().toLowerCase()),
+    }) : null;
+    const panel = h('div', { class: 'more-menu subtree-picker', popover: 'auto', role: 'dialog', 'aria-label': label }, input, rows);
+    panel.addEventListener('toggle', (event) => {
+      if (event.newState === 'closed' && subtreePicker === panel) closeSubtreePicker();
+    });
+    panel.addEventListener('keydown', (event) => {
+      event.stopPropagation();
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      const items = [...panel.querySelectorAll('.pm-item')];
+      if (!items.length) return;
+      event.preventDefault();
+      const at = items.indexOf(document.activeElement);
+      items[(at + (event.key === 'ArrowDown' ? 1 : items.length - 1 + (at < 0 ? 1 : 0))) % items.length].focus();
+    });
+    fill();
+    document.body.append(panel);
+    subtreePicker = panel;
+    panel.showPopover({ source: anchor });
+    const top = box.bottom + 6;
+    panel.style.left = `${Math.max(8, Math.min(box.left, innerWidth - panel.offsetWidth - 8))}px`;
+    panel.style.top = `${top + panel.offsetHeight <= innerHeight - 8 ? top : Math.max(8, box.top - panel.offsetHeight - 6)}px`;
+    (input || rows.querySelector('button'))?.focus();
+  }
+
+  /** The one way to file into a book's subtrees, from a Card or from the Table: a sheet whose lead
+   *  row starts a new subtree and whose other rows add to a subtree the reader may write. */
+  function openSubtreeMenu(anchor, book, { subject, start, add }) {
+    const writable = attachedSubtrees(book).filter((tree) => tree.can_edit_tree);
+    openSubtreePicker(anchor, `Subtrees of ${book.key}`, [
+      { label: `New subtree from ${subject}`, icon: 'plus', lead: true, run: start },
+      ...(writable.length ? [{ heading: `Add ${subject} to` }] : []),
+      ...writable.map((tree) => subtreeChoice(tree, () => add(tree))),
+    ], writable.length > 6);
+  }
+
+  const subtreeTabLabel = (tree) => `~${tree.subtree_num} ${connectionTitle(tree)}`;
+  const subtreeChoice = (tree, run) => ({
+    tree, label: connectionTitle(tree), untitled: connectionTitle(tree) === '(untitled)',
+    detail: [tree.workspace !== state.workspace ? tree.workspace : null, tree.locked ? 'locked' : null].filter(Boolean).join(' · '),
+    search: `${tree.tree} ~${tree.subtree_num} ${tree.purpose || ''}`, run,
+  });
+
+  // The fixed glyphs of the subtree controls: constant markup, never data.
+  const ST_ICON = {
+    book: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 5.5A1.5 1.5 0 0 1 7 4h11v13H7a1.5 1.5 0 0 0-1.5 1.5z"/><path d="M5.5 18.5A1.5 1.5 0 0 0 7 20h11v-3"/></svg>',
+    lock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="11" width="12" height="8.5" rx="1.8"/><path d="M9 11V8.5a3 3 0 0 1 6 0V11"/></svg>',
+    plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6.5v11M6.5 12h11"/></svg>',
+    find: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="5.5"/><path d="m15.2 15.2 3.8 3.8"/></svg>',
+  };
+  const stIcon = (name) => h('span', { class: 'st-icon', html: ST_ICON[name] });
+
+  /**
+   * The book's divider tabs, under the view switch: the book itself first, then one tab per
+   * subtree in handle order, each edged in its tree's ink. The tab of the tree on the stage is
+   * lifted as a card; the others stay flat glass, so the tree in view keeps the attention.
+   */
+  let subtreeSwitcherSignature;
+  function renderSubtreeSwitcher(book) {
+    const bar = $('#subtree-switcher');
+    bar.hidden = !!PORTABLE || state.mode !== 'map' || !book?.key;
+    if (bar.hidden) return;
+    const trees = attachedSubtrees(book);
+    const activeId = state.conn?.tree.tree_id ?? book.id;
+    const ready = attachmentReady(book);
+    const bookTitle = literatureBook(book.id, book.key)?.title;
+    const signature = JSON.stringify([book.id, book.revision, book.key, bookTitle,
+      activeId, state.workspace, ready, trees, trees.map(treeAppearanceSignature)]);
+    if (subtreeSwitcherSignature === signature) return;
+    subtreeSwitcherSignature = signature;
+    const bookTab = applyTreeInk(h('button', {
+      class: 'subtree-tab book', type: 'button', 'aria-current': activeId === book.id ? 'location' : null,
+      title: `${book.key}${bookTitle ? ` · ${bookTitle}` : ''} · the book in its own reading order`,
+      onclick: () => go(book.key),
+    }, stIcon('book'), h('span', { class: 'subtree-title', text: book.key })),
+    { tree_id: book.id, tree: book.key, kind: 'literature' });
+    const strip = h('div', { class: 'subtree-tabs' }, bookTab, trees.map((tree) => {
+      const untitled = connectionTitle(tree) === '(untitled)';
+      return treeMenu.wire(applyTreeInk(h('button', {
+        class: 'subtree-tab', type: 'button', 'aria-current': activeId === tree.tree_id ? 'location' : null,
+        'aria-label': subtreeTabLabel(tree), title: connectionTooltip(tree), onclick: () => openConnTree(tree.tree),
+      }, h('span', { class: 'st-num', text: `~${tree.subtree_num}` }),
+      h('span', { class: 'subtree-title' + (untitled ? ' untitled' : ''), text: untitled ? 'untitled' : connectionTitle(tree) }),
+      tree.workspace !== state.workspace ? h('span', { class: `ws-tag ${tree.workspace}`, text: tree.workspace }) : null,
+      tree.locked ? stIcon('lock') : null), { ...tree, kind: 'connection' }), connMenuTree(tree));
+    }));
+    const find = trees.length > 6 ? h('button', {
+      class: 'subtree-tool find', type: 'button', 'aria-haspopup': 'dialog',
+      title: `Find one of the ${trees.length} subtrees of ${book.key}`, 'aria-label': 'Find a subtree',
+      onclick: (event) => openSubtreePicker(event.currentTarget, 'Jump to a subtree',
+        trees.map((tree) => subtreeChoice(tree, () => openConnTree(tree.tree))), true),
+    }, stIcon('find'), h('span', { class: 'st-n', text: String(trees.length) })) : null;
+    const scroll = $('.subtree-tabs', bar)?.scrollLeft ?? 0;
+    bar.replaceChildren(...[strip, find, h('button', {
+      class: 'subtree-tool add', type: 'button', disabled: !ready, 'aria-label': `New subtree of ${book.key}`,
+      title: ready ? `New subtree of ${book.key}, in ${state.workspace}` : 'Waiting for the current subtree list',
+      onclick: () => {
+        const latestBook = literatureContext();
+        if (latestBook?.id === book.id) newConnectionTree(latestBook).catch(fail);
+      },
+    }, stIcon('plus'), trees.length ? null : h('span', { text: 'New subtree' }))].filter(Boolean));
+    strip.scrollLeft = scroll;
+    const active = $('[aria-current]', strip);
+    if (active && active.offsetLeft < strip.scrollLeft) strip.scrollLeft = active.offsetLeft;
+    if (active && active.offsetLeft + active.offsetWidth > strip.scrollLeft + strip.clientWidth) {
+      strip.scrollLeft = active.offsetLeft + active.offsetWidth - strip.clientWidth;
+    }
+    strip.classList?.toggle('overflow', strip.scrollWidth > strip.clientWidth + 1);
+  }
+
+  async function mountInSubtree(card, book, subtree) {
+    const navigation = state.navigation;
+    const current = () => state.navigation === navigation && state.card?.card_id === card.card_id
+      && literatureContext()?.id === book.id && attachmentReady(literatureContext());
+    if (!current()) return;
+    const dest = attachedSubtrees(literatureContext()).find((tree) => tree.tree_id === subtree.tree_id && tree.can_edit_tree);
+    if (!dest) throw new Error(`${subtree.tree} is no longer writable here`);
+    const places = state.homeExtras?.places;
+    const existing = places?.archive_revision === state.connTreesRevision
+      ? coordinateRows(places).find((row) => row.tree_id === dest.tree_id) : null;
+    if (existing) {
+      toast(`${card.address} is already in ${dest.tree} at ${existing.coord}`);
+      openStation(coordId(existing));
+      return;
+    }
+    const tree = await connApi('get_connection_tree', { tree: dest.tree_id, limit: 1, include_connections: false });
+    if (!current()) return;
+    requireCoherent(tree.archive_revision === state.connTreesRevision && tree.tree_id === dest.tree_id);
+    const answer = await connWrite(`Add ${card.address} to ${tree.tree}`, 'place_card', {
+      host: dest.tree_id, parent_coord_id: tree.root_coord_id, edge: 'direct', target_at: card.address,
+    }, current);
+    if (!coordId(answer)) return;
+    if (answer.already_placed) {
+      toast(`${card.address} is already in ${tree.tree}${answer.coord ? ` at ${answer.coord}` : ''}`);
+    }
+    await refresh();
+    if (state.navigation === navigation && actionSubject().kind !== 'pending') openStation(coordId(answer));
+  }
+
+  function addTableToSubtree(anchor) {
+    const book = literatureContext();
+    const navigation = state.navigation;
+    const current = () => {
+      const latestBook = literatureContext();
+      return state.navigation === navigation && state.mode === 'table' && !spreads.previewing()
+        && latestBook?.id === book?.id && attachmentReady(latestBook);
+    };
+    if (!current()) return;
+    const cards = tableCardAddresses();
+    if (!cards.length) { toast('The Table is empty: lay Cards on it first (p)'); return; }
+    openSubtreeMenu(anchor, book, {
+      subject: 'the Table', start: () => treeFromTable(book),
+      add: (tree) => mountTableInSubtree(cards, tree, current),
+    });
+  }
+
+  async function mountTableInSubtree(cards, subtree, current) {
+    if (!current()) return;
+    const dest = attachedSubtrees(literatureContext()).find((tree) => tree.tree_id === subtree.tree_id && tree.can_edit_tree);
+    if (!dest) throw new Error(`${subtree.tree} is no longer writable here`);
+    const tree = await connApi('get_connection_tree', { tree: dest.tree_id, limit: 1, include_connections: false });
+    if (!current()) return;
+    requireCoherent(tree.archive_revision === state.connTreesRevision && tree.tree_id === dest.tree_id);
+    const answer = await connWrite(`Add Table to ${tree.tree}`, 'place_card', {
+      host: dest.tree_id, parent_coord_id: tree.root_coord_id, edge: 'direct', targets: cards,
+    }, current);
+    if (!answer || !current()) return;
+    const placed = answer.placed?.length ?? 0;
+    const already = answer.already_placed?.length ?? 0;
+    toast([`Added ${placed} Card${placed === 1 ? '' : 's'} to ${tree.tree}`,
+      already ? `${already} already there` : null].filter(Boolean).join(' · '));
+    await refresh();
+  }
+
+  function bookCardActions(card) {
+    if (PORTABLE || state.conn || state.tree?.role !== 'literature'
+      || (card.kind !== 'literature' && card.context !== 'regular')) return [];
+    const book = literatureContext();
+    return [h('button', {
+      class: 'btn', type: 'button', text: 'Subtree ▾', 'aria-haspopup': 'dialog', disabled: !attachmentReady(book),
+      title: `Start a subtree of ${book.key} with this Card, or add it to one`,
+      onclick: (event) => {
+        if (!attachmentReady(book)) return;
+        openSubtreeMenu(event.currentTarget, book, {
+          subject: 'this Card', start: () => treeFromCard(card, book), add: (tree) => mountInSubtree(card, book, tree),
+        });
+      },
+    })];
   }
 
   /** Delete a whole tree of any role: the same plan as deleting its root Card, then its word. */
   async function deleteTree(tree) {
     if (notInPortable('Deleting a tree')) return;
+    const { tree_id: treeId, attached_tree_id: attachedTreeId, attached_to: attachedTo } = tree;
     const plan = await api('delete', { at: tree.root });
     const ok = await confirmPlan(`Delete tree ${tree.root}`, plan.lines, plan.confirm);
     if (!ok) return;
     const result = await api('delete', { at: tree.root, confirm: plan.confirm, plan_hash: plan.plan_hash });
-    const here = (state.conn && state.conn.tree && state.conn.tree.tree === tree.root)
-      || (state.card && CONN.treeOf(state.card.address) === CONN.treeOf(tree.root));
+    const host = state.conn?.tree || state.tree;
+    const here = host && (treeId && host.tree_id ? host.tree_id === treeId : host.tree === CONN.treeOf(tree.root));
+    const navigation = state.navigation;
+    const selected = () => state.navigation === navigation && actionSubject().kind !== 'pending';
     toast(`deleted tree ${tree.root}: ${result.deleted} card${result.deleted === 1 ? '' : 's'}`);
-    if (here && actionSubject().kind !== 'pending') go(null);
-    await refresh();
+    if (!here || !selected()) { await refresh(); return; }
+    await refresh(undefined, { followRemoved: false });
+    if (selected()) go(literatureBook(attachedTreeId, attachedTo)?.root ?? null);
   }
 
   /** The cabinet's third section: the Connection trees of the current Workspace. */
@@ -2740,7 +3030,8 @@
 
   function syncConnectionDrawers() {
     connectionTreesSig = JSON.stringify((state.connTrees || []).map((tree) =>
-      [tree.workspace, tree.tree, tree.title, tree.untitled, tree.locked, tree.mounted, tree.native, tree.purpose, tree.counts, treeAppearanceSignature(tree)]));
+      [tree.workspace, tree.tree, tree.title, tree.untitled, tree.locked, tree.mounted, tree.native, tree.purpose, tree.counts,
+        tree.attached_to, tree.attached_tree_id, tree.subtree_num, connectionTooltip(tree), treeAppearanceSignature(tree)]));
     const filter = $('#connection-filter')?.value.toLowerCase() || '';
     const key = `${state.workspace}\0${filter}\0${connectionTreesSig}`;
     if (key !== connectionRailKey) {
@@ -2765,13 +3056,13 @@
     box.replaceChildren(...(trees.length ? trees.map((t) => {
       const el = h('button', {
         class: 'drawer connection' + (t.locked ? ' locked' : ''),
-        title: `${CONN.treeLabel(t)}${t.locked ? ' — locked tree' : ''} · right-click for the tree menu`,
+        title: connectionTooltip(t),
         'aria-haspopup': 'menu',
         dataset: { tree: t.tree },
         onclick: () => { openConnTree(t.tree); openRail(false); },
       },
         h('span', { class: 'addr', text: t.tree }),
-        h('span', { class: 't' + (t.untitled ? ' untitled' : ''), text: t.untitled ? '(untitled)' : (t.title || '(untitled)') }),
+        h('span', { class: 't' + (connectionTitle(t) === '(untitled)' ? ' untitled' : ''), text: connectionTitle(t) }),
         h('span', { class: 'n', text: t.locked ? 'locked' : String(t.mounted + t.native) }),
         h('span', { class: 'x', text: (t.purpose ? `${t.purpose} · ` : '') + t.counts }),
       );
@@ -2803,7 +3094,7 @@
         ? 'At a station, del unplaces this station; to delete a Card, open it at home first'
         : `usage at a station: ${name}`);
     }
-    if (!s.can_edit_placement) throw new Error('This tree is read-only here');
+    if (!canEditCoordinate(s)) throw new Error('This tree is read-only here');
     if (name === 'n') return mountHere();
     if (root) throw new Error(name === 'b' ? 'The root takes no Side branch' : 'The root stays');
     if (name === 'b') return mountHere(undefined, true);
@@ -2812,19 +3103,21 @@
   }
 
   // --------------------------------------------------------------- routing
+  const opensConnectionLocation = (address, overview = state.overview) => !address.includes('#')
+    && (!PORTABLE || address.includes('/') || address === overview?.trees?.[0]?.tree);
   let goSequence = 0;
   async function go(address, { requireTarget = false } = {}) {
     const sequence = ++goSequence;
     // A Connection-tree root, a coordinate or a station bookmark opens the station view.
-    if (address && /^~\d+$/.test(address)) return openConnTree(address);
     if (address && /\+\d+$/.test(address)) return go(address.split('+')[0], { requireTarget });
-    if (address && /^~\d+\//.test(address)) return openConnTree(address);
     if (address && /^place:/.test(address)) return openStation(address.slice(6));
+    const connection = CONN.roleOf(address) === 'connection';
+    if (connection && opensConnectionLocation(address)) return openConnTree(address);
     const occurrence = address && state.byCoordId.get(state.tree?.byCoord?.get(address));
     if (occurrence && occurrence.is_filing === false && !state.byAddress.has(address)) {
       return openStation(coordId(occurrence));
     }
-    if (address && !lookupNode(address)) {
+    if (address && !connection && !lookupNode(address)) {
       const navigation = state.navigation;
       const before = location.hash;
       let target;
@@ -2859,6 +3152,7 @@
   }
 
   async function route() {
+    closeSubtreePicker();
     const hash = location.hash;
     let parsed;
     try { parsed = CONN.parseHash(hash); } catch (error) { fail(error); return; }
@@ -2873,22 +3167,22 @@
     try {
       const pointer = parsed.value;
       if (pointer && /\+\d+$/.test(pointer)) { go(pointer.split('+')[0]); return; }
-      if (parsed.kind === 'card' && /^~\d+$/.test(pointer)) { openConnTree(pointer); return; }
+      const connection = CONN.roleOf(pointer) === 'connection';
+      if (parsed.kind === 'card' && connection && opensConnectionLocation(pointer)) { openConnTree(pointer); return; }
       if (hash !== state.routeHash) finder.close();
       const target = parsed.kind === 'place' ? 'place:' + pointer : pointer;
       nav.arrive(target);
       showPending(target, seq);
-      if (parsed.kind === 'card' && /^~\d+#\d+$/.test(pointer)) {
+      if (parsed.kind === 'card' && connection && pointer.includes('#')) {
         const listed = await connApi(coordinateRead(), { at: pointer }, signal);
         if (!current()) return;
-        const canOpenHome = listed.home;
-        if (canOpenHome && !listed.home.startsWith('~')) { go(listed.home); return; }
+        const homeRole = listed.home_role ?? CONN.roleOf(listed.home);
+        if (listed.home && homeRole !== 'connection') { go(listed.home); return; }
         const rows = coordinateRows(listed);
-        const home = rows.find((p) => listed.filing_coord_id
-          ? coordId(p) === listed.filing_coord_id : p.origin === 'native' && p.host === pointer.split('#')[0]);
-        const target = home || (PORTABLE ? rows[0] : null);
-        if (target) openStation(coordId(target));
-        else go(canOpenHome && listed.home !== pointer ? listed.home : null);
+        const filingId = listed.filing_coord_id
+          ?? coordId(rows.find((p) => p.is_filing ?? (p.origin === 'native' && p.host === CONN.treeOf(pointer))));
+        if (filingId || (PORTABLE && rows.length)) openStation(filingId || coordId(rows[0]));
+        else go(listed.home && listed.home !== pointer ? listed.home : null);
         return;
       }
       for (let attempt = 0; current(); attempt++) {
@@ -3100,9 +3394,12 @@
     };
     if (parsed.kind !== 'card') return readStation(parsed, treeRead, signal);
     const pointer = parsed.value;
+    if (CONN.roleOf(pointer) === 'connection' && opensConnectionLocation(pointer, overview)) {
+      return readStation({ kind: 'conn', value: pointer }, treeRead, signal);
+    }
     // A part shared by several models opens as a member of the model the reader came from.
     const via = state.card?.model?.head?.address;
-    const predictedTree = pointer.includes('/') ? addressTree(pointer)
+    const predictedTree = PORTABLE ? overview?.trees?.[0]?.tree : pointer.includes('/') ? addressTree(pointer)
       : ((overview === state.overview ? state.overviewTreesById.has(pointer) : overview?.trees.some((tree) => tree.tree === pointer))
         ? pointer : null);
     const revision = overview?.revision ?? cardRevision();
@@ -3113,13 +3410,14 @@
     const guessed = predictedTree && (options.fresh || !cachedTree(predictedTree, revision))
       ? treeRead(predictedTree, revision).then((entry) => ({ entry }), (error) => ({ error })) : null;
     const card = await cardRead;
+    const homeTree = PORTABLE ? (overview?.trees?.[0]?.tree ?? card.tree) : (card.home_tree_key ?? card.tree);
     const selectedTree = async () => {
-      if (guessed && card.tree === predictedTree) {
+      if (guessed && homeTree === predictedTree) {
         const { entry, error } = await guessed;
         if (error) throw error;
         if (sameRevision(entry, card.archive_revision)) return entry;
       }
-      return treeRead(card.tree, card.archive_revision);
+      return treeRead(homeTree, card.archive_revision);
     };
     const [prepared, places] = await Promise.all([
       selectedTree(),
@@ -3128,15 +3426,22 @@
     ]);
     const tree = prepared.preparedTree;
     requireCoherent(sameRevision(card, tree.archive_revision) && sameRevision(places, tree.archive_revision));
-    const station = tree.byId?.get(tree.byCoord?.get(card.address));
+    if (!PORTABLE && card.home_tree_id && tree.tree_id) requireCoherent(card.home_tree_id === tree.tree_id);
+    const stationPath = PORTABLE ? tree.byHome?.get(card.address) : card.address;
+    const station = tree.byId?.get(tree.byCoord?.get(stationPath));
     if (station) verifyStation(card, station, tree);
-    return { pointer: card.address, card, tree, prepared, station, homeExtras: { address: card.address, places }, workspace: card.workspace };
+    return { pointer: card.address, card, tree, prepared, station,
+      activeCoordId: PORTABLE && stationPath !== card.address ? coordId(station) : null,
+      homeExtras: { address: card.address, places }, workspace: tree.workspace ?? card.workspace };
   }
 
   function commitReader(selection, hash) {
+    const previousCrossingHost = literatureContext()?.id ?? state.tree?.tree_id ?? state.tree?.tree;
     const { card = null, prepared = null, conn = null, pointer = null, activeCoordId = null, homeExtras = null, workspace } = selection;
     Object.assign(state, { card, conn, pointer, activeCoordId, homeExtras, routeHash: hash, lensHome: null, companionHome: null });
     setMapTree(prepared);
+    const crossingHost = literatureContext()?.id ?? state.tree?.tree_id ?? state.tree?.tree;
+    if (crossingHost !== previousCrossingHost) state.crossSourceTreeId = null;
     if (card) {
       rememberCardAppearance(card);
       rememberStyles(homeExtras?.places?.styles, homeExtras?.places?.archive_revision ?? card.archive_revision);
@@ -3278,9 +3583,12 @@
           if (selected() && reader.error && !missingCardErr && !missingPlaceErr) throw reader.error;
           const wasOnTable = state.card && spreads.has(state.card.address);
           const locksMoved = overview.locks !== state.locksPrint;
+          const listingMoved = state.connTreesRevision !== listing.archive_revision;
+          if (listingMoved) closeSubtreePicker();
           if (!initial) takeOverview(overview, prints);
           committed = true;
           state.connTrees = listing.trees;
+          state.connTreesRevision = listing.archive_revision;
           rememberStyles(listing.styles, listing.archive_revision);
           for (const tree of listing.trees) rememberTreeAppearance({ ...tree, archive_revision: listing.archive_revision });
           const spreadChanged = remote && spreads.take(remote, spreadStamp);
@@ -3301,8 +3609,16 @@
           if (missingPlaceErr) {
             if (!followRemoved) return;
             fail(reader.error);
-            if (host && listing.trees.some((tree) => tree.tree === host.tree)) openConnTree(host.tree);
-            else go(state.activeCoordId ? state.card?.address : null);
+            const survivingHost = state.conn && listing.trees.find((tree) => host.tree_id
+              ? tree.tree_id === host.tree_id : tree.tree === host.tree);
+            if (survivingHost) openConnTree(survivingHost.tree);
+            else if (state.conn) go(literatureBook(host.attached_tree_id, host.attached_to)?.root ?? null);
+            else {
+              const mapHost = host.tree_id
+                ? overview.trees.find((tree) => tree.tree_id === host.tree_id)
+                : state.overviewTreesById.get(host.tree);
+              go(mapHost?.root ?? null);
+            }
             return;
           }
           const selection = selected() && reader.selection;
@@ -3314,8 +3630,9 @@
           renderTopbar();
           renderRail();
           if (!state.navigation?.pending) {
-            if (selection || !initial || (!state.card && !state.conn) || state.mode === 'table') renderStage();
-            if (selection || locksMoved || (state.card && wasOnTable !== spreads.has(state.card.address))) paintReader();
+            const attachmentMoved = listingMoved && literatureContext();
+            if (selection || !initial || attachmentMoved || (!state.card && !state.conn) || state.mode === 'table') renderStage();
+            if (selection || locksMoved || attachmentMoved || (state.card && wasOnTable !== spreads.has(state.card.address))) paintReader();
             else if (state.card && (initial || changed || spreadChanged)) {
               const card = state.card;
               setTimeout(() => { if (state.card === card) requestDistant(); }, 0);
@@ -4018,8 +4335,10 @@
   function renderRail() {
     const trees = state.overview.trees.filter((tree) => (tree.workspace || 'human') === state.workspace);
     const locks = effectiveLocks();
+    const counts = subtreeCounts();
     const treesSig = JSON.stringify([state.overview.workspaces, trees.map((tree) =>
-      [tree.tree, tree.root, tree.kind, tree.title, tree.excerpt, tree.count, tree.locked, tree.literature_type, tree.literature_types, treeAppearanceSignature(tree)])]);
+      [tree.tree, tree.root, tree.kind, tree.title, tree.excerpt, tree.count, tree.locked, tree.literature_type,
+        tree.literature_types, counts.get(tree.tree_id), treeAppearanceSignature(tree)])]);
     const locksSig = JSON.stringify([locks.locks.filter((lock) => !lock.unlocked_at)
       .map((lock) => [lock.root, lock.lock_id, lock.seal, lock.seal_intact]), locks.integrity]);
     const railKey = `${state.workspace}\0${treesSig}\0${locksSig}`;
@@ -4052,7 +4371,9 @@
       },
         h('span', { class: 'addr', text: tree.root }),
         h('span', { class: 't', text: tree.title || '(untitled)' }),
-        h('span', { class: 'n', text: tree.locked ? `${tree.count} · locked` : String(tree.count) }),
+        h('span', { class: 'drawer-counts' },
+          subtreeCountPill(counts.get(tree.tree_id)),
+          h('span', { class: 'n', text: tree.locked ? `${tree.count} · locked` : String(tree.count) })),
         tree.excerpt ? h('span', { class: 'x', text: tree.excerpt }) : null,
         lockBand('drawer', tree, lock),
       );
@@ -4156,6 +4477,7 @@
   })();
 
   function setMode(mode) {
+    closeSubtreePicker();
     state.mode = mode;
     store.set('zt-mode', mode);
     for (const button of document.querySelectorAll('.seg [data-mode]')) {
@@ -4190,10 +4512,71 @@
   /** A Card's edges as the views draw them now: its ordinary Links, and its Term uses when shown. */
   const edgesOf = (address) => ZtLayout.edgeSplit(state.byAddress.get(address), state.termEdges);
 
+  let crossingSourceSignature;
+  function renderCrossingSource() {
+    const select = $('#cross-source');
+    const book = literatureContext();
+    const sources = new Map();
+    for (const tree of [...Object.values(state.tree?.crossings || {}), ...attachedSubtrees(book)]) {
+      if (tree.tree_id) sources.set(tree.tree_id, tree);
+    }
+    if (!state.conn && state.crossSourceTreeId && (!book?.id || state.connTreesRevision === book.revision)
+      && !sources.has(state.crossSourceTreeId)) state.crossSourceTreeId = null;
+    select.hidden = !!state.conn || !onMap() || !sources.size || !state.crossEdges;
+    if (select.hidden) return;
+    const options = Array.from(sources, ([id, tree]) => [id, `${tree.tree} · ${connectionTitle(tree)}`])
+      .sort((a, b) => a[1].localeCompare(b[1], undefined, { numeric: true }));
+    const signature = JSON.stringify(options);
+    if (signature !== crossingSourceSignature) {
+      crossingSourceSignature = signature;
+      select.replaceChildren(h('option', { value: '', text: 'All crossings' }),
+        ...options.map(([id, label]) => h('option', { value: id, text: label })));
+    }
+    select.value = state.crossSourceTreeId ?? '';
+  }
+
+  function crossingExits(card, coordinate = card.coordinate) {
+    return CONN.exitsAt(state.tree?.crossings, coordId(coordinate) || card.address);
+  }
+
+  function jumpToCrossing(anchor, exit, card) {
+    if (actionSubject().kind === 'pending') return;
+    const ids = exit.stations || [];
+    if (ids.length === 0) { openConnTree(exit.tree); return; }
+    if (ids.length === 1) { openStation(ids[0]); return; }
+    const stations = state.tree?.crossings?.[exit.tree]?.stations || [];
+    const choices = stations.filter((station) => ids.includes(coordId(station))).map((station) => ({
+      label: station.coord, detail: lookupNode(station.address)?.title ?? card.title,
+      run: () => openStation(coordId(station)),
+    }));
+    openSubtreePicker(anchor, `Choose a station in ${exit.tree}`, choices);
+  }
+
+  function crossingExitLink(exit, card, mapPill = false) {
+    const label = `${exit.tree} · ${exit.n} exit${exit.n === 1 ? '' : 's'}`;
+    const open = (event) => { event.stopPropagation(); jumpToCrossing(event.currentTarget, exit, card); };
+    const el = h(mapPill ? 'span' : 'button', {
+      class: 'cross-exit', text: mapPill ? `${exit.tree} ↗` : label, title: label, 'aria-label': label,
+      'aria-haspopup': exit.stations?.length > 1 ? 'dialog' : null,
+      type: mapPill ? null : 'button', role: mapPill ? 'button' : null, tabindex: mapPill ? '0' : null,
+      onclick: open,
+      onkeydown: mapPill ? (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(event); } } : null,
+    });
+    return applyTreeInk(el, { tree_id: exit.tree_id, tree: exit.tree, kind: 'connection' });
+  }
+
   function renderStage() {
     if (!state.overview) return;
+    const book = literatureContext();
+    renderSubtreeSwitcher(book);
+    renderCrossingSource();
     const connView = !!(state.conn && state.mode === 'map');
-    $('#conn-bar').hidden = !connView;
+    const bookView = state.mode === 'map' && state.tree?.role === 'literature' && !PORTABLE;
+    $('#conn-bar').hidden = !(connView || bookView);
+    if (bookView) {
+      const catalogBook = literatureBook(book.id, book.key);
+      renderMapTreeMenu(catalogBook ?? { ...state.tree, locked: !!ZtLock.activeLock(effectiveLocks(), state.tree.root) });
+    }
     if (connView) {
       // The stations are index cards in the same focus lens as a Topic or Literature tree, each on
       // the card stock of the tree it comes from; the tree connections are the focus's Links.
@@ -4208,7 +4591,7 @@
       lens.hidden = false;
       lens.classList.toggle('on', state.expandAll);
       lens.querySelector('span').textContent = state.expandAll ? 'Whole tree' : 'Focus';
-      renderConnBar();
+      renderMapTreeMenu(connMenuTree(conn.tree));
       map.render();
       const total = conn.map.cards.length;
       const shown = map.shownCount();
@@ -4227,6 +4610,10 @@
     const previewing = spreads.previewing();
     $('#stage-title').hidden = onTableMode && previewing;
     $('#table-tools').hidden = !onTableMode || previewing;
+    const subtreeSpread = $('#subtree-spread');
+    subtreeSpread.hidden = !onTableMode || !book?.key || !!PORTABLE;
+    subtreeSpread.disabled = !attachmentReady(book);
+    if (book?.key) subtreeSpread.title = `Start a subtree of ${book.key} with the Cards on the Table, or add them to one`;
     $('#viewport').classList.toggle('table-mode', onTableMode);
     $('#app').classList.toggle('at-table', onTableMode);
     if (!onTableMode) { $('#table-empty').hidden = true; $('#table-hand').hidden = true; $('#ask-bar').hidden = true; }
@@ -4285,8 +4672,9 @@
     const agent = state.workspace === 'agent';
     const trees = state.overview.trees.filter((tree) => (tree.workspace || 'human') === state.workspace);
     const connections = (state.connTrees || []).filter((tree) => tree.workspace === state.workspace);
+    const counts = subtreeCounts();
     const signature = JSON.stringify([state.workspace, state.locksPrint, [...trees, ...connections].map((tree) =>
-      [tree, treeAppearanceSignature(tree)])]);
+      [tree, counts.get(tree.tree_id), tree.kind === 'literature' || !tree.attached_to ? null : connectionTooltip(tree), treeAppearanceSignature(tree)])]);
     if (signature === deskSignature) return;
     deskSignature = signature;
     const zone = (kind) => trees.filter((tree) => tree.kind === kind);
@@ -4314,6 +4702,7 @@
           h('span', { class: 'foot' },
             h('span', { class: 'types' },
               h('span', { class: 'count', text: `${tree.count} card${tree.count === 1 ? '' : 's'}` }),
+              subtreeCountPill(counts.get(tree.tree_id)),
               tally('event', tree.events),
               tally('finding', tree.findings),
               tally('model', tree.models),
@@ -4370,14 +4759,14 @@
       const count = (t.mounted || 0) + (t.native || 0);
       const el = h('button', {
         class: 'stack connection' + (t.locked ? ' locked' : ''), onclick: () => openConnTree(t.tree),
-        title: `${CONN.treeLabel(t)}${t.locked ? ' — locked tree' : ''} · right-click for the tree menu`, 'aria-haspopup': 'menu',
+        title: connectionTooltip(t), 'aria-haspopup': 'menu',
       },
         count > 6 ? h('span', { class: 'sheet s4' }) : null,
         count > 2 ? h('span', { class: 'sheet s3' }) : null,
         count > 1 ? h('span', { class: 'sheet s2' }) : null,
         h('span', { class: 'face' },
           h('span', { class: 'kind', text: `Connection · ${t.tree}` }),
-          h('span', { class: 't' + (t.untitled ? ' untitled' : ''), text: t.untitled ? '(untitled)' : (t.title || '(untitled)') }),
+          h('span', { class: 't' + (connectionTitle(t) === '(untitled)' ? ' untitled' : ''), text: connectionTitle(t) }),
           h('span', { class: 'x', text: (t.purpose ? `${t.purpose} · ` : '') + (t.counts || '') }),
           h('span', { class: 'foot' }, h('span', { class: 'types' },
             h('span', { class: 'count', text: `${count} station${count === 1 ? '' : 's'}` }))),
@@ -4422,7 +4811,14 @@
     const keyOf = (path) => state.tree?.byCoord?.get(path) || path;
     const pathOf = (key) => state.byCoordId.get(key)?.coord || key;
 
-    const STAGE_TOP = 62;
+    const stageTop = () => {
+      const switcher = $('#subtree-switcher');
+      const barBottom = $('.stage-bar')?.offsetHeight ?? 60;
+      if (switcher.hidden) return Math.max(62, barBottom + 2);
+      // The tabs sit just under the bar, however many rows its tools take now.
+      switcher.style.top = `${barBottom - 2}px`;
+      return barBottom - 2 + switcher.offsetHeight + 8;
+    };
     const GLIDE_LIMIT = 150; // more moving cards than this snap (#240)
     const lerp = (a, b, t) => a + (b - a) * t;
     // Half a screen of margin around the view is drawn too, so a pan never shows a hole.
@@ -4453,7 +4849,8 @@
       const places = appearance.missing ? { list: [{ coord: card.address, tree: state.tree.tree, current: true, status: 'missing' }] }
         : placesOf(home, { id: coordId(occurrence), coord: card.address, tree: state.tree.tree }, appearance);
       const others = Math.max(0, (occurrence?.places ?? places.list.length) - places.list.length);
-      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, external, card.excerpt, occurrence?.repeatCount, occurrence?.gloss, others, placesKey(places), appearanceSignature(appearance)].join('\u0001');
+      const exits = n.lod === 'focus' && !appearance.missing ? crossingExits(card) : [];
+      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, external, card.excerpt, occurrence?.repeatCount, occurrence?.gloss, others, placesKey(places), appearanceSignature(appearance), JSON.stringify(exits)].join('\u0001');
       setClass(el, ['node', n.lod, 'role-' + n.role,
         appearance.missing ? 'missing' : '',
         card.edge === 'root' ? 'root ' + card.kind : '',
@@ -4489,6 +4886,7 @@
             card.inbound ? h('span', { class: 'badge in', title: `Referred by ${card.inbound}`, text: '←' + card.inbound }) : null,
             external ? h('span', { class: 'badge', title: 'Links to other trees', text: '↗' + external }) : null,
             fold,
+            exits.map((exit) => crossingExitLink(exit, card, true)),
           ),
         ),
         title,
@@ -4739,7 +5137,8 @@
       const { w: vw, h: vh } = viewportSize();
       const b = view.bounds;
       const f = view.index.get(view.focus);
-      const room = { w: vw - 64, h: vh - STAGE_TOP - 56 };
+      const top = stageTop();
+      const room = { w: vw - 64, h: vh - top - 56 };
       const reach = 110; // Link arcs swing out to the right of the cards.
       let x; let y;
       if ((b.w + reach) * k <= room.w) x = 32 + (room.w - (b.w + reach) * k) / 2;
@@ -4750,10 +5149,10 @@
         const hi = 32 - f.x * k;
         x = Math.min(40, Math.max(lo, Math.min(hi, vw - 32 - b.w * k)));
       }
-      if (b.h * k <= room.h) y = STAGE_TOP + (room.h - b.h * k) / 2;
+      if (b.h * k <= room.h) y = top + (room.h - b.h * k) / 2;
       else {
-        y = STAGE_TOP + room.h * 0.36 - (f.y + f.h / 2) * k;
-        y = Math.min(STAGE_TOP + 10, Math.max(vh - 56 - b.h * k, y));
+        y = top + room.h * 0.36 - (f.y + f.h / 2) * k;
+        y = Math.min(top + 10, Math.max(vh - 56 - b.h * k, y));
       }
       return { x, y, k };
     }
@@ -4821,7 +5220,7 @@
           state.tree.crossIndex = CONN.crossingIndex(state.tree.crossings);
           state.tree.crossIndexOf = state.tree.crossings;
         }
-        for (const line of CONN.visibleCrossings(state.tree.crossIndex, view.focus, hovered, state.crossEdges)) {
+        for (const line of CONN.visibleCrossings(state.tree.crossIndex, view.focus, hovered, state.crossEdges, state.crossSourceTreeId)) {
           const candidates = (id, at, targets) => targets.length ? targets : [keyOf(at), id];
           const fromKeys = candidates(line.fromId, line.from, line.fromTargets);
           const toKeys = candidates(line.toId, line.to, line.toTargets);
@@ -5022,10 +5421,11 @@
       },
       // The stage counts the lens's Cards, not its bundles and not the drawn elements.
       shownCount: () => (view ? view.nodes.filter((n) => n.kind !== 'bundle').length : 0),
+      repaintCrossings() { if (view && onMap()) paintEdges(drawn); },
       fit() {
         if (!view) return;
         const { w: vw, h: vh } = viewportSize();
-        const room = { w: vw - 64, h: vh - STAGE_TOP - 56 };
+        const room = { w: vw - 64, h: vh - stageTop() - 56 };
         const k = Math.max(0.22, Math.min(1.1, room.w / (view.bounds.w + 110), room.h / view.bounds.h));
         const target = cameraTarget(k);
         // Draw what the fitted view will show before the camera starts to move.
@@ -7209,6 +7609,10 @@
     const kindLabel = { topic: 'Topic', literature: 'Literature', regular: 'Card' }[card.kind];
     const md = renderedBody(card);
     const regular = card.context === 'regular';
+    const station = subject.connection ? subject.station : null;
+    const mounted = station && (station.is_filing === false
+      || (station.is_filing == null && station.origin !== 'native' && station.origin !== 'root'));
+    const exits = station ? [] : crossingExits(card, subject.station);
     const appearance = cardAppearance(card, {
       host: state.conn?.tree ?? state.tree, station: subject.station ?? currentCoordinate(),
     });
@@ -7308,7 +7712,7 @@
         actionButton(rootTree ? 'Style Card' : 'Style', null, () => openCardStyle(card), {
           disabled: !!PORTABLE || !card.can_style_card || appearance.missing, title: 'Choose a style for this Card',
         }),
-        rootTree ? actionButton('Tree appearance', null, () => openTreeAppearance(rootTree), {
+        rootTree && !mounted ? actionButton('Tree appearance', null, () => openTreeAppearance(rootTree), {
           disabled: !canStyleTree(rootTree), title: 'Choose the appearance of this Tree',
         }) : null,
         card.workspace === 'agent' && ZtFeatures.allows(state.features, 'reply') ? actionButton('Reply', 'r', replyTo, {
@@ -7320,6 +7724,14 @@
           title: 'Use one existing Bridge report as the distant slot’s first source; it is read only and no proposal is applied',
           cls: 'bridge-btn',
         }) : null,
+        mounted ? actionButton('Open at Home', null, () => excursion(station), { title: `Open ${card.address} at its Filing Coordinate` }) : null,
+        ...bookCardActions(card),
+        station && !PORTABLE ? moreButton([
+          ['New Connection tree from this Card', () => treeFromCard(card)],
+          station.edge === 'root' && !untitledRoot(card)
+            ? ['Clear title', () => clearRootTitle(card), false,
+                (subject.connection && !subject.station.can_edit_card ? 'This Card is read-only here' : ZtLock.writeGate(card, 'edit', effectiveLocks()).why || null)] : null,
+        ], 'Card ▾') : null,
         // The Card's own actions above, the actions of the tree it is read in below the rule.
         h('span', { class: 'act-sep', 'aria-hidden': 'true' }),
         ...(subject.connection ? stationTreeActions() : [
@@ -7333,6 +7745,8 @@
         ]),
         ]),
       ),
+      exits.length ? h('nav', { class: 'cross-exits', 'aria-label': 'Crossing exits' },
+        exits.map((exit) => crossingExitLink(exit, card))) : null,
       card.context === 'tree-root' ? lockLine(card) : null,
       cardLockLine(card),
       h('details', {
@@ -10740,6 +11154,14 @@
     async function run(id, tree, x, y) {
       if (id === 'open') { if (tree.kind === 'connection') openConnTree(tree.root); else go(tree.root); openRail(false); return; }
       if (id === 'appearance') { await openTreeAppearance(tree); return; }
+      if (id === 'purpose') {
+        if (notInPortable('Editing a Connection tree') || !tree.can_edit_tree) return;
+        const purpose = await promptValue(`Edit purpose of ${tree.root}`, 'Leave blank to clear the purpose.', tree.purpose);
+        if (purpose === null) return;
+        await connApi('edit_connection_tree', { tree: tree.tree_id ?? tree.root, purpose: purpose || null });
+        await refresh();
+        return;
+      }
       if (id === 'delete') { await deleteTree(tree); return; }
       if (id === 'shelf') { open(tree, x, y, 'shelf'); return; }
       if (id.startsWith('shelf:')) { await setLiteratureType(tree.root, id.slice(6)); return; }
@@ -10763,6 +11185,7 @@
       const [first, ...lockRows] = ZtLock.treeActions(tree.root, tree.locked, effectiveLocks());
       return [first, { id: 'export', label: 'Export tree', note: 'a folder that reads by itself' },
         { id: 'appearance', label: 'Tree appearance…', disabled: !canStyleTree(tree) },
+        ...(tree.kind === 'connection' && !PORTABLE ? [{ id: 'purpose', label: 'Edit purpose…', disabled: !tree.can_edit_tree }] : []),
         ...(tree.kind === 'literature' ? [{ id: 'shelf', label: 'Literature type', note: current.label }] : []), ...lockRows,
         { id: 'delete', label: 'Delete tree…', note: tree.locked ? 'unlock first' : 'review, then delete', danger: true, disabled: !!tree.locked }];
     }
@@ -12411,7 +12834,7 @@
       if (subject.connection) {
         const s = occurrence;
         // The keys do what the station's buttons do, under the same permission.
-        const editHost = s.can_edit_placement;
+        const editHost = canEditCoordinate(s);
         switch (event.key) {
           case 'n': return editHost ? run(() => runCommand('n')) : undefined;
           case 'b': return editHost && s.edge !== 'root' ? run(() => runCommand('b')) : undefined;
@@ -12571,9 +12994,21 @@
     $('#lens-toggle').addEventListener('click', () => setExpandAll(!state.expandAll));
     $('#term-toggle').addEventListener('click', () => setTermEdges(!state.termEdges));
     $('#cross-toggle').addEventListener('click', () => setCrossEdges(!state.crossEdges));
+    // The subtree tabs sit just under the stage bar, however many rows its tools take.
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => {
+        $('#subtree-switcher').style.top = `${$('.stage-bar').offsetHeight - 2}px`;
+      }).observe($('.stage-bar'));
+    }
+    $('#cross-source').addEventListener('keydown', (event) => event.stopPropagation());
+    $('#cross-source').addEventListener('change', (event) => {
+      state.crossSourceTreeId = event.currentTarget.value || null;
+      map.repaintCrossings();
+    });
     $('#spread-pick').addEventListener('click', () => showSpreads());
     $('#file-spread').addEventListener('click', () => fileSpread().catch(fail));
     $('#tree-spread').addEventListener('click', () => treeFromTable().catch(fail));
+    $('#subtree-spread').addEventListener('click', (event) => addTableToSubtree(event.currentTarget));
     $('#ask-open').addEventListener('click', () => askBox('').catch(fail));
     $('#ask-keep').addEventListener('click', () => keepAskSpread().catch(fail));
     $('#ask-cancel').addEventListener('click', () => cancelAskSpread());

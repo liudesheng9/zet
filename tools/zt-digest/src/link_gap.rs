@@ -40,7 +40,7 @@ pub(crate) const POSITION_PREFIX: &str = "在全书中的位置";
 /// A Literature Card (`<citation-key>`) or an anchor (`<citation-key>/<n>`): a source place,
 /// never a semantic Link target. The same shape the checker's L1 rule uses.
 static BOOK_PLACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[^\d/|][^/|]*(?:/\d+)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[^\d/|~][^/|~]*(?:/\d+)?$").unwrap());
 
 /// Whether an address is a source place: the book Card or one of its anchors.
 pub(crate) fn is_book_place(target: &str) -> bool {
@@ -495,6 +495,15 @@ fn read_once(zt: &mut Zt, book: &str, addresses: &[String]) -> Result<Facts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_addresses_are_not_book_places() {
+        for target in ["~1", "~1#4", "Hart1995~1", "Hart1995~1/2", "Hart1995~1#4"] {
+            assert!(!is_book_place(target), "{target}");
+        }
+        assert!(is_book_place("Hart1995"));
+        assert!(is_book_place("Hart1995/2"));
+    }
 
     fn idea(address: &str, parent: &str, body: &str, kinds: Value) -> Value {
         json!({

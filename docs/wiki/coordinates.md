@@ -10,6 +10,7 @@ paths:
   - "tests/coordinate_*.rs"
   - "tests/topic_attachments.rs"
   - "tests/gui_coordinates.rs"
+  - "tests/literature_subtrees.rs"
   - "tests/multi_coord_*.rs"
 synced: cbd3c82ebe3b
 updated: 2026-12-08
@@ -160,3 +161,4 @@ cargo test --bin zt gui::tests::the_connection
 - 2026-11-28: First-Class Multi-Coordinate Cards (`docs/multi-coordinate-cards-proposal.md`, `P1`–`P5`): Schema v2 (`coordinates_schema_version = "2"`, Writer Epoch 2, `PRAGMA foreign_keys = ON`), commit-enforced `filing_coord_id` floor, sparse `slot` preservation, atomic v1 → v2 migration with indexed bulk materialization (~10s on a 62,322-Card copy of `D:\zt`), `MC1` `+k` retirement, `MC3` Literature admission, `MC4` `model`/`term` splice guard & Secondary-Coordinate link refusal, 9 new Coordinate MCP tools, Locks v2 dual `OLD`/`NEW` triggers & per-`coord_id` drift review, GUI `coord_id` keying & `×N` badges, unified Session Coordinate verbs, Dump v2 & Portable v4.
 - 2026-11-26: zt 0.70.0, free Connection trees (`docs/connection-trees-free-proposal.md`).
 - 2026-11-24: zt 0.65.0–0.68.0, initial Multi-tree coordinates Phases 1–4.
+- 2026-12-11: **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`, schema v5): `Handle` & `Coordinate` grammar extended with attached subtree handles (`<citation_key>~<n>`, `<key>~<n>#<m>`, `<key>~<n>/<k>`); `trees` adds `attached_tree_id`, `subtree_num`, `next_subtree_seq`; atomic per-book subtree allocation; Citation-key rename & Literature refile cascade across attached subtree handles while keeping `~` handles permanent; lock triggers & `tree_lock` member validation across both standalone and attached handles; parent book delete / `--keep-root` refusal while any attached subtree exists (`tests/literature_subtrees.rs`).

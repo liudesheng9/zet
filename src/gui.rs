@@ -417,6 +417,16 @@ struct App {
     projections: Projections,
 }
 
+struct MapCoordinates {
+    tree: Option<crate::coord::TreeRecord>,
+    attached_to: Option<String>,
+    coordinates: Value,
+    coordinate_cards: Value,
+    connections: Value,
+    elsewhere: Value,
+    crossings: Value,
+}
+
 /// The optional Bridge-report projection behind `/api/distant` (§10.3, D257-D261; S20).
 ///
 /// The reader selects one existing immutable report once; this keeps that choice's projection in
@@ -1593,8 +1603,11 @@ impl App {
                 snapshot = self.snapshots.fresh()?;
             }
         }
-        let ((role, coordinates, coordinate_cards, connections), (elsewhere, crossings)) = coordinates
-            .ok_or_else(|| ApiError::new("the archive kept changing while the tree was read; read it again".to_string()))?;
+        let MapCoordinates {
+            tree: record, attached_to, coordinates, coordinate_cards, connections, elsewhere, crossings,
+        } = coordinates.ok_or_else(|| {
+            ApiError::new("the archive kept changing while the tree was read; read it again")
+        })?;
         let root = crate::tree_root_address(tree);
         let Some(root_card) = snapshot.by_address.get(&root) else {
             return Err(ApiError::new(format!("tree `{tree}` does not exist")));
@@ -1603,7 +1616,8 @@ impl App {
         let cards = snapshot
             .tree_cards_raw(filing_tree)
             .unwrap_or_else(|| "[]".to_string());
-        let role = role.unwrap_or(if root_card.is_lit { "literature" } else { "topic" });
+        let role = record.as_ref().map(|tree| tree.role.id())
+            .unwrap_or(if root_card.is_lit { "literature" } else { "topic" });
         let home = snapshot.filing(root_card.row_id);
         let tree_style = home.and_then(|home| snapshot.tree_style(&home.tree_id));
         let mut styles = serde_json::Map::new();
@@ -1620,7 +1634,7 @@ impl App {
                 }
             }
         }
-        let head = json!({
+        let mut head = json!({
             "tree": tree,
             "root": root,
             "workspace": root_card.workspace.id(),
@@ -1633,8 +1647,13 @@ impl App {
             "styles": styles,
             "title": snapshot.title(&root),
             "archive_revision": snapshot.revision(),
-        })
-        .to_string();
+        });
+        if let Some(tree) = record.filter(|tree| tree.role == crate::coord::TreeRole::Connection) {
+            head["attached_tree_id"] = json!(tree.attached_tree_id);
+            head["attached_to"] = json!(attached_to);
+            head["subtree_num"] = json!(tree.subtree_num);
+        }
+        let head = head.to_string();
         // Where the tree's Cards also stand (`elsewhere`) and the Connection trees that cross it
         // (`crossings`), read above at this Snapshot's revision.
         // The head object without its closing brace, then the coordinates and the cards.
@@ -1650,11 +1669,24 @@ impl App {
         conn: &rusqlite::Connection,
         snapshot: &Snapshot,
         tree: &str,
-    ) -> Result<((Option<&'static str>, Value, Value, Value), (Value, Value))> {
+    ) -> Result<MapCoordinates> {
         if !crate::coord::installed(conn) {
-            return Ok(((None, json!([]), json!({}), json!([])), (json!({}), json!({}))));
+            return Ok(MapCoordinates {
+                tree: None,
+                attached_to: None,
+                coordinates: json!([]),
+                coordinate_cards: json!({}),
+                connections: json!([]),
+                elsewhere: json!({}),
+                crossings: json!({}),
+            });
         }
         let tree = crate::coord::resolve_any_tree(conn, tree)?;
+        let attached_to = tree.attached_tree_id.as_deref()
+            .map(|id| crate::coord::tree_by_id(conn, id))
+            .transpose()?
+            .flatten()
+            .map(|parent| parent.public_key);
         let shape = crate::coord::load_tree_shape(conn, &tree)?;
         let editable = crate::connection::can_edit_host(
             conn,
@@ -1726,11 +1758,16 @@ impl App {
             .iter()
             .map(|edge| crate::connection::edge_value(conn, &shape, edge))
             .collect::<Result<Vec<_>>>()?;
-        let projections = crate::connection::tree_coordinates_with_shape(conn, &shape)?;
-        Ok((
-            (Some(tree.role.id()), json!(coordinates), Value::Object(cards), json!(connections)),
-            projections,
-        ))
+        let (elsewhere, crossings) = crate::connection::tree_coordinates_with_shape(conn, &shape)?;
+        Ok(MapCoordinates {
+            tree: Some(tree),
+            attached_to,
+            coordinates: json!(coordinates),
+            coordinate_cards: Value::Object(cards),
+            connections: json!(connections),
+            elsewhere,
+            crossings,
+        })
     }
 
     fn graph(&self) -> ApiResult {
@@ -4459,6 +4496,286 @@ mod tests {
     }
 
     #[test]
+    fn slice6_connections_and_portable_rules_support_literature_subtrees() {
+        let Some(conn_val) = connections_js(
+            "(() => {
+               const crossings = {
+                 'Hart1995~1': {
+                   stations: [
+                     { placement_id: 'c1', coord: 'Hart1995~1/1', target_coord_ids: ['book-occ-1'] },
+                     { placement_id: 'c2', coord: 'Hart1995~1/2', target_coord_ids: ['book-occ-1'] },
+                   ],
+                   exits_by_coord: { c1: 2, c2: 1 },
+                 },
+               };
+               return {
+                 trees: [
+                   C.treeOf('Hart1995~1'),
+                   C.treeOf('Hart1995~1/2'),
+                   C.treeOf('Hart1995~1#4'),
+                   C.treeOf('Hart1995/1'),
+                   C.treeOf('~7#4'),
+                   C.treeOf('Hart1995~1/2|a'),
+                 ],
+                 roles: [
+                   C.roleOf('Hart1995~1'),
+                   C.roleOf('Hart1995~1/2'),
+                   C.roleOf('Hart1995~1#4'),
+                   C.roleOf('Hart1995'),
+                   C.roleOf('10/1'),
+                   C.roleOf('~7/2|a'),
+                   C.roleOf('Hart1995~01'),
+                   C.roleOf('Hart1995~1#4/2'),
+                 ],
+                 exits: C.exitsAt(crossings, 'book-occ-1'),
+               };
+             })()",
+        ) else {
+            return;
+        };
+        assert_eq!(
+            conn_val["trees"],
+            json!(["Hart1995~1", "Hart1995~1", "Hart1995~1", "Hart1995", "~7", "Hart1995~1"])
+        );
+        assert_eq!(
+            conn_val["roles"],
+            json!(["connection", "connection", "connection", "literature", "topic", "connection", "literature", "literature"])
+        );
+        let exits = conn_val["exits"].as_array().unwrap();
+        assert_eq!(exits.len(), 1, "one crossing tree: {conn_val}");
+        assert_eq!(exits[0]["tree"], "Hart1995~1");
+        assert_eq!(exits[0]["n"], 3, "sum of exits across matching crossing stations");
+        assert_eq!(exits[0]["stations"], json!(["c1", "c2"]));
+
+        // #9/#10 JS parity checks: reserved cite keys, i64 overflow, invalid `|` on handles or `/0|a`,
+        // and filtering out zero-exit stations from exitsAt choices.
+        let Some(edge_js) = connections_js(
+            "(() => {
+               const crossings = {
+                 'Hart1995~1': {
+                   stations: [
+                     { placement_id: 'live-exit', coord: 'Hart1995~1/1', target_coord_ids: ['book-occ-1'] },
+                     { placement_id: 'zero-exit', coord: 'Hart1995~1/2', target_coord_ids: ['book-occ-1'] },
+                   ],
+                   exits_by_coord: { 'live-exit': 2, 'zero-exit': 0 },
+                 },
+               };
+               return {
+                 invalidRoles: ['CON~1', 'com1~2', 'Hart1995~9223372036854775808', 'Hart1995~1#4|a', 'Hart1995~1/0|a']
+                   .map((s) => C.roleOf(s)),
+                 validRole: C.roleOf('Hart1995~1/1|a'),
+                 exits: C.exitsAt(crossings, 'book-occ-1'),
+               };
+             })()",
+        ) else {
+            return;
+        };
+        assert!(
+            edge_js["invalidRoles"].as_array().unwrap().iter().all(|r| r != "connection"),
+            "invalid handles/paths must not classify as connection: {edge_js}"
+        );
+        assert_eq!(edge_js["validRole"], "connection");
+        assert_eq!(
+            edge_js["exits"],
+            json!([{"tree": "Hart1995~1", "n": 2, "stations": ["live-exit"]}]),
+            "zero-exit station must not be offered in chooser: {edge_js}"
+        );
+
+        let Some(port_val) = page_module_js(
+            "portable-rules.js",
+            PORTABLE_RULES_JS,
+            "R",
+            "(() => {
+               const data = {
+                 format: 'zt-portable-export',
+                 version: 4,
+                 tree: { id: 'Hart1995~1', root: 'Hart1995~1', kind: 'connection', workspace: 'human', title: 'Reading line' },
+                 cards: [
+                   { address: 'Hart1995~1', title: 'Reading line', text: '# Reading line\\n', tree_id: 'tid-sub', card_id: 'cid-sub' },
+                   { address: 'Hart1995~1#4', title: 'Sub Note', text: 'Refers [[Hart1995~1#4]].\\n', tree_id: 'tid-sub', card_id: 'cid-note' },
+                   { address: 'Hart1995', title: 'Firms', text: '# Firms\\n', workspace: 'agent', tree_id: 'tid-book', card_id: 'cid-book' },
+                 ],
+                 connection_tree: {
+                   handle: 'Hart1995~1',
+                   purpose: 'Bridge',
+                   stations: [
+                     { station: 's1', coord: 'Hart1995~1/0', edge: 'root', parent: null, address: 'Hart1995~1', title: 'Reading line', state: 'in-package', origin: 'native' },
+                     { station: 's2', coord: 'Hart1995~1/1', edge: 'direct', parent: 's1', address: 'Hart1995~1#4', title: 'Sub Note', state: 'in-package', origin: 'native' },
+                     { station: 's3', coord: 'Hart1995~1/2', edge: 'direct', parent: 's2', address: 'Hart1995', title: 'Firms', state: 'in-package', origin: 'mount' },
+                   ],
+                   connections: [],
+                 },
+               };
+               const ix = R.open(data);
+               const post = (tool, args) => R.respond(ix, 'POST', '/api/connection', { tool, args });
+               const get = (route, at) => R.respond(ix, 'GET', `/api/${route}?at=${encodeURIComponent(at)}`).body;
+               return {
+                 refusal: R.refusal(data),
+                 own: post('get_connection_tree', { tree: 'Hart1995~1' }),
+                 ownStation: post('get_connection_tree', { tree: 'Hart1995~1/2' }).status,
+                 other: post('get_connection_tree', { tree: 'Absent~5' }),
+                 stationOther: post('get_connection_tree', { tree: 'Absent~5/1' }),
+                 parent: post('get_tree_coordinates', { tree: 'Hart1995' }).status,
+                 native: get('card', 'Hart1995~1#4'),
+                 station: get('resolve', 'Hart1995~1/2'),
+                 ancestor: get('resolve', 'Hart1995~1#9').ancestor,
+                 linkFacts: R.linkFacts('#/card/card-a', 'Hart1995~1#4'),
+                 stationLink: R.linkFacts('#/card/card-a', 'Hart1995~1/2'),
+               };
+             })()",
+        ) else {
+            return;
+        };
+        assert_eq!(port_val["refusal"], Value::Null, "version-4 literature subtree export opens");
+        assert_eq!(port_val["own"]["status"], 200, "{port_val}");
+        assert_eq!(port_val["ownStation"], 200);
+        assert_eq!(port_val["other"]["status"], 404, "absent subtree must be refused offline: {port_val}");
+        assert_eq!(port_val["stationOther"]["status"], 404, "absent subtree station must be refused offline: {port_val}");
+        assert_eq!(port_val["parent"], 404, "only the requested subtree is packaged");
+        assert_eq!(port_val["native"]["home_tree_key"], "Hart1995~1");
+        assert_eq!(port_val["native"]["home_role"], "connection");
+        assert_eq!(port_val["station"]["coord_id"], "s3");
+        assert_eq!(port_val["station"]["address"], "Hart1995");
+        assert_eq!(port_val["ancestor"], "Hart1995~1");
+        assert_eq!(port_val["linkFacts"]["target"], "Hart1995~1#4");
+        assert_eq!(port_val["stationLink"]["target"], "Hart1995~1/2");
+
+        // Portable v4 standalone `~7` still accepts `"7"` shorthand and rejects invalid/foreign targets.
+        let Some(port_edge) = page_module_js(
+            "portable-rules.js",
+            PORTABLE_RULES_JS,
+            "R",
+            "(() => {
+               const data = {
+                 format: 'zt-portable-export',
+                 version: 4,
+                 tree: { id: '~7', root: '~7', kind: 'connection', workspace: 'agent', title: 'Map' },
+                 cards: [{ address: '~7', title: 'Map', text: '# Map\\n' }],
+                 connection_tree: {
+                   handle: '~7',
+                   purpose: null,
+                   stations: [
+                     { station: 's1', coord: '~7/0', edge: 'root', parent: null, address: '~7', title: 'Map', state: 'in-package', origin: 'native' },
+                   ],
+                   connections: [],
+                 },
+               };
+               const ix = R.open(data);
+               return {
+                 shorthand: R.respond(ix, 'POST', '/api/connection', { tool: 'get_connection_tree', args: { tree: '7' } }).status,
+                 badHandle: R.linkFacts('#/card/card-a', 'CON~1').target,
+                 badSide: R.linkFacts('#/card/card-a', 'Hart1995~1#4|a').target,
+               };
+             })()",
+        ) else {
+            return;
+        };
+        assert_eq!(port_edge["shorthand"], 200, "{port_edge}");
+        assert_ne!(port_edge["badHandle"], "CON~1");
+        assert_ne!(port_edge["badSide"], "Hart1995~1#4|a");
+    }
+
+    #[test]
+    fn slice6_switcher_revision_crossings_and_portable_foreign_routing_behave_in_dom() {
+        let Some(value) = connections_js(
+            &format!(
+                r##"(() => {{
+                  const app = {app};
+                  function slice(prefix, end) {{
+                    const start = app.indexOf(prefix);
+                    if (start < 0) throw new Error('missing: ' + prefix);
+                    const stop = app.indexOf(end, start);
+                    if (stop < 0) throw new Error('missing end: ' + end);
+                    return app.slice(start, stop);
+                  }}
+                  const helpers = [
+                    '  const untitledRoot = (card) => !!card && C.roleOf(card.address) === "connection" && C.treeOf(card.address) === card.address && (!card.title || card.title === card.address);',
+                    '  const connMenuTree = (t) => t;',
+                    slice('  async function newConnectionTree(', '  /** Clear a Connection root'),
+                    slice('  function literatureBook(', '  let subtreePicker;'),
+                    slice('  const subtreeTabLabel =', '  async function mountInSubtree('),
+                    slice('  let crossingSourceSignature;', '  function crossingExits('),
+                  ].join('\n');
+                  const calls = [];
+                  const created = [];
+                  const bar = {{
+                    hidden: true, children: [],
+                    replaceChildren(...kids) {{ this.children = kids.flat().filter(Boolean); }},
+                    querySelectorAll() {{ return []; }},
+                  }};
+                  const select = {{
+                    hidden: true, value: '', options: [],
+                    replaceChildren(...opts) {{ this.options = opts.flat().filter(Boolean); }},
+                  }};
+                  const h = (tag, attrs = {{}}, ...kids) => ({{
+                    tag, ...attrs, children: kids.flat().filter(Boolean),
+                  }});
+                  const state = {{
+                    mode: 'map', workspace: 'human', navigation: 1, conn: null, connTreesRevision: 1,
+                    tree: {{ role: 'literature', tree_id: 'tid-b', tree: 'Smith2024', archive_revision: 1, crossings: {{}} }},
+                    connTrees: [{{
+                      tree_id: 'tid-s1', tree: 'Smtih2024~1', subtree_num: 1, attached_tree_id: 'tid-b',
+                      attached_to: 'Smith2024', title: 'Arguments', workspace: 'human', purpose: 'Compare', counts: '0',
+                    }}],
+                    overview: {{ revision: 1, trees: [{{ kind: 'literature', tree_id: 'tid-b', tree: 'Smith2024', title: 'Firms' }}] }},
+                    overviewTreesById: new Map([['Smith2024', {{ kind: 'literature', tree_id: 'tid-b', tree: 'Smith2024', title: 'Firms' }}]]),
+                    crossSourceTreeId: 'tid-s1', crossEdges: true,
+                  }};
+                  const fn = new Function('PORTABLE', 'C', 'state', 'h', '$', 'connApi', 'refresh', 'toast', 'openConnTree', 'treeMenu', 'go', 'onMap', 'actionSubject', 'notInPortable', 'openSubtreePicker', 'fail', 'connWrite', 'spreads', 'setMode', 'applyTreeInk', 'treeAppearanceSignature', `
+                    ${{helpers}}
+                    return {{ renderSubtreeSwitcher, renderCrossingSource, connectionTooltip }};
+                  `);
+                  const api = fn(
+                    false, C, state, h,
+                    (sel) => sel === '#subtree-switcher' ? bar : sel === '#cross-source' ? select : {{ scrollLeft: 0, clientWidth: 400 }},
+                    async (tool, args) => {{ calls.push([tool, args]); return {{ tree: 'Smith2024~2' }}; }},
+                    async () => {{}}, () => {{}}, (t) => created.push(t),
+                    {{ wire: (el) => el }}, () => {{}}, () => true, () => ({{ kind: 'card' }}), () => false, () => {{}}, (e) => {{ throw e; }},
+                    async () => ({{}}), {{ cards: () => [] }}, () => {{}}, (el) => el, () => null,
+                  );
+                  api.renderSubtreeSwitcher({{ id: 'tid-b', key: 'Smith2024', revision: 1 }});
+                  // Advance revision to 2 with identical subtree list: button closure MUST update to revision 2.
+                  state.tree.archive_revision = 2;
+                  state.connTreesRevision = 2;
+                  state.overview.revision = 2;
+                  api.renderSubtreeSwitcher({{ id: 'tid-b', key: 'Smith2024', revision: 2 }});
+                  const newBtn = bar.children[bar.children.length - 1];
+                  newBtn.onclick();
+                  const strip = bar.children[0];
+                  const subTabTooltip = strip.children[1].title;
+                  api.renderCrossingSource();
+                  return {{
+                    disabled: newBtn.disabled,
+                    calls,
+                    subTabTooltip,
+                    sourceOptions: select.options.map((o) => [o.value, o.text]),
+                    appUsesBookIdInNew: app.includes('attached_to: book.id'),
+                    appPortableHomeTree: /PORTABLE\s*\?\s*\(overview\?\.trees\?\.\[0\]\?\.tree\s*\?\?\s*card\.tree\)/.test(app),
+                    appMissingStationHostFallback: app.includes('const surviving = host.root && (prints.some('),
+                  }};
+                }})()"##,
+                app = json!(APP_JS),
+            ),
+        ) else {
+            return;
+        };
+        assert_eq!(value["disabled"], false, "{value}");
+        assert_eq!(
+            value["calls"],
+            json!([["create_connection_tree", { "workspace": "human", "attached_to": "tid-b" }]]),
+            "switcher creation must send immutable book.id at revision 2: {value}"
+        );
+        let tip = value["subTabTooltip"].as_str().unwrap();
+        assert!(tip.contains("Smtih2024~1") && tip.contains("Arguments"), "tooltip must retain issued Handle: {tip}");
+        assert!(
+            value["sourceOptions"].as_array().unwrap().iter().any(|o| o[0] == "tid-s1"),
+            "zero-crossing attached child must stay selectable in #cross-source: {value}"
+        );
+        assert_eq!(value["appUsesBookIdInNew"], true);
+        assert_eq!(value["appPortableHomeTree"], true);
+    }
+
+    #[test]
     fn the_connection_map_outlines_stations_and_shows_focused_connections_only() {
         let Some(value) = connections_js(
             "(() => {
@@ -4907,6 +5224,7 @@ return module.exports; }})();"#,
                const line = { kind: 'connection', from: 'B/1', to: 'B/1', from_coord_id: 'left', to_coord_id: 'right' };
                const crossings = {
                  '~2': {
+                   tree_id: 'standalone',
                    stations: [
                      { coord_id: 'left', target_coord_ids: ['first', 'second'] },
                      { coord_id: 'right', target_coord_ids: ['first', 'second'] },
@@ -4922,12 +5240,19 @@ return module.exports; }})();"#,
                  },
                };
                const index = C.crossingIndex(crossings);
+               const allSources = C.crossingIndex({ ...crossings, 'B~1': {
+                 tree_id: 'attached', lines: [{ ...line, connection_id: 'c' }],
+               } });
+               const filtered = C.visibleCrossings(allSources, 'B/1', null, false, 'attached');
                const at = (focus, hover) => C.visibleCrossings(index, focus, hover, false).map((l) => l.connection_id);
+               const legacy = { '~2': { exits_by_coord: { left: 2, right: 0 }, exits: { 'B/1': 2, right: 9 } } };
                return {
                  ids: index.all.map((l) => [l.fromId, l.toId]),
                  unique: new Set(index.all.map((l) => l.key)).size,
                  focus: [at('left', 'second'), at('B/1'), at('third'), at('right')],
-                 exits: ['left', 'right', 'B/1'].map((id) => C.exitsAt(crossings, id)),
+                 exits: ['first', 'second', 'left', 'right', 'B/1'].map((id) => C.exitsAt(crossings, id)),
+                 legacy: ['left', 'right', 'B/1'].map((id) => C.exitsAt(legacy, id)),
+                 filtered: filtered.map((l) => [l.tree, l.lane]),
                };
              })()",
         ) else {
@@ -4936,7 +5261,10 @@ return module.exports; }})();"#,
         assert_eq!(value["ids"], json!([["left", "right"], ["left", "right"]]));
         assert_eq!(value["unique"], 2);
         assert_eq!(value["focus"], json!([["a", "b"], ["a", "b"], ["b"], ["a", "b"]]));
-        assert_eq!(value["exits"], json!([[{"tree": "~2", "n": 2}], [], [{"tree": "~2", "n": 2}]]));
+        let projected = json!([{ "tree": "~2", "n": 2, "stations": ["left"] }]);
+        assert_eq!(value["exits"], json!([projected, projected, [], [], []]));
+        assert_eq!(value["legacy"], json!([[{"tree": "~2", "n": 2}], [], [{"tree": "~2", "n": 2}]]));
+        assert_eq!(value["filtered"], json!([["B~1", 2]]));
     }
 
     #[test]
@@ -9538,10 +9866,40 @@ mod render_tests {
         let (status, result) = get(handle);
         assert_eq!(status, 200, "{result}");
         assert_eq!(result["role"], "connection");
+        for field in ["attached_tree_id", "attached_to", "subtree_num"] {
+            assert_eq!(result.get(field), Some(&Value::Null));
+        }
         assert_eq!(result["connections"].as_array().unwrap().len(), 1);
         assert_eq!(result["connections"][0]["connection_id"], edge["connection_id"]);
         assert_eq!(result["connections"][0]["to_coord_id"], station["coord_id"]);
         assert_eq!(get("0").1["role"], "topic");
+    }
+
+    #[test]
+    fn tree_reads_return_the_attachment_after_the_parent_is_renamed() {
+        let (temp, _) = snapshot();
+        let root = temp.path();
+        ops::create_literature(
+            root, Access::Owner, Workspace::Human, "@book{Hart1995, title={Firms}}", "",
+        ).unwrap();
+        let subtree = crate::connection::run(root, Access::Owner, "create_connection_tree", &json!({
+            "attached_to": "Hart1995", "workspace": "agent",
+        })).unwrap();
+        ops::edit_metadata(
+            root, Access::Owner, "Hart1995", "@book{HartRevised, title={Firms}}", None, Some("move"),
+        ).unwrap();
+
+        let app = app_at(root);
+        let (status, tree) = api_response(app.route(
+            &Method::Get, "/api/tree", &BTreeMap::from([("id".to_string(), "Hart1995~1".to_string())]), &Value::Null,
+        ));
+        assert_eq!(status, 200, "{tree}");
+        assert_eq!(tree["root"], "Hart1995~1");
+        assert_eq!(tree["role"], "connection");
+        assert_eq!(tree["workspace"], "agent");
+        assert_eq!(tree["attached_tree_id"], subtree["attached_tree_id"]);
+        assert_eq!(tree["attached_to"], "HartRevised");
+        assert_eq!(tree["subtree_num"], 1);
     }
 
     #[test]

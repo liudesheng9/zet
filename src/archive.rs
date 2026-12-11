@@ -57,6 +57,7 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
     match coord::schema_version(&conn)?.as_deref() {
         Some("2") => coord::register_writer_epoch(&conn, 2)?,
         Some("3") => coord::register_writer_epoch(&conn, 3)?,
+        Some("4") => coord::register_writer_epoch(&conn, 4)?,
         _ => {}
     }
     let integrity: String = conn
@@ -1113,7 +1114,11 @@ pub(crate) fn is_valid_regular_location(location: &str) -> bool {
     if !valid_tree_id(tree) {
         return false;
     }
-    let mut segments = rest.split('|');
+    is_valid_regular_path(rest)
+}
+
+pub(crate) fn is_valid_regular_path(path: &str) -> bool {
+    let mut segments = path.split('|');
     let Some(first) = segments.next() else {
         return false;
     };
@@ -1138,14 +1143,22 @@ pub(crate) fn is_literature_tree_id(value: &str) -> bool {
 
 /// The tree an address belongs to. A Citation key is its own Literature tree id.
 pub(crate) fn tree_id(address: &str) -> &str {
-    // A native Connection-tree Card `~7#4` belongs to tree `~7`; a coordinate `~7/2` names tree `~7`.
-    if address.starts_with('~')
-        && let Some((tree, _)) = address.split_once(['#', '/'])
-    {
-        return tree;
+    if let Some(handle) = coord::Handle::parse(address) {
+        return handle.tree_key();
+    }
+    if let Some(coordinate) = coord::Coordinate::parse(address) {
+        return coordinate.tree_key;
     }
     address
         .split_once('/')
+        .filter(|(tree, rest)| {
+            !tree.contains('~')
+                || (coord::Handle::parse(tree).is_some_and(|handle| handle.local.is_none())
+                    && (*rest == "0"
+                        || rest.strip_prefix("0|").is_some_and(|sides| {
+                            !sides.is_empty() && sides.split('|').all(crate::valid_side_label)
+                        })))
+        })
         .map(|(tree, _)| tree)
         .unwrap_or(address)
 }
@@ -1159,9 +1172,9 @@ pub(crate) fn tree_root_address(tree: &str) -> String {
 }
 
 pub(crate) fn is_tree_member(address: &str, tree: &str) -> bool {
-    if tree.starts_with('~') {
-        // A Connection tree's home members: its root `~7` and its native Cards `~7#k`.
-        return address == tree || address.starts_with(&format!("{tree}#"));
+    if coord::Handle::parse(tree).is_some_and(|h| h.local.is_none()) {
+        return coord::Handle::parse(address).is_some_and(|h| h.tree_key() == tree)
+            || coord::Coordinate::parse(address).is_some_and(|c| c.tree_key == tree);
     }
     address == tree_root_address(tree) || address.starts_with(&format!("{tree}/"))
 }
@@ -1169,6 +1182,7 @@ pub(crate) fn is_tree_member(address: &str, tree: &str) -> bool {
 pub(crate) fn is_tree_root(card: &Card) -> bool {
     card.is_topic
         || card.is_lit
+        // The root Card has a handle. Its /0 spelling addresses the root Coordinate.
         || coord::Handle::parse(&card.address).is_some_and(|h| h.local.is_none())
 }
 
@@ -1429,7 +1443,7 @@ pub(crate) fn next_side_successor(
 
 fn descendant_locations(conn: &Connection, root: &str) -> Result<BTreeSet<String>> {
     let locations = addresses(conn)?;
-    if !root.starts_with('~')
+    if !coord::is_handle(root)
         && let Some(tree) = coord::tree_by_public_key(conn, tree_id(root))?
     {
         let shape = coord::load_tree_shape(conn, &tree)?;
@@ -1776,7 +1790,7 @@ pub(crate) fn insert_literature_card_tx(
     )?;
     coord::register_root_card_tx(
         conn, conn.last_insert_rowid(), coord::TreeRole::Literature, citation_key,
-        None, workspace, &parsed.title, None,
+        None, workspace, &parsed.title, None, None, None,
     )?;
     Ok(accepted)
 }
@@ -2339,6 +2353,26 @@ pub(crate) fn citation_rename_lines_mapped(
     }
     lines.push(format!("renamed cards: {}", mapping.len()));
     lines.push(format!("link macros rewritten: {rewritten_links}"));
+    if let Some(old_key) = mapping.keys().find(|key| !key.contains('/'))
+        && let Some(tree) = coord::tree_by_public_key(conn, old_key)?
+    {
+        let subtrees = coord::attached_subtrees(conn, &tree.tree_id)?;
+        match subtrees.as_slice() {
+            [] => {}
+            [subtree] => lines.push(format!(
+                "1 attached Connection tree keeps its issued Handle {}",
+                subtree.public_key
+            )),
+            subtrees => {
+                let n = subtrees.len();
+                let handles: Vec<_> = subtrees.iter().map(|tree| tree.public_key.as_str()).collect();
+                lines.push(format!(
+                    "{n} attached Connection trees keep their issued Handles ({})",
+                    handles.join(", ")
+                ));
+            }
+        }
+    }
     Ok(lines)
 }
 
@@ -2650,7 +2684,7 @@ pub(crate) fn insert_card_tx_with_meta(
         let key = tree_id(location);
         coord::register_root_card_tx(
             conn, conn.last_insert_rowid(), coord::TreeRole::Topic, key,
-            Some(key.parse()?), workspace, &parsed.title, None,
+            Some(key.parse()?), workspace, &parsed.title, None, None, None,
         )?;
         bump_next_topic_id(conn, location)?;
     } else {
@@ -2934,6 +2968,9 @@ pub(crate) fn plan_delete(conn: &Connection, at: &str, keep_root: bool) -> Resul
         bail!("keep root takes a Tree root (a Topic like 3/0 or a Citation key); `{at}` is a Regular Card");
     }
     let tree = tree_id(&card.address);
+    if is_tree_root && !keep_root && card.is_lit {
+        coord::ensure_no_attached_subtrees(conn, tree)?;
+    }
     let delete_set = if is_tree_root {
         if coord::installed(conn) {
             coord::tree_delete_classification(conn, tree, keep_root)?.0
@@ -3132,6 +3169,9 @@ pub(crate) fn apply_delete_plan_into(
     plan: &DeletePlan,
     changes: &mut link_index::Changes,
 ) -> Result<()> {
+    if matches!(plan.scope, DeleteScope::Tree { .. }) {
+        coord::ensure_no_attached_subtrees(tx, tree_id(&plan.confirmation))?;
+    }
     // A Lock that pins a mounted target refuses its delete on every path (`pinned-delete`).
     coord_lock::ensure_delete_allowed(tx, &plan.delete_set)?;
     let compaction = plan.compaction();
@@ -3291,7 +3331,7 @@ pub(crate) fn apply_location_mapping_with_insert_tx(
     }
     // A Connection-homed Card (`~7`, `~7#4`) is never relocated by the legacy Location arithmetic:
     // its stations move with move_placement and its home with promote_card.
-    if let Some(native) = mapping.keys().find(|address| address.starts_with('~')) {
+    if let Some(native) = mapping.keys().find(|address| coord::is_handle(address)) {
         bail!(
             "`{native}` lives in a Connection tree: move its station with move_placement, or move its home into a Topic with promote_card"
         );
@@ -3433,4 +3473,45 @@ pub(crate) fn count_rewritten_links(conn: &Connection, mapping: &BTreeMap<String
             .count;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+    use crate::{Access, connection, ops};
+    use serde_json::json;
+
+    #[test]
+    fn book_delete_apply_refuses_a_subtree_attached_after_preview() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        initialize_database(root)?;
+        ops::create_literature(
+            root,
+            Access::Owner,
+            Workspace::Human,
+            "@book{Book, title={A book}, author={Author}, year={1999}}",
+            "",
+        )?;
+        let mut conn = open_db(root)?;
+        let book_row = load_card(&conn, "Book")?.row_id;
+        let plan = delete_plan(&conn, "Book")?;
+
+        let attached = connection::run(
+            root,
+            Access::Owner,
+            "create_connection_tree",
+            &json!({"attached_to": "Book", "workspace": "agent"}),
+        )?;
+        assert_eq!(attached["tree"], "Book~1");
+
+        let Err(error) = apply_delete_plan(&mut conn, plan) else {
+            panic!("book deletion must refuse a subtree attached after preview");
+        };
+        let message = error.to_string();
+        assert!(message.contains("Literature book `Book`"), "{message}");
+        assert!(message.contains("`Book~1` (agent, unlocked)"), "{message}");
+        assert_eq!(load_card(&conn, "Book")?.row_id, book_row);
+        Ok(())
+    }
 }

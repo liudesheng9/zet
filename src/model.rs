@@ -299,7 +299,7 @@ pub(crate) fn filed_head<E>(
     let mut at = start;
     let mut seen = BTreeSet::new();
     while let Some(address) = at {
-        if address.starts_with('~') {
+        if crate::coord::is_handle(&address) {
             break;
         }
         let Some(node) = lookup(&address)? else {
@@ -850,7 +850,7 @@ pub(crate) fn heads_with(
     let Some(card) = by_address.get(address) else {
         return Vec::new();
     };
-    if card.card_type != CardType::Model || address.starts_with('~') {
+    if card.card_type != CardType::Model || crate::coord::is_handle(address) {
         return Vec::new();
     }
     if card.facet.is_none() {
@@ -1033,7 +1033,7 @@ fn expanded_imports(imports: &[ImportRecord]) -> impl Iterator<Item = &Expanded>
 }
 
 fn is_model_part(card: &Card) -> bool {
-    card.card_type == CardType::Model && card.facet.is_some() && !card.address.starts_with('~')
+    card.card_type == CardType::Model && card.facet.is_some() && !crate::coord::is_handle(&card.address)
 }
 
 #[derive(Default)]
@@ -1115,7 +1115,7 @@ fn expand_import<B: AsRef<str>>(
 ) -> Option<Expanded> {
     let root = resolve(line.link_target()?);
     let card = by_address.get(&root)?;
-    if card.card_type != CardType::Model || root == head || root.starts_with('~') {
+    if card.card_type != CardType::Model || root == head || crate::coord::is_handle(&root) {
         return None;
     }
     // A whole model (#208): every part filed under its Model Card.
@@ -1231,7 +1231,9 @@ impl ModelIndex {
         let mut heads_by_part: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut imports_by_head = BTreeMap::new();
         for head in by_address.values().filter(|card| {
-            card.card_type == CardType::Model && card.facet.is_none() && !card.address.starts_with('~')
+            card.card_type == CardType::Model
+                && card.facet.is_none()
+                && !crate::coord::is_handle(&card.address)
         }) {
             let body = body_of(&head.address);
             let imports = import_lines(body)
@@ -1338,7 +1340,7 @@ pub(crate) fn structure_in_indexed<'a>(
     math_view: impl FnOnce() -> crate::math::View<'a>,
 ) -> Option<Value> {
     let card = by_address.get(address)?;
-    if card.card_type != CardType::Model || address.starts_with('~') {
+    if card.card_type != CardType::Model || crate::coord::is_handle(address) {
         return None;
     }
     let title = |at: &str| {
@@ -2682,7 +2684,7 @@ fn build_report(
         let at = canonical.as_str();
         let problem = match by_address.get(at) {
             None => Some(format!("`{at}` names no Card: fix the Link or drop the line")),
-            Some(card) if card.card_type != CardType::Model || at.starts_with('~') => Some(format!(
+            Some(card) if card.card_type != CardType::Model || crate::coord::is_handle(at) => Some(format!(
                 "`{at}` is not a Model Card or a Model part: a model imports parts of models (link other Cards as neighbours)"
             )),
             Some(_) if at == head || in_range.contains(at) => Some(format!(

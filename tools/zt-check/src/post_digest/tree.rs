@@ -361,7 +361,7 @@ pub fn format_text(r: &TreeReport) -> Vec<String> {
 /// Normalizes a requested tree key or member address to its tree ID (`src/main.rs::tree_id`).
 fn expected_tree_id(requested: &str) -> &str {
     let trimmed = requested.trim();
-    if trimmed.starts_with('~')
+    if trimmed.contains('~')
         && let Some((tree, _)) = trimmed.split_once(['#', '/'])
     {
         return tree;
@@ -486,6 +486,13 @@ pub fn run_live(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn attached_connection_requests_use_the_subtree_id() {
+        for address in ["Hart1995~1", "Hart1995~1#4", "Hart1995~1/2"] {
+            assert_eq!(expected_tree_id(address), "Hart1995~1");
+        }
+    }
 
     fn card(address: &str, parent: Option<&str>, edge: &str, typ: &str, title: &str) -> Value {
         json!({ "address": address, "parent": parent, "edge": edge, "type": typ, "title": title })

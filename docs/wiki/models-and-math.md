@@ -596,3 +596,4 @@ Gaps: no test covers `forward` in a theory report, `too_many_crux`, `over_budget
 - `2026-10-11` `2b05ba6` — Free facet labels, emphasis, relations and loose parts; the open-model-parts table rebuild (zt 0.7.0).
 - `2026-10-11` `eec0940` — Model Cards structured into Model parts with facets; math and HTML chart rendering tests (zt 0.6.0).
 - `2026-10-16` — Wiki doc created.
+- `2026-12-11` — **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`): `src/model.rs` and `src/math.rs` exclude attached Connection handles (`~`) from Literature-tree root/member inference so mounting Model or Math cards inside `<key>~<n>` grants no model or theory membership to the subtree or its natives.

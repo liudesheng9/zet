@@ -52,7 +52,7 @@ pub(crate) fn move_plan(
     // lives in a Connection tree does not move by Location at all.
     let canonical = crate::coord::canonical(conn, at)?.unwrap_or_else(|| at.to_string());
     let at = canonical.as_str();
-    if at.starts_with('~') {
+    if coord::is_handle(at) {
         bail!("`{at}` lives in a Connection tree: move its station with move_placement, or its home with promote_card");
     }
     let card = crate::load_card(conn, at)?;
@@ -139,7 +139,7 @@ fn ensure_move_tree_boundary(conn: &Connection, from: &str, to: &str) -> Result<
 /// successor.
 pub(crate) fn insert_plan(conn: &Connection, before: &str) -> Result<InsertPlan> {
     let card = crate::load_card(conn, before)?;
-    if card.address.starts_with('~') {
+    if coord::is_handle(&card.address) {
         bail!("`{}` lives in a Connection tree: write a native Card there with create_connection_card", card.address);
     }
     if crate::is_tree_root(&card) {

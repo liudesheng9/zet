@@ -2912,11 +2912,33 @@ fn cards_for_list(
         }
         Pointer::Card(target) => {
             let current = load_card(conn, target)?;
+            if coord::is_handle(&current.address)
+                && let Some(home) = coord::home_tree_of_address(conn, &current.address)?
+                && home.role == coord::TreeRole::Connection
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT i.card_row FROM card_identity AS i
+                     JOIN coordinates AS c ON c.coord_id = i.filing_coord_id
+                     WHERE c.tree_id = ?1 AND i.status = 'live'",
+                )?;
+                let rows = stmt.query_map([&home.tree_id], |row| row.get::<_, i64>(0))?;
+                let members = rows.collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+                let mut listed = cards
+                    .into_iter()
+                    .filter(|card| members.contains(&card.row_id))
+                    .collect::<Vec<_>>();
+                let tree = home.handle();
+                listed.sort_by_key(|card| card.address != tree);
+                return Ok((
+                    format!("Connection tree {tree}/0: {} cards", listed.len()),
+                    listed,
+                ));
+            }
             let tree = tree_id(&current.address);
-            let kind = if is_literature_tree_id(tree) {
-                "Literature tree"
-            } else {
-                "Topic tree"
+            let kind = match crate::coord::TreeRole::of_address(tree) {
+                crate::coord::TreeRole::Connection => "Connection tree",
+                crate::coord::TreeRole::Literature => "Literature tree",
+                crate::coord::TreeRole::Topic => "Topic tree",
             };
             let listed = cards
                 .into_iter()

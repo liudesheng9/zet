@@ -118,7 +118,7 @@ pub(crate) fn destination(conn: &Connection, args: &Value) -> Result<Target> {
     if field == "before" {
         return Ok(Target::Before(address));
     }
-    if address.starts_with('~') {
+    if crate::coord::is_handle(&address) {
         bail!("`{literal}` is filed in a Connection tree; use move_coordinate to move by Coordinate");
     }
     if field == "after" {

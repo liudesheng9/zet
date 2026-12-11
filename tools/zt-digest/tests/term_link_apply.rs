@@ -941,7 +941,7 @@ fn open_scratch_db(path: &Path) -> rusqlite::Connection {
         ctx: *mut ffi::sqlite3_context, _: c_int, _: *mut *mut ffi::sqlite3_value,
     ) {
         // SAFETY: SQLite supplies a live result context for this callback.
-        unsafe { ffi::sqlite3_result_int64(ctx, 2_i64) };
+        unsafe { ffi::sqlite3_result_int64(ctx, 5_i64) };
     }
 
     unsafe extern "C" fn card_title(

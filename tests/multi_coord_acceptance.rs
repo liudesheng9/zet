@@ -667,7 +667,7 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
         .assert()
         .success();
 
-    // 1. Start the current binary on the 62k copy and let it upgrade to generation 4.
+    // 1. Start the current binary on the 62k copy and let it upgrade to generation 5.
     let t_up = Instant::now();
     let up = zt().arg("up").output().expect("zt up on 62k copy");
     let up_elapsed = t_up.elapsed();
@@ -677,13 +677,13 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
         String::from_utf8_lossy(&up.stdout),
         String::from_utf8_lossy(&up.stderr)
     );
-    eprintln!("[acceptance_8] generation-4 startup (`zt up`) completed in {up_elapsed:.2?}");
+    eprintln!("[acceptance_8] generation-5 startup (`zt up`) completed in {up_elapsed:.2?}");
 
     // 2. Verify the installed generation and that the upgrade preserved the archive's data.
     {
         let conn = Connection::open_with_flags(&copy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let ver: String = conn.query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, "4");
+        assert_eq!(ver, "5");
         let post_cards: i64 = conn.query_row("SELECT count(*) FROM cards", [], |r| r.get(0)).unwrap();
         let post_live_ids: i64 = conn.query_row("SELECT count(*) FROM card_identity WHERE status = 'live'", [], |r| r.get(0)).unwrap();
         let post_retired_ids: i64 = conn.query_row("SELECT count(*) FROM card_identity WHERE status = 'retired'", [], |r| r.get(0)).unwrap();

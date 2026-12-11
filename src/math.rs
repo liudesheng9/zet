@@ -315,7 +315,7 @@ impl MathIndex {
     ) -> Self {
         let mut index = Self::default();
         for (at, card) in by_address {
-            if card.form != Some(MathForm::Theory) || at.starts_with('~') {
+            if card.form != Some(MathForm::Theory) || crate::coord::is_handle(at) {
                 continue;
             }
             let body = parsed.get(at).map_or("", |card| card.body.as_str());

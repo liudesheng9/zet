@@ -626,7 +626,7 @@ The gate policy adds one `gate.<workspace>.<rule>` row per declared override (`g
 
 1. `parse_args` takes one tree and an optional `--out <folder>`, either way round; anything else, a bare `zt export` included, fails with the usage line, so no form exports the box.
 2. `require_service_up`, then one `Snapshot::read`. `CoordinateCapture` compares the Coordinate data with that Snapshot's archive revision and closes its read transaction before rendering. The export takes no edit lock. `tree_id` reads a tree ID from an address. The Tree root must exist. See [Portable Coordinate capture](coordinates.md#portable-coordinate-capture).
-3. The folder is `--out` or `<root>/export/<tree>-<seconds>`. `folder_name` keeps a Citation key file-safe. A nonempty destination is refused. `export::run` parses the CLI request and prints the result. The CLI and GUI share `export::write`, and `POST /api/export` supplies a fresh GUI Snapshot.
+3. The folder is `--out` or `<root>/export/<tree>-<seconds>`. `folder_name` keeps a tree key file-safe and preserves the `~` in Connection handles such as `Hart1995~1`. A nonempty destination is refused. `export::run` parses the CLI request and prints the result. The CLI and GUI share `export::write`, and `POST /api/export` supplies a fresh GUI Snapshot.
 4. `collect_coordinates` follows the captured outline for a unified Tree. The version 2 fallback uses `collect` and `reading_order`, following the root's Direct run and each Card's Side runs. Both render Cards through `gui::Portable` ([GUI](gui.md)). `card_value` combines the Card summary with `bibtex`, authored `text`, `html`, outbound Links, and in-tree hubs and model memberships. `models_value` stores each model under its head and uses `inside_model` to keep outgoing neighbours and filter incoming evidence to the package. `authored_text` cuts the text at the Reverse marker to omit generated sections that refer to other Trees.
 5. `artifacts` reads each figure the render gathered once, as base64; one the archive does not hold is counted, and the viewer says so on the Card.
 6. For a new destination, `src/export.rs` stages both files privately beside it and renames the directory into place without replacing an existing path. For an existing empty directory, it publishes each staged file without replacing an existing file. If publishing `index.html` fails, it attempts to remove the `cards.json` this run published. An interruption between those publications can leave only `cards.json`.
@@ -634,6 +634,8 @@ The gate policy adds one `gate.<workspace>.<rule>` row per declared override (`g
 `cards.json` uses format `zt-portable-export`. Unified trees use version 4 with one entry per Coordinate in outline order and one body per live Card. The version 2 fallback uses filing order. Both carry `tree`, `exported`, `cards`, `models`, `broken`, `artifacts`, `charts`, and `outside`. Card records carry rendered HTML, authored text, `outbound`, and `ordinary_and_term` when a live target is cited in both forms. The viewer uses these fields to reconstruct its [Portable reads](gui.md#the-gui-in-a-portable-export-portablejs-portable-rulesjs-257).
 
 Version 4 live Cards and Coordinates carry `home_tree_key`, `home_role`, and `style_ids` when styled. The `appearance` version 2 object contains definitions keyed by style ID, Card binding arrays keyed by exported address, and Tree bindings and hues keyed by public key. It covers the host Tree and the live Home trees represented in the package.
+
+An attached Connection subtree is a single version 4 export. Its `place:` bookmarks to included station paths and native Card handles resolve to package-local station IDs. A native handle resolves to the Card's Filing Coordinate in the exported tree.
 
 ### Dump layout (`src/dump.rs`)
 
@@ -853,6 +855,7 @@ Gaps:
 
 ## Change history
 
+- `2026-12-11` — Default export folders preserve `~` in Connection handles. Portable v4 resolves native Connection Card bookmarks to their exported Filing Coordinates.
 - `2026-12-10` — Dump v3 carries the complete appearance library and bindings. Portable v4 carries referenced appearance and authoritative Home tree keys.
 
 - `2026-12-09` — Added the startup writer handoff for coordinate generation 3 and its pre-upgrade backup.

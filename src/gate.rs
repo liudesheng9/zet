@@ -1022,7 +1022,7 @@ fn gather(
     // A Card that lives in a Connection tree has no book of its home: its book is the one its own
     // `来源` line names, when that is a Literature tree of this archive (proposal §8.2), so a native
     // Finding is checked against its real source and never against the tree.
-    if candidate.address.starts_with('~') {
+    if crate::coord::is_handle(&candidate.address) {
         facts.book = source_book(conn, &parsed.body)?;
     }
     let head = head_model(conn, candidate)?;

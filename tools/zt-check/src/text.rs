@@ -141,10 +141,10 @@ pattern!(TABLE_RULE, r"^-+$|^:?-+:?$");
 pattern!(AVOID_SPLIT, r"[、,，/]");
 pattern!(AVOID_NONE, r"^[-—无]+$");
 
-// A book is a Citation key (it starts with an ASCII letter); a Topic starts with a digit and a
-// Connection handle or coordinate (`~7`, `~7#4`, `~7/2`) with `~`, and neither is a book.
-pattern!(BOOK_CARD, r"^[^\d/|~][^/|]*$");
-pattern!(BOOK_ANCHOR, r"^[^\d/|~][^/|]*/\d+$");
+// A book is a Citation key. Topic addresses start with a digit, and Connection addresses
+// contain `~`, as in `~7#4` and `Hart1995~1/2`.
+pattern!(BOOK_CARD, r"^[^\d/|~][^/|~]*$");
+pattern!(BOOK_ANCHOR, r"^[^\d/|~][^/|~]*/\d+$");
 pattern!(SOURCE_LINE, r"(?i)^\s*(来源|出处|Source)\s*[：:]");
 // The Literature Card's document line (`原书文档：[原书 PDF](scholar:78) · …`): a row of document links, a
 // locator like the source line, never a prose sentence.
@@ -1857,7 +1857,8 @@ mod tests {
     /// Multi-tree coordinates: a Connection handle or coordinate (`~7`, `~7#4`, `~7/2`) is no book.
     #[test]
     fn connection_handles_and_coordinates_are_no_books() {
-        for address in ["~7", "~7#4", "~7/2", "~7/2|a"] {
+        for address in ["~7", "~7#4", "~7/2", "~7/2|a", "Hart1995~1", "Hart1995~1#4", "Hart1995~1/2"] {
+            assert!(!book_place(address), "{address}");
             assert_eq!(literature_tree(address), None, "{address}");
         }
         assert_eq!(literature_tree("Hart1995"), Some("Hart1995".to_string()));

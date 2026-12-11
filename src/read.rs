@@ -136,7 +136,7 @@ pub(crate) fn text_facts(
     lock: &crate::tree_lock::LockView,
     term_links: TermLinks,
 ) -> Result<Value> {
-    let filed = if card.address.starts_with('~') && crate::coord::installed(conn) {
+    let filed = if crate::coord::is_handle(&card.address) && crate::coord::installed(conn) {
         filing_tree_key(conn, card.row_id)?
     } else {
         None
@@ -1091,7 +1091,7 @@ pub(crate) fn titles(
 ) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    let mut statement=tx.prepare("SELECT COALESCE(location,citation_key),card_title,is_restatement,CASE WHEN card_title IS NULL OR is_restatement IS NULL THEN text ELSE '' END,workspace,card_type,model_facet,row_id FROM cards WHERE (?1 IS NULL OR workspace=?1) AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '~*' THEN 'connection' WHEN is_lit=1 OR citation_key IS NOT NULL OR location GLOB '[A-Za-z]*' THEN 'literature' ELSE 'topic' END=?2)")?;
+    let mut statement=tx.prepare("SELECT COALESCE(location,citation_key),card_title,is_restatement,CASE WHEN card_title IS NULL OR is_restatement IS NULL THEN text ELSE '' END,workspace,card_type,model_facet,row_id FROM cards WHERE (?1 IS NULL OR workspace=?1) AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '*~*' THEN 'connection' WHEN is_lit=1 OR citation_key IS NOT NULL OR location GLOB '[A-Za-z]*' THEN 'literature' ELSE 'topic' END=?2)")?;
     let rows = statement.query_map(
         rusqlite::params![workspace.map(crate::Workspace::id), zone],
         |r| {
@@ -1119,7 +1119,7 @@ pub(crate) fn titles(
                 (parsed.title, crate::entry::is_restatement_entry(&parsed.body))
             }
         };
-        let filed = if coordinates_installed && at.starts_with('~') {
+        let filed = if coordinates_installed && crate::coord::is_handle(&at) {
             filing_tree_key(&tx, row_id)?
         } else {
             None
@@ -1174,9 +1174,9 @@ pub(crate) fn trees(
 ) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    // Topic and Literature trees by default; the Connection trees (`~n`) only when asked for by
-    // zone, so a reader that knows two Zones keeps reading two.
-    let mut query=tx.prepare("SELECT COALESCE(location,citation_key) FROM cards WHERE (is_topic=1 OR is_lit=1 OR (?2 IN ('connection','all') AND location GLOB '~[0-9]*' AND instr(location,'#')=0)) AND (?1 IS NULL OR workspace=?1) AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '~*' THEN 'connection' WHEN is_lit=1 THEN 'literature' ELSE 'topic' END=?2)")?;
+    // List Topic and Literature trees by default. Include standalone and attached Connection
+    // trees when the zone is `connection` or `all`.
+    let mut query=tx.prepare("SELECT COALESCE(location,citation_key) FROM cards WHERE (is_topic=1 OR is_lit=1 OR (?2 IN ('connection','all') AND location GLOB '*~[0-9]*' AND instr(location,'#')=0)) AND (?1 IS NULL OR workspace=?1) AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '*~*' THEN 'connection' WHEN is_lit=1 THEN 'literature' ELSE 'topic' END=?2)")?;
     let mut roots = query
         .query_map(
             rusqlite::params![workspace.map(crate::Workspace::id), zone],
@@ -1201,7 +1201,7 @@ pub(crate) fn trees(
         let tally = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(u64, u64, u64, u64, u64)> {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         };
-        let (count, events, findings, models, terms) = if tree.starts_with('~') && crate::coord::installed(&tx) {
+        let (count, events, findings, models, terms) = if crate::coord::is_handle(tree) && crate::coord::installed(&tx) {
             tx.query_row(
                 "SELECT COUNT(*), COUNT(CASE WHEN c.card_type='event' THEN 1 END),
                     COUNT(CASE WHEN c.card_type='finding' THEN 1 END),
@@ -1213,7 +1213,7 @@ pub(crate) fn trees(
                 [tree], tally,
             )?
         } else {
-            let (lower, upper) = if tree.starts_with('~') { (format!("{tree}#"), format!("{tree}$")) } else { (lower, upper) };
+            let (lower, upper) = if crate::coord::is_handle(tree) { (format!("{tree}#"), format!("{tree}$")) } else { (lower, upper) };
             tx.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(card_type='event' AND model_facet IS NULL),0),
                     COALESCE(SUM(card_type='finding' AND model_facet IS NULL),0),

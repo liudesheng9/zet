@@ -74,7 +74,14 @@ pub(crate) fn write(
     tree: &str,
     out: Option<PathBuf>,
 ) -> Result<Written> {
-    let tree = crate::tree_id(tree).to_string();
+    let tree = coord::Handle::parse(tree)
+        .filter(|handle| handle.local.is_some())
+        .and_then(|_| snapshot.by_address.get(tree))
+        .and_then(|card| snapshot.filing(card.row_id))
+        .map_or_else(
+            || crate::tree_id(tree).to_string(),
+            |home| home.tree_key.clone(),
+        );
     let root_address = crate::tree_root_address(&tree);
     if !snapshot.by_address.contains_key(&root_address) {
         bail!("tree `{tree}` does not exist");
@@ -116,7 +123,7 @@ fn parse_args(args: &[String]) -> Result<(String, Option<PathBuf>)> {
 /// A Citation key may hold characters a folder name may not.
 fn folder_name(tree: &str) -> String {
     tree.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') { c } else { '-' })
         .collect()
 }
 
@@ -141,7 +148,7 @@ impl CoordinateCapture {
             crate::link_index::revision(&tx)? == snapshot.revision(),
             "the archive changed while the export was read; export again"
         );
-        let capture = if coord::installed(&tx) || tree_key.starts_with('~') {
+        let capture = if coord::installed(&tx) || coord::is_handle(tree_key) {
             let tree = coord::resolve_any_tree(&tx, tree_key)?;
             let shape = coord::load_tree_shape(&tx, &tree)?;
             let mut identities = BTreeMap::new();
@@ -690,6 +697,8 @@ mod tests {
     #[test]
     fn a_folder_name_keeps_only_what_a_file_system_takes() {
         assert_eq!(folder_name("Smith2024"), "Smith2024");
+        assert_eq!(folder_name("Hart1995~1"), "Hart1995~1");
+        assert_eq!(folder_name("Hart1995-1"), "Hart1995-1");
         assert_eq!(folder_name("a:b/c"), "a-b-c");
     }
 
@@ -793,6 +802,48 @@ mod tests {
         let capture = CoordinateCapture::read(&db, &fresh, tree).unwrap().expect("coordinate tree");
         assert!(db.is_autocommit(), "a successful capture releases its reader");
         assert_eq!(capture.shape.tree.root_address(), address);
+    }
+
+    #[test]
+    fn an_attached_subtree_exports_its_own_stations_and_remaps_bookmarks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let owner = crate::Access::Owner;
+        crate::initialize_database(root)?;
+        ops::create_literature(
+            root, owner, Workspace::Human, "@book{Hart1995, title={Firms}}", "",
+        )?;
+        let subtree = crate::connection::run(root, owner, "create_connection_tree", &json!({
+            "attached_to": "Hart1995", "workspace": "agent",
+            "body": "[native](place:Hart1995~1#4) and [station](place:Hart1995~1/2).",
+        }))?;
+        let mut parent = subtree["root_coord_id"].clone();
+        for n in 1..=4 {
+            let card = crate::connection::run(root, owner, "create_connection_card", &json!({
+                "tree": "Hart1995~1", "parent_coord_id": parent, "title": format!("Station {n}"),
+            }))?;
+            parent = card["coord_id"].clone();
+        }
+
+        let snapshot = Snapshot::read(root)?;
+        let book = collect_tree(root, &snapshot, "Hart1995", "Hart1995", 0)?.document;
+        assert_eq!(book["version"], 4);
+        assert_eq!(book["coordinates"].as_array().unwrap().len(), 1);
+        assert!(book.get("connection_tree").is_none());
+
+        let export = collect_tree(root, &snapshot, "Hart1995~1", "Hart1995~1", 0)?.document;
+        assert_eq!(export["version"], 4);
+        assert_eq!(export["tree"]["id"], "Hart1995~1");
+        assert_eq!(export["connection_tree"]["stations"][2]["coord"], "Hart1995~1/2");
+        assert_eq!(export["connection_tree"]["stations"][4]["address"], "Hart1995~1#4");
+        let cards = export["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 5);
+        let text = cards[0]["text"].as_str().unwrap();
+        assert!(text.contains("[native](place:s5) and [station](place:s3)"), "{text}");
+        let html = cards[0]["html"].as_str().unwrap();
+        assert!(html.contains("href=\"#/place/s5\""), "{html}");
+        assert!(html.contains("href=\"#/place/s3\""), "{html}");
+        Ok(())
     }
 
     #[cfg(any(windows, all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
@@ -913,11 +964,23 @@ fn collect_coordinates(
         .enumerate()
         .map(|(i, id)| (id.as_str(), format!("s{}", i + 1)))
         .collect();
-    let local_by_path: BTreeMap<&str, &str> = shape
+    let mut local_by_path: BTreeMap<&str, &str> = shape
         .order
         .iter()
         .map(|id| (shape.coord[id].as_str(), local[id.as_str()].as_str()))
         .collect();
+    // A native Card handle bookmarks its Filing Coordinate, even if the Card is mounted again.
+    if is_connection {
+        for id in &shape.order {
+            let identity = &identities[shape.by_id[id].card_id.as_str()];
+            if identity.live
+                && identity.filing_coord_id.as_ref() == Some(id)
+                && coord::Handle::parse(&identity.last_address).is_some_and(|h| h.local.is_some())
+            {
+                local_by_path.insert(identity.last_address.as_str(), local[id.as_str()].as_str());
+            }
+        }
+    }
     let mut included = Vec::new();
     let mut included_set = BTreeSet::new();
     let mut home_trees = BTreeMap::from([(

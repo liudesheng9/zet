@@ -42,6 +42,11 @@ macro_rules! pattern {
 
 pattern!(SLUG, r"[\\/|]");
 pattern!(OTHER_REF, r"(?i)^(.+)#(.+)$");
+pattern!(
+    CONNECTION_HANDLE,
+    r"^(?:[A-Za-z][A-Za-z0-9_-]{0,127})?~([1-9][0-9]*)#([1-9][0-9]*)$"
+);
+pattern!(RESERVED_CONNECTION_PREFIX, r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])~");
 pattern!(OK_LINE, r"(?i)^\d+ ok (.+)$");
 pattern!(ERROR_LINE, r"(?i)^\d+ error (.*)$");
 pattern!(SETTING_OR_PREMISES, r"(?i)设定|前提|premises");
@@ -1680,7 +1685,7 @@ fn filing_address_for_id<'a>(card: &'a Value, card_id: &str, tree: &str) -> Opti
         {
             return None;
         }
-        let address = if tree.starts_with('~') {
+        let address = if tree.contains('~') {
             // A native Card's editable handle differs from its navigation path.
             coord["home_address"].as_str()
         } else {
@@ -2866,7 +2871,7 @@ impl Compiler {
     }
 
     fn receipt_card_address(&mut self, model: &str, card_id: &str) -> Result<String> {
-        let tree = if model.starts_with('~') {
+        let tree = if model.contains('~') {
             model.split(['#', '/']).next().unwrap_or_default()
         } else {
             model.split('/').next().unwrap_or_default()
@@ -2886,6 +2891,15 @@ impl Compiler {
             let other = &self.state["models"][&c[1]];
             if truthy(other) && other["ids"].as_object().is_some_and(|ids| ids.contains_key(&c[2])) {
                 return Ok(s(&other["ids"][&c[2]]));
+            }
+            // A planned model takes precedence over a native Card Handle with the same spelling.
+            if self.state["models"].get(&c[1]).is_none()
+                && CONNECTION_HANDLE.captures(&r).is_some_and(|handle| {
+                    handle[1].parse::<i64>().is_ok() && handle[2].parse::<i64>().is_ok()
+                })
+                && !RESERVED_CONNECTION_PREFIX.is_match(&r)
+            {
+                return Ok(r);
             }
             bail!("reference {r}: model {} has no part {} yet", &c[1], &c[2]);
         }
@@ -8263,6 +8277,33 @@ mod tests {
     }
 
     #[test]
+    fn resolve_distinguishes_connection_handles_from_plan_references() {
+        let work = tempfile::tempdir().unwrap();
+        let model = "Hart1995/2";
+        let mut compiler = super::new_compiler(
+            test_params("apply", work.path().to_str().unwrap(), ""),
+            test_docs(), String::new(), String::new(), String::new(), None, true,
+        ).unwrap();
+        compiler.state["models"] = json!({
+            "Hart1995/2": {"ids": {"D11~2": "Hart1995/2|b", "external": "Hart1995~1#4"}},
+            "Other2020/2": {"ids": {"D11~2": "Other2020/2|b"}},
+        });
+        for address in ["Hart1995~1", "Hart1995~1#4", "~1#4"] {
+            assert_eq!(compiler.resolve(&json!(address), model).unwrap(), address);
+        }
+        assert_eq!(compiler.resolve(&json!("external"), model).unwrap(), "Hart1995~1#4");
+        assert_eq!(compiler.resolve(&json!("D11~2"), model).unwrap(), "Hart1995/2|b");
+        assert_eq!(compiler.resolve(&json!("Other2020/2#D11~2"), model).unwrap(), "Other2020/2|b");
+        for reference in ["Hart1995~01#4", "Hart1995~1#0", "COM1~1#4", "Other2020/2#missing"] {
+            assert!(compiler.resolve(&json!(reference), model).is_err(), "{reference}");
+        }
+
+        compiler.state["models"]["Hart1995~1"] = json!({"ids": {"4": "Hart1995~1#7"}});
+        assert_eq!(compiler.resolve(&json!("Hart1995~1#4"), model).unwrap(), "Hart1995~1#7");
+        assert!(compiler.resolve(&json!("Hart1995~1#5"), model).is_err());
+    }
+
+    #[test]
     fn has_utf8_bom_detects_only_leading_ef_bb_bf() {
         let dir = tempfile::tempdir().unwrap();
         let plain = dir.path().join("plain.json");
@@ -8386,6 +8427,16 @@ mod tests {
         assert_eq!(super::filing_address_for_id(&card, "missing", "K"), None);
         card["coordinates"][1]["tree"] = json!("Other");
         assert_eq!(super::filing_address_for_id(&card, "written", "K"), None);
+    }
+
+    #[test]
+    fn an_attached_subtree_receipt_uses_the_filing_handle() {
+        let card = json!({
+            "card_id": "native", "status": "live",
+            "coordinates": [{"coord": "Hart1995~1/2", "home_address": "Hart1995~1#4",
+                             "status": "live", "tree": "Hart1995~1", "is_filing": true}],
+        });
+        assert_eq!(super::filing_address_for_id(&card, "native", "Hart1995~1"), Some("Hart1995~1#4"));
     }
 
     #[test]
