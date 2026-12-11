@@ -40,8 +40,18 @@ pub fn zt_program() -> Option<PathBuf> {
     let candidates = builds
         .into_iter()
         .filter(|candidate| candidate.is_file())
-        .chain([PathBuf::from("zt")])
+        .chain(on_path())
         .filter_map(|program| version_of(&program).map(|version| (program, version)))
         .collect();
     newest(candidates)
+}
+
+/// The full path of the `zt` on PATH. Tests use the program's folder (they put it first on PATH
+/// for the seams, and pass the program on as `ZT_REAL_ZT`), so a bare `zt` would give them none.
+fn on_path() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) { &["zt.exe", "zt"] } else { &["zt"] };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|candidate| candidate.is_file())
 }

@@ -12,6 +12,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
 #[path = "support/zt_program.rs"]
 mod zt_program;
+#[path = "support/scratch_db.rs"]
+mod scratch_db;
 use zt_program::zt_program;
 
 struct Zt {
@@ -617,8 +619,7 @@ fn the_term_link_plan_reads_a_real_book_and_writes_no_card() {
     // No MCP write can author malformed Term markup (the gate refuses it), so the syntax fault
     // enters the exact place a damaged import would leave it: the stored Card text.
     let db = zt.archive.join("zt.sqlite3");
-    let conn = rusqlite::Connection::open(&db).expect("open the scratch archive");
-    conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let conn = scratch_db::open_scratch_db(&db);
     conn.execute(
         "UPDATE cards SET text = ?1 WHERE location = ?2",
         rusqlite::params![
