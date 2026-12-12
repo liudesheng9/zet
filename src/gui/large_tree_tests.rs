@@ -1733,9 +1733,9 @@ fn topbar_bounds_breadcrumbs_for_a_deep_direct_chain() {
   const entries = crumbs.filter((node) => node.textContent !== '›');
   return {
     'the trail keeps the workspace and ROOT controls': workspace.classList.contains('ws-tag') && root.textContent === 'ROOT',
-    'deep breadcrumbs keep the tree root, ellipsis, and three latest coordinates':
+    'deep breadcrumbs keep the tree root, ellipsis, and three latest coordinates as suffixes':
       entries.length <= 7 && crumbs.length === 2 * entries.length
-      && entries.map((node) => node.textContent).join() === 'B,…,B/98,B/99,B/100'
+      && entries.map((node) => node.textContent).join() === 'B,…,/98,/99,/100'
       && entries.at(-1).classList.contains('cur'),
   };
 })()"#);
@@ -2011,25 +2011,27 @@ fn map_render_snaps_before_sync_cancels_glide_and_avoids_stage_reflow() {
   checks['fit never reads either stage element for layout'] = dom.layoutReads.length === 0;
   dom.nextFrame();
 
-  checks['the visible switcher contributes its measured height'] = !switcher.hidden && probe.stageTop() === 72 - 2 + 34 + 8;
+  // GUI-02: the stage header lies in the page above the viewport, so the camera's top margin is
+  // the same whatever the header's height or the switcher's state.
+  checks['the header above the viewport leaves a fixed top margin'] = !switcher.hidden && probe.stageTop() === 20;
   bar.height = 44;
   page.setMode('table');
   dom.resize();
-  checks['a hidden switcher keeps the minimum stage clearance on the Table'] = switcher.hidden && probe.stageTop() === 62;
+  checks['a hidden switcher keeps the same margin on the Table'] = switcher.hidden && probe.stageTop() === 20;
   bar.height = 82;
   switcher.height = 36;
   page.setMode('map');
   dom.resize();
-  checks['returning from the Table refreshes both measured heights'] = !switcher.hidden && probe.stageTop() === 82 - 2 + 36 + 8;
+  checks['returning from the Table keeps the same margin'] = !switcher.hidden && probe.stageTop() === 20;
   bar.height = 78;
   page.setMode('constellation');
   dom.resize();
-  checks['a hidden switcher clears a tall bar in the Constellation'] = switcher.hidden && probe.stageTop() === 80;
+  checks['a tall header in the Constellation keeps the same margin'] = switcher.hidden && probe.stageTop() === 20;
   bar.height = 88;
   switcher.height = 39;
   page.setMode('map');
   dom.resize();
-  checks['returning from the Constellation refreshes both measured heights'] = !switcher.hidden && probe.stageTop() === 88 - 2 + 39 + 8;
+  checks['returning from the Constellation keeps the same margin'] = !switcher.hidden && probe.stageTop() === 20;
 
   map.fit();
   assert.ok(probe.snapshot().gliding && dom.frames.size > 0, 'a real glide is queued before leaving the Map');

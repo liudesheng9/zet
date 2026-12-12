@@ -5028,6 +5028,8 @@ mod tests {
                   const helpers = [
                     '  const untitledRoot = (card) => !!card && C.roleOf(card.address) === "connection" && C.treeOf(card.address) === card.address && (!card.title || card.title === card.address);',
                     '  const connMenuTree = (t) => t;',
+                    // GUI-05: + opens a title dialog; this one submits it with no title or purpose.
+                    '  const newTreeDialog = (book, create) => create({{ title: "", purpose: "" }});',
                     slice('  async function newConnectionTree(', '  /** Clear a Connection root'),
                     slice('  function literatureBook(', '  let subtreePicker;'),
                     slice('  const subtreeTabLabel =', '  async function mountInSubtree('),
@@ -6372,7 +6374,7 @@ return module.exports; }})();"#,
         assert!(APP_JS.contains("      cardLockLine(card),"), "the reader shows the Card's lock line");
         let rail = app_function("renderRail");
         assert!(rail.contains("(tree.locked ? ' locked' : '')"), "a Locked tree's drawer is marked");
-        assert!(rail.contains("`${tree.count} · locked`"), "in words, not only by colour");
+        assert!(rail.contains("`${(tree.count ?? 0).toLocaleString()} · locked`"), "in words, not only by colour");
         assert!(!rail.contains("filter((tree) => !tree.locked"), "a Locked tree is never hidden");
     }
 
@@ -8556,7 +8558,7 @@ return module.exports; }})();"#,
             .find("// ----------------------------------------------------------------- reader")
             .expect("end of the bridge report section")];
         // The reader action names the exact file and keeps the choice in the browser session.
-        assert!(APP_JS.contains("actionButton('Bridge report', null, useBridgeReport"));
+        assert!(APP_JS.contains("['Bridge report…', useBridgeReport, false, null,"), "the Card ▾ menu offers the Bridge report");
         assert!(section.contains("const BRIDGE_SELECTION = 'zt-bridge-report';"));
         assert!(section.contains("sessionStorage.getItem(BRIDGE_SELECTION)"));
         assert!(section.contains("sessionStorage.setItem(BRIDGE_SELECTION, path)"));

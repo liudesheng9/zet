@@ -15,6 +15,7 @@
   --ink: #1c1915;
   --ink-soft: #5a5348;
   --ink-faint: #9b9281;
+  --ink-quiet: #8a8170;
   --line: #e3dacb;
   --line-soft: #ede7dc;
   --hairline: rgba(52, 40, 20, .09);
@@ -90,6 +91,7 @@
   --ink: #efe9de;
   --ink-soft: #b7afa0;
   --ink-faint: #7a7467;
+  --ink-quiet: #a29a8a;
   --line: #2f333c;
   --line-soft: #252830;
   --hairline: rgba(255, 255, 255, .07);
@@ -175,6 +177,7 @@
     --ink: #efe9de;
     --ink-soft: #b7afa0;
     --ink-faint: #7a7467;
+    --ink-quiet: #a29a8a;
     --line: #2f333c;
     --line-soft: #252830;
     --hairline: rgba(255, 255, 255, .07);
@@ -216,7 +219,9 @@
 }
 
 * { box-sizing: border-box; }
-html, body { height: 100%; margin: 0; }
+/* The page itself never scrolls, not even when a script brings an element into view: `clip`, not
+   `hidden`, so the top bar and the overlays keep their places (GUI-12). */
+html, body { height: 100%; margin: 0; overflow: clip; }
 body {
   background: var(--desk);
   color: var(--ink);
@@ -225,7 +230,6 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-  overflow: hidden;
 }
 /* A faint paper grain over everything; purely decorative. */
 body::after {
@@ -263,7 +267,7 @@ kbd {
   grid-template-columns: 268px minmax(0, 1fr) minmax(380px, 35vw);
   grid-template-rows: 58px minmax(0, 1fr);
   grid-template-areas: "top top top" "rail stage reader";
-  height: 100vh;
+  height: 100vh; overflow: clip;
 }
 .topbar { grid-area: top; }
 .rail { grid-area: rail; }
@@ -308,6 +312,10 @@ kbd {
 .trail a:hover { background: var(--line-soft); color: var(--ink); }
 .trail span.cur { color: var(--ink); background: var(--paper); box-shadow: var(--shadow); font-weight: 600; }
 .trail .sep { color: var(--line); font-size: 11px; padding: 0 1px; }
+/* The crumbs give way from the left: the root and the ancestors shorten, the current Card never does. */
+.trail a { flex: 0 1 auto; min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; }
+.trail span.cur, .trail .sep, .trail .ws-tag { flex: none; }
+.trail span.cur { margin-right: 4px; }
 
 .command { position: relative; flex: 1 1 320px; max-width: 560px; margin-left: auto; }
 .command input {
@@ -376,6 +384,15 @@ kbd {
 }
 .drawers .shelf-head:first-child { margin-top: 0; }
 .shelf-head .n { font: 500 10.5px var(--mono); }
+/* The shelf name folds its drawers: a caret that turns, and a dot when a shut shelf holds the tree in view. */
+.shelf-fold {
+  display: inline-flex; align-items: baseline; gap: 6px; padding: 2px 4px; margin: 0 -4px; border: 0; border-radius: 5px;
+  background: none; color: inherit; font: inherit; cursor: pointer;
+}
+.shelf-fold:hover { color: var(--ink-soft); background: var(--line-soft); }
+.shelf-fold .caret { display: inline-block; font-size: 9px; transform: rotate(90deg); transition: transform .2s var(--ease); }
+.shelf-fold.shut .caret { transform: none; }
+.shelf-fold.holds::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); align-self: center; }
 .shelf { max-width: 1100px; margin: 0 auto 22px; }
 .shelf .shelf-head { margin: 0 0 10px; font-size: 12px; }
 /* The label stuck on a Literature root: paper like the Workspace tag, and it opens the shelves. */
@@ -388,7 +405,7 @@ kbd {
 .shelf-tag:hover { border-color: var(--lit); color: var(--lit); }
 .shelf-tag .caret { font-size: 9px; opacity: .7; }
 .drawer {
-  position: relative; display: grid; grid-template-columns: auto 1fr auto; gap: 2px 10px; align-items: center;
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; align-items: center;
   width: 100%; text-align: left; padding: 9px 11px 9px 16px;
   border: 1px solid transparent; border-radius: 10px; background: transparent;
   transition: background .18s, box-shadow .18s, border-color .18s;
@@ -401,8 +418,18 @@ kbd {
 .drawer:hover { background: var(--paper); box-shadow: var(--shadow); }
 .drawer:hover::before, .drawer.on::before { opacity: 1; top: 8px; bottom: 8px; }
 .drawer.on { background: var(--paper); box-shadow: var(--shadow), 0 0 0 1.5px color-mix(in srgb, var(--accent) 45%, transparent); }
-.drawer .addr { color: var(--ink-faint); grid-row: 1; }
-.drawer .t { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Row one: the key and the counts; row two: the title across the drawer (GUI-09). */
+.drawer .addr { color: var(--ink-faint); grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer .t { grid-column: 1 / -1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drawer > .n, .drawer > .drawer-counts { grid-column: 2; grid-row: 1; }
+.drawer.subdrawer > .n { grid-column: 3; }
+.drawer.holds { background: color-mix(in srgb, var(--paper) 60%, transparent); }
+.drawer.holds::before { opacity: 1; }
+/* A book's subtree: a smaller drawer tucked under the book, its handle in the Literature ink. */
+.drawer.subdrawer { margin: -2px 0 2px 18px; width: calc(100% - 18px); padding: 5px 10px 5px 14px; grid-template-columns: auto minmax(0, 1fr) auto; border-radius: 8px; }
+.drawer.subdrawer .t { grid-column: auto; font-weight: 500; font-size: 12.5px; }
+.drawer.subdrawer::before { left: 5px; top: 8px; bottom: 8px; width: 2px; opacity: .45; }
+.drawer.subdrawer .addr { font-size: 11px; }
 .drawer .n {
   font: 10.5px var(--mono); color: var(--ink-faint);
   background: var(--line-soft); border-radius: 99px; padding: 1px 7px;
@@ -411,7 +438,7 @@ kbd {
   grid-column: 1 / -1; color: var(--ink-soft); font-size: 12px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.drawer-counts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 3px; }
+.drawer-counts { display: flex; flex-wrap: nowrap; justify-content: flex-end; align-items: center; gap: 4px; }
 .subtree-count {
   padding: 1px 6px; border-radius: 99px; background: var(--line-soft);
   color: var(--ink-soft); font: 10px var(--mono); white-space: nowrap;
@@ -421,24 +448,41 @@ kbd {
 .archive-root { font: 10.5px/1.45 var(--mono); color: var(--ink-faint); overflow-wrap: anywhere; opacity: .85; }
 
 /* ---------- stage ---------- */
-.stage { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.stage-bar {
-  display: flex; align-items: center; gap: 14px; padding: 12px 16px;
-  position: absolute; left: 0; right: 0; top: 0; z-index: 5; pointer-events: none;
+.stage { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: clip; }
+/* The stage header is the desk's lid: one solid strip above the views that holds the view switch,
+   the title, the view's tools, the zoom and the tree's menu, and (in a book) its divider tabs. The
+   Map, the Table and the Constellation lie under it and slide beneath its lower edge, so no card,
+   arc or label ever shows through a control (GUI-02, GUI-07, GUI-11). */
+.stage-head {
+  position: relative; z-index: 6; flex: none; min-width: 0;
+  background: color-mix(in srgb, var(--paper) 62%, var(--desk));
+  border-bottom: 1px solid var(--hairline);
+  box-shadow: 0 8px 14px -14px rgba(40, 30, 10, .45);
 }
-.stage-bar > * { pointer-events: auto; }
-/* When a narrow stage cannot hold the tools in one row they wrap onto a second row, rather than run
-   under each other or under the reader; the zoom stays at the right end, the subtree tabs move down. */
-.stage-bar { flex-wrap: wrap; row-gap: 8px; }
+/* Two rows: the view switch, the title, the zoom and the tree menu; under them the book's divider
+   tabs on the left and the view's own switches on the right. A narrow stage wraps a row rather than
+   crush the title. */
+.stage-bar {
+  display: flex; align-items: center; gap: 8px 12px; padding: 9px 16px 8px;
+  position: relative; min-width: 0; flex-wrap: wrap;
+}
 .stage-bar > .zoom { margin-left: auto; }
-/* A book's divider tabs: the book, then its subtrees in handle order, in the same glass tray as the
-   view switch above them. Each tab is edged in its tree's ink, as a station card is; the tab of the
+.stage-sub {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 0 16px 9px; min-width: 0;
+}
+.stage-sub:not(:has(> .subtree-switcher:not([hidden]), .view-tools > :not([hidden]))) { display: none; }
+.view-tools { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; min-width: 0; }
+.stage-head .seg, .stage-head .zoom, .stage-head .lens-toggle, .stage-head .spread-pick { box-shadow: none; }
+.stage-head .lens-toggle, .stage-head .spread-pick { height: 32px; }
+.stage-head .zoom .icon-btn { width: 26px; height: 26px; }
+/* A book's divider tabs: the book, then its subtrees in handle order, in a tray along the lower
+   edge of the header. Each tab is edged in its tree's ink, as a station card is; the tab of the
    tree on the stage is lifted as a small card, the rest stay flat, so the tree in view keeps the eye. */
 .subtree-switcher {
-  position: absolute; top: 58px; left: 16px; max-width: calc(100% - 32px); z-index: 5;
+  position: relative; flex: 0 1 auto; max-width: 100%;
   display: flex; align-items: center; gap: 2px; min-width: 0; padding: 3px; border-radius: 11px;
-  background: var(--glass); backdrop-filter: blur(12px) saturate(1.3);
-  border: 1px solid var(--hairline); box-shadow: var(--shadow);
+  background: color-mix(in srgb, var(--desk) 70%, transparent);
+  border: 1px solid var(--hairline);
 }
 .subtree-switcher[hidden] { display: none; }
 .subtree-tabs {
@@ -530,15 +574,23 @@ kbd {
 .lens-toggle svg { width: 16px; height: 16px; }
 .lens-toggle.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .lens-toggle kbd { padding: 2px 4px; font-size: 9.5px; }
+/* Focus | Whole tree: the same pressed-segment look as the view switch; the lit half is the mode in force. */
+.lens-switch { gap: 2px; padding: 0 6px 0 3px; }
+.lens-switch .lens-opt { padding: 4px 10px; border-radius: 8px; color: var(--ink-soft); transition: background .15s, color .15s; }
+.lens-switch[data-lens="focus"] .lens-opt.focus, .lens-switch[data-lens="whole"] .lens-opt.whole {
+  background: var(--paper); color: var(--ink); font-weight: 600; box-shadow: var(--shadow);
+}
+.lens-switch kbd { margin-left: 4px; }
 /* The one Term-edge switch of the Map, the Table and the Constellation (S16, #158): its icon is the
    edge it shows, a dotted pencil line from a card to a dot, so it is its own legend. Off it is the
    quiet glass of the other view switches; on it takes the accent ink and a pressed fill. */
 .term-toggle .term-dots { stroke-dasharray: .2 3; stroke-width: 2; }
 .term-toggle.on { background: color-mix(in srgb, var(--accent) 9%, var(--glass)); }
 .term-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 11px; }
-.stage-title { font: italic 15px var(--serif); color: var(--ink-soft); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: .01em; }
+/* The title keeps a readable width: when the tools need its room, they wrap to the next row. */
+.stage-title { font: italic 15px var(--serif); color: var(--ink-soft); flex: 1 1 140px; min-width: min(140px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: .01em; }
 .viewport {
-  position: relative; flex: 1; overflow: hidden; cursor: grab;
+  position: relative; flex: 1; overflow: clip; cursor: grab;
   background-color: var(--desk);
   background-image:
     radial-gradient(ellipse at 50% 0%, color-mix(in srgb, var(--paper) 55%, transparent), transparent 70%),
@@ -689,7 +741,7 @@ body.holding, body.holding * { -webkit-user-select: none !important; user-select
 
 /* ROOT desk */
 .desk {
-  position: absolute; inset: 0; overflow: auto; padding: 76px 32px 48px; cursor: default;
+  position: absolute; inset: 0; overflow: auto; padding: 30px 32px 48px; cursor: default;
 }
 .desk-intro { max-width: 760px; margin: 0 auto 30px; text-align: center; }
 .desk-intro h1 { font: 600 34px/1.15 var(--serif); margin: 6px 0 8px; letter-spacing: -.01em; }
@@ -723,11 +775,20 @@ body.holding, body.holding * { -webkit-user-select: none !important; user-select
   display: flex; flex-direction: column; transition: transform .35s var(--ease), box-shadow .35s var(--ease);
 }
 .stack:hover .face { transform: translateY(-5px) rotate(-.5deg); box-shadow: var(--card-shadow-lift); }
-.stack .face .kind { font: 600 10px/18px var(--sans); letter-spacing: .14em; text-transform: uppercase; color: var(--topic); }
+/* The face keeps its proportions whatever the key's length: one kind line, a two-line title, one
+   excerpt line and a one-line foot, each cut with an ellipsis rather than sliced (GUI-08). */
+.stack .face .kind {
+  font: 600 10px/18px var(--sans); letter-spacing: .14em; text-transform: uppercase; color: var(--topic);
+  display: block; flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.stack .face .kind .zt-seal { vertical-align: -3px; }
 .stack.literature .face .kind { color: var(--lit); }
-.stack .face .t { font: 600 18px/24px var(--serif); margin-top: 6px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.stack .face .x { color: var(--ink-soft); font: 13px/24px var(--serif); display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
-.stack .face .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; color: var(--ink-faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.stack .face .t { font: 600 18px/24px var(--serif); margin-top: 6px; max-height: 48px; flex: none; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.stack .face .x { color: var(--ink-soft); font: 13px/24px var(--serif); max-height: 24px; flex: none; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+.stack .face .foot { margin-top: auto; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex: none; min-width: 0; color: var(--ink-faint); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stack .face .foot .types { flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+.stack .face .foot .count, .stack .face .foot .subtree-count { flex: none; }
+.stack .face .gauge { flex: none; }
 .stack .face .gauge { width: 56px; height: 4px; border-radius: 99px; background: var(--line-soft); overflow: hidden; }
 .stack .face .gauge i { display: block; height: 100%; border-radius: inherit; background: var(--topic); opacity: .7; }
 .stack.literature .face .gauge i { background: var(--lit); }
@@ -738,6 +799,21 @@ body.holding, body.holding * { -webkit-user-select: none !important; user-select
 .stack.new:hover .face { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 50%, transparent); }
 .stack.new .sheet { display: none; }
 .stack.new .face .plus { font: 300 34px/1 var(--serif); color: var(--accent); }
+
+/* A view that is still being read says so where its content will appear (GUI-06, GUI-15). */
+.view-loading {
+  position: absolute; left: 50%; top: 42%; translate: -50% -50%; z-index: 4;
+  display: inline-flex; align-items: center; gap: 10px; padding: 9px 16px;
+  border: 1px solid var(--hairline); border-radius: 99px; background: var(--paper); box-shadow: var(--shadow);
+  font: italic 13.5px var(--serif); color: var(--ink-soft); animation: appear .24s var(--ease);
+}
+.vl-spin, .finder-spin {
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 22%, transparent); border-top-color: var(--accent);
+  animation: vl-turn .8s linear infinite;
+}
+@keyframes vl-turn { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .vl-spin, .finder-spin { animation-duration: 2.4s; } }
 
 /* Constellation */
 .sky { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -957,8 +1033,8 @@ pre, .md pre { font-variant-ligatures: none; font: 12.5px/1.6 var(--mono); backg
 }
 /* A Document link: a reference to a source sheet on the shelf, quieter than a Link to a Card.
    The glyph is a small page with a folded corner. */
-.zt-doc {
-  color: var(--lit); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--lit) 35%, transparent);
+.zt-doc, .md a.zt-doc {
+  color: var(--lit); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--lit) 50%, transparent);
   text-underline-offset: 3px; -webkit-box-decoration-break: clone; box-decoration-break: clone;
 }
 .zt-doc::before {
@@ -981,7 +1057,7 @@ pre, .md pre { font-variant-ligatures: none; font: 12.5px/1.6 var(--mono); backg
   font-size: 12.5px; text-align: left; transition: border-color .15s, box-shadow .15s, background .15s;
 }
 .chip:hover { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--paper); box-shadow: var(--shadow); }
-.chip .addr { color: var(--ink-faint); }
+.chip .addr { color: var(--ink-quiet); }
 .chip .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip.broken { border-color: var(--broken-soft); color: var(--broken); }
 /* A Term use (S11, #153): the ordinary chip with the word the source wrote, set small and italic
@@ -1068,6 +1144,15 @@ details.term-uses[open] > .chips { animation: term-uses-open .3s ease-in-out; }
 .bridge-status .bridge-clear:hover { color: var(--ink); }
 .bridge-status .bridge-clear:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 20px; }
+/* The card's action bar lies right under the card and rides on the reader's lower edge while the
+   card is taller than the pane: a tray the hand always finds (GUI-10). It settles under the card
+   once the card's end scrolls into view. */
+.reader > .actions.dock {
+  position: sticky; bottom: 0; z-index: 4; margin: 16px -26px 0; padding: 10px 26px 12px;
+  background: color-mix(in srgb, var(--desk) 88%, transparent); backdrop-filter: blur(10px) saturate(1.2);
+  border-top: 1px solid var(--hairline);
+}
+.reader > .actions.dock + .card-tools > :first-child { margin-top: 12px; }
 .btn {
   display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--hairline);
   background: var(--paper); border-radius: 9px; padding: 6px 12px; font-size: 13px; font-weight: 500;
@@ -1138,7 +1223,13 @@ details.term-uses[open] > .chips { animation: term-uses-open .3s ease-in-out; }
 .dlg-foot .msg.err { color: var(--broken); }
 .dlg-foot .msg.ok { color: var(--topic); }
 .confirm-body { padding: 16px 20px; }
-.confirm-body pre { max-height: 40vh; }
+/* A plan wraps inside the dialog rather than run past its edge (GUI-05). */
+.confirm-body pre { max-height: 40vh; white-space: pre-wrap; overflow-wrap: anywhere; }
+.confirm-body.new-tree { display: grid; gap: 12px; }
+.confirm-body.new-tree label { display: grid; gap: 0; font: 600 10.5px var(--sans); letter-spacing: .12em; text-transform: uppercase; color: var(--ink-faint); }
+.confirm-body.new-tree input { font: 14px var(--serif); letter-spacing: 0; text-transform: none; }
+.confirm-body.new-tree .hint { margin: 0; }
+.sheet-dlg[aria-busy="true"] .dlg-foot .btn.primary { cursor: progress; opacity: .75; }
 .confirm-body input, .field input {
   width: 100%; height: 38px; padding: 0 12px; margin-top: 8px; border: 1px solid var(--line); border-radius: 10px;
   background: var(--paper); font: 13px var(--mono); outline: none; transition: border-color .2s, box-shadow .2s;
@@ -1295,10 +1386,26 @@ button.ws-tag:hover { transform: rotate(-1.5deg); }
    core part's tab is inked with a dot, an aside's is narrow and pale. A shared part's tab is
    dashed and marked ⧉, a Derivation part's is a slim slip, an example beside its step is low,
    and the parts outside the build stand apart after a gap. */
+.model-strip { margin: -24px -6px 0; height: 24px; }
 .model-tabs {
-  display: flex; gap: 3px; margin: -24px -6px 0; padding: 0 6px; height: 24px; align-items: flex-end;
+  display: flex; gap: 3px; padding: 0 6px; height: 24px; align-items: flex-end;
   overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
 }
+/* A tab row wider than its place fades at an end where more tabs wait, with a chevron there. */
+.scroll-strip { position: relative; min-width: 0; }
+.scroll-strip > :not(.strip-step) { --fade-l: 0px; --fade-r: 0px;
+  mask-image: linear-gradient(to right, transparent 0, #000 var(--fade-l), #000 calc(100% - var(--fade-r)), transparent 100%); }
+.scroll-strip.more-before > :not(.strip-step) { --fade-l: 28px; }
+.scroll-strip.more-after > :not(.strip-step) { --fade-r: 28px; }
+.strip-step {
+  position: absolute; bottom: 2px; z-index: 2; width: 20px; height: 20px; padding: 0; display: none; place-items: center;
+  border: 1px solid var(--hairline); border-radius: 50%; background: var(--paper); box-shadow: var(--shadow);
+  font: 600 13px/1 var(--sans); color: var(--ink-soft); cursor: pointer;
+}
+.strip-step:hover { color: var(--model); border-color: color-mix(in srgb, var(--model) 40%, transparent); }
+.strip-step.back { left: -2px; }
+.strip-step.ahead { right: -2px; }
+.scroll-strip.more-before .strip-step.back, .scroll-strip.more-after .strip-step.ahead { display: grid; }
 .model-tabs::-webkit-scrollbar { display: none; }
 .model-tab {
   flex: none; height: 19px; max-width: 120px; padding: 0 9px; border: 0; border-radius: 5px 5px 0 0;
@@ -1507,6 +1614,24 @@ button.model-tab:hover { height: 21px; color: var(--model); opacity: 1; }
 
 /* The board: cards placed by the tree layout. */
 .mbn-net { position: relative; min-height: 40px; transition: height .3s ease-in-out; }
+/* GUI-13: the net keeps a readable scale; a wider tree scrolls sideways, its edges fading. */
+.mbn-scroll { position: relative; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: thin; }
+.mbn-scroll.wide { mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent); }
+.mbn-expand {
+  position: absolute; top: 6px; right: 8px; z-index: 5; width: 28px; height: 28px; display: grid; place-items: center;
+  border: 1px solid var(--stock-edge); border-radius: 5px; background: var(--stock); color: var(--ink-soft);
+  font: 600 15px/1 var(--sans); cursor: pointer; box-shadow: var(--card-shadow);
+  transition: color .2s ease-in-out, box-shadow .2s ease-in-out, translate .2s ease-in-out;
+}
+.mbn-expand:hover { color: var(--ink); translate: 0 -1px; box-shadow: var(--card-shadow-lift); }
+.mbn-expand:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.model-board.blocks.expanded {
+  position: fixed; inset: 4vh 4vw; z-index: 80; overflow: auto; overscroll-behavior: contain;
+  box-shadow: 0 0 0 100vmax color-mix(in srgb, #000 42%, transparent), 0 24px 60px rgba(0, 0, 0, .35);
+  animation: board-lift .26s ease-out;
+}
+.model-board.blocks.expanded .mbn-scroll.wide { mask-image: none; }
+@keyframes board-lift { from { transform: scale(.97); } to { transform: none; } }
 .mbn-layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; transition: transform .3s ease-in-out; }
 .mbn-node {
   position: absolute; z-index: 1; display: flex; flex-direction: column; text-align: left; padding: 0 9px 6px;
@@ -1886,7 +2011,9 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 .type-stamp .katex, .model-tab .katex, .mb-facet .katex, .mbn-tab .katex,
 .mbk-facet .katex, .mbk-tab .katex, .sd-facet .katex, .zt-link-facet .katex { font-size: 1em; }
 /* Stamps and facet labels use uppercase + letter-spacing; math variables must keep exact case. */
-.katex { text-transform: none; letter-spacing: normal; }
+/* KaTeX hides its MathML in an absolutely placed span: anchored here, it can never stretch the page
+   below the window (GUI-12: the page itself scrolled and the top bar slid away). */
+.katex { position: relative; text-transform: none; letter-spacing: normal; }
 /* An HTML chart is a sheet pasted onto the card, so the rules do not run through it. */
 .zt-chart { margin: .9em 0; }
 .card .md .zt-chart { margin: 0 -8px var(--rule); }
@@ -2182,7 +2309,7 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 
 /* The card being read but not yet laid down rides in the hand at the bottom edge. */
 .table-hand {
-  position: absolute; left: 50%; bottom: -62px; width: 320px; height: 128px; z-index: 6;
+  position: absolute; left: 50%; bottom: 16px; width: 320px; z-index: 6;
   display: grid; grid-template-columns: auto 1fr; align-content: start; gap: 2px 10px; text-align: left;
   padding: 10px 16px; border: 1px solid var(--stock-edge); border-radius: 3px; background-color: var(--stock);
   background-image: linear-gradient(transparent 32px, var(--paper-margin) 32px 33.5px, transparent 33.5px);
@@ -2191,7 +2318,7 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
   animation: hand-rise .5s cubic-bezier(.22, 1.28, .46, 1);
 }
 .table-hand[hidden] { display: none; }
-.table-hand:hover { bottom: -34px; rotate: 0deg; }
+.table-hand:hover { bottom: 22px; rotate: 0deg; }
 .table-hand .lbl { font: 700 9.5px var(--sans); letter-spacing: .12em; text-transform: uppercase; color: var(--pointer); align-self: center; }
 .table-hand .addr { font: 11px var(--mono); color: var(--ink-faint); align-self: center; }
 .table-hand .t { grid-column: 1 / -1; margin-top: 8px; font: 600 14px/1.35 var(--serif); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2351,16 +2478,7 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
   .tcard, .tcard.leaving, .reach-slip, .table-hand, .table-box { transition: none; animation: none; }
 }
 
-/* At the Table the cabinet recedes to a drawer you reach into (the menu button, / or search). */
-@media (min-width: 761px) {
-  .app.at-table { grid-template-columns: 0 minmax(0, 1fr) minmax(340px, 32vw); }
-  .app.at-table .rail {
-    position: fixed; left: 0; top: 58px; bottom: 0; width: 280px; z-index: 30;
-    transform: translateX(-100%); transition: transform .28s var(--ease); box-shadow: var(--shadow-lift);
-  }
-  .app.at-table.rail-open .rail { transform: none; }
-  .app.at-table .rail-toggle { display: inline-grid; }
-}
+/* The cabinet stays where it is in every view: the Table no longer folds it away on its own (GUI-14). */
 
 /* ---------- history: back and forward, as in a file browser ---------- */
 .nav-arrows { display: flex; align-items: center; margin-left: 2px; }
@@ -2502,7 +2620,7 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 }
 .fslip.agent-ws .fslip-head { border-bottom-color: color-mix(in srgb, var(--agent) 32%, transparent); }
 .fslip-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 600 14px/1.4 var(--serif); }
-.fslip .addr { flex: none; font-size: 11px; color: var(--ink-faint); }
+.fslip .addr { flex: 0 1 auto; min-width: 0; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--ink-faint); }
 .fslip .type-stamp { font-size: 7.5px; padding: 0 4px; letter-spacing: .14em; align-self: center; }
 .fslip-text {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
@@ -3218,7 +3336,9 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 .lens-pane .warn { color: #a26a00; font-size: 12px; }
 .lens-pane .hint { font-size: 11px; opacity: .6; }
 .home-extras { margin-top: 12px; font-size: 13px; }
-.coordinate-inspector { margin-top: 12px; }
+.coordinate-inspector { margin-top: 18px; }
+.coordinate-inspector .actions { margin-top: 6px; }
+.coordinate-inspector .btn { padding: 4px 10px; font-size: 12px; }
 .coordinate-list { list-style: none; margin: 4px 0 8px; padding: 0; }
 .coordinate-list li { display: flex; align-items: baseline; gap: 8px; margin-block: 3px; }
 .node .badge.coordinate-repeat { color: var(--ink-soft); font-variant-numeric: tabular-nums; flex: none; }
@@ -3276,7 +3396,11 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 .node.focus.station.missing, .node.focus.missing { border-color: var(--pointer); }
 
 /* The Connection tree's own tools, at the desk's lower right. */
-.conn-bar { position: absolute; right: 16px; bottom: 14px; z-index: 6; display: flex; gap: 6px; }
+.conn-bar { display: flex; flex: none; gap: 6px; }
+.conn-bar .mini-btn {
+  height: 34px; padding: 0 12px; border-radius: 11px; font: 500 12.5px var(--sans);
+  background: var(--glass); border-color: var(--hairline); color: var(--ink-soft);
+}
 
 /* The station's note: a pencil line under the title, as on the lifted card in the Map. */
 .station-note { margin: 6px 0 0; font: italic 14px/1.5 var(--serif); color: var(--ink-soft); }
@@ -3344,9 +3468,14 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 /* The lifted Map card's head: the same stamps as the reader's, smaller, one for every coordinate.
    @N appears only for places the page could not draw. */
 .node .stamps.mini { flex-wrap: nowrap; justify-content: flex-start; margin-left: 0; min-width: 0; max-width: 78%; overflow: hidden; gap: 6px; }
-/* A Card with several places: the lifted card's stamps go on a second line rather than clip. */
-.node.focus .top { height: auto; min-height: 18px; align-items: flex-start; }
-.node.focus .stamps.mini { flex-wrap: wrap; row-gap: 3px; }
+/* A Card with several places: the lifted card stamps every one, in short form, on at most two
+   lines; a Card with three or more places gives its excerpt one line, so the card keeps the height
+   the layout gave it and never runs onto the card below (GUI-01). */
+.node.focus .top { height: auto; min-height: 18px; max-height: 38px; align-items: flex-start; }
+.node.focus .stamps.mini { flex-wrap: wrap; row-gap: 3px; max-height: 38px; }
+.node.focus:has(.stamps.mini > .stamp:nth-child(3 of .stamp)) .x { -webkit-line-clamp: 1; }
+.node.focus:has(.stamps.mini > .stamp:nth-child(3 of .stamp)) .t { margin-top: 3px; }
+.node .stamps.mini .more-places, .node .addrs .more-places { flex: none; }
 .stamp.mini {
   --tree-ink: oklch(var(--tree-l) var(--tree-c) var(--tree-h, 40));
   flex: none; font: 600 10.5px/16px var(--mono); padding: 0 6px; border-width: 1.2px; border-radius: 4px; cursor: copy;
@@ -3383,7 +3512,12 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 
 /* ↗ beside a stamp: show the Card at that coordinate. Quiet until the hand comes near; the stamp
    itself only copies. */
-.stamps .place { display: inline-flex; align-items: center; gap: 2px; }
+.stamps .place { display: inline-flex; align-items: center; gap: 0; flex-wrap: nowrap; white-space: nowrap; }
+/* The ↗ is a tab glued to its stamp's right edge, so it reads as that place's Open (GUI-01). */
+.stamps .place > .open-tab:not(.mini) {
+  margin-left: -1px; padding: 2px 5px; border-color: color-mix(in oklab, var(--tree-ink) 35%, transparent);
+  border-radius: 0 4px 4px 0; background: color-mix(in oklab, var(--tree-ink) 5%, transparent);
+}
 .open-tab {
   --tree-ink: oklch(var(--tree-l) var(--tree-c) var(--tree-h, 40));
   font: 600 12px/1 var(--sans); color: color-mix(in oklab, var(--tree-ink) 70%, var(--ink-faint)); cursor: pointer;
@@ -3407,6 +3541,9 @@ button.station-note { display: block; width: 100%; text-align: left; border: 0; 
 .edges .e-cross.via { stroke-dasharray: .2 4; stroke-linecap: round; stroke-width: 1.7; }
 .edges .e-cross.conn { stroke-dasharray: 6 3 1.5 3; }
 .edges .e-cross.hot { opacity: .9; stroke-width: 1.8; }
+/* Past the ten nearest, a card's arcs are faint solid hairlines: they show that the Links exist
+   without laying a wall of dashes over the cards (GUI-04). */
+.edges .e-link.faint, .edges .e-cross.faint { opacity: .13; stroke-width: 1; stroke-dasharray: none; animation: none; }
 .cross-toggle .cross-arc { fill: none; stroke: var(--lit); stroke-dasharray: 2 2; }
 .cross-toggle.on { color: var(--lit); }
 /* Which subtree's crossings to draw: a quiet glass chooser beside the switch, shown only while
@@ -3436,7 +3573,11 @@ button.station-note { display: block; width: 100%; text-align: left; border: 0; 
    smaller cards they are written small: the place drawn here in the card's faint ink, every other
    place in its own tree's ink; the place drawn here never clips, the others give way first. */
 .addrs { display: flex; align-items: center; gap: 5px; min-width: 0; overflow: hidden; flex: 0 1 auto; max-width: 70%; }
-.node.slip .addrs { max-width: 50%; }
+/* A slip's address is the place drawn here alone, written from its slash: it keeps its width. */
+.node.slip .addrs { flex: none; max-width: 42%; }
+.node.slip .addrs .addr { overflow: hidden; text-overflow: ellipsis; }
+/* A slip's type is a short mark (Thm, Def, Model …), quiet, so the title keeps the slip (GUI-03). */
+.node.slip .type-stamp.short { font-size: 7.5px; letter-spacing: .08em; padding: 0 3px; transform: none; opacity: .7; }
 .addrs .addr { flex: none; max-width: none; }
 .addrs .addr.elsewhere {
   flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -3572,3 +3713,16 @@ button.station-note { display: block; width: 100%; text-align: left; border: 0; 
   background-position: 0 22px;
 }
 .zt-style-preview[data-theme="dark"] { color-scheme: dark; --tree-stock: 14%; }
+.model-board.blocks > .mbn-strip { padding: 0 36px; }
+
+/* GUI-15: the search drawer says it is looking the moment a word is typed. */
+.finder-count .finder-spin { display: inline-block; width: 10px; height: 10px; border-width: 1.5px; margin-right: 6px; vertical-align: -1px; }
+#finder.searching .drawer-run, #finder.searching .finder-note, #finder.searching .finder-more { opacity: .5; transition: opacity .15s var(--ease); }
+.finder-empty.looking { display: flex; flex-direction: column; align-items: center; gap: 12px; font: italic 14px var(--serif); }
+.finder-empty.looking p { margin: 0; }
+
+/* The stage title: the name gives way first, the count always shows (GUI-02, GUI-16). */
+.stage-title:has(.st-name) { display: flex; align-items: baseline; gap: 8px; min-width: min(19em, 100%); }
+.stage-title .st-name { min-width: 8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage-title .st-count { flex: none; font: 500 11.5px var(--sans); font-style: normal; color: var(--ink-faint); font-variant-numeric: tabular-nums; letter-spacing: 0; }
+.stage-title .st-count::before { content: "— "; }

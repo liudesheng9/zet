@@ -289,12 +289,15 @@ async function checkUnsupported(page) {
     const stray = await page.value(`document.querySelectorAll('[role="dialog"]:not(.finder-tray):not([hidden])').length`);
     check(`${name} says it is not available`, shown && stray === 0, { stray });
   };
-  for (const label of ['Edit', 'Reply', 'Direct', 'Side', 'Insert', 'Bridge report']) {
+  for (const label of ['Edit', 'Reply', 'Direct', 'Side', 'Insert']) {
     await reach(`the ${label} button`, `${button(label)}.click()`);
   }
-  // Move and Delete sit in the More menu (zt 0.69.0): open it, then press the entry.
+  // Menu entries: open the reader's menu by its label, then press the entry. Move and Delete sit
+  // in More (zt 0.69.0); the Bridge report sits in the Card's own menu, Card ▾ (zt 0.79.0).
+  const entry = (menu, label) => `(() => { [...document.querySelectorAll('#reader .more-btn')].find((b) => b.textContent.trim().startsWith(${JSON.stringify(menu)})).click(); [...document.querySelectorAll('.more-menu .pm-item')].find((b) => b.textContent.trim().startsWith(${JSON.stringify(label)})).click(); })()`;
+  await reach('the Bridge report entry under Card', entry('Card', 'Bridge report'));
   for (const label of ['Move', 'Delete']) {
-    await reach(`the ${label} entry under More`, `(() => { document.querySelector('#reader .more-btn').click(); [...document.querySelectorAll('.more-menu .pm-item')].find((b) => b.textContent.trim().startsWith(${JSON.stringify(label)})).click(); })()`);
+    await reach(`the ${label} entry under More`, entry('More', label));
   }
   // The notice comes first, before any question a function would ask or any rule it would raise.
   await page.value(hashTo(scene.root));

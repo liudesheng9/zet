@@ -68,10 +68,11 @@
       </section>
       <section class="drawer-group">
         <header><h2>Literature zone</h2><button class="mini-btn" data-action="new-literature" title="New Literature Card (l)">+ l</button></header>
+        <input class="conn-filter" id="literature-filter" type="search" placeholder="filter by key or title" aria-label="Filter Literature trees">
         <div id="literature-drawers" class="drawers"></div>
       </section>
       <section class="drawer-group">
-        <header><h2>Connection trees</h2><button class="mini-btn" data-action="new-connection" title="New Connection tree (关联树): it starts at once, untitled; mount any Cards in any order">+ c</button></header>
+        <header><h2>Connection trees</h2><button class="mini-btn" data-action="new-connection" title="New Connection tree (关联树): give it a title (or leave it untitled), then mount any Cards in any order">+ c</button></header>
         <input class="conn-filter" id="connection-filter" type="search" placeholder="filter by ~n, title or purpose" aria-label="Filter Connection trees">
         <div id="connection-drawers" class="drawers"></div>
       </section>
@@ -83,63 +84,71 @@
   </aside>
 
   <main class="stage" id="stage">
-    <div class="stage-bar">
-      <div class="seg" role="tablist">
-        <button role="tab" data-mode="map" class="on">Map</button>
-        <button role="tab" data-mode="table" title="The Table: lay related cards side by side (v)">Table<b class="seg-count" id="table-count" hidden></b></button>
-        <button role="tab" data-mode="constellation">Constellation</button>
-      </div>
-      <div class="stage-title" id="stage-title"></div>
-      <div class="ask-bar" id="ask-bar" hidden>
-        <span class="ask-mark" aria-hidden="true">?</span>
-        <span class="ask-body">
-          <span class="ask-q" id="ask-q"></span>
-          <span class="ask-terms" id="ask-terms"></span>
-        </span>
-        <span class="ask-note" id="ask-note" hidden></span>
-        <button class="btn" id="ask-cancel" title="Cancel: put the previous Spread back on the Table (Esc)">Cancel</button>
-        <button class="btn primary" id="ask-keep" title="Keep: save these cards as a new Spread (y)">Keep</button>
-      </div>
-      <button class="lens-toggle" id="lens-toggle" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="11" height="5" rx="1"/><rect x="9" y="14" width="11" height="5" rx="1"/><path d="M7 10v6.5h2"/></svg>
-        <span>Focus</span><kbd>x</kbd>
-      </button>
-      <div class="table-tools" id="table-tools" hidden>
-        <button class="spread-pick" id="spread-pick" title="Spreads: the sets of cards kept for the Table">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="7" width="11" height="8" rx="1"/><rect x="9.5" y="10" width="11" height="8" rx="1"/></svg>
-          <span id="spread-name">Spread</span><i aria-hidden="true">▾</i>
-        </button>
-        <div class="seg arrange" role="group" aria-label="Arrange the cards">
-          <button data-arrange="gather" title="Gather the cards around the one you hold">Gather</button>
-          <button data-arrange="line" title="Line the cards up in reading order, following their Links">Line up</button>
-          <button data-arrange="tree" title="Stand the cards in one column per tree, in Folgezettel order">By tree</button>
+    <div class="stage-head" id="stage-head">
+      <div class="stage-bar">
+        <div class="seg" role="tablist">
+          <button role="tab" data-mode="map" class="on">Map</button>
+          <button role="tab" data-mode="table" title="The Table: lay related cards side by side (v)">Table<b class="seg-count" id="table-count" hidden></b></button>
+          <button role="tab" data-mode="constellation">Constellation</button>
         </div>
-        <button class="lens-toggle" id="file-spread" title="Write a card that lists these cards, filed after the card you hold">File as card</button>
-        <button class="lens-toggle" id="tree-spread" title="Start a new Connection tree with these cards, top to bottom, then left to right">Connection tree</button>
-        <button class="lens-toggle" id="subtree-spread" type="button" aria-haspopup="dialog" hidden>Subtree ▾</button>
-        <button class="lens-toggle" id="ask-open" title="Ask the box a question: the cards it can justify lie on a temporary Table until you Keep or Cancel them (ask)">Ask the box</button>
+        <div class="stage-title" id="stage-title"></div>
+        <div class="ask-bar" id="ask-bar" hidden>
+          <span class="ask-mark" aria-hidden="true">?</span>
+          <span class="ask-body">
+            <span class="ask-q" id="ask-q"></span>
+            <span class="ask-terms" id="ask-terms"></span>
+          </span>
+          <span class="ask-note" id="ask-note" hidden></span>
+          <button class="btn" id="ask-cancel" title="Cancel: put the previous Spread back on the Table (Esc)">Cancel</button>
+          <button class="btn primary" id="ask-keep" title="Keep: save these cards as a new Spread (y)">Keep</button>
+        </div>
+        <div class="zoom">
+          <button class="icon-btn" data-zoom="out" title="Zoom out" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+          <button class="icon-btn" data-zoom="fit" title="Fit" aria-label="Fit to view"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+          <button class="icon-btn" data-zoom="in" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
+        </div>
+        <div class="conn-bar" id="conn-bar" hidden></div>
       </div>
-      <button class="lens-toggle cross-toggle" id="cross-toggle" type="button" aria-pressed="false" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="4" width="10" height="5" rx="1"/><rect x="9" y="15" width="10" height="5" rx="1"/><path class="cross-arc" d="M9 6.5C3 6.5 3 17.5 9 17.5"/></svg>
-        <span>Crossings</span>
-      </button>
-      <select class="cross-source" id="cross-source" aria-label="Crossings source" hidden>
-        <option value="">All crossings</option>
-      </select>
-      <button class="lens-toggle term-toggle" id="term-toggle" type="button" aria-pressed="false" hidden>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="7" height="10" rx="1"/><circle cx="19" cy="12" r="2"/><path class="term-dots" d="M10.5 12H16"/></svg>
-        <span>Term uses</span>
-      </button>
-      <div class="zoom">
-        <button class="icon-btn" data-zoom="out" title="Zoom out" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
-        <button class="icon-btn" data-zoom="fit" title="Fit" aria-label="Fit to view"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
-        <button class="icon-btn" data-zoom="in" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
+      <div class="stage-sub">
+        <nav class="subtree-switcher" id="subtree-switcher" aria-label="Literature subtrees" hidden></nav>
+        <div class="view-tools" id="view-tools">
+          <button class="lens-toggle lens-switch" id="lens-toggle" type="button" data-lens="focus" hidden>
+            <span class="lens-opt focus">Focus</span><span class="lens-opt whole">Whole tree</span><kbd>x</kbd>
+          </button>
+          <div class="table-tools" id="table-tools" hidden>
+            <button class="spread-pick" id="spread-pick" title="Spreads: the sets of cards kept for the Table">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="7" width="11" height="8" rx="1"/><rect x="9.5" y="10" width="11" height="8" rx="1"/></svg>
+              <span id="spread-name">Spread</span><i aria-hidden="true">▾</i>
+            </button>
+            <div class="seg arrange" role="group" aria-label="Arrange the cards">
+              <button data-arrange="gather" title="Gather the cards around the one you hold">Gather</button>
+              <button data-arrange="line" title="Line the cards up in reading order, following their Links">Line up</button>
+              <button data-arrange="tree" title="Stand the cards in one column per tree, in Folgezettel order">By tree</button>
+            </div>
+            <button class="lens-toggle" id="create-pick" type="button" aria-haspopup="menu" title="Make something of the cards on the Table: a card that lists them, a Connection tree, or a subtree of the book">Create ▾</button>
+            <div class="create-set" hidden>
+              <button class="lens-toggle" id="file-spread" title="Write a card that lists these cards, filed after the card you hold">File as card</button>
+              <button class="lens-toggle" id="tree-spread" title="Start a new Connection tree with these cards, top to bottom, then left to right">Connection tree</button>
+              <button class="lens-toggle" id="subtree-spread" type="button" aria-haspopup="dialog" hidden>Subtree ▾</button>
+            </div>
+            <button class="lens-toggle" id="ask-open" title="Ask the box a question: the cards it can justify lie on a temporary Table until you Keep or Cancel them (ask)">Ask the box</button>
+          </div>
+          <button class="lens-toggle cross-toggle" id="cross-toggle" type="button" aria-pressed="false" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="4" width="10" height="5" rx="1"/><rect x="9" y="15" width="10" height="5" rx="1"/><path class="cross-arc" d="M9 6.5C3 6.5 3 17.5 9 17.5"/></svg>
+            <span>Crossings</span>
+          </button>
+          <select class="cross-source" id="cross-source" aria-label="Crossings source" hidden>
+            <option value="">All crossings</option>
+          </select>
+          <button class="lens-toggle term-toggle" id="term-toggle" type="button" aria-pressed="false" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="7" height="10" rx="1"/><circle cx="19" cy="12" r="2"/><path class="term-dots" d="M10.5 12H16"/></svg>
+            <span>Term uses</span>
+          </button>
+        </div>
       </div>
     </div>
-    <nav class="subtree-switcher" id="subtree-switcher" aria-label="Literature subtrees" hidden></nav>
     <div class="viewport" id="viewport">
       <div class="desk" id="desk" hidden></div>
-      <div class="conn-bar" id="conn-bar" hidden></div>
       <div class="plane" id="plane">
         <svg class="edges" id="edges"></svg>
         <div class="nodes" id="nodes"></div>
@@ -155,6 +164,7 @@
       <div class="table-box" id="table-box" aria-hidden="true"><span>Back in the box</span></div>
       <canvas class="sky" id="sky" hidden></canvas>
       <div class="sky-label" id="sky-label" hidden></div>
+      <div class="view-loading" id="sky-loading" role="status" hidden><span class="vl-spin" aria-hidden="true"></span><span class="vl-text">Laying out the cards…</span></div>
     </div>
   </main>
 
