@@ -1768,20 +1768,65 @@ fn shape_from_rows(
 
 pub(crate) fn coordinate_path(conn: &Connection, row: &CoordinateRow) -> Result<String> {
     let tree = tree_by_id(conn, &row.tree_id)?.context("Coordinate's Tree is missing")?;
-    let mut chain = Vec::new();
-    let mut visited = BTreeSet::new();
-    let mut current = row.clone();
-    while let Some(parent) = &current.parent_coord_id {
-        if !visited.insert(current.coord_id.clone()) {
-            bail!("cycle at Coordinate {}", current.coord_id);
+    let Some(mut parent_id) = row.parent_coord_id.as_deref() else {
+        if row.edge != EdgeKind::Root || row.card_id != tree.root_card_id {
+            bail!("Coordinate does not lead to its Tree root");
         }
-        chain.push((current.edge, current.slot));
-        current = coordinate(conn, parent)?.context("Coordinate's parent is missing")?;
+        return Ok(tree.root_path());
+    };
+
+    struct Ancestor {
+        tree_id: String,
+        card_id: String,
+        parent_coord_id: Option<String>,
+        edge: EdgeKind,
+        slot: Option<u64>,
+    }
+
+    // UNION stops recursion on a cycle. Keep the first foreign parent so the walk can report it.
+    let mut stmt = conn.prepare_cached(
+        "WITH RECURSIVE ancestors(coord_id, tree_id, card_id, parent_coord_id, edge, slot) AS (
+             SELECT coord_id, tree_id, card_id, parent_coord_id, edge, slot
+             FROM coordinates WHERE coord_id = ?1
+             UNION
+             SELECT p.coord_id, p.tree_id, p.card_id, p.parent_coord_id, p.edge, p.slot
+             FROM coordinates AS p JOIN ancestors AS a ON p.coord_id = a.parent_coord_id
+             WHERE a.tree_id = ?2
+         )
+         SELECT coord_id, tree_id, card_id, parent_coord_id, edge, slot FROM ancestors",
+    )?;
+    let ancestors = stmt
+        .query_map(params![parent_id, row.tree_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                Ancestor {
+                    tree_id: row.get(1)?,
+                    card_id: row.get(2)?,
+                    parent_coord_id: row.get(3)?,
+                    edge: EdgeKind::from_stored(&row.get::<_, String>(4)?),
+                    slot: row.get(5)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+
+    let mut chain = vec![(row.edge, row.slot)];
+    let mut visited = BTreeSet::from([row.coord_id.as_str()]);
+    let root = loop {
+        let current = ancestors.get(parent_id).context("Coordinate's parent is missing")?;
         if current.tree_id != row.tree_id {
             bail!("Coordinate's parent is in a different Tree");
         }
-    }
-    if current.edge != EdgeKind::Root || current.card_id != tree.root_card_id {
+        let Some(next) = current.parent_coord_id.as_deref() else {
+            break current;
+        };
+        if !visited.insert(parent_id) {
+            bail!("cycle at Coordinate {parent_id}");
+        }
+        chain.push((current.edge, current.slot));
+        parent_id = next;
+    };
+    if root.edge != EdgeKind::Root || root.card_id != tree.root_card_id {
         bail!("Coordinate does not lead to its Tree root");
     }
     let mut path = tree.root_path();

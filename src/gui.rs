@@ -1387,7 +1387,8 @@ impl App {
             // The page's heartbeat: this service is still up and its token still holds.
             (Method::Get, "/api/ping") => Ok(json!({ "ok": true })),
             (Method::Get, "/api/overview") => self.overview(),
-            (Method::Get, "/api/tree") => self.tree(&param("id")?),
+            (Method::Get, "/api/tree") => serde_json::from_str(&self.tree_query_raw(query)?)
+                .map_err(|error| ApiError::new(error.to_string())),
             (Method::Get, "/api/styles") => {
                 let workspace = match query.get("workspace").map(String::as_str) {
                     None | Some("all") => None,
@@ -1575,9 +1576,237 @@ impl App {
         Ok(overview)
     }
 
-    fn tree(&self, tree: &str) -> ApiResult {
-        let raw = self.tree_raw(tree)?;
-        serde_json::from_str(&raw).map_err(|error| ApiError::new(error.to_string()))
+    fn tree_query_raw(
+        &self,
+        query: &BTreeMap<String, String>,
+    ) -> std::result::Result<String, ApiError> {
+        let id = query.get("id").ok_or_else(|| ApiError::new("missing `id` parameter"))?;
+        match query.get("view").map(String::as_str) {
+            Some("stations") => self.station_tree_raw(id),
+            Some(view) => Err(ApiError::new(format!("unknown tree view `{view}`"))),
+            None => self.tree_raw(id),
+        }
+    }
+
+    fn station_tree_raw(&self, id: &str) -> std::result::Result<String, ApiError> {
+        use crate::coord::{self, EdgeKind, TreeRole};
+
+        let mut snapshot = self.snapshot()?;
+        let conn = crate::open_existing_db(&self.root)?;
+        let mut retries = 2;
+        let read = loop {
+            let read = conn.unchecked_transaction()?;
+            if crate::link_index::revision(&read)? == snapshot.revision() {
+                break read;
+            }
+            drop(read);
+            if retries == 0 {
+                return Err(ApiError::new(
+                    "the archive kept changing while the stations were read; read them again",
+                ));
+            }
+            retries -= 1;
+            snapshot = self.snapshots.fresh()?;
+        };
+        if !coord::installed(&read) {
+            return Err(ApiError::new("Coordinates are not installed"));
+        }
+        let tree = coord::resolve_any_tree(&read, id)?;
+        if tree.role != TreeRole::Connection {
+            return Err(ApiError::new(format!("tree `{id}` is not a Connection tree")));
+        }
+        let shape = coord::load_tree_shape(&read, &tree)?;
+        let attached_to = tree.attached_tree_id.as_deref()
+            .map(|id| coord::tree_by_id(&read, id))
+            .transpose()?
+            .flatten()
+            .map(|parent| parent.public_key);
+        let root_card = snapshot.card_by_id(&tree.root_card_id)
+            .context("Connection tree's root Card is missing from the Snapshot")?;
+        let root_title = snapshot.parsed[&root_card.address].title.as_str();
+        let untitled = root_title == tree.public_key.as_str();
+        let locked = crate::coord_lock::host_locked(&read, &tree.tree_id)?;
+        let can_write_host = ACCESS.can_write(tree.workspace);
+        let can_edit_tree = can_write_host && !locked;
+        let locked_roots = {
+            let mut stmt = read.prepare_cached("SELECT root_address FROM locks WHERE unlocked_at IS NULL")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+        };
+
+        struct StationIdentity {
+            owner_workspace: Option<String>,
+            filing_coord_id: Option<String>,
+            last_address: String,
+            last_title: String,
+            live: bool,
+            places: i64,
+            handle: Option<String>,
+            filing_is_root: bool,
+        }
+        // Live text, Home tree metadata, and styles are already in this Snapshot.
+        let identities = {
+            let mut stmt = read.prepare_cached(
+                "SELECT i.card_id, i.owner_workspace, i.filing_coord_id, i.last_address, i.last_title,
+                        i.status = 'live', (SELECT COUNT(*) FROM coordinates p WHERE p.card_id = i.card_id),
+                        h.handle, coalesce(f.edge = 'root', 0)
+                 FROM card_identity i
+                 LEFT JOIN card_handles h ON h.card_id = i.card_id
+                 LEFT JOIN coordinates f ON f.coord_id = i.filing_coord_id
+                 WHERE i.card_id IN (SELECT c.card_id FROM coordinates c WHERE c.tree_id = ?1)",
+            )?;
+            let rows = stmt.query_map([&tree.tree_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    StationIdentity {
+                        owner_workspace: row.get(1)?,
+                        filing_coord_id: row.get(2)?,
+                        last_address: row.get(3)?,
+                        last_title: row.get(4)?,
+                        live: row.get(5)?,
+                        places: row.get(6)?,
+                        handle: row.get(7)?,
+                        filing_is_root: row.get(8)?,
+                    },
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+        };
+
+        let mut drift = BTreeMap::new();
+        if locked && crate::coord_lock::installed(&read) {
+            let mut fingerprints = BTreeMap::new();
+            let mut stmt = read.prepare_cached(
+                "SELECT p.placement_id, p.lock_id, p.card_id, p.observed_authored_fp,
+                        (SELECT r.reviewed_fp FROM lock_source_reviews r
+                         WHERE r.lock_id = p.lock_id AND r.placement_id = p.placement_id
+                         ORDER BY r.review_id DESC LIMIT 1)
+                 FROM lock_placement_pins p
+                 JOIN locks l ON l.lock_id = p.lock_id
+                 JOIN coordinates c ON c.coord_id = p.placement_id
+                 WHERE c.tree_id = ?1 AND l.root_address = ?2 AND l.unlocked_at IS NULL",
+            )?;
+            let pins = stmt.query_map(rusqlite::params![tree.tree_id, tree.root_address()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for pin in pins {
+                let (coord_id, lock_id, card_id, observed, reviewed) = pin?;
+                let card = snapshot.card_by_id(&card_id).context("Pinned Card is missing from the Snapshot")?;
+                let current = fingerprints.entry(card_id.clone()).or_insert_with(|| {
+                    let parsed = &snapshot.parsed[&card.address];
+                    crate::card::authored_fingerprint_framed_term(
+                        &parsed.title, &parsed.body, card.bibtex.as_deref().unwrap_or_default(),
+                        card.card_type.id(), card.facet.as_ref().map_or("", |facet| facet.id()),
+                        card.emphasis.map_or("", Emphasis::id), card.level_id().unwrap_or_default(),
+                        card.form.map_or("", crate::math::MathForm::id), card.term_name.as_deref(),
+                    )
+                });
+                let differs = current.as_str() != observed.as_str();
+                drift.insert(coord_id, json!({
+                    "lock_id": lock_id, "card_id": card_id, "observed_fp": observed,
+                    "current_fp": current.as_str(), "differs": differs,
+                    "reviewed": differs && reviewed.as_deref() == Some(current.as_str()),
+                    "label": if differs { "Source differs from lock-time version" } else { "Source as at lock time" },
+                }));
+            }
+        }
+
+        let tree_style = snapshot.tree_style(&tree.tree_id);
+        let mut styles = serde_json::Map::new();
+        if let Some(style) = tree_style {
+            styles.insert(style.style_id.clone(), style.value());
+        }
+        let mut excerpts = BTreeMap::new();
+        let mut coordinates = Vec::with_capacity(shape.order.len());
+        for id in &shape.order {
+            let row = &shape.by_id[id];
+            let identity = identities.get(&row.card_id).context("Coordinate names an unknown Card")?;
+            let is_filing = identity.filing_coord_id.as_deref() == Some(id.as_str());
+            let mut station = json!({
+                "coord_id": id, "coord": shape.coord[id], "card_id": row.card_id,
+                "edge": row.edge.id(), "parent_coord_id": row.parent_coord_id, "slot": row.slot,
+                "gloss": row.gloss, "is_filing": is_filing,
+                "origin": if is_filing { "native" } else { "mount" },
+                "places": identity.places, "home_address": identity.last_address,
+                "home_workspace": identity.owner_workspace, "can_edit_coordinate": can_edit_tree,
+            });
+            if let Some(handle) = identity.handle.as_deref()
+                && handle != identity.last_address.as_str()
+            {
+                station["handle"] = json!(handle);
+            }
+            if identity.live {
+                let card = snapshot.card_by_id(&row.card_id).context("Live Card is missing from the Snapshot")?;
+                let home = snapshot.filing(card.row_id).context("Live Card's filing is missing from the Snapshot")?;
+                let parsed = &snapshot.parsed[&card.address];
+                let excerpt = excerpts.entry(row.card_id.as_str()).or_insert_with(|| ops::excerpt(&parsed.body));
+                snapshot.decorate_station(&mut station, card.row_id);
+                station["status"] = json!("live");
+                station["title"] = json!(parsed.title);
+                station["excerpt"] = json!(excerpt.as_str());
+                station["type"] = json!(card.card_type.id());
+                station["facet"] = json!(card.facet.as_ref().map(Facet::id));
+                station["emphasis"] = json!(card.emphasis.map(Emphasis::id));
+                station["level"] = json!(card.level_id());
+                station["form"] = json!(card.form.map(crate::math::MathForm::id));
+                station["can_style_card"] = json!(ACCESS.can_write(card.workspace));
+                station["can_style_tree"] = json!(ACCESS.can_write(home.workspace));
+                station["can_edit_card"] = json!(ACCESS.can_write(card.workspace)
+                    && !snapshot.locked(card.row_id)
+                    && !locked_roots.contains(&crate::tree_root_address(&home.tree_key)));
+                if identity.filing_is_root && row.edge != EdgeKind::Root {
+                    station["portal"] = json!({
+                        "tree": home.tree_key, "role": home.role.id(),
+                        "cards": snapshot.cards_by_tree(&home.tree_key).len(),
+                    });
+                }
+                snapshot.collect_styles(&mut styles, &station);
+            } else {
+                station["status"] = json!("missing");
+                station["title"] = json!(identity.last_title);
+                station["excerpt"] = json!("");
+                station["type"] = Value::Null;
+                station["style_ids"] = json!([]);
+                for key in ["tree_style_id", "home_tree_id", "home_tree_key", "home_hue"] {
+                    station[key] = Value::Null;
+                }
+                station["home_role"] = json!(TreeRole::of_address(&identity.last_address).id());
+                station["can_edit_card"] = json!(false);
+                station["can_style_card"] = json!(false);
+                station["can_style_tree"] = json!(false);
+            }
+            if let Some(state) = drift.remove(id) {
+                station["drift"] = state;
+            }
+            coordinates.push(station);
+        }
+        let connections = crate::connection::edges_of_tree(&read, &tree.tree_id)?
+            .into_iter()
+            .map(|edge| json!({
+                "connection_id": edge.connection_id, "from_coord_id": edge.from, "to_coord_id": edge.to,
+                "direction": if edge.directed { "directed" } else { "neutral" },
+                "relation_label": edge.label, "relation_kind": edge.kind, "note": edge.note,
+            }))
+            .collect::<Vec<_>>();
+        let value = json!({
+            "tree": tree.public_key, "tree_id": tree.tree_id, "role": tree.role.id(),
+            "workspace": tree.workspace.id(), "title": if untitled { "" } else { root_title },
+            "untitled": untitled, "purpose": tree.purpose, "attached_tree_id": tree.attached_tree_id,
+            "attached_to": attached_to, "subtree_num": tree.subtree_num, "root_coord_id": shape.root,
+            "archive_revision": snapshot.revision(), "total_coordinates": coordinates.len(),
+            "locked": locked, "can_edit_tree": can_edit_tree, "can_style_tree": can_write_host,
+            "tree_style_id": tree_style.map(|style| &style.style_id),
+            "hue": snapshot.tree_hue(&tree.tree_id, tree.role), "styles": styles,
+            "coordinates": coordinates, "connections": connections,
+        });
+        read.finish()?;
+        Ok(value.to_string())
     }
 
     /// One tree's answer as JSON text, with the summaries of its filing members (#243).
@@ -1627,7 +1856,8 @@ impl App {
         for coordinate in coordinates.as_array().into_iter().flatten() {
             snapshot.collect_styles(&mut styles, coordinate);
         }
-        for card in snapshot.cards.iter().filter(|card| snapshot.filing_tree(card) == filing_tree) {
+        for &index in snapshot.cards_by_tree(filing_tree) {
+            let card = &snapshot.cards[index];
             if let Some(home) = snapshot.filing(card.row_id) {
                 for style in snapshot.card_styles(&home.card_id) {
                     styles.entry(&style.style_id).or_insert_with(|| style.value());
@@ -1862,6 +2092,55 @@ impl App {
         }
 
         let target = query.get("at").ok_or_else(|| ApiError::new("missing `at` parameter"))?;
+        if let Some(id) = target.strip_prefix("place:") {
+            // The host, identity, and current Card address must come from the same revision.
+            for attempt in 0..3 {
+                let conn = crate::open_existing_db(&self.root)?;
+                let read = conn.unchecked_transaction()?;
+                let revision = snapshot.revision();
+                if crate::link_index::revision(&read)? != revision {
+                    drop(read);
+                    if attempt < 2 {
+                        snapshot = self.snapshots.fresh()?;
+                    }
+                    continue;
+                }
+
+                let coordinate = if crate::coord::installed(&read) {
+                    crate::coord::coordinate(&read, id)?
+                } else {
+                    None
+                };
+                let value = if let Some(row) = coordinate {
+                    let host = crate::coord::tree_by_id(&read, &row.tree_id)?
+                        .context("Coordinate's Tree is missing")?;
+                    let identity = crate::coord::identity(&read, &row.card_id)?
+                        .context("Coordinate names an unknown Card")?;
+                    let (status, address) = if identity.live {
+                        let card = snapshot.card_by_id(&row.card_id).with_context(|| {
+                            format!("live Card {} is missing from the Snapshot", row.card_id)
+                        })?;
+                        ("live", Some(card.address.as_str()))
+                    } else {
+                        ("missing", None)
+                    };
+                    json!({
+                        "exists": true, "coord_id": row.coord_id, "card_id": row.card_id,
+                        "host_tree": host.handle(), "host_tree_id": host.tree_id, "host_role": host.role.id(),
+                        "status": status, "address": address, "archive_revision": revision,
+                    })
+                } else {
+                    json!({
+                        "exists": false, "address": target, "ancestor": null, "archive_revision": revision,
+                    })
+                };
+                read.finish()?;
+                return Ok(value);
+            }
+            return Err(ApiError::new(
+                "the archive kept changing while the place was resolved; read it again",
+            ));
+        }
         if !current && !snapshot.by_address.contains_key(snapshot.canonical(target)) {
             snapshot = self.snapshots.fresh()?;
         }
@@ -1881,21 +2160,16 @@ impl App {
 
         let conn = crate::open_existing_db(&self.root)?;
         let read = conn.unchecked_transaction()?;
-        if crate::coord::installed(&read) {
-            let coordinate = if let Some(id) = target.strip_prefix("place:") {
-                crate::coord::coordinate(&read, id)?
-            } else {
-                crate::coord::resolve_coordinate_path(&read, target).ok()
-            };
-            if let Some(row) = coordinate {
-                let identity = crate::coord::identity(&read, &row.card_id)?;
-                let mut value = identity.filter(|identity| identity.live)
-                    .and_then(|identity| snapshot.by_address.get(&identity.last_address))
-                    .filter(|card| snapshot.snapshot.card_id(card.row_id) == Some(row.card_id.as_str()))
-                    .map_or_else(|| json!({"exists": true, "address": target}), resolved);
-                value["coord_id"] = json!(row.coord_id);
-                return Ok(value);
-            }
+        if crate::coord::installed(&read)
+            && let Ok(row) = crate::coord::resolve_coordinate_path(&read, target)
+        {
+            let identity = crate::coord::identity(&read, &row.card_id)?;
+            let mut value = identity.filter(|identity| identity.live)
+                .and_then(|identity| snapshot.by_address.get(&identity.last_address))
+                .filter(|card| snapshot.snapshot.card_id(card.row_id) == Some(row.card_id.as_str()))
+                .map_or_else(|| json!({"exists": true, "address": target}), resolved);
+            value["coord_id"] = json!(row.coord_id);
+            return Ok(value);
         }
 
         let mut ancestor = crate::parent_location(target);
@@ -1988,10 +2262,7 @@ impl App {
                     .map(|snapshot| snapshot.summaries().graph().to_string())
                     .map_err(ApiError::from),
             ),
-            "/api/tree" => Some(match query.get("id") {
-                Some(tree) => self.tree_raw(tree),
-                None => Err(ApiError::new("missing `id` parameter")),
-            }),
+            "/api/tree" => Some(self.tree_query_raw(query)),
             _ => None,
         }
     }
@@ -2101,11 +2372,7 @@ impl App {
         ) -> Result<&'a crate::Card, ApiError> {
             let missing = || ApiError::new(format!("card `{target}` does not exist"));
             if crate::coord::is_uuid(target) {
-                if let Some(card) = snapshot
-                    .cards
-                    .iter()
-                    .find(|card| snapshot.snapshot.card_id(card.row_id) == Some(target))
-                {
+                if let Some(card) = snapshot.card_by_id(target) {
                     return Ok(card);
                 }
                 // A retired identity still takes precedence over a matching citation key.
@@ -4676,6 +4943,76 @@ mod tests {
     }
 
     #[test]
+    fn the_portable_export_indexes_occurrences_by_card_id_for_foreign_mounts() {
+        let Some(value) = page_module_js(
+            "portable-rules.js",
+            PORTABLE_RULES_JS,
+            "rules",
+            r#"(() => {
+                const mount = { address: 'B/2', card_id: 'c-foreign', title: 'Foreign',
+                  edge: 'direct', origin: 'mount', is_filing: false };
+                const data = {
+                  format: 'zt-portable-export', version: 4,
+                  tree: { id: 'B~1', root: 'B~1', kind: 'connection', workspace: 'human', title: 'Map' },
+                  cards: [
+                    { address: 'B~1', card_id: 'c-root', title: 'Map', text: '' },
+                    { address: 'B/2', card_id: 'c-foreign', title: 'Foreign', text: '', workspace: 'agent' },
+                  ],
+                  coordinates: [
+                    { coord_id: 'root', coord: 'B~1/0', address: 'B~1', edge: 'root', origin: 'native', title: 'Map' },
+                    { ...mount, coord_id: 's1', coord: 'B~1/1', parent: 'root' },
+                    { ...mount, coord_id: 's2', coord: 'B~1/2', parent: 's1' },
+                    { coord_id: 's3', coord: 'B~1/3', parent: 's2', edge: 'direct', origin: 'mount',
+                      address: 'B/3', card_id: 'c-gone', title: 'Gone', status: 'missing', is_filing: false },
+                  ],
+                };
+                const ix = rules.open(data);
+                const post = (tool, args) => rules.respond(ix, 'POST', '/api/connection', { tool, args });
+                const tree = post('get_connection_tree', { tree: 'B~1' });
+                const occurrences = ix.occurrencesByCardId;
+                const foreign = occurrences?.get('c-foreign');
+                const missing = occurrences?.get('c-gone');
+                const card = rules.respond(ix, 'GET', '/api/card?at=B%2F2&places=1');
+                const listLookups = [];
+                if (occurrences instanceof Map) {
+                  const get = occurrences.get.bind(occurrences);
+                  occurrences.get = (cardId) => {
+                    listLookups.push(cardId);
+                    return get(cardId);
+                  };
+                }
+                const listed = post('list_coordinates', { at: 'B/2' });
+                return {
+                  treeStatus: tree.status,
+                  isMap: occurrences instanceof Map,
+                  foreignIds: foreign?.map((p) => p.coord_id),
+                  missingIds: missing?.map((p) => p.coord_id),
+                  cardStatus: card.status,
+                  places: card.body.places?.map((p) => [p.coord_id, p.status, p.is_filing]),
+                  listStatus: listed.status,
+                  listUsesCardId: listLookups.includes('c-foreign'),
+                  listed: listed.body.coordinates,
+                  foreign,
+                };
+              })()"#,
+        ) else {
+            return;
+        };
+        assert_eq!(value["treeStatus"], 200);
+        assert_eq!(value["isMap"], true, "portable occurrences are indexed by Card ID");
+        assert_eq!(value["foreignIds"], json!(["s1", "s2"]));
+        assert_eq!(value["missingIds"], json!(["s3"]));
+        assert_eq!(value["cardStatus"], 200);
+        assert_eq!(
+            value["places"],
+            json!([["s1", "live", false], ["s2", "live", false]])
+        );
+        assert_eq!(value["listStatus"], 200);
+        assert_eq!(value["listUsesCardId"], true);
+        assert_eq!(value["listed"], value["foreign"]);
+    }
+
+    #[test]
     fn slice6_switcher_revision_crossings_and_portable_foreign_routing_behave_in_dom() {
         let Some(value) = connections_js(
             &format!(
@@ -5265,6 +5602,83 @@ return module.exports; }})();"#,
         assert_eq!(value["exits"], json!([projected, projected, [], [], []]));
         assert_eq!(value["legacy"], json!([[{"tree": "~2", "n": 2}], [], [{"tree": "~2", "n": 2}]]));
         assert_eq!(value["filtered"], json!([["B~1", 2]]));
+    }
+
+    #[test]
+    fn the_connection_crossing_index_builds_o1_tree_exit_and_station_lookups() {
+        let Some(value) = connections_js(
+            r#"(() => {
+                const focus = 'plane-1';
+                const hovered = 'plane-2';
+                const line = { kind: 'connection', from: 'B/1', to: 'B/2' };
+                const crossings = {
+                  '~2': {
+                    tree_id: 't2',
+                    stations: [
+                      { coord_id: 'a1', coord: '~2/1', target_coord_ids: [focus] },
+                      { coord_id: 'a2', coord: '~2/2', target_coord_ids: [hovered] },
+                    ],
+                    lines: [
+                      { ...line, from_coord_id: 'a1', to_coord_id: 'a2', connection_id: 'a' },
+                      { ...line, from_coord_id: 'a1', to_coord_id: 'a2', connection_id: 'b' },
+                    ],
+                    exits_by_coord: { a1: 2, a2: 0 },
+                  },
+                  'B~1': {
+                    tree_id: 'tb1',
+                    stations: [
+                      { coord_id: 'b1', coord: 'B~1/1', target_coord_ids: [focus] },
+                      { coord_id: 'b2', coord: 'B~1/2', target_coord_ids: [focus, hovered] },
+                      { coord_id: 'b3', coord: 'B~1/3', target_coord_ids: [focus] },
+                    ],
+                    lines: [
+                      { ...line, from_coord_id: 'b1', to_coord_id: 'b2', connection_id: 'c' },
+                      { ...line, from_coord_id: 'b3', to_coord_id: 'b2', connection_id: 'd' },
+                    ],
+                    exits_by_coord: { b1: 1, b2: 0, b3: 3 },
+                  },
+                };
+                const ix = C.crossingIndex(crossings);
+                const hasExitIndex = ix.exitsByTarget instanceof Map;
+                const expectedExits = [
+                  { tree: '~2', n: 2, stations: ['a1'] },
+                  { tree: 'B~1', n: 4, stations: ['b1', 'b3'] },
+                ].sort((a, b) => a.tree.localeCompare(b.tree, undefined, { numeric: true }));
+                const lookup = new Proxy(ix, {
+                  ownKeys() { throw new Error('An indexed exit miss must not enumerate crossings'); },
+                });
+                const station = (id) => {
+                  const row = ix.stationsById?.get(id);
+                  return row && { coord: row.coord, tree: row.tree, tree_id: row.tree_id };
+                };
+                return {
+                  maps: [ix.byTreeId instanceof Map, ix.stationsById instanceof Map, hasExitIndex],
+                  bucket: ix.byTreeId?.get('tb1')?.map((l) => [l.tree, l.connection_id, l.lane]),
+                  stations: [station('a1'), station('b3')],
+                  expectedExits,
+                  indexedExits: C.exitsAt(ix, focus),
+                  rawExits: C.exitsAt(crossings, focus),
+                  missingExits: hasExitIndex ? C.exitsAt(lookup, 'missing-target') : null,
+                  visible: C.visibleCrossings(ix, focus, hovered, false, 'tb1'),
+                  rawVisible: C.visibleCrossings(crossings, focus, hovered, false, 'tb1'),
+                };
+              })()"#,
+        ) else {
+            return;
+        };
+        assert_eq!(value["maps"], json!([true, true, true]), "crossing lookup maps");
+        assert_eq!(value["bucket"], json!([["B~1", "c", 2], ["B~1", "d", 3]]));
+        assert_eq!(
+            value["stations"],
+            json!([
+                { "coord": "~2/1", "tree": "~2", "tree_id": "t2" },
+                { "coord": "B~1/3", "tree": "B~1", "tree_id": "tb1" }
+            ])
+        );
+        assert_eq!(value["rawExits"], value["expectedExits"]);
+        assert_eq!(value["indexedExits"], value["rawExits"]);
+        assert_eq!(value["missingExits"], json!([]));
+        assert_eq!(value["visible"], value["rawVisible"]);
     }
 
     #[test]

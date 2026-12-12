@@ -4389,6 +4389,7 @@ pub(crate) fn card_places_lightweight_with_styles(
         let is_filing = identity.filing_coord_id.as_deref() == Some(row.coord_id.as_str());
         places.push(json!({
             "coord_id": row.coord_id, "placement_id": row.coord_id, "coord": path,
+            "edge": row.edge.id(),
             "tree": host.0.handle(), "host": host.label(), "tree_id": host.key(), "tree_role": host.0.role.id(),
             "host_workspace": host.workspace().id(), "is_filing": is_filing,
             "can_edit_coordinate": *editable, "can_edit_placement": *editable,

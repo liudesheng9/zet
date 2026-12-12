@@ -3,6 +3,9 @@
 //! The role is computed from the type and the placement, never stored; `get_cited` reads it.
 #![allow(dead_code)]
 
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+
 #[path = "support/writer.rs"]
 mod writer;
 
@@ -85,8 +88,7 @@ impl TestHome {
 
 impl Drop for TestHome {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.archive_root.join("zt.pid"));
-        thread::sleep(Duration::from_millis(80));
+        daemon_cleanup::stop_and_wait(&self.archive_root);
     }
 }
 

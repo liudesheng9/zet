@@ -44,8 +44,21 @@ pub(crate) fn body_starts_with_title(title: &str, body: &str) -> bool {
                     || title_from_heading(line.trim()).as_deref() == Some(title))
         })
 }
+
+#[cfg(test)]
+thread_local! {
+    static PARSE_CARD_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn parse_card_text_calls() -> usize {
+    PARSE_CARD_TEXT_CALLS.with(std::cell::Cell::get)
+}
+
 /// Parse a Topic or Regular Card, which must open with a `# Title` heading.
 pub(crate) fn parse_card_text(text: &str) -> Result<ParsedCard> {
+    #[cfg(test)]
+    PARSE_CARD_TEXT_CALLS.with(|calls| calls.set(calls.get() + 1));
     parse(text, TitleMode::RequireNonEmpty)
 }
 

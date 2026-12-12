@@ -339,12 +339,20 @@
 
   /** The focus the Map lays out at one station: its coordinate and its connections as Links. */
   function focusCard(map, coord) {
-    const card = map.cards.find((c) => c.address === coord) || map.cards.find((c) => c.address === map.root);
+    const id = map.byCoord?.get(coord) ?? (map.byId?.has(coord) ? coord : map.byCoord?.get(map.root)) ?? map.outline?.root;
+    const row = map.byId?.get(id);
+    const card = map.outline?.card?.get(id) ?? (row?.links ? row : null)
+      ?? map.cards?.find((c) => c.address === (row?.coord ?? coord)) ?? map.cards?.find((c) => c.address === map.root);
     const address = card ? card.address : coord;
-    const near = map.inbound.get(address) || [];
+    const pathOf = (key) => map.byId?.get(key)?.coord ?? key;
+    const near = map.inbound?.get(address) ?? [...new Set((map.outline?.incidentEdges?.get(id) || []).flatMap((edge) => {
+      const from = edge.from_coord_id ?? edge.from_placement_id ?? coordinateId(edge.from);
+      const to = edge.to_coord_id ?? edge.to_placement_id ?? coordinateId(edge.to);
+      return to === id ? [pathOf(from)] : edge.direction !== 'directed' && from === id ? [pathOf(to)] : [];
+    }))];
     return {
       address, tree: map.tree, model: null,
-      outbound: ((card && card.links) || []).map((at) => ({ address: at })),
+      outbound: (card?.links || []).map((at) => ({ address: pathOf(at) })),
       inbound: near.map((at) => ({ address: at })),
       inbound_near: near,
     };
@@ -381,28 +389,74 @@
     return out;
   }
 
-  /**
-   * The projection lines indexed once per tree answer: every line with its `lane` (0, 1, … among
-   * the lines that join the same two Cards, whichever way, so parallel assertions and two trees
-   * over one pair lie side by side) and the lines at each address.
-   */
+  // Both endpoint buckets use the full projection's order.
+  const projectionOrder = new WeakMap();
+  const compareExitTrees = (a, b) => a.tree.localeCompare(b.tree, undefined, { numeric: true });
+  const exitStationId = (station) => station.placement_id ?? station.coord_id;
+
+  function addToBucket(map, key, value) {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(value);
+  }
+
+  function indexCrossingStations(crossings) {
+    const stationsById = new Map();
+    const exitsByTarget = new Map();
+    for (const [tree, cross] of Object.entries(crossings || {})) {
+      const exits = new Map();
+      const counts = cross?.exits_by_coord;
+      let projected = false;
+      for (const station of cross?.stations || []) {
+        stationsById.set(coordinateId(station), { ...station, tree, tree_id: cross.tree_id });
+        if (!Array.isArray(station.target_coord_ids)) continue;
+        projected = true;
+        const id = exitStationId(station);
+        const n = counts?.[id] ?? 0;
+        if (!(n > 0)) continue;
+        for (const target of new Set(station.target_coord_ids)) {
+          if (!exits.has(target)) exits.set(target, { tree, n: 0, stations: [] });
+          const entry = exits.get(target);
+          entry.n += n;
+          entry.stations.push(id);
+        }
+      }
+      if (!projected) {
+        const legacy = cross?.exits;
+        const targets = new Set([...Object.keys(counts || {}), ...Object.keys(legacy || {})]);
+        for (const target of targets) {
+          const n = counts?.[target] ?? legacy?.[target];
+          if (n) exits.set(target, { tree, n });
+        }
+      }
+      for (const [target, entry] of exits) {
+        // Keep the Tree ID accessible and preserve the original serialized exit shape.
+        if (cross.tree_id !== undefined) Object.defineProperty(entry, 'tree_id', { value: cross.tree_id });
+        addToBucket(exitsByTarget, target, entry);
+      }
+    }
+    for (const exits of exitsByTarget.values()) exits.sort(compareExitTrees);
+    return { exitsByTarget, stationsById };
+  }
+
+  /** Lines keep their lanes across the full projection, with buckets in that same order. */
   function crossingIndex(crossings) {
     const all = projectionLines(crossings);
     const lanes = new Map();
     const byEnd = new Map();
-    for (const line of all) {
+    const byTreeId = new Map();
+    for (const [order, line] of all.entries()) {
       const pair = [line.from || line.fromId, line.to || line.toId].sort().join('\u0001');
       line.lane = lanes.get(pair) || 0;
       lanes.set(pair, line.lane + 1);
+      projectionOrder.set(line, order);
+      addToBucket(byTreeId, line.treeId, line);
       const ends = new Set([line.from, line.to, line.from_coord_id, line.to_coord_id, line.fromId, line.toId,
         ...line.fromTargets, ...line.toTargets, ...(line.target_coord_ids || [])]);
       for (const end of ends) {
-        if (!end) continue;
-        if (!byEnd.has(end)) byEnd.set(end, []);
-        byEnd.get(end).push(line);
+        if (end) addToBucket(byEnd, end, line);
       }
     }
-    return { all, byEnd };
+    return { all, byEnd, byTreeId, ...indexCrossingStations(crossings) };
   }
 
   /**
@@ -412,12 +466,30 @@
    */
   function visibleCrossings(crossings, focus, hovered, all, sourceTreeId) {
     const index = crossings && crossings.byEnd ? crossings : crossingIndex(crossings);
-    let visible = index.all;
-    if (!all) {
-      const touching = new Set([...(index.byEnd.get(focus) || []), ...(hovered ? index.byEnd.get(hovered) || [] : [])]);
-      visible = visible.filter((line) => touching.has(line));
+    const source = sourceTreeId ? index.byTreeId.get(sourceTreeId) || [] : null;
+    if (all) return source ?? index.all;
+    if (source?.length === 0) return source;
+
+    const focused = index.byEnd.get(focus) || [];
+    const hovering = (hovered && index.byEnd.get(hovered)) || [];
+    const visible = [];
+    let i = 0;
+    let j = 0;
+    while (i < focused.length || j < hovering.length) {
+      const first = focused[i];
+      const second = hovering[j];
+      let line;
+      if (!second || (first && projectionOrder.get(first) <= projectionOrder.get(second))) {
+        line = first;
+        i++;
+        if (first === second) j++;
+      } else {
+        line = second;
+        j++;
+      }
+      if (!sourceTreeId || line.treeId === sourceTreeId) visible.push(line);
     }
-    return sourceTreeId ? visible.filter((line) => line.treeId === sourceTreeId) : visible;
+    return visible;
   }
 
   /** How a projection line reads in its tooltip: its tree, what it is, and its hops outside. */
@@ -434,12 +506,13 @@
 
   /** Exits at a plane occurrence, with the crossing station IDs that project onto it. */
   function exitsAt(crossings, addressOrCoordId) {
+    if (crossings?.exitsByTarget) return crossings.exitsByTarget.get(addressOrCoordId) || [];
     const out = [];
     for (const [tree, cross] of Object.entries(crossings || {})) {
       const projected = (cross?.stations || []).filter((s) => Array.isArray(s.target_coord_ids));
       if (projected.length) {
         const stations = projected.filter((s) => s.target_coord_ids.includes(addressOrCoordId))
-          .map((s) => s.placement_id ?? s.coord_id)
+          .map(exitStationId)
           .filter((id) => (cross.exits_by_coord?.[id] ?? 0) > 0);
         const n = stations.reduce((total, id) => total + (cross.exits_by_coord?.[id] ?? 0), 0);
         if (n > 0) out.push({ tree, n, stations });
@@ -448,7 +521,7 @@
       const n = cross?.exits_by_coord?.[addressOrCoordId] ?? cross?.exits?.[addressOrCoordId];
       if (n) out.push({ tree, n });
     }
-    return out.sort((a, b) => a.tree.localeCompare(b.tree, undefined, { numeric: true }));
+    return out.sort(compareExitTrees);
   }
 
   /** A tree's name in a list: its title, or its handle when the root is untitled. */

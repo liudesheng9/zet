@@ -7,6 +7,9 @@
 //! shutdown and sign-out. The tests register under a scratch key, never the user's Run key.
 #![cfg(windows)]
 
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
@@ -181,7 +184,7 @@ impl Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.archive_root.join("zt.pid"));
+        daemon_cleanup::stop_and_wait(&self.archive_root);
         let parent = Path::new(&self.run_key).parent().unwrap();
         let key: Vec<u16> = parent
             .to_string_lossy()
@@ -189,7 +192,6 @@ impl Drop for Machine {
             .chain(Some(0))
             .collect();
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
-        thread::sleep(Duration::from_millis(300));
     }
 }
 

@@ -47,8 +47,8 @@ fn run_page_js(
 }
 
 fn check_frontend(expression: &str) {
-    let sources = json!({"app": APP_JS, "layout": LAYOUT_JS, "features": FEATURES_JS,
-        "chart": CHART_JS, "connections": CONNECTIONS_JS});
+    let sources = json!({"app": APP_JS, "css": APP_CSS, "layout": LAYOUT_JS, "features": FEATURES_JS,
+        "chart": CHART_JS, "connections": CONNECTIONS_JS, "portableRules": PORTABLE_RULES_JS});
     let Some(checks) = run_page_js(
         "frontend.cjs",
         &format!("module.exports = {sources};"),
@@ -56,10 +56,15 @@ fn check_frontend(expression: &str) {
         r#"
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-function loadApp(bindings, globals, setup = '') {
+function loadApp(bindings, { window: windowGlobals, ...globals }, setup = '', app = sources.app) {
   const placeholder = { content: 'test', getAttribute() {}, addEventListener() {} };
   const context = vm.createContext({
-    window: { ZtConnections: vm.runInNewContext(sources.connections + '\nZtConnections;'), addEventListener() {} },
+    window: {
+      ZtConnections: vm.runInNewContext(sources.connections + '\nZtConnections;', { TextEncoder }),
+      ResizeObserver: globals.ResizeObserver,
+      addEventListener() {},
+      ...windowGlobals,
+    },
     document: { querySelector: () => placeholder, addEventListener() {} },
     ...globals,
   });
@@ -67,10 +72,323 @@ function loadApp(bindings, globals, setup = '') {
   vm.runInContext(sources.features, context, { filename: 'features.js' });
   // Load the app's real functions without starting the service polling or installing the GUI.
   const boot = '(PORTABLE ? PORTABLE.ready : Promise.resolve()).then(boot);';
-  assert.ok(sources.app.includes(boot), 'app.js boot call');
-  vm.runInContext(sources.app.replace(boot, `${setup}\nObject.assign(globalThis, { ${bindings} });`), context,
+  assert.ok(app.includes(boot), 'app.js boot call');
+  vm.runInContext(app.replace(boot, `${setup}\nObject.assign(globalThis, { ${bindings} });`), context,
     { filename: 'app.js' });
   return context;
+}
+
+function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globals: overrides = {} } = {}) {
+  const layoutReads = [];
+  const queries = [];
+  const synced = [];
+  const added = [];
+  class Element {
+    constructor(tag) {
+      this.tag = tag;
+      this.className = '';
+      this.hidden = false;
+      this.children = [];
+      this.dataset = {};
+      this.events = new Map();
+      this.attrs = new Map();
+      this.style = { setProperty(key, value) { this[key] = value; }, removeProperty(key) { delete this[key]; } };
+      const classes = () => new Set(this.className.split(/\s+/).filter(Boolean));
+      this.classList = {
+        contains: (name) => classes().has(name),
+        toggle: (name, on = !classes().has(name)) => {
+          const names = classes();
+          if (on) names.add(name); else names.delete(name);
+          this.className = [...names].join(' ');
+        },
+        add: (...names) => names.forEach((name) => this.classList.toggle(name, true)),
+        remove: (...names) => names.forEach((name) => this.classList.toggle(name, false)),
+      };
+    }
+    setAttribute(key, value) {
+      this.attrs.set(key, String(value));
+      if (key === 'class') this.className = String(value);
+      if (key === 'value') this.value = String(value);
+      if (key.startsWith('data-')) this.dataset[dataKey(key)] = String(value);
+    }
+    getAttribute(key) { return this.attrs.get(key) ?? null; }
+    removeAttribute(key) { this.attrs.delete(key); }
+    addEventListener(type, callback) { this.events.set(type, callback); }
+    removeEventListener(type) { this.events.delete(type); }
+    emit(type) { this.events.get(type)?.({ currentTarget: this, target: this, stopPropagation() {} }); }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (node instanceof Element) { node.remove(); node.parent = this; }
+        this.children.push(node);
+        if (this === elements.get('#nodes')) added.push(node);
+      }
+    }
+    prepend(node) { this.append(node); this.children.unshift(this.children.pop()); }
+    remove() {
+      if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
+      this.parent = null;
+    }
+    replaceChildren(...nodes) {
+      for (const child of this.children) if (child instanceof Element) child.parent = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    get firstChild() { return this.children[0]; }
+    get options() { return this.children.filter((child) => child.tag === 'option'); }
+    matches(selector) {
+      return selector.split(/,\s*/).some((part) => {
+        const attrs = [...part.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)];
+        const base = part.replace(/\[[^\]]*\]/g, '');
+        const [tag, ...classes] = base.split('.');
+        return (!tag || tag === this.tag) && classes.every((name) => this.classList.contains(name))
+          && attrs.every(([, key, value]) => {
+            const found = key.startsWith('data-') ? this.dataset[dataKey(key)] : this.getAttribute(key);
+            return found != null && (value === undefined || found === value);
+          });
+      });
+    }
+    querySelectorAll(selector) {
+      const direct = selector.startsWith(':scope > ');
+      const part = direct ? selector.slice(9) : selector;
+      const children = this.children.filter((child) => child instanceof Element);
+      if (direct) return children.filter((child) => child.matches(part));
+      return children.flatMap((child) => [
+        ...(child.matches(part) ? [child] : []), ...child.querySelectorAll(part),
+      ]);
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+    get clientWidth() { return this.w ?? 400; }
+    get clientHeight() { return this.readHeight('clientHeight'); }
+    get offsetHeight() { return this.readHeight('offsetHeight'); }
+    get offsetWidth() { return this.clientWidth; }
+    get offsetLeft() { return this.left ?? 0; }
+    get scrollWidth() { return this.clientWidth; }
+    getBoundingClientRect() { return { width: this.clientWidth, height: this.readHeight('getBoundingClientRect') }; }
+    readHeight(method) {
+      if (this.selector === '.stage-bar' || this.selector === '#subtree-switcher') layoutReads.push([this.selector, method]);
+      return this.hidden ? 0 : this.height ?? 0;
+    }
+  }
+  const dataKey = (key) => key.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+  const elements = new Map();
+  const element = (selector) => {
+    if (!elements.has(selector)) elements.set(selector, Object.assign(new Element('div'), { selector, content: 'test' }));
+    return elements.get(selector);
+  };
+  Object.assign(element('#viewport'), { w: width, height });
+  for (const selector of ['#lens-toggle', '#term-toggle', '#cross-toggle']) element(selector).append(new Element('span'));
+  const query = (selector) => {
+    queries.push(selector);
+    const [root, ...rest] = selector.split(' ');
+    if (elements.has(root)) return rest.length ? element(root).querySelectorAll(rest.join(' ')) : [element(root)];
+    return [...elements.values()].flatMap((node) => node.querySelectorAll(selector));
+  };
+  const observers = [];
+  class ResizeObserver {
+    constructor(callback) { this.callback = callback; this.targets = new Set(); observers.push(this); }
+    observe(target) { this.targets.add(target); }
+    unobserve(target) { this.targets.delete(target); }
+    disconnect() { this.targets.clear(); }
+  }
+  let now = 0;
+  let next = 0;
+  let frameRequests = 0;
+  const frames = new Map();
+  const timers = new Map();
+  const advance = (ms) => {
+    const through = now + ms;
+    for (;;) {
+      const nextTimer = [...timers].filter(([, timer]) => timer.at <= through).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!nextTimer) break;
+      const [id, timer] = nextTimer;
+      timers.delete(id); now = timer.at; timer.run();
+    }
+    now = through;
+  };
+  const globals = {
+    Node: Element, TextEncoder, ResizeObserver, location: { hash: '' }, CSS: { escape: String },
+    ZtLock: { activeLock: () => null }, matchMedia: () => ({ matches: false }),
+    document: {
+      querySelector: (selector) => query(selector)[0] ?? (/^#[\w-]+$|^\.stage-bar$|^\.zoom$|^meta\[/.test(selector) ? element(selector) : null),
+      querySelectorAll: query,
+      createElement: (tag) => new Element(tag), createElementNS: (_ns, tag) => new Element(tag),
+      addEventListener() {},
+    },
+    requestAnimationFrame(run) { frameRequests++; frames.set(++next, run); return next; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+    setTimeout(run, delay = 0) { timers.set(++next, { run, at: now + delay }); return next; },
+    clearTimeout(id) { timers.delete(id); }, setInterval() {},
+    performance: { now: () => now }, fetch: () => new Promise(() => {}),
+    recordSync(want) { synced.push(new Set(want)); },
+    ...overrides,
+  };
+
+  // Observe the Map's closed-over state and sync calls without replacing its behavior.
+  const mapStart = sources.app.indexOf('  const map = (() => {');
+  const end = sources.app.indexOf('\n    return {\n      render,', mapStart);
+  assert.ok(mapStart >= 0 && end > mapStart, 'Map closure');
+  const app = sources.app.slice(0, end) + `
+    const syncForTest = sync;
+    sync = (want, ...args) => { recordSync(want); return syncForTest(want, ...args); };
+    globalThis.mapProbe = {
+      snapshot: () => ({ view, drawn, hovered, gliding }), els, cull, content, structural,
+      stageTop: () => stageTop(), cameraTarget, inView,
+    };
+  ` + sources.app.slice(end);
+  const page = loadApp('state, map, camera, applyCamera, boot, setMode, renderStage, renderCrossingSource, '
+    + 'showPending, pointerLoads, markSpan, paintSpan, spanState: () => spanMark, CONN' + bindings, globals, `
+    installTheme = installSteadyHand = installPanZoom = installCommandBar = installKeys = () => {};
+    nav.install = () => {};
+    hydrateSpreads = renderAskBar = renderTableCount = () => {};
+    tableView.render = () => 0;
+    sky.show = () => {};
+    ${setup}
+  `, app);
+  return {
+    page, element, layoutReads, queries, synced, added, frames, advance, frameRequests: () => frameRequests,
+    nextFrame(ms = 500) {
+      advance(ms);
+      const batch = [...frames.values()]; frames.clear();
+      for (const run of batch) run(now);
+    },
+    resize() {
+      for (const observer of observers) observer.callback([...observer.targets].map((target) => {
+        const width = target.w ?? 400;
+        const height = target.hidden ? 0 : target.height ?? 0;
+        const box = [{ inlineSize: width, blockSize: height }];
+        return { target, contentRect: { width, height }, borderBoxSize: box, contentBoxSize: box };
+      }), observer);
+    },
+  };
+}
+
+function mapCoordinate(coord_id, coord, parent_coord_id, edge, fields = {}) {
+  return { coord_id, coord, parent_coord_id, edge, home_address: coord, card_id: coord_id,
+    title: coord, status: 'live', is_filing: true, ...fields };
+}
+
+function mapTree(page, coordinates, fields = {}, connections = null) {
+  const { state, ZtLayout: L } = page;
+  const tree = { tree: 'B', tree_id: 'tid-b', root: coordinates[0].coord, role: 'literature', kind: 'literature',
+    title: 'Book B', archive_revision: 7, ...fields };
+  const cards = coordinates.map((row) => ({ address: row.home_address, title: row.title, links: [], kinds: {} }));
+  const byAddress = new Map(cards.map((card) => [card.address, card]));
+  const outline = L.coordinateOutline(coordinates, connections === null ? byAddress : null, connections);
+  Object.assign(tree, { coordinates, cards, connections: connections || [], byCoord: outline.byCoord, byHome: outline.byHome });
+  Object.assign(state, {
+    tree, outline, byCoordId: outline.byCoordId, coordinatesByCard: outline.coordinatesByCard,
+    revision: tree.archive_revision, activeCoordId: null, conn: null, mode: 'map', expandAll: false,
+    overview: { trees: [tree], stats: { total: cards.length }, revision: tree.archive_revision },
+    prepared: { treeId: tree.tree, generation: 0, outline, byAddress, rawTree: tree, preparedTree: tree, byCoordId: outline.byCoordId,
+      byHome: outline.byHome, coordinatesByCard: outline.coordinatesByCard, archive_revision: tree.archive_revision },
+  });
+  return tree;
+}
+
+function mapFocus(state, id) {
+  const row = state.byCoordId.get(id);
+  state.card = { address: row.home_address, tree: state.tree.tree, archive_revision: state.revision,
+    outbound: [], inbound: [] };
+  state.activeCoordId = id;
+}
+
+function mapBookRows(book = 'B') {
+  return [
+    mapCoordinate('r0', book, null, 'root'),
+    mapCoordinate('c1', `${book}/1`, 'r0', 'direct'),
+    mapCoordinate('c2', `${book}/2`, 'c1', 'direct'),
+    mapCoordinate('c3', `${book}/1|a`, 'c1', 'side', {
+      home_address: `${book}/1`, card_id: 'c1', is_filing: false, slot: 1,
+    }),
+  ];
+}
+
+function attachMapSubtree(state) {
+  state.connTreesRevision = state.revision;
+  state.connTrees = [{ tree: 'B~1', tree_id: 'tid-s1', title: 'First subtree', subtree_num: 1,
+    attached_tree_id: 'tid-b', attached_to: 'B', workspace: 'human' }];
+  state.subtreesByBookId.set('tid-b', state.connTrees);
+  state.subtreeCountsByBookId.set('tid-b', 1);
+}
+
+function deferredResponse() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+function frontendResponse(data, status = 200) {
+  return { ok: status === 200, status, json: async () => structuredClone(data) };
+}
+
+function integrationPage(answer, { portable = false, cabinet = false, bindings = '', setup = '', globals = {} } = {}) {
+  const requests = [], arrivals = [];
+  const location = { hash: '' };
+  const dom = mapPage({
+    bindings: ', api, readTree, cachedTree, readCardWithPlaces, cardAt, askPlaces, placesCache, route, refresh, '
+      + 'preparedTrees, cardCache, spanMark, missingNodes, takeOverview, treePrints' + bindings,
+    globals: {
+      AbortController, location,
+      ZtLock: { activeLock: () => null, refusalText: () => null },
+      window: portable ? { ZtPortable: {} } : {},
+      history: { state: null, replaceState(state, _title, hash) { this.state = state; if (hash) location.hash = hash; } },
+      recordArrival: (target) => arrivals.push(target),
+      async fetch(path, options) {
+        const { pathname, searchParams: query } = new URL(path, 'http://test');
+        const request = { path, endpoint: pathname.slice('/api/'.length), query,
+          body: options.body ? JSON.parse(options.body) : null };
+        requests.push(request);
+        return answer(request);
+      },
+      ...globals,
+    },
+    setup: `
+      nav.arrive = recordArrival;
+      nav.remember = renderTopbar = paintReader = paintLocks = () => {};
+      map.markPending = () => {};
+      renderStage = () => {};
+      ${cabinet ? '' : 'renderRail = () => {};'}
+      ${setup}
+    `,
+  });
+  return {
+    ...dom, requests, arrivals, location,
+    go(hash) { location.hash = hash; return dom.page.route(); },
+    catalog(overview) { dom.page.takeOverview(overview, dom.page.treePrints(overview)); },
+  };
+}
+
+function integrationOverview(revision, ...trees) {
+  return { revision, fingerprint: 'overview-' + revision, trees };
+}
+
+function integrationTree(tree, revision, coordinates = [], fields = {}) {
+  const role = tree === '0' ? 'topic' : tree.includes('~') ? 'connection' : 'literature';
+  const root = role === 'topic' ? '0/0' : tree;
+  const cards = coordinates.filter((row) => row.is_filing).map((row) => ({
+    address: row.home_address, card_id: row.card_id, parent: coordinates.find((p) => p.coord_id === row.parent_coord_id)?.home_address,
+    edge: row.edge, title: row.title, links: [], kinds: {},
+  }));
+  return { tree, tree_id: 'tid-' + tree, root, role, kind: role, title: 'Tree ' + tree, count: cards.length,
+    workspace: 'human', archive_revision: revision, fingerprint: 'filing-' + tree,
+    coordinates, cards, ...fields };
+}
+
+function integrationCard(address, tree, revision, fields = {}) {
+  return { address, tree, home_tree_key: tree, home_tree_id: 'tid-' + tree,
+    card_id: address, archive_revision: revision, workspace: 'human', title: address,
+    places: [], outbound: [], inbound: [], ...fields };
+}
+
+function connectionStation(id, coord, parent, edge, fields = {}) {
+  return mapCoordinate(id, coord, parent, edge, {
+    tree: 'B~1', tree_id: 'tid-B~1', tree_role: 'connection', host: 'B~1', host_workspace: 'human',
+    ...fields,
+  });
+}
+
+function asLegacyConnection(tree) {
+  return { ...tree, root: tree.tree + '/0', placements: tree.coordinates };
 }
 "#,
         expression,
@@ -777,7 +1095,8 @@ fn card_read_cache_prevents_rejection_race_and_reuses_places_superset() {
   const { state, route, refresh, readSelection, cardAt, cardWith, stepCard, preparedTrees, cardCache } = page;
   const revision = (n) => {
     Object.assign(state, { revision: n, overview: { revision: n }, card: null });
-    preparedTrees.set('bk', { archive_revision: n, preparedTree: { archive_revision: n } });
+    preparedTrees.set('bk', { generation: 0, archive_revision: n, byAddress: new Map(),
+      preparedTree: { archive_revision: n } });
   };
   const select = () => readSelection({ kind: 'card', value: at }, new AbortController().signal);
   const count = (address) => requests.filter((query) => query.get('at') === address).length;
@@ -1305,6 +1624,1508 @@ fn the_lens_bench_reports_the_largest_lens_and_enforces_its_bound() {
     assert!(report["trees"][0]["whole"].as_u64().unwrap() <= 23, "{report}");
     let over = run("10").unwrap();
     assert_eq!(over.status.code(), Some(1), "a lens above the bound fails");
+}
+
+#[test]
+fn coordinate_outline_matches_legacy_outline_and_indexes_structure() {
+    let Some(out) = layout_js(r#"(() => {
+        const assert = require('node:assert/strict');
+        // The legacy page sent Side branches before the next Direct successor.
+        const legacyCards = [
+          card('B', null, 'root'),
+          card('B/1', 'B', 'direct'),
+          card('B/1|c', 'B/1', 'side'),
+          card('B/1|c|a', 'B/1|c', 'side'),
+          card('B/1|c/1', 'B/1|c', 'direct'),
+          card('B/1|an', 'B/1', 'side'),
+          card('B/2', 'B/1', 'direct'),
+        ];
+        const ids = new Map(legacyCards.map(({ address }, i) => [address, `p${i}`]));
+        const id = (address) => address === null ? null : ids.get(address);
+        const slots = new Map([['B/1|c', 3], ['B/1|an', 40], ['B/1|c|a', 1]]);
+        const summaries = new Map(legacyCards.map(({ address }) => [address, {
+          address, title: `Card ${address}`, links: [], kinds: {}, term_use_targets: [], ordinary_and_term: [],
+        }]));
+        const rows = [5, 4, 6, 2, 0, 3, 1].map((i) => {
+          const { address, parent, edge } = legacyCards[i];
+          return {
+            coord_id: id(address), coord: address, parent_coord_id: id(parent), edge,
+            slot: slots.get(address) ?? 0, home_address: address, card_id: `c${i}`,
+            is_filing: true, status: 'live',
+          };
+        });
+        const outline = L.coordinateOutline(rows, summaries, []);
+        for (const key of [
+          'root', 'order', 'card', 'kids', 'up', 'depth', 'size', 'prefixSize', 'kidIndex',
+          'structureRanges', 'byCoordId', 'byCoord', 'byHome', 'coordinatesByCard',
+          'filingByCardId', 'directOf', 'sidesOf', 'repeatCount', 'incidentEdges',
+        ]) {
+          assert.ok(key in outline, `missing outline field ${key}`);
+        }
+
+        const legacy = L.outline(legacyCards, 'B');
+        const rekey = (map, convert = (value) => value) =>
+          new Map([...map].map(([address, value]) => [id(address), convert(value)]));
+        assert.equal(outline.root, id(legacy.root), 'root');
+        assert.deepEqual(outline.order, legacy.order.map(id), 'order');
+        assert.deepEqual(outline.kids, rekey(legacy.kids, (kids) => kids.map(id)), 'kids');
+        assert.deepEqual(outline.up, rekey(legacy.up, id), 'up');
+        for (const key of ['depth', 'size', 'prefixSize', 'kidIndex', 'structureRanges']) {
+          assert.deepEqual(outline[key], rekey(legacy[key]), key);
+        }
+        assert.equal(outline.directOf.get(id('B/1')), id('B/2'));
+        assert.equal(outline.up.get(id('B/2')), id('B'));
+        assert.deepEqual(outline.sidesOf.get(id('B/1')), [id('B/1|c'), id('B/1|an')]);
+        const view = L.focusLens(outline, id('B/1'), {});
+        assert.equal(view.shownCount, view.nodes.filter((node) => node.kind !== 'bundle').length);
+
+        // A long structural chain exceeds the JS call stack if walked recursively.
+        const length = 20_000;
+        const chain = Array.from({ length: length + 1 }, (_, i) => {
+          const coord = i === 0 ? 'B' : `B/${i}`;
+          return {
+            coord_id: `line${i}`, coord, parent_coord_id: i === 0 ? null : `line${i - 1}`,
+            edge: i === 0 ? 'root' : 'direct', slot: 0, home_address: coord,
+            card_id: `line-card${i}`, is_filing: true, status: 'live',
+          };
+        });
+        const deep = L.coordinateOutline(chain, null, []);
+        const tail = `line${length}`;
+        assert.equal(deep.order.length, length + 1);
+        assert.equal(deep.order.at(-1), tail);
+        assert.deepEqual(deep.structureRanges.get('line0'), { start: 0, end: length + 1 });
+        assert.deepEqual(deep.structureRanges.get(tail), { start: length, end: length + 1 });
+        const windowed = L.focusLens(deep, 'line1', {});
+        assert.ok(windowed.nodes.some((node) => node.kind === 'bundle'));
+        assert.equal(windowed.shownCount, windowed.nodes.filter((node) => node.kind !== 'bundle').length);
+
+        const sideChain = Array.from({ length: 5001 }, (_, i) => ({
+          coord_id: `s${i}`, coord: i === 0 ? 'B' : 'B/1' + '|a'.repeat(i - 1),
+          parent_coord_id: i === 0 ? null : `s${i - 1}`,
+          edge: i === 0 ? 'root' : i === 1 ? 'direct' : 'side', slot: i < 2 ? 0 : 1,
+          home_address: `B/${i}`, card_id: `side-card${i}`, is_filing: true, status: 'live',
+        }));
+        const deepSide = L.coordinateOutline(sideChain, null, []);
+        assert.equal(deepSide.order.length, 5001);
+        assert.equal(deepSide.depth.get('s5000'), 5000);
+        const deepest = L.focusLens(deepSide, 's5000', {});
+        assert.equal(deepest.shownCount, 5001);
+        assert.equal(deepest.index.get('s5000')?.role, 'focus');
+        return true;
+    })()"#) else {
+        eprintln!("node is not installed; the layout module was not run");
+        return;
+    };
+    assert_eq!(out, true);
+}
+
+#[test]
+fn topbar_bounds_breadcrumbs_for_a_deep_direct_chain() {
+    check_frontend(r#"(() => {
+  const { page, element } = mapPage({ bindings: ', renderTopbar' });
+  const rows = Array.from({ length: 101 }, (_, i) => mapCoordinate(
+    `p${i}`, i === 0 ? 'B' : `B/${i}`, i === 0 ? null : `p${i - 1}`, i === 0 ? 'root' : 'direct',
+  ));
+  mapTree(page, rows, { root_coord_id: 'p0' });
+  mapFocus(page.state, 'p100');
+  page.renderTopbar();
+  const [workspace, root, ...crumbs] = element('#trail').children;
+  const entries = crumbs.filter((node) => node.textContent !== '›');
+  return {
+    'the trail keeps the workspace and ROOT controls': workspace.classList.contains('ws-tag') && root.textContent === 'ROOT',
+    'deep breadcrumbs keep the tree root, ellipsis, and three latest coordinates':
+      entries.length <= 7 && crumbs.length === 2 * entries.length
+      && entries.map((node) => node.textContent).join() === 'B,…,B/98,B/99,B/100'
+      && entries.at(-1).classList.contains('cur'),
+  };
+})()"#);
+}
+
+#[test]
+fn coordinate_outline_handles_repeated_missing_and_connection_edges() {
+    let Some(out) = layout_js(r#"(() => {
+        const assert = require('node:assert/strict');
+        const rows = [
+          { coord_id: 'r0', coord: '~1/0', parent_coord_id: null, edge: 'root',
+            card_id: 'c-root', home_address: '~1', status: 'live', is_filing: true },
+          { coord_id: 's2', coord: '~1/1', parent_coord_id: 'r0', edge: 'direct',
+            card_id: 'c-shared', home_address: 'B/1', status: 'live', is_filing: false },
+          { coord_id: 's1', coord: '~1/2', parent_coord_id: 's2', edge: 'direct',
+            card_id: 'c-shared', home_address: 'B/1', status: 'live', is_filing: true },
+          { coord_id: 's3', coord: '~1/3', parent_coord_id: 's1', edge: 'direct',
+            card_id: 'c-retired', home_address: 'B/1', status: 'missing', is_filing: false,
+            title: 'Retired title' },
+        ];
+        const connection = (connection_id, direction, from, to) => ({
+          connection_id, direction, from_coord_id: from, to_coord_id: to,
+          from: { coord_id: from }, to: { coord_id: to },
+        });
+        const connections = [
+          connection('directed', 'directed', 's1', 's2'),
+          connection('neutral', 'neutral', 's2', 's1'),
+          connection('self', 'directed', 's1', 's1'),
+        ];
+        const outline = L.coordinateOutline(rows, null, connections);
+        assert.equal(outline.repeatCount.get('c-shared'), 2);
+        const liveOccurrences = outline.coordinatesByCard.get('B/1')
+          .filter((row) => row.status === 'live').map((row) => row.coord_id).sort();
+        assert.deepEqual(liveOccurrences, ['s1', 's2']);
+        assert.equal(outline.byHome.get('B/1'), 's1', 'prefer the filing station even when it follows a mount');
+        assert.deepEqual(outline.card.get('s1').links, ['s2'], 'collapse parallel links and filter the self-link');
+        const incident = outline.incidentEdges.get('s1');
+        assert.equal(incident.length, 2);
+        assert.deepEqual(incident.map((edge) => edge.connection_id).sort(), ['directed', 'neutral']);
+        const missing = outline.card.get('s3');
+        assert.equal(missing.station.status, 'missing');
+        assert.deepEqual(missing.links, []);
+
+        const summaries = new Map([
+          ['~1', { address: '~1', title: 'Host', links: ['B/1', 'Elsewhere/9'],
+            kinds: { 'B/1': 'illustrates', 'Elsewhere/9': 'refers' },
+            term_use_targets: ['B/1', 'Elsewhere/9'], ordinary_and_term: ['B/1', 'Elsewhere/9'] }],
+          ['B/1', { address: 'B/1', title: 'Live title', links: ['~1'],
+            kinds: { '~1': 'refers' }, term_use_targets: ['~1'], ordinary_and_term: ['~1'] }],
+        ]);
+        // Move the filing flag to the first occurrence to exercise both encounter orders.
+        const summaryRows = rows.map((row) => row.card_id === 'c-shared'
+          ? { ...row, is_filing: row.coord_id === 's2' } : row);
+        const withSummaries = L.coordinateOutline(summaryRows, summaries, []);
+        const host = withSummaries.card.get('r0');
+        assert.deepEqual(host.links, ['s2', 'Elsewhere/9']);
+        assert.deepEqual({ ...host.kinds }, { s2: 'illustrates', 'Elsewhere/9': 'refers' });
+        assert.deepEqual(host.term_use_targets, ['s2', 'Elsewhere/9']);
+        assert.deepEqual(host.ordinary_and_term, ['s2', 'Elsewhere/9']);
+        assert.equal(withSummaries.card.get('s2').title, 'Live title');
+        const retired = withSummaries.card.get('s3');
+        assert.equal(retired.title, 'Retired title');
+        assert.deepEqual(retired.links, []);
+        return true;
+    })()"#) else {
+        eprintln!("node is not installed; the layout module was not run");
+        return;
+    };
+    assert_eq!(out, true);
+}
+
+#[test]
+fn lens_bench_supports_station_projection_and_reports_snap_metrics() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let layout = dir.path().join("layout.js");
+    fs::write(&layout, LAYOUT_JS).expect("layout module");
+    let mut coordinates = vec![
+        json!({ "coord_id": "r0", "coord": "B~1/0", "edge": "root", "parent_coord_id": null,
+            "slot": 0, "card_id": "c0", "home_address": "B~1", "status": "live", "is_filing": true }),
+        json!({ "coord_id": "s1", "coord": "B~1/1", "edge": "direct", "parent_coord_id": "r0",
+            "slot": 0, "card_id": "c1", "home_address": "B/1", "status": "live", "is_filing": false }),
+    ];
+    for n in 2..=200 {
+        let slot = n * 3;
+        coordinates.push(json!({
+            "coord_id": format!("s{n}"), "coord": format!("B~1/1|{}", label(slot)),
+            "edge": "side", "parent_coord_id": "s1", "slot": slot,
+            "card_id": format!("c{n}"), "home_address": format!("B/{n}"),
+            "status": "live", "is_filing": false,
+        }));
+    }
+    let fixture = dir.path().join("stations.json");
+    fs::write(
+        &fixture,
+        json!({ "tree": "B~1", "role": "connection", "root_coord_id": "r0",
+            "coordinates": coordinates, "connections": [] }).to_string(),
+    )
+    .expect("station projection fixture");
+
+    let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/gui-bench/lens-bench.mjs");
+    let run = |bound: &str| {
+        std::process::Command::new("node")
+            .arg(&bench)
+            .arg(&fixture)
+            .args(["--bound", bound, "--every", "20", "--layout"])
+            .arg(&layout)
+            .output()
+    };
+    let ok = match run("200") {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("node is not installed; the lens bench was not run");
+            return;
+        }
+        Err(error) => panic!("could not start the lens bench: {error}"),
+    };
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    let report: Value = serde_json::from_slice(&ok.stdout).expect("lens bench report");
+    assert_eq!(report["ok"], true, "{report}");
+    let tree = &report["trees"][0];
+    assert_eq!(tree["tree"], "B~1", "{report}");
+    assert_eq!(tree["cards"], 201, "{report}");
+    let lens = tree["lens"].as_u64().expect("integer lens size");
+    let whole = tree["whole"].as_u64().expect("integer whole-tree lens size");
+    let outline_ms = tree["outlineMs"].as_f64().expect("outline time in milliseconds");
+    let dest_visible = tree["destVisible"].as_u64().expect("integer destination visible count");
+    assert!((11..=200).contains(&lens), "{report}");
+    assert!(outline_ms >= 0.0, "{report}");
+    assert!((1..=whole).contains(&dest_visible), "{report}");
+    assert!(tree["snap"].is_boolean(), "{report}");
+
+    let over = run("10").expect("run the lens bench with a smaller bound");
+    assert_eq!(over.status.code(), Some(1), "{}", String::from_utf8_lossy(&over.stderr));
+    let over_report: Value = serde_json::from_slice(&over.stdout).expect("over-bound lens bench report");
+    assert_eq!(over_report["ok"], false, "{over_report}");
+
+    // Mirror the branching Map fixture. Expanding opens hundreds of arrivals from visible branches.
+    let mut branching = coordinates[..2].to_vec();
+    for i in 1..=98 {
+        let branch = format!("branch{i}");
+        let path = format!("B~1/1|{}", label(i));
+        branching.push(json!({
+            "coord_id": branch, "coord": path, "parent_coord_id": "s1", "edge": "side", "slot": i,
+            "card_id": branch, "home_address": path, "status": "live", "is_filing": true,
+        }));
+        let children = match i {
+            50 => 0,
+            49 => 14,
+            _ => 18,
+        };
+        for j in 1..=children {
+            let id = format!("{branch}-{j}");
+            let coord = format!("{path}|{}", label(j));
+            branching.push(json!({
+                "coord_id": id, "coord": coord, "parent_coord_id": branch, "edge": "side", "slot": j,
+                "card_id": id, "home_address": coord, "status": "live", "is_filing": true,
+            }));
+        }
+    }
+    fs::write(
+        &fixture,
+        json!({ "tree": "B~1", "role": "connection", "root_coord_id": "r0",
+            "coordinates": branching, "connections": [] }).to_string(),
+    )
+    .expect("branching station projection fixture");
+    let output = run("200").expect("run the lens bench with the branching fixture");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("branching lens bench report");
+    let tree = &report["trees"][0];
+    assert_eq!(tree["cards"], 1842, "{report}");
+    assert_eq!(tree["snap"], true, "the branching expansion must snap like the Map: {report}");
+}
+
+#[test]
+fn map_render_snaps_before_sync_cancels_glide_and_avoids_stage_reflow() {
+    check_frontend(r#"(() => {
+  const dom = mapPage();
+  const { page, element } = dom;
+  const { state, map, mapProbe: probe, camera, ZtLayout: L } = page;
+  const bar = element('.stage-bar');
+  const switcher = element('#subtree-switcher');
+  bar.height = 72;
+  switcher.height = 34;
+  void page.boot();
+  dom.resize();
+
+  const letter = (slot) => {
+    let name = '';
+    for (let n = slot; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(97 + (n - 1) % 26) + name;
+    return name;
+  };
+  const rows = [mapCoordinate('r0', 'B', null, 'root'), mapCoordinate('main', 'B/1', 'r0', 'direct')];
+  for (let i = 1; i <= 98; i++) {
+    const branch = `branch${i}`;
+    const path = 'B/1|' + letter(i);
+    rows.push(mapCoordinate(branch, path, 'main', 'side', { slot: i }));
+    // The focus branch is shallow. The other branches open up widely in Whole tree.
+    const children = i === 50 ? 0 : i === 49 ? 14 : 18;
+    for (let j = 1; j <= children; j++) {
+      rows.push(mapCoordinate(`${branch}-${j}`, `${path}|${letter(j)}`, branch, 'side', { slot: j }));
+    }
+  }
+  assert.equal(rows.length, 1842);
+  mapTree(page, rows);
+  attachMapSubtree(state);
+  mapFocus(state, 'branch49');
+  page.renderStage();
+  dom.nextFrame();
+  dom.nextFrame();
+  const collapsed = probe.snapshot().view.nodes.length;
+  const checks = { 'the initial focus lens stays small': collapsed >= 20 && collapsed <= 40 };
+
+  const glidePlan = L.glidePlan;
+  const plans = [];
+  L.glidePlan = (from, to, ...args) => {
+    const plan = glidePlan(from, to, ...args);
+    plans.push({ from, to, plan });
+    return plan;
+  };
+  dom.layoutReads.length = 0;
+  const queued = new Set(dom.frames.keys());
+  mapFocus(state, 'branch50');
+  map.render();
+  const staleRaf = [...dom.frames].find(([id]) => !queued.has(id))?.[1];
+  checks['a small move queues a real glide'] = probe.snapshot().gliding && !!staleRaf && plans.at(-1)?.plan.snap === false;
+
+  const hovered = probe.els.get('branch1');
+  hovered?.emit('pointerenter');
+  const oldCamera = { ...camera.map };
+  const snapRequests = dom.frameRequests();
+  dom.added.length = 0;
+  dom.synced.length = 0;
+  state.expandAll = true;
+  map.render();
+  const { from, to, plan } = plans.at(-1);
+  const target = probe.cameraTarget(oldCamera.k);
+  const want = probe.inView(to, target);
+  const source = probe.inView(from, oldCamera);
+  const sameKeys = (actual, expected) => actual.size === expected.size && [...actual].every((key) => expected.has(key));
+  checks['the real layout hits the snap limit and has offscreen arrivals'] = plan.snap && plan.moving.size > 150
+    && [...source].filter((key) => !want.has(key)).length > 100
+    && probe.snapshot().view.nodes.length > want.size;
+  const destination = new Set([...want].map((key) => probe.els.get(key)));
+  checks['the snap creates and syncs only destination-visible nodes'] = dom.synced.length > 0
+    && dom.synced.every((keys) => sameKeys(keys, want)) && sameKeys(new Set(probe.els.keys()), want)
+    && dom.added.length > 0 && dom.added.every((node) => destination.has(node) && element('#nodes').children.includes(node));
+  checks['a snap drops hover when its occurrence leaves the viewport'] = !!hovered && !want.has('branch1')
+    && probe.snapshot().hovered == null;
+  checks['the snap lands immediately without a cull frame'] = !probe.snapshot().gliding
+    && Object.keys(target).every((key) => camera.map[key] === target[key]) && dom.frameRequests() === snapRequests;
+  const onScreen = () => JSON.stringify([
+    camera.map, element('#plane').style.transform,
+    element('#nodes').children.map((node) => [node.dataset.coordId, node.className, node.style.transform]),
+    element('#edges').children.map((path) => [path.getAttribute('class'), path.getAttribute('d')]),
+  ]);
+  const landed = onScreen();
+  const drawn = probe.snapshot().drawn;
+  const drawnGeometry = JSON.stringify([...drawn]);
+  const requestsAfterSnap = dom.frameRequests();
+  staleRaf?.(page.performance.now() + 500);
+  checks['the old RAF cannot overwrite the snap'] = !!staleRaf && onScreen() === landed
+    && probe.snapshot().drawn === drawn && JSON.stringify([...drawn]) === drawnGeometry
+    && dom.frameRequests() === requestsAfterSnap;
+  checks['render never reads either stage element for layout'] = dom.layoutReads.length === 0;
+
+  const beforePan = dom.frameRequests();
+  camera.map.x += 48;
+  page.applyCamera();
+  checks['an interactive camera move still queues a cull'] = dom.frameRequests() === beforePan + 1;
+  dom.nextFrame();
+  dom.layoutReads.length = 0;
+  map.fit();
+  checks['fit never reads either stage element for layout'] = dom.layoutReads.length === 0;
+  dom.nextFrame();
+
+  checks['the visible switcher contributes its measured height'] = !switcher.hidden && probe.stageTop() === 72 - 2 + 34 + 8;
+  bar.height = 44;
+  page.setMode('table');
+  dom.resize();
+  checks['a hidden switcher keeps the minimum stage clearance on the Table'] = switcher.hidden && probe.stageTop() === 62;
+  bar.height = 82;
+  switcher.height = 36;
+  page.setMode('map');
+  dom.resize();
+  checks['returning from the Table refreshes both measured heights'] = !switcher.hidden && probe.stageTop() === 82 - 2 + 36 + 8;
+  bar.height = 78;
+  page.setMode('constellation');
+  dom.resize();
+  checks['a hidden switcher clears a tall bar in the Constellation'] = switcher.hidden && probe.stageTop() === 80;
+  bar.height = 88;
+  switcher.height = 39;
+  page.setMode('map');
+  dom.resize();
+  checks['returning from the Constellation refreshes both measured heights'] = !switcher.hidden && probe.stageTop() === 88 - 2 + 39 + 8;
+
+  map.fit();
+  assert.ok(probe.snapshot().gliding && dom.frames.size > 0, 'a real glide is queued before leaving the Map');
+  Object.assign(state, { card: null, conn: null, activeCoordId: null, outline: null, tree: null, prepared: null });
+  page.renderStage();
+  const stoppedAtRoot = !probe.snapshot().gliding;
+  const rootDrawn = probe.snapshot().drawn;
+  assert.doesNotThrow(() => dom.nextFrame(16));
+  checks['leaving for ROOT stops the glide and its queued frame cannot redraw the Map'] = stoppedAtRoot
+    && !probe.snapshot().gliding && probe.snapshot().drawn === rootDrawn && element('#plane').hidden;
+  return checks;
+})()"#);
+}
+
+#[test]
+fn crossings_controls_hide_when_empty_and_ignore_hidden_source_filter() {
+    check_frontend(r#"(() => {
+  let picker;
+  const dom = mapPage({
+    bindings: ', prepareTree, setMapTree, crossingExits, jumpToCrossing',
+    globals: { recordPicker: (anchor, label, choices) => { picker = { anchor, label, choices }; } },
+    setup: 'openSubtreePicker = recordPicker;',
+  });
+  const { page, element } = dom;
+  const { state, CONN } = page;
+  const tree = mapTree(page, mapBookRows(), { crossings: {} });
+  attachMapSubtree(state);
+  mapFocus(state, 'c1');
+  state.crossEdges = true;
+  page.renderCrossingSource();
+  page.renderStage();
+  dom.nextFrame();
+  const source = element('#cross-source');
+  const toggle = element('#cross-toggle');
+  const checks = {
+    'an empty projection hides both controls': source.hidden && toggle.hidden,
+    'a hidden chooser still contains the attached subtree': source.options.some((option) => option.value === 'tid-s1'),
+  };
+
+  const calls = [];
+  const visibleCrossings = CONN.visibleCrossings;
+  CONN.visibleCrossings = (...args) => { calls.push(args); return visibleCrossings(...args); };
+  tree.crossings = {
+    'B~2': {
+      tree: 'B~2', tree_id: 'tid-s2', title: 'Crossing subtree',
+      stations: ['c1', 'c2', 'c3'].map((id, i) => ({ coord_id: `x${i + 1}`, target_coord_ids: [id] })),
+      lines: [
+        { kind: 'connection', connection_id: 'cross-1', from: 'B/1', to: 'B/2',
+          from_coord: 'B~2/1', to_coord: 'B~2/2', from_coord_id: 'x1', to_coord_id: 'x2', direction: 'directed' },
+        { kind: 'connection', connection_id: 'cross-2', from: 'B/2', to: 'B/1|a',
+          from_coord: 'B~2/2', to_coord: 'B~2/3', from_coord_id: 'x2', to_coord_id: 'x3', direction: 'directed' },
+      ],
+    },
+  };
+  state.crossSourceTreeId = 'tid-s1';
+  state.crossEdges = false;
+  page.renderStage();
+  dom.nextFrame();
+  checks['the hidden source selection does not filter focus crossings'] = source.hidden && !toggle.hidden
+    && state.crossSourceTreeId === 'tid-s1' && calls.at(-1)?.[4] === null
+    && element('#edges').querySelectorAll('.e-cross.conn').length === 1;
+  const hovered = page.mapProbe.els.get('c2');
+  hovered.emit('pointerenter');
+  dom.nextFrame();
+  checks['the hidden source selection does not filter hover crossings'] = calls.at(-1)?.[4] === null
+    && element('#edges').querySelectorAll('.e-cross.conn').length === 2;
+  hovered.emit('pointerleave');
+  dom.nextFrame();
+  state.crossEdges = true;
+  page.renderStage();
+  dom.nextFrame();
+  checks['the visible chooser filters the full overlay by its selected tree'] = !source.hidden && !toggle.hidden
+    && calls.at(-1)?.[4] === 'tid-s1' && !element('#edges').querySelector('.e-cross.conn');
+
+  const projection = tree.crossings['B~2'];
+  const prepared = page.prepareTree({ ...tree, crossings: { 'B~2': {
+    ...projection,
+    stations: [1, 2].map((i) => ({ coord_id: `x${i}`, coord: `B~2/${i}`, address: 'B/1', target_coord_ids: ['c1'] })),
+    exits_by_coord: { x1: 1, x2: 2 },
+  } } });
+  page.setMapTree(prepared);
+  state.routeHash = page.location.hash;
+  const focus = state.outline.card.get('c1');
+  const index = prepared.crossIndex;
+  // Leave only the prepared index available to the reader and its picker.
+  delete state.tree.crossings;
+  const exits = page.crossingExits(focus);
+  checks['the focused coordinate reads its exit count and station IDs from the prepared index'] =
+    exits === index.exitsByTarget.get('c1') && exits.length === 1 && exits[0].n === 3
+    && exits[0].stations.join() === 'x1,x2';
+  const anchor = element('#cross-source');
+  page.jumpToCrossing(anchor, exits[0], focus);
+  checks['the crossing picker uses the indexed stations and opens the chosen occurrence'] =
+    picker?.anchor === anchor && picker.label === 'Choose a station in B~2'
+    && picker.choices.map((choice) => choice.label).join() === 'B~2/1,B~2/2'
+    && index.stationsById.get('x2')?.coord === picker.choices[1].label;
+  picker?.choices[1]?.run();
+  checks['a crossing choice opens its station bookmark'] = page.location.hash === '#/place/x2';
+  return checks;
+})()"#);
+}
+
+#[test]
+fn pending_span_hover_and_origin_stripe_stay_consistent() {
+    check_frontend(r#"(() => {
+  const checks = { 'a pending subtree tab has its own CSS rule': sources.css.includes('.subtree-tab.pending-target') };
+  const dom = mapPage();
+  const { page, element } = dom;
+  const { state, map, mapProbe: probe, camera, showPending, pointerLoads } = page;
+  const rows = mapBookRows().map((row) => row.coord_id === 'c3' ? { ...row, coord_id: 'u2' } : row);
+  mapTree(page, rows);
+  attachMapSubtree(state);
+  mapFocus(state, 'c1');
+  page.renderStage();
+  dom.nextFrame();
+  const repeated = state.outline.card.get('u2');
+  checks['an ordinary repeated coordinate carries the count and renders a ×2 badge'] =
+    !repeated?.station && repeated?.coordinate.repeatCount === 2
+    && probe.els.get('u2')?.querySelector('.badge.coordinate-repeat')?.textContent === '×2';
+  const marked = (selector) => element('#nodes').querySelectorAll(selector).map((node) => node.dataset.coordId).sort();
+  const pending = () => marked('.node.pending-target');
+  const begin = (target) => { state.navigation = { pending: true, pendingTarget: null }; showPending(target, pointerLoads.begin()); };
+  const clear = () => { state.navigation.pending = false; showPending(null); };
+
+  let scanned = 0;
+  const iteration = ['values', 'entries', 'keys', 'forEach', Symbol.iterator];
+  for (const method of iteration) {
+    const original = probe.els[method];
+    probe.els[method] = function (...args) { scanned++; return original.apply(this, args); };
+  }
+  const beforeQuickRead = dom.queries.length;
+  begin('place:u2');
+  dom.advance(299);
+  const fastWasUnmarked = pending().length === 0;
+  clear();
+  dom.advance(1);
+  checks['a fast navigation clears without walking the Map elements'] = fastWasUnmarked
+    && pending().length === 0 && scanned === 0 && !dom.queries.slice(beforeQuickRead).includes('#nodes .node');
+  for (const method of iteration) delete probe.els[method];
+  begin('place:u2');
+  dom.advance(299);
+  const early = pending().length === 0;
+  dom.advance(1);
+  const station = element('#nodes').querySelector('[data-coord-id="u2"]');
+  checks['after 300 ms exactly the requested occurrence is pending'] = early && pending().join() === 'u2'
+    && station?.classList.contains('pending-target');
+  clear();
+  checks['the occurrence mark clears when navigation finishes'] = pending().length === 0;
+
+  const switcher = element('#subtree-switcher');
+  const currentTab = () => switcher.querySelector('.subtree-tab[aria-current="location"]');
+  const bookWasCurrent = !!currentTab()?.classList.contains('book');
+  begin('B~1');
+  dom.advance(299);
+  const tabWasUnmarked = !switcher.querySelector('.subtree-tab.pending-target');
+  dom.advance(1);
+  const subtree = switcher.querySelector('.subtree-tab[data-tree-id="tid-s1"]');
+  const committed = currentTab();
+  checks['pending navigation marks its tab while the committed location stays current'] = tabWasUnmarked
+    && !!subtree?.classList.contains('pending-target') && !subtree.getAttribute('aria-current')
+    && bookWasCurrent && !!committed?.classList.contains('book') && !committed.classList.contains('pending-target');
+  clear();
+  checks['the pending tab clears on completion'] = !switcher.querySelector('.subtree-tab.pending-target');
+
+  const spanRows = mapBookRows();
+  mapTree(page, spanRows);
+  mapFocus(state, 'c1');
+  map.render();
+  dom.nextFrame();
+  const span = () => marked('.node.in-span').join();
+  const spanCleared = () => !page.spanState()?.from && !span();
+  page.markSpan('B/2');
+  const mark = page.spanState();
+  checks['the span stores host, revision and filing occurrences'] = mark?.treeId === 'tid-b' && mark.revision === 7
+    && mark.from === 'B/1' && mark.through === 'B/2' && [...(mark.coordIds || [])].sort().join() === 'c1,c2';
+  const painted = span() === 'c1,c2';
+  const previousMount = probe.els.get('c3');
+  const originalCamera = { ...camera.map };
+  camera.map.y = -10000;
+  probe.cull();
+  Object.assign(camera.map, originalCamera);
+  probe.cull();
+  const remounted = probe.els.has('c3') && probe.els.get('c3') !== previousMount;
+  const synced = span() === 'c1,c2';
+  page.paintSpan();
+  checks['paint and cull agree on the rebuilt span and exclude the repeated mount'] = painted && remounted && synced && span() === 'c1,c2';
+  mapTree(page, spanRows, { archive_revision: 8 });
+  mapFocus(state, 'c1');
+  map.render();
+  dom.nextFrame();
+  checks['the span clears when the archive revision changes'] = spanCleared();
+  page.markSpan('B/2');
+  mapTree(page, mapBookRows('D'), { tree: 'D', tree_id: 'tid-d', root: 'D', archive_revision: 8 });
+  mapFocus(state, 'c1');
+  map.render();
+  dom.nextFrame();
+  checks['the span clears when the host changes at the same revision'] = spanCleared();
+
+  const stationDom = mapPage();
+  const stationPage = stationDom.page;
+  const stationProbe = stationPage.mapProbe;
+  const connectionRows = [
+    mapCoordinate('r', 'B~1/0', null, 'root'),
+    mapCoordinate('a', 'B~1/1', 'r', 'direct'),
+    mapCoordinate('b', 'B~1/2', 'a', 'direct', { home_address: 'Other/2', home_tree_key: 'Other',
+      home_tree_id: 'tid-other', home_role: 'literature', is_filing: false, origin: 'mount' }),
+    mapCoordinate('c', 'B~1/3', 'b', 'direct'),
+    mapCoordinate('d', 'B~1/4', 'c', 'direct'),
+    mapCoordinate('side', 'B~1/1|a', 'a', 'side', { slot: 1 }),
+  ];
+  const edge = (connection_id, from, to, direction) => ({ connection_id, direction,
+    from_coord_id: from, to_coord_id: to, from: { coord_id: from }, to: { coord_id: to } });
+  const conn = mapTree(stationPage, connectionRows, { tree: 'B~1', tree_id: 'tid-s1', role: 'connection', kind: 'connection' }, [
+    edge('first', 'a', 'd', 'directed'), edge('parallel', 'd', 'a', 'neutral'), edge('hover', 'b', 'c', 'directed'),
+  ]);
+  const connState = stationPage.state;
+  mapFocus(connState, 'a');
+  connState.conn = { tree: conn, focusCard: connState.card };
+  stationPage.map.render();
+  stationDom.nextFrame();
+  const foreign = stationProbe.els.get('b');
+  const layoutNode = stationProbe.snapshot().view.index.get('b');
+  const card = connState.outline.card.get('b');
+  const stripeCount = () => foreign.querySelectorAll('.zt-origin-stripe').length;
+  const redraw = (extra = {}) => {
+    const sig = foreign.dataset.sig;
+    stationProbe.content(foreign, card, { ...layoutNode, ...extra }, connState.outline);
+    return foreign.dataset.sig !== sig;
+  };
+  const flat = stripeCount() === 0;
+  connState.linkedIn.add('b');
+  const entering = redraw() && foreign.classList.contains('in') && stripeCount() === 1;
+  connState.linkedIn.delete('b');
+  connState.linkedOut.add('b');
+  const outgoing = redraw() && !foreign.classList.contains('in') && foreign.classList.contains('out') && stripeCount() === 1;
+  connState.linkedOut.delete('b');
+  const unlinked = redraw() && !foreign.classList.contains('out') && stripeCount() === 0;
+  const focused = redraw({ lod: 'focus', role: 'focus' }) && foreign.classList.contains('focus') && stripeCount() === 1;
+  const unfocused = redraw() && !foreign.classList.contains('focus') && stripeCount() === 0;
+  checks['foreign station signatures and stripes follow incoming, outgoing and focus classes'] = flat
+    && entering && outgoing && unlinked && focused && unfocused;
+
+  const indexed = [];
+  for (const name of ['directOf', 'sidesOf']) {
+    const index = connState.outline[name];
+    const get = index.get.bind(index);
+    index.get = (id) => { indexed.push([name, id]); return get(id); };
+  }
+  const structural = stationProbe.structural('a');
+  checks['structural neighbors are read from the Direct and Side indexes'] = structural.has('b') && structural.has('side')
+    && !structural.has('d') && ['directOf', 'sidesOf'].every((name) => indexed.some(([map, id]) => map === name && id === 'a'));
+  const arcs = () => stationDom.element('#edges').querySelectorAll('.e-cross.conn');
+  const incident = [];
+  const edges = connState.outline.incidentEdges;
+  const getEdges = edges.get.bind(edges);
+  edges.get = (id) => { incident.push(id); return getEdges(id); };
+  stationPage.map.repaintCrossings();
+  checks['Connection arcs come from the focused occurrence and keep parallel assertions'] = incident.includes('a') && arcs().length === 2;
+
+  incident.length = 0;
+  const beforeHover = stationDom.frames.size;
+  foreign.emit('pointerenter');
+  foreign.emit('pointerleave');
+  foreign.emit('pointerenter');
+  const deferred = incident.length === 0 && arcs().length === 2 && stationDom.frames.size === beforeHover + 1;
+  stationDom.nextFrame();
+  checks['pointer events coalesce painting and show the incident edge at the hovered occurrence'] = deferred
+    && incident.filter((id) => id === 'b').length === 1 && arcs().length === 3;
+  stationPage.camera.map.y = -10000;
+  stationProbe.cull();
+  checks['culling the hovered element clears the hover and its arcs'] = !stationProbe.els.has('b')
+    && stationProbe.snapshot().hovered == null && arcs().length === 0;
+  return checks;
+})()"#);
+}
+
+#[test]
+fn integration_generation_guards_block_late_reads_across_caches_and_refresh() {
+    check_frontend(r#"await (async () => {
+  const checks = {};
+  const book = integrationTree('bk', 1, mapBookRows('bk'));
+  const overview = integrationOverview(1, book);
+  const staleOverview = { ...overview, fingerprint: 'held overview' };
+  const staleListing = { archive_revision: 1, trees: [integrationTree('bk~1', 1)] };
+  const cardReply = deferredResponse();
+  const withPlacesReply = deferredResponse();
+  const treeReply = deferredResponse();
+  const placesReply = deferredResponse();
+  const overviewReply = deferredResponse();
+  const listingReply = deferredResponse();
+  const supersededNavigation = deferredResponse();
+  const secondNavigation = deferredResponse();
+  const firstNavigation = deferredResponse();
+  let holdListing = false;
+  let routing = false;
+  let restartAfterWrite = false;
+  let revision = 1;
+  let cardTitle = 'Current card';
+  const dom = integrationPage(({ endpoint, body, query }) => {
+    const at = query.get('at');
+    switch (endpoint) {
+      case 'card':
+        if (at === 'bk/1') return (routing ? supersededNavigation : cardReply).promise;
+        if (at === 'bk/2' && restartAfterWrite && revision === 1) return firstNavigation.promise;
+        if (at === 'bk/2' && routing) return secondNavigation.promise;
+        if (at === 'bk/4') return withPlacesReply.promise;
+        return frontendResponse(integrationCard(at, 'bk', revision, { title: cardTitle,
+          card_id: book.coordinates.find((row) => row.home_address === at)?.card_id ?? at }));
+      case 'tree':
+        if (query.get('id') === 'bk' && restartAfterWrite) return frontendResponse({ ...book, archive_revision: revision });
+        return query.get('id') === 'bk' ? treeReply.promise : frontendResponse(integrationTree('warm', 1));
+      case 'places':
+        if (query.get('ats') === 'bk/2') return placesReply.promise;
+        return frontendResponse({ archive_revision: 1, places: { 'warm/1': [] } });
+      case 'overview': return revision === 1 ? overviewReply.promise
+        : frontendResponse(integrationOverview(revision, { ...book, archive_revision: revision }));
+      case 'connection':
+        if (body.tool === 'list_connection_trees') {
+          if (revision > 1) return frontendResponse({ trees: [], archive_revision: revision });
+          return holdListing ? listingReply.promise : frontendResponse(staleListing);
+        }
+        assert.equal(body.tool, 'move_coordinate');
+        assert.equal(body.args.preview, true);
+        return frontendResponse({ applied: false });
+      case 'spreads': return frontendResponse(body ? { saved: true } : null);
+      case 'ask': return frontendResponse({ spreads: [] });
+      case 'delete': return frontendResponse({ confirm: 'del' });
+      case 'edit':
+        if (restartAfterWrite) revision++;
+        return frontendResponse({ address: body.at });
+      default: throw new Error('Unexpected request: ' + endpoint);
+    }
+  }, { bindings: ', actionSubject' });
+  const { api, cardAt, readCardWithPlaces, readTree, askPlaces, placesCache, refresh, preparedTrees,
+    cardCache, state, spanMark, actionSubject } = dom.page;
+  dom.catalog(overview);
+  const savedOverview = state.overview;
+  const savedListing = [], savedCard = integrationCard('bk/3', 'bk', 1);
+  Object.assign(state, { connTrees: savedListing, card: savedCard });
+  await readTree('warm', 1);
+  await cardAt('bk/3');
+  askPlaces('warm/1');
+  dom.advance(40);
+  await new Promise(setImmediate);
+  state.resolvedCache.set('bk/3', savedCard);
+  Object.assign(spanMark, { treeId: book.tree_id, revision: 1, from: 'bk/1', through: 'bk/2' });
+  spanMark.coordIds.add('c1');
+
+  const oldReads = Promise.allSettled([cardAt('bk/1'), readCardWithPlaces('bk/4', undefined, 1), readTree('bk', 1)]);
+  const oldRefresh = Promise.allSettled([refresh()]);
+  askPlaces('bk/2');
+  dom.advance(40);
+  askPlaces('bk/3');
+  const requested = (endpoint, at) => dom.requests.some((req) => req.endpoint === endpoint
+    && (!at || [req.query.get('at'), req.query.get('id'), req.query.get('ats')].includes(at)));
+  assert.ok(requested('card', 'bk/1') && requested('card', 'bk/4') && requested('tree', 'bk')
+    && requested('places', 'bk/2') && requested('overview'), 'revision 1 reads are in flight');
+  const warmTree = preparedTrees.get('warm');
+  const warmCards = [...cardCache.cards];
+  const warmPlaces = placesCache.rows.get('warm/1');
+  assert.ok(warmTree && warmCards.length && warmPlaces && placesCache.queue.has('bk/3'), 'caches are primed');
+  for (const [label, endpoint, body] of [
+    ['a Spread save', 'spreads', { current: null, spreads: [] }],
+    ['a read POST', 'ask', { question: 'Where is the card?' }],
+    ['a preview', 'connection', { tool: 'move_coordinate', args: { preview: true } }],
+    ['a confirmation plan', 'delete', { at: 'bk/1' }],
+  ]) {
+    await api(endpoint, body);
+    checks[label + ' preserves the tree, Card, and Places caches'] = preparedTrees.get('warm') === warmTree
+      && warmCards.every(([key, card]) => cardCache.cards.get(key) === card)
+      && placesCache.rows.get('warm/1') === warmPlaces && placesCache.asked.has('bk/2') && placesCache.queue.has('bk/3');
+  }
+  const edit = () => api('edit', { at: 'bk/1', text: '# Updated' });
+  await edit();
+  checks['an acknowledged edit clears cached and queued reads and the marked span immediately'] =
+    state.revision === 1 && preparedTrees.size === 0 && cardCache.cards.size === 0
+    && placesCache.rows.size === 0 && placesCache.asked.size === 0 && placesCache.queue.size === 0
+    && state.resolvedCache.size === 0 && spanMark.from == null && spanMark.coordIds.size === 0;
+
+  cardReply.resolve(frontendResponse(integrationCard('bk/1', 'bk', 1)));
+  withPlacesReply.resolve(frontendResponse(integrationCard('bk/4', 'bk', 1)));
+  treeReply.resolve(frontendResponse(book));
+  placesReply.resolve(frontendResponse({ archive_revision: 1, places: { 'bk/2': [book.coordinates[2]] } }));
+  await oldReads;
+  await new Promise(setImmediate);
+  checks['pre-write Card, Tree, and Places replies cannot refill caches at the same revision'] =
+    cardCache.cards.size === 0 && preparedTrees.size === 0 && placesCache.rows.size === 0;
+  overviewReply.resolve(frontendResponse(staleOverview));
+  await oldRefresh;
+  checks['a pre-write overview cannot publish a catalog or change the reader'] =
+    state.overview === savedOverview && state.connTrees === savedListing && state.card === savedCard;
+
+  // Hold the second refresh after it has started the listing and reread the selected Card.
+  dom.catalog(overview);
+  await dom.go('#/card/bk%2F3');
+  const currentOverview = state.overview, currentCard = state.card, currentListing = state.connTrees;
+  const beforeRefresh = dom.requests.length;
+  cardTitle = 'Stale refresh Card';
+  holdListing = true;
+  const lateRefresh = refresh(staleOverview);
+  await new Promise(setImmediate);
+  const refreshRequests = dom.requests.slice(beforeRefresh);
+  assert.ok(refreshRequests.some((req) => req.body?.tool === 'list_connection_trees')
+    && refreshRequests.some((req) => req.endpoint === 'card' && req.query.get('at') === 'bk/3'),
+    'the listing is held while refresh rereads the selected Card');
+  await edit();
+  listingReply.resolve(frontendResponse(staleListing));
+  await lateRefresh.catch(() => {});
+  checks['a late listing cannot publish the refresh catalog or its reread Card'] =
+    state.overview === currentOverview && state.connTrees === currentListing && state.card === currentCard;
+
+  routing = true;
+  const reader = dom.element('#reader');
+  const superseded = dom.go('#/card/bk%2F1');
+  dom.advance(301);
+  checks['a held navigation marks the reader pending after 300 ms'] =
+    reader.classList.contains('pending') && state.navigation.pendingTarget === 'bk/1';
+  await edit();
+  const newest = dom.go('#/card/bk%2F2');
+  dom.advance(301);
+  const navigation = state.navigation;
+  const toasts = dom.element('#toasts');
+  const toastCount = toasts.children.length;
+  supersededNavigation.reject(new Error('late failure from the superseded route'));
+  await superseded;
+  checks['a superseded failure leaves the newer pending reader and its target alone'] =
+    toasts.children.length === toastCount && state.navigation === navigation && navigation.pending
+    && navigation.pendingTarget === 'bk/2' && reader.classList.contains('pending');
+  secondNavigation.resolve(frontendResponse(integrationCard('bk/2', 'bk', 1, { card_id: 'c2' })));
+  await newest;
+  checks['the newer route commits and clears its own pending state'] =
+    state.card?.address === 'bk/2' && !navigation.pending && !reader.classList.contains('pending');
+
+  routing = false;
+  await dom.go('#/card/bk%2F3');
+  cardCache.cards.clear();
+  restartAfterWrite = true;
+  const beforeRestart = dom.requests.length;
+  const held = dom.go('#/card/bk%2F2');
+  const heldNavigation = state.navigation;
+  dom.advance(301);
+  assert.ok(dom.requests.slice(beforeRestart).some((req) => req.path === '/api/card?at=bk%2F2&places=1'));
+  assert.equal(heldNavigation.pendingTarget, 'bk/2');
+  assert.equal(actionSubject().kind, 'pending');
+  assert.equal(state.card?.address, 'bk/3');
+  cardTitle = 'Card after the edit';
+  await edit();
+  await refresh();
+  assert.equal(state.revision, 2);
+  assert.equal(state.navigation, heldNavigation, 'the original route is still held during refresh');
+  firstNavigation.resolve(frontendResponse(integrationCard('bk/2', 'bk', 1, { title: 'Before the edit', card_id: 'c2' })));
+  await held;
+  const navigations = dom.requests.slice(beforeRestart).filter((req) => req.endpoint === 'card' && req.query.get('at') === 'bk/2');
+  checks['a write and refresh restart the held route under the new generation'] = navigations.length === 2
+    && state.navigation !== heldNavigation && state.card?.address === 'bk/2'
+    && state.card.title === 'Card after the edit' && state.card.archive_revision === 2
+    && state.routeHash === '#/card/bk%2F2' && state.navigation.pending === false
+    && actionSubject().kind !== 'pending' && !reader.classList.contains('pending') && toasts.children.length === toastCount;
+  return checks;
+})()"#);
+}
+
+#[test]
+fn integration_refresh_retries_archive_moved_with_a_fresh_prepared_tree() {
+    check_frontend(r#"await (async () => {
+  const book = integrationTree('B', 1, mapBookRows());
+  const overview = integrationOverview(1, book);
+  const changed = { ...overview, fingerprint: 'changed overview' };
+  let refreshing = false;
+  let placeReads = 0;
+  const dom = integrationPage(({ endpoint, body }) => {
+    switch (endpoint) {
+      case 'overview': return frontendResponse(changed);
+      case 'tree': return frontendResponse(refreshing ? { ...book, title: 'Fresh tree' } : book);
+      case 'card': return frontendResponse(integrationCard('B/2', 'B', 1, {
+        card_id: 'c2', places: refreshing ? undefined : [],
+      }));
+      case 'connection':
+        if (body.tool === 'list_connection_trees') return frontendResponse({ trees: [], archive_revision: 1 });
+        assert.equal(body.tool, 'list_coordinates');
+        return frontendResponse({ coordinates: [], archive_revision: ++placeReads === 1 ? 0 : 1 });
+      case 'spreads': return frontendResponse(null);
+      default: throw new Error('Unexpected refresh request: ' + endpoint);
+    }
+  });
+  const { state, preparedTrees, refresh } = dom.page;
+  dom.catalog(overview);
+  await dom.go('#/card/B%2F2');
+  const warm = preparedTrees.get('B');
+  assert.equal(warm?.rawTree.title, 'Tree B');
+  dom.requests.length = 0;
+  refreshing = true;
+  await refresh(changed);
+  const reads = dom.requests.filter((req) => ['overview', 'tree', 'card'].includes(req.endpoint)
+    || req.body?.tool === 'list_coordinates');
+  const fresh = preparedTrees.get('B');
+  return {
+    'refresh uses the warm tree on attempt zero and fetches it on retry':
+      reads.map((req) => req.body?.tool ?? req.endpoint).join() === 'card,list_coordinates,overview,card,tree,list_coordinates',
+    'the retry replaces the same-revision prepared tree and commits a coherent reader':
+      fresh !== warm && fresh?.archive_revision === 1 && fresh.rawTree.title === 'Fresh tree'
+      && state.tree?.title === 'Fresh tree' && state.overview?.fingerprint === changed.fingerprint
+      && state.card?.address === 'B/2' && state.routeHash === '#/card/B%2F2'
+      && state.navigation.pending === false && dom.element('#toasts').children.length === 0,
+  };
+})()"#);
+}
+
+#[test]
+fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
+    check_frontend(r#"await (async () => {
+  const checks = {};
+  const own = { home_tree_key: 'B~1', home_tree_id: 'tid-B~1', home_role: 'connection', origin: 'native' };
+  const root = connectionStation('s-root', 'B~1/0', null, 'root', { ...own, home_address: 'B~1', card_id: 'B~1' });
+  const native = connectionStation('s-nat', 'B~1/3', 's-repeat', 'direct',
+    { ...own, home_address: 'B~1#1', card_id: 'B~1#1' });
+  const mounted = { home_address: 'B/2', home_tree_key: 'B', home_tree_id: 'tid-B', home_role: 'literature',
+    card_id: 'c2', is_filing: false, origin: 'mount', places: 3 };
+  const mount = connectionStation('s-mount', 'B~1/1', 's-root', 'direct', mounted);
+  const repeat = connectionStation('s-repeat', 'B~1/2', 's-mount', 'direct', mounted);
+  const gone = { home_address: 'Gone/1', card_id: 'gone', status: 'missing', is_filing: false, origin: 'mount' };
+  const missing = connectionStation('s-miss', 'B~1/4', 's-nat', 'direct', gone);
+  const cold = connectionStation('s-cold', 'B~1/5', 's-miss', 'direct', { ...mounted, home_address: 'B/3', card_id: 'B/3' });
+  const coldMissing = connectionStation('s-miss-cold', 'B~1/6', 's-cold', 'direct', gone);
+  const promoted = mapCoordinate('topic-card', '0/1', 'topic-root', 'direct',
+    { tree: '0', tree_id: 'tid-0', tree_role: 'topic', card_id: '0/1' });
+  const edge = (connection_id, from_coord_id, to_coord_id) => ({ connection_id, from_coord_id, to_coord_id, direction: 'directed' });
+  const edges = [edge('mount-edge', 's-mount', 's-root'), edge('repeat-edge', 's-repeat', 's-nat')];
+  const attachment = { attached_tree_id: 'tid-B', attached_to: 'B', subtree_num: 1 };
+  const rows = (revision) => [root, mount, repeat, native, ...(revision === 1 ? [] : [missing, cold, coldMissing])];
+  const book = (rev) => integrationTree('B', rev, mapBookRows());
+  const topic = (rev) => integrationTree('0', rev, [mapCoordinate('topic-root', '0/0', null, 'root'), promoted]);
+  const host = (rev) => integrationTree('B~1', rev, rows(rev), {
+    ...attachment, root_coord_id: 's-root', mounted: rev === 1 ? 2 : 5, native: 1, connections: edges,
+  });
+  // The station view sends the flat rows and edge endpoints and leaves the compatibility aliases to the client.
+  const projection = (rev) => {
+    const { root, cards, kind, fingerprint, mounted, native, coordinates, ...meta } = host(rev);
+    return { ...meta, total_coordinates: coordinates.length, coordinates: coordinates.map(({
+      tree, tree_id, tree_role, host, host_workspace, ...row
+    }) => row) };
+  };
+  const legacyHost = (rev) => asLegacyConnection({ ...host(rev), connections: edges.map((edge) => ({
+    ...edge, from: { coord_id: edge.from_coord_id }, to: { coord_id: edge.to_coord_id },
+  })) });
+  const cardAtAddress = (at, rev) => {
+    if (at === 'B~1#2' || at === '0/1') return integrationCard('0/1', '0', rev, { places: [promoted] });
+    const tree = at.startsWith('B~1') ? 'B~1' : 'B';
+    const places = [...book(rev).coordinates, ...rows(rev)].filter((row) => row.home_address === at);
+    return integrationCard(at, tree, rev, { card_id: places[0]?.card_id ?? at, places });
+  };
+  let revision = 1;
+  let coldTreeReply, coldCardReply;
+  const dom = integrationPage(({ endpoint, body, query }) => {
+    const at = query.get('at');
+    switch (endpoint) {
+      case 'tree':
+        if (query.get('id') === 'B~1') {
+          if (query.get('view') === 'stations') return coldTreeReply?.promise ?? frontendResponse(projection(revision));
+          return frontendResponse(host(revision));
+        }
+        return frontendResponse(query.get('id') === '0' ? topic(revision) : book(revision));
+      case 'card':
+        if (at === 'B/3' && coldCardReply) return coldCardReply.promise;
+        return frontendResponse(cardAtAddress(at, revision));
+      case 'resolve': {
+        const station = rows(revision).find((row) => at === 'place:' + row.coord_id);
+        return frontendResponse(station ? { exists: true, coord_id: station.coord_id, card_id: station.card_id,
+          host_tree: 'B~1', host_tree_id: 'tid-B~1', host_role: 'connection', status: station.status,
+          address: station.status === 'live' ? station.home_address : null, archive_revision: revision,
+        } : { exists: false, address: at, archive_revision: revision });
+      }
+      case 'connection':
+        if (body.tool === 'get_connection_tree') return frontendResponse(legacyHost(revision));
+        if (body.tool === 'list_connection_trees') return frontendResponse({ trees: [host(revision)], archive_revision: revision });
+        assert.equal(body.tool, 'list_coordinates');
+        if (body.args.at?.startsWith('place:')) return frontendResponse({ coordinates: rows(revision), archive_revision: revision });
+        {
+          const card = cardAtAddress(body.args.at ?? body.args.card_id.replace(/^c2$/, 'B/2'), revision);
+          return frontendResponse({ coordinates: card.places, home: card.address, home_role: card.tree === '0' ? 'topic' : 'connection',
+            archive_revision: revision });
+        }
+      case 'spreads': return frontendResponse(null);
+      default: throw new Error('Unexpected request: ' + endpoint);
+    }
+  });
+  const { state, preparedTrees, cachedTree, missingNodes, ZtLayout, CONN } = dom.page;
+  const builds = [];
+  for (const [object, name, label] of [
+    [ZtLayout, 'coordinateOutline', 'coordinate'], [ZtLayout, 'outline', 'address'],
+    [CONN, 'outline', 'connection'], [CONN, 'mapTree', 'legacy map'],
+  ]) {
+    const original = object[name];
+    object[name] = (...args) => { builds.push(label); return original(...args); };
+  }
+  const requests = dom.requests;
+  const treeLoads = () => requests.filter((req) => req.endpoint === 'tree');
+  const cardLoads = () => requests.filter((req) => req.endpoint === 'card');
+  const usesTool = (tool) => requests.some((req) => req.body?.tool === tool);
+  const reset = () => { requests.length = 0; builds.length = 0; };
+  const catalog = () => integrationOverview(revision, book(revision), host(revision), topic(revision));
+  dom.catalog(catalog());
+  await dom.go('#/card/B');
+  assert.equal(state.card?.address, 'B', 'warm the book through its ordinary route');
+
+  reset();
+  await dom.go('#/conn/B~1');
+  const entry = preparedTrees.get('B~1');
+  const stationTree = state.conn?.tree;
+  checks['the cold Connection route uses the station projection and builds one coordinate outline'] =
+    treeLoads().map((req) => req.path).join() === '/api/tree?id=B~1&view=stations'
+    && !usesTool('get_connection_tree') && builds.join() === 'coordinate' && state.conn?.stationId === 's-root';
+  checks['the canonical prepared entry holds the station identity and all coordinate indexes'] =
+    entry?.treeId === 'B~1' && entry.treeUuid === 'tid-B~1' && entry.role === 'connection'
+    && entry.byCoordId?.get('s-mount')?.card_id === 'c2' && entry.directOf?.has('s-root')
+    && typeof entry.sidesOf?.get === 'function' && entry.incidentEdges?.has('s-repeat') && entry.byHome?.has('B/2');
+  checks['the connection reader sees aliased station rows and counts'] =
+    !!stationTree?.coordinates && stationTree.placements === stationTree.coordinates
+    && stationTree.mounted === 2 && stationTree.native === 1;
+
+  reset();
+  await dom.go('#/place/s-mount');
+  const firstCard = state.card, firstStation = state.conn?.stationId;
+  await dom.go('#/place/s-repeat');
+  const secondCard = state.card, secondStation = state.conn?.stationId;
+  const incident = (id) => entry?.incidentEdges?.get(id)?.map((item) => item.connection_id).join();
+  checks['repeated mounts share one fetched Card and keep independent station and edge identities'] =
+    firstCard?.address === 'B/2' && secondCard === firstCard && cardLoads().length === 1
+    && firstStation === 's-mount' && secondStation === 's-repeat'
+    && incident(firstStation) === 'mount-edge' && incident(secondStation) === 'repeat-edge';
+  checks['warm station navigation reuses the host and its outline without coordinate lookup'] =
+    treeLoads().length === 0 && !usesTool('get_connection_tree') && !usesTool('list_coordinates')
+    && !requests.some((req) => req.endpoint === 'resolve') && builds.length === 0;
+
+  await dom.go('#/conn/B~1');
+  reset();
+  await dom.go('#/card/B');
+  const onBook = state.card?.address === 'B' && !state.conn;
+  await dom.go('#/conn/B~1');
+  checks['warm Connection to book to Connection preserves the prepared entries'] =
+    onBook && state.conn?.stationId === 's-root' && preparedTrees.get('B~1') === entry
+    && treeLoads().length === 0 && !usesTool('get_connection_tree') && builds.length === 0;
+  await dom.go('#/');
+  revision = 2;
+  await dom.page.refresh(catalog());
+  const missed = !cachedTree('B~1', revision);
+  reset();
+  await dom.go('#/conn/B~1');
+  checks['unchanged filing fingerprints cannot promote a Connection entry across revisions'] =
+    missed && treeLoads().some((req) => req.path === '/api/tree?id=B~1&view=stations')
+    && preparedTrees.get('B~1')?.archive_revision === revision;
+  reset();
+  await dom.go('#/place/s-miss');
+  checks['a warm Missing station needs no Card, host, outline, or coordinate lookup'] =
+    state.card === null && state.conn?.stationId === 's-miss' && requests.length === 0 && builds.length === 0;
+
+  await dom.go('#/');
+  preparedTrees.clear();
+  reset();
+  coldTreeReply = deferredResponse();
+  coldCardReply = deferredResponse();
+  const coldRoute = dom.go('#/place/s-cold');
+  await new Promise(setImmediate);
+  const resolution = requests.findIndex((req) => req.path === '/api/resolve?at=place%3As-cold');
+  const treeRequest = requests.findIndex((req) => req.path === '/api/tree?id=B~1&view=stations');
+  const cardRequest = requests.findIndex((req) => req.endpoint === 'card' && req.query.get('at') === 'B/3');
+  checks['cold live station resolution starts its host and Card reads in parallel'] =
+    resolution >= 0 && treeRequest > resolution && cardRequest > resolution && !usesTool('list_coordinates');
+  coldTreeReply.resolve(frontendResponse(projection(revision)));
+  coldCardReply.resolve(frontendResponse(cardAtAddress('B/3', revision)));
+  await coldRoute;
+  coldTreeReply = coldCardReply = null;
+  checks['the cold live station lands at its own occurrence'] = state.conn?.stationId === 's-cold' && state.card?.address === 'B/3';
+
+  await dom.go('#/');
+  preparedTrees.clear();
+  reset();
+  await dom.go('#/place/s-miss-cold');
+  checks['a cold Missing station resolves its host without reading a Card'] =
+    requests.some((req) => req.path === '/api/resolve?at=place%3As-miss-cold')
+    && treeLoads().some((req) => req.path === '/api/tree?id=B~1&view=stations')
+    && !usesTool('list_coordinates') && cardLoads().length === 0
+    && state.conn?.stationId === 's-miss-cold' && state.card === null;
+  checks['station resolution leaves place keys out of the address caches'] =
+    [...state.resolvedCache.keys(), ...missingNodes].every((key) => !key.startsWith('place:'));
+
+  const model = () => ({ address: 'B/5', model: { head: { address: 'B/1' } } });
+  const excursion = { id: 's1', label: 'B/1 in B~1' };
+  const handleRead = (handle) => cardLoads().map((req) => req.path).join() === '/api/card?at=' + encodeURIComponent(handle) + '&places=1';
+  reset();
+  Object.assign(state, { card: model(), excursion });
+  await dom.go('#/card/B~1%231');
+  checks['a native handle makes one Card read without via and arrives at its filing station'] =
+    handleRead('B~1#1') && dom.location.hash === '#/place/s-nat'
+    && dom.arrivals.at(-1) === 'place:s-nat' && state.conn?.stationId === 's-nat'
+    && state.card?.address === 'B~1#1' && state.excursion === null;
+  reset();
+  Object.assign(state, { card: model(), excursion });
+  await dom.go('#/card/B~1%232');
+  checks['a promoted handle makes one Card read without via and preserves the excursion at its Topic Home'] =
+    handleRead('B~1#2') && dom.location.hash === '#/card/0%2F1' && dom.arrivals.at(-1) === '0/1'
+    && state.card?.address === '0/1' && !state.conn && state.excursion === excursion;
+
+  const rules = vm.runInNewContext(sources.portableRules + '\nZtPortableRules;', { URL, TextEncoder });
+  const packNative = { ...native, coord: 'B~1/2', parent_coord_id: 's-mount' };
+  const packageRows = [root, mount, packNative];
+  const stations = packageRows.map((row) => ({
+    station: row.coord_id, coord: row.coord, edge: row.edge, parent: row.parent_coord_id,
+    address: row.home_address, title: row.title, origin: row.edge === 'root' ? 'root' : row.origin, state: 'in-package',
+  }));
+  const exported = {
+    format: 'zt-portable-export', version: 4, exported: { archive_revision: 1 },
+    tree: { id: 'B~1', root: 'B~1', kind: 'connection', workspace: 'human', title: 'Packaged subtree' },
+    cards: [{ address: 'B~1', title: 'Packaged subtree', text: '' },
+      { address: 'B/2', title: 'Foreign Card', text: '', workspace: 'agent' },
+      { address: 'B~1#1', title: 'Native Card', text: '' }],
+  };
+  const coordinates = stations.map((station, i) => ({
+    ...station, coord_id: station.station, is_filing: packageRows[i].is_filing,
+    home_tree_key: packageRows[i].home_tree_key, home_role: packageRows[i].home_role,
+  }));
+  const portablePage = (data) => {
+    const pack = rules.open(data);
+    const dom = integrationPage(({ path, body }) => {
+      const { status, body: data } = rules.respond(pack, body ? 'POST' : 'GET', path, body);
+      return frontendResponse(data, status);
+    }, { portable: true });
+    dom.catalog(rules.respond(pack, 'GET', '/api/overview').body);
+    return dom;
+  };
+  const portable = portablePage({ ...exported, coordinates,
+    connection_tree: { handle: 'B~1', stations: coordinates, connections: [] },
+  });
+  const packaged = portable.page.state;
+  await portable.go('#/card/B~1%231');
+  checks['the exporter-shaped v4 native Handle resolves through Route C to its canonical station'] =
+    packaged.card?.address === 'B~1#1' && packaged.conn?.stationId === 's-nat'
+    && packaged.conn.station.is_filing === true && packaged.prepared?.treeUuid === 'B~1'
+    && portable.location.hash === '#/place/s-nat' && portable.element('#toasts').children.length === 0
+    && portable.requests.some((req) => req.path === '/api/card?at=B~1%231&places=1');
+  await portable.go('#/card/B%2F2');
+  checks['Portable opens the packaged foreign occurrence without a Home tree or error'] =
+    packaged.card?.address === 'B/2' && packaged.conn?.tree.tree === 'B~1'
+    && packaged.conn?.stationId === 's-mount' && portable.location.hash === '#/place/s-mount'
+    && !portable.requests.some((req) => req.query.get('id') === 'B') && portable.element('#toasts').children.length === 0;
+
+  const portableV3 = portablePage({ ...exported, version: 3, exported: undefined,
+    connection_tree: { handle: 'B~1', stations, connections: [] },
+  });
+  await portableV3.go('#/card/B~1%231');
+  const v3 = portableV3.page.preparedTrees.get('B~1');
+  checks['a v3 Connection projection uses tree_role and opens its native station'] =
+    v3?.rawTree.tree_role === 'connection' && v3.rawTree.role == null && v3.rawTree.kind == null && v3.role === 'connection'
+    && portableV3.requests.some((req) => req.body?.tool === 'get_connection_tree')
+    && portableV3.page.state.card?.address === 'B~1#1' && portableV3.page.state.conn?.stationId === 's-nat'
+    && portableV3.location.hash === '#/place/s-nat' && portableV3.element('#toasts').children.length === 0;
+
+  let legacyRevision = 1;
+  const firstPages = [], published = [];
+  const oldRow = connectionStation('s-old', 'B~1/1', 's-root', 'direct',
+    { home_address: 'B~1#9', card_id: 'B~1#9', origin: 'native' });
+  const newRow = { ...native, coord: 'B~1/1', parent_coord_id: 's-root' };
+  const legacy = integrationPage(({ endpoint, body, query }) => {
+    if (endpoint === 'tree' && query.get('view') === 'stations') {
+      return frontendResponse({ tree: 'B~1', kind: 'connection', cards: host(legacyRevision).cards });
+    }
+    if (endpoint === 'resolve' && query.get('at') === 'place:s-nat') {
+      return frontendResponse({ exists: true, coord_id: 's-nat', address: 'B~1#1' });
+    }
+    if (endpoint === 'connection' && body.tool === 'get_connection_tree') {
+      const page = (coordinates, next_cursor = null) => frontendResponse(asLegacyConnection(integrationTree(
+        'B~1', legacyRevision, coordinates, { root_coord_id: 's-root', next_cursor, connections: [] })));
+      if (!body.args.cursor) {
+        firstPages.push(legacyRevision);
+        return page(legacyRevision === 1 ? [root, oldRow] : [root], legacyRevision + ':5000');
+      }
+      if (body.args.cursor === '1:5000') {
+        legacyRevision = 2;
+        return frontendResponse({ error: 'stale cursor' }, 400);
+      }
+      assert.equal(body.args.cursor, '2:5000');
+      return page([newRow]);
+    }
+    if (endpoint === 'card') return frontendResponse(integrationCard('B~1#1', 'B~1', legacyRevision, { places: [newRow] }));
+    if (body?.tool === 'list_coordinates' && body.args.at === 'place:s-nat') {
+      return frontendResponse({ coordinates: [newRow], archive_revision: legacyRevision });
+    }
+    throw new Error('Unexpected legacy request: ' + endpoint);
+  });
+  legacy.catalog(integrationOverview(1, book(1), host(1)));
+  const cache = legacy.page.preparedTrees;
+  const cacheSet = cache.set.bind(cache);
+  cache.set = (id, entry) => { if (id === 'B~1') published.push(entry.archive_revision); return cacheSet(id, entry); };
+  await legacy.go('#/place/s-nat');
+  const retried = cache.get('B~1');
+  checks['HTTP 200 legacy resolve and tree shapes fall back to the Coordinate and Connection tools'] =
+    legacy.requests[0]?.path === '/api/resolve?at=place%3As-nat'
+    && legacy.requests[1]?.body?.tool === 'list_coordinates' && legacy.requests[1].body.args.at === 'place:s-nat'
+    && legacy.requests.some((req) => req.path === '/api/tree?id=B~1&view=stations')
+    && firstPages.join() === '1,2' && legacy.page.state.conn?.stationId === 's-nat';
+  checks['a stale legacy cursor discards the partial tree and publishes only the coherent retry'] =
+    legacy.requests.filter((req) => req.body?.args.cursor).map((req) => req.body.args.cursor).join() === '1:5000,2:5000'
+    && published.length > 0 && published.every((rev) => rev === 2) && retried?.archive_revision === 2
+    && retried.byCoordId?.size === 2 && retried.byCoordId.has('s-root') && retried.byCoordId.has('s-nat')
+    && !retried.byCoordId.has('s-old') && legacy.page.state.conn?.tree.archive_revision === 2
+    && legacy.page.state.card?.archive_revision === 2 && legacy.element('#toasts').children.length === 0;
+
+  const secondPage = deferredResponse();
+  const paged = integrationPage(({ endpoint, body, query }) => {
+    if (endpoint === 'tree' && query.get('view') === 'stations') {
+      return frontendResponse({ ...projection(1), coordinates: [root], next_cursor: '1:5000', total_coordinates: 2, connections: [] });
+    }
+    if (endpoint === 'connection' && body.tool === 'get_connection_tree') return secondPage.promise;
+    if (endpoint === 'card') return frontendResponse(integrationCard('B~1', 'B~1', 1, { places: [root] }));
+    throw new Error('Unexpected paged projection request: ' + endpoint);
+  });
+  paged.catalog(integrationOverview(1, book(1), host(1)));
+  const paging = paged.go('#/conn/B~1');
+  await new Promise(setImmediate);
+  const pageReads = paged.requests.filter((req) => req.body?.tool === 'get_connection_tree');
+  checks['a paged station projection requests its cursor before publishing a cache entry'] =
+    paged.requests[0]?.path === '/api/tree?id=B~1&view=stations'
+    && pageReads.length === 1 && pageReads[0].body.args.cursor === '1:5000'
+    && pageReads[0].body.args.include_connections === false && !paged.page.preparedTrees.has('B~1');
+  secondPage.resolve(frontendResponse(asLegacyConnection(integrationTree('B~1', 1, [newRow], { next_cursor: null }))));
+  await paging;
+  const complete = paged.page.preparedTrees.get('B~1');
+  checks['the completed station projection caches both pages under the same revision'] =
+    complete?.archive_revision === 1 && complete.rawTree.next_cursor === null
+    && complete.byCoordId.size === 2 && complete.byCoordId.has('s-root') && complete.byCoordId.has('s-nat')
+    && paged.page.state.conn?.stationId === 's-root' && paged.element('#toasts').children.length === 0;
+  return checks;
+})()"#);
+}
+
+#[test]
+fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
+    check_frontend(r#"await (async () => {
+  const checks = {};
+  const inspector = integrationPage(() => { throw new Error('Inspector should use loaded places'); },
+    { bindings: ', knownPlaces, coordinateInspector' });
+  const { state: reader, knownPlaces, coordinateInspector, placesCache } = inspector.page;
+  const station = connectionStation('s-mount', 'B~1/1', 's-root', 'direct', {
+    home_address: 'B/2', card_id: 'B/2', is_filing: false, places: 3, can_edit_coordinate: true, can_edit_card: false,
+    drift: { status: 'changed' }, portal: { tree: 'B', role: 'literature', cards: 4 },
+  });
+  const filing = mapCoordinate('filing', 'B/2', 'book-root', 'direct', {
+    tree: 'B', tree_id: 'tid-B', tree_role: 'literature', card_id: 'B/2', host_workspace: 'human', can_edit_coordinate: true,
+  });
+  const light = { coord_id: station.coord_id, coord: station.coord, status: 'live',
+    tree: 'B~1', is_filing: false, edge: 'direct', host_workspace: 'human', can_edit_coordinate: true };
+  const another = { ...light, coord_id: 'elsewhere', coord: 'B~2/1', tree: 'B~2' };
+  const allPlaces = [light, filing, another];
+  const tree = integrationTree('B~1', 1, [station]);
+  const card = integrationCard('B/2', 'B', 1, { writable: true });
+  Object.assign(reader, { revision: 1, card, conn: { tree, station }, coordinatesByCard: new Map([['B/2', [station]]]) });
+  const partial = knownPlaces('B/2');
+  checks['one prepared occurrence out of three does not imply complete Places'] =
+    partial.complete === false && partial.rows.length === 1;
+  reader.conn.places = { coordinates: [light, filing], archive_revision: 1 };
+  const connectionPlaces = knownPlaces('B/2');
+  checks['the Connection reader supplies a complete merged list of Places'] =
+    connectionPlaces.complete === true && connectionPlaces.rows.length === 2;
+  reader.conn.places = null;
+  reader.homeExtras = { address: 'B/2', places: { coordinates: allPlaces, archive_revision: 1 } };
+  checks['a matching Home read also makes Places complete'] = knownPlaces('B/2').complete === true;
+  reader.homeExtras = null;
+  placesCache.revision = 1;
+  placesCache.rows.set('B/2', allPlaces);
+  const cachedPlaces = knownPlaces('B/2');
+  const merged = cachedPlaces.rows.find((row) => row.coord_id === 's-mount');
+  checks['cached Places complete the list and preserve the richer prepared station fields'] =
+    cachedPlaces.complete === true && cachedPlaces.rows.length === 3
+    && merged?.can_edit_card === false && merged.drift?.status === 'changed' && merged.portal?.tree === 'B';
+  const actions = () => (coordinateInspector(reader.card)?.querySelectorAll('button') || []).map((button) => button.children[0]);
+  const refileOffered = () => actions().includes('Refile here');
+  checks['an editable coordinate cannot refile a Card its prepared station marks read-only'] =
+    actions().includes('Add coordinate here') && !refileOffered();
+  const { can_edit_card, ...unspecified } = station;
+  reader.conn.station = unspecified;
+  reader.coordinatesByCard.set('B/2', [unspecified]);
+  const fallbackAllows = refileOffered();
+  reader.card = { ...card, writable: false };
+  const fallbackDenies = !refileOffered();
+  reader.card = { ...card, writable: undefined };
+  const unspecifiedDenies = !refileOffered();
+  reader.conn.station = { ...unspecified, can_edit_card: true };
+  reader.card = { ...card, writable: false };
+  checks['refiling uses the station permission before Card writability and defaults to read-only'] =
+    fallbackAllows && fallbackDenies && unspecifiedDenies && refileOffered();
+  placesCache.rows.set('B/2', [light, another]);
+  checks['a synthesized Home stamp without a coordinate ID cannot authorize refiling'] = !refileOffered();
+  placesCache.rows.set('B/2', [light, { ...filing, edge: 'root' }, another]);
+  checks['an explicit root filing cannot authorize refiling'] = !refileOffered();
+
+  let revision = 1;
+  const attachment = { attached_tree_id: 'tid-B', attached_to: 'B' };
+  const subtree = (n, workspace) => integrationTree('B~' + n, revision, [
+    connectionStation('s' + n + '-root', 'B~' + n + '/0', null, 'root', {
+      home_address: 'B~' + n, card_id: 'B~' + n, origin: 'native', tree: 'B~' + n, tree_id: 'tid-B~' + n,
+      host: 'B~' + n, host_workspace: workspace,
+    }),
+  ], { ...attachment, workspace, subtree_num: n, root_coord_id: 's' + n + '-root', mounted: 0, native: 0, connections: [] });
+  const catalog = () => {
+    const name = revision < 3 ? 'B' : 'Renamed';
+    const fields = { tree_id: 'tid-B', crossings: revision === 1 ? { 'tid-B~2': subtree(2, 'agent') } : {} };
+    const book = integrationTree(name, revision, mapBookRows(name), fields);
+    const trees = revision < 3 ? [book] : [book, integrationTree('B', revision, mapBookRows(), { tree_id: 'decoy-book' })];
+    return integrationOverview(revision, ...trees);
+  };
+  const listing = () => {
+    const trees = revision === 1 ? [subtree(1, 'human'), subtree(2, 'agent')] : revision === 2 ? [subtree(1, 'human')] : [];
+    return { archive_revision: revision, trees };
+  };
+  const appearances = [], newBooks = [];
+  const staleListing = deferredResponse(), coherentListing = deferredResponse();
+  const slowSiblingCard = deferredResponse();
+  let holdSiblingCard = false;
+  let deletionListings = 0;
+  const dom = integrationPage(({ endpoint, body, query }) => {
+    const at = query.get('at');
+    switch (endpoint) {
+      case 'overview': return frontendResponse(catalog());
+      case 'tree': {
+        const key = query.get('id');
+        if (key === 'B~1' && revision < 3) return frontendResponse(subtree(1, 'human'));
+        if (key === 'B~2' && revision === 1) return frontendResponse(subtree(2, 'agent'));
+        const book = catalog().trees.find((tree) => tree.tree === key);
+        return book ? frontendResponse(book) : frontendResponse({ error: 'Tree removed' }, 404);
+      }
+      case 'card': {
+        const host = [...catalog().trees, ...listing().trees].find((tree) => tree.coordinates.some((row) => row.home_address === at));
+        if (!host) return frontendResponse({ error: 'Card removed' }, 404);
+        const found = host.coordinates.find((row) => row.home_address === at);
+        if (at === 'B~2' && holdSiblingCard) return slowSiblingCard.promise;
+        return frontendResponse(integrationCard(at, host.tree, revision, {
+          card_id: found.card_id, home_tree_id: host.tree_id, workspace: host.workspace, places: [{
+            ...found, tree: host.tree, tree_id: host.tree_id, tree_role: host.role,
+          }],
+        }));
+      }
+      case 'resolve': {
+        const host = listing().trees.find((tree) => at === 'place:' + tree.root_coord_id);
+        return frontendResponse(host ? { exists: true, coord_id: host.root_coord_id, card_id: host.tree,
+          host_tree: host.tree, host_tree_id: host.tree_id, host_role: 'connection', status: 'live',
+          address: host.tree, archive_revision: revision,
+        } : { exists: false, address: at, archive_revision: revision });
+      }
+      case 'spreads': return frontendResponse(null);
+      case 'connection': {
+        if (body.tool === 'list_connection_trees') {
+          if (revision === 2) return (++deletionListings === 1 ? staleListing : coherentListing).promise;
+          return frontendResponse(listing());
+        }
+        if (body.tool === 'get_connection_tree') {
+          const tree = listing().trees.find((row) => row.tree === body.args.tree);
+          return tree ? frontendResponse(asLegacyConnection(tree)) : frontendResponse({ error: 'Coordinate removed' }, 404);
+        }
+        assert.equal(body.tool, 'list_coordinates');
+        const rows = listing().trees.flatMap((tree) => tree.coordinates).filter((row) =>
+          body.args.card_id === row.card_id || body.args.at === 'place:' + row.coord_id);
+        return frontendResponse({ coordinates: rows, archive_revision: revision });
+      }
+      case 'delete':
+        if (!body.confirm) return frontendResponse({ confirm: 'del', lines: [], plan_hash: 'delete tree' });
+        assert.equal(body.plan_hash, 'delete tree');
+        revision++;
+        return frontendResponse({ deleted: 1 });
+      default: throw new Error('Unexpected request: ' + endpoint);
+    }
+  }, {
+    cabinet: true,
+    bindings: ', setMapTree, deleteTree',
+    globals: {
+      registerAppearance: (tree) => appearances.push(tree.tree),
+      recordNewBook: (book, workspace) => newBooks.push([book.id, book.key, book.revision, workspace]),
+    },
+    setup: `
+      const registerTree = rememberTreeResponse;
+      rememberTreeResponse = (tree) => { registerAppearance(tree); return registerTree(tree); };
+      renderStage = () => { renderSubtreeSwitcher(literatureContext()); renderCrossingSource(); };
+      confirmPlan = async () => true;
+      newConnectionTree = async (book) => recordNewBook(book, state.workspace);
+    `,
+  });
+  const { state, refresh, readTree, setMapTree, deleteTree, renderCrossingSource } = dom.page;
+  dom.catalog(catalog());
+  await refresh(catalog());
+  const cold = await readTree('B', 1);
+  setMapTree(cold);
+  checks['a newly prepared tree registers its appearance once'] = appearances.join() === 'B';
+  appearances.length = 0;
+  const beforeWarm = dom.requests.length;
+  setMapTree(await readTree('B', 1));
+  checks['warm Tree reads and map commits do not fetch or register its appearance again'] =
+    appearances.length === 0 && dom.requests.length === beforeWarm;
+
+  const switcher = dom.element('#subtree-switcher');
+  const drawers = dom.element('#connection-drawers');
+  const tabs = () => switcher.querySelectorAll('button.subtree-tab');
+  const active = () => tabs().find((button) => button.getAttribute('aria-current') === 'location')?.dataset.tree;
+  await dom.go('#/card/B');
+  const tabNodes = tabs(), drawerNodes = [...drawers.children];
+  assert.deepEqual(tabNodes.map((tab) => tab.dataset.tree), ['B', 'B~1', 'B~2']);
+  assert.equal(active(), 'B');
+  const originalStrip = switcher.querySelector('.subtree-tabs');
+  originalStrip.scrollLeft = 40;
+  for (const [index, tab] of tabNodes.entries()) { tab.left = 40 + index * 90; tab.w = 80; }
+  const sameTabs = () => tabs().length === tabNodes.length && tabs().every((tab, i) => tab === tabNodes[i]);
+  const sameDrawers = () => drawers.children.length === drawerNodes.length
+    && drawers.children.every((drawer, i) => drawer === drawerNodes[i]);
+  const humanDrawer = drawers.querySelector('[data-tree="B~1"]');
+  await dom.go('#/conn/B~1');
+  checks['book to same-workspace subtree toggles the active tab in place and keeps the strip scrolled'] =
+    sameTabs() && switcher.querySelector('.subtree-tabs') === originalStrip && originalStrip.scrollLeft === 40
+    && active() === 'B~1' && tabNodes[0].getAttribute('aria-current') == null;
+  const onSubtree = sameDrawers() && humanDrawer?.classList.contains('on');
+  await dom.go('#/card/B');
+  checks['the Cabinet toggles the active drawer in place within the same workspace'] =
+    onSubtree && sameDrawers() && !humanDrawer.classList.contains('on');
+  await dom.go('#/conn/B~1');
+  Object.defineProperty(originalStrip, 'scrollWidth', { value: 360 });
+  originalStrip.w = 220;
+  dom.page.renderStage();
+  const narrowedOverflows = originalStrip.classList.contains('overflow');
+  originalStrip.w = 400;
+  dom.page.renderStage();
+  checks['width-only stage renders toggle the overflow mask without rebuilding the strip'] =
+    narrowedOverflows && !originalStrip.classList.contains('overflow') && sameTabs() && active() === 'B~1'
+    && switcher.querySelector('.subtree-tabs') === originalStrip && originalStrip.scrollLeft === 40;
+
+  const siblingHost = await readTree('B~2', 1);
+  assert.ok(dom.page.preparedTrees.get('B~2')?.byCoordId.has('s2-root'));
+  holdSiblingCard = true;
+  const beforeStation = dom.requests.length;
+  const openingSibling = dom.go('#/place/s2-root');
+  dom.advance(301);
+  const siblingTab = switcher.querySelector('.subtree-tab[data-tree="B~2"]');
+  checks['a slow place in another prepared host marks that tab while the surviving tab stays current'] =
+    siblingTab?.classList.contains('pending-target') && siblingTab.getAttribute('aria-current') == null
+    && active() === 'B~1' && state.conn?.tree.tree === 'B~1' && state.navigation.pendingTarget === 'place:s2-root'
+    && dom.requests.slice(beforeStation).map((req) => req.path).join() === '/api/card?at=B~2&places=1';
+  holdSiblingCard = false;
+  slowSiblingCard.resolve(frontendResponse(integrationCard('B~2', 'B~2', 1, {
+    workspace: 'agent', places: [siblingHost.byCoordId.get('s2-root')],
+  })));
+  await openingSibling;
+  const agentDrawer = drawers.querySelector('[data-tree="B~2"]');
+  checks['the agent subtree stays in the book switcher and selects the agent Cabinet'] =
+    sameTabs() && active() === 'B~2' && state.workspace === 'agent'
+    && state.conn?.stationId === 's2-root' && !siblingTab.classList.contains('pending-target')
+    && dom.element('#workspace-switch').querySelector('button.agent[aria-selected="true"]') != null
+    && agentDrawer?.classList.contains('on') && !drawers.querySelector('[data-tree="B~1"]');
+  const add = switcher.querySelector('button.add');
+  const currentHost = state.conn?.tree;
+  if (currentHost && add) {
+    // The click observes a newer attachment context before a render can replace the button.
+    state.conn.tree = { ...currentHost, attached_to: 'Renamed', archive_revision: 2 };
+    add.emit('click');
+    state.conn.tree = currentHost;
+  }
+  checks['New subtree reads the latest book identity, name, revision, and workspace on click'] =
+    JSON.stringify(newBooks) === JSON.stringify([['tid-B', 'Renamed', 2, 'agent']]);
+
+  await dom.go('#/conn/B~1');
+  assert.equal(state.conn?.tree.tree, 'B~1');
+  const sibling = { ...subtree(2, 'agent'), root: 'B~2' };
+  state.crossSourceTreeId = sibling.tree_id;
+  const beforeDeletion = state.connTrees;
+  const deletingSibling = deleteTree(sibling);
+  await new Promise(setImmediate);
+  renderCrossingSource();
+  checks['a sibling delete acknowledgment retains the crossing source until listing confirmation'] =
+    revision === 2 && deletionListings === 1 && state.connTrees === beforeDeletion && state.crossSourceTreeId === sibling.tree_id;
+  // This listing omits the sibling, but it belongs to the revision before the delete.
+  staleListing.resolve(frontendResponse({ ...listing(), archive_revision: 1 }));
+  await new Promise(setImmediate);
+  renderCrossingSource();
+  checks['a mismatched listing cannot clear the selected crossing source'] =
+    deletionListings === 2 && state.connTreesRevision === 1 && state.connTrees === beforeDeletion
+    && state.crossSourceTreeId === sibling.tree_id;
+  coherentListing.resolve(frontendResponse(listing()));
+  await deletingSibling;
+  checks['the coherent listing clears the deleted crossing source and keeps the surviving subtree selected'] =
+    state.connTreesRevision === 2 && state.connTrees.every((tree) => tree.tree_id !== sibling.tree_id)
+    && state.crossSourceTreeId === null && state.conn?.tree.tree === 'B~1' && state.conn.tree.archive_revision === 2
+    && state.card?.address === 'B~1' && active() === 'B~1';
+
+  const deletingActive = state.conn?.tree.tree_id === 'tid-B~1';
+  await deleteTree({ ...subtree(1, 'human'), root: 'B~1' });
+  const parentHash = dom.location.hash;
+  if (parentHash === '#/card/Renamed') await dom.page.route();
+  checks['deleting the active subtree returns to its renamed parent by immutable tree ID'] =
+    deletingActive && parentHash === '#/card/Renamed' && state.card?.address === 'Renamed' && state.tree?.tree_id === 'tid-B';
+  return checks;
+})()"#);
 }
 
 /// This module's parent source, so a test can pin how a request is handled.

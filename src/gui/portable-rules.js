@@ -464,6 +464,11 @@
     };
   }
 
+  function addToBucket(map, key, value) {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(value);
+  }
+
   /** Everything the routes read, made once when an export opens. */
   function open(data) {
     const warnings = [];
@@ -480,19 +485,15 @@
     const sides = new Map();
     const refers = new Map();
     const uses = new Map();
-    const add = (map, key, value) => {
-      if (!map.has(key)) map.set(key, []);
-      map.get(key).push(value);
-    };
     for (const card of data.cards) {
-      if (card.edge === 'side') add(sides, card.parent, card.address);
+      if (card.edge === 'side') addToBucket(sides, card.parent, card.address);
       else if (card.edge === 'direct') direct.set(card.parent, card.address);
       const terms = new Set(card.term_use_targets || []);
       const mixed = new Set(card.ordinary_and_term || []);
       for (const target of new Set(card.links || [])) {
         if (target === card.address || !byAddress.has(target)) continue;
-        if (terms.has(target)) add(uses, target, card.address);
-        if (isOrdinary(card, target, terms, mixed)) add(refers, target, card.address);
+        if (terms.has(target)) addToBucket(uses, target, card.address);
+        if (isOrdinary(card, target, terms, mixed)) addToBucket(refers, target, card.address);
       }
     }
     const inboundCount = (address) => new Set([...(refers.get(address) || []), ...(uses.get(address) || [])]).size;
@@ -509,7 +510,9 @@
       const text = visibleText(card.text);
       return { card, text, foldedTitle: (card.title || '').toLowerCase(), foldedText: text.toLowerCase() };
     });
-    return { data, appearance, warnings, byAddress, homeStations, outside, direct, sides, refers, uses, summaries, summaryByAddress, search, spreads: { current: null, spreads: [] } };
+    const ix = { data, appearance, warnings, byAddress, homeStations, outside, direct, sides, refers, uses, summaries, summaryByAddress, search, spreads: { current: null, spreads: [] } };
+    connectionTree(ix);
+    return ix;
   }
 
   function reference(ix, address) {
@@ -620,10 +623,8 @@
 
   /** Every coordinate of one packaged Card, as `/api/card?places=1` and `/api/places` answer it. */
   function placesOf(ix, card, address) {
-    const coordTree = connectionTree(ix);
-    return coordTree
-      ? coordTree.coordinates.filter((place) => place.status === 'live'
-        && (place.home_address === address || (card.card_id != null && place.card_id === card.card_id)))
+    return ix.occurrencesByCardId
+      ? coordinateOccurrences(ix, card.card_id, address).filter((place) => place.status === 'live')
       : [{ coord_id: address, coord: address, tree: ix.data.tree.id, tree_role: ix.data.tree.kind,
           ...(ix.data.version >= 4 || ix.data.appearance != null ? cardAppearance(ix.appearance, ix.data.tree, card) : {}),
           is_filing: true, can_edit_coordinate: false, status: 'live' }];
@@ -889,14 +890,24 @@
         bookmark: `place:${id}`, offline_state: missing ? (s.detail || 'Missing mount (deleted in archive)') : 'in-package',
       };
     });
-    const byId = new Map(coordinates.map((p) => [p.coord_id, p]));
+    const byId = new Map();
     ix.byCoordId = byId;
-    ix.byCoordPath = new Map(coordinates.map((p) => [p.coord, p]));
-    const occurrences = new Map();
-    for (const p of coordinates) occurrences.set(p.card_id, (occurrences.get(p.card_id) || 0) + 1);
-    for (const p of coordinates) {
-      p.places = occurrences.get(p.card_id);
-      p.repeat_count = p.places;
+    ix.byCoordPath = new Map();
+    ix.occurrencesByCardId = new Map();
+    ix.liveOccurrencesByAddress = new Map();
+    ix.coordinateOrder = new WeakMap();
+    for (const [order, place] of coordinates.entries()) {
+      byId.set(place.coord_id, place);
+      ix.byCoordPath.set(place.coord, place);
+      addToBucket(ix.occurrencesByCardId, place.card_id, place);
+      if (place.status === 'live') addToBucket(ix.liveOccurrencesByAddress, place.home_address, place);
+      ix.coordinateOrder.set(place, order);
+    }
+    for (const occurrences of ix.occurrencesByCardId.values()) {
+      for (const place of occurrences) {
+        place.places = occurrences.length;
+        place.repeat_count = place.places;
+      }
     }
     const end = (id) => {
       const p = byId.get(id) || {};
@@ -929,6 +940,16 @@
     return tree;
   }
 
+  /** Older exports can identify a live occurrence by its home address instead of its Card ID. */
+  function coordinateOccurrences(ix, cardId, homeAddress) {
+    const byCard = ix.occurrencesByCardId?.get(cardId) || [];
+    const byAddress = homeAddress == null ? [] : ix.liveOccurrencesByAddress?.get(homeAddress) || [];
+    if (!byCard.length) return byAddress;
+    const additional = byAddress.filter((place) => place.card_id !== cardId);
+    if (!additional.length) return byCard;
+    return [...byCard, ...additional].sort((a, b) => ix.coordinateOrder.get(a) - ix.coordinateOrder.get(b));
+  }
+
   /** The read tools of the station view, answered from the package; writes are not offline. */
   function connectionAnswer(ix, request) {
     const tool = request && request.tool;
@@ -956,9 +977,8 @@
       const bookmark = at.startsWith('place:');
       const resolvedCardId = bookmark
         ? ix.byCoordId?.get(at.slice(6))?.card_id
-        : ix.byCoordPath?.get(at)?.card_id ?? at;
-      const coordinates = (tree?.coordinates || []).filter((p) =>
-        p.card_id === resolvedCardId || (!bookmark && p.status === 'live' && p.home_address === at));
+        : ix.byCoordPath?.get(at)?.card_id ?? ix.byAddress.get(at)?.card_id ?? at;
+      const coordinates = coordinateOccurrences(ix, resolvedCardId, bookmark ? null : at).slice();
       const [first] = coordinates;
       const home = first ? (first.status === 'live' ? first.home_address : null) : (ix.byAddress.has(at) ? at : null);
       const styles = Object.fromEntries(ix.appearance.styles);
@@ -1102,7 +1122,10 @@
           };
           if (ix.data.version === 4) {
             const view = connectionTree(ix);
-            if (view) Object.assign(answer, { coordinates: view.coordinates, connections: view.connections, archive_revision: view.archive_revision });
+            if (view) Object.assign(answer, {
+              tree_id: view.tree_id, root_coord_id: view.root_coord_id, role: view.tree_role,
+              coordinates: view.coordinates, connections: view.connections, archive_revision: view.archive_revision,
+            });
           }
           return ok(answer);
         }

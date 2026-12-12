@@ -127,8 +127,7 @@ impl TestHome {
 
 impl Drop for TestHome {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.archive_root.join("zt.pid"));
-        thread::sleep(Duration::from_millis(80));
+        support::daemon_cleanup::stop_and_wait(&self.archive_root);
     }
 }
 

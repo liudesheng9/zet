@@ -2,6 +2,8 @@
 //! Covers all 8 mandatory acceptance cases, including live-scale migration of a temporary copy
 //! of `D:\zt\zt.sqlite3` (never touching the live archive).
 
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
 #[path = "support/gui_client.rs"]
 mod gui_client;
 #[path = "support/mcp_client.rs"]
@@ -568,9 +570,41 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
         return;
     }
 
-    let tmp = tempdir().expect("tempdir for D:\\zt copy");
-    let config_dir = tmp.path().join("config");
-    let archive_root = tmp.path().join("archive");
+    // Keep the 1.67 GiB live-scale copy + migration backup off C: when D:\zt-target is available,
+    // and ensure the daemon exits and releases file locks even if an assertion panics.
+    let tmp = {
+        let d_scratch = Path::new(r"D:\zt-target\tmp");
+        if Path::new(r"D:\zt-target").is_dir() && fs::create_dir_all(d_scratch).is_ok() {
+            tempfile::Builder::new()
+                .prefix("zt-acc8-")
+                .tempdir_in(d_scratch)
+                .expect("tempdir in D:\\zt-target\\tmp")
+        } else {
+            tempdir().expect("tempdir for D:\\zt copy")
+        }
+    };
+    struct Acc8Guard {
+        _tmp: tempfile::TempDir,
+        config_dir: std::path::PathBuf,
+        archive_root: std::path::PathBuf,
+    }
+    impl Drop for Acc8Guard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(assert_cmd::cargo::cargo_bin!("zt"))
+                .arg("down")
+                .env("ZT_CONFIG_DIR", &self.config_dir)
+                .env("ZT_GUI_PORT", "0")
+                .output();
+            daemon_cleanup::stop_and_wait(&self.archive_root);
+        }
+    }
+    let guard = Acc8Guard {
+        config_dir: tmp.path().join("config"),
+        archive_root: tmp.path().join("archive"),
+        _tmp: tmp,
+    };
+    let config_dir = guard.config_dir.clone();
+    let archive_root = guard.archive_root.clone();
     fs::create_dir_all(&config_dir).unwrap();
     fs::create_dir_all(&archive_root).unwrap();
     let copy_db = archive_root.join("zt.sqlite3");
@@ -834,11 +868,11 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
         );
         assert_eq!(gui_tree["coordinates"].as_array().unwrap().len(), 3);
 
-        let exp_dir = tmp.path().join("export-v4");
+        let exp_dir = guard._tmp.path().join("export-v4");
         eprintln!("[acceptance_8] Running zt export for {top_addr} on the 62k copy");
         let t_exp = Instant::now();
         // Capture stderr in a file so export can write while the test polls for exit.
-        let stderr_path = tmp.path().join("export-stderr.log");
+        let stderr_path = guard._tmp.path().join("export-stderr.log");
         let stderr = fs::File::create(&stderr_path).expect("create zt export stderr log");
         let mut export_child = ChildGuard(
             zt_command()
@@ -873,5 +907,5 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
     }
     drop(mcp_child);
     drop(gui);
-    let _ = zt().arg("down").output();
+    drop(guard);
 }

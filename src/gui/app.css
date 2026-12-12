@@ -3184,6 +3184,7 @@ button.mb-head:hover, button.mb-slip:hover { opacity: 1; transform: translateY(-
 @keyframes reader-pending { from { background-position: -40% 0; } to { background-position: 140% 0; } }
 .reader-wait { margin: 0 0 12px; color: var(--ink-soft); font-size: 12px; }
 .node.pending-target { box-shadow: var(--card-shadow-lift); transform-origin: center; }
+.subtree-tab.pending-target { box-shadow: var(--card-shadow-lift); }
 @media (prefers-reduced-motion: reduce) {
   .reader.pending::before { animation: none; background-size: 100% 100%; }
   .reader.pending > .card { transition: none; }

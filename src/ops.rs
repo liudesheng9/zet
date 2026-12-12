@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 #[cfg(test)]
@@ -2001,6 +2001,9 @@ pub(crate) struct Snapshot {
     pub(crate) by_address: BTreeMap<String, Card>,
     /// Stable Card and Home tree identities, by the Card row of this read.
     filings: BTreeMap<i64, CardFiling>,
+    /// Positions in `cards`, indexed on first use by filing tree or live Card UUID.
+    cards_by_tree: OnceLock<BTreeMap<String, Vec<usize>>>,
+    card_by_id: OnceLock<HashMap<String, usize>>,
     pub(crate) parsed: BTreeMap<String, crate::ParsedCard>,
     pub(crate) lifecycle: LinkLifecycle,
     pub(crate) inbound: BTreeMap<String, BTreeSet<String>>,
@@ -2114,8 +2117,15 @@ impl Snapshot {
     }
 
     pub(crate) fn with_filings(mut self, conn: &Connection, rows: Option<&[i64]>) -> Result<Self> {
-        self.filings = card_style::read_filings(conn, rows)?;
+        self.set_filings(card_style::read_filings(conn, rows)?);
         Ok(self)
+    }
+
+    fn set_filings(&mut self, filings: BTreeMap<i64, CardFiling>) {
+        self.filings = filings;
+        self.cards_by_tree = OnceLock::new();
+        self.card_by_id = OnceLock::new();
+        self.summaries = OnceLock::new();
     }
 
     pub(crate) fn with_card_styles(mut self, conn: &Connection) -> Result<Self> {
@@ -2125,22 +2135,23 @@ impl Snapshot {
 
     #[cfg(test)]
     pub(crate) fn with_filing_trees(mut self, trees: BTreeMap<i64, String>) -> Self {
-        self.filings = trees
-            .into_iter()
-            .map(|(row_id, tree_key)| {
-                let role = crate::coord::TreeRole::of_address(&tree_key);
-                (
-                    row_id,
-                    CardFiling {
-                        card_id: String::new(),
-                        tree_id: tree_key.clone(),
-                        tree_key,
-                        role,
-                        workspace: Workspace::Human,
-                    },
-                )
-            })
-            .collect();
+        self.set_filings(
+            trees.into_iter()
+                .map(|(row_id, tree_key)| {
+                    let role = crate::coord::TreeRole::of_address(&tree_key);
+                    (
+                        row_id,
+                        CardFiling {
+                            card_id: String::new(),
+                            tree_id: tree_key.clone(),
+                            tree_key,
+                            role,
+                            workspace: Workspace::Human,
+                        },
+                    )
+                })
+                .collect(),
+        );
         self
     }
 
@@ -2156,6 +2167,41 @@ impl Snapshot {
         self.filing(card.row_id)
             .map(|home| home.tree_key.as_str())
             .unwrap_or_else(|| crate::tree_id(&card.address))
+    }
+
+    fn index_cards_by_tree(&self) -> BTreeMap<String, Vec<usize>> {
+        let mut trees = BTreeMap::<String, Vec<usize>>::new();
+        for (index, card) in self.cards.iter().enumerate() {
+            trees
+                .entry(self.filing_tree(card).to_string())
+                .or_default()
+                .push(index);
+        }
+        trees
+    }
+
+    pub(crate) fn cards_by_tree(&self, tree: &str) -> &[usize] {
+        self.cards_by_tree
+            .get_or_init(|| self.index_cards_by_tree())
+            .get(tree)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn card_by_id(&self, id: &str) -> Option<&Card> {
+        self.card_by_id
+            .get_or_init(|| {
+                self.cards
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, card)| {
+                        self.card_id(card.row_id)
+                            .filter(|id| !id.is_empty())
+                            .map(|id| (id.to_string(), index))
+                    })
+                    .collect()
+            })
+            .get(id)
+            .map(|&index| &self.cards[index])
     }
 
     pub(crate) fn with_literature_types(mut self, types: BTreeMap<i64, LiteratureType>) -> Self {
@@ -2231,6 +2277,8 @@ impl Snapshot {
             cards,
             by_address,
             filings: BTreeMap::new(),
+            cards_by_tree: OnceLock::new(),
+            card_by_id: OnceLock::new(),
             parsed,
             lifecycle,
             inbound,
@@ -2506,16 +2554,10 @@ impl Snapshot {
                 .iter()
                 .map(|card| self.summary(card).to_string())
                 .collect();
-            let mut members: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            for (at, card) in self.cards.iter().enumerate() {
-                members
-                    .entry(self.filing_tree(card).to_string())
-                    .or_default()
-                    .push(at);
-            }
             Summaries {
                 json,
-                trees: members,
+                trees: self.cards_by_tree.get().cloned()
+                    .unwrap_or_else(|| self.index_cards_by_tree()),
                 graph: OnceLock::new(),
             }
         })
@@ -2527,10 +2569,9 @@ impl Snapshot {
             return summaries.tree_cards(tree);
         }
         let parts: Vec<String> = self
-            .cards
+            .cards_by_tree(tree)
             .iter()
-            .filter(|card| self.filing_tree(card) == tree)
-            .map(|card| self.summary(card).to_string())
+            .map(|&index| self.summary(&self.cards[index]).to_string())
             .collect();
         (!parts.is_empty()).then(|| format!("[{}]", parts.join(",")))
     }

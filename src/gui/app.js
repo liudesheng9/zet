@@ -280,7 +280,7 @@
       if (data.check) error.check = data.check;
       throw error;
     }
-    if (writing && data && data.applied !== false && data.saved !== false && !data.confirm) clearCardCache();
+    if (writing && path !== 'spreads' && data && data.applied !== false && data.saved !== false && !data.confirm) invalidateArchiveReads();
     return data;
   }
 
@@ -535,7 +535,11 @@
     termEdges: store.get('zt-term-edges') === '1',
     crossEdges: store.get('zt-cross-edges') === '1',
     crossSourceTreeId: null,
+    connTrees: [],
     connTreesRevision: null,
+    connectionTreesById: new Map(),
+    subtreesByBookId: new Map(),
+    subtreeCountsByBookId: new Map(),
     mode: ['constellation', 'table'].includes(store.get('zt-mode')) ? store.get('zt-mode') : 'map',
     // The Workspace shown at ROOT and given new trees; it follows the Pointer.
     workspace: store.get('zt-workspace') === 'agent' ? 'agent' : 'human',
@@ -550,6 +554,21 @@
 
   const MAX_PREPARED_TREES = 6;
   const preparedTrees = new Map();
+  let archiveReadGeneration = 0;
+
+  function invalidateArchiveReads() {
+    archiveReadGeneration++;
+    preparedTrees.clear();
+    clearCardCache();
+    clearTimeout(placesCache.timer);
+    Object.assign(placesCache, { revision: null, rows: new Map(), asked: new Set(), queue: new Set(),
+      timer: null, waiting: new Set() });
+    resolveGeneration++;
+    state.resolvedCache.clear();
+    missingNodes.clear();
+    resolvingNodes.clear();
+    clearSpan();
+  }
 
   const WORKSPACES = {
     human: { label: 'Human', short: 'human', mcp: 'read-only for AI agents' },
@@ -911,17 +930,21 @@
 
   function lookupNode(address) {
     if (!address) return undefined;
-    const active = state.prepared && !(state.prepared.archive_revision < state.revision)
+    const active = state.prepared?.generation === archiveReadGeneration && !(state.prepared.archive_revision < state.revision)
       ? state.prepared.byAddress.get(address) : undefined;
-    const cached = preparedTrees.get(addressTree(address))?.byAddress.get(address);
+    const cached = cachedTree(addressTree(address), state.revision)?.byAddress.get(address);
     return active || cached || state.resolvedCache.get(address) || state.overviewRoots.get(address);
   }
 
   function* localNodes() {
     yield* state.overviewRoots.values();
     yield* state.resolvedCache.values();
-    for (const entry of preparedTrees.values()) yield* entry.byAddress.values();
-    if (state.prepared) yield* state.prepared.byAddress.values();
+    for (const entry of preparedTrees.values()) {
+      if (entry.generation === archiveReadGeneration && sameRevision(entry, state.revision)) yield* entry.byAddress.values();
+    }
+    if (state.prepared?.generation === archiveReadGeneration && !(state.prepared.archive_revision < state.revision)) {
+      yield* state.prepared.byAddress.values();
+    }
   }
 
   const plainSearch = (query) => api('search?q=' + enc(query) + '&mode=plain');
@@ -1704,31 +1727,13 @@
     return row?.status === 'missing' ? row : null;
   };
 
-  // The layout helper orders Side paths by their letter slots. Once ordered, the lens uses IDs.
   function coordinateOutline(tree) {
-    const cards = tree.mapCards || tree.cards;
-    const outline = ZtLayout.outline(cards.map((card) => card.ordinary_and_term?.length ? { ...card, kinds: ordinaryKinds(card) } : card), tree.root);
-    if (!tree.byCoord) return outline;
-    const key = (path) => tree.byCoord.get(path) || path;
-    const rekey = (map, value) => new Map(Array.from(map, ([at, item]) => [key(at), value(item)]));
-    return {
-      root: key(outline.root), order: outline.order.map(key),
-      kids: rekey(outline.kids, (kids) => kids.map(key)), up: rekey(outline.up, key),
-      depth: rekey(outline.depth, (n) => n), size: rekey(outline.size, (n) => n),
-      ...(outline.prefixSize && { prefixSize: rekey(outline.prefixSize, (arr) => arr) }),
-      ...(outline.kidIndex && { kidIndex: rekey(outline.kidIndex, (n) => n) }),
-      ...(outline.structureRanges && { structureRanges: rekey(outline.structureRanges, (ranges) => ranges) }),
-      card: rekey(outline.card, (c) => ({
-        ...c, parent: key(c.parent), links: c.links.map(key),
-        kinds: Object.fromEntries(Object.entries(c.kinds || {}).map(([at, kind]) => [key(at), kind])),
-        term_use_targets: (c.term_use_targets || []).map(key),
-        ordinary_and_term: (c.ordinary_and_term || []).map(key),
-      })),
-    };
+    return tree.outline ?? ZtLayout.outline((tree.cards || []).map((card) =>
+      card.ordinary_and_term?.length ? { ...card, kinds: ordinaryKinds(card) } : card), tree.root);
   }
 
   function setMapTree(entry) {
-    if (entry) rememberTreeResponse(entry.rawTree);
+    if (!entry) map.reset();
     state.prepared = entry;
     state.tree = entry?.preparedTree ?? null;
     state.byCoordId = entry?.byCoordId || new Map();
@@ -1736,9 +1741,12 @@
     state.outline = entry?.outline ?? null;
   }
 
-  function prepareTree(rawTree, preparedTree = cardMap(rawTree), fingerprint = rawTree.fingerprint) {
-    const byCoordId = preparedTree.byId || new Map();
-    const coordinatesByCard = new Map();
+  function prepareTree(rawTree, preparedTree = cardMap(rawTree), fingerprint = rawTree.fingerprint, generation = archiveReadGeneration) {
+    const outline = coordinateOutline(preparedTree);
+    const { byCoordId = new Map(), byCoord = new Map(), byHome = new Map(), coordinatesByCard = new Map(),
+      filingByCardId, directOf, sidesOf, incidentEdges } = outline;
+    const role = rawTree.role ?? rawTree.kind ?? rawTree.tree_role ?? preparedTree.kind;
+    const crossIndex = rawTree.crossings ? CONN.crossingIndex(rawTree.crossings) : null;
     const byAddress = new Map();
     const inboundOf = new Map();
     const termInboundOf = new Map();
@@ -1747,85 +1755,154 @@
       if (!index.has(key)) index.set(key, []);
       index.get(key).push(item);
     };
-    for (const row of byCoordId.values()) append(coordinatesByCard, row.home_address, row);
-    // Connection maps contain coordinate paths. Only filing summaries are indexed by address.
-    if (rawTree === preparedTree || preparedTree.kind !== 'connection') {
-      for (const card of rawTree.cards || []) {
-        const node = card.ordinary_and_term?.length ? { ...card, kinds: ordinaryKinds(card) } : card;
-        byAddress.set(node.address, node);
-        const split = ZtLayout.edgeSplit(node, true);
-        for (const target of split.links) append(inboundOf, target, node.address);
-        for (const target of split.terms) append(termInboundOf, target, node.address);
-        if (node.parent && node.edge !== 'root') append(childrenOf, node.parent, node);
-      }
+    for (const card of rawTree.cards || []) {
+      if (role === 'connection' && byCoordId.size && !byCoordId.get(byHome.get(card.address))?.is_filing) continue;
+      const node = card.ordinary_and_term?.length ? { ...card, kinds: ordinaryKinds(card) } : card;
+      byAddress.set(node.address, node);
+      const split = ZtLayout.edgeSplit(node, true);
+      for (const target of split.links) append(inboundOf, target, node.address);
+      for (const target of split.terms) append(termInboundOf, target, node.address);
+      if (node.parent && node.edge !== 'root') append(childrenOf, node.parent, node);
     }
     return {
-      treeId: rawTree.tree, archive_revision: rawTree.archive_revision, fingerprint,
-      rawTree, preparedTree, outline: coordinateOutline(preparedTree),
-      byCoordId, byHome: preparedTree.byHome || new Map(), coordinatesByCard,
-      byAddress, inboundOf, termInboundOf, childrenOf,
+      treeId: rawTree.tree, treeUuid: rawTree.tree_id, role, archive_revision: rawTree.archive_revision,
+      fingerprint, generation, rootCoordId: rawTree.root_coord_id ?? outline.root,
+      rawTree, preparedTree: { ...preparedTree, crossIndex, crossIndexOf: rawTree.crossings },
+      outline, byCoordId, byCoord, byHome, coordinatesByCard, filingByCardId,
+      byAddress, directOf, sidesOf, incidentEdges, crossIndex, inboundOf, termInboundOf, childrenOf,
     };
   }
 
   function cachedTree(id, revision) {
     const entry = preparedTrees.get(id);
-    if (!entry || revision == null || sameRevision(entry, revision)) return entry;
+    if (!entry) return null;
+    if (entry.generation === archiveReadGeneration && (revision == null || sameRevision(entry, revision))) return entry;
     // A slow selection must not evict a newer tree already in use.
-    if (entry.archive_revision < revision) preparedTrees.delete(id);
+    if (entry.generation !== archiveReadGeneration || entry.archive_revision < revision) preparedTrees.delete(id);
     return null;
   }
 
-  async function readTree(id, revision, signal, overview = state.overview) {
+  async function readTree(id, revision, signal, overview = state.overview, options = {}) {
+    const generation = archiveReadGeneration;
+    requireCoherent(!signal?.aborted);
+    if (options.fresh) preparedTrees.delete(id);
     const cached = cachedTree(id, revision);
-    if (cached) {
-      if (!signal?.aborted) rememberTreeResponse(cached.rawTree);
-      return { ...lruGet(preparedTrees, id), fromCache: true };
+    if (cached) return { ...lruGet(preparedTrees, id), fromCache: true };
+    const path = 'tree?id=' + enc(id);
+    const connection = CONN.roleOf(id) === 'connection';
+    let rawTree = connection
+      ? await api(path + '&view=stations', undefined, signal).catch((error) => {
+        const legacy = error.status === 400 && /unknown tree view/i.test(error.message);
+        if (!legacy && !(PORTABLE && [404, 409].includes(error.status))) throw error;
+        requireCoherent(generation === archiveReadGeneration && !signal?.aborted);
+        return readLegacyConnectionTree(id, signal, generation);
+      })
+      : await api(path, undefined, signal);
+    // Older responders can ignore the view parameter and return an address-only tree.
+    if (connection && !Array.isArray(rawTree.coordinates)) {
+      requireCoherent(generation === archiveReadGeneration && !signal?.aborted);
+      rawTree = await readLegacyConnectionTree(id, signal, generation);
+    } else if (!PORTABLE && connection && rawTree.next_cursor) {
+      rawTree = await completeConnectionTree(id, rawTree, signal, generation);
     }
-    const rawTree = await api('tree?id=' + enc(id), undefined, signal);
+    requireCoherent(generation === archiveReadGeneration && !signal?.aborted);
     const catalog = state.overview?.revision === rawTree.archive_revision ? state.overview : overview;
-    const fingerprint = rawTree.fingerprint ?? (catalog && catalog.revision === rawTree.archive_revision
-      ? catalog.trees.find((tree) => tree.tree === id)?.fingerprint : null) ?? null;
-    const entry = prepareTree(rawTree, cardMap(rawTree), fingerprint);
-    if (!signal?.aborted && !(rawTree.archive_revision < state.revision)
-      && !(rawTree.archive_revision < preparedTrees.get(id)?.archive_revision)) {
-      lruSet(preparedTrees, id, entry, MAX_PREPARED_TREES);
-      if (sameRevision(rawTree, state.revision)) rememberTreeResponse(rawTree);
+    const fingerprint = rawTree.fingerprint ?? (catalog?.revision === rawTree.archive_revision
+      ? catalog?.trees?.find((tree) => tree.tree === rawTree.tree)?.fingerprint : null) ?? null;
+    const key = rawTree.tree;
+    const current = preparedTrees.get(key);
+    if (current?.generation === generation && sameRevision(current, rawTree.archive_revision)) {
+      return { ...current, fromCache: true };
+    }
+    const entry = prepareTree(rawTree, cardMap(rawTree), fingerprint, generation);
+    if (!signal?.aborted && generation === archiveReadGeneration && !(rawTree.archive_revision < state.revision)
+      && !(rawTree.archive_revision < current?.archive_revision)) {
+      lruSet(preparedTrees, key, entry, MAX_PREPARED_TREES);
+      rememberTreeResponse(rawTree);
     }
     return { ...entry, fromCache: false };
   }
 
+  function normalizeCoordinateTree(tree, summaries) {
+    const byCoordId = new Map();
+    const role = tree.role ?? tree.kind ?? tree.tree_role;
+    let mounted = 0, native = 0;
+    for (const row of tree.coordinates) {
+      const id = coordId(row);
+      row.coord_id = row.placement_id = id;
+      row.parent_coord_id = row.parent_id = coordParent(row) ?? null;
+      row.slot = row.ordinal = row.slot ?? row.ordinal ?? null;
+      row.can_edit_coordinate = row.can_edit_placement = canEditCoordinate(row) ?? tree.can_edit_coordinate;
+      row.host = row.tree = tree.tree;
+      row.tree_id = tree.tree_id;
+      row.tree_role = role;
+      row.host_workspace = tree.workspace;
+      row.home_address ??= row.address;
+      row.title ??= summaries?.get(row.home_address)?.title ?? row.home_address;
+      row.status ??= 'live';
+      row.is_filing ??= row.edge === 'root' || row.origin === 'native';
+      row.isFiling = row.is_filing;
+      row.bookmark = 'place:' + id;
+      row.citation = row.status !== 'live' ? null
+        : row.handle ? `[[${row.handle}]]` : row.citation ?? `[[${row.home_address}]]`;
+      if (row.edge === 'root') tree.root_coord_id ??= id;
+      else if (row.is_filing) native++;
+      else mounted++;
+      byCoordId.set(id, row);
+    }
+    tree.placements = tree.coordinates;
+    tree.root_placement_id = tree.root_coord_id ?? tree.root_placement_id;
+    tree.connections ??= [];
+    if (role === 'connection') {
+      tree.mounted ??= mounted;
+      tree.native ??= native;
+      tree.counts = `${tree.mounted} mounted · ${tree.native} native · ${tree.connections.length} connections`;
+    }
+    const endpoint = (id) => {
+      const row = byCoordId.get(id);
+      return row && { coord_id: id, placement_id: id, coord: row.coord, card_id: row.card_id, title: row.title, status: row.status };
+    };
+    for (const edge of tree.connections) {
+      edge.from = typeof edge.from === 'object' && edge.from ? edge.from : endpoint(edge.from_coord_id ?? edge.from_placement_id ?? edge.from);
+      edge.to = typeof edge.to === 'object' && edge.to ? edge.to : endpoint(edge.to_coord_id ?? edge.to_placement_id ?? edge.to);
+      edge.sentence ??= CONN.sentence(edge);
+      edge.provenance ??= `In this tree · ${tree.tree}`;
+    }
+  }
+
   function cardMap(tree) {
     if (!tree.coordinates?.length) return tree;
-    const summaries = new Map(tree.cards.map((card) => [card.address, card]));
-    const rows = CONN.outline(tree.coordinates);
-    for (const s of rows) {
-      const card = summaries.get(s.home_address) || tree.coordinate_cards?.[s.home_address];
-      s.title ??= card?.title ?? s.home_address;
-      s.can_edit_coordinate ??= tree.can_edit_coordinate;
+    const role = tree.role ?? tree.kind ?? tree.tree_role;
+    const connection = role === 'connection';
+    const summaries = connection ? null : new Map([...Object.values(tree.coordinate_cards || {}), ...(tree.cards || [])]
+      .map((card) => [card.address, card.ordinary_and_term?.length ? { ...card, kinds: ordinaryKinds(card) } : card]));
+    normalizeCoordinateTree(tree, summaries);
+    const outline = ZtLayout.coordinateOutline(tree.coordinates, summaries, tree.connections);
+    for (const node of outline.card.values()) {
+      if (!node.station) continue;
+      const row = node.coordinate;
+      const live = row.status === 'live';
+      const homeTreeKey = row.edge === 'root' ? tree.tree : (live && row.home_tree_key) || CONN.treeOf(row.home_address);
+      const homeTreeId = live ? row.home_tree_id ?? null : null;
+      const role = row.home_role ?? CONN.roleOf(homeTreeKey);
+      const styleIds = (cardStyleIds(row) || []).filter((id) => typeof id === 'string');
+      const treeStyleId = row.tree_style_id ?? null;
+      Object.assign(node.station, {
+        tree: homeTreeKey, role, hue: (live ? row.home_hue : null) ?? CONN.treeHue(homeTreeId || homeTreeKey, role),
+        foreign: live && (homeTreeId && tree.tree_id ? homeTreeId !== tree.tree_id : Boolean(homeTreeKey && homeTreeKey !== tree.tree)),
+        styleIds, styles: styleIds.map((id) => tree.styles?.[id]).filter(Boolean),
+        treeStyle: tree.styles?.[treeStyleId] ?? null, treeStyleId, homeTreeId, homeTreeKey,
+        canStyleCard: row.can_style_card, canStyleTree: row.can_style_tree,
+      });
+      if (row.edge === 'root') {
+        node.kind = 'connection';
+        if (tree.untitled || row.title === tree.tree) node.title = '';
+      }
     }
-    const byId = new Map(rows.map((s) => [coordId(s), s]));
-    const byCoord = new Map(rows.map((s) => [s.coord, coordId(s)]));
-    const byHome = new Map();
-    for (const s of rows) {
-      if (s.status === 'missing') continue;
-      if (s.isFiling || !byHome.has(s.home_address)) byHome.set(s.home_address, s.coord);
-    }
-    const mapCards = rows.map((s) => {
-      const card = s.status === 'missing' ? null : summaries.get(s.home_address) || tree.coordinate_cards?.[s.home_address];
-      const links = (card?.links || []).map((at) => byHome.get(at) || at);
-      const kinds = Object.fromEntries(Object.entries(ordinaryKinds(card)).map(([at, kind]) => [byHome.get(at) || at, kind]));
-      return {
-        title: s.title, excerpt: '', inbound: 0, ...card,
-        address: s.coord, homeAddress: s.home_address, coordinate: s, edge: s.edge,
-        parent: byId.get(coordParent(s))?.coord || null, links, kinds,
-        term_use_targets: (card?.term_use_targets || []).map((at) => byHome.get(at) || at),
-        ordinary_and_term: (card?.ordinary_and_term || []).map((at) => byHome.get(at) || at),
-      };
-    });
-    const coordEdges = (tree.connections || []).map((edge) => ({
-      ...edge, from: byId.get(coordId(edge.from))?.coord, to: byId.get(coordId(edge.to))?.coord,
-    })).filter((edge) => edge.from && edge.to);
-    return { ...tree, root: rows.find((s) => s.edge === 'root')?.coord || tree.root, mapCards, byId, byCoord, byHome, coordEdges };
+    const mapCards = [...outline.card.values()];
+    return { ...tree, kind: tree.kind ?? tree.role ?? tree.tree_role, root: outline.byCoordId.get(outline.root)?.coord ?? tree.root,
+      cards: connection ? mapCards : tree.cards, mapCards, outline, byId: outline.byCoordId,
+      byCoord: outline.byCoord, byHome: outline.byHome, coordinatesByCard: outline.coordinatesByCard };
   }
 
   async function connApi(tool, args, signal, current) {
@@ -1915,11 +1992,11 @@
       && (card.archive_revision === tree.archive_revision || (PORTABLE && card.archive_revision == null)));
   }
 
-  async function readStationCard(station, tree, signal) {
+  async function readStationCard(station, tree, signal, options) {
     if (station.status !== 'live') return null;
     let card;
     try {
-      card = await api('card?at=' + enc(station.home_address), undefined, signal);
+      card = await readCardWithPlaces(station.home_address, undefined, tree.archive_revision, signal, options);
     } catch (error) {
       requireCoherent(!missingCardRead(error));
       throw error;
@@ -1928,62 +2005,100 @@
     return card;
   }
 
-  /** Stage the host and Card named by a Coordinate route. Missing stations have no Card to read. */
-  async function readStation(parsed, readTree, signal) {
-    let treeName = CONN.treeOf(parsed.value);
-    let stationId = parsed.value;
-    let listed = null;
-    if (parsed.kind === 'place') {
-      listed = await connApi(coordinateRead(), { at: 'place:' + stationId }, signal);
-      const here = coordinateRows(listed).find((p) => coordId(p) === stationId);
-      if (!here) throw new Error('Coordinate removed: this location no longer exists');
-      treeName = here.tree || CONN.treeOf(here.host);
-      if ((here.tree_role || CONN.roleOf(here.host)) !== 'connection') {
-        const prepared = await readTree(treeName, listed.archive_revision);
-        const tree = prepared.preparedTree;
-        requireCoherent(sameRevision(tree, listed.archive_revision));
-        const station = tree.byId?.get(stationId) || (PORTABLE && !tree.byId ? here : null);
-        requireCoherent(!!station);
-        const card = await readStationCard(station, tree, signal);
-        return { tree, prepared, station, card, pointer: card?.address || station.coord, activeCoordId: stationId,
-          homeExtras: card ? { address: card.address, places: listed } : null, workspace: tree.workspace };
-      }
-    }
-    const first = await connApi('get_connection_tree', { tree: treeName, limit: 5000 }, signal);
+  async function readLegacyConnectionTree(id, signal, generation) {
+    const first = await connApi('get_connection_tree', { tree: id, limit: 5000 }, signal);
+    return completeConnectionTree(id, first, signal, generation);
+  }
+
+  async function completeConnectionTree(id, first, signal, generation) {
+    requireCoherent(generation === archiveReadGeneration && !signal?.aborted);
     const rows = [...coordinateRows(first)];
     const styles = { ...first.styles };
     for (let cursor = first.next_cursor; cursor; ) {
       let page;
       try {
-        page = await connApi('get_connection_tree', { tree: treeName, limit: 5000, cursor, include_connections: false }, signal);
+        page = await connApi('get_connection_tree', { tree: id, limit: 5000, cursor, include_connections: false }, signal);
       } catch (error) {
         requireCoherent(!/stale cursor/.test(error.message));
         throw error;
       }
-      requireCoherent(sameRevision(page, first.archive_revision));
+      requireCoherent(generation === archiveReadGeneration && !signal?.aborted
+        && sameRevision(page, first.archive_revision) && page.tree_id === first.tree_id);
       rows.push(...coordinateRows(page));
       Object.assign(styles, page.styles);
       cursor = page.next_cursor;
     }
-    const tree = { ...first, styles, coordinates: rows, placements: rows, next_cursor: null };
-    if (parsed.kind === 'conn') {
-      const coord = parsed.value.includes('/') ? parsed.value : `${tree.tree}/0`;
-      const found = rows.find((p) => p.coord === coord);
-      if (!found) throw new Error(`no station at ${coord}`);
-      stationId = coordId(found);
+    return { ...first, styles, coordinates: rows, next_cursor: null };
+  }
+
+  function stationSelection(prepared, station, card) {
+    const tree = prepared.preparedTree;
+    const stationId = coordId(station);
+    const places = Array.isArray(card?.places)
+      ? { coordinates: card.places, archive_revision: card.archive_revision, styles: card.styles } : null;
+    if (prepared.role === 'connection') {
+      const conn = { tree: prepared.rawTree, map: tree, byCoordId: prepared.byCoordId,
+        focusCard: CONN.focusCard(tree, station.coord), stationId, station, places, companion: null, lens: null };
+      return { tree, prepared, station, conn, card, workspace: tree.workspace, hash: CONN.stationHash(stationId) };
     }
-    const station = rows.find((p) => coordId(p) === stationId);
-    if (!station) throw new Error('Coordinate removed: this location no longer exists');
-    const [card, places] = station.status === 'live' ? await Promise.all([
-      readStationCard(station, tree, signal),
-      listed || connApi(coordinateRead(), PORTABLE ? { at: station.home_address } : { card_id: station.card_id }, signal),
-    ]) : [null, listed];
-    if (places) requireCoherent(sameRevision(places, tree.archive_revision));
-    const map = CONN.mapTree(tree);
-    const prepared = prepareTree(tree, map);
-    const conn = { tree, map, byCoordId: prepared.byCoordId, focusCard: CONN.focusCard(map, station.coord),
-      stationId, station, places, companion: null, lens: null };
-    return { tree: map, prepared, station, conn, card, workspace: tree.workspace, hash: CONN.stationHash(stationId) };
+    return { tree, prepared, station, card, pointer: card?.address ?? station.coord, activeCoordId: stationId,
+      homeExtras: places ? { address: card.address, places } : null, workspace: tree.workspace };
+  }
+
+  /** Stage the host and Card named by a Coordinate route. Missing stations have no Card to read. */
+  async function readStation(parsed, treeRead, signal, revision, options) {
+    const generation = archiveReadGeneration;
+    const navigation = state.navigation;
+    let prepared, station, card;
+    if (parsed.kind === 'conn') {
+      prepared = await treeRead(CONN.treeOf(parsed.value), revision);
+      const id = parsed.value.includes('/') ? prepared.byCoord.get(parsed.value) : prepared.rootCoordId;
+      station = prepared.byCoordId.get(id);
+      if (!station) throw new Error(`no station at ${parsed.value}`);
+    } else {
+      const id = parsed.value;
+      if (!options.fresh) {
+        const holdsStation = (entry) => entry?.generation === generation && sameRevision(entry, revision) && entry.byCoordId.has(id);
+        prepared = holdsStation(state.prepared) ? state.prepared : [...preparedTrees.values()].find(holdsStation);
+      }
+      if (prepared) {
+        if (cachedTree(prepared.treeId, revision)) lruGet(preparedTrees, prepared.treeId);
+        station = prepared.byCoordId.get(id);
+      }
+      else {
+        const resolved = await resolveTarget('place:' + id, signal);
+        requireCoherent(generation === archiveReadGeneration && !signal?.aborted);
+        if (!resolved?.exists) throw new Error('Coordinate removed: this location no longer exists');
+        if (navigation?.pending && state.navigation === navigation && location.hash === navigation.hash) {
+          navigation.pendingHost = { treeId: resolved.host_tree_id, tree: resolved.host_tree ?? resolved.tree };
+          markPendingTab();
+        }
+        if (PORTABLE && !resolved.host_tree) {
+          prepared = await treeRead(resolved.tree ?? state.overview?.trees[0]?.tree, revision);
+          station = prepared.byCoordId.get(id);
+          requireCoherent(!!station && resolved.coord_id === id);
+        } else {
+          requireCoherent((resolved.status === 'missing' && resolved.address == null)
+            || (resolved.status === 'live' && !!resolved.address));
+          const resolvedStamp = { archive_revision: resolved.archive_revision };
+          const target = { status: resolved.status, home_address: resolved.address, card_id: resolved.card_id };
+          [prepared, card] = await Promise.all([
+            treeRead(resolved.host_tree, resolved.archive_revision),
+            resolved.address ? readStationCard(target, resolvedStamp, signal, options) : null,
+          ]);
+          station = prepared.byCoordId.get(id);
+          requireCoherent(!!station && resolved.coord_id === id && prepared.treeId === resolved.host_tree
+            && prepared.treeUuid === resolved.host_tree_id && prepared.role === resolved.host_role
+            && sameRevision(prepared, resolved.archive_revision) && station.card_id === resolved.card_id
+            && station.status === resolved.status && (station.status !== 'live' || station.home_address === resolved.address));
+        }
+      }
+    }
+    requireCoherent(generation === archiveReadGeneration && !signal?.aborted);
+    if (card === undefined) card = await readStationCard(station, prepared.rawTree, signal, options);
+    requireCoherent(generation === archiveReadGeneration);
+    verifyStation(card, station, prepared.rawTree);
+    return stationSelection(prepared, station, card);
   }
 
   /** The Map's tree menu acts on the displayed host. */
@@ -2045,17 +2160,30 @@
   /** What the page knows of one Card's coordinates; `complete` when that is all of them. */
   function knownPlaces(home) {
     const known = new Map();
-    const add = (p) => { const id = coordId(p) || p.coord; if (id && p.status !== 'missing') known.set(id, p); };
-    const here = state.coordinatesByCard.get(home);
+    const here = state.coordinatesByCard.get(home) ?? [];
     const elsewhere = state.tree?.elsewhere || state.prepared?.rawTree?.elsewhere;
-    for (const p of elsewhere?.[home] || []) add(p);
-    for (const p of here || []) add(p);
-    const read = state.homeExtras?.address === home;
-    if (read) coordinateRows(state.homeExtras.places).forEach(add);
-    if (state.card?.address === home && state.conn?.places) coordinateRows(state.conn.places).forEach(add);
+    const fullRead = state.homeExtras?.address === home ? state.homeExtras.places
+      : state.card?.address === home ? state.conn?.places : null;
     const fetched = placesCache.revision === state.revision ? placesCache.rows.get(home) : null;
-    (fetched || []).forEach(add);
-    return { rows: [...known.values()], complete: !!(here || read || fetched) };
+    const outside = elsewhere?.[home] ?? [];
+    const fullRows = coordinateRows(fullRead);
+    const identifiesCard = (row) => row.status !== 'missing' && row.card_id;
+    const cardId = (state.card?.address === home ? state.card.card_id : null)
+      ?? here.find(identifiesCard)?.card_id ?? fullRows.find(identifiesCard)?.card_id
+      ?? fetched?.find(identifiesCard)?.card_id ?? outside.find(identifiesCard)?.card_id;
+    // Prepared occurrences carry station details that the lightweight places reads can omit.
+    let expectedCount;
+    for (const source of [fetched || [], fullRows, outside, here]) {
+      for (const row of source) {
+        const id = coordId(row) || row.coord;
+        if (!id || row.status === 'missing' || (cardId && row.card_id && row.card_id !== cardId)) continue;
+        const previous = known.get(id);
+        known.set(id, previous ? { ...previous, ...row } : row);
+        if (Number.isInteger(row.places)) expectedCount = row.places;
+      }
+    }
+    const rows = [...known.values()];
+    return { rows, complete: Boolean(fullRead || fetched) || (Number.isInteger(expectedCount) && rows.length === expectedCount) };
   }
 
   /** One Card's coordinates in stamp order: home, the place this card stands for, then the rest. */
@@ -2082,6 +2210,7 @@
 
   /** Ask `/api/places` for Cards the page cannot place yet; the answer repaints their rows. */
   function askPlaces(home) {
+    const generation = archiveReadGeneration;
     if (placesCache.revision !== state.revision) {
       Object.assign(placesCache, { revision: state.revision, rows: new Map(), asked: new Set() });
       placesCache.queue.clear();
@@ -2091,6 +2220,7 @@
     placesCache.queue.add(home);
     if (placesCache.timer) return;
     placesCache.timer = setTimeout(() => {
+      if (generation !== archiveReadGeneration) return;
       placesCache.timer = null;
       const revision = placesCache.revision;
       const ats = [...placesCache.queue];
@@ -2098,10 +2228,12 @@
       for (let i = 0; i < ats.length; i += 200) {
         const part = ats.slice(i, i + 200);
         const forget = () => {
-          if (revision === placesCache.revision) for (const at of part) placesCache.asked.delete(at);
+          if (generation === archiveReadGeneration && revision === placesCache.revision) {
+            for (const at of part) placesCache.asked.delete(at);
+          }
         };
         api('places?ats=' + part.map(enc).join(',')).then((answer) => {
-          if (revision !== state.revision || revision !== placesCache.revision
+          if (generation !== archiveReadGeneration || revision !== state.revision || revision !== placesCache.revision
             || !sameRevision(answer, revision) || staleAppearance(answer.archive_revision)) {
             forget();
             return;
@@ -2261,8 +2393,11 @@
     const hostWorkspace = s?.host_workspace || (state.conn?.tree || state.tree)?.workspace;
     const canEdit = !PORTABLE && writable(s);
     const replacements = others.filter((p) => p.id && writable(p) && p.host_workspace === card?.workspace);
-    const canRefile = canEdit && card && current && !current.home && filing?.edge !== 'root'
-      && hostWorkspace === card.workspace && current.can_edit_card !== false;
+    const editableCard = s?.can_edit_card ?? card?.writable ?? false;
+    const validFiling = !!filing?.id && filing.status === 'live' && filing.is_filing === true
+      && (filing.edge === 'direct' || filing.edge === 'side');
+    const canRefile = canEdit && editableCard && card && current && !current.home && validFiling
+      && hostWorkspace === card.workspace;
     const canDetach = canEdit && current && s.edge !== 'root' && (!current.home || replacements.length);
     // The coordinates themselves stand only on the Card head (coordinateHead); here are their actions.
     if (!canEdit) return null;
@@ -2294,14 +2429,15 @@
     const conn = state.conn;
     const s = conn && conn.station;
     if (!s) return null;
-    const lists = CONN.panel(conn.tree.connections || [], s.placement_id);
+    const id = coordId(s);
+    const lists = CONN.panel(state.outline?.incidentEdges?.get(id) ?? [], id);
     const all = [...lists.outgoing.map((e) => ['out', e]), ...lists.incoming.map((e) => ['in', e]), ...lists.neutral.map((e) => ['both', e])];
     if (!all.length) return null;
-    const byId = new Map((conn.tree.placements || []).map((p) => [p.placement_id, p]));
     const editable = canEditCoordinate(s);
     const chipOf = ([way, e]) => {
-      const end = e.from.placement_id === s.placement_id ? e.to : e.from;
-      const p = byId.get(end.placement_id) || {};
+      const end = coordId(e.from) === id ? e.to : e.from;
+      const endId = coordId(end);
+      const p = state.byCoordId.get(endId) || {};
       const tree = p.edge === 'root' ? conn.tree : {
         tree: p.home_tree_key ?? CONN.treeOf(p.home_address || conn.tree.tree), tree_id: p.home_tree_id,
         home_role: p.home_role, hue: p.home_hue, tree_style_id: p.tree_style_id,
@@ -2313,7 +2449,7 @@
         h('button', {
           class: 'chip', type: 'button',
           title: CONN.sentence(e) + (e.note ? `\n\n${e.note}` : '') + '\n\nA connection recorded in this tree, not a Link in either Card',
-          onclick: () => openStation(end.placement_id),
+          onclick: () => openStation(endId),
         },
           h('span', { class: 'way', text: way === 'out' ? '→' : way === 'in' ? '←' : '↔' }),
           word ? h('span', { class: 'rel', text: word }) : null,
@@ -2758,17 +2894,13 @@
 
   function attachedSubtrees(book) {
     if (book?.id == null || book.revision == null || state.connTreesRevision !== book.revision) return [];
+    if (state.subtreesByBookId) return state.subtreesByBookId.get(book.id) ?? [];
     return state.connTrees.filter((tree) => tree.attached_tree_id === book.id)
       .sort((a, b) => a.subtree_num - b.subtree_num);
   }
 
   function subtreeCounts() {
-    const counts = new Map();
-    if (state.connTreesRevision !== state.overview?.revision) return counts;
-    for (const tree of state.connTrees || []) {
-      if (tree.attached_tree_id) counts.set(tree.attached_tree_id, (counts.get(tree.attached_tree_id) || 0) + 1);
-    }
-    return counts;
+    return state.connTreesRevision === state.overview?.revision ? state.subtreeCountsByBookId : new Map();
   }
 
   function subtreeCountPill(count) {
@@ -2872,57 +3004,108 @@
    * subtree in handle order, each edged in its tree's ink. The tab of the tree on the stage is
    * lifted as a card; the others stay flat glass, so the tree in view keeps the attention.
    */
-  let subtreeSwitcherSignature;
+  let subtreeSwitcherSignature, subtreeSwitcherInputs;
+  let subtreeStrip, subtreeAdd, activeSubtreeTab, subtreeWorkspace;
+  const subtreeTabsById = new Map();
+  const subtreeWorkspaceTags = [];
+  let barHeight = 60;
+  let switcherHeight = 0;
+  let switcherVisible = false;
+  function syncSubtreeOverflow(strip) {
+    strip.classList?.toggle('overflow', strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1);
+  }
+
   function renderSubtreeSwitcher(book) {
     const bar = $('#subtree-switcher');
+    const wasHidden = bar.hidden;
     bar.hidden = !!PORTABLE || state.mode !== 'map' || !book?.key;
-    if (bar.hidden) return;
-    const trees = attachedSubtrees(book);
+    switcherVisible = !bar.hidden;
+    if (bar.hidden) {
+      switcherHeight = 0;
+      return;
+    }
     const activeId = state.conn?.tree.tree_id ?? book.id;
     const ready = attachmentReady(book);
-    const bookTitle = literatureBook(book.id, book.key)?.title;
-    const signature = JSON.stringify([book.id, book.revision, book.key, bookTitle,
-      activeId, state.workspace, ready, trees, trees.map(treeAppearanceSignature)]);
-    if (subtreeSwitcherSignature === signature) return;
-    subtreeSwitcherSignature = signature;
-    const bookTab = applyTreeInk(h('button', {
-      class: 'subtree-tab book', type: 'button', 'aria-current': activeId === book.id ? 'location' : null,
-      title: `${book.key}${bookTitle ? ` · ${bookTitle}` : ''} · the book in its own reading order`,
-      onclick: () => go(book.key),
-    }, stIcon('book'), h('span', { class: 'subtree-title', text: book.key })),
-    { tree_id: book.id, tree: book.key, kind: 'literature' });
-    const strip = h('div', { class: 'subtree-tabs' }, bookTab, trees.map((tree) => {
-      const untitled = connectionTitle(tree) === '(untitled)';
-      return treeMenu.wire(applyTreeInk(h('button', {
-        class: 'subtree-tab', type: 'button', 'aria-current': activeId === tree.tree_id ? 'location' : null,
-        'aria-label': subtreeTabLabel(tree), title: connectionTooltip(tree), onclick: () => openConnTree(tree.tree),
-      }, h('span', { class: 'st-num', text: `~${tree.subtree_num}` }),
-      h('span', { class: 'subtree-title' + (untitled ? ' untitled' : ''), text: untitled ? 'untitled' : connectionTitle(tree) }),
-      tree.workspace !== state.workspace ? h('span', { class: `ws-tag ${tree.workspace}`, text: tree.workspace }) : null,
-      tree.locked ? stIcon('lock') : null), { ...tree, kind: 'connection' }), connMenuTree(tree));
-    }));
-    const find = trees.length > 6 ? h('button', {
-      class: 'subtree-tool find', type: 'button', 'aria-haspopup': 'dialog',
-      title: `Find one of the ${trees.length} subtrees of ${book.key}`, 'aria-label': 'Find a subtree',
-      onclick: (event) => openSubtreePicker(event.currentTarget, 'Jump to a subtree',
-        trees.map((tree) => subtreeChoice(tree, () => openConnTree(tree.tree))), true),
-    }, stIcon('find'), h('span', { class: 'st-n', text: String(trees.length) })) : null;
-    const scroll = $('.subtree-tabs', bar)?.scrollLeft ?? 0;
-    bar.replaceChildren(...[strip, find, h('button', {
-      class: 'subtree-tool add', type: 'button', disabled: !ready, 'aria-label': `New subtree of ${book.key}`,
-      title: ready ? `New subtree of ${book.key}, in ${state.workspace}` : 'Waiting for the current subtree list',
-      onclick: () => {
-        const latestBook = literatureContext();
-        if (latestBook?.id === book.id) newConnectionTree(latestBook).catch(fail);
-      },
-    }, stIcon('plus'), trees.length ? null : h('span', { text: 'New subtree' }))].filter(Boolean));
-    strip.scrollLeft = scroll;
-    const active = $('[aria-current]', strip);
-    if (active && active.offsetLeft < strip.scrollLeft) strip.scrollLeft = active.offsetLeft;
-    if (active && active.offsetLeft + active.offsetWidth > strip.scrollLeft + strip.clientWidth) {
-      strip.scrollLeft = active.offsetLeft + active.offsetWidth - strip.clientWidth;
+    const inputs = [book.id, book.key, book.title, state.connTrees, state.overview,
+      state.stylesRevision, state.deletedStyles?.size, book.revision, state.connTreesRevision];
+    let rebuild = false;
+    let trees, bookTitle, bookInk;
+    if (!subtreeSwitcherInputs || !inputs.every((value, i) => value === subtreeSwitcherInputs[i])) {
+      subtreeSwitcherInputs = inputs;
+      trees = attachedSubtrees(book);
+      bookTitle = book.title ?? literatureBook(book.id, book.key)?.title;
+      bookInk = { tree_id: book.id, tree: book.key, kind: 'literature' };
+      const signature = JSON.stringify([book.id, book.key, bookTitle, treeAppearanceSignature(bookInk),
+        trees, trees.map(treeAppearanceSignature)]);
+      rebuild = subtreeSwitcherSignature !== signature;
+      subtreeSwitcherSignature = signature;
     }
-    strip.classList?.toggle('overflow', strip.scrollWidth > strip.clientWidth + 1);
+    if (rebuild) {
+      subtreeTabsById.clear();
+      subtreeWorkspaceTags.length = 0;
+      subtreeWorkspace = null;
+      activeSubtreeTab = null;
+      const bookTab = applyTreeInk(h('button', {
+        class: 'subtree-tab book', type: 'button', 'aria-current': activeId === book.id ? 'location' : null,
+        dataset: { treeId: book.id, tree: book.key },
+        title: `${book.key}${bookTitle ? ` · ${bookTitle}` : ''} · the book in its own reading order`,
+        onclick: () => go(book.key),
+      }, stIcon('book'), h('span', { class: 'subtree-title', text: book.key })), bookInk);
+      subtreeTabsById.set(book.id, bookTab);
+      const strip = h('div', { class: 'subtree-tabs' }, bookTab, trees.map((tree) => {
+        const untitled = connectionTitle(tree) === '(untitled)';
+        const workspaceTag = h('span', { class: `ws-tag ${tree.workspace}`, text: tree.workspace });
+        subtreeWorkspaceTags.push([workspaceTag, tree.workspace]);
+        const tab = treeMenu.wire(applyTreeInk(h('button', {
+          class: 'subtree-tab', type: 'button', 'aria-current': activeId === tree.tree_id ? 'location' : null,
+          dataset: { treeId: tree.tree_id, tree: tree.tree },
+          'aria-label': subtreeTabLabel(tree), title: connectionTooltip(tree), onclick: () => openConnTree(tree.tree),
+        }, h('span', { class: 'st-num', text: `~${tree.subtree_num}` }),
+        h('span', { class: 'subtree-title' + (untitled ? ' untitled' : ''), text: untitled ? 'untitled' : connectionTitle(tree) }),
+        workspaceTag, tree.locked ? stIcon('lock') : null), { ...tree, kind: 'connection' }), connMenuTree(tree));
+        subtreeTabsById.set(tree.tree_id, tab);
+        return tab;
+      }));
+      const find = trees.length > 6 ? h('button', {
+        class: 'subtree-tool find', type: 'button', 'aria-haspopup': 'dialog',
+        title: `Find one of the ${trees.length} subtrees of ${book.key}`, 'aria-label': 'Find a subtree',
+        onclick: (event) => openSubtreePicker(event.currentTarget, 'Jump to a subtree',
+          trees.map((tree) => subtreeChoice(tree, () => openConnTree(tree.tree))), true),
+      }, stIcon('find'), h('span', { class: 'st-n', text: String(trees.length) })) : null;
+      subtreeAdd = h('button', {
+        class: 'subtree-tool add', type: 'button', 'aria-label': `New subtree of ${book.key}`,
+        onclick: () => {
+          const latestBook = literatureContext();
+          if (latestBook?.id === book.id) newConnectionTree(latestBook).catch(fail);
+        },
+      }, stIcon('plus'), trees.length ? null : h('span', { text: 'New subtree' }));
+      const scroll = subtreeStrip?.scrollLeft ?? 0;
+      subtreeStrip = strip;
+      bar.replaceChildren(...[strip, find, subtreeAdd].filter(Boolean));
+      strip.scrollLeft = scroll;
+      strip.addEventListener?.('scroll', () => syncSubtreeOverflow(strip));
+    }
+    if (subtreeWorkspace !== state.workspace) {
+      subtreeWorkspace = state.workspace;
+      for (const [tag, workspace] of subtreeWorkspaceTags) tag.hidden = workspace === state.workspace;
+    }
+    subtreeAdd.disabled = !ready;
+    subtreeAdd.title = ready ? `New subtree of ${book.key}, in ${state.workspace}` : 'Waiting for the current subtree list';
+    const active = subtreeTabsById.get(activeId);
+    if (active !== activeSubtreeTab || wasHidden) {
+      if (active !== activeSubtreeTab) {
+        activeSubtreeTab?.removeAttribute?.('aria-current');
+        active?.setAttribute?.('aria-current', 'location');
+        activeSubtreeTab = active;
+      }
+      const strip = subtreeStrip;
+      if (active && active.offsetLeft < strip.scrollLeft) strip.scrollLeft = active.offsetLeft;
+      if (active && active.offsetLeft + active.offsetWidth > strip.scrollLeft + strip.clientWidth) {
+        strip.scrollLeft = active.offsetLeft + active.offsetWidth - strip.clientWidth;
+      }
+    }
+    syncSubtreeOverflow(subtreeStrip);
+    if (rebuild || wasHidden || !switcherHeight) switcherHeight = bar.offsetHeight ?? 0;
   }
 
   async function mountInSubtree(card, book, subtree) {
@@ -3025,14 +3208,18 @@
 
   /** The cabinet's third section: the Connection trees of the current Workspace. */
   let connectionRailKey;
+  let connectionRailTrees;
   let connectionTreesSig = '';
   let activeConnectionDrawer;
 
   function syncConnectionDrawers() {
-    connectionTreesSig = JSON.stringify((state.connTrees || []).map((tree) =>
-      [tree.workspace, tree.tree, tree.title, tree.untitled, tree.locked, tree.mounted, tree.native, tree.purpose, tree.counts,
-        tree.attached_to, tree.attached_tree_id, tree.subtree_num, connectionTooltip(tree), treeAppearanceSignature(tree)]));
-    const filter = $('#connection-filter')?.value.toLowerCase() || '';
+    if (connectionRailTrees !== state.connTrees) {
+      connectionRailTrees = state.connTrees;
+      connectionTreesSig = JSON.stringify(state.connTrees.map((tree) =>
+        [tree.workspace, tree.tree, tree.title, tree.untitled, tree.locked, tree.mounted, tree.native, tree.purpose, tree.counts,
+          tree.attached_to, tree.attached_tree_id, tree.subtree_num, connectionTooltip(tree), treeAppearanceSignature(tree)]));
+    }
+    const filter = $('#connection-filter')?.value?.toLowerCase() || '';
     const key = `${state.workspace}\0${filter}\0${connectionTreesSig}`;
     if (key !== connectionRailKey) {
       connectionRailKey = key;
@@ -3152,6 +3339,7 @@
   }
 
   async function route() {
+    const generation = archiveReadGeneration;
     closeSubtreePicker();
     const hash = location.hash;
     let parsed;
@@ -3163,28 +3351,15 @@
     const signal = pointerAbort.signal;
     const navigation = { hash, pending: true, pendingTarget: null };
     state.navigation = navigation;
-    const current = () => pointerLoads.isLatest(seq) && location.hash === navigation.hash;
+    const current = () => generation === archiveReadGeneration && pointerLoads.isLatest(seq) && location.hash === navigation.hash;
     try {
       const pointer = parsed.value;
       if (pointer && /\+\d+$/.test(pointer)) { go(pointer.split('+')[0]); return; }
       const connection = CONN.roleOf(pointer) === 'connection';
-      if (parsed.kind === 'card' && connection && opensConnectionLocation(pointer)) { openConnTree(pointer); return; }
       if (hash !== state.routeHash) finder.close();
       const target = parsed.kind === 'place' ? 'place:' + pointer : pointer;
       nav.arrive(target);
       showPending(target, seq);
-      if (parsed.kind === 'card' && connection && pointer.includes('#')) {
-        const listed = await connApi(coordinateRead(), { at: pointer }, signal);
-        if (!current()) return;
-        const homeRole = listed.home_role ?? CONN.roleOf(listed.home);
-        if (listed.home && homeRole !== 'connection') { go(listed.home); return; }
-        const rows = coordinateRows(listed);
-        const filingId = listed.filing_coord_id
-          ?? coordId(rows.find((p) => p.is_filing ?? (p.origin === 'native' && p.host === CONN.treeOf(pointer))));
-        if (filingId || (PORTABLE && rows.length)) openStation(filingId || coordId(rows[0]));
-        else go(listed.home && listed.home !== pointer ? listed.home : null);
-        return;
-      }
       for (let attempt = 0; current(); attempt++) {
         const revision = cardRevision();
         let selection;
@@ -3196,17 +3371,20 @@
           if (selection.hash && selection.hash !== hash) {
             history.replaceState(history.state, '', selection.hash);
             navigation.hash = location.hash;
-            nav.arrive('place:' + coordId(selection.station));
+            const dest = CONN.parseHash(navigation.hash);
+            nav.arrive(dest.kind === 'place' ? 'place:' + dest.value : dest.value);
           }
           navigation.pending = false;
           commitReader(selection, navigation.hash);
-          if (parsed.kind !== 'card') state.excursion = null;
           renderAll();
           return;
         } catch (error) {
           if (!current()) return;
           if (error.code === 'archive_moved') {
-            if (parsed.kind === 'card') evictCardRead(pointer, state.card?.model?.head?.address, revision);
+            if (parsed.kind === 'card') {
+              const via = connection && pointer.includes('#') ? undefined : state.card?.model?.head?.address;
+              evictCardRead(pointer, via, revision);
+            }
             const treeId = selection?.prepared?.treeId ?? (parsed.kind === 'card' ? addressTree(pointer) : null);
             if (treeId) preparedTrees.delete(treeId);
             if (attempt < 2) continue;
@@ -3234,9 +3412,11 @@
         if (state.overview && !state.card && !state.conn) renderAll();
       }
     } finally {
-      if (current()) {
+      if (pointerLoads.isLatest(seq) && state.navigation === navigation) {
+        const restart = navigation.pending && generation !== archiveReadGeneration && location.hash === navigation.hash;
         navigation.pending = false;
-        showPending(null);
+        if (restart) await route();
+        else showPending(null);
       }
     }
   }
@@ -3271,6 +3451,7 @@
   }
 
   function rememberResolved(target, row) {
+    if (target.startsWith('place:')) return;
     if (row?.exists === false) {
       missingNodes.add(target);
       return;
@@ -3289,6 +3470,15 @@
 
   // Older portable exports and services can still read a Card or look up an explicit Coordinate.
   async function legacyResolve(target, signal, includeCoordinate) {
+    if (target.startsWith('place:')) {
+      const listed = await connApi(coordinateRead(), { at: target }, signal);
+      const row = coordinateRows(listed).find((p) => coordId(p) === target.slice(6));
+      if (!row) return { exists: false };
+      const status = row.status ?? 'live';
+      return { exists: true, coord_id: coordId(row), card_id: row.card_id, status,
+        address: status === 'live' ? row.home_address : null, host_tree: row.tree ?? CONN.treeOf(row.host),
+        host_tree_id: row.tree_id, host_role: row.tree_role ?? CONN.roleOf(row.host), archive_revision: listed.archive_revision };
+    }
     if (PORTABLE && state.overview?.trees[0]) {
       const entry = await readTree(state.overview.trees[0].tree, state.revision, signal);
       const node = entry.byAddress.get(target);
@@ -3311,10 +3501,15 @@
 
   async function resolveTarget(target, signal) {
     const generation = resolveGeneration;
-    const row = await api('resolve?at=' + enc(target), undefined, signal).catch((error) => {
+    let row = await api('resolve?at=' + enc(target), undefined, signal).catch((error) => {
       if (!resolveUnavailable(error)) throw error;
+      requireCoherent(generation === resolveGeneration && !signal?.aborted);
       return legacyResolve(target, signal, true);
     });
+    if (!PORTABLE && target.startsWith('place:') && row?.exists && !('status' in row && 'host_tree' in row)) {
+      requireCoherent(generation === resolveGeneration && !signal?.aborted);
+      row = await legacyResolve(target, signal, true);
+    }
     if (generation === resolveGeneration && !signal?.aborted) rememberResolved(target, row);
     return row;
   }
@@ -3388,28 +3583,48 @@
 
   async function readSelection(parsed, signal, overview = state.overview, options = {}) {
     if (parsed.kind === 'root') return {};
+    const generation = archiveReadGeneration;
+    const revision = overview?.revision ?? cardRevision();
     const treeRead = (id, revision) => {
-      if (options.fresh) preparedTrees.delete(id);
-      return readTree(id, revision, signal, overview);
+      requireCoherent(generation === archiveReadGeneration);
+      return readTree(id, revision, signal, overview, options);
     };
-    if (parsed.kind !== 'card') return readStation(parsed, treeRead, signal);
+    if (parsed.kind !== 'card') return readStation(parsed, treeRead, signal, revision, options);
     const pointer = parsed.value;
-    if (CONN.roleOf(pointer) === 'connection' && opensConnectionLocation(pointer, overview)) {
-      return readStation({ kind: 'conn', value: pointer }, treeRead, signal);
+    const connection = CONN.roleOf(pointer) === 'connection';
+    const handle = connection && pointer.includes('#');
+    if (connection && opensConnectionLocation(pointer, overview)) {
+      return readStation({ kind: 'conn', value: pointer }, treeRead, signal, revision, options);
     }
     // A part shared by several models opens as a member of the model the reader came from.
     const via = state.card?.model?.head?.address;
-    const predictedTree = PORTABLE ? overview?.trees?.[0]?.tree : pointer.includes('/') ? addressTree(pointer)
+    const predictedTree = handle ? null : PORTABLE ? overview?.trees?.[0]?.tree : pointer.includes('/') ? addressTree(pointer)
       : ((overview === state.overview ? state.overviewTreesById.has(pointer) : overview?.trees.some((tree) => tree.tree === pointer))
         ? pointer : null);
-    const revision = overview?.revision ?? cardRevision();
-    const cardRead = options.fresh
+    const cardRead = handle ? readCardWithPlaces(pointer, undefined, revision, signal, options) : options.fresh
       ? readCardWithPlaces(pointer, via, revision, signal, options)
       : readCardWithPlaces(pointer, via, revision, signal);
     // The guessed request may fail for an alias. Only the tree named by the Card is required.
     const guessed = predictedTree && (options.fresh || !cachedTree(predictedTree, revision))
       ? treeRead(predictedTree, revision).then((entry) => ({ entry }), (error) => ({ error })) : null;
     const card = await cardRead;
+    requireCoherent(generation === archiveReadGeneration && !signal?.aborted);
+    const filing = card.places?.find((place) => place.is_filing);
+    const rememberHandle = () => {
+      if (handle && card.address !== pointer && generation === archiveReadGeneration && !signal?.aborted
+        && cardCache.revision === revision && cardRevision() === revision && sameRevision(card, revision)) {
+        lruSet(cardCache.cards, cardReadKey(revision, card.address, undefined, true), cardRead, MAX_CARD_CACHE);
+      }
+    };
+    if (handle && filing?.tree_role === 'connection') {
+      const prepared = await treeRead(filing.tree, card.archive_revision);
+      const station = prepared.byCoordId.get(coordId(filing));
+      requireCoherent(!!station && station.is_filing && prepared.role === 'connection'
+        && (!filing.tree_id || filing.tree_id === prepared.treeUuid));
+      verifyStation(card, station, prepared.rawTree);
+      rememberHandle();
+      return stationSelection(prepared, station, card);
+    }
     const homeTree = PORTABLE ? (overview?.trees?.[0]?.tree ?? card.tree) : (card.home_tree_key ?? card.tree);
     const selectedTree = async () => {
       if (guessed && homeTree === predictedTree) {
@@ -3427,18 +3642,22 @@
     const tree = prepared.preparedTree;
     requireCoherent(sameRevision(card, tree.archive_revision) && sameRevision(places, tree.archive_revision));
     if (!PORTABLE && card.home_tree_id && tree.tree_id) requireCoherent(card.home_tree_id === tree.tree_id);
-    const stationPath = PORTABLE ? tree.byHome?.get(card.address) : card.address;
-    const station = tree.byId?.get(tree.byCoord?.get(stationPath));
+    const homeCoordId = tree.byCoord?.get(card.address);
+    const station = tree.byId?.get(PORTABLE ? tree.byHome?.get(card.address) ?? homeCoordId : homeCoordId);
     if (station) verifyStation(card, station, tree);
+    rememberHandle();
+    if (PORTABLE && prepared.role === 'connection' && station) return stationSelection(prepared, station, card);
     return { pointer: card.address, card, tree, prepared, station,
-      activeCoordId: PORTABLE && stationPath !== card.address ? coordId(station) : null,
-      homeExtras: { address: card.address, places }, workspace: tree.workspace ?? card.workspace };
+      activeCoordId: PORTABLE && station?.coord !== card.address ? coordId(station) : null,
+      homeExtras: { address: card.address, places }, workspace: tree.workspace ?? card.workspace,
+      hash: handle ? '#/card/' + enc(card.address) : null };
   }
 
   function commitReader(selection, hash) {
     const previousCrossingHost = literatureContext()?.id ?? state.tree?.tree_id ?? state.tree?.tree;
     const { card = null, prepared = null, conn = null, pointer = null, activeCoordId = null, homeExtras = null, workspace } = selection;
     Object.assign(state, { card, conn, pointer, activeCoordId, homeExtras, routeHash: hash, lensHome: null, companionHome: null });
+    if (selection.conn || selection.activeCoordId || !selection.card) state.excursion = null;
     setMapTree(prepared);
     const crossingHost = literatureContext()?.id ?? state.tree?.tree_id ?? state.tree?.tree;
     if (crossingHost !== previousCrossingHost) state.crossSourceTreeId = null;
@@ -3456,6 +3675,35 @@
   // fades like a sheet being put away, a pencil line runs along its top edge, and the Map lifts
   // the Card asked for; from 5 s a quiet line names the address. `showPending(null)` clears it.
   let pendingTimers = [];
+  let pendingTab = null;
+  function markPendingTab() {
+    const navigation = state.navigation;
+    const target = navigation?.pending && navigation.pendingTarget;
+    const switcher = $('#subtree-switcher');
+    let next = null;
+    if (target && !switcher.hidden) {
+      let tree, treeId;
+      if (target.startsWith('place:')) {
+        const id = target.slice(6);
+        let occurrence = state.byCoordId.get(id);
+        for (const entry of preparedTrees.values()) {
+          if (occurrence) break;
+          if (entry.generation === archiveReadGeneration) occurrence = entry.byCoordId.get(id);
+        }
+        treeId = occurrence?.tree_id ?? navigation.pendingHost?.treeId;
+        tree = occurrence ? occurrence.tree || CONN.treeOf(occurrence.coord) : navigation.pendingHost?.tree;
+      } else {
+        tree = CONN.treeOf(target);
+      }
+      next = subtreeTabsById.get(treeId) ?? (tree ? $(`.subtree-tab[data-tree="${CSS.escape(tree)}"]`, switcher) : null);
+    }
+    if (next !== pendingTab) {
+      pendingTab?.classList.remove('pending-target');
+      next?.classList.add('pending-target');
+      pendingTab = next;
+    }
+  }
+
   function showPending(address, seq) {
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers = [];
@@ -3463,9 +3711,10 @@
     reader.classList.remove('pending', 'slow');
     reader.querySelector('.reader-wait')?.remove();
     const navigation = state.navigation;
-    navigation.pendingTarget = null;
+    if (navigation) navigation.pendingTarget = null;
     map.markPending();
-    if (!address) return;
+    markPendingTab();
+    if (!address || !navigation) return;
     const started = performance.now();
     const mark = () => {
       if (!pointerLoads.isLatest(seq) || !navigation.pending) return;
@@ -3474,6 +3723,7 @@
       reader.classList.add('pending');
       navigation.pendingTarget = address;
       map.markPending();
+      markPendingTab();
       if (stage === 'slow' && !reader.classList.contains('slow')) {
         reader.classList.add('slow');
         reader.prepend(h('p', { class: 'reader-wait', role: 'status', text: `The box is busy · fetching ${address}` }));
@@ -3486,10 +3736,30 @@
   function prunePreparedTrees(overview, prints) {
     for (const [id, entry] of preparedTrees) {
       const previous = state.prints?.[id] ?? entry.fingerprint;
-      if (!Object.hasOwn(prints, id) || !sameRevision(entry, overview.revision)
-        || (previous != null && previous !== prints[id])) preparedTrees.delete(id);
-      else entry.fingerprint = prints[id];
+      const printed = Object.hasOwn(prints, id);
+      const removed = entry.role === 'connection'
+        ? state.connTreesRevision === overview.revision && !state.connectionTreesById.has(entry.treeUuid ?? id)
+        : !printed;
+      if (entry.generation !== archiveReadGeneration || removed || !sameRevision(entry, overview.revision)
+        || (printed && previous != null && previous !== prints[id])) preparedTrees.delete(id);
+      else if (printed) entry.fingerprint = prints[id];
     }
+  }
+
+  function takeConnectionListing(listing) {
+    const byId = new Map(), byBook = new Map(), counts = new Map();
+    for (const tree of listing.trees) {
+      byId.set(tree.tree_id ?? tree.tree, tree);
+      if (!tree.attached_tree_id) continue;
+      if (!byBook.has(tree.attached_tree_id)) byBook.set(tree.attached_tree_id, []);
+      byBook.get(tree.attached_tree_id).push(tree);
+    }
+    for (const [book, trees] of byBook) {
+      trees.sort((a, b) => a.subtree_num - b.subtree_num);
+      counts.set(book, trees.length);
+    }
+    Object.assign(state, { connTrees: listing.trees, connTreesRevision: listing.archive_revision,
+      connectionTreesById: byId, subtreesByBookId: byBook, subtreeCountsByBookId: counts });
   }
 
   function takeOverview(overview, prints) {
@@ -3523,23 +3793,25 @@
 
   /** Refresh the catalog and Table. Reload the selected location only when the archive moved. */
   function refresh(initialOverview, { followRemoved = true } = {}) {
+    const generation = archiveReadGeneration;
+    const previousFlight = refreshFlight?.generation === generation ? refreshFlight : null;
     if (initialOverview && (initialOverview.revision < state.revision
-      || initialOverview.revision < refreshFlight?.revision)) {
-      return refreshFlight?.promise ?? Promise.resolve();
+      || initialOverview.revision < previousFlight?.revision)) {
+      return previousFlight?.promise ?? Promise.resolve();
     }
-    if (initialOverview && refreshFlight?.revision === initialOverview.revision
-      && refreshFlight.fingerprint === initialOverview.fingerprint && refreshFlight.locks === initialOverview.locks) {
-      return refreshFlight.promise;
+    if (initialOverview && previousFlight && previousFlight.revision === initialOverview.revision
+      && previousFlight.fingerprint === initialOverview.fingerprint && previousFlight.locks === initialOverview.locks) {
+      return previousFlight.promise;
     }
 
     const seq = refreshLoads.begin();
-    const flight = { revision: initialOverview?.revision, fingerprint: initialOverview?.fingerprint, locks: initialOverview?.locks };
+    const flight = { generation, revision: initialOverview?.revision, fingerprint: initialOverview?.fingerprint, locks: initialOverview?.locks };
     refreshFlight = flight;
     flight.promise = load().finally(() => { if (refreshFlight === flight) refreshFlight = null; });
     return flight.promise;
 
     async function load() {
-      const current = () => refreshLoads.isLatest(seq);
+      const current = () => generation === archiveReadGeneration && refreshLoads.isLatest(seq);
       // A disconnected save can leave local Spread edits in place while the catalog refreshes.
       spreads.flush().catch((error) => { if (error.code === 'spread_conflict') fail(error); });
       for (let attempt = 0; current(); attempt++) {
@@ -3571,7 +3843,8 @@
           const [listing, remote, reader] = await Promise.all([
             connApi('list_connection_trees', { sort: 'recent' }),
             api('spreads').catch(() => null),
-            reloadReader ? readSelection(parsed, undefined, overview).then((selection) => ({ selection }), (error) => ({ error })) : {},
+            reloadReader ? readSelection(parsed, undefined, overview, { fresh: attempt > 0 })
+              .then((selection) => ({ selection }), (error) => ({ error })) : {},
           ]);
           if (!current()) return;
           const readerTree = reader.selection?.conn?.tree || reader.selection?.tree;
@@ -3587,8 +3860,8 @@
           if (listingMoved) closeSubtreePicker();
           if (!initial) takeOverview(overview, prints);
           committed = true;
-          state.connTrees = listing.trees;
-          state.connTreesRevision = listing.archive_revision;
+          takeConnectionListing(listing);
+          prunePreparedTrees(overview, prints);
           rememberStyles(listing.styles, listing.archive_revision);
           for (const tree of listing.trees) rememberTreeAppearance({ ...tree, archive_revision: listing.archive_revision });
           const spreadChanged = remote && spreads.take(remote, spreadStamp);
@@ -4330,18 +4603,10 @@
       : 'Your own trees. AI agents can read them over MCP but never change them.';
   }
 
-  let lastRailKey;
+  let lastRailKey, lastRailInputs;
   let activeDrawer;
   function renderRail() {
-    const trees = state.overview.trees.filter((tree) => (tree.workspace || 'human') === state.workspace);
     const locks = effectiveLocks();
-    const counts = subtreeCounts();
-    const treesSig = JSON.stringify([state.overview.workspaces, trees.map((tree) =>
-      [tree.tree, tree.root, tree.kind, tree.title, tree.excerpt, tree.count, tree.locked, tree.literature_type,
-        tree.literature_types, counts.get(tree.tree_id), treeAppearanceSignature(tree)])]);
-    const locksSig = JSON.stringify([locks.locks.filter((lock) => !lock.unlocked_at)
-      .map((lock) => [lock.root, lock.lock_id, lock.seal, lock.seal_intact]), locks.integrity]);
-    const railKey = `${state.workspace}\0${treesSig}\0${locksSig}`;
     const activeRoot = !state.conn && state.overviewTreesById.get(state.tree?.tree)?.root;
     const markActive = () => {
       const drawer = activeRoot ? $(`[data-shelved="drawer:${CSS.escape(activeRoot)}"]`) : null;
@@ -4351,6 +4616,23 @@
         activeDrawer = drawer;
       }
     };
+    // The overview-backed Lock wrapper is recreated by effectiveLocks().
+    const inputs = [state.workspace, state.overview, state.locks ?? locks.locks, locks.integrity,
+      state.connTrees, state.stylesRevision, state.deletedStyles.size, state.overview.fingerprint];
+    if (lastRailInputs && inputs.every((value, i) => value === lastRailInputs[i])) {
+      syncConnectionDrawers();
+      markActive();
+      return;
+    }
+    lastRailInputs = inputs;
+    const trees = state.overview.trees.filter((tree) => (tree.workspace || 'human') === state.workspace);
+    const counts = subtreeCounts();
+    const treesSig = JSON.stringify([state.overview.workspaces, trees.map((tree) =>
+      [tree.tree, tree.root, tree.kind, tree.title, tree.excerpt, tree.count, tree.locked, tree.literature_type,
+        tree.literature_types, counts.get(tree.tree_id), treeAppearanceSignature(tree)])]);
+    const locksSig = JSON.stringify([locks.locks.filter((lock) => !lock.unlocked_at)
+      .map((lock) => [lock.root, lock.lock_id, lock.seal, lock.seal_intact]), locks.integrity]);
+    const railKey = `${state.workspace}\0${treesSig}\0${locksSig}`;
     syncConnectionDrawers();
     if (railKey === lastRailKey) { markActive(); return; }
     lastRailKey = railKey;
@@ -4402,6 +4684,16 @@
   }
 
   // ----------------------------------------------------------------- topbar
+  function breadcrumbTail(at, parent, root) {
+    const chain = at ? [at] : [];
+    while (at && at !== root && chain.length < 5) {
+      at = parent(at);
+      if (at) chain.push(at);
+    }
+    return chain.length === 5 && at !== root && root
+      ? [root, '…', ...chain.slice(0, 3).reverse()] : chain.reverse();
+  }
+
   function renderTopbar() {
     const stats = state.overview?.stats;
     if (stats) $('#stats').textContent = `${stats.total} cards · ${stats.topics} topics · ${stats.literature} literature`;
@@ -4419,9 +4711,8 @@
     if (state.activeCoordId || state.conn?.station) {
       const station = currentCoordinate();
       const byId = state.conn?.byCoordId || state.byCoordId;
-      const chain = [];
-      for (let at = station; at; at = byId.get(coordParent(at))) chain.unshift(at);
-      const shown = chain.length > 5 ? [chain[0], '…', ...chain.slice(-3)] : chain;
+      const root = byId.get(state.prepared?.rootCoordId ?? state.tree?.root_coord_id);
+      const shown = breadcrumbTail(station, (at) => byId.get(coordParent(at)), root);
       for (const at of shown) {
         trail.push(h('span', { class: 'sep', text: '›' }));
         if (at === '…') trail.push(h('span', { class: 'sep', text: '…' }));
@@ -4429,9 +4720,8 @@
         else trail.push(h('a', { href: CONN.stationHash(coordId(at)), text: at.coord }));
       }
     } else if (state.pointer) {
-      const chain = [];
-      for (let at = state.pointer; at; at = parentOf(at)) chain.unshift(at);
-      const shown = chain.length > 5 ? [chain[0], '…', ...chain.slice(-3)] : chain;
+      const shown = breadcrumbTail(state.pointer, (at) => state.prepared?.byAddress.get(at)?.parent ?? parentOf(at),
+        state.tree?.root);
       for (const at of shown) {
         trail.push(h('span', { class: 'sep', text: '›' }));
         if (at === '…') trail.push(h('span', { class: 'sep', text: '…' }));
@@ -4516,14 +4806,14 @@
   function renderCrossingSource() {
     const select = $('#cross-source');
     const book = literatureContext();
+    const hasCrossings = Object.keys(state.tree?.crossings || {}).length > 0;
     const sources = new Map();
     for (const tree of [...Object.values(state.tree?.crossings || {}), ...attachedSubtrees(book)]) {
       if (tree.tree_id) sources.set(tree.tree_id, tree);
     }
-    if (!state.conn && state.crossSourceTreeId && (!book?.id || state.connTreesRevision === book.revision)
+    const revision = book?.revision ?? state.tree?.archive_revision;
+    if (book && state.crossSourceTreeId && revision != null && state.connTreesRevision === revision
       && !sources.has(state.crossSourceTreeId)) state.crossSourceTreeId = null;
-    select.hidden = !!state.conn || !onMap() || !sources.size || !state.crossEdges;
-    if (select.hidden) return;
     const options = Array.from(sources, ([id, tree]) => [id, `${tree.tree} · ${connectionTitle(tree)}`])
       .sort((a, b) => a[1].localeCompare(b[1], undefined, { numeric: true }));
     const signature = JSON.stringify(options);
@@ -4533,10 +4823,12 @@
         ...options.map(([id, label]) => h('option', { value: id, text: label })));
     }
     select.value = state.crossSourceTreeId ?? '';
+    select.hidden = !!state.conn || !onMap() || !state.crossEdges || !hasCrossings;
   }
 
   function crossingExits(card, coordinate = card.coordinate) {
-    return CONN.exitsAt(state.tree?.crossings, coordId(coordinate) || card.address);
+    return CONN.exitsAt(state.prepared?.crossIndex ?? state.tree?.crossIndex ?? state.tree?.crossings,
+      coordId(coordinate) || card.address);
   }
 
   function jumpToCrossing(anchor, exit, card) {
@@ -4545,7 +4837,8 @@
     if (ids.length === 0) { openConnTree(exit.tree); return; }
     if (ids.length === 1) { openStation(ids[0]); return; }
     const stations = state.tree?.crossings?.[exit.tree]?.stations || [];
-    const choices = stations.filter((station) => ids.includes(coordId(station))).map((station) => ({
+    const choices = ids.map((id) => state.tree?.crossIndex?.stationsById?.get(id)
+      ?? stations.find((station) => coordId(station) === id)).filter(Boolean).map((station) => ({
       label: station.coord, detail: lookupNode(station.address)?.title ?? card.title,
       run: () => openStation(coordId(station)),
     }));
@@ -4567,8 +4860,12 @@
 
   function renderStage() {
     if (!state.overview) return;
+    const inTree = onMap();
+    if (state.mode !== 'map' || !inTree) map.stopMotion();
+    spanActive();
     const book = literatureContext();
     renderSubtreeSwitcher(book);
+    markPendingTab();
     renderCrossingSource();
     const connView = !!(state.conn && state.mode === 'map');
     const bookView = state.mode === 'map' && state.tree?.role === 'literature' && !PORTABLE;
@@ -4600,7 +4897,6 @@
         + (conn.tree.locked ? ' · locked' : '');
       return;
     }
-    const inTree = onMap();
     const onTableMode = state.mode === 'table';
     $('#desk').hidden = state.mode !== 'map' || inTree;
     $('#plane').hidden = !inTree;
@@ -4793,6 +5089,8 @@
   const map = (() => {
     const els = new Map();   // Coordinate ID -> node element, only for nodes the camera sees (#241)
     const paths = new Map(); // edge key -> SVG path
+    const pendingNodes = new Set();
+    const legacyIncidentEdges = new WeakMap();
     let drawn = new Map();   // address -> geometry of every node of the lens, as on screen now
     let view = null;
     let hovered = null;
@@ -4806,19 +5104,11 @@
     let windows = {};
     let windowsFor = null;
     let partStarts = new Map();
-    let span = new Set();
     const cam = camera.map;
     const keyOf = (path) => state.tree?.byCoord?.get(path) || path;
     const pathOf = (key) => state.byCoordId.get(key)?.coord || key;
 
-    const stageTop = () => {
-      const switcher = $('#subtree-switcher');
-      const barBottom = $('.stage-bar')?.offsetHeight ?? 60;
-      if (switcher.hidden) return Math.max(62, barBottom + 2);
-      // The tabs sit just under the bar, however many rows its tools take now.
-      switcher.style.top = `${barBottom - 2}px`;
-      return barBottom - 2 + switcher.offsetHeight + 8;
-    };
+    const stageTop = () => switcherVisible ? barHeight - 2 + switcherHeight + 8 : Math.max(62, barHeight + 2);
     const GLIDE_LIMIT = 150; // more moving cards than this snap (#240)
     const lerp = (a, b, t) => a + (b - a) * t;
     // Half a screen of margin around the view is drawn too, so a pan never shows a hole.
@@ -4835,7 +5125,14 @@
     function syncPending(el) {
       const target = state.navigation?.pending ? state.navigation.pendingTarget : null;
       const { address, coordId } = el.dataset;
-      el.classList.toggle('pending-target', Boolean(target && (address === target || (coordId && 'place:' + coordId === target))));
+      const pending = Boolean(target && (target.startsWith('place:') ? coordId && 'place:' + coordId === target : address === target));
+      el.classList.toggle('pending-target', pending);
+      return pending;
+    }
+
+    function trackPending(el) {
+      if (syncPending(el)) pendingNodes.add(el);
+      else pendingNodes.delete(el);
     }
 
     function content(el, card, n, outline) {
@@ -4850,15 +5147,17 @@
         : placesOf(home, { id: coordId(occurrence), coord: card.address, tree: state.tree.tree }, appearance);
       const others = Math.max(0, (occurrence?.places ?? places.list.length) - places.list.length);
       const exits = n.lod === 'focus' && !appearance.missing ? crossingExits(card) : [];
-      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, external, card.excerpt, occurrence?.repeatCount, occurrence?.gloss, others, placesKey(places), appearanceSignature(appearance), JSON.stringify(exits)].join('\u0001');
+      const linkedIn = state.linkedIn?.has(n.address);
+      const linkedOut = state.linkedOut?.has(n.address);
+      const signature = [n.lod, n.role, linkedIn, linkedOut, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, external, card.excerpt, occurrence?.repeatCount, occurrence?.gloss, others, placesKey(places), appearanceSignature(appearance), JSON.stringify(exits)].join('\u0001');
       setClass(el, ['node', n.lod, 'role-' + n.role,
         appearance.missing ? 'missing' : '',
         card.edge === 'root' ? 'root ' + card.kind : '',
         card.type && card.type !== 'idea' ? 'type-' + card.type + hubClass(card) : '',
         card.facet ? 'model-part' : '',
         n.folded ? 'folded' : '',
-        state.linkedIn && state.linkedIn.has(n.address) ? 'in' : '',
-        state.linkedOut && state.linkedOut.has(n.address) ? 'out' : '',
+        linkedIn ? 'in' : '',
+        linkedOut ? 'out' : '',
         spreads.has(home) ? 'on-table' : '',
       ].filter(Boolean).join(' '));
       if (el.dataset.sig === signature) return;
@@ -4923,19 +5222,21 @@
       const appearance = cardAppearance(card, { host: state.conn?.tree });
       const { missing } = appearance;
       const origin = missing || appearance.foreign || st.origin === 'root' ? st.origin : 'native';
+      const linkedIn = state.linkedIn?.has(n.address);
+      const linkedOut = state.linkedOut?.has(n.address);
       setClass(el, ['node', n.lod, 'role-' + n.role, 'station', origin, st.role,
         missing ? 'missing' : '', st.portal ? 'portal' : '', st.gloss ? 'glossed' : '',
         card.type && card.type !== 'idea' ? 'type-' + card.type + hubClass(card) : '',
         card.facet ? 'model-part' : '',
         n.folded ? 'folded' : '',
-        state.linkedIn && state.linkedIn.has(n.address) ? 'in' : '',
-        state.linkedOut && state.linkedOut.has(n.address) ? 'out' : '',
+        linkedIn ? 'in' : '',
+        linkedOut ? 'out' : '',
       ].filter(Boolean).join(' '));
       // Every coordinate of the Card on its top row, as on any card; a missing mount has only its own.
       const here = { id: st.id, coord: card.address, tree: thisTree() };
       const places = missing ? { list: [{ ...here, home: false, current: true, status: 'missing' }], complete: true } : placesOf(st.home, here, appearance);
       const others = missing ? 0 : Math.max(0, (st.places || 1) - places.list.length);
-      const signature = [n.lod, n.role, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, card.excerpt, st.home, st.status, st.gloss, st.portal?.kind, st.portal?.tree, st.places, st.repeatCount, st.isFiling, others, placesKey(places), appearanceSignature(appearance)].join('\u0001');
+      const signature = [n.lod, n.role, linkedIn, linkedOut, n.folded, card.address, card.title, card.type, card.facet, card.emphasis, card.level, card.form, card.inbound, card.excerpt, st.home, st.status, st.gloss, st.portal?.role, st.portal?.cards, st.portal?.tree, st.places, st.repeatCount, st.isFiling, others, placesKey(places), appearanceSignature(appearance)].join('\u0001');
       if (el.dataset.sig === signature) return;
       el.dataset.sig = signature;
       el.title = (missing ? `Missing mount: ${st.home} was deleted at home` : `${card.title} · from ${st.home}`)
@@ -5039,6 +5340,8 @@
       );
     }
 
+    const requestHoverPaint = onNextFrame(() => { if (view && onMap()) paintEdges(drawn); });
+
     function make(n) {
       const address = n.address;
       const bundle = n.kind === 'bundle';
@@ -5058,8 +5361,8 @@
           if (occurrence?.is_filing === false) openStation(address);
           else go(home);
         },
-        onpointerenter: bundle ? null : () => { hovered = address; paintEdges(drawn); },
-        onpointerleave: bundle ? null : () => { if (hovered === address) { hovered = null; paintEdges(drawn); } },
+        onpointerenter: bundle ? null : () => { hovered = address; requestHoverPaint(); },
+        onpointerleave: bundle ? null : () => { if (hovered === address) { hovered = null; requestHoverPaint(); } },
       });
       if (!bundle && !state.conn) wireDrag(el, address);
       if (!bundle) wireCardStyle(el, () => {
@@ -5085,26 +5388,28 @@
      *  view, refresh them, and drop the rest; a Card that left the lens fades out first. */
     function sync(want, born, start) {
       const outline = state.outline;
-      for (const n of view.nodes) {
-        if (!want.has(n.address)) continue;
-        let el = els.get(n.address);
+      const marked = spanActive();
+      for (const id of want) {
+        const n = view.index.get(id);
+        if (!n) continue;
+        let el = els.get(id);
         if (!el) {
           el = make(n);
-          if (born.has(n.address)) el.classList.add('entering');
+          if (born.has(id)) el.classList.add('entering');
           // A new element starts where the move starts, never at the plane's corner.
-          const g = start.get(n.address) || n;
+          const g = start.get(id) || n;
           el.ztAt = `translate(${g.x}px, ${g.y}px)`;
           el.style.transform = el.ztAt;
         }
         if (n.kind === 'bundle') bundleContent(el, n);
         else {
-          const card = outline.card.get(n.address);
+          const card = outline.card.get(id);
           el.dataset.address = card.address;
-          if (state.byCoordId.has(n.address)) el.dataset.coordId = n.address;
+          if (state.byCoordId.has(id)) el.dataset.coordId = id;
           else delete el.dataset.coordId;
           content(el, card, n, outline);
-          syncPending(el);
-          el.classList.toggle('in-span', span.has(card.address));
+          trackPending(el);
+          el.classList.toggle('in-span', marked && spanMark.coordIds.has(id));
           if (partStarts.has(n.address)) el.dataset.part = partStarts.get(n.address);
           else delete el.dataset.part;
         }
@@ -5116,19 +5421,24 @@
       for (const [address, el] of els) {
         if (want.has(address)) continue;
         els.delete(address);
+        if (pendingNodes.delete(el)) el.classList.remove('pending-target');
         if (view.index.has(address)) el.remove(); // still in the lens, only out of view
         else { el.classList.add('leaving'); leaving.push(el); }
       }
     }
 
+    function clearMarks() {
+      clearTimeout(marks);
+      marks = 0;
+      for (const el of els.values()) if (el.classList.contains('entering')) el.classList.remove('entering');
+      for (const el of leaving) el.remove();
+      leaving = [];
+    }
+
     /** One timer per render settles every mark it set (#240). */
     function settleMarks() {
       clearTimeout(marks);
-      marks = setTimeout(() => {
-        for (const el of els.values()) el.classList.remove('entering');
-        for (const el of leaving) el.remove();
-        leaving = [];
-      }, 400);
+      marks = setTimeout(clearMarks, 400);
     }
 
     /** Where the camera should be: a view that fits is centred and stays still; a larger
@@ -5167,6 +5477,30 @@
       }
     }
 
+    function edgeEnd(edge, end) {
+      const value = edge[end];
+      return edge[`${end}_coord_id`] || edge[`${end}_placement_id`] || coordId(value)
+        || (typeof value === 'string' ? keyOf(value) : null);
+    }
+
+    function connectionIndex(outline) {
+      if (outline.incidentEdges) return outline.incidentEdges;
+      let index = legacyIncidentEdges.get(outline);
+      if (index) return index;
+      index = new Map();
+      for (const edge of state.tree.coordEdges ?? state.conn?.tree.connections ?? []) {
+        const from = edgeEnd(edge, 'from');
+        const to = edgeEnd(edge, 'to');
+        if (!from || !to || from === to) continue;
+        for (const id of [from, to]) {
+          if (!index.has(id)) index.set(id, []);
+          index.get(id).push(edge);
+        }
+      }
+      legacyIncidentEdges.set(outline, index);
+      return index;
+    }
+
     /** The structure edges and the Pointer's Link arcs that touch a drawn card. */
     function paintEdges(geometry) {
       const edges = $('#edges');
@@ -5185,7 +5519,8 @@
         if (a && b) put('e' + edge.from + '>' + edge.to, ZtLayout.edgePath(edge, a, b), 'e-' + edge.kind + (edge.hot ? ' hot' : ''));
       }
       const focus = geometry.get(view.focus);
-      if (focus) {
+      // In a Connection projection the lens uses the same assertions that are painted below.
+      if (focus && !state.conn) {
         const near = structural(view.focus);
         for (const address of state.linkedOut || []) {
           const b = geometry.get(address);
@@ -5206,10 +5541,12 @@
           if (b && seen(view.focus, address) && !near.has(address) && !state.termOut.has(address)) put('u' + address, ZtLayout.linkArc(b, focus, 18), 'e-term in');
         }
       }
-      for (const edge of state.tree.coordEdges || []) {
-        const from = keyOf(edge.from);
-        const to = keyOf(edge.to);
-        if (![from, to].includes(view.focus) && ![from, to].includes(hovered)) continue;
+      const incident = connectionIndex(state.outline);
+      const nearbyEdges = new Set(incident.get(view.focus));
+      if (hovered && hovered !== view.focus) for (const edge of incident.get(hovered) || []) nearbyEdges.add(edge);
+      for (const edge of nearbyEdges) {
+        const from = edgeEnd(edge, 'from');
+        const to = edgeEnd(edge, 'to');
         const a = geometry.get(from); const b = geometry.get(to);
         if (a && b && seen(from, to)) put('coord:' + edge.connection_id, ZtLayout.linkArc(a, b, 24), 'e-cross conn hot');
       }
@@ -5220,7 +5557,8 @@
           state.tree.crossIndex = CONN.crossingIndex(state.tree.crossings);
           state.tree.crossIndexOf = state.tree.crossings;
         }
-        for (const line of CONN.visibleCrossings(state.tree.crossIndex, view.focus, hovered, state.crossEdges, state.crossSourceTreeId)) {
+        const sourceTreeId = state.crossEdges ? state.crossSourceTreeId : null;
+        for (const line of CONN.visibleCrossings(state.tree.crossIndex, view.focus, hovered, state.crossEdges, sourceTreeId)) {
           const candidates = (id, at, targets) => targets.length ? targets : [keyOf(at), id];
           const fromKeys = candidates(line.fromId, line.from, line.fromTargets);
           const toKeys = candidates(line.toId, line.to, line.toTargets);
@@ -5252,7 +5590,7 @@
         }
       }
       const over = hovered && hovered !== view.focus ? geometry.get(hovered) : null;
-      if (over) {
+      if (over && !state.conn) {
         const near = structural(hovered);
         const split = ZtLayout.edgeSplit(state.outline.card.get(hovered), state.termEdges);
         for (const target of split.links) {
@@ -5270,12 +5608,9 @@
     /** Cards the tree structure already ties to `address`; a Link arc to one adds nothing. */
     function structural(address) {
       const outline = state.outline;
-      const up = outline.up.get(address);
-      const tied = new Set([...outline.kids.get(address), up, outline.card.get(address).parent]);
-      for (const sibling of up != null ? outline.kids.get(up) : []) {
-        if (outline.card.get(sibling).parent === address) tied.add(sibling);
-      }
-      return tied;
+      const { directOf, sidesOf } = mapStructure(outline);
+      return new Set([outline.up.get(address), outline.card.get(address)?.parent,
+        directOf.get(address), ...(sidesOf.get(address) || [])]);
     }
 
     /** The lens nodes the camera sees, each at its geometry in `geometry` (#241). */
@@ -5291,6 +5626,7 @@
     function cull() {
       if (!view || !focusOf() || state.mode !== 'map') return;
       sync(inView(drawn, cam), new Set(), drawn);
+      if (hovered && !els.has(hovered)) hovered = null;
       place(drawn);
       paintEdges(drawn);
     }
@@ -5299,11 +5635,11 @@
       const id = ++frame;
       gliding = true;
       const t0 = performance.now();
+      const geometry = new Map(to);
       const step = (now) => {
         if (id !== frame) return;
         const t = ms <= 0 || reduceMotion() ? 1 : Math.min(1, (now - t0) / ms);
         const e = 1 - Math.pow(1 - t, 3);
-        const geometry = new Map(to);
         for (const address of moving) {
           const a = from.get(address); const b = to.get(address);
           geometry.set(address, { x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e), w: b.w, h: b.h });
@@ -5319,6 +5655,13 @@
       requestAnimationFrame(step);
     }
 
+    function stopMotion() {
+      ++frame;
+      gliding = false;
+      if (culling) cancelAnimationFrame(culling);
+      culling = 0;
+    }
+
     /** What the lens centres on: the open Card, or at a station the station's own summary. */
     function focusOf() {
       if (state.conn && state.mode === 'map') return state.conn.focusCard;
@@ -5328,11 +5671,12 @@
     }
 
     function render() {
+      spanActive();
       const card = focusOf();
       const outline = state.outline;
       if (!card || !outline) return;
       const focus = (state.conn || !state.activeCoordId) ? keyOf(card.address) : state.activeCoordId;
-      const homeKey = (at) => keyOf(state.tree.byHome?.get(at) || at);
+      const homeKey = (at) => state.tree.byHome?.get(at) ?? keyOf(at);
       const inTree = (key) => outline.card.has(key) && key !== focus;
       // A Model Card's Links to its own parts are its table of contents (its 结构 list), not its
       // reasoning: they draw no pointer thread (#203).
@@ -5368,59 +5712,80 @@
       state.linkedIn = new Set(arcs.in);
       state.termOut = new Set(arcs.termOut);
       state.termIn = new Set(arcs.termIn);
-      const fresh = !view || view.tree !== state.tree.tree;
+      const host = mapHostId();
+      const fresh = !view || view.tree !== state.tree.tree || view.host !== host;
       if (fresh || windowsFor !== focus) { windows = {}; windowsFor = focus; }
       view = ZtLayout.focusLens(outline, focus, {
         links: arcs.lens, expandAll: state.expandAll, windows,
       });
       view.tree = state.tree.tree;
-      span = spanSet();
+      view.host = host;
 
-      const from = fresh ? new Map() : new Map(drawn);
       const to = new Map(view.nodes.map((n) => [n.address, { x: n.x, y: n.y, w: n.w, h: n.h }]));
+      // Reading needs legible type: navigating out of a zoomed-out overview zooms back in.
+      const k = fresh || cam.k < 0.8 ? 1 : cam.k;
+      const target = cameraTarget(k);
+      const from = fresh ? new Map() : new Map(drawn);
       if (fresh) {
+        hovered = null;
         for (const el of els.values()) el.remove();
         for (const path of paths.values()) path.remove();
         els.clear(); paths.clear();
+        pendingNodes.clear();
       }
       // A newly shown card slides out from behind its nearest card already on screen.
-      const born = new Set();
-      for (const n of view.nodes) {
-        if (from.has(n.address)) continue;
-        if (!fresh) born.add(n.address);
-        let at = n.kind === 'bundle' ? n.parent : outline.up.get(n.address);
-        while (at != null && !from.has(at)) at = outline.up.get(at);
-        const origin = at != null ? from.get(at) : null;
-        if (origin) from.set(n.address, { x: origin.x, y: origin.y, w: n.w, h: n.h });
+      if (!fresh) {
+        for (const n of view.nodes) {
+          if (from.has(n.address)) continue;
+          let at = n.kind === 'bundle' ? n.parent : outline.up.get(n.address);
+          while (at != null && !from.has(at)) at = outline.up.get(at);
+          const origin = at != null ? from.get(at) : null;
+          if (origin) from.set(n.address, { x: origin.x, y: origin.y, w: n.w, h: n.h });
+        }
       }
       if (hovered && !to.has(hovered)) hovered = null;
       const edges = $('#edges');
       edges.setAttribute('width', view.bounds.w + 400);
       edges.setAttribute('height', view.bounds.h + 40);
-      // Reading needs legible type: navigating out of a zoomed-out overview zooms back in.
-      const k = fresh || cam.k < 0.8 ? 1 : cam.k;
-      const target = cameraTarget(k);
-      // Draw what the camera sees now and where it goes, so the glide shows its whole path.
-      const want = new Set([...inView(from, cam), ...inView(to, target)]);
-      sync(want, born, from);
-      settleMarks();
       const { w: vw, h: vh } = viewportSize();
       const a = ZtLayout.worldRect(cam, vw, vh);
       const b = ZtLayout.worldRect(target, vw, vh);
       const x = Math.min(a.x, b.x); const y = Math.min(a.y, b.y);
       const plan = ZtLayout.glidePlan(from, to, { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y }, GLIDE_LIMIT);
-      if (fresh || plan.snap || reduceMotion()) glide(to, to, new Set(), target, target, 0);
-      else glide(from, to, plan.moving, { ...cam }, target, 360);
+      if (fresh || plan.snap || reduceMotion()) {
+        stopMotion();
+        const want = inView(to, target);
+        if (hovered && !want.has(hovered)) hovered = null;
+        drawn = to;
+        Object.assign(cam, target);
+        sync(want, new Set(), to);
+        clearMarks();
+        place(to);
+        paintEdges(to);
+        applyPlaneTransforms();
+        return;
+      }
+      const born = new Set([...to.keys()].filter((id) => !drawn.has(id)));
+      // Draw what the camera sees now and where it goes, so the glide shows its whole path.
+      const want = new Set([...inView(from, cam), ...inView(to, target)]);
+      sync(want, born, from);
+      settleMarks();
+      glide(from, to, plan.moving, { ...cam }, target, 360);
     }
 
     return {
       render,
+      stopMotion,
       markPending() {
-        for (const el of els.values()) syncPending(el);
-        for (const el of leaving) syncPending(el);
+        for (const el of pendingNodes) el.classList.remove('pending-target');
+        pendingNodes.clear();
+        const target = state.navigation?.pending && state.navigation.pendingTarget;
+        if (!target) return;
+        const el = els.get(target.startsWith('place:') ? target.slice(6) : keyOf(target));
+        if (el) trackPending(el);
       },
       // The stage counts the lens's Cards, not its bundles and not the drawn elements.
-      shownCount: () => (view ? view.nodes.filter((n) => n.kind !== 'bundle').length : 0),
+      shownCount: () => view?.shownCount ?? view?.nodes.filter((n) => n.kind !== 'bundle').length ?? 0,
       repaintCrossings() { if (view && onMap()) paintEdges(drawn); },
       fit() {
         if (!view) return;
@@ -5438,15 +5803,25 @@
         if (gliding || culling) return;
         culling = requestAnimationFrame(() => { culling = 0; cull(); });
       },
-      reset() { view = null; drawn = new Map(); },
+      reset() {
+        stopMotion();
+        clearMarks();
+        hovered = null;
+        view = null;
+        drawn = new Map();
+      },
     };
   })();
 
-  function applyCamera() {
+  function applyPlaneTransforms() {
     const cam = camera.map;
     $('#plane').style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.k})`;
     const t = camera.table;
     $('#table-plane').style.transform = `translate(${t.x}px, ${t.y}px) scale(${t.k})`;
+  }
+
+  function applyCamera() {
+    applyPlaneTransforms();
     // The Map draws only what the camera sees (#241): a pan or zoom draws what came into view.
     if (onMap()) map.cameraMoved();
   }
@@ -5945,7 +6320,7 @@
 
   function relatedRows(index, address) {
     const indices = new Set([...preparedTrees.values()].map((entry) => entry[index]));
-    if (state.prepared) indices.add(state.prepared[index]);
+    if (state.prepared?.generation === archiveReadGeneration) indices.add(state.prepared[index]);
     return [...indices].flatMap((rows) => rows.get(address) || []);
   }
 
@@ -8949,6 +9324,7 @@
   }
 
   async function readCardWithPlaces(address, via, revision, signal, { fresh = false } = {}) {
+    const generation = archiveReadGeneration;
     const cards = revision === cardRevision() ? currentCardCache(revision) : null;
     if (fresh) evictCardRead(address, via, revision);
     const key = cardReadKey(revision, address, via, true);
@@ -8958,7 +9334,7 @@
     // abort its request without aborting a reader on the study desk or the board.
     const pending = api(cardReadPath(address, via) + '&places=1', undefined, signal);
     const card = await pending;
-    if (cards && !signal?.aborted && revision === cardRevision() && cards === cardCache.cards
+    if (cards && generation === archiveReadGeneration && !signal?.aborted && revision === cardRevision() && cards === cardCache.cards
       && sameRevision(card, revision)) {
       rememberCardAppearance(card);
       if (!cards.has(key)) lruSet(cards, key, pending, MAX_CARD_CACHE);
@@ -8967,13 +9343,15 @@
   }
 
   function cardAt(address, { via } = {}) {
+    const generation = archiveReadGeneration;
     const revision = cardRevision();
     const cards = currentCardCache(revision);
     const key = cardReadKey(revision, address, via, false);
     const cached = lruGet(cards, cardReadKey(revision, address, via, true)) ?? lruGet(cards, key);
     if (cached) return cached;
     const pending = api(cardReadPath(address, via)).then((card) => {
-      requireCoherent(sameRevision(card, revision) && cardRevision() === revision && cards === cardCache.cards);
+      requireCoherent(generation === archiveReadGeneration && sameRevision(card, revision)
+        && cardRevision() === revision && cards === cardCache.cards);
       rememberCardAppearance(card);
       return card;
     });
@@ -12478,30 +12856,98 @@
   }
 
   // The span marked on the Map: from the open card through an Alt-clicked card on its Direct chain.
-  const spanMark = { from: null, through: null };
-  const nextDirect = (at) => (/[/|]\d+$/.test(at) ? at.replace(/(\d+)$/, (n) => String(Number(n) + 1)) : at.includes('/') ? `${at}|1` : `${at}/1`);
-  function spanCards() {
-    if (!spanMark.from) return [];
-    const cards = [spanMark.from];
-    let at = spanMark.from;
-    for (let step = 0; step < 500 && at !== spanMark.through; step++) { at = nextDirect(at); cards.push(at); }
-    return at === spanMark.through ? cards : [spanMark.from];
+  const spanMark = { treeId: null, revision: null, from: null, through: null, coordIds: new Set() };
+  const mapHostId = () => state.conn?.tree.tree_id ?? state.tree?.tree_id ?? state.prepared?.rawTree?.tree_id ?? state.tree?.tree ?? null;
+  const legacyMapStructure = new WeakMap();
+  function mapStructure(outline) {
+    if (outline.directOf && outline.sidesOf) return outline;
+    let structure = legacyMapStructure.get(outline);
+    if (structure) return structure;
+    const directOf = new Map();
+    const sidesOf = new Map();
+    for (const [id, { parent, edge }] of outline.card) {
+      if (parent == null) continue;
+      if (edge === 'direct') directOf.set(parent, id);
+      if (edge === 'side') {
+        if (!sidesOf.has(parent)) sidesOf.set(parent, []);
+        sidesOf.get(parent).push(id);
+      }
+    }
+    structure = { directOf, sidesOf };
+    legacyMapStructure.set(outline, structure);
+    return structure;
   }
-  const spanSet = () => new Set(spanCards());
+
+  function resetSpanMark() {
+    Object.assign(spanMark, { treeId: null, revision: null, from: null, through: null });
+    spanMark.coordIds.clear();
+  }
+
+  function spanActive() {
+    if (!spanMark.from) return false;
+    if (spanMark.treeId === mapHostId() && spanMark.revision === state.revision) return true;
+    resetSpanMark();
+    return false;
+  }
+
+  const nextDirect = (at) => (/[/|]\d+$/.test(at) ? at.replace(/(\d+)$/, (n) => String(Number(n) + 1)) : at.includes('/') ? `${at}|1` : `${at}/1`);
+  const spanRows = () => state.outline?.byCoordId ?? state.byCoordId;
+  const isFilingStation = (row) => !!row && row.status !== 'missing' && row.is_filing !== false;
+  function resolveSpan(from, through) {
+    const ids = new Set();
+    const rows = spanRows();
+    if (!rows.size) {
+      let at = from;
+      for (let step = 0; step <= 500; step++, at = nextDirect(at)) {
+        ids.add(at);
+        if (at === through) return ids;
+      }
+      return null;
+    }
+    const outline = state.outline;
+    if (!outline) return null;
+    const filingId = (address) => {
+      const id = outline.byHome?.get(address) ?? state.tree?.byHome?.get(address)
+        ?? outline.byCoord?.get(address) ?? state.tree?.byCoord?.get(address) ?? address;
+      return isFilingStation(rows.get(id)) ? id : null;
+    };
+    const first = filingId(from);
+    const last = filingId(through);
+    if (first == null || last == null) return null;
+    const { directOf } = mapStructure(outline);
+    const seen = new Set();
+    for (let at = first; at != null && !seen.has(at); at = directOf.get(at)) {
+      seen.add(at);
+      if (isFilingStation(rows.get(at))) ids.add(at);
+      if (at === last) return ids;
+    }
+    return null;
+  }
+
+  function spanCards() {
+    if (!spanActive()) return [];
+    const rows = spanRows();
+    return [...spanMark.coordIds].map((id) => rows.get(id)?.home_address ?? id);
+  }
   function paintSpan() {
-    const marked = spanSet();
-    for (const el of document.querySelectorAll('#nodes .node')) el.classList.toggle('in-span', marked.has(el.dataset.address));
+    const marked = spanActive();
+    for (const el of document.querySelectorAll('#nodes .node')) {
+      el.classList.toggle('in-span', marked && spanMark.coordIds.has(el.dataset.coordId ?? el.dataset.address));
+    }
   }
   function markSpan(address) {
     if (!state.card) return;
-    Object.assign(spanMark, { from: state.card.address, through: address });
-    if (spanCards().length === 1 && address !== state.card.address) {
-      Object.assign(spanMark, { from: null, through: null });
-      toast(`${address} is not on the Direct chain after ${state.card.address}`);
+    const from = state.card.address;
+    const coordIds = resolveSpan(from, address);
+    if (coordIds) {
+      Object.assign(spanMark, { treeId: mapHostId(), revision: state.revision, from, through: address, coordIds });
+    } else {
+      resetSpanMark();
+      toast(`${address} is not on the Direct chain after ${from}`);
     }
     paintSpan();
   }
-  function clearSpan() { Object.assign(spanMark, { from: null, through: null }); paintSpan(); }
+  function clearSpan() { resetSpanMark(); paintSpan(); }
 
   /** Indent or outdent the open card, or the marked span that starts at it. */
   function outline(tool, through) {
@@ -12824,12 +13270,12 @@
       // Arrows walk the Coordinate structure, including repeated occurrences of the same Card.
       if (occurrence && ['u', 'ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight'].includes(event.key)) {
         const id = coordId(occurrence);
-        const edge = event.key === 'ArrowDown' ? 'direct' : event.key === 'ArrowRight' ? 'side' : null;
-        const next = edge
-          ? [...state.byCoordId.values()].find((row) => coordParent(row) === id && row.edge === edge)
-          : state.byCoordId.get(coordParent(occurrence));
+        const down = event.key === 'ArrowDown', right = event.key === 'ArrowRight';
+        const nextId = down ? state.outline?.directOf?.get(id)
+          : right ? state.outline?.sidesOf?.get(id)?.[0] : coordParent(occurrence);
+        const next = state.byCoordId.get(nextId);
         if (next) return run(() => openStation(coordId(next)));
-        if (subject.connection || edge) return;
+        if (subject.connection || down || right) return;
       }
       if (subject.connection) {
         const s = occurrence;
@@ -12968,10 +13414,11 @@
   // ------------------------------------------------------------------ boot
   async function watchForChanges() {
     if (document.hidden || state.editing) return;
+    const generation = archiveReadGeneration;
     try {
       const overview = await api('overview');
-      if (overview.revision < state.revision
-        || (refreshFlight?.revision != null && overview.revision < refreshFlight.revision)) return;
+      if (generation !== archiveReadGeneration || overview.revision < state.revision
+        || (refreshFlight?.generation === generation && overview.revision < refreshFlight.revision)) return;
       // A switch turned off or back on shows on this poll, even when no Card changed.
       applyFeatures(overview);
       if (overview.fingerprint !== state.fingerprint || overview.revision !== state.revision
@@ -12996,9 +13443,15 @@
     $('#cross-toggle').addEventListener('click', () => setCrossEdges(!state.crossEdges));
     // The subtree tabs sit just under the stage bar, however many rows its tools take.
     if (typeof ResizeObserver === 'function') {
-      new ResizeObserver(() => {
-        $('#subtree-switcher').style.top = `${$('.stage-bar').offsetHeight - 2}px`;
-      }).observe($('.stage-bar'));
+      const stageBar = $('.stage-bar');
+      new ResizeObserver(([entry]) => {
+        const box = entry?.borderBoxSize;
+        barHeight = box?.[0]?.blockSize ?? box?.blockSize ?? entry?.contentRect?.height ?? stageBar.offsetHeight;
+        const switcher = $('#subtree-switcher');
+        switcher.style.top = `${barHeight - 2}px`;
+        switcherVisible = !switcher.hidden;
+        switcherHeight = switcherVisible ? switcher.offsetHeight ?? 0 : 0;
+      }).observe(stageBar);
     }
     $('#cross-source').addEventListener('keydown', (event) => event.stopPropagation());
     $('#cross-source').addEventListener('change', (event) => {

@@ -181,7 +181,7 @@ impl TestHome {
 
 impl Drop for TestHome {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.archive_root.join("zt.pid"));
+        support::daemon_cleanup::stop_and_wait(&self.archive_root);
     }
 }
 

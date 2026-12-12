@@ -80,6 +80,185 @@
     return tree;
   }
 
+  const coordinateId = (row) => row?.coord_id || row?.placement_id;
+  const coordinateParent = (row) => row.parent_coord_id ?? row.parent_id ?? null;
+  const coordinateSlot = (row) => row.slot ?? (row.edge === 'side' ? sideRank(row.coord) : 0);
+
+  function appendIndex(index, key, value) {
+    if (!index.has(key)) index.set(key, []);
+    index.get(key).push(value);
+  }
+
+  // Keep the station reading order used by the legacy page as input to structureRanges.
+  // Side branches come before the next Direct successor, except at the tree root.
+  function coordinateStructureOrder(root, byCoordId, directOf, sidesOf) {
+    const order = new Set();
+    const stack = root == null ? [] : [root];
+    while (stack.length) {
+      const id = stack.pop();
+      if (order.has(id)) continue;
+      order.add(id);
+      const direct = directOf.get(id);
+      if (id !== root && direct != null) stack.push(direct);
+      const sides = sidesOf.get(id) || [];
+      for (let i = sides.length - 1; i >= 0; i -= 1) stack.push(sides[i]);
+      if (id === root && direct != null) stack.push(direct);
+    }
+    for (const id of byCoordId.keys()) order.add(id);
+    return order;
+  }
+
+  function coordinateOutlineShape(root, structureOrder, byCoordId, directOf, sidesOf) {
+    const kids = new Map();
+    const up = new Map();
+    const depth = new Map();
+    const order = [];
+    const visit = (start, parent) => {
+      up.set(start, parent);
+      const stack = [start];
+      while (stack.length) {
+        const id = stack.pop();
+        depth.set(id, (depth.get(up.get(id)) ?? -1) + 1);
+        order.push(id);
+        const children = [];
+        kids.set(id, children);
+        const starts = id === root || byCoordId.get(id).edge === 'root'
+          ? [directOf.get(id)] : sidesOf.get(id) || [];
+        for (const first of starts) {
+          for (let child = first; child != null && !up.has(child); child = directOf.get(child)) {
+            up.set(child, id);
+            children.push(child);
+          }
+        }
+        for (let i = children.length - 1; i >= 0; i -= 1) stack.push(children[i]);
+      }
+    };
+    if (root != null) visit(root, null);
+    for (const id of structureOrder) {
+      if (up.has(id)) continue;
+      kids.get(root).push(id);
+      visit(id, root);
+    }
+    return { order, kids, up, depth };
+  }
+
+  function coordinateConnections(connections, byCoordId) {
+    const incidentEdges = new Map();
+    const outgoing = new Map();
+    const incoming = new Map();
+    const addNeighbor = (index, id, neighbor) => {
+      if (!index.has(id)) index.set(id, new Set());
+      index.get(id).add(neighbor);
+    };
+    const link = (from, to) => {
+      addNeighbor(outgoing, from, to);
+      addNeighbor(incoming, to, from);
+    };
+    for (const edge of connections || []) {
+      const from = edge.from_coord_id || edge.from_placement_id || coordinateId(edge.from) || edge.from;
+      const to = edge.to_coord_id || edge.to_placement_id || coordinateId(edge.to) || edge.to;
+      if (from === to || !byCoordId.has(from) || !byCoordId.has(to)) continue;
+      appendIndex(incidentEdges, from, edge);
+      appendIndex(incidentEdges, to, edge);
+      link(from, to);
+      if (edge.direction !== 'directed') link(to, from);
+    }
+    return { incidentEdges, outgoing, incoming };
+  }
+
+  /** Build the Map outline and occurrence indexes using stable Coordinate IDs. */
+  function coordinateOutline(rows, summaries, connections) {
+    const byCoordId = new Map();
+    let root;
+    for (const row of rows) {
+      const id = coordinateId(row);
+      if (!id) continue;
+      byCoordId.set(id, row);
+      if (row.edge === 'root') root ??= id;
+    }
+    root ??= byCoordId.keys().next().value;
+    const byCoord = new Map();
+    const directOf = new Map();
+    const sidesOf = new Map();
+    const repeatCount = new Map();
+    const coordinatesByCard = new Map();
+    const filingByCardId = new Map();
+    for (const [id, row] of byCoordId) {
+      byCoord.set(row.coord, id);
+      if (row.home_address != null) appendIndex(coordinatesByCard, row.home_address, row);
+      if (row.card_id) {
+        repeatCount.set(row.card_id, (repeatCount.get(row.card_id) || 0) + 1);
+        if (row.is_filing) filingByCardId.set(row.card_id, id);
+      }
+      const parent = coordinateParent(row);
+      if (parent == null) continue;
+      if (row.edge === 'direct') directOf.set(parent, id);
+      if (row.edge === 'side') appendIndex(sidesOf, parent, id);
+    }
+    for (const sides of sidesOf.values()) {
+      sides.sort((a, b) => coordinateSlot(byCoordId.get(a)) - coordinateSlot(byCoordId.get(b)));
+    }
+
+    const structureOrder = coordinateStructureOrder(root, byCoordId, directOf, sidesOf);
+    const { order, kids, up, depth } = coordinateOutlineShape(root, structureOrder, byCoordId, directOf, sidesOf);
+    const byHome = new Map(); // Home address to the preferred Coordinate ID.
+    for (const id of order) {
+      const row = byCoordId.get(id);
+      const home = row.home_address;
+      if (row.status === 'missing' || home == null) continue;
+      if (row.is_filing === true || !byHome.has(home)) byHome.set(home, id);
+    }
+    const { incidentEdges, outgoing, incoming } = coordinateConnections(connections, byCoordId);
+    const resolveTarget = (address) => byHome.get(address) ?? address;
+    const stationProjection = summaries == null;
+    const card = new Map();
+    for (const id of structureOrder) {
+      const row = byCoordId.get(id);
+      const missing = row.status === 'missing';
+      const summary = missing ? undefined : summaries?.get(row.home_address);
+      const repeats = repeatCount.get(row.card_id) ?? 1;
+      const node = {
+        type: row.type || 'idea', facet: row.facet ?? null, emphasis: row.emphasis ?? null,
+        level: row.level ?? null, form: row.form ?? null, excerpt: row.excerpt || '',
+        ...summary,
+        title: summary?.title ?? (row.title || row.home_address || ''),
+        address: row.coord, homeAddress: row.home_address, parent: coordinateParent(row),
+        edge: row.edge, slot: coordinateSlot(row),
+        coordinate: stationProjection ? row : { ...row, repeatCount: repeats },
+        links: stationProjection && !missing ? [...(outgoing.get(id) || [])] : (summary?.links || []).map(resolveTarget),
+        inbound: stationProjection ? incoming.get(id)?.size ?? 0 : summary?.inbound ?? 0,
+        kinds: Object.fromEntries(Object.entries(summary?.kinds || {}).map(([at, kind]) => [resolveTarget(at), kind])),
+        term_use_targets: (summary?.term_use_targets || []).map(resolveTarget),
+        ordinary_and_term: (summary?.ordinary_and_term || []).map(resolveTarget),
+      };
+      if (stationProjection) {
+        node.station = {
+          ...row, id, home: row.home_address, cardId: row.card_id, role: row.home_role ?? row.role,
+          origin: row.edge === 'root' ? 'root' : row.origin || 'mount', status: row.status || 'live',
+          places: row.places ?? repeats, repeatCount: repeats, isFiling: Boolean(row.is_filing),
+        };
+      }
+      card.set(id, node);
+    }
+
+    const size = new Map();
+    const prefixSize = new Map();
+    const kidIndex = new Map();
+    for (let i = order.length - 1; i >= 0; i -= 1) {
+      const id = order[i];
+      const prefix = indexKids(kids.get(id), size, kidIndex);
+      prefixSize.set(id, prefix);
+      size.set(id, prefix[prefix.length - 1]);
+    }
+    const structure = structureRanges(card);
+    const tree = {
+      root, card, kids, up, depth, size, order, prefixSize, kidIndex, structureRanges: structure,
+      byCoordId, byCoord, byHome, coordinatesByCard, filingByCardId, directOf, sidesOf, repeatCount, incidentEdges,
+    };
+    lensIndexes.set(tree, { prefixSize, kidIndex, structure });
+    return tree;
+  }
+
   function indexKids(kids, size, kidIndex) {
     const prefix = [0];
     for (let i = 0; i < kids.length; i += 1) {
@@ -163,7 +342,7 @@
    * grandchildren, and the focus's in-tree Link targets with their own paths. Everything
    * else is folded into a "+N" count on its nearest shown ancestor.
    *
-   * Returns { nodes: [{address, lod, x, y, w, h, folded, role}], edges: [...], bounds }.
+   * Returns the nodes, edges, bounds and `shownCount` (the number of Cards outside bundles).
    */
   function focusLens(tree, focus, options = {}) {
     const { links = [], expandAll = false, windows = {} } = options;
@@ -241,6 +420,7 @@
     const lodOf = (address) => (address === focus ? 'focus' : near.has(address) ? 'near' : 'slip');
 
     const nodes = [];
+    let shownCount = 0;
     const index = new Map();
     const columns = [];
     // The root's own run of Direct successors continues the root's column downward, as
@@ -301,38 +481,52 @@
       };
       index.set(address, node);
       nodes.push(node);
+      shownCount += 1;
       maxX = Math.max(maxX, node.x + w);
-      let bottom = y + h;
-      let childY = d === 0 ? y + h + GAP_Y[lod] : y;
-      for (const row of rows) {
-        if (typeof row === 'string') {
-          childY = place(row, childY);
-          bottom = Math.max(bottom, childY);
-          childY += GAP_Y[lodOf(row)];
-          continue;
-        }
-        // A riffle shows the slips just behind the bundle: the window starts at a bundle below
-        // the anchor and ends at a bundle above it.
-        const bundle = {
-          kind: 'bundle', address: `bundle:${address}:${row.from}`, parent: address, up: address,
-          from: kids[row.from], through: kids[row.through], fromIndex: row.from, throughIndex: row.through,
-          count: row.through - row.from + 1, cards: row.cards,
-          anchor: row.from > list.anchor ? row.from + WINDOW_RADIUS : row.through - WINDOW_RADIUS,
-          lod: 'bundle', role: 'context', folded: 0, depth: d + 1,
-          x: colX[Math.max(0, d)], y: childY, w: LOD.bundle.w, h: LOD.bundle.h,
-        };
-        if (!bundlesByParent.has(address)) bundlesByParent.set(address, []);
-        bundlesByParent.get(address).push(bundle);
-        index.set(bundle.address, bundle);
-        nodes.push(bundle);
-        maxX = Math.max(maxX, bundle.x + bundle.w);
-        childY = bundle.y + bundle.h;
-        bottom = Math.max(bottom, childY);
-        childY += GAP_Y.bundle;
-      }
-      return bottom;
+      return {
+        address, lod, d, kids, list, rows, next: 0, bottom: y + h,
+        childY: d === 0 ? y + h + GAP_Y[lod] : y,
+      };
     };
-    const maxY = place(tree.root, 0);
+    const root = place(tree.root, 0);
+    const stack = [root];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const { address, d, kids, list, rows, childY } = frame;
+      if (frame.next === rows.length) {
+        stack.pop();
+        const parent = stack[stack.length - 1];
+        if (parent) {
+          parent.bottom = Math.max(parent.bottom, frame.bottom);
+          parent.childY = frame.bottom + GAP_Y[frame.lod];
+        }
+        continue;
+      }
+      const row = rows[frame.next++];
+      if (typeof row === 'string') {
+        stack.push(place(row, childY));
+        continue;
+      }
+      // A riffle shows the slips just behind the bundle: the window starts at a bundle below
+      // the anchor and ends at a bundle above it.
+      const bundle = {
+        kind: 'bundle', address: `bundle:${address}:${row.from}`, parent: address, up: address,
+        from: kids[row.from], through: kids[row.through], fromIndex: row.from, throughIndex: row.through,
+        count: row.through - row.from + 1, cards: row.cards,
+        anchor: row.from > list.anchor ? row.from + WINDOW_RADIUS : row.through - WINDOW_RADIUS,
+        lod: 'bundle', role: 'context', folded: 0, depth: d + 1,
+        x: colX[Math.max(0, d)], y: childY, w: LOD.bundle.w, h: LOD.bundle.h,
+      };
+      if (!bundlesByParent.has(address)) bundlesByParent.set(address, []);
+      bundlesByParent.get(address).push(bundle);
+      index.set(bundle.address, bundle);
+      nodes.push(bundle);
+      maxX = Math.max(maxX, bundle.x + bundle.w);
+      const bundleBottom = bundle.y + bundle.h;
+      frame.bottom = Math.max(frame.bottom, bundleBottom);
+      frame.childY = bundleBottom + GAP_Y.bundle;
+    }
+    const maxY = root.bottom;
 
     // Structure edges follow the addresses: a Direct successor hangs below its predecessor
     // in the same column, a Side successor branches right from its Card. A Card whose
@@ -378,7 +572,7 @@
         hot: onChain(node.address) && onChain(from),
       });
     }
-    return { nodes, index, edges, focus, bounds: { w: maxX, h: maxY } };
+    return { nodes, index, edges, focus, bounds: { w: maxX, h: maxY }, shownCount };
   }
 
   /** SVG path for a structure edge between two placed Cards (see `focusLens`). */
@@ -1333,7 +1527,8 @@
   return {
     worldRect, visible, glidePlan, foldRows, changedTrees, latestOnly, pendingStage, SHELVES, shelves,
     blockLayout, bridgeLayout, blockTree, treeLayout, foldedTreeLayout, demotionOrder, trunks, threadPath, roundedPath, tilt,
-    sideRank, outline, pathTo, focusLens, edgePath, elbow, edgeSplit, isTermEdge, focusEdges, linkArc, constellation, LOD, GUTTER,
+    sideRank, outline, coordinateOutline, pathTo, focusLens, edgePath, elbow, edgeSplit, isTermEdge,
+    focusEdges, linkArc, constellation, LOD, GUTTER,
     TABLE, addressOrder, freeSpot, readingOrder, lineUp, gather, byTree, thread,
     theoryRows, labelsIn, studyStations, theoryRun,
   };

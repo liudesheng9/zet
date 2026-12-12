@@ -3,6 +3,9 @@
 //! by the paired archive, and offers the archive's information read-only on
 //! the command line and through `zt mcp`.
 
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+
 use assert_cmd::Command;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -457,5 +460,5 @@ fn a_card_shows_a_figure_only_after_zet_keeps_it_from_the_archive() {
     assert_eq!(created["isError"], false, "{created}");
     drop(stdin);
     child.wait().unwrap();
-    let _ = fs::remove_file(root.join("zt.pid"));
+    daemon_cleanup::stop_and_wait(&root);
 }

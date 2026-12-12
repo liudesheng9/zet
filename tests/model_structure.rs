@@ -2,6 +2,9 @@
 //! filing or by Link, read and written over MCP and the GUI; and the GUI's rendering of
 //! TeX math and HTML charts in Card bodies.
 
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+
 #[path = "support/writer.rs"]
 mod writer;
 
@@ -91,8 +94,7 @@ impl TestHome {
 
 impl Drop for TestHome {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.archive_root.join("zt.pid"));
-        thread::sleep(Duration::from_millis(80));
+        daemon_cleanup::stop_and_wait(&self.archive_root);
     }
 }
 

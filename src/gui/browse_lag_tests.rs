@@ -905,3 +905,661 @@ fn a_math_unit_and_its_parts_answer_fast_with_multi_level_model_part_citers() {
         "the warm sibling read took {warm_took:?}"
     );
 }
+
+#[test]
+fn snapshot_lazy_indexes_serve_tree_cards_and_card_by_id_without_summaries() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let topic = post(&app, "/api/create", &json!({
+        "kind": "topic", "workspace": "agent", "text": "# Topic\n\nTopic body.\n",
+    }));
+    let child = post(&app, "/api/create", &json!({
+        "kind": "direct", "at": topic["address"], "text": "# Child\n\nChild body.\n",
+    }));
+    post(&app, "/api/create", &json!({
+        "kind": "direct", "at": child["address"], "text": "# Second child\n\nChild body.\n",
+    }));
+
+    // This UUID is also a valid Citation key, used by a different, live Literature Card.
+    let retired_id = "a0000000-0000-4000-8000-000000000001";
+    let unknown_id = "a0000000-0000-4000-8000-000000000002";
+    let mut conn = crate::open_existing_db(temp.path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO cards(citation_key, is_topic, is_lit, bibtex, text, workspace)
+         VALUES (?1, 0, 1, ?2, '# UUID citation', 'agent')",
+        rusqlite::params![retired_id, format!("@book{{{retired_id}, title={{UUID citation}}}}")],
+    )
+    .unwrap();
+    crate::coord::sync_raw_seeded_cards_for_test(&tx).unwrap();
+    tx.execute(
+        "INSERT INTO card_identity(card_id, owner_workspace, status, last_address, last_title, retired_at_rev)
+         VALUES (?1, 'agent', 'retired', 'bk/3', 'Deleted Card', 1)",
+        [retired_id],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+
+    let snapshot = app.snapshot().unwrap();
+    let book_indices: Vec<_> = snapshot.cards
+        .iter()
+        .enumerate()
+        .filter_map(|(index, card)| (snapshot.filing_tree(card) == "bk").then_some(index))
+        .collect();
+    assert_eq!(book_indices.len(), 6);
+    assert_eq!(snapshot.cards_by_tree("bk"), book_indices.as_slice());
+    assert!(snapshot.cards_by_tree("nonexistent").is_empty());
+
+    let expected = &snapshot.by_address["bk/2"];
+    let card_id = snapshot.card_id(expected.row_id).unwrap();
+    let card = snapshot.card_by_id(card_id).expect("live Card by UUID");
+    assert_eq!(card.row_id, expected.row_id);
+    assert_eq!(card.address, "bk/2");
+    assert!(snapshot.by_address[retired_id].is_lit);
+    assert!(snapshot.card_by_id(retired_id).is_none());
+    assert!(snapshot.card_by_id(unknown_id).is_none());
+
+    let raw = snapshot.tree_cards_raw("bk").expect("raw summaries for bk");
+    let fresh = Snapshot::read(temp.path()).unwrap();
+    assert_eq!(Some(raw), fresh.summaries().tree_cards("bk"));
+    assert!(!snapshot.summaries_initialized());
+
+    let live = get(&app, "/api/card", &[("at", card_id)]);
+    assert_eq!(live["address"], "bk/2");
+    assert_eq!(live["card_id"], card_id);
+    let query = BTreeMap::from([("at".to_string(), retired_id.to_string())]);
+    let (status, body) = api_response(app.route(&Method::Get, "/api/card", &query, &Value::Null));
+    assert_eq!(
+        status, 400,
+        "a retired UUID takes precedence over its matching Citation key: {body}",
+    );
+}
+
+#[test]
+fn coordinate_path_recursive_cte_handles_deep_chains_and_integrity_errors() {
+    use crate::coord::{coordinate, coordinate_path, resolve_coordinate_path};
+
+    let temp = tempfile::tempdir().unwrap();
+    crate::initialize_database(temp.path()).unwrap();
+    let mut conn = crate::open_db(temp.path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    let seed = |address: &str, topic: bool| {
+        tx.execute(
+            "INSERT INTO cards(location, is_topic, is_lit, text, workspace)
+             VALUES (?1, ?2, 0, '# Coordinate fixture', 'agent')",
+            rusqlite::params![address, topic],
+        )
+        .unwrap();
+    };
+    for depth in 0..=40 {
+        seed(&format!("0/{depth}"), depth == 0);
+    }
+    seed("0/40|c", false);
+    seed("1/0", true);
+    crate::coord::sync_raw_seeded_cards_for_test(&tx).unwrap();
+    tx.commit().unwrap();
+
+    let side_row = resolve_coordinate_path(&conn, "0/40|c").unwrap();
+    assert_eq!(side_row.slot, Some(3));
+    let (path, statements) = with_sql_trace(&mut conn, |conn| {
+        coordinate_path(conn, &side_row).unwrap()
+    });
+    assert_eq!(path, "0/40|c");
+
+    let first = resolve_coordinate_path(&conn, "0/1").unwrap();
+    let other_root = resolve_coordinate_path(&conn, "1/0").unwrap();
+    let absent_parent = crate::coord::new_uuid().unwrap();
+    let cycle = format!("cycle at Coordinate {}", side_row.coord_id);
+    let check_error = |conn: &rusqlite::Connection, expected: &str| {
+        let row = coordinate(conn, &side_row.coord_id).unwrap().unwrap();
+        assert_eq!(coordinate_path(conn, &row).unwrap_err().to_string(), expected);
+    };
+    // Give each corrupt chain its own rolled-back transaction on this fixture connection.
+    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    for (parent, expected) in [
+        (Some(side_row.coord_id.as_str()), cycle.as_str()),
+        (Some(absent_parent.as_str()), "Coordinate's parent is missing"),
+        (Some(other_root.coord_id.as_str()), "Coordinate's parent is in a different Tree"),
+        (None, "Coordinate does not lead to its Tree root"),
+    ] {
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE coordinates SET parent_coord_id = ?1 WHERE coord_id = ?2",
+            rusqlite::params![parent, first.coord_id],
+        )
+        .unwrap();
+        check_error(&tx, expected);
+        tx.rollback().unwrap();
+    }
+    let tx = conn.transaction().unwrap();
+    tx.execute("UPDATE coordinates SET slot = NULL WHERE coord_id = ?1", [&side_row.coord_id])
+        .unwrap();
+    check_error(&tx, "missing Side slot");
+    tx.rollback().unwrap();
+
+    let coordinate_reads = statements.iter()
+        .filter(|sql| {
+            let normalized = sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            let normalized = normalized.to_ascii_lowercase();
+            normalized.contains("from coordinates") || normalized.contains("join coordinates")
+        })
+        .count();
+    assert!(
+        coordinate_reads <= 1,
+        "resolving a 40-hop chain queried Coordinates {coordinate_reads} times",
+    );
+}
+
+fn archive_with_book_subtree_mount() -> (tempfile::TempDir, Value, Value) {
+    let temp = small_archive();
+    {
+        let conn = crate::open_db(temp.path()).unwrap();
+        crate::regenerate_reverse_links_tx(&conn).unwrap();
+        crate::link_index::rebuild(&conn).unwrap();
+    }
+    let connection = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let tree = connection("create_connection_tree", json!({
+        "title": "Book map", "workspace": "human", "attached_to": "bk",
+    }));
+    assert_eq!(tree["tree"], "bk~1");
+    let mount = connection("add_coordinate", json!({
+        "tree": "bk~1", "parent_coord_id": tree["root_coord_id"], "edge": "direct", "target_at": "bk/2",
+    }));
+    (temp, tree, mount)
+}
+
+#[test]
+fn card_places_lightweight_includes_edge_without_tree_shape() {
+    let (temp, _, mount) = archive_with_book_subtree_mount();
+    crate::connection::run(temp.path(), ACCESS, "add_coordinate", &json!({
+        "tree": "bk~1", "parent_coord_id": mount["coord_id"], "edge": "side", "target_at": "bk/2",
+    }))
+    .unwrap();
+
+    let card_id = mount["card_id"].as_str().unwrap();
+    let mut conn = crate::open_existing_db(temp.path()).unwrap();
+    let (lightweight, statements) = with_sql_trace(&mut conn, |conn| {
+        crate::connection::card_places_lightweight(conn, ACCESS, card_id).unwrap()
+    });
+    assert_eq!(
+        statements.iter().filter(|sql| sql.contains("FROM coordinates WHERE tree_id =")).count(),
+        0,
+        "places must not load a TreeShape: {statements:?}",
+    );
+    let app = app_at(temp.path());
+    let card = get(&app, "/api/card", &[("at", "bk/2"), ("places", "1")]);
+    assert_eq!(card["places"].as_array().unwrap(), &lightweight);
+    assert_eq!(lightweight.len(), 3);
+    for (coord, edge, is_filing, repeat_count) in [
+        ("bk/2", "direct", true, 1),
+        ("bk~1/1", "direct", false, 2),
+        ("bk~1/1|a", "side", false, 2),
+    ] {
+        let row = lightweight.iter().find(|row| row["coord"] == coord)
+            .unwrap_or_else(|| panic!("no place at {coord}: {lightweight:?}"));
+        assert_eq!(row["edge"], edge, "edge at {coord}");
+        assert_eq!(row["is_filing"], is_filing, "filing at {coord}");
+        assert_eq!(row["repeat_count"], repeat_count, "host repeats at {coord}");
+        assert_eq!(row["places"], 3, "total places at {coord}");
+        assert!(row.get("can_edit_card").is_none(), "unexpected Card permission at {coord}");
+    }
+}
+
+#[test]
+fn resolve_place_returns_host_metadata_status_and_revision() {
+    let (temp, tree, mount) = archive_with_book_subtree_mount();
+    crate::connection::run(temp.path(), ACCESS, "create_connection_card", &json!({
+        "tree": "bk~1", "parent_coord_id": mount["coord_id"], "edge": "direct",
+        "title": "Native Card", "body": "Notes from the book map.",
+    }))
+    .unwrap();
+    ops::create_topic(temp.path(), ACCESS, Workspace::Agent, "# Topic\n\nTopic body.\n").unwrap();
+
+    let app = app_at(temp.path());
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    let bookmark = format!("place:{}", mount["coord_id"].as_str().unwrap());
+    let resolve = |at: &str| get(&app, "/api/resolve", &[("at", at)]);
+    let live_revision = crate::link_index::revision(&conn).unwrap();
+    let live = resolve(&bookmark);
+
+    let plan = post(&app, "/api/delete", &json!({"at": "bk/2"}));
+    post(&app, "/api/delete", &json!({
+        "at": "bk/2", "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+    }));
+    let missing_revision = crate::link_index::revision(&conn).unwrap();
+    assert!(missing_revision > live_revision);
+    let missing = resolve(&bookmark);
+
+    assert_eq!(resolve("bk~1#1"), json!({
+        "exists": true, "address": "bk~1#1", "workspace": "human", "title": "Native Card",
+        "kind": "regular", "tree": "bk~1", "summary": null,
+    }));
+    assert_eq!(resolve("bk/1"), json!({
+        "exists": true, "address": "bk/1", "workspace": "agent", "title": "术语表",
+        "kind": "regular", "tree": "bk", "summary": null,
+    }));
+    for (answer, status, address, revision) in [
+        (live, "live", Some("bk/2"), live_revision),
+        (missing, "missing", None, missing_revision),
+    ] {
+        assert_eq!(answer, json!({
+            "exists": true, "coord_id": mount["coord_id"], "card_id": mount["card_id"],
+            "host_tree": "bk~1", "host_tree_id": tree["tree_id"], "host_role": "connection",
+            "status": status, "address": address, "archive_revision": revision,
+        }));
+    }
+
+    let unknown = format!("place:{}", crate::coord::new_uuid().unwrap());
+    assert_eq!(resolve(&unknown), json!({
+        "exists": false, "address": unknown, "ancestor": null, "archive_revision": missing_revision,
+    }));
+}
+
+fn station_view_query(id: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("id".into(), id.into()), ("view".into(), "stations".into())])
+}
+
+fn raw_tree_json(app: &App, query: &BTreeMap<String, String>) -> String {
+    app.raw_get("/api/tree", query)
+        .expect("raw tree route")
+        .unwrap_or_else(|error| panic!("raw tree response: {}", error.message))
+}
+
+#[test]
+fn station_view_returns_identical_flat_json_from_raw_get_and_route() {
+    let (temp, tree, mount) = archive_with_book_subtree_mount();
+    let app = app_at(temp.path());
+    let connection = |tool: &str, args| post(&app, "/api/connection", &json!({"tool": tool, "args": args}));
+    let native = connection("create_connection_card", json!({
+        "tree": "bk~1", "parent_coord_id": mount["coord_id"], "title": "Native note", "body": "Reading notes.",
+    }));
+    let edge = connection("connect_placements", json!({
+        "tree": "bk~1", "from_coord_id": mount["coord_id"], "to_coord_id": native["coord_id"],
+    }));
+    for (address, title) in [("0/0", "First Topic"), ("1/0", "Second Topic")] {
+        let text = format!("# {title}\n\nTopic body.\n");
+        let (at, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, &text).unwrap();
+        assert_eq!(at, address);
+    }
+    let standalone = connection("create_connection_tree", json!({"title": "Standalone"}));
+    assert_eq!(standalone["tree"], "~1");
+
+    let legacy = get(&app, "/api/tree", &[("id", "bk~1")]);
+    let default_query = BTreeMap::from([("id".into(), "bk~1".into())]);
+    let legacy_raw: Value = serde_json::from_str(&raw_tree_json(&app, &default_query)).unwrap();
+    assert_eq!(legacy, legacy_raw);
+    for key in ["cards", "coordinate_cards", "elsewhere", "crossings"] {
+        assert!(legacy.get(key).is_some(), "default tree response lacks {key}");
+    }
+    assert!(legacy.get("placements").is_none());
+    assert_eq!(legacy["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(legacy["coordinate_cards"]["bk/2"]["address"], "bk/2");
+    assert_eq!(legacy["connections"][0]["from"]["coord_id"], edge["from_coord_id"]);
+
+    let mcp = connection("get_connection_tree", json!({"tree": "bk~1"}));
+    assert_eq!(mcp["coordinates"].as_array().unwrap().len(), 3);
+    assert_eq!(mcp["coordinates"], mcp["placements"]);
+    assert_eq!(mcp["root_placement_id"], tree["root_coord_id"]);
+    assert_eq!(mcp["total_placements"], 3);
+    assert_eq!(mcp.get("next_cursor"), Some(&Value::Null));
+    assert!(mcp["counts"].is_string());
+    assert_eq!(mcp["coordinates"][1]["placement_id"], mount["coord_id"]);
+    assert_eq!(mcp["connections"][0]["connection_id"], edge["connection_id"]);
+    assert!(mcp["connections"][0]["sentence"].is_string());
+
+    let query = station_view_query("bk~1");
+    let raw: Value = serde_json::from_str(&raw_tree_json(&app, &query)).unwrap();
+    let (status, routed) = api_response(app.route(&Method::Get, "/api/tree", &query, &Value::Null));
+    assert_eq!(status, 200, "{routed}");
+    assert_eq!(raw, routed);
+    for key in [
+        "tree", "tree_id", "role", "workspace", "title", "untitled", "purpose", "attached_tree_id",
+        "attached_to", "subtree_num", "root_coord_id", "archive_revision", "total_coordinates",
+        "locked", "can_edit_tree", "tree_style_id", "hue", "can_style_tree", "styles", "coordinates",
+        "connections",
+    ] {
+        assert!(raw.get(key).is_some(), "station view lacks {key}");
+    }
+    for key in [
+        "cards", "coordinate_cards", "placements", "elsewhere", "crossings", "root_placement_id",
+        "total_placements", "counts", "next_cursor",
+    ] {
+        assert!(raw.get(key).is_none(), "station view includes {key}");
+    }
+    assert_eq!(raw["tree"], "bk~1");
+    assert_eq!(raw["role"], "connection");
+    assert_eq!(raw["tree_id"], tree["tree_id"]);
+    assert_eq!(raw["root_coord_id"], tree["root_coord_id"]);
+    assert_eq!(raw["attached_to"], "bk");
+    assert_eq!(raw["total_coordinates"], 3);
+    let rows = raw["coordinates"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        for key in [
+            "placement_id", "parent_id", "ordinal", "can_edit_placement", "host", "tree", "tree_id",
+            "tree_role", "host_workspace", "bookmark", "citation", "repeat_count",
+        ] {
+            assert!(row.get(key).is_none(), "station includes {key}: {row}");
+        }
+    }
+    assert_eq!(raw["connections"].as_array().unwrap().len(), 1);
+    assert_eq!(raw["connections"][0]["connection_id"], edge["connection_id"]);
+
+    for id in ["bk", "1"] {
+        let query = station_view_query(id);
+        assert!(app.raw_get("/api/tree", &query).expect("raw tree route").is_err(), "raw accepted {id}");
+        let (status, body) = api_response(app.route(&Method::Get, "/api/tree", &query, &Value::Null));
+        assert_eq!(status, 400, "stations view for {id}: {body}");
+    }
+}
+
+/// Capture connections opened by the synchronous request on this test thread.
+fn with_request_sql_trace<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    use rusqlite::{auto_extension, ffi};
+    use std::ffi::{c_char, c_int};
+
+    thread_local! {
+        static STATEMENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+    fn record(sql: &str) {
+        STATEMENTS.with_borrow_mut(|statements| {
+            if let Some(statements) = statements {
+                statements.push(sql.to_string());
+            }
+        });
+    }
+    fn attach(mut conn: rusqlite::Connection) -> rusqlite::Result<()> {
+        if STATEMENTS.with_borrow(Option::is_some) {
+            conn.trace(Some(record));
+        }
+        Ok(())
+    }
+    unsafe extern "C" fn initialize(
+        db: *mut ffi::sqlite3,
+        error: *mut *mut c_char,
+        _: *const ffi::sqlite3_api_routines,
+    ) -> c_int {
+        // SAFETY: SQLite supplies the open handle and error pointer to this callback.
+        unsafe { auto_extension::init_auto_extension(db, error, attach) }
+    }
+    struct TraceGuard;
+    impl Drop for TraceGuard {
+        fn drop(&mut self) {
+            auto_extension::cancel_auto_extension(initialize);
+            STATEMENTS.with_borrow_mut(|statements| *statements = None);
+        }
+    }
+
+    static REGISTRATION: Mutex<()> = Mutex::new(());
+    let _registration = REGISTRATION.lock().unwrap_or_else(|error| error.into_inner());
+    // SAFETY: initialize only installs a callback on the supplied handle, and never opens a DB.
+    unsafe { auto_extension::register_auto_extension(initialize) }.unwrap();
+    let _guard = TraceGuard;
+    STATEMENTS.with_borrow_mut(|statements| *statements = Some(Vec::new()));
+    let result = run();
+    let statements = STATEMENTS.with_borrow_mut(|statements| statements.take().unwrap());
+    (result, statements)
+}
+
+fn station_by_id<'a>(view: &'a Value, id: &Value) -> &'a Value {
+    view["coordinates"].as_array().expect("coordinates array")
+        .iter().find(|row| &row["coord_id"] == id)
+        .unwrap_or_else(|| panic!("station {id} is missing"))
+}
+
+#[test]
+fn station_view_projects_all_card_states_without_reparsing_or_card_text_sql() {
+    let temp = small_archive();
+    {
+        let conn = crate::open_db(temp.path()).unwrap();
+        crate::regenerate_reverse_links_tx(&conn).unwrap();
+        crate::link_index::rebuild(&conn).unwrap();
+    }
+    let app = Arc::new(app_at(temp.path()));
+    let connection = |tool: &str, args| post(&app, "/api/connection", &json!({"tool": tool, "args": args}));
+    let tree = connection("create_connection_tree", json!({"attached_to": "bk", "workspace": "human"}));
+    assert_eq!(tree["tree"], "bk~1");
+    let mount = |parent: &Value, at: &str, edge: &str| connection("add_coordinate", json!({
+        "tree": "bk~1", "parent_coord_id": parent, "target_at": at, "edge": edge,
+    }));
+    let first = mount(&tree["root_coord_id"], "bk/2", "direct");
+    let repeated = mount(&first["coord_id"], "bk/2", "side");
+    let native = |parent: &Value, title: &str, body: &str| connection("create_connection_card", json!({
+        "tree": "bk~1", "parent_coord_id": parent, "title": title, "body": body,
+    }));
+    let kept = native(&first["coord_id"], "Native note", "Notes kept in the map.");
+    let promoted = native(&kept["coord_id"], "Promoted note", "Notes filed in the Topic.");
+    assert_eq!(kept["handle"], "bk~1#1");
+    assert_eq!(promoted["handle"], "bk~1#2");
+
+    let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nOriginal body.\n").unwrap();
+    assert_eq!(topic, "0/0");
+    let plan = connection("promote_card", json!({"at": "bk~1#2", "to": "0/1"}));
+    let applied = connection("promote_card", json!({
+        "at": "bk~1#2", "to": "0/1", "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+        "expected_revision": plan["expected_revision"],
+    }));
+    assert_eq!(applied["applied"], true, "{applied}");
+    let child = post(&app, "/api/create", &json!({
+        "kind": "direct", "at": "0/1", "text": "# Topic child\n\nThird filing member.\n",
+    }));
+    assert_eq!(child["address"], "0/2");
+    let portal = mount(&promoted["coord_id"], "0/0", "direct");
+
+    let disposable = post(&app, "/api/create", &json!({
+        "kind": "direct", "at": "bk/2", "text": "# Deleted note\n\nThis note will be removed.\n",
+    }));
+    let missing = mount(&portal["coord_id"], disposable["address"].as_str().unwrap(), "direct");
+    let plan = post(&app, "/api/delete", &json!({"at": disposable["address"]}));
+    let deleted = post(&app, "/api/delete", &json!({
+        "at": disposable["address"], "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+    }));
+    assert_eq!(deleted["deleted"], 1, "{deleted}");
+
+    let directed = connection("connect_placements", json!({
+        "tree": "bk~1", "from_coord_id": kept["coord_id"], "to_coord_id": first["coord_id"],
+        "direction": "directed", "relation_label": "draws on", "relation_kind": "rests-on",
+        "note": "The note uses the book passage.",
+    }));
+    let neutral = connection("connect_placements", json!({
+        "tree": "bk~1", "from_coord_id": kept["coord_id"], "to_coord_id": first["coord_id"],
+        "direction": "neutral",
+    }));
+    let lock = |root: &str| {
+        let plan = post(&app, "/api/lock", &json!({"root": root}));
+        let applied = post(&app, "/api/lock", &json!({
+            "root": root, "confirm": plan["confirm"], "plan_hash": plan["plan"]["plan_hash"],
+        }));
+        assert_eq!(applied["applied"], true, "{applied}");
+        applied["lock"]["lock_id"].clone()
+    };
+    let book_lock = lock("bk");
+
+    let read_stations = || {
+        let snapshot = app.snapshot().unwrap();
+        assert!(!snapshot.summaries_initialized());
+        let before = crate::card::parse_card_text_calls();
+        let (view, statements) = with_request_sql_trace(|| {
+            get(&app, "/api/tree", &[("id", "bk~1"), ("view", "stations")])
+        });
+        assert_eq!(crate::card::parse_card_text_calls(), before, "warm station read reparsed Card text");
+        assert!(Arc::ptr_eq(&snapshot, &app.snapshot().unwrap()));
+        assert!(!snapshot.summaries_initialized());
+        let sql: Vec<_> = statements.iter().map(|sql| {
+            sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+        }).collect();
+        let tree_id = tree["tree_id"].as_str().unwrap();
+        let shape_query = format!("from coordinates where tree_id = '{tree_id}' order by coord_id");
+        assert_eq!(sql.iter().filter(|sql| sql.contains(&shape_query)).count(), 1, "TreeShape reads: {sql:?}");
+        let card_reads: Vec<_> = sql.iter().filter(|sql| sql.contains("from cards")).collect();
+        assert!(card_reads.is_empty(), "warm station read queried cards: {card_reads:?}");
+        view
+    };
+
+    let untitled = read_stations();
+    assert_eq!(untitled["untitled"], true);
+    assert_eq!(untitled["title"], "");
+    assert_eq!(untitled["locked"], false);
+    assert_eq!(station_by_id(&untitled, &tree["root_coord_id"])["title"], "bk~1");
+
+    let kept_row = station_by_id(&untitled, &kept["coord_id"]);
+    assert_eq!(kept_row["status"], "live");
+    assert_eq!(kept_row["home_address"], "bk~1#1");
+    assert_eq!(kept_row["title"], "Native note");
+    assert_eq!(kept_row["excerpt"], "Notes kept in the map.");
+    assert_eq!(kept_row["type"], "idea");
+    assert!(kept_row.get("handle").is_none());
+    let promoted_row = station_by_id(&untitled, &promoted["coord_id"]);
+    assert_eq!(promoted_row["home_address"], "0/1");
+    assert_eq!(promoted_row["handle"], "bk~1#2");
+    assert_eq!(promoted_row["is_filing"], false);
+    for id in [&first["coord_id"], &repeated["coord_id"]] {
+        let row = station_by_id(&untitled, id);
+        assert_eq!(row["status"], "live");
+        assert_eq!(row["home_address"], "bk/2");
+        assert_eq!(row["places"], 3);
+        assert!(row.get("repeat_count").is_none());
+        assert_eq!(row["can_edit_card"], false);
+        assert_eq!(row["can_edit_coordinate"], true);
+    }
+    assert_eq!(station_by_id(&untitled, &portal["coord_id"])["portal"], json!({
+        "tree": "0", "role": "topic", "cards": 3,
+    }));
+    let missing_row = station_by_id(&untitled, &missing["coord_id"]);
+    assert_eq!(missing_row["status"], "missing");
+    assert_eq!(missing_row["home_address"], disposable["address"]);
+    assert_eq!(missing_row["title"], "Deleted note");
+    assert_eq!(missing_row["excerpt"], "");
+    assert_eq!(missing_row.get("type"), Some(&Value::Null));
+    assert_eq!(missing_row["style_ids"], json!([]));
+    assert_eq!(missing_row["can_edit_card"], false);
+    assert_eq!(missing_row["can_edit_coordinate"], true);
+
+    let connections = untitled["connections"].as_array().unwrap();
+    assert_eq!(connections.len(), 2);
+    for edge in [directed, neutral] {
+        let actual = connections.iter().find(|row| row["connection_id"] == edge["connection_id"])
+            .expect("parallel Connection edge");
+        assert_eq!(actual, &json!({
+            "connection_id": edge["connection_id"], "from_coord_id": edge["from_coord_id"],
+            "to_coord_id": edge["to_coord_id"], "direction": edge["direction"],
+            "relation_label": edge["relation_label"], "relation_kind": edge["relation_kind"], "note": edge["note"],
+        }));
+    }
+
+    ops::edit(temp.path(), ACCESS, "bk~1", Some("# Book map\n\nCollected notes.\n"), TypeChange::default(), None).unwrap();
+    let portal_fingerprint = || {
+        let conn = crate::open_existing_db(temp.path()).unwrap();
+        crate::card::authored_fingerprint(&crate::load_card(&conn, "0/0").unwrap()).unwrap()
+    };
+    let observed = portal_fingerprint();
+    let host_lock = lock("bk~1");
+    ops::edit(temp.path(), ACCESS, "0/0", Some("# Topic\n\nRevised body.\n"), TypeChange::default(), None).unwrap();
+    let current = portal_fingerprint();
+    assert_ne!(observed, current);
+    let titled = read_stations();
+    assert_eq!(titled["untitled"], false);
+    assert_eq!(titled["title"], "Book map");
+    assert_eq!(titled["locked"], true);
+    assert_eq!(titled["can_edit_tree"], false);
+    assert_eq!(station_by_id(&titled, &tree["root_coord_id"])["title"], "Book map");
+    let pinned = station_by_id(&titled, &portal["coord_id"]);
+    assert_eq!(pinned["can_edit_card"], true);
+    assert_eq!(pinned["can_edit_coordinate"], false);
+    let drift = &pinned["drift"];
+    assert_eq!(drift["lock_id"], host_lock);
+    assert_eq!(drift["observed_fp"], observed);
+    assert_eq!(drift["current_fp"], current);
+    assert_eq!(drift["differs"], true);
+    assert_eq!(drift["reviewed"], false);
+
+    let plan = post(&app, "/api/unlock", &json!({"lock_id": book_lock}));
+    let unlocked = post(&app, "/api/unlock", &json!({
+        "lock_id": book_lock, "confirm": plan["confirm"], "plan_hash": plan["plan"]["plan_hash"],
+    }));
+    assert_eq!(unlocked["applied"], true, "{unlocked}");
+    let old_snapshot = app.snapshot().unwrap();
+    let title = "Revised book note";
+    let excerpt = "The mounted note has a new body.";
+    ops::edit(
+        temp.path(), ACCESS, "bk/2", Some(&format!("# {title}\n\n{excerpt}\n")),
+        TypeChange::default(), None,
+    ).unwrap();
+    let db = crate::open_existing_db(temp.path()).unwrap();
+    let current_db_revision = crate::link_index::revision(&db).unwrap();
+    assert!(old_snapshot.revision() < current_db_revision);
+
+    // Keep the previous Snapshot available while the station read sees the new SQLite revision.
+    let gate = app.snapshots.build_gate.lock().unwrap();
+    let builder = {
+        let app = Arc::clone(&app);
+        thread::spawn(move || app.snapshot().unwrap())
+    };
+    let start = Instant::now();
+    while !app.snapshots.building() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the builder never started");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(Arc::ptr_eq(&old_snapshot, &app.snapshot().unwrap()));
+    let (early, reader, answer) = within(Duration::from_millis(300), {
+        let app = Arc::clone(&app);
+        move || get(&app, "/api/tree", &[("id", "bk~1"), ("view", "stations")])
+    });
+    drop(gate);
+    builder.join().unwrap();
+    assert!(early.is_none(), "stations answered while the Snapshot was stale: {early:?}");
+    let updated = answer.recv_timeout(Duration::from_secs(5)).expect("the station read ends with the build");
+    reader.join().unwrap();
+    assert_eq!(updated["archive_revision"], current_db_revision);
+    for id in [&first["coord_id"], &repeated["coord_id"]] {
+        let row = station_by_id(&updated, id);
+        assert_eq!(row["home_address"], "bk/2");
+        assert_eq!(row["title"], title);
+        assert_eq!(row["excerpt"], excerpt);
+    }
+    assert_eq!(app.snapshot().unwrap().revision(), current_db_revision);
+}
+
+#[test]
+fn station_view_5001_coordinates_is_complete_unpaged_and_smaller_than_mcp() {
+    let (temp, tree, mount) = archive_with_book_subtree_mount();
+    let mut conn = crate::open_db(temp.path()).unwrap();
+    let tx = conn.transaction().unwrap();
+    // The root and its Direct mount already exist. Add a wide Side list in one write.
+    let inserted = tx.execute(
+        "WITH RECURSIVE slots(slot) AS (
+             SELECT 1 UNION ALL SELECT slot + 1 FROM slots WHERE slot < 4999
+         )
+         INSERT INTO coordinates(coord_id, tree_id, host_workspace, card_id, parent_coord_id, edge, slot)
+         SELECT zt_uuid_v4(), ?1, 'human', ?2, ?3, 'side', slot FROM slots",
+        rusqlite::params![
+            tree["tree_id"].as_str().unwrap(), mount["card_id"].as_str().unwrap(), mount["coord_id"].as_str().unwrap(),
+        ],
+    ).unwrap();
+    assert_eq!(inserted, 4999);
+    crate::link_index::bump_revision(&tx).unwrap();
+    tx.commit().unwrap();
+
+    let app = app_at(temp.path());
+    let raw = raw_tree_json(&app, &station_view_query("bk~1"));
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    let rows = view["coordinates"].as_array().unwrap();
+    assert_eq!(rows.len(), 5001);
+    assert_eq!(view["total_coordinates"], 5001);
+    assert!(view.get("next_cursor").is_none());
+
+    let page = |args| post(&app, "/api/connection", &json!({"tool": "get_connection_tree", "args": args}));
+    let first = page(json!({"tree": "bk~1", "limit": 5000}));
+    let cursor = first["next_cursor"].as_str().expect("second MCP page cursor");
+    let second = page(json!({"tree": "bk~1", "limit": 5000, "cursor": cursor}));
+    let first_rows = first["coordinates"].as_array().unwrap();
+    let second_rows = second["coordinates"].as_array().unwrap();
+    assert_eq!(first_rows.len(), 5000);
+    assert_eq!(second_rows.len(), 1);
+    assert_eq!(second.get("next_cursor"), Some(&Value::Null));
+    assert!(rows.iter().map(|row| &row["coord_id"])
+        .eq(first_rows.iter().chain(second_rows).map(|row| &row["coord_id"])));
+    let mcp_bytes = serde_json::to_vec(&first).unwrap().len() + serde_json::to_vec(&second).unwrap().len();
+    assert!(raw.len() < mcp_bytes, "station view: {} bytes, MCP pages: {mcp_bytes} bytes", raw.len());
+}

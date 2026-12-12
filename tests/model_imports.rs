@@ -3,6 +3,9 @@
 
 #![allow(dead_code)]
 
+#[path = "support/daemon_cleanup.rs"]
+mod daemon_cleanup;
+
 use assert_cmd::Command;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -89,8 +92,7 @@ impl TestHome {
 
 impl Drop for TestHome {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.archive_root.join("zt.pid"));
-        thread::sleep(Duration::from_millis(80));
+        daemon_cleanup::stop_and_wait(&self.archive_root);
     }
 }
 

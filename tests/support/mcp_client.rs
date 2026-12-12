@@ -10,9 +10,10 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command as StdCommand, Stdio};
-use std::thread;
-use std::time::Duration;
 use tempfile::TempDir;
+
+#[path = "daemon_cleanup.rs"]
+mod daemon_cleanup;
 
 /// One scratch archive and its config folder; the service is stopped when it drops.
 pub struct ScratchBox {
@@ -86,8 +87,7 @@ impl ScratchBox {
 
 impl Drop for ScratchBox {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.archive_root.join("zt.pid"));
-        thread::sleep(Duration::from_millis(80));
+        daemon_cleanup::stop_and_wait(&self.archive_root);
     }
 }
 

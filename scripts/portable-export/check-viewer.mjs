@@ -13,7 +13,7 @@
 // the Model boards, and scans every Card for anything the page's filter would take away. It prints
 // one JSON line and exits 0 when all passed.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -58,7 +58,8 @@ const check = (name, ok, detail) => {
 const profile = mkdtempSync(join(tmpdir(), 'zt-viewer-'));
 const child = spawn(
   browser,
-  ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--window-size=1400,1000',
+  ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--disable-component-update', '--disable-background-networking', '--window-size=1400,1000',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'],
   { stdio: 'ignore' },
 );
@@ -630,10 +631,23 @@ try {
     .map((event) => event.params.exceptionDetails.exception?.description);
   failures.push({ name: 'the check ran', detail: String(error?.stack ?? error), thrown });
 } finally {
+  await page?.send('Browser.close').catch(() => {});
   page?.socket.close();
-  child.kill();
-  await sleep(300);
-  try { rmSync(profile, { recursive: true, force: true, maxRetries: 3 }); } catch { /* the browser may hold it a moment */ }
+  if (child.exitCode === null && child.signalCode === null) {
+    await Promise.race([
+      new Promise((ok) => child.once('close', ok)),
+      sleep(1500),
+    ]);
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    if (process.platform === 'win32' && child.pid) {
+      spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
+    } else {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+    await sleep(200);
+  }
+  try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* the browser may hold it a moment */ }
 }
 console.log(JSON.stringify({ browser, passed: passed.length, metrics, failures }));
 process.exit(failures.length ? 1 : 0);
