@@ -79,24 +79,34 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         const h = rest[0]
         if (h.t === 'img') { rest = rest.slice(1); continue }
         // stop at a section heading: the title headings come first, the Chinese title closes them
-        if (hs.some((x) => x.zhText && !isChapterNumber(x.en || x.zhText)) && !isHeadingDeco(h.en || h.zhText)) break
+        // (d.titleHeadings: the title is broken across that many headings, `ADMINISTRATIVE THEORY` / `AND PRACTICE`)
+        const titles = hs.filter((x) => !isChapterNumber(x.en || x.zhText) && !isHeadingDeco(x.en || x.zhText)).length
+        if (hs.some((x) => x.zhText && !isChapterNumber(x.en || x.zhText)) && !isHeadingDeco(h.en || h.zhText) && !(d.titleHeadings && titles < d.titleHeadings)) break
         hs.push(h); rest = rest.slice(1)
       }
       const titleHs = hs.filter((h) => !isHeadingDeco(h.en || h.zhText) && !isChapterNumber(h.en || h.zhText))
       const authors = []
       while (rest.length && rest[0].t === 'p' && !rest[0].zhText && rest[0].en.length < 60) { authors.push(rest[0]); rest = rest.slice(1) }
+      const named = authors.length
       // spec.authorLine (an edited volume): the line after the title names the chapter's author, translated or not
-      if (spec.authorLine && !authors.length && rest[0]?.t === 'p' && (rest[0].en || '').length < 160) { authors.push(rest[0]); rest = rest.slice(1) }
+      if (spec.authorLine && !authors.length && rest[0]?.t === 'p' && (rest[0].en || '').length < 160) {
+        authors.push(rest[0]); rest = rest.slice(1)
+        // a subtitle printed as a paragraph (`Myths and Realities` / `神话与现实`) and the untranslated name after it
+        while (rest.length && rest[0].t === 'p' && !rest[0].zhText && rest[0].en.length < 60 && !/[.。!?]$/.test(rest[0].en.trim()) && authors.length < 4) { authors.push(rest[0]); rest = rest.slice(1) }
+      }
+      // … or, after an untranslated name, the line that names its place (short, ending no sentence)
+      if (spec.authorLine && named && authors.length === named && rest[0]?.t === 'p' && (rest[0].en || '').length < 160 && (rest[0].zhText || '').length < 100 && !/[.。!?！？]['"”’]?$/.test((rest[0].en || rest[0].zhText || '').trim())) { authors.push(rest[0]); rest = rest.slice(1) }
       // a chapter whose heading the source lost takes its title from divisions.json (en, zh, note: where it comes from)
-      const enT = titleHs.map((h) => h.en).filter(Boolean).join(' ') || d.en || ''
+      // d.subtitle: the last title heading is a subtitle, joined with a colon (`Power and Money on the Ḥajj: Connections…`)
+      const enT = (d.subtitle ? titleHs.map((h) => h.en).filter(Boolean).join(': ') : titleHs.map((h) => h.en).filter(Boolean).join(' ')) || d.en || ''
       // Chinese halves of a broken heading join without a space
-      const zhT = titleHs.map((h) => h.zhText).filter(Boolean).reduce((a, t) => (a && /[\u3400-\u9fff，、；：]$/.test(a) && /^[\u3400-\u9fff]/.test(t) ? a + t : [a, t].filter(Boolean).join(' ')), '') || d.zh || ''
+      const zhT = (d.subtitle ? titleHs.map((h) => h.zhText).filter(Boolean).join('：') : titleHs.map((h) => h.zhText).filter(Boolean).reduce((a, t) => (a && /[\u3400-\u9fff，、；：]$/.test(a) && /^[\u3400-\u9fff]/.test(t) ? a + t : [a, t].filter(Boolean).join(' ')), '')) || d.zh || ''
       // the number is in the title already: 第 1 章　景观 -> 景观, Chapter 1. The Landscape -> The Landscape
       title = d.title || `第 ${d.n} 章 ${zhT.replace(/^第\s*[0-9一二三四五六七八九十百]{1,4}\s*章[\s　:：.—–]+/, '').replace(/^chapter\s+[ivxlc0-9]+\.?\s*[—–-]+\s*/i, '') || enT.replace(/^chapter\s+\S+?[.:]?\s+/i, '')}`.replace(/\s*\$\^\{[^}]*\}\$/g, '') // a note mark stays in the body only
       // the book's own number heading (`Chapter I`, `第一章`) when it has one, else the bare number
       const numHs = hs.filter((h) => isChapterNumber(h.en || h.zhText)).flatMap((h) => [h.en, h.zhText]).filter(Boolean).map((t) => `**${t}**`)
       // no bare number when the division names itself (a preface) or, with spec.numberInTitle, the title carries it (`CHAPTER IX.—That…`)
-      const own = d.title || (spec.numberInTitle && /^chapter\s+[ivxlc0-9]+\b/i.test(enT))
+      const own = (d.title && (!d.n || new RegExp(`^${d.n}\\b`).test(enT))) || (spec.numberInTitle && /^chapter\s+[ivxlc0-9]+\b/i.test(enT))
       body = [...(numHs.length ? numHs : own ? [] : [`**${d.n}**`]), enT && `**${enT}**`, zhT && `**${zhT}**`, authors.map((a) => [a.en, a.zhText].filter(Boolean).join('\n\n')).join('\n\n'), !titleHs.length && d.note].filter(Boolean).join('\n\n')
       label = d.label || String(d.n)
       const parent = partNode ? { parent: partNode.id, edge: 'side' } : { parent: prevTop ? prevTop.id : 'ROOT', edge: 'direct' }
@@ -117,7 +127,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       while (rest.length && rest[0].t === 'h' && !(hs.length && (d.kind === 'notes' || (hs.some((x) => x.zhText) && !hs.every(bareNo))))) { hs.push(rest[0]); rest = rest.slice(1) }
       const enT = hs.map((h) => h.en).filter(Boolean).join(' ')
       const zhT = hs.map((h) => h.zhText).filter(Boolean).join(' ')
-      title = d.plates ? `图版 ${zhT}`.replace('图版 图版', '图版') : (zhT.startsWith(d.label) ? zhT : `${d.label} ${zhT}`.trim())
+      title = d.plates ? `图版 ${zhT}`.replace('图版 图版', '图版') : (zhT.startsWith(d.label) ? zhT : `${d.label} ${zhT}`.trim()).replace(/\s*\$\^\{[^}]*\}\$/g, '') // a note mark stays in the body only
       body = [enT && `**${enT}**`, zhT && `**${zhT}**`].filter(Boolean).join('\n\n') || `**${d.label}**`
       head = add({ kind: 'division', parent: prevTop ? prevTop.id : 'ROOT', edge: 'direct', title, body, pairs: hs.map((p) => p.i), from: d.from, to: d.to, division: d.key })
       prevTop = head
@@ -135,6 +145,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
     let pageStart = 0    // chain index where the current page begins (after the last note run)
     let afterNotes = false
     const usedMarks = new Set()
+    const noteHosts = {} // mark -> [{ text, host }]: a note the source prints twice goes where its first print went
     let lastNote = null
     const forward = []  // figures on a fallback host, waiting for a later paragraph that cites them
     let noteTarget = null // in a notes division: the division whose paragraphs carry the current section's marks
@@ -147,7 +158,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       if (afterNotes) { pageStart = chain.length - 1; afterNotes = false }
       // a figure no earlier paragraph cites moves to one of the next three that does (written after it)
       for (const fw of [...forward]) {
-        if (n.kind === 'p' && fw.re.test(n.body)) { fw.n.parent = n.id; nodes.splice(nodes.indexOf(fw.n), 1); nodes.push(fw.n); forward.splice(forward.indexOf(fw), 1) }
+        if (n.kind === 'p' && fw.re.test(n.body)) { fw.n.parent = n.id; if (fw.retitle) fw.n.title = fw.retitle(n); nodes.splice(nodes.indexOf(fw.n), 1); nodes.push(fw.n); forward.splice(forward.indexOf(fw), 1) }
         else if (--fw.left <= 0) forward.splice(forward.indexOf(fw), 1)
       }
       return n
@@ -166,9 +177,10 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
     }
 
     // notes are numbered per page in many books: look for the mark on the current page first
-    const findHostForMark = (mark, bare = false) => {
+    const findHostForMark = (mark, bare = false, pageOnly = false) => {
       const re = markRe(mark, bare)
       for (let k = chain.length - 1; k >= Math.max(0, pageStart); k--) if (re.test(chain[k].body)) return chain[k]
+      if (pageOnly) return null
       // a mark met before in this division means page-local numbering: never look onto an earlier page
       if (!usedMarks.has(mark)) for (let k = Math.max(0, pageStart) - 1, seen = 0; k >= 0 && seen < 6; k--, seen++) if (re.test(chain[k].body)) return chain[k]
       return null
@@ -202,29 +214,72 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
     // A block of several footnotes with no blank line between them (`12 D. Bonneau…\n13 Ibid. 184…`, or
     // `$^{58}$ …\n$^{59}$ …`) is one note a number, when its lines open on consecutive numbers.
     {
-      const lead = (l) => { const m = l.match(/^(?:\$\^\{(\d{1,3})\}\$|(\d{1,3})\.?\s)/); return m ? +(m[1] || m[2]) : null }
+      const lead = (l) => { const m = l.match(/^\s*(?:\$\^\{(\d{1,3})\}\$|(\d{1,3})\\?\.?\s)/); return m ? +(m[1] || m[2]) : null }
+      // lines before the first number are the tail of a note a page cut (`Age of Iran (London…` / `$^{76}$ …`)
+      const ownLine = new Set(rest.flatMap((p) => [p.en, p.zhText].flatMap((t) => (t || '').split('\n').map(lead).filter((n) => n != null))))
       const split = (text) => {
-        const out = []
-        for (const line of (text || '').split('\n')) {
+        const out = [], pre = []
+        // two notes printed on one line (`$^{26}$ Spufford… 137. $^{27}$ Spufford… 251.`) are cut at the next number's mark,
+        // unless that number opens a line of its own in the division (then the mark is in body text glued to the note)
+        const lines = []
+        for (let line of (text || '').split('\n')) {
+          let n = lead(line)
+          while (n != null) {
+            const at = line.indexOf(` $^{${n + 1}}$ `)
+            if (at < 0 || ownLine.has(n + 1)) break
+            lines.push(line.slice(0, at)); line = line.slice(at + 1); n++
+          }
+          lines.push(line)
+        }
+        for (const line of lines) {
           const n = lead(line)
           if (n != null && (!out.length || n === out.at(-1).no + 1)) out.push({ no: n, lines: [line] })
           else if (out.length) out.at(-1).lines.push(line)
-          else return null
+          else pre.push(line)
         }
+        if (!out.length) return null
+        out.pre = pre.join('\n').replace(/\\$/, '')
         return out
+      }
+      const supMark = (t) => (t.match(/^\$\^\{(\d{1,3})\}\$/) || [])[1]
+      // a stray Chinese note line goes to the nearest note of its number that has no Chinese; the rest stay a Chinese-only Card
+      const pairStrays = (list) => {
+        const noOf = (r) => (r.t === 'note' ? r.mark : (plain(r.en || '').trim().match(/^(?:\$\^\{(\d{1,3})\}\$|(\d{1,3})\\?\.?\s)/) || []).slice(1).find(Boolean))
+        const drop = new Set()
+        list.forEach((q, qi) => {
+          if (!q.zhStrays) return
+          const left = q.zhStrays.filter((x) => {
+            let best = -1
+            list.forEach((r, ri) => { if (r !== q && !drop.has(r) && (r.t === 'note' || r.t === 'p') && r.en && !r.zhText && noOf(r) === String(x.no) && (best < 0 || Math.abs(ri - qi) < Math.abs(best - qi))) best = ri })
+            if (best < 0) return true
+            list[best] = { ...list[best], zhText: x.text }
+            return false
+          })
+          if (!left.length) drop.add(q)
+          else list[qi] = { ...q, zhText: left.map((x) => x.text).join('\n'), zhStrays: undefined }
+        })
+        return list.filter((q) => !drop.has(q))
       }
       if (spec.numberedNotes || rest.some((p) => p.t === 'note')) rest = rest.flatMap((p) => {
         if (p.t !== 'note' && !(p.t === 'p' && spec.numberedNotes)) return [p]
-        const en = split(p.en), zh = p.zhText ? split(p.zhText) : []
-        if (!en || en.length < 2 || !zh) return [p]
+        const en = split(p.en)
+        // a Chinese side that translates only the cut tail (no numbered line) is that tail's translation
+        const zh = p.zhText ? split(p.zhText) || (en && en.pre ? Object.assign([], { pre: p.zhText }) : null) : []
+        if (!en || !zh || (en.length < 2 && !en.pre) || (en.pre && !zh.pre && p.zhText)) return [p]
         const zhBy = Object.fromEntries(zh.map((x) => [x.no, x.lines.join('\n')]))
-        return en.map((x) => ({ ...p, en: x.lines.join('\n'), zhText: zhBy[x.no] || '', ...(p.t === 'note' ? { mark: String(x.no) } : {}) }))
+        const notes = en.map((x) => { const t = x.lines.join('\n'); const sup = supMark(t); return { ...p, en: t, zhText: zhBy[x.no] || '', ...(p.t === 'note' || sup ? { t: 'note', mark: String(x.no) } : {}) } })
+        // Chinese note lines no English line of the block has (a reprint whose translation runs a note ahead) are kept
+        const nos = new Set(en.map((x) => x.no))
+        const zhStrays = zh.filter((x) => !nos.has(x.no)).map((x) => ({ no: x.no, text: x.lines.join('\n').replace(/\\$/, '') }))
+        const stray = zhStrays.length ? [{ ...p, t: 'p', en: '', zhText: zhStrays.map((x) => x.text).join('\n'), zhStrays }] : []
+        return [...(en.pre ? [{ ...p, t: 'p', en: en.pre, zhText: zh.pre || '', contNote: en[0].no - 1 }] : []), ...notes, ...stray]
       })
+      if (rest.some((q) => q.zhStrays)) rest = pairStrays(rest)
     }
     // Footnotes printed English first, then Chinese (`106. …\n107. …\n106. 中…\n107. 中…`), were paired by position:
     // a run of numbered note lines whose numbers disagree is paired again by number.
     if (spec.numberedNotes) {
-      const no = (t) => (plain(t || '').trim().match(/^(\d{1,3})\.?\s/) || [])[1]
+      const no = (t) => (plain(t || '').trim().match(/^(\d{1,3})\\?\.?\s/) || [])[1]
       const numbered = (p) => p.t === 'p' && (p.en || p.zhText) && (!p.en || no(p.en)) && (!p.zhText || no(p.zhText)) && !isVerse(p.en)
       const out = []
       for (let k = 0; k < rest.length;) {
@@ -261,7 +316,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         const parts = { pre: [], notes: [] }
         let n = from
         for (const line of (text || '').split('\n')) {
-          const m = line.match(/^(\d{1,3})\.?\s/)
+          const m = line.match(/^\s*(\d{1,3})\\?\.?\s/) // continuation lines may be indented (`   2 The reason…`)
           const no = m ? +m[1] : null
           if (no != null && ((no >= n && no <= n + 2) || seen.has(no))) { parts.notes.push({ no, lines: [line] }); if (no >= n) n = no + 1 }
           else if (parts.notes.length) parts.notes.at(-1).lines.push(line)
@@ -271,8 +326,10 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       }
       const tidy = (lines) => lines.join('\n').replace(/\\\s*$/, '').trim()
       const out = rest.slice(0, zone)
+      let sec = 0
+      const enNos = [new Set()] // the English note numbers of each section
       for (const p of rest.slice(zone)) {
-        if (p.t === 'h') { next = 1; seen = new Set(); out.push(p); continue }
+        if (p.t === 'h') { next = 1; seen = new Set(); sec++; enNos[sec] = new Set(); out.push(p); continue }
         if (p.t !== 'p') { out.push(p); continue } // a note the parser found stays as it is
         const en = cut(p.en, next), zh = cut(p.zhText, next)
         if (!en.notes.length) { out.push({ ...p, t: 'p', cont: true }); continue }
@@ -282,16 +339,26 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         // no number at all; otherwise (the translation is out of step with the English) a Chinese-only Card in place
         const nos = new Set(en.notes.map((x) => x.no))
         // a Chinese note whose number no English note of the block has (the translation is a note ahead) is loose too
-        const stray = zh.notes.filter((x) => !nos.has(x.no)).map((x) => tidy(x.lines))
+        const strays = zh.notes.filter((x) => !nos.has(x.no))
+        const stray = strays.map((x) => tidy(x.lines))
         const loose = [!en.pre.length && zh.pre.length ? tidy(zh.pre) : '', ...stray].filter(Boolean).join('\n')
         const one = !stray.length && en.notes.length === 1 && !zh.notes.length
         if (loose && one) zhBy[en.notes[0].no] = loose
         for (const x of en.notes) out.push({ ...p, t: 'note', mark: String(x.no), en: tidy(x.lines), zhText: zhBy[x.no] || '' })
-        if (loose && !one) out.push({ ...p, t: 'p', en: '', zhText: loose })
-        for (const x of en.notes) seen.add(x.no)
+        if (loose && !one) out.push({ ...p, t: 'p', en: '', zhText: loose, strays: strays.map((x) => ({ no: x.no, text: tidy(x.lines) })), pre: !en.pre.length && zh.pre.length ? tidy(zh.pre) : '', sec })
+        for (const x of en.notes) { seen.add(x.no); enNos[sec].add(x.no) }
         next = Math.max(next, ...en.notes.map((x) => x.no + 1))
       }
-      rest = out
+      // a stray Chinese note whose number no English note of its section has: the source lost the English, and the
+      // Chinese stands as the note (a number the English prints elsewhere is a translation out of step: kept in place)
+      rest = out.flatMap((p) => {
+        if (!p.strays || !p.strays.every((x, i) => i === 0 || x.no === p.strays[i - 1].no + 1)) { const { strays, pre, sec, ...q } = p; return [q] }
+        const { strays, pre, sec, ...q } = p
+        const kept = strays.filter((x) => enNos[sec].has(x.no)), lost = strays.filter((x) => !enNos[sec].has(x.no))
+        if (!lost.length) return [q]
+        const looseText = [pre, ...kept.map((x) => x.text)].filter(Boolean).join('\n')
+        return [...(looseText ? [{ ...q, zhText: looseText }] : []), ...lost.map((x) => ({ ...q, t: 'note', mark: String(x.no), en: '', zhText: x.text }))]
+      })
     }
     for (let k = 0; k < rest.length; k++) {
       let p = rest[k]
@@ -335,11 +402,30 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         // and "bare" also a plain-number mark (`land,55 but`)
         const bare = spec.numberedNotes === 'bare' && d.kind !== 'notes'
         const loose = bare || spec.numberedNotes === 'loose'
-        const m = plain(p.en || p.zhText || '').trim().match(loose ? /^(\d{1,3})\.?\s/ : /^(\d{1,3})\.\s/)
+        const m = plain(p.en || p.zhText || '').trim().match(loose ? /^(\d{1,3})\\?\.?\s/ : /^(\d{1,3})\\?\.\s/)
         // a numbered verse is not a note
         const verse = isVerse(p.en)
+        // a note line printed before the paragraph that carries its mark (the page's text runs on after its notes):
+        // the next paragraphs past the note run are searched too, and the note waits there for its paragraph
+        const ahead = (mark) => {
+          const re = markRe(mark, bare)
+          for (let j = k + 1, seen = 0; j < rest.length && seen < 2; j++) {
+            const q = rest[j]
+            // the page may print its notes before a section heading and the marked paragraph after it
+            if (q.t !== 'p' || /^\d{1,3}\.?\s/.test(plain(q.en || q.zhText || '').trim())) continue
+            seen++
+            if (re.test((q.en || '') + '\n' + (q.zhText || ''))) {
+              // … unless the number is printed again after that paragraph: then this line is a numbered verse or list
+              // line and the real note follows its paragraph
+              const again = rest.slice(j + 1, j + 41).some((r) => (r.t === 'note' && r.mark === mark) || (r.t === 'p' && (plain(r.en || r.zhText || '').trim().match(/^(\d{1,3})\.?\s/) || [])[1] === mark))
+              return !again
+            }
+          }
+          return false
+        }
         if (verse) { /* stays a paragraph */ } else
         if (m && (d.kind === 'notes' || findHostForMark(m[1], bare))) { p = { ...p, t: 'note', mark: m[1], ...(bare ? { bare: true } : {}) }; rest[k] = p }
+        else if (m && d.kind !== 'notes' && ahead(m[1])) { p = { ...p, t: 'note', mark: m[1], ahead: true, ...(bare ? { bare: true } : {}) }; rest[k] = p }
       }
       // `\* This is a revised version…`: the author's note to a chapter whose author line ends in `\*` (a bare `* ` is a list bullet)
       if (p.t === 'p' && d.n != null && /^\\\*\s/.test(p.en || '') && /\\\*\s*$/m.test(head.body) && !usedMarks.has('*')) { p = { ...p, t: 'note', mark: '*' }; rest[k] = p }
@@ -352,9 +438,15 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         const endHost = inZone ? [...((noteTarget === d.key ? chain : chains[noteTarget]) || []), ...(heads[noteTarget] || [])].find((n) => markRe(p.mark, !!p.bare).test(n.body)) || section || head : null
         // `*`: the author's note, marked on the chapter Card's author line (`Wadād al-Qāḍī, The Oriental Institute\*`)
         const authorNote = p.mark === '*' && d.n != null && /\*\s*$/m.test(head.body) && !usedMarks.has('*') ? head : null
-        const host = endHost || authorNote || (lastTable && /^[a-z]$/.test(p.mark) ? lastTable : null) || findHostForMark(p.mark, !!p.bare) || lastTable || chainTail || chain.at(-1) || section || head
+        const key = plain(p.en || p.zhText || '').replace(/\s+/g, '').slice(0, 60)
+        const reprint = key.length > 8 && (noteHosts[p.mark] || []).find((x) => x.text === key)
+        const found = endHost || authorNote || (lastTable && /^[a-z]$/.test(p.mark) ? lastTable : null) || (reprint && !findHostForMark(p.mark, !!p.bare, true) ? reprint.host : null) || (p.ahead ? null : findHostForMark(p.mark, !!p.bare))
+        const host = found || lastTable || chainTail || chain.at(-1) || section || head
         usedMarks.add(p.mark)
-        lastNote = sideOf(host, { kind: 'note', title: `${host.num ? host.num + ' ' : ''}注 ${p.mark} ${clip(plain(p.zhText || p.en), 30)}`, body: both(p), pairs: [p.i, ...(p.extra || [])], from: p.from, to: p.to, mark: p.mark, division: d.key, en: p.en || '', zh: p.zhText || '', ...(p.bare ? { bare: true } : {}) })
+        const noteTitle = (h) => `${h.num ? h.num + ' ' : ''}注 ${p.mark} ${clip(plain(p.zhText || p.en), 30)}`
+        lastNote = sideOf(host, { kind: 'note', title: noteTitle(host), body: both(p), pairs: [p.i, ...(p.extra || [])], from: p.from, to: p.to, mark: p.mark, division: d.key, en: p.en || '', zh: p.zhText || '', ...(p.bare ? { bare: true } : {}) })
+        ;(noteHosts[p.mark] ??= []).push({ text: key, host })
+        if (p.ahead && !found) forward.push({ n: lastNote, re: markRe(p.mark, !!p.bare), left: 3, retitle: noteTitle })
         continue
       }
       if (p.t === 'table' || p.t === 'tcap') {
@@ -374,6 +466,11 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       // ---------- paragraphs ----------
       // in a notes division, a line cut by a page from the endnote before it joins that endnote
       // (an unnumbered block that reads as a fresh start, a reprinted list that lost its numbers, stays a paragraph)
+      // (only when that note breaks off mid-sentence: a page's body text that runs on above the notes stays a paragraph)
+      if (p.t === 'p' && p.contNote && lastNote && lastNote.mark === String(p.contNote) && lastNote.division === d.key && !endsSentence(lastNote.en || '')) {
+        lastNote.en += ' ' + p.en; lastNote.zh += (p.zhText || ''); lastNote.body = [lastNote.en, lastNote.zh].filter(Boolean).join('\n\n'); lastNote.pairs.push(p.i); lastNote.to = Math.max(lastNote.to, p.to); lastNote.joined = 1
+        continue
+      }
       const cutOff = (x) => x.en && ((startsLower(x.en) && !/^(al|el|ibn|bint|b\.)[-‑\s]/.test(plain(x.en).trim())) || !endsSentence(lastNote.en || ''))
       if (lastNote && p.t === 'p' && ((p.cont && rest[k - 1]?.t === 'note' && cutOff(p)) || (d.kind === 'notes' && rest[k - 1]?.t === 'note' && p.en && startsLower(p.en)))) {
         lastNote.en += ' ' + p.en; lastNote.zh += (p.zhText || ''); lastNote.body = [lastNote.en, lastNote.zh].filter(Boolean).join('\n\n'); lastNote.pairs.push(p.i); lastNote.to = p.to; lastNote.joined = 1
@@ -422,6 +519,22 @@ export function unplaced(pairs, nodes) {
   return pairs.filter((p) => !used.has(p.i) && p.t !== 'img' && !(p.t === 'h' && isHeadingDeco(p.en || p.zhText)))
 }
 
+/** Source lines that stand in no Card body, by verify.mjs's rule: the write would leave them out. A line printed with
+ * two notes, which the plan cuts into two Cards, counts as verbatim when each half stands in a Card. */
+export function notVerbatim(pairs, nodes) {
+  const noImg = (t) => t.replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+  const all = noImg(nodes.map((n) => n.body).join('\n').replace(/&#91;/g, '[').replace(/&#93;/g, ']'))
+  const miss = []
+  for (const p of pairs) {
+    if (p.t === 'img' || (p.t === 'h' && isHeadingDeco(p.en || p.zhText))) continue
+    for (const t of [p.en, p.zhText]) {
+      if (!t) continue
+      for (const line of t.split('\n')) { const x = noImg(line).trim(); if (x.length > 3 && !all.includes(x) && !(x.split(/ (?=\$\^\{\d{1,3}\}\$ )/).length > 1 && x.split(/ (?=\$\^\{\d{1,3}\}\$ )/).every((q) => all.includes(q.trim())))) { miss.push(`${p.from} ${p.t} ${x.slice(0, 60)}`); break } }
+    }
+  }
+  return miss
+}
+
 if (import.meta.main) {
   const { work } = args('usage: node plan.mjs <key> [--work <dir>]')
   if (!has(work, 'divisions.json')) { console.error(`write ${work}/divisions.json first (see SKILL.md, step 2)`); process.exit(2) }
@@ -442,4 +555,7 @@ if (import.meta.main) {
   for (const p of left.slice(0, 20)) console.log('unplaced', p.from, p.t, clip(p.en || p.zhText, 60))
   const notesNoMark = nodes.filter((n) => n.kind === 'note' && !markRe(n.mark, !!n.bare).test(nodes.find((h) => h.id === n.parent).body)).length
   console.log(JSON.stringify({ notesWhoseHostShowsNoMark: notesNoMark }))
+  const miss = notVerbatim(pairs, nodes)
+  console.log(JSON.stringify({ sourceLinesNotVerbatim: miss.length }))
+  for (const m of miss.slice(0, 20)) console.log('not verbatim', m)
 }

@@ -228,3 +228,73 @@ test('a notes zone out of step with its translation loses no Chinese line; a bil
   const t = plan.find((n) => n.kind === 'table')
   assert.match(t.body, /garrison city[\s\S]*驻军城市/)
 })
+
+test('two notes on one line are cut at the next mark, unless that number has a line of its own (glued body text)', () => {
+  const src = ['# T', '', '# 题', '',
+    'Money moved.$^{1}$ Trade grew.$^{2}$ Rule held.$^{3}$', '', '钱流动。$^{1}$ 贸易增长。$^{2}$ 统治稳固。$^{3}$', '',
+    '$^{1}$ Spufford, 137. $^{2}$ Spufford, 251.', '', '$^{1}$ Spufford，137。 $^{2}$ Spufford，251。', '',
+    '$^{3}$ Ibid., 2928. the body went on $^{4}$ In 643 the district grew.', '', '$^{3}$ 同上，2928。正文续 $^{4}$ 643 年该区扩大。', '',
+    '$^{4}$ Ibid., 2478.', '', '$^{4}$ 同上，2478。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), spec, {})
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.deepEqual(notes.map((n) => n.mark), ['1', '2', '3', '4'])
+  assert.match(notes[1].body, /^\$\^\{2\}\$ Spufford, 251\.\n\n\$\^\{2\}\$ Spufford，251。$/)
+  assert.match(notes[2].body, /In 643 the district grew\./) // the glued text stays with note 3
+  assert.match(notes[3].body, /2478/)
+  const p = plan.find((n) => n.kind === 'p')
+  assert.deepEqual(notes.slice(0, 3).map((n) => n.parent), [p.id, p.id, p.id])
+})
+
+test('an endnotes section: an escaped period, an indented number, a Chinese note whose English the source lost', () => {
+  const src = ['# CHAPTER I', '', '# 第一章', '',
+    'Syria lay north.$^{1}$ Its towns were old.$^{2}$ The tribes moved.$^{3}$', '', '叙利亚在北方。$^{1}$ 其城镇古老。$^{2}$ 部落迁移。$^{3}$', '',
+    '# NOTES', '', '# 注释', '', '# CHAPTER I', '', '# 第一章', '',
+    '1\\. See Wirth, Syrien.\n   2 The reason is plain.', '', '1 见 Wirth，Syrien。\n   2 原因很清楚。\n3 Ibn Saʿd，第 5 页。', ''].join('\n')
+  const lines = src.split('\n'), at = (s) => lines.indexOf(s) + 1
+  const spec2 = { title: { en: 'C', zh: '征' }, titlePageEnd: 0, numberedNotes: 'loose', divisions: [
+    { key: 'c1', kind: 'chapter', n: 1, from: 1, to: at('# NOTES') - 1 },
+    { key: 'notes', kind: 'notes', from: at('# NOTES'), to: 1e9, label: '注释', sections: { 'CHAPTER I': 'c1' } }] }
+  const ps = parseSource(src)
+  const plan = buildPlan(ps, spec2, {})
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.deepEqual(notes.map((n) => n.mark), ['1', '2', '3'])
+  const p = plan.find((n) => n.kind === 'p')
+  assert.deepEqual(notes.map((n) => n.parent), [p.id, p.id, p.id])
+  assert.match(notes[1].body, /2 The reason is plain\.\n\n\s*2 原因很清楚。$/)
+  assert.equal(notes[2].body, '3 Ibn Saʿd，第 5 页。') // the Chinese stands as the note
+  assert.deepEqual(unplaced(ps, plan), [])
+})
+
+test('a numbered note line printed before the paragraph that carries its mark hangs on that paragraph', () => {
+  const src = ['# T', '', '# 题', '', 'Before the war the towns were quiet.', '', '战前各城镇很平静。', '',
+    '12. Smith, War, 4.', '', '12. Smith，《战争》，4。', '',
+    'The war began.$^{12}$ It ended soon.', '', '战争开始了。$^{12}$ 很快结束。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, numberedNotes: 'loose' }, {})
+  const by = Object.fromEntries(plan.map((n) => [n.id, n]))
+  const [note] = plan.filter((n) => n.kind === 'note')
+  assert.equal(note.mark, '12')
+  assert.match(by[note.parent].body, /The war began/)
+})
+
+test('a subtitle joins its title with a colon; a title override keeps a number the English title lacks', () => {
+  const src = ['# Introduction', '', '# 导论', '', '# Trade in the Caliphate', '', '# 哈里发国的贸易', '',
+    'Fanny Bessard', '', 'Trade grew fast across the provinces of the caliphate.', '', '贸易在哈里发国各省迅速增长。', ''].join('\n')
+  const spec2 = { title: { en: 'L', zh: '土' }, titlePageEnd: 0, authorLine: true, divisions: [
+    { key: 'c12', kind: 'chapter', n: 12, from: 1, to: 1e9, titleHeadings: 2, subtitle: true, title: '第 12 章 导论：哈里发国的贸易' }] }
+  const plan = buildPlan(parseSource(src), spec2, {})
+  const c = plan.find((n) => n.kind === 'chapter')
+  assert.equal(c.title, '第 12 章 导论：哈里发国的贸易')
+  assert.match(c.body, /^\*\*12\*\*\n\n\*\*Introduction: Trade in the Caliphate\*\*\n\n\*\*导论：哈里发国的贸易\*\*\n\nFanny Bessard$/)
+})
+
+test('a reprinted note block whose Chinese runs a note ahead: the stray Chinese joins the English note left without one', () => {
+  const src = ['# T', '', '# 题', '',
+    'Silk was taxed.$^{1}$ Dyes were controlled.$^{2}$ Officials were paid in silk.$^{3}$', '', '丝绸被征税。$^{1}$ 染料受控制。$^{2}$ 官员以丝绸支付报酬。$^{3}$', '',
+    '1 Dunn, Towns.\n2 Dunn, Silk.\n3 Becker, Opera, 204.', '', '',
+    '1 Dunn, Towns.\n2 Dunn, Silk.', '', '3 Becker，《著作集》，204。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, numberedNotes: 'loose' }, {})
+  const n3 = plan.filter((n) => n.kind === 'note' && n.mark === '3')
+  assert.equal(n3.length, 1)
+  assert.match(n3[0].body, /^3 Becker, Opera, 204\.\n\n3 Becker，《著作集》，204。$/)
+  assert.ok(!plan.some((n) => n.body === '3 Becker，《著作集》，204。')) // no Chinese-only Card is left
+})

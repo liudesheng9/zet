@@ -32,6 +32,11 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 | Notes at the end of each chapter (`notesHeading`), a map list | `kennedy2001armies` |
 | An edited volume: author lines, numbered note lines without a period | `borrut2016christians` |
 | Books of short chapters with numbers in their titles, prefaces | `machiavelli1883discourses` |
+| An edited volume whose chapters print author and affiliation, untranslated reprints of note pages | `donner2026industry` |
+| A monograph whose chapters reprint their note blocks, an index of sub-entries | `ugolini2017evolution` |
+| Parts with their own introductions (`n: 0` chapters), titles broken over two headings, a glossary and two indexes | `morony2005iraq` |
+| An edited volume in Parts with a lettered sub-part, subtitles, notes printed two to a line | `kennedy2025land` |
+| A `notes` division with a section per chapter, escaped note periods, lettered appendices, two indexes | `donner1981conquests` |
 
 ## Book settings
 
@@ -43,7 +48,7 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
   - `"bare"`: as `"loose"`, and digits that the OCR glued to a word (`the canal12`) also count as marks. Use it only when many marks have this form, because a number in the text can then pass for a mark.
 - `notesHeading` (optional, for example `"Notes"`): each chapter ends on a heading with this English text, and the numbered lines after it are that chapter's notes. Each note goes to the paragraph or heading of the chapter that carries its mark.
 - `dropCaps` (optional, `true`): the book opens chapters on a decorative initial (an image under 16 KB between the heading and a paragraph of 200 or more characters). When the paragraph lost its first letter (`fter the battle`), the image is glued in front of the text. Otherwise it is left out as an ornament.
-- `authorLine` (optional, `true`): an edited volume prints the author's name and place under each chapter title. The first paragraph under 160 characters after the title goes into the chapter Card. Check that no chapter opens on a short paragraph of text.
+- `authorLine` (optional, `true`): an edited volume prints the author's name and place under each chapter title. The first paragraph under 160 characters after the title goes into the chapter Card. A name the source left untranslated takes one more short line (the affiliation), and short untranslated lines right after the author line (a subtitle paragraph, then the name) are taken too, up to four in all. Check that no chapter opens on a short paragraph of text.
 - `numberInTitle` (optional, `true`): the chapter headings name their own numbers (`CHAPTER IX.—That to give…`), so the chapter Card gets no separate bold number line. A heading broken into a paragraph and a heading (`CHAPTER IX.—That to give new Institutions to a State` / `# must be the work of one Man.`) is read as one title.
 
 ## Division fields
@@ -65,6 +70,10 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
   - `label`: the prefix of the paragraph numbers, in place of `n` (`"I.9"` gives `I.9·1`). Use it where chapter numbers restart in each book or part.
   - `en`, `zh`: the titles to use when the source prints none, for example when the source lost the chapter's first page. Take them from the Literature tree and say so in `note`.
   - `note`: an editor's line added to the chapter Card, for a fault of the source (`（原书此章的首页在中英对照文档中缺失……）`).
+  - `titleHeadings`: the number of English title headings (default 1). Use 2 when the source breaks a title or prints a subtitle as a second heading (`ADMINISTRATIVE THEORY` / `AND PRACTICE`; `Power and Money on the Ḥajj` / `Connections between…`).
+  - `subtitle` (`true`): the last title heading is a subtitle, joined to the title with a colon (`: ` and `：`) in place of a space.
+  - A `title` override drops the bold number line only when the English title itself opens on the number; otherwise the number stays (`**12**` above `Introduction: Trade in…`).
+- A sub-part that the source prints between chapters (`B. ECONOMIC INITIATIVES FROM RELIGIOUS COMMUNITIES`) or a Part's own introduction is a `chapter` with `n: 0`, a `title` and a `label` (`II.B`, `II·导言`).
 - `imgCaption` (optional, `true`): any paragraph right after an image is its caption (tables printed as images, such as genealogies).
 - `chainFigures` (optional, `true`): the division's captioned figures form its chain as on a plates division (a list of maps in the front matter).
 - `noJoin` (optional, `true`): no page-split joins. Use it for a glossary or list whose entries end without a full stop, which would otherwise be joined into the next entry.
@@ -75,6 +84,11 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 - A run of numbered note lines printed in English first and then in Chinese is paired by number. Several notes printed in one block with no blank line between them (`12 …` / `13 …`) become one Card each.
 - A numbered verse (half-lines set apart by spaces, or short indented lines) is not a note.
 - An unnumbered block in a notes zone that continues a cut note (it begins lowercase, or the note does not end a sentence) is joined to that note.
+- A note number is read with a markdown-escaped period (`27\. On Usāma`) and on an indented line (`   2 The reason…`).
+- Two notes printed on one line (`$^{26}$ Spufford… 137. $^{27}$ Spufford… 251.`) are cut at the next mark, unless that number opens a line of its own in the division: then the mark sits in body text the OCR glued to the note, and the note stays whole.
+- A numbered note line printed before the paragraph that carries its mark (one of the next two paragraphs, across a heading) goes to that paragraph, unless the same number is printed again soon after it (a numbered verse line).
+- A reprinted note (the source prints a page's notes twice) goes to the host of its first print when no paragraph of its own page carries the mark.
+- Chinese note lines that no English line of their block has (a reprint whose translation runs a note ahead) go to the nearest note of that number with no Chinese. Those left over stay as a Chinese-only Card in place. In a notes division, a Chinese note whose English the source lost stands as the note itself.
 - A figure goes to the paragraph that cites it, even when that paragraph comes after the figure (up to three paragraphs on), or to a heading that cites it (`The Coast (Map 2.1)`).
 
 ## Traps

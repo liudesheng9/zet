@@ -137,6 +137,8 @@ for (const n of nodes) if (n.division && n.kind !== 'note' && !(n.division in di
 const divMemo = {}
 const inDiv = (n) => (divMemo[n.id] ??= (n.kind !== 'note' && n.division) || (n.parent ? inDiv(byId[n.parent]) : n.division || null))
 const unlinked = []
+// the source of divisions no Literature Card leads (contents, indexes and the front matter aside)
+const orphans = nodes.filter((n) => spec.divisions.some((d) => !d.main && !['front', 'index', 'notes'].includes(d.kind) && n.from >= d.from && n.to <= d.to))
 for (const c of live) {
   if (links[c.loc] || !substantive(c)) continue
   const pool = divOf(c.loc)
@@ -144,12 +146,17 @@ for (const c of live) {
   let best = null
   for (const n of pool) {
     if (!['section', 'chapter', 'part', 'division'].includes(n.kind)) continue
-    const hg = grams(plain(n.title).replace(/[（(][^）)]*[）)]/g, ''))  // a heading's dates in brackets are not in the summary's title
-    if (hg.size < 3) continue
+    const hg = grams(plain(n.title).replace(/[（(][^）)]*[）)]/g, '').replace(/^\s*(?:\d{1,3}|[IVX]{1,4}|[A-Z])[.、．]?\s+/, '')) // nor its section number (`3 阿拉伯…`)  // a heading's dates in brackets are not in the summary's title
+    // a heading of two or three characters (`也门`, `实践`) is too short to score: the title must open on it and a colon
+    if (hg.size < 3) { const ht = plain(n.title).replace(/^\s*(?:\d{1,3}|[IVX]{1,4}|[A-Z])[.、．]?\s+/, '').trim(); if (ht.length >= 2 && /^[：:]/.test(c.title.slice(ht.length)) && c.title.startsWith(ht)) best = { id: n.id, s: 1, size: 9 }; continue }
+    // a heading with Chinese in it must meet the title in its Chinese, not only in Latin letter pairs (`B. al-Qayn部落`, `al-Qaryatayn`)
+    const zh = new Set([...hg].filter((g) => /[\u3400-\u9fff]/.test(g)))
+    if (zh.size && cover(zh, mine) < 0.5) continue
     const s = cover(hg, mine)
     if (!best || s > best.s || (s === best.s && hg.size > best.size)) best = { id: n.id, s, size: hg.size }
   }
-  if (best && best.s >= 0.6) { links[c.loc] = [best.id]; source[c.loc] = 'heading'; continue }
+  // a short heading needs more of itself in the title
+  if (best && best.s >= (best.size <= 8 ? 0.7 : 0.6)) { links[c.loc] = [best.id]; source[c.loc] = 'heading'; continue }
   // a chapter lead that retells its chapter: its Side branch was read from one division, so it gets that division's head
   const below = {}
   let total = 0
@@ -157,15 +164,36 @@ for (const c of live) {
   const [topDiv, cnt] = Object.entries(below).sort((a, b) => b[1] - a[1])[0] || []
   if (total >= 3 && cnt >= 0.8 * total && divHead[topDiv] && !Object.values(links).some((v) => v.length === 1 && v[0] === divHead[topDiv].id)) { links[c.loc] = [divHead[topDiv].id]; source[c.loc] = 'branch'; continue }
   const all = cardGrams(c.loc)
+  // a Card read from a division no Literature Card leads (a bibliographic essay, appendices) but filed under a chapter:
+  // the paragraph there that holds most of its text, when it clearly beats every paragraph of the Card's own division
+  if (all.size >= 30) {
+    const holds = (list) => list.filter((n) => ['p', 'list', 'table', 'note'].includes(n.kind) && ng(n).size >= 16).map((n) => ({ id: n.id, s: cover(all, ng(n)) })).sort((x, y) => y.s - x.s)
+    const [o1, o2] = holds(orphans)
+    const own = holds(pool)[0]
+    if (o1 && o1.s >= 0.4 && o1.s >= 1.5 * (o2?.s || 0) && o1.s > (own?.s || 0)) { links[c.loc] = [o1.id]; source[c.loc] = 'orphan'; continue }
+  }
+  // one of several Cards read from one long paragraph or note: most of the Card's text stands in it, clearly more than in
+  // any other. Tried before the text rule, which would also keep short notes whose words the Card shares
+  if (all.size >= 30) {
+    const rs = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind) && ng(n).size >= 16).map((n) => ({ id: n.id, s: cover(all, ng(n)) })).sort((a, b) => b.s - a.s)
+    if (rs[0] && rs[0].s >= 0.45 && rs[0].s >= 1.3 * (rs[1]?.s || 0)) { links[c.loc] = [rs[0].id]; source[c.loc] = 'within'; continue }
+  }
   // a block of a few characters (a signature, a place line, a masthead) is inside every long quotation: too short to match
   const sc = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind) && ng(n).size >= 16).map((n) => ({ id: n.id, s: cover(ng(n), all) })).filter((x) => x.s >= 0.35).sort((a, b) => b.s - a.s).slice(0, 3)
   if (sc.length) { links[c.loc] = sc.map((x) => x.id).sort((a, b) => nodes.indexOf(byId[a]) - nodes.indexOf(byId[b])); source[c.loc] = 'text'; continue }
-  // one of several Cards read from one long paragraph: most of the Card's text stands in that paragraph
-  if (all.size >= 30) {
-    const rs = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind) && ng(n).size >= 16).map((n) => ({ id: n.id, s: cover(all, ng(n)) })).sort((a, b) => b.s - a.s)
-    if (rs[0] && rs[0].s >= 0.45 && rs[0].s >= 2 * (rs[1]?.s || 0)) { links[c.loc] = [rs[0].id]; source[c.loc] = 'within'; continue }
-  }
   unlinked.push(`${c.loc} ${c.title}`)
+}
+
+// a Card that reads an index keeps its largest run of neighbouring index Cards: the coverage span of an index summary
+// also catches entries of other letters that share its words (`England` under B, C and A)
+const inIndex = (n) => spec.divisions.some((d) => d.kind === 'index' && n.from >= d.from && n.from <= d.to)
+for (const [at, ids] of Object.entries(links)) {
+  if (ids.length < 2 || !ids.every((id) => inIndex(byId[id]))) continue
+  const pos = ids.map((id) => ({ id, i: nodes.indexOf(byId[id]) })).sort((x, y) => x.i - y.i)
+  const runs = [[pos[0]]]
+  for (const p of pos.slice(1)) { if (p.i - runs.at(-1).at(-1).i <= 3) runs.at(-1).push(p); else runs.push([p]) }
+  const best = runs.reduce((x, r) => (r.length > x.length ? r : x))
+  if (best.length >= 2) links[at] = best.map((p) => p.id)
 }
 
 write(work, 'links.json', links)
