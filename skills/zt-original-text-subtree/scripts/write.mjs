@@ -1,12 +1,14 @@
 // Step 5. Create the attached subtree <key>~k and write the plan into it, in order; then set the
 // subtree root's text and the Literature root's pointer line. Resumable: state.json maps node id
 // to {handle, pid, coord}, subtree.json holds the subtree; op_keys make a repeated call safe.
-// usage: node write.mjs <key> [--work <dir>] [--limit N]
+// usage: node write.mjs <key> [--work <dir>] [--limit N] [--opv N]
+// --opv N: a rebuild after the subtree was deleted; versions the op_keys, which would otherwise replay the deleted Cards
 import { args, connect, read, write, has, zhNum } from './lib.mjs'
 
 const { key, work } = args('usage: node write.mjs <key> [--work <dir>] [--limit N]')
 const argv = process.argv.slice(2)
 const limit = argv.includes('--limit') ? +argv[argv.indexOf('--limit') + 1] : Infinity
+const opv = argv.includes('--opv') ? `v${+argv[argv.indexOf('--opv') + 1]}` : 'v1'
 const config = read(work, 'config.json')
 const spec = read(work, 'divisions.json')
 const nodes = read(work, 'plan.json')
@@ -21,7 +23,7 @@ if (!sub) {
   const old = trees.find((t) => t.purpose === '原文')
   if (old) { console.error(`${key} already has an original-text subtree ${old.tree}; put {"tree", "root_placement_id"} into ${work}/subtree.json to resume it`); process.exit(1) }
   const title = `原文（中英对照）：${spec.title.en || config.rootTitle}`
-  const r = await z.call('create_connection_tree', { title, attached_to: key, purpose: '原文', op_key: `orig-${key}-tree-v1` })
+  const r = await z.call('create_connection_tree', { title, attached_to: key, purpose: '原文', op_key: `orig-${key}-tree-${opv}` })
   if (r.error) { console.error('create_connection_tree', JSON.stringify(r.error)); process.exit(1) }
   sub = { tree: r.value.tree, tree_id: r.value.tree_id, root_placement_id: r.value.root_placement_id }
   write(work, 'subtree.json', sub)
@@ -35,7 +37,7 @@ for (const n of nodes) {
   if (done >= limit) break
   const parentPid = n.parent === 'ROOT' ? sub.root_placement_id : state[n.parent]?.pid
   if (!parentPid) { console.error('no parent for', n.id, n.parent); break }
-  const r = await z.call('create_connection_card', { tree: sub.tree, parent_placement_id: parentPid, edge: n.edge, title: n.title, body: n.body, type: 'idea', op_key: `orig-${key}-${n.id}-v1` })
+  const r = await z.call('create_connection_card', { tree: sub.tree, parent_placement_id: parentPid, edge: n.edge, title: n.title, body: n.body, type: 'idea', op_key: `orig-${key}-${n.id}-${opv}` })
   if (r.error) { console.error('ERROR', n.id, n.title, JSON.stringify(r.error).slice(0, 600)); break }
   const v = r.value
   state[n.id] = { handle: v.address || v.handle, pid: v.placement_id || v.coord_id, coord: v.coord }

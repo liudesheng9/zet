@@ -95,7 +95,16 @@ for (const div of spec.divisions) {
 // ---------- refine broad spans ----------
 const bodyGrams = {}
 const cardGrams = (at) => (bodyGrams[at] ??= grams(prose(card[at].text)))
-const textOf = (n) => n.pairs.map((i) => pairs[i].zhText || pairs[i].en || '').join(' ')
+// a node cut from a shared source block (one note of a block of notes) is read from its own body: its Chinese lines
+const pairUse = {}
+for (const n of nodes) for (const i of n.pairs) pairUse[i] = (pairUse[i] || 0) + 1
+const textOf = (n) => {
+  if (n.pairs.some((i) => pairUse[i] > 1)) {
+    const zh = (n.body || '').split('\n').filter((l) => /[\u3400-\u9fff]/.test(l)).join(' ')
+    return zh || n.body || ''
+  }
+  return n.pairs.map((i) => pairs[i].zhText || pairs[i].en || '').join(' ')
+}
 const nodeGrams = {}
 const ng = (n) => (nodeGrams[n.id] ??= grams(textOf(n)))
 for (const [at, ids] of Object.entries(links)) {
@@ -111,8 +120,22 @@ for (const [at, ids] of Object.entries(links)) {
 const divOf = (at) => {
   const top = at.match(new RegExp(`^${esc}/(\\d+)`))
   const div = spec.divisions.find((x) => x.main === `${key}/${top?.[1]}`)
-  return div ? nodes.filter((n) => n.from >= div.from && n.to <= div.to) : nodes
+  if (!div) return nodes
+  // a Part's chapters are divisions of their own, hung on the Part as Side successors: they belong to its pool
+  const keys = new Set([div.key])
+  for (let grew = true; grew;) {
+    grew = false
+    for (const [k, h] of Object.entries(divHead)) if (!keys.has(k) && h.edge === 'side' && keys.has(byId[h.parent]?.division)) { keys.add(k); grew = true }
+  }
+  // (endnotes printed at the back hang under the chapter's paragraphs: they belong to the chapter's pool)
+  return nodes.filter((n) => (n.from >= div.from && n.to <= div.to) || keys.has(inDiv(n)))
 }
+const divHead = {}
+for (const n of nodes) if (n.division && n.kind !== 'note' && !(n.division in divHead)) divHead[n.division] = n
+// a division's head carries `division`, and a note the division it is printed in; every other node, and a note
+// for this purpose, belongs to the division of the nearest head above it
+const divMemo = {}
+const inDiv = (n) => (divMemo[n.id] ??= (n.kind !== 'note' && n.division) || (n.parent ? inDiv(byId[n.parent]) : n.division || null))
 const unlinked = []
 for (const c of live) {
   if (links[c.loc] || !substantive(c)) continue
@@ -127,11 +150,22 @@ for (const c of live) {
     if (!best || s > best.s || (s === best.s && hg.size > best.size)) best = { id: n.id, s, size: hg.size }
   }
   if (best && best.s >= 0.6) { links[c.loc] = [best.id]; source[c.loc] = 'heading'; continue }
+  // a chapter lead that retells its chapter: its Side branch was read from one division, so it gets that division's head
+  const below = {}
+  let total = 0
+  for (const [at, ids] of Object.entries(links)) if (at.startsWith(c.loc + '|')) for (const id of ids) { const k = inDiv(byId[id]); below[k] = (below[k] || 0) + 1; total++ }
+  const [topDiv, cnt] = Object.entries(below).sort((a, b) => b[1] - a[1])[0] || []
+  if (total >= 3 && cnt >= 0.8 * total && divHead[topDiv] && !Object.values(links).some((v) => v.length === 1 && v[0] === divHead[topDiv].id)) { links[c.loc] = [divHead[topDiv].id]; source[c.loc] = 'branch'; continue }
   const all = cardGrams(c.loc)
   // a block of a few characters (a signature, a place line, a masthead) is inside every long quotation: too short to match
   const sc = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind) && ng(n).size >= 16).map((n) => ({ id: n.id, s: cover(ng(n), all) })).filter((x) => x.s >= 0.35).sort((a, b) => b.s - a.s).slice(0, 3)
-  if (sc.length) { links[c.loc] = sc.map((x) => x.id).sort((a, b) => nodes.indexOf(byId[a]) - nodes.indexOf(byId[b])); source[c.loc] = 'text' }
-  else unlinked.push(`${c.loc} ${c.title}`)
+  if (sc.length) { links[c.loc] = sc.map((x) => x.id).sort((a, b) => nodes.indexOf(byId[a]) - nodes.indexOf(byId[b])); source[c.loc] = 'text'; continue }
+  // one of several Cards read from one long paragraph: most of the Card's text stands in that paragraph
+  if (all.size >= 30) {
+    const rs = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind) && ng(n).size >= 16).map((n) => ({ id: n.id, s: cover(all, ng(n)) })).sort((a, b) => b.s - a.s)
+    if (rs[0] && rs[0].s >= 0.45 && rs[0].s >= 2 * (rs[1]?.s || 0)) { links[c.loc] = [rs[0].id]; source[c.loc] = 'within'; continue }
+  }
+  unlinked.push(`${c.loc} ${c.title}`)
 }
 
 write(work, 'links.json', links)

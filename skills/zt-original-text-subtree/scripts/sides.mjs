@@ -38,7 +38,7 @@ for (const [at, ids] of Object.entries(links)) {
   if (flags.has('--dry')) { added += missing.length; pruned += flags.has('--prune') ? stale.length : 0; continue }
   if (missing.length) {
     const handles = missing.map((id) => state[id].handle)
-    const op = crypto.createHash('sha1').update(`${at}|${handles.join(',')}`).digest('hex').slice(0, 16)
+    const op = crypto.createHash('sha1').update(`${SUB}|${at}|${handles.join(',')}`).digest('hex').slice(0, 16)
     const r = await z.call('add_coordinates', { tree: key, parent: at, edge: 'side', targets: handles, op_key: `orig-side-${op}` })
     if (r.error || !r.value?.applied) { faults.push(`${at}: ${JSON.stringify(r.error ?? r.value).slice(0, 300)}`); break }
     added += r.value.added.length

@@ -1,28 +1,6 @@
 # divisions.json
 
-The book's top divisions in source order. Line numbers are those of the bilingual Markdown (`headings.txt` shows them). `plan.mjs` reads it.
-
-```json
-{
-  "title": { "en": "OXYRHYNCHUS: A CITY AND ITS TEXTS", "zh": "奥克西林库斯：一座城市及其文献" },
-  "titlePageEnd": 105,
-  "divisions": [
-    { "key": "front", "kind": "front", "from": 1, "to": 942, "label": "前", "title": "卷首：书名页、前言、目录、插图与表格目录", "main": "bowman2007oxyrhynchus/1" },
-    { "key": "part1", "kind": "part", "from": 943, "to": 952, "label": "第一部分", "en": "CITY AND EXCAVATION", "zh": "城市与发掘" },
-    { "key": "c1", "kind": "chapter", "n": 1, "from": 953, "to": 1416, "main": "bowman2007oxyrhynchus/2" },
-    { "key": "part3", "kind": "part", "from": 0, "to": -1, "label": "第三部分", "en": "LITERATURE, ART, AND SCIENCE", "zh": "文学、艺术与科学" },
-    { "key": "ix1", "kind": "index", "from": 13826, "to": 16027, "label": "索引一" },
-    { "key": "plates", "kind": "plates", "from": 18226, "to": 1000000000, "label": "图版", "main": "bowman2007oxyrhynchus/31" }
-  ]
-}
-```
-
-The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\divisions.json`. Three more books show the other fields: `hickey2012wine` (`numberedNotes`, an introduction, conclusion and appendices as `back`), `malleson2019fayum` (an `inset` plates division, a `notes` division) and `sylla2018hamilton` (18 chapters, no Parts).
-
-## Fields
-
-- `title`: the book's title in both languages. It appears on the title-page Card and the front matter Card.
-- `numberedNotes` (optional, `true`): the book prints its footnotes as numbered lines (`1. ODB, s.v. "Apion."`) after the paragraph whose text carries `$^{1}# divisions.json
+Owner: Xingtong Chen
 
 The book's top divisions in source order. Line numbers are those of the bilingual Markdown (`headings.txt` shows them). `plan.mjs` reads it.
 
@@ -41,25 +19,63 @@ The book's top divisions in source order. Line numbers are those of the bilingua
 }
 ```
 
-The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\divisions.json`. Three more books show the other fields: `hickey2012wine` (`numberedNotes`, an introduction, conclusion and appendices as `back`), `malleson2019fayum` (an `inset` plates division, a `notes` division) and `sylla2018hamilton` (18 chapters, no Parts).
+The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\divisions.json`. Every built book's file lies at `D:\zt-digest\<key>\subtree-original\divisions.json`. The table names the book to copy from for each kind of layout.
 
-## Fields
+| Layout | Book |
+|---|---|
+| Parts, page-local footnote marks, plates | `bowman2007oxyrhynchus` |
+| Numbered footnote lines, introduction, conclusion and appendices as `back` | `hickey2012wine` |
+| An `inset` plates division, a `notes` division | `malleson2019fayum` |
+| Chapters with no Parts | `sylla2018hamilton` |
+| Marks in four forms, a chapter whose first page the source lost, a glossary | `rowlandson1996landowners` |
+| Drop caps, a back `notes` division with a section for each chapter, genealogy tables | `hoyland2015path` |
+| Notes at the end of each chapter (`notesHeading`), a map list | `kennedy2001armies` |
+| An edited volume: author lines, numbered note lines without a period | `borrut2016christians` |
+| Books of short chapters with numbers in their titles, prefaces | `machiavelli1883discourses` |
+
+## Book settings
 
 - `title`: the book's title in both languages. It appears on the title-page Card and the front matter Card.
-. Each such line whose mark a paragraph of the same page carries becomes that paragraph's note. Leave it out when numbered lines are lists or endnotes without marks.
-- `titlePageEnd`: the last line of the title page (lines before the preface). Those blocks become one Card `前·0 书名页`. Use 0 when there is none.
+- `titlePageEnd`: the last line of the title page (the lines before the preface). Those blocks become one Card `前·0 书名页`. Use 0 when there is none.
+- `numberedNotes` (optional): the book prints its footnotes as numbered lines after the paragraph whose text carries the mark. Each such line whose mark a paragraph of the same page carries becomes that paragraph's note. Leave it out when numbered lines are lists, or endnotes without marks.
+  - `true`: a note line has a period (`1. ODB, s.v. "Apion."`).
+  - `"loose"`: the period may be missing (`12 Bonneau, Le Fisc, 92.`).
+  - `"bare"`: as `"loose"`, and digits that the OCR glued to a word (`the canal12`) also count as marks. Use it only when many marks have this form, because a number in the text can then pass for a mark.
+- `notesHeading` (optional, for example `"Notes"`): each chapter ends on a heading with this English text, and the numbered lines after it are that chapter's notes. Each note goes to the paragraph or heading of the chapter that carries its mark.
+- `dropCaps` (optional, `true`): the book opens chapters on a decorative initial (an image under 16 KB between the heading and a paragraph of 200 or more characters). When the paragraph lost its first letter (`fter the battle`), the image is glued in front of the text. Otherwise it is left out as an ornament.
+- `authorLine` (optional, `true`): an edited volume prints the author's name and place under each chapter title. The first paragraph under 160 characters after the title goes into the chapter Card. Check that no chapter opens on a short paragraph of text.
+- `numberInTitle` (optional, `true`): the chapter headings name their own numbers (`CHAPTER IX.—That to give…`), so the chapter Card gets no separate bold number line. A heading broken into a paragraph and a heading (`CHAPTER IX.—That to give new Institutions to a State` / `# must be the work of one Man.`) is read as one title.
+
+## Division fields
+
 - `key`: unique and stable. A plan node carries it as `division`.
 - `kind`, one of:
   - `front`: front matter. It always comes first and needs `title` (the Card title).
-  - `part`: a Part. Its chapters become its Side successors. A Part whose heading the source lacks (only the contents names it) has `from: 0, to: -1`, with `en`/`zh` taken from the contents.
-  - `chapter`: needs `n`, its number. The chapter Card is read from the chapter's own first headings (English title, Chinese title) and the short author lines after them.
-  - `back`: an introduction, conclusion, appendix, bibliography or other matter with prose and no chapter number. It needs a Chinese `label` (`导论`, `附录 A`). Its head takes its own heading and the translation; later headings open its sections.
+  - `part`: a Part. Its chapters become its Side successors. A Part whose heading the source lacks (only the contents names it) has `from: 0, to: -1`, with `en`/`zh` taken from the contents. With `verbatim: true`, the Part Card holds its source blocks as they stand (a half-title page `DISCOURSES` / `BOOK I.`), and `label` is its Card title.
+  - `chapter`: needs `n`, its number. The chapter Card is read from the chapter's own first headings (English title, Chinese title), a bare number line before them (`4`), and the author lines after them. A chapter without a number in the book (a preface between chapters) takes `n: 0` and a `title`.
+  - `back`: an introduction, conclusion, appendix, bibliography or other matter with prose and no chapter number. It needs a Chinese `label` (`导论`, `附录 A`). Its head takes its own heading and the translation; later headings open its sections. A heading `APPENDIX 1` followed by its title heading counts as one heading.
   - `index`: an index. Entries are grouped 40 to a Card. Give a `label` such as `索引一`.
   - `plates`: a plates section. Figures form its chain. A numbered line right after an image (`2. Google Earth image of Lahun area.`) is its caption.
-  - `notes`: endnotes gathered at the back. Give `sections`, a map from each section heading's English text to the division whose paragraphs carry its marks (`{"Chapter 1": "c1", "Timeline": "front"}`). Each note becomes a Side successor of the paragraph that carries its mark; a note whose mark is not found stays under its section. Use `back` instead when the text lost its marks.
+  - `notes`: endnotes gathered at the back. Give `sections`, a map from each section heading's English text to the division whose paragraphs carry its marks (`{"Chapter 1": "c1", "Timeline": "front"}`). Each note becomes a Side successor of the paragraph or heading that carries its mark; a note whose mark is not found stays under its section. Use `back` instead when the text lost its marks.
 - `from`, `to`: the division's first and last line. Ranges are contiguous and cover the whole file. The last `to` may be 1000000000.
-- `inset` (optional, `true`): the division is bound inside another one, for example colour plates printed in the middle of chapter 4. Its range lies inside the other division's range, and it comes right after that division in the list. A block belongs to the narrowest division that holds it, so the chapter's chain runs on across the inset, and the inset stands on the top line after the chapter.
 - `main`: the Literature Card that leads this division (from `top-line.txt` or the root's index list). That Card gets the division's head Card as its source, and `link.mjs` uses it to keep text matches inside the division. Leave it out where the Literature tree has no such Card.
+- `inset` (optional, `true`): the division is bound inside another one, for example colour plates printed in the middle of chapter 4. Its range lies inside the other division's range, and it comes right after that division in the list. A block belongs to the narrowest division that holds it, so the chapter's chain runs on across the inset, and the inset stands on the top line after the chapter.
+- Chapter Card overrides (optional):
+  - `title`: the Card title, in place of `第 N 章 <Chinese title>`.
+  - `label`: the prefix of the paragraph numbers, in place of `n` (`"I.9"` gives `I.9·1`). Use it where chapter numbers restart in each book or part.
+  - `en`, `zh`: the titles to use when the source prints none, for example when the source lost the chapter's first page. Take them from the Literature tree and say so in `note`.
+  - `note`: an editor's line added to the chapter Card, for a fault of the source (`（原书此章的首页在中英对照文档中缺失……）`).
+- `imgCaption` (optional, `true`): any paragraph right after an image is its caption (tables printed as images, such as genealogies).
+- `chainFigures` (optional, `true`): the division's captioned figures form its chain as on a plates division (a list of maps in the front matter).
+- `noJoin` (optional, `true`): no page-split joins. Use it for a glossary or list whose entries end without a full stop, which would otherwise be joined into the next entry.
+
+## What plan.mjs does by itself
+
+- A note mark is found in four forms: `$^{12}$`, `^12^`, a Unicode superscript (`¹²`), and, under `numberedNotes: "bare"`, digits glued to a word. A `*` note under a chapter title whose Card ends on `\*` is that chapter's author note.
+- A run of numbered note lines printed in English first and then in Chinese is paired by number. Several notes printed in one block with no blank line between them (`12 …` / `13 …`) become one Card each.
+- A numbered verse (half-lines set apart by spaces, or short indented lines) is not a note.
+- An unnumbered block in a notes zone that continues a cut note (it begins lowercase, or the note does not end a sentence) is joined to that note.
+- A figure goes to the paragraph that cites it, even when that paragraph comes after the figure (up to three paragraphs on), or to a heading that cites it (`The Coast (Map 2.1)`).
 
 ## Traps
 
@@ -68,4 +84,9 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 - One English heading followed by its Chinese translation counts as one heading. The Chinese one closes a chapter's title block.
 - A heading like `Chapter I` or `第 2 章` is a chapter number: the title is the heading after it. The Card title drops a number the title already holds (`第 1 章　景观` gives `第 1 章 景观`).
 - Images under 2,000 bytes are ornaments (a flourish under a heading) and are left out. An image on a line with text is a glyph in the text and stays there. An image that no caption claims before the next heading becomes a figure beside the paragraph it follows.
+- A source can print a page twice (two translations of one page) or lose a page. The copy keeps what the source holds, in source order. Report a lost page and a missing run of notes as faults of the source, and write a chapter's lost title into `en`/`zh` and `note`.
 - `plan.mjs` warns `unplaced` for any source block that no Card holds. A non-zero count usually means a range gap or overlap.
+
+## Checks before the write
+
+`plan.mjs` prints `notesWhoseHostShowsNoMark`: notes hung on a Card whose text shows no mark for them. Read each one. Then count the notes of each chapter against its highest note number. A gap is either a fault of the source (notes or marks absent from the bilingual document) or a rule the book needs. Look up three missing numbers in the source before you decide which.

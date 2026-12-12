@@ -122,3 +122,109 @@ test('an inset takes its lines out of the chapter around it; endnotes hang on th
   assert.equal(plates.parent, c.id) // on the top line right after the chapter that binds it
   assert.deepEqual(unplaced(ps, plan), [])
 })
+
+// ---------- the five-book rules (2026-12-12) ----------
+
+test('a drop cap is glued to a paragraph that lost its letter, and left out where the text keeps it', () => {
+  const src = '# T\n\n# 题\n\n![](images/a.jpg)\n\nfter the battle the army withdrew from the coast and waited for the spring before it marched north again into the hills, where the old roads still ran between the villages and the forts that guarded them.\n\n战后军队从海岸撤退，等待春天再向北进入山地。这是一段足够长的中文译文，用来与英文配对。\n\n# Next\n\n# 下一节\n\n![](images/t.jpg)\n\nThere is an old legend that tells of a band of young men who hid in a cave and slept there for many years before they woke, and who found on waking that the city they knew had changed its faith and its rulers.\n\n有一个古老的传说，讲述一群年轻人躲进山洞沉睡多年后才醒来的故事，这里也是一段中文。\n'
+  const ORN = new Set()
+  const plan = buildPlan(parseSource(src), { ...spec, dropCaps: true }, { 'a.jpg': 'a'.repeat(64), 't.jpg': 'b'.repeat(64) }, ORN, { 'a.jpg': 8600, 't.jpg': 8500 })
+  const ps = plan.filter((n) => n.kind === 'p')
+  assert.match(ps[0].body, /^!\[\]\(artifact:a{64}\)fter the battle/)
+  assert.ok(!plan.some((n) => n.kind === 'figure'))
+  assert.ok(ORN.has('t.jpg'))
+  assert.match(ps[1].body, /^There is an old legend/)
+})
+
+test("a chapter's Notes section: one note a number, a reprint stands beside its twin, a heading may carry the mark", () => {
+  const src = ['# Chapter 1', '', '# 第 1 章', '', '# Kings$^{1}$', '', '# 诸王$^{1}$', '',
+    'The first king ruled long.$^{2}$ His son did not.$^{3}$', '', '第一位国王统治很久。$^{2}$ 他的儿子不然。$^{3}$', '',
+    '# Notes', '', '# 注释', '',
+    '1 On kings see Smith.\\\n2 Jones, Kings, 4.\\\n3 For the son, see Brown, Sons, 12–', '', '1 关于诸王见 Smith。\\\n2 Jones，《诸王》，4。\\\n3 关于其子，见 Brown，《诸子》，12–', '',
+    '14 and passim.', '', '14 及各处。', '',
+    '2. Jones, *Kings*, 4.', '', '2. Jones，《诸王》，4。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, notesHeading: 'Notes' }, {})
+  const by = Object.fromEntries(plan.map((n) => [n.id, n]))
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.deepEqual(notes.map((n) => n.mark), ['1', '2', '3', '2'])
+  assert.equal(by[notes[0].parent].kind, 'chapter') // the mark is in the title heading
+  const p = plan.find((n) => n.kind === 'p')
+  assert.deepEqual(notes.slice(1).map((n) => n.parent), [p.id, p.id, p.id])
+  assert.match(notes[2].body, /12– 14 and passim\.\n\n3 关于其子[\s\S]*14 及各处。$/) // a page cut it: joined, English then Chinese
+  assert.ok(!notes[0].body.endsWith('\\'))
+  assert.equal(plan.find((n) => n.kind === 'chapter').title, '第 1 章 诸王')
+})
+
+test('numbered footnotes: English-then-Chinese runs pair by number; a numbered verse is no note; loose lines need a real mark', () => {
+  const src = ['# T', '', '# 题', '',
+    'A first claim.$^{7}$ A second claim.$^{8}$', '', '第一个主张。$^{7}$ 第二个主张。$^{8}$', '',
+    '7. See Ames.', '', '8. See Bell.', '', '7. 见 Ames。', '', '8. 见 Bell。', '',
+    '8. To a man whose gifts do not elude us,\n    whom God has made victorious,', '', '8. 致那位其馈赠从不避开我们的人，\n    真主使他得胜，', '',
+    '9 Not a note: no mark nine stands on this page.', '', '9 不是注：本页没有九号标记。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, numberedNotes: 'loose' }, {})
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.deepEqual(notes.map((n) => n.mark), ['7', '8'])
+  assert.match(notes[0].body, /^7\. See Ames\.\n\n7\. 见 Ames。$/)
+  assert.match(notes[1].body, /^8\. See Bell\.\n\n8\. 见 Bell。$/)
+  assert.equal(plan.filter((n) => n.kind === 'p').length, 3) // the paragraph, the verse, the unmarked line
+})
+
+test('a figure moves to the paragraph after it that cites it; a map cited by a heading hangs on the heading', () => {
+  const src = ['# T', '', '# 题', '', 'The walls stood high.', '', '城墙高耸。', '',
+    '![](images/w.jpg)', '', 'Figure 2.1 The walls.', '', '图 2.1 城墙。', '',
+    'They were built in stone (fig. 2.1).', '', '它们用石头建成（图 2.1）。', '',
+    '# The Coast (Map 2.1)', '', '# 海岸（地图 2.1）', '', 'The coast was long.', '', '海岸很长。', '',
+    '![](images/m.jpg)', '', 'MAP 2.1 The coast.', '', '地图 2.1 海岸。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), spec, { 'w.jpg': 'c'.repeat(64), 'm.jpg': 'd'.repeat(64) })
+  const by = Object.fromEntries(plan.map((n) => [n.id, n]))
+  const [fig, map] = plan.filter((n) => n.kind === 'figure')
+  assert.match(by[fig.parent].body, /fig\. 2\.1/)
+  assert.ok(plan.indexOf(fig) > plan.indexOf(by[fig.parent])) // written after its host
+  assert.equal(by[map.parent].kind, 'section')
+})
+
+test('an edited volume: bare number line, translated author line, a heading broken in two, a verbatim part, a preface', () => {
+  const src = ['DISCOURSES', '', '《论说集》', '', 'BOOK I.', '', '第一卷', '',
+    '# PREFACE.', '', '# 序言', '', 'Men praise the past and blame the present, and they are not always right in doing so, for they judge the times they did not see by what they have heard of them, and the times they see by what they suffer in them.', '', '人们赞美过去。', '',
+    'CHAPTER IX.—That to give new Institutions to a State', '', '第九章——为一个国家赋予新的', '',
+    '# must be the work of one Man.', '', '# 制度，必须由一人完成。', '', 'It may be thought by some that I have gone too far into Roman history before I have spoken of the founders of states, and of those who gave them their laws and their first institutions and their religion.', '', '人们或许认为。', '',
+    '4', '', '# Persian Lords', '', '# 波斯领主', '', 'Touraj Daryaee, University of California', '', 'Touraj Daryaee，加利福尼亚大学', '',
+    'The lords cooperated.', '', '领主们合作。', ''].join('\n')
+  const lines = src.split('\n'), at = (s) => lines.indexOf(s) + 1
+  const spec2 = { title: { en: 'D', zh: '论' }, titlePageEnd: 0, numberInTitle: true, authorLine: true, divisions: [
+    { key: 'b1', kind: 'part', verbatim: true, from: 1, to: at('# PREFACE.') - 1, label: '第一卷', zh: '' },
+    { key: 'pref', kind: 'chapter', n: 0, from: at('# PREFACE.'), to: at('CHAPTER IX.—That to give new Institutions to a State') - 1, title: '第一卷 序言', label: 'I.序' },
+    { key: 'c9', kind: 'chapter', n: 9, from: at('CHAPTER IX.—That to give new Institutions to a State'), to: at('4') - 1, label: 'I.9' },
+    { key: 'c4', kind: 'chapter', n: 4, from: at('4'), to: 1e9 }] }
+  const ps = parseSource(src)
+  const plan = buildPlan(ps, spec2, {})
+  const part = plan.find((n) => n.kind === 'part')
+  assert.match(part.body, /^DISCOURSES\n\n《论说集》[\s\S]*BOOK I\./)
+  const [pref, c9, c4] = plan.filter((n) => n.kind === 'chapter')
+  assert.equal(pref.title, '第一卷 序言')
+  assert.match(pref.body, /^\*\*PREFACE\.\*\*/)
+  assert.equal(c9.title, '第 9 章 为一个国家赋予新的制度，必须由一人完成。')
+  assert.match(c9.body, /^\*\*CHAPTER IX\.—That to give new Institutions to a State must be the work of one Man\.\*\*/)
+  assert.equal(c4.title, '第 4 章 波斯领主')
+  assert.match(c4.body, /^\*\*4\*\*[\s\S]*Touraj Daryaee, University of California\n\nTouraj Daryaee，加利福尼亚大学$/)
+  assert.ok(plan.some((n) => n.kind === 'p' && n.num === 'I.9·1'))
+  assert.deepEqual(unplaced(ps, plan).map((p) => p.en), [])
+})
+
+test('a notes zone out of step with its translation loses no Chinese line; a bilingual table keeps both tables', () => {
+  const src = ['# Chapter 1', '', '# 第 1 章', '', '# Forts', '', '# 要塞', '',
+    'The walls stood.$^{1}$ The gates held.$^{2}$', '', '城墙矗立。$^{1}$ 城门坚守。$^{2}$', '',
+    '<table><tr><td>miṣr</td><td>garrison city</td></tr></table>', '', '<table><tr><td>miṣr</td><td>驻军城市</td></tr></table>', '',
+    '# Notes', '', '# 注释', '',
+    '1. Gough, Anavarza, 85.', '', '2. 见 Burdj 条。', '',
+    '2 Ṭa., i, 2805 though the number is doubtful.', '', 'Ṭa., i, 2805，不过这个数字可疑。', ''].join('\n')
+  const ps = parseSource(src)
+  const plan = buildPlan(ps, { ...spec, notesHeading: 'Notes' }, {})
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.deepEqual(notes.map((n) => n.mark), ['1', '2'])
+  assert.equal(notes[0].body, '1. Gough, Anavarza, 85.') // its Chinese is a note ahead: not paired with it
+  assert.ok(plan.some((n) => n.kind === 'p' && n.body === '2. 见 Burdj 条。')) // ... but kept, as a Chinese-only Card
+  assert.match(notes[1].body, /2805 though[\s\S]*\n\nṬa\., i, 2805，不过/) // one note, Chinese without its number: paired
+  const t = plan.find((n) => n.kind === 'table')
+  assert.match(t.body, /garrison city[\s\S]*驻军城市/)
+})
