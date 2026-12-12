@@ -1,0 +1,149 @@
+// Step 6. Decide which original-text Cards each Literature Card was written from.
+// usage: node link.mjs <key> [--work <dir>]   (writes links.json: {address: [node ids]} and links-report.json)
+// Evidence, in order:
+//  1. the digest's coverage.json: each Card's source lines (sections/sNN.md), found in the subtree by text;
+//     a broad span (more than 2 targets) keeps only targets whose text overlaps the Card (bigram share);
+//  2. divisions.json `main`: the Literature Card that leads a division gets the division's head Card;
+//  3. a substantive Card still without a target: the section heading it summarizes, else the
+//     paragraphs of its division that share most of their text with it.
+// Term, Cited, Hub and index Cards and the root get no target: they are lists, not readings of the text.
+import fs from 'node:fs'
+import path from 'node:path'
+import { args, read, write, has, db, DIGEST_ROOT, grams, cover, prose, plain } from './lib.mjs'
+
+const { key, work } = args('usage: node link.mjs <key> [--work <dir>]')
+const nodes = read(work, 'plan.json')
+const pairs = read(work, 'pairs.json')
+const spec = read(work, 'divisions.json')
+const byId = Object.fromEntries(nodes.map((n) => [n.id, n]))
+const run = path.join(DIGEST_ROOT, key)
+const esc = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// ---------- the live Literature Cards ----------
+const d = await db()
+const live = d.prepare(`select c.location loc, c.card_title title, c.text text, c.card_type type from cards c
+  where c.location like ? escape '\\'`).all(key.replace(/[%_\\]/g, '\\$&') + '/%')
+const card = Object.fromEntries(live.map((c) => [c.loc, c]))
+// An index Card (the digest's structure Card, a list of Links to other Cards) reads Cards, not the text.
+const indexCard = (c) => { const ls = c.text.replace(/<!-- zt:reverse-links -->[\s\S]*/, '').split('\n').filter((l) => l.trim() && !l.startsWith('#')); const items = ls.filter((l) => /^- \[\[/.test(l)).length; return items >= 5 && items * 2 >= ls.length }
+const substantive = (c) => !['term', 'cited', 'hub'].includes(c.type) && !indexCard(c)
+
+// ---------- 1. coverage ----------
+const links = {}
+const source = {}
+const norm = (s) => s.normalize('NFKC').replace(/\$\s*\^\s*\{[^}]*\}\s*\$/g, '').replace(/[\s$\\]/g, '')
+const covFile = path.join(run, 'coverage.json')
+if (fs.existsSync(covFile)) {
+  // digest-time address -> live address, by unique title, else by the start of the body
+  const auditFile = path.join(run, 'audit-cards.json')
+  const oldmap = {}
+  if (fs.existsSync(auditFile)) {
+    const strip = (s) => (s || '').replace(/\[\[([^\]@|]*?)@[^\]]*\]\]/g, '$1').replace(/\[\[[^\]]*\]\]/g, '').replace(/<!-- zt:reverse-links -->[\s\S]*/, '').replace(/\s+/g, '')
+    const byTitle = new Map(), byBody = new Map()
+    for (const l of live) {
+      (byTitle.get(l.title) || byTitle.set(l.title, []).get(l.title)).push(l)
+      const b = strip(l.text.replace(/^# .*\n/, '')).slice(0, 200)
+      ;(byBody.get(b) || byBody.set(b, []).get(b)).push(l)
+    }
+    for (const o of JSON.parse(fs.readFileSync(auditFile, 'utf8'))) {
+      const t = byTitle.get(o.title)
+      if (t && t.length === 1) { oldmap[o.address] = t[0].loc; continue }
+      const b = byBody.get(strip(o.body).slice(0, 200))
+      if (b && b.length === 1) oldmap[o.address] = b[0].loc
+    }
+  }
+  const nodeOf = new Map()
+  for (const n of nodes) for (const i of n.pairs) if (!nodeOf.has(i)) nodeOf.set(i, n.id)
+  let big = ''
+  const marks = []
+  pairs.forEach((p, i) => { const t = norm(p.zhText || p.en || ''); if (!t) return; marks.push([big.length, i]); big += t + '\u0001' })
+  const pairAt = (off) => { let lo = 0, hi = marks.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (marks[m][0] <= off) lo = m; else hi = m - 1 } return marks[lo][1] }
+  const lineNode = {}
+  const sections = path.join(run, 'sections')
+  for (const f of fs.existsSync(sections) ? fs.readdirSync(sections).filter((f) => /^s\d+\.md$/.test(f)) : []) {
+    lineNode[f] = {}
+    fs.readFileSync(path.join(sections, f), 'utf8').split(/\r?\n/).forEach((line, k) => {
+      const t = norm(line.replace(/^#+\s*/, ''))
+      if (t.length < 4) return
+      const off = big.indexOf(t.slice(0, Math.min(40, t.length)))
+      if (off < 0) return
+      const nid = nodeOf.get(pairAt(off))
+      if (nid) lineNode[f][k + 1] = nid
+    })
+  }
+  for (const c of JSON.parse(fs.readFileSync(covFile, 'utf8')).cards) {
+    const at = fs.existsSync(auditFile) ? oldmap[c.address] : c.address
+    if (!at || !card[at]) continue
+    const ids = []
+    for (const sp of c.spans) {
+      const m = sp.match(/^(s\d+\.md):(\d+)(?:-(\d+))?$/)
+      if (!m) continue
+      for (let l = +m[2]; l <= +(m[3] || m[2]); l++) { const id = lineNode[m[1]]?.[l]; if (id && !ids.includes(id)) ids.push(id) }
+    }
+    if (ids.length) { links[at] = ids; source[at] = 'coverage' }
+  }
+}
+
+// ---------- 2. division leads ----------
+const leads = new Set()
+for (const div of spec.divisions) {
+  if (!div.main) continue
+  const head = nodes.find((n) => n.division === div.key)
+  if (head && card[div.main]) { links[div.main] = [head.id]; source[div.main] = 'lead'; leads.add(div.main) }
+}
+
+// ---------- refine broad spans ----------
+const bodyGrams = {}
+const cardGrams = (at) => (bodyGrams[at] ??= grams(prose(card[at].text)))
+const textOf = (n) => n.pairs.map((i) => pairs[i].zhText || pairs[i].en || '').join(' ')
+const nodeGrams = {}
+const ng = (n) => (nodeGrams[n.id] ??= grams(textOf(n)))
+for (const [at, ids] of Object.entries(links)) {
+  if (leads.has(at) || ids.length <= 2) continue
+  const sc = ids.map((id) => ({ id, s: cover(ng(byId[id]), cardGrams(at)) }))
+  const best = Math.max(...sc.map((x) => x.s))
+  let keep = sc.filter((x) => x.s >= 0.3 || (x.s >= 0.15 && x.s >= 0.5 * best)).map((x) => x.id)
+  if (!keep.length) keep = best >= 0.08 ? [sc.find((x) => x.s === best).id] : ids.slice(0, 3)
+  links[at] = keep
+}
+
+// ---------- 3. substantive Cards still without a target ----------
+const divOf = (at) => {
+  const top = at.match(new RegExp(`^${esc}/(\\d+)`))
+  const div = spec.divisions.find((x) => x.main === `${key}/${top?.[1]}`)
+  return div ? nodes.filter((n) => n.from >= div.from && n.to <= div.to) : nodes
+}
+const unlinked = []
+for (const c of live) {
+  if (links[c.loc] || !substantive(c)) continue
+  const pool = divOf(c.loc)
+  const mine = grams(c.title) // a summary lead names its section in its title
+  let best = null
+  for (const n of pool) {
+    if (!['section', 'chapter', 'part', 'division'].includes(n.kind)) continue
+    const hg = grams(plain(n.title))
+    if (hg.size < 3) continue
+    const s = cover(hg, mine)
+    if (!best || s > best.s || (s === best.s && hg.size > best.size)) best = { id: n.id, s, size: hg.size }
+  }
+  if (best && best.s >= 0.6) { links[c.loc] = [best.id]; source[c.loc] = 'heading'; continue }
+  const all = cardGrams(c.loc)
+  const sc = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind)).map((n) => ({ id: n.id, s: cover(ng(n), all) })).filter((x) => x.s >= 0.35).sort((a, b) => b.s - a.s).slice(0, 3)
+  if (sc.length) { links[c.loc] = sc.map((x) => x.id).sort((a, b) => nodes.indexOf(byId[a]) - nodes.indexOf(byId[b])); source[c.loc] = 'text' }
+  else unlinked.push(`${c.loc} ${c.title}`)
+}
+
+write(work, 'links.json', links)
+const sizes = Object.values(links).map((v) => v.length).sort((a, b) => a - b)
+const by = {}
+for (const s of Object.values(source)) by[s] = (by[s] || 0) + 1
+const target = new Set(Object.values(links).flat())
+const report = {
+  cards: Object.keys(links).length, bySource: by, median: sizes[sizes.length >> 1], p90: sizes[Math.floor(sizes.length * 0.9)], max: sizes.at(-1),
+  paragraphsWithAReader: nodes.filter((n) => n.kind === 'p' && target.has(n.id)).length, paragraphs: nodes.filter((n) => n.kind === 'p').length,
+  substantiveCards: live.filter(substantive).length, unlinked,
+  byText: Object.keys(source).filter((a) => source[a] !== 'coverage' && source[a] !== 'lead').map((a) => `${source[a]} ${a} ${card[a].title} -> ${links[a].map((id) => byId[id].title).join(' | ')}`),
+}
+write(work, 'links-report.json', report)
+console.log(JSON.stringify({ ...report, byText: report.byText.length }, null, 1))
+for (const l of report.byText) console.log(l)
