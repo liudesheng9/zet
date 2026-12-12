@@ -72,3 +72,53 @@ test('[[ in copied text is stored as entities so it is no Link', () => {
   assert.ok(!p.body.includes('[['))
   assert.match(p.body, /\[&#91;restored\]&#93;/)
 })
+
+test('a "Chapter I" number heading opens the title block; the title after it names the chapter', () => {
+  const src = '# Chapter I\n\n# 第一章\n\n# Land\n\n# 土地\n\n# Oils\n\n# 油\n\nOlive oil was rare.\n\n橄榄油很少。\n'
+  const plan = buildPlan(parseSource(src), spec, {})
+  const c = plan.find((n) => n.kind === 'chapter')
+  assert.equal(c.title, '第 1 章 土地')
+  assert.match(c.body, /^\*\*Chapter I\*\*\n\n\*\*第一章\*\*/)
+  const s = plan.filter((n) => n.kind === 'section')
+  assert.deepEqual(s.map((x) => x.title), ['油'])
+  assert.match(s[0].body, /\*\*Oils\*\*[\s\S]*\*\*油\*\*/)
+})
+
+test('a numbered line after an image is its caption; a glyph image inside a line stays in the text', () => {
+  const src = '# T\n\n# 题\n\n![](images/g.jpeg)*t3-š*—Lake Land\n\n![](images/g.jpeg)*t3-š*——湖地\n\nThe city lies by the lake.\n\n城市在湖边。\n\n![](images/31.jpeg)\n\n2. Google Earth image of Lahun area.\n\n2. 拉洪地区的 Google Earth 影像。\n'
+  const plan = buildPlan(parseSource(src), spec, { 'g.jpeg': 'a'.repeat(64), '31.jpeg': 'b'.repeat(64) })
+  const glyph = plan.find((n) => n.kind === 'list' || (n.kind === 'p' && /Lake Land/.test(n.body)))
+  assert.match(glyph.body, /!\[\]\(artifact:a{64}\)\*t3-š\*—Lake Land/)
+  assert.ok(!glyph.title.includes('!['))
+  const [f] = plan.filter((n) => n.kind === 'figure')
+  assert.match(f.body, /artifact:b{64}[\s\S]*2\. Google Earth[\s\S]*拉洪/)
+  assert.equal(f.edge, 'side')
+})
+
+test('an inset takes its lines out of the chapter around it; endnotes hang on the paragraph with their mark', () => {
+  const src = ['# Chapter 1. Lake', '', '# 第 1 章　湖', '', 'First line$^{1}$ here.', '', '第一行$^{1}$。', '',
+    '## Color Plates', '', '## 彩色图版', '', '![](images/p.jpeg)', '', '1. A plate.', '', '1. 一张图版。', '',
+    'Second line$^{2}$ here.', '', '第二行$^{2}$。', '',
+    '# Notes', '', '# 注释', '', '## Chapter 1', '', '## 第1章', '',
+    '$^{1}$ Note one.', '', '$^{2}$ Note two.', '', '$^{1}$ 注一。', '', '$^{2}$ 注二。', ''].join('\n')
+  const lines = src.split('\n')
+  const at = (s) => lines.indexOf(s) + 1
+  const spec2 = { title: { en: 'B', zh: '书' }, titlePageEnd: 0, divisions: [
+    { key: 'c1', kind: 'chapter', n: 1, from: 1, to: at('# Notes') - 1 },
+    { key: 'plates', kind: 'plates', inset: true, from: at('## Color Plates'), to: at('Second line$^{2}$ here.') - 1, label: '图版' },
+    { key: 'notes', kind: 'notes', from: at('# Notes'), to: 1e9, label: '注释', sections: { 'Chapter 1': 'c1' } }] }
+  const ps = parseSource(src)
+  const plan = buildPlan(ps, spec2, { 'p.jpeg': 'c'.repeat(64) })
+  const c = plan.find((n) => n.kind === 'chapter')
+  assert.equal(c.title, '第 1 章 湖')
+  const paras = plan.filter((n) => n.kind === 'p')
+  assert.equal(paras.length, 2)
+  assert.equal(paras[1].parent, paras[0].id) // the plates do not cut the chapter's chain
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.deepEqual(notes.map((n) => plan.find((h) => h.id === n.parent).id), [paras[0].id, paras[1].id])
+  const fig = plan.find((n) => n.kind === 'figure')
+  const plates = plan.find((h) => h.id === fig.parent)
+  assert.equal(plates.title, '图版 彩色图版')
+  assert.equal(plates.parent, c.id) // on the top line right after the chapter that binds it
+  assert.deepEqual(unplaced(ps, plan), [])
+})

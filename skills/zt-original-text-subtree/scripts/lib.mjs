@@ -69,10 +69,11 @@ export async function connect() {
 
 // ---------- text ----------
 export const cjk = (s) => (s.match(/[\u3400-\u9fff\uff00-\uffef\u3000-\u303f]/g) || []).length
-export const isZh = (s) => cjk(s) >= 2
+/** Chinese text. A one-character Chinese heading (油) counts too. */
+export const isZh = (s) => cjk(s) >= 2 || (cjk(s) === 1 && s.replace(/[\s#*]/g, '').length <= 2)
 export const clip = (s, n) => { s = s.replace(/\s+/g, ' ').trim(); return [...s].length > n ? [...s].slice(0, n).join('') + '…' : s }
 /** Text without note marks, HTML tags, escapes and math dollars: for titles and matching. */
-export const plain = (s) => s.replace(/\$\s*\^\s*\{[^}]*\}\s*\$/g, '').replace(/\^\{[^}]*\}/g, '').replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]/g, '').replace(/<[^>]+>/g, ' ').replace(/\\([\[\]])/g, '$1').replace(/\$/g, '')
+export const plain = (s) => s.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/\$\s*\^\s*\{[^}]*\}\s*\$/g, '').replace(/\^\{[^}]*\}/g, '').replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]/g, '').replace(/<[^>]+>/g, ' ').replace(/\\([\[\]])/g, '$1').replace(/\$/g, '')
 /** Character bigrams of a text without spaces, punctuation and symbols. */
 export const grams = (s) => { const t = s.normalize('NFKC').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase(); const g = new Set(); for (let i = 0; i + 1 < t.length; i++) g.add(t.slice(i, i + 2)); return g }
 /** Share of `of`'s bigrams that occur in `inside`. */

@@ -121,14 +121,15 @@ for (const c of live) {
   let best = null
   for (const n of pool) {
     if (!['section', 'chapter', 'part', 'division'].includes(n.kind)) continue
-    const hg = grams(plain(n.title))
+    const hg = grams(plain(n.title).replace(/[（(][^）)]*[）)]/g, ''))  // a heading's dates in brackets are not in the summary's title
     if (hg.size < 3) continue
     const s = cover(hg, mine)
     if (!best || s > best.s || (s === best.s && hg.size > best.size)) best = { id: n.id, s, size: hg.size }
   }
   if (best && best.s >= 0.6) { links[c.loc] = [best.id]; source[c.loc] = 'heading'; continue }
   const all = cardGrams(c.loc)
-  const sc = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind)).map((n) => ({ id: n.id, s: cover(ng(n), all) })).filter((x) => x.s >= 0.35).sort((a, b) => b.s - a.s).slice(0, 3)
+  // a block of a few characters (a signature, a place line, a masthead) is inside every long quotation: too short to match
+  const sc = pool.filter((n) => ['p', 'list', 'table', 'note', 'figure'].includes(n.kind) && ng(n).size >= 16).map((n) => ({ id: n.id, s: cover(ng(n), all) })).filter((x) => x.s >= 0.35).sort((a, b) => b.s - a.s).slice(0, 3)
   if (sc.length) { links[c.loc] = sc.map((x) => x.id).sort((a, b) => nodes.indexOf(byId[a]) - nodes.indexOf(byId[b])); source[c.loc] = 'text' }
   else unlinked.push(`${c.loc} ${c.title}`)
 }

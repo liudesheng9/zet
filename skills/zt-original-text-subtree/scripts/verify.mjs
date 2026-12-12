@@ -21,13 +21,15 @@ const faults = []
 const rows = d.prepare(`select c.text, co.edge from coordinates co join card_identity i on i.card_id = co.card_id
   join cards c on c.row_id = i.card_row where co.tree_id = ?`).all(SUB)
 const edges = rows.reduce((a, r) => ((a[r.edge] = (a[r.edge] || 0) + 1), a), {})
-const all = rows.map((r) => r.text).join('\n').replace(/&#91;/g, '[').replace(/&#93;/g, ']')
+// glyph images are compared without their image (the Card points the image to its artifact)
+const noImg = (t) => t.replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+const all = noImg(rows.map((r) => r.text).join('\n').replace(/&#91;/g, '[').replace(/&#93;/g, ']'))
 const miss = []
 for (const p of pairs) {
   if (p.t === 'img' || (p.t === 'h' && isHeadingDeco(p.en || p.zhText))) continue
   for (const t of [p.en, p.zhText]) {
     if (!t) continue
-    for (const line of t.split('\n')) { const s = line.trim(); if (s.length > 3 && !all.includes(s)) { miss.push(`${p.from} ${p.t} ${s.slice(0, 60)}`); break } }
+    for (const line of t.split('\n')) { const s = noImg(line).trim(); if (s.length > 3 && !all.includes(s)) { miss.push(`${p.from} ${p.t} ${s.slice(0, 60)}`); break } }
   }
 }
 const unwritten = nodes.filter((n) => !state[n.id]).length

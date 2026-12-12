@@ -13,7 +13,9 @@ for (const f of fs.readdirSync(store).filter((f) => f.endsWith('.json'))) {
   const j = JSON.parse(fs.readFileSync(path.join(store, f), 'utf8'))
   if (j.source && j.source.file_id === config.sourceId && j.source.path) map[j.source.path.split('/').pop()] = j.sha256
 }
-const imgs = [...new Set(pairs.filter((p) => p.t === 'img').map((p) => p.path))]
+// figures (img items) and glyph images inside the text
+const inline = pairs.flatMap((p) => [...`${p.en || ''}\n${p.zhText || ''}`.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)].map((m) => m[1]))
+const imgs = [...new Set([...pairs.filter((p) => p.t === 'img').map((p) => p.path), ...inline])]
 const missing = imgs.filter((p) => !map[p.split('/').pop()])
 console.log(JSON.stringify({ images: imgs.length, known: imgs.length - missing.length, missing: missing.length }))
 if (missing.length && flags.has('--import')) {

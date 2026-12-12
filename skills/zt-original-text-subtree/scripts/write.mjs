@@ -53,7 +53,7 @@ if (complete) {
   const name = (d) => ({ front: '卷首', part: d.label, chapter: '各章', index: '索引', plates: '图版' })[d.kind] ?? d.label
   const line = []
   for (const d of spec.divisions) {
-    if (d.kind === 'chapter' && hasParts) continue
+    if ((d.kind === 'chapter' && hasParts) || d.inset) continue
     const t = name(d)
     if (line.at(-1)?.t === t) line.at(-1).n++; else line.push({ t, n: 1 })
   }
@@ -64,8 +64,14 @@ if (complete) {
     ['排列方式：',
       `- 主线按原书顺序排列：${topLine}。`,
       hasParts && '- 每一部分的各章是这一部分的 Side 分支。',
+      ...spec.divisions.filter((d) => d.inset).map((d) => {
+        const host = spec.divisions.find((x) => x !== d && !x.inset && x.from <= d.from && x.to >= d.to)
+        const where = host?.kind === 'chapter' ? `第 ${host.n} 章` : host?.label || '前一部分'
+        return `- ${d.label}在原书中插在${where}的正文之间。它在主线上排在${where}之后，${where}的正文不因它中断。`
+      }),
       '- 每章先列开篇段落，再列各小节。每个小节的段落按原文顺序组成 Direct 链。',
       '- 一段原文的脚注挂在这张段落卡的 Side 分支上。段落提到的插图也挂在这里。',
+      spec.divisions.some((d) => d.kind === 'notes') && '- 原书的尾注同样挂在载有其注码的段落卡下。注释部分只保留各章的小标题，找不到注码的尾注留在原处。',
       '- 表格整张保留在原位。表注挂在表格卡的 Side 分支上。',
       `- 跨页断开的段落已接回一张卡。${hasIndex ? '索引条目按原顺序每 40 条一组。' : ''}`,
     ].filter(Boolean).join('\n'),

@@ -17,7 +17,8 @@ The scripts do all mechanical work. Your judgement goes into one file, `division
 - **Top line**: the book's own top divisions in source order: front matter, Parts (or chapters when the book has no Parts), indexes, plates, back matter.
 - **Chapters** are Side successors of their Part. A chapter's Card holds its number, English title, Chinese title and authors.
 - **Paragraphs**: one paragraph per Card, English then Chinese, unchanged. A chapter's opening paragraphs form its first Side branch, each section heading is a Side successor of the chapter, and the section's paragraphs are a Direct chain under it. Titles read `9·3 <first Chinese sentence>…` (chapter·paragraph).
-- **Footnotes** are Side successors of the paragraph that carries the note's mark. Marks restart per page in many books, so the page is searched first.
+- **Footnotes** are Side successors of the paragraph that carries the note's mark. Marks restart per page in many books, so the page is searched first. Footnotes printed as numbered lines (`numberedNotes`) and endnotes gathered at the back (a `notes` division) go to their paragraph the same way.
+- **Insets**, such as colour plates bound inside a chapter, stand on the top line after that chapter, and the chapter's chain runs on across them.
 - **Figures**, with image and both captions, are Side successors of the paragraph that cites them. On a plates division they form the chain.
 - **Tables** stay whole in their place, with their caption. Lettered table notes are the table Card's Side successors.
 - **Page splits**: a paragraph cut by a page break is joined back into one Card. Runs of short lines (title page, contents, index entries, 40 a Card) are one Card each.

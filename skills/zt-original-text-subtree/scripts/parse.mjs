@@ -41,9 +41,15 @@ export function parseSource(source) {
   const items = []
   for (const b of blocks) {
     if (b.type === 'details') continue // MinerU's description of an image, not the book's text
-    let text = b.text
-    const imgs = [...text.matchAll(IMG)].map((m) => m[1])
-    text = text.replace(IMG, '').replace(/\\\s*$/gm, '').trim()
+    // An image on a line of its own is a figure (an item of its own). An image on a line with text is a
+    // glyph inside the text (a hieroglyphic name): it stays in the text, where plan.mjs points it to its artifact.
+    const imgs = []
+    const text = b.text.split('\n').map((line) => {
+      if (!line.includes('![')) return line
+      if (line.replace(IMG, '').replace(/\\\s*$/, '').trim()) return line
+      for (const m of line.matchAll(IMG)) imgs.push(m[1])
+      return ''
+    }).join('\n').replace(/\\\s*$/gm, '').replace(/\n{2,}/g, '\n').trim()
     for (const p of imgs) items.push({ t: 'img', path: p, from: b.from, to: b.to })
     if (!text) continue
     const base = { from: b.from, to: b.to, text, zh: isZh(text) }
