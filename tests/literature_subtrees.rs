@@ -1138,3 +1138,47 @@ fn astra_audit_regressions_and_concurrent_allocation() {
     assert_eq!(got["coordinates"][0]["can_edit_coordinate"], false, "{got}");
     assert_eq!(got["coordinates"][0]["can_edit_card"], false, "{got}");
 }
+
+#[test]
+fn mc3_a_book_admits_repeated_coordinates_of_its_own_subtree_cards_only() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    create_book(&mut mcp, "Hart1995", "Firms");
+    mcp.ok("create_successor", json!({"at": "Hart1995", "title": "Ch 1", "body": "Chapter 1.\n\n来源：[[Hart1995]]"}));
+    create_book(&mut mcp, "Other2024", "Another Book");
+
+    let native_in = |mcp: &mut Mcp, tree: Value| -> String {
+        let card = mcp.ok(
+            "create_connection_card",
+            json!({"tree": tree["tree"], "parent_placement_id": tree["root_placement_id"], "edge": "direct",
+                   "title": "Original paragraph", "body": "A verbatim paragraph of the source."}),
+        );
+        card["address"].as_str().expect("handle").to_string()
+    };
+    let own = mcp.ok("create_connection_tree", json!({"title": "Original text", "attached_to": "Hart1995"}));
+    let own_card = native_in(&mut mcp, own);
+    let other = mcp.ok("create_connection_tree", json!({"title": "Other text", "attached_to": "Other2024"}));
+    let other_card = native_in(&mut mcp, other);
+    let standalone = mcp.ok("create_connection_tree", json!({"title": "Standalone"}));
+    let standalone_card = native_in(&mut mcp, standalone);
+
+    // A Card filed in the book's own attached subtree takes a Side Coordinate in the book.
+    let placed = mcp.ok(
+        "add_coordinate",
+        json!({"tree": "Hart1995", "parent": "Hart1995/1", "edge": "side", "target_at": &own_card}),
+    );
+    assert_eq!(placed["coord"], "Hart1995/1|a");
+    let coords = mcp.ok("list_coordinates", json!({"at": &own_card}));
+    assert_eq!(coords["coordinates"].as_array().map(Vec::len), Some(2), "{coords}");
+
+    // Cards of another book's subtree or of a standalone Connection tree stay foreign.
+    for foreign in [&other_card, &standalone_card] {
+        let err = mcp
+            .refused(
+                "add_coordinate",
+                json!({"tree": "Hart1995", "parent": "Hart1995/1", "edge": "side", "target_at": foreign}),
+            )
+            .to_string();
+        assert!(err.contains("MC3"), "got: {err}");
+    }
+}

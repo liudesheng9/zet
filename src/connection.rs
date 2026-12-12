@@ -668,12 +668,26 @@ fn check_admission(conn: &Connection, tree: &TreeRecord, identity: &coord::Ident
     if !identity.live {
         bail!("Card `{}` was deleted", identity.last_address);
     }
-    if tree.role == TreeRole::Literature && filing_row(conn, identity)?.tree_id != tree.tree_id {
+    if tree.role == TreeRole::Literature
+        && !literature_owns(conn, tree, &filing_row(conn, identity)?.tree_id)?
+    {
         bail!(
-            "MC3: Literature trees are closed to foreign Cards in v1; only repeated Coordinates of this book's own filed Cards are allowed"
+            "MC3: Literature trees are closed to foreign Cards in v1; only repeated Coordinates of this book's own Cards (filed in the book or in one of its attached subtrees) are allowed"
         );
     }
     Ok(())
+}
+
+/// MC3: a Literature tree owns the Cards filed in it and the Cards filed in the Connection
+/// subtrees attached to it (`<key>~k`), so those may take repeated Coordinates in the book.
+fn literature_owns(conn: &Connection, literature: &TreeRecord, filing_tree_id: &str) -> Result<bool> {
+    if filing_tree_id == literature.tree_id {
+        return Ok(true);
+    }
+    Ok(coord::tree_by_id(conn, filing_tree_id)?.is_some_and(|home| {
+        home.role == TreeRole::Connection
+            && home.attached_tree_id.as_deref() == Some(literature.tree_id.as_str())
+    }))
 }
 
 fn insert_placement(conn: &Connection, p: &Placement) -> Result<()> {
@@ -3279,7 +3293,7 @@ fn check_literature_survivors(
             continue;
         }
         let tree = host_of(conn, &row)?.0;
-        if tree.role == TreeRole::Literature {
+        if tree.role == TreeRole::Literature && !literature_owns(conn, &tree, &dest_tree.tree_id)? {
             let hint = if row.edge == EdgeKind::Root {
                 "the defining root cannot leave that tree"
             } else {
