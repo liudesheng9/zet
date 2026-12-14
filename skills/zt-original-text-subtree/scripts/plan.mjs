@@ -17,9 +17,9 @@ export const markRe = (mark, bare = false) => {
   const sup = /^\d{1,3}$/.test(mark) ? [...mark].map((c) => SUP[c]).join('') : null
   // bare (numberedNotes only): a plain number glued to a word, `land,57 but` / `土地，57但`; never after a digit or a space
   const glued = bare && sup ? `|(?<=[A-Za-z\u3400-\u9fff][.,;:'’”)，。；：）]?)${mark}(?![0-9])` : ''
-  // a mark may share its braces with the next notes of a run: `$^{8,9}$`
+  // a mark may share its braces with the next notes of a run: `$^{8,9}$`; a superscript after a unit (`6.74 m²`, `2 km²`) is no mark
   const list = sup ? `(?:\\d{1,3}\\s*,\\s*)*${mark}(?:\\s*,\\s*\\d{1,3})*` : mark.replace(/[*]/g, '\\*')
-  return new RegExp(`(\\^\\s*\\{\\s*${list}\\s*\\})|(\\^${mark.replace(/[*]/g, '\\*')}\\^)${sup ? `|(?<![⁰¹²³⁴-⁹])${sup}(?![⁰¹²³⁴-⁹])` : ''}${glued}${mark === '*' ? '|\\\\\\*' : ''}`)
+  return new RegExp(`(\\^\\s*\\{\\s*${list}\\s*\\})|(\\^${mark.replace(/[*]/g, '\\*')}\\^)${sup ? `|(?<![⁰¹²³⁴-⁹]|\\d\\s?[kcdm]?m)${sup}(?![⁰¹²³⁴-⁹])` : ''}${glued}${mark === '*' ? '|\\\\\\*' : ''}`)
 }
 /** A numbered verse, not a note: half-lines set apart by a run of spaces, or short indented lines (`us,\n    whom God`). */
 export const isVerse = (en) => { const t = (en || '').trim(), ls = t.split('\n'); return /\S {3,}\S/.test(ls[0]) || (ls.length > 1 && /\n {2,}\S/.test(t) && ls.every((l) => l.trim().length < 80)) }
@@ -381,7 +381,9 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       const isCap = p.t === 'cap' || (pendingImgs.length && rest[k - 1]?.t === 'img' && p.t === 'p' && /(^|\n)(\d{1,3}[a-z]?\.\s|(figure|fig\.|map|plate)\s+[0-9ivxl]+(\.[0-9]+)?[a-z]?\b)/i.test(plain(p.en || p.zhText || '').trim()))
         // d.imgCaption: in this division every paragraph right after an image is its caption (`Note: … Genealogical tree of …`)
         || (d.imgCaption && pendingImgs.length && rest[k - 1]?.t === 'img' && p.t === 'p')
-      if (isCap || (pendingImgs.length && p.t === 'p' && /^\([a-z]\)$/.test((p.en || '').trim()))) {
+        // spec.numberedCaptions: a caption is a bare number and a capital (`2 Plan of Sagalassos…`), after its image or after a table printed inside the figure
+        || (spec.numberedCaptions && pendingImgs.length && ['img', 'table'].includes(rest[k - 1]?.t) && p.t === 'p' && /^\d{1,3}\s+[A-Z]/.test(plain(p.en || '').trim()))
+      if (isCap || (pendingImgs.length && p.t === 'p' && /^(\([a-z]\)|Diagram [IVX]+)$/.test((p.en || '').trim()))) {
         if (!isCap) { pendingImgs.at(-1).label = p.en.trim(); pendingImgs.at(-1).labelPair = p.i; continue }
         const imgs = pendingImgs; pendingImgs = []
         const sha = imgs.map((im) => art(im.path)).filter(Boolean)
@@ -390,7 +392,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         const n = { kind: 'figure', title: clip(plain(capZh || capEn).replace(/^\([a-z]\)\s*/, ''), 48), body: fbody, pairs: [...imgs, p].flatMap((x) => (x.labelPair != null ? [x.i, x.labelPair] : [x.i])), from: (imgs[0] || p).from, to: p.to, missingImg: imgs.length - sha.length }
         if (d.plates || d.chainFigures) chainAdd(n)
         else {
-          const ref = figRefs(capEn || capZh), cited = findHostForFig(ref)
+          const ref = figRefs(capEn || capZh) || (spec.numberedCaptions && /^(\d{1,3})\s/.test(plain(capEn || '').trim()) ? { map: false, n: plain(capEn).trim().match(/^(\d{1,3})/)[1] } : null), cited = findHostForFig(ref)
           const host = cited || chainTail || chain.at(-1)
           if (host) { sideOf(host, n); if (!cited && ref) forward.push({ n, re: figRe(ref), left: 3 }) } else chainAdd(n)
         }
@@ -439,10 +441,10 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         const inZone = noteTarget != null
         const endHost = inZone ? [...((noteTarget === d.key ? chain : chains[noteTarget]) || []), ...(heads[noteTarget] || [])].find((n) => markRe(p.mark, !!p.bare).test(n.body)) || section || head : null
         // `*`: the author's note, marked on the chapter Card's author line (`Wadād al-Qāḍī, The Oriental Institute\*`)
-        const authorNote = p.mark === '*' && d.n != null && /\*\s*$/m.test(head.body) && !usedMarks.has('*') ? head : null
+        const authorNote = p.mark === '*' && d.n != null && /(^|[^*])\*\s*$/m.test(head.body) && !usedMarks.has('*') ? head : null
         const key = plain(p.en || p.zhText || '').replace(/\s+/g, '').slice(0, 60)
         const reprint = key.length > 8 && (noteHosts[p.mark] || []).find((x) => x.text === key)
-        const found = endHost || authorNote || (lastTable && /^[a-z]$/.test(p.mark) ? lastTable : null) || (reprint && !findHostForMark(p.mark, !!p.bare, true) ? reprint.host : null) || (p.ahead ? null : findHostForMark(p.mark, !!p.bare))
+        const found = endHost || authorNote || (lastTable && (/^[a-z]$/.test(p.mark) || (p.mark === '*' && /\*/.test(lastTable.body))) ? lastTable : null) || (reprint && !findHostForMark(p.mark, !!p.bare, true) ? reprint.host : null) || (p.ahead ? null : findHostForMark(p.mark, !!p.bare))
         const host = found || lastTable || chainTail || chain.at(-1) || section || head
         usedMarks.add(p.mark)
         const noteTitle = (h) => `${h.num ? h.num + ' ' : ''}注 ${p.mark} ${clip(plain(p.zhText || p.en), 30)}`

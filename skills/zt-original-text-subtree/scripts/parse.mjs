@@ -8,7 +8,7 @@ import { args, read, write, isZh } from './lib.mjs'
 const IMG = /!\[[^\]]*\]\(([^)]+)\)/g
 const NOTE = /^(?:\$\s*\^\s*\{\s*([0-9a-z*†‡]{1,3})\s*\}\s*\$|\^\{([0-9]{1,3})\}|([¹²³⁴⁵⁶⁷⁸⁹⁰]+))\s*/
 const CAPTION = /(^|\n)(Figure\s|Fig\.\s|Plate\s|图\s*[0-9]|图版\s)/
-const TABLECAP = /^(Table\s+[0-9]|表\s*[0-9])/
+const TABLECAP = /^(Table\s+[0-9]|表\s*[0-9])/i
 
 function noteMark(t) {
   const m = t.match(NOTE)

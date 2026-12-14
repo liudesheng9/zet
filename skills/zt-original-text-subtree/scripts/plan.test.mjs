@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parseSource } from './parse.mjs'
-import { buildPlan, unplaced } from './plan.mjs'
+import { buildPlan, unplaced, markRe } from './plan.mjs'
 
 // Two pages of one chapter: a page-split paragraph, page-local note marks, a cited figure, a table.
 const source = [
@@ -309,4 +309,11 @@ test('notes of one combined mark `$^{8,9}$` hang on the paragraph that carries i
   const notes = plan.filter((n) => n.kind === 'note'), ps = plan.filter((n) => n.kind === 'p')
   assert.deepEqual(notes.map((n) => n.mark), ['8', '9', '10'])
   assert.deepEqual(notes.map((n) => n.parent), [ps[0].id, ps[0].id, ps[1].id])
+})
+
+test('a superscript after a unit is no note mark', () => {
+  assert.equal(markRe('2').test('a small (6.74 m²), windowless room'), false)
+  assert.equal(markRe('2').test('an area of 2 km² near the river'), false)
+  assert.equal(markRe('2').test('labor structures.² Some workshops'), true)
+  assert.equal(markRe('2').test('labor structures. $^{2}$ Some workshops'), true)
 })

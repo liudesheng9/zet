@@ -75,12 +75,13 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
   - A `title` override drops the bold number line only when the English title itself opens on the number; otherwise the number stays (`**12**` above `Introduction: Trade in…`).
 - A sub-part that the source prints between chapters (`B. ECONOMIC INITIATIVES FROM RELIGIOUS COMMUNITIES`) or a Part's own introduction is a `chapter` with `n: 0`, a `title` and a `label` (`II.B`, `II·导言`).
 - `imgCaption` (optional, `true`): any paragraph right after an image is its caption (tables printed as images, such as genealogies).
+- `numberedCaptions` (optional, book setting, `true`): figure captions are a bare number and a capital (`2 Plan of Sagalassos…`). Such a paragraph after an image, or after a table printed inside a figure, is that figure's caption, and its number finds the paragraph that cites `(Figure 2)`. Labels `Diagram I` / `Diagram II` after images are image labels (murphy2025pottery).
 - `chainFigures` (optional, `true`): the division's captioned figures form its chain as on a plates division (a list of maps in the front matter).
 - `noJoin` (optional, `true`): no page-split joins. Use it for a glossary or list whose entries end without a full stop, which would otherwise be joined into the next entry.
 
 ## What plan.mjs does by itself
 
-- A note mark is found in four forms: `$^{12}$`, `^12^`, a Unicode superscript (`¹²`), and, under `numberedNotes: "bare"`, digits glued to a word. A `*` note under a chapter title whose Card ends on `\*` is that chapter's author note.
+- A note mark is found in four forms: `$^{12}$`, `^12^`, a Unicode superscript (`¹²`), and, under `numberedNotes: "bare"`, digits glued to a word. A `*` note under a chapter title whose Card ends on `\*` is that chapter's author note (a bold `**…**` line does not count); otherwise a `*` note goes to the last table that holds a `*`. A table caption is found in any case (`TABLE 1`). A superscript right after a unit (`6.74 m²`, `2 km²`) is no note mark.
 - A run of numbered note lines printed in English first and then in Chinese is paired by number. Several notes printed in one block with no blank line between them (`12 …` / `13 …`) become one Card each.
 - A numbered verse (half-lines set apart by spaces, or short indented lines) is not a note.
 - An unnumbered block in a notes zone that continues a cut note (it begins lowercase, or the note does not end a sentence) is joined to that note.
