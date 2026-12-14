@@ -12,12 +12,14 @@ export const isHeadingDeco = (t) => /^(\$?\\?(because|sim|approx)|\\~|~|∵|\d{1
 /** A chapter number heading ("Chapter I", "第 2 章", "第三章"). It opens a chapter's title block; the title follows it. */
 export const isChapterNumber = (t) => /^(chapter\s+([0-9]{1,2}|[ivxl]{1,6}|(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)(-(one|two|three|four|five|six|seven|eight|nine))?)|第\s*[0-9一二三四五六七八九十]{1,3}\s*章)$/i.test(plain(t.replace(/^#+\s*/, '')).trim())
 const SUP = { 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' }
-/** A note's mark in the text: `$^{12}$`, pandoc `^12^`, or Unicode superscripts `¹²` standing alone (not part of `¹²³`). */
+/** A note's mark in the text: `$^{12}$` (also inside `$^{11,12,13}$`), pandoc `^12^`, or Unicode superscripts `¹²` standing alone (not part of `¹²³`). */
 export const markRe = (mark, bare = false) => {
   const sup = /^\d{1,3}$/.test(mark) ? [...mark].map((c) => SUP[c]).join('') : null
   // bare (numberedNotes only): a plain number glued to a word, `land,57 but` / `土地，57但`; never after a digit or a space
   const glued = bare && sup ? `|(?<=[A-Za-z\u3400-\u9fff][.,;:'’”)，。；：）]?)${mark}(?![0-9])` : ''
-  return new RegExp(`(\\^\\s*\\{\\s*${mark.replace(/[*]/g, '\\*')}\\s*\\})|(\\^${mark.replace(/[*]/g, '\\*')}\\^)${sup ? `|(?<![⁰¹²³⁴-⁹])${sup}(?![⁰¹²³⁴-⁹])` : ''}${glued}${mark === '*' ? '|\\\\\\*' : ''}`)
+  // a mark may share its braces with the next notes of a run: `$^{8,9}$`
+  const list = sup ? `(?:\\d{1,3}\\s*,\\s*)*${mark}(?:\\s*,\\s*\\d{1,3})*` : mark.replace(/[*]/g, '\\*')
+  return new RegExp(`(\\^\\s*\\{\\s*${list}\\s*\\})|(\\^${mark.replace(/[*]/g, '\\*')}\\^)${sup ? `|(?<![⁰¹²³⁴-⁹])${sup}(?![⁰¹²³⁴-⁹])` : ''}${glued}${mark === '*' ? '|\\\\\\*' : ''}`)
 }
 /** A numbered verse, not a note: half-lines set apart by a run of spaces, or short indented lines (`us,\n    whom God`). */
 export const isVerse = (en) => { const t = (en || '').trim(), ls = t.split('\n'); return /\S {3,}\S/.test(ls[0]) || (ls.length > 1 && /\n {2,}\S/.test(t) && ls.every((l) => l.trim().length < 80)) }

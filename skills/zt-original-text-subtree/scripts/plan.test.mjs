@@ -298,3 +298,15 @@ test('a reprinted note block whose Chinese runs a note ahead: the stray Chinese 
   assert.match(n3[0].body, /^3 Becker, Opera, 204\.\n\n3 Becker，《著作集》，204。$/)
   assert.ok(!plan.some((n) => n.body === '3 Becker，《著作集》，204。')) // no Chinese-only Card is left
 })
+
+test('notes of one combined mark `$^{8,9}$` hang on the paragraph that carries it, not on a later one', () => {
+  const src = ['# T', '', '# 题', '',
+    'The data show aridity. $^{8,9}$ Irrigation was needed.', '', '数据显示干旱。$^{8,9}$ 需要灌溉。', '',
+    'The rivers flood in spring. $^{10}$', '', '河流春季泛滥。$^{10}$', '',
+    '$^{8}$ Wick, 673.', '', '$^{8}$ Wick，673。', '', '$^{9}$ Bar-Matthews, 166.', '', '$^{9}$ Bar-Matthews，166。', '',
+    '$^{10}$ Kolars, 81.', '', '$^{10}$ Kolars，81。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), spec, {})
+  const notes = plan.filter((n) => n.kind === 'note'), ps = plan.filter((n) => n.kind === 'p')
+  assert.deepEqual(notes.map((n) => n.mark), ['8', '9', '10'])
+  assert.deepEqual(notes.map((n) => n.parent), [ps[0].id, ps[0].id, ps[1].id])
+})
