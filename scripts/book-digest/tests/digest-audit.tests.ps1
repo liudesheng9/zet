@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $scratch = Join-Path ([IO.Path]::GetTempPath()) "bridge-audit-test-$PID"
@@ -123,7 +123,7 @@ try {
     Assert ($LASTEXITCODE -eq 0) "a complete model report runs through the same client: $($modelLines -join ' | ')"
     $modelReport = Get-Content -LiteralPath (Join-Path $modelOut 'audit.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
     $modelTrace = @(Get-Content -LiteralPath $env:ZT_TRACE_TOOLS -Encoding utf8 | ForEach-Object { $_ | ConvertFrom-Json })
-    Assert ($modelReport.books[0].models.count -eq 1 -and $modelReport.books[0].models.list[0].parts -eq 1 -and @($modelTrace | Where-Object tool -eq 'get_model').Count -eq 1 -and @($modelTrace.process_id | Sort-Object -Unique).Count -eq 1) 'only required model contexts are read, including when legacy worker options are supplied'
+    Assert ($modelReport.books[0].models.count -eq 1 -and $modelReport.books[0].models.list[0].parts -eq 1 -and @($modelTrace | Where-Object { $_.tool -eq 'get_model' -or $_.tool -eq 'get_tree_models' }).Count -eq 1 -and @($modelTrace.process_id | Sort-Object -Unique).Count -eq 1) 'only required model contexts are read, including when legacy worker options are supplied'
     $env:ZT_BULK_MISSING = 'Earlier2020/1|a'
     $missingOut = Join-Path $scratch 'incomplete-bulk-audit'
     $missingLines = @(pwsh -NoProfile -File (Join-Path $PSScriptRoot '..\digest-audit.ps1') -CitationKey Lone2030 -Out $missingOut -SkipModels 2>&1)

@@ -19,13 +19,12 @@
 
 use crate::args::Args;
 use crate::calls;
-use crate::model::read_calls;
 use crate::ps::{self, CiMap, eq, len16, s};
 use crate::util;
 use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
-use regex::Regex;
-use serde_json::{Map, Value, json};
+use regex::{Regex, RegexSet};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -52,6 +51,7 @@ static ALT_OR_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)!\[[^\]]
 static WIKI_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\[\[[^\]]*\]\]").unwrap());
 static SCHOLAR_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\]\(scholar:\d+").unwrap());
 static ARCHIVE_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[\\/]scholar-archive[\\/]files[\\/](\d+)[\\/]").unwrap());
+static MENTION_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[图f]").unwrap());
 
 /// One figure of a book, as `Get-BookFigures` (or a figures.json) gives it.
 #[derive(Clone, Debug, Default)]
@@ -415,6 +415,78 @@ struct Card {
     text: String,
 }
 
+struct BookCard {
+    card: Card,
+    card_id: String,
+    base_fingerprint: String,
+    editable: bool,
+}
+
+impl BookCard {
+    fn from_read(value: &Value, editable: bool) -> Self {
+        Self {
+            card: Card {
+                address: s(&value["address"]),
+                title: s(&value["title"]),
+                body: s(&value["body"]),
+                text: s(&value["text"]),
+            },
+            card_id: s(&value["card_id"]),
+            base_fingerprint: calls::authored_fingerprint(value),
+            editable,
+        }
+    }
+}
+
+fn read_book(zt: &mut Zt, key: &str) -> Result<Vec<BookCard>> {
+    let export = zt.call("export_titles", json!({"tree": key, "workspace": "agent"}))?;
+    let titles = export["titles"].as_array().context("figure title export has no titles")?;
+    let revision = export["archive_revision"].as_u64()
+        .context("figure title export has no archive revision")?;
+    if export["complete"] != true || export["count"].as_u64() != Some(titles.len() as u64) {
+        bail!("incomplete figure title export for `{key}`");
+    }
+    let titles: Vec<&Value> = titles.iter()
+        .filter(|title| eq(title["workspace"].as_str().unwrap_or_default(), "agent"))
+        .collect();
+    let addresses = titles.iter()
+        .map(|title| {
+            title["address"].as_str().filter(|at| !at.is_empty()).map(str::to_owned)
+                .context("figure title export has a Card without an address")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !addresses.iter().any(|at| eq(at, key)) {
+        bail!("figure title export has no agent Literature Card for `{key}`");
+    }
+    let (read, _) = match zt.cards_with_identity(&addresses, "text") {
+        Err(error) if error.to_string().contains("archive identity changed") => {
+            bail!("archive identity changed during figure Card reads");
+        }
+        Err(error) if error.to_string().contains("required addresses; missing") => {
+            bail!("changing view between figure title export and Card reads: {error}");
+        }
+        result => result?,
+    };
+    if read.archive_revision != revision {
+        bail!("changing view between figure title export and Card reads");
+    }
+    let in_tree = Regex::new(&format!("(?i)^{}/", regex::escape(key)))?;
+    let anchor = Regex::new(&format!("(?i)^{}/\\d+$", regex::escape(key)))?;
+    titles.into_iter().zip(read.cards)
+        .map(|(title, value)| {
+            let at = value["address"].as_str().context("figure Card read has no address")?;
+            // Bind each body to the same titled Card. The bulk read also verifies the
+            // archive identity across its chunks.
+            if ["address", "card_id", "workspace", "type"].iter().any(|&field| title[field] != value[field]) {
+                bail!("figure title export and Card read disagree for `{at}`");
+            }
+            let editable = in_tree.is_match(at) && !anchor.is_match(at)
+                && !eq(value["type"].as_str().unwrap_or_default(), "hub");
+            Ok(BookCard::from_read(&value, editable))
+        })
+        .collect()
+}
+
 /// The figures in the book's order (their first appearance in the text, then their path), and one entry per
 /// label and image: a figure of several panels (图 1.1 as two maps) names every panel under its label, in order.
 /// The attach step had kept one image per label, the first by file path (a hash), so later panels were lost.
@@ -440,6 +512,62 @@ fn attach_order(figures: &CiMap<Figure>) -> (Vec<(Figure, Vec<Mention>)>, Vec<(S
 fn mention_text(block: &str) -> String {
     let t = ALT_OR_LINK.replace_all(block, "");
     WIKI_LINK.replace_all(&t, "").into_owned()
+}
+
+/// A broad filter for add_figures. It shares Mention's patterns and also admits Cards that
+/// already show a panel, so another panel can be attached without a printed mention.
+fn figure_matcher(figures: &[(Figure, Vec<Mention>)]) -> Result<RegexSet> {
+    let mut patterns = HashSet::new();
+    let mut later_labels: HashSet<&str> = HashSet::new();
+    for (figure, mentions) in figures.iter().rev() {
+        patterns.extend(mentions.iter().map(|mention| mention.0.as_str().to_owned()));
+        if figure.labels.iter().any(|label| later_labels.contains(label.as_str())) {
+            patterns.insert(regex::escape(&format!("artifact:{}", s(&figure.sha256))));
+        }
+        later_labels.extend(figure.labels.iter().map(String::as_str));
+    }
+    Ok(RegexSet::new(patterns)?)
+}
+
+fn has_markup_after_mention_start(text: &str) -> bool {
+    text.rfind("[[").max(text.rfind("!["))
+        .is_some_and(|at| MENTION_START.is_match(&text[..at]))
+}
+
+fn matches_figure(card: &Card, matcher: &RegexSet) -> bool {
+    if matcher.is_empty() {
+        return false;
+    }
+    matcher.is_match(&card.title) || matcher.is_match(&card.body)
+        // Stripped links or images can leave a joined mention. Use the same paragraph
+        // boundaries and markup removal as add_figures for that case.
+        || (has_markup_after_mention_start(&card.body) && BLOCKS.split(card.body.trim()).any(|block| {
+            has_markup_after_mention_start(block) && matcher.is_match(&mention_text(block))
+        }))
+}
+
+fn plan_figures(
+    cards: &[BookCard],
+    by_label: &[(String, usize)],
+    figures: &[(Figure, Vec<Mention>)],
+    related: &HashMap<String, HashSet<String>>,
+) -> Result<(Vec<Value>, usize)> {
+    let matcher = figure_matcher(figures)?;
+    let none = HashSet::new();
+    let mut candidates = 0;
+    let mut plan = Vec::new();
+    for entry in cards.iter().filter(|entry| entry.editable) {
+        let card = &entry.card;
+        let associations = related.get(&card.address);
+        if associations.is_none() && !matches_figure(card, &matcher) {
+            continue;
+        }
+        candidates += 1;
+        if let Some((body, added)) = add_figures(card, by_label, figures, associations.unwrap_or(&none)) {
+            plan.push(json!({"address": card.address, "title": card.title, "figures": added, "body": body, "base": card.text}));
+        }
+    }
+    Ok((plan, candidates))
 }
 
 /// `Add-FiguresToBody`: the Card's new body and the alt texts of the figures it gains, or None.
@@ -493,7 +621,8 @@ fn add_figures(card: &Card, by_label: &[(String, usize)], figures: &[(Figure, Ve
             None if named(&card.title) => -1,
             None if related.contains(&sha) => {
                 // A related figure the Card never names goes after its last paragraph, before the source line.
-                (0..blocks.len() as i64).rev().find(|b| !blocks[*b as usize].trim_start().starts_with("来源")).unwrap_or(0)
+                (0..blocks.len() as i64).rev().find(|b| !blocks[*b as usize].trim_start().starts_with("来源"))
+                    .unwrap_or(if blocks.is_empty() { -1 } else { 0 })
             }
             None => continue,
         };
@@ -693,20 +822,122 @@ fn read_answers(staging: &str, ordered: &[(Figure, Vec<Mention>)]) -> Result<Has
     Ok(related)
 }
 
-/// Writes through the helper semantics in one batch; a failure ends the run as `Invoke-Zt` did.
-fn write_batch(zt: &mut Zt, edits: &[Value]) -> Result<()> {
-    let (done, failure) = calls::run(zt, edits, &mut calls::Options::new())?;
-    if let Some(failure) = failure {
-        let mut lines: Vec<String> = done.into_iter().map(|d| d.line).collect();
-        lines.extend(failure.lines());
-        bail!("zt-mcp failed: {}", lines.join(" | "));
+const FIGURE_BATCH_ITEMS: usize = 64;
+const FIGURE_BATCH_BYTES: usize = 900 * 1024;
+
+fn document_change(root: &Card, documents: &str) -> Option<Value> {
+    (!documents.is_empty() && !SCHOLAR_LINK.is_match(&root.body)).then(|| json!({
+        "address": root.address,
+        "body": format!("{}\n\n{documents}", root.body.trim_end()),
+        "base": root.text,
+    }))
+}
+
+fn edit_batches<'a>(
+    cards: &[BookCard],
+    changes: impl IntoIterator<Item = &'a Value>,
+    max_items: usize,
+) -> Result<Vec<Vec<Value>>> {
+    let max_items = max_items.clamp(1, FIGURE_BATCH_ITEMS);
+    let by_address: HashMap<&str, &BookCard> = cards.iter().map(|card| (card.card.address.as_str(), card)).collect();
+    let mut batches = Vec::new();
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    for change in changes {
+        let at = change["address"].as_str().context("figure edit has no address")?;
+        let card = by_address.get(at).with_context(|| format!("figure edit has no Card read for `{at}`"))?;
+        let body = change["body"].as_str().with_context(|| format!("figure edit for `{at}` has no body"))?;
+        if body.len() > FIGURE_BATCH_BYTES {
+            bail!("figure edit for `{at}` exceeds {FIGURE_BATCH_BYTES} authored bytes");
+        }
+        if items.len() == max_items || bytes + body.len() > FIGURE_BATCH_BYTES {
+            batches.push(std::mem::take(&mut items));
+            bytes = 0;
+        }
+        bytes += body.len();
+        let arguments = json!({"at": at, "card_id": card.card_id, "body": body, "base_fingerprint": card.base_fingerprint});
+        // The same guarded edit retains its identity even when a rerun plans fewer edits
+        // or uses different chunk boundaries.
+        let id = crate::canon::hash_value(&arguments);
+        items.push(json!({
+            "tool": "edit_card", "arguments": arguments,
+            "op_key": format!("figures/attach/1/edit/{id}"), "client_ref": id,
+        }));
+    }
+    if !items.is_empty() {
+        batches.push(items);
+    }
+    Ok(batches)
+}
+
+fn apply_edits(zt: &mut Zt, batches: Vec<Vec<Value>>) -> Result<Option<Value>> {
+    let mut replayed = Vec::new();
+    for items in batches {
+        let raw = zt.request("apply_batch", json!({"items": items}))?;
+        if zt_check::mcp::reply_error(&raw).is_some()
+            && let Some(refusal) = calls::refusal_of(&raw).or_else(|| {
+                serde_json::from_str::<Value>(&zt_check::mcp::reply_text(&raw)).ok()
+            })
+            && (refusal["code"] == "write_conflict"
+                || matches!(refusal["error"].as_str(), Some("card_check" | "check_incomplete")))
+        {
+            return Ok(Some(refusal));
+        }
+        let reply = calls::identified_batch_reply(raw, "figure apply_batch reply is not JSON")?;
+        let receipts = reply["results"].as_array().context("figure apply_batch reply has no receipts")?;
+        if receipts.len() != items.len() || receipts.iter().zip(&items).any(|(receipt, item)| {
+            receipt["op_key"] != item["op_key"] || receipt["client_ref"] != item["client_ref"]
+                || !receipt["replayed"].is_boolean() || receipt["result"]["address"] != item["arguments"]["at"]
+                || receipt["result"]["card_id"] != item["arguments"]["card_id"]
+        }) {
+            bail!("figure apply_batch reply does not match the requested edits");
+        }
+        replayed.extend(receipts.iter().filter(|row| row["replayed"] == true)
+            .map(|row| row["result"].clone()));
+    }
+    if !replayed.is_empty() {
+        let addresses = replayed.iter().map(|result| &result["address"]).collect::<Vec<_>>();
+        let live = zt.call("get_cards", json!({"addresses": addresses, "view": "text"}))
+            .context("cannot verify live Cards for replayed figure edits")?;
+        verify_replayed_edits(&replayed, &live)?;
+    }
+    Ok(None)
+}
+
+fn verify_replayed_edits(replayed: &[Value], live: &Value) -> Result<()> {
+    let cards = live["cards"].as_array().context("replayed figure Card read has no cards")?;
+    let by_address = cards.iter().filter_map(|card| Some((card["address"].as_str()?, card)))
+        .collect::<HashMap<_, _>>();
+    for result in replayed {
+        let at = result["address"].as_str().context("replayed figure edit has no address")?;
+        let matches = by_address.get(at).is_some_and(|card| {
+            card["card_id"] == result["card_id"]
+                && card["body"].is_string()
+                && result["after_fingerprint"].as_str() == Some(calls::authored_fingerprint(card).as_str())
+        });
+        if !matches {
+            bail!("replayed figure edit at {at} no longer matches live Card; retry with fresh state or check archive");
+        }
     }
     Ok(())
 }
 
+fn updated_bodies<'a>(
+    cards: &'a [BookCard], changes: impl IntoIterator<Item = &'a Value>,
+) -> HashMap<&'a str, &'a str> {
+    let mut bodies: HashMap<&str, &str> = cards.iter()
+        .map(|entry| (entry.card.address.as_str(), entry.card.body.as_str())).collect();
+    for change in changes {
+        if let (Some(at), Some(body)) = (change["address"].as_str(), change["body"].as_str()) {
+            bodies.insert(at, body);
+        }
+    }
+    bodies
+}
+
 /// The figures a Card body shows (its artifact sha256 appears there), and the figures the digested text
 /// never holds (when the run's digested text is known), each by sha256 in the figures' order.
-fn figure_presence(figures: &CiMap<Figure>, bodies: &[String], digested: Option<&str>) -> (Vec<String>, Vec<String>) {
+fn figure_presence(figures: &CiMap<Figure>, bodies: &HashMap<&str, &str>, digested: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut shown = Vec::new();
     let mut outside = Vec::new();
     for (_, figure) in figures.iter() {
@@ -715,7 +946,7 @@ fn figure_presence(figures: &CiMap<Figure>, bodies: &[String], digested: Option<
             continue;
         }
         let artifact = format!("artifact:{sha}");
-        if bodies.iter().any(|body| body.contains(&artifact)) {
+        if bodies.values().any(|body| body.contains(&artifact)) {
             shown.push(sha);
         } else if digested.is_some_and(|text| !text.contains(&artifact)) {
             outside.push(sha);
@@ -743,7 +974,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     let mut source = a.str("Source");
     let min_bytes = a.int_or("MinFigureBytes", 3000)?;
     let report = a.str("Report");
-    let batch = a.int_or("Batch", 40)?.max(1) as usize;
+    let batch = a.int_or("Batch", FIGURE_BATCH_ITEMS as i64)?.clamp(1, FIGURE_BATCH_ITEMS as i64) as usize;
     let figures_file = a.str("FiguresFile");
     let no_documents = a.flag("NoDocuments");
     let apply = a.flag("Apply");
@@ -797,7 +1028,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     // R328 (§15.2): attaching figures edits the book's Cards. The plan (no -Apply) writes only its
     // report file; `-Apply` stops before the first Card when the book's Literature tree is locked.
     if apply
-        && let Some(refusal) = crate::lockcheck::preflight(&mut zt, "figures", "apply", &key)?
+        && let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "figures", "apply", &key)?
     {
         return crate::lockcheck::stop("figures", &refusal);
     }
@@ -808,110 +1039,32 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     // The DeepSeek readers' answers: Card address -> the figures related to it.
     let related = read_answers(&staging, &ordered)?;
 
-    // --- the Cards of this book that name a figure ---
-    let mut queries: Vec<(&str, Value)> = Vec::new();
-    let mut asked: HashSet<String> = HashSet::new();
-    for (label, at) in &by_label {
-        // A figure with no printed label is named in no Card; only its readers place it.
-        if !ordered[*at].0.labels.contains(label) || !asked.insert(label.to_lowercase()) {
-            continue;
-        }
-        for q in [format!("图 {label}"), format!("图{label}")] {
-            queries.push(("search_cards", json!({ "query": q, "workspace": "agent", "limit": 200 })));
-        }
-    }
-    let mut candidates: Vec<String> = Vec::new();
-    let mut candidate_set: HashSet<String> = HashSet::new();
-    for chunk in queries.chunks(60) {
-        for found in read_calls(&mut zt, chunk)? {
-            for hit in ps::each(&found["results"]) {
-                let address = s(&hit["address"]);
-                if candidate_set.insert(address.clone()) {
-                    candidates.push(address);
-                }
-            }
-        }
-    }
-    for address in related.keys() {
-        if candidate_set.insert(address.clone()) {
-            candidates.push(address.clone());
-        }
-    }
-    let anchor = Regex::new(&format!("(?i)^{}/\\d+$", regex::escape(&key)))?;
-    let in_tree = Regex::new(&format!("(?i)^{}/", regex::escape(&key)))?;
-    let addresses: Vec<&String> = candidates.iter().filter(|a| !eq(a, &key) && !anchor.is_match(a)).collect();
-    let mut cards: Vec<Card> = Vec::new();
-    for chunk in addresses.chunks(batch) {
-        let reads: Vec<(&str, Value)> = chunk.iter().map(|a| ("get_card", json!({ "at": a }))).collect();
-        for card in read_calls(&mut zt, &reads)? {
-            if !eq(&s(&card["workspace"]), "agent") || eq(&s(&card["type"]), "hub") {
-                continue;
-            }
-            let address = s(&card["address"]);
-            let body = s(&card["body"]);
-            // docs/literature-only-digest-design.md: the book's Cards are the Cards of its Literature
-            // tree; a Card elsewhere that cites the book (a Topic Card, another book) is not its to edit.
-            if !in_tree.is_match(&address) {
-                continue;
-            }
-            cards.push(Card { address, title: s(&card["title"]), body, text: s(&card["text"]) });
-        }
-    }
-
-    let mut plan: Vec<Value> = Vec::new();
-    for card in &cards {
-        let none = HashSet::new();
-        if let Some((body, added)) = add_figures(card, &by_label, &ordered, related.get(&card.address).unwrap_or(&none)) {
-            let mut entry = Map::new();
-            entry.insert("address".into(), json!(card.address));
-            entry.insert("title".into(), json!(card.title));
-            entry.insert("figures".into(), json!(added));
-            entry.insert("body".into(), json!(body));
-            entry.insert("base".into(), json!(card.text));
-            plan.push(Value::Object(entry));
-        }
-    }
+    let cards = util::retry_changing_view(
+        true, &util::CHANGING_VIEW_WAITS,
+        |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)),
+        || read_book(&mut zt, &key),
+    )?;
+    let (plan, candidates) = plan_figures(&cards, &by_label, &ordered, &related)?;
 
     // --- the Literature Card's documents ---
     let documents = if no_documents || file_id == 0 { String::new() } else { document_line(file_id)? };
-    let root = read_calls(&mut zt, &[("get_card", json!({ "at": key }))])?.into_iter().next().unwrap_or(Value::Null);
-    let mut root_change = Value::Null;
-    if !documents.is_empty() && !SCHOLAR_LINK.is_match(&s(&root["body"])) {
-        root_change = json!({
-            "address": key,
-            "body": format!("{}\n\n{documents}", s(&root["body"]).trim_end()),
-            "base": root["text"].clone(),
-        });
-    }
-
+    let root = cards.iter().find(|entry| eq(&entry.card.address, &key))
+        .with_context(|| format!("figure Card read has no Literature Card for `{key}`"))?;
+    let root_change = document_change(&root.card, &documents);
     if apply {
-        let mut edits: Vec<Value> = plan
-            .iter()
-            .map(|p| json!({ "tool": "edit_card", "arguments": { "at": p["address"], "body": p["body"], "base": p["base"] } }))
-            .collect();
-        if !root_change.is_null() {
-            edits.push(json!({ "tool": "edit_card", "arguments": { "at": root_change["address"], "body": root_change["body"], "base": root_change["base"] } }));
-        }
-        for chunk in edits.chunks(batch) {
-            write_batch(&mut zt, chunk)?;
+        let batches = edit_batches(&cards, plan.iter().chain(root_change.iter()), batch)?;
+        if let Some(refusal) = apply_edits(&mut zt, batches)? {
+            util::print_line(&util::compact(&refusal))?;
+            let message = refusal["message"].as_str().or_else(|| refusal["error"].as_str())
+                .unwrap_or("edit refused");
+            util::emit_err(&format!("zt-digest figures: {message}"));
+            return Ok(1);
         }
     }
 
     // Which figures a Card of the book already shows (a Card the writer gave the image, or an earlier
     // attach), and which lie outside the digested range: the stage publication counts neither as a gap.
-    // ebrill2001modern: 图 12.1 sat in 45|d and the two maps of 图 1.1 in 2|b, and the back cover's barcode
-    // lies after the end heading, yet all four were reported unmatched.
-    // atkinson2015lectures (2026-11-02): with 7,279 Cards one `get_tree` with bodies answered 98.8 MB, over the
-    // 64 MiB read limit, and the figure pass printed no line. The tree is read without bodies and its Cards'
-    // texts in bounded `get_cards` reads.
-    let tree = read_calls(&mut zt, &[("get_tree", json!({ "tree": key }))])?.into_iter().next().unwrap_or(Value::Null);
-    let addresses: Vec<String> = ps::each(&tree["cards"]).into_iter().map(|card| s(&card["address"])).collect();
-    let mut bodies: Vec<String> = Vec::new();
-    for chunk in addresses.chunks(200) {
-        let read = zt.call("get_cards", json!({ "addresses": chunk, "view": "text" }))?;
-        bodies.extend(ps::each(&read["cards"]).into_iter().map(|card| s(&card["body"])));
-    }
-    bodies.extend(plan.iter().map(|p| s(&p["body"])));
+    let bodies = updated_bodies(&cards, plan.iter().chain(root_change.iter()));
     let digested = if staging.is_empty() { None } else { util::read_text(ps::join_path(&staging, "book.zh.md")).ok() };
     let (already, outside) = figure_presence(&figures, &bodies, digested.as_deref());
     if !report.is_empty() {
@@ -931,14 +1084,14 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         "applied": apply,
         "figures": figures.len(),
         "labelled": labelled,
-        "candidates": candidates.len(),
-        "book_cards": cards.len(),
+        "candidates": candidates,
+        "book_cards": candidates,
         "cards": plan.len(),
         "shown": shown,
         "already_shown": already.len(),
         "outside": outside.len(),
         "documents": documents,
-        "literature": !root_change.is_null(),
+        "literature": root_change.is_some(),
         "sample": sample,
     })))?;
     Ok(0)
@@ -1002,13 +1155,154 @@ mod tests {
         for (name, sha) in [("map.jpg", "aa"), ("chart.jpg", "bb"), ("barcode.jpg", "cc"), ("new.jpg", "dd")] {
             figures.insert(name, Figure { sha256: json!(sha), ..Figure::default() });
         }
-        let bodies = vec!["图 1.1 ![图 1.1](artifact:aa)".to_string(), "planned ![图 2](artifact:bb)".to_string()];
+        let bodies = HashMap::from([("K/1", "图 1.1 ![图 1.1](artifact:aa)"), ("K/1|a", "planned ![图 2](artifact:bb)")]);
         let digested = "![](artifact:aa)\n![](artifact:bb)\n![](artifact:dd)";
         let (shown, outside) = figure_presence(&figures, &bodies, Some(digested));
         assert_eq!(shown, vec!["aa", "bb"]);
         assert_eq!(outside, vec!["cc"], "the barcode after the end heading is outside; the unshown in-range figure is not");
         let (_, unknown) = figure_presence(&figures, &bodies, None);
         assert!(unknown.is_empty(), "with no digested text nothing is called outside");
+    }
+
+    fn book_card(address: &str, title: &str, body: &str, editable: bool) -> BookCard {
+        BookCard::from_read(&json!({
+            "address": address, "title": title, "body": body, "text": format!("# {title}\n\n{body}"),
+            "type": "idea", "card_id": format!("id-{address}"),
+        }), editable)
+    }
+
+    #[test]
+    fn local_scan_keeps_more_than_two_hundred_matches_and_reader_associations() {
+        let mut figures = CiMap::new();
+        for (name, label, sha, position) in [
+            ("one", "1", "aa", 0), ("panel", "1", "bb", 1), ("two", "2.3", "cc", 2),
+            ("dash", "2-4", "dd", 3), ("unnumbered", "", "ee", 4),
+        ] {
+            figures.insert(name, Figure {
+                sha256: json!(sha), labels: if label.is_empty() { vec![] } else { vec![label.into()] },
+                line: format!("![](artifact:{sha})"), alt: name.into(), position,
+                cite: format!("F{}", position + 1), ..Figure::default()
+            });
+        }
+        let (ordered, by_label) = attach_order(&figures);
+        let mentions = ["图 1", "图1", "图 2.3", "图2.3"];
+        let mut cards: Vec<BookCard> = (0..220).map(|i| {
+            book_card(&format!("K/1|{i}"), "Notes", mentions[i % mentions.len()], true)
+        }).collect();
+        cards.extend([
+            book_card("K/1|title", "FIG. 2.3", "正文。", true),
+            book_card("K/1|dash", "Notes", "see figure\n2–4", true),
+            book_card("K/1|joined", "Notes", "Fig[[K]]. 2.3", true),
+            book_card("K/1|panel", "Notes", "![](artifact:aa)", true),
+            book_card("K/1|related", "Notes", "正文。", true),
+            book_card("K/1|empty", "Notes", "", true),
+            book_card("K/1|longer", "Notes", "图 2.30", true),
+            book_card("K/1|link", "Notes", "[[图 1]]", true),
+            book_card("K/1", "图 1", "图 2.3", false),
+            book_card("Other/1|a", "图 1", "图 2.3", false),
+        ]);
+        let related = ["K/1|related", "K/1|empty", "Other/1|a"].into_iter()
+            .map(|at| (at.to_owned(), HashSet::from(["ee".to_owned()]))).collect();
+        let (plan, _) = plan_figures(&cards, &by_label, &ordered, &related).unwrap();
+        let bodies: HashMap<&str, &str> = plan.iter()
+            .map(|edit| (edit["address"].as_str().unwrap(), edit["body"].as_str().unwrap())).collect();
+        assert_eq!(bodies.len(), 226);
+        for i in 0..220 {
+            let at = format!("K/1|{i}");
+            let artifact = if i % 4 < 2 { "artifact:aa" } else { "artifact:cc" };
+            assert!(bodies[at.as_str()].contains(artifact), "{at}");
+        }
+        for (at, sha) in [("title", "cc"), ("dash", "dd"), ("joined", "cc"), ("panel", "bb"), ("related", "ee"), ("empty", "ee")] {
+            let at = format!("K/1|{at}");
+            assert!(bodies[at.as_str()].contains(&format!("artifact:{sha}")));
+        }
+        for at in ["K/1|longer", "K/1|link", "K/1", "Other/1|a"] {
+            assert!(!bodies.contains_key(at));
+        }
+    }
+
+    #[test]
+    fn overlay_reports_the_same_presence_as_fresh_book_bodies() {
+        let mut figures = CiMap::new();
+        for sha in ["root", "anchor", "new", "in-range", "outside"] {
+            figures.insert(sha, Figure { sha256: json!(sha), ..Figure::default() });
+        }
+        let cards = [
+            book_card("K", "Book", "![](artifact:root)", false),
+            book_card("K/1", "Anchor", "![](artifact:anchor)", false),
+            book_card("K/1|a", "Notes", "图 1", true),
+        ];
+        let plan = [json!({"address": "K/1|a", "body": "图 1\n\n![](artifact:new)"})];
+        let documents = "原书文档：[原书 PDF](scholar:1)";
+        let root_change = document_change(&cards[0].card, documents);
+        let updated = updated_bodies(&cards, plan.iter().chain(root_change.iter()));
+        let fresh = HashMap::from([
+            ("K", "![](artifact:root)\n\n原书文档：[原书 PDF](scholar:1)"),
+            ("K/1", "![](artifact:anchor)"), ("K/1|a", "图 1\n\n![](artifact:new)"),
+        ]);
+        let digested = Some("![](artifact:in-range)");
+        assert_eq!(updated, fresh);
+        let presence = figure_presence(&figures, &updated, digested);
+        assert_eq!(presence, figure_presence(&figures, &fresh, digested));
+        assert_eq!(presence, (["root", "anchor", "new"].map(str::to_owned).to_vec(), vec!["outside".to_owned()]));
+    }
+
+    #[test]
+    fn replayed_figure_edit_rejects_a_reverted_card() {
+        let mut card = json!({"address": "k/1|a", "card_id": "card-a", "title": "Notes", "type": "idea",
+            "body": "图 1\n\n![](artifact:aa)"});
+        let replayed = [json!({
+            "address": card["address"], "card_id": card["card_id"],
+            "after_fingerprint": calls::authored_fingerprint(&card),
+        })];
+        verify_replayed_edits(&replayed, &json!({"cards": [card]})).unwrap();
+
+        card["body"] = json!("图 1");
+        let error = verify_replayed_edits(&replayed, &json!({"cards": [card]})).unwrap_err();
+        assert_eq!(error.to_string(),
+            "replayed figure edit at k/1|a no longer matches live Card; retry with fresh state or check archive");
+    }
+
+    #[test]
+    fn batch_items_guard_the_card_and_keep_their_identity_across_chunk_boundaries() {
+        let mut cards: Vec<_> = (0..64).map(|i| book_card(&format!("K/1|{i}"), "Notes", "图 1", true)).collect();
+        cards.push(book_card("K", "Book", "Index", false));
+        let plan: Vec<_> = cards[..64].iter().map(|card| {
+            json!({"address": card.card.address, "body": "图 1\n\n![](artifact:aa)", "base": card.card.text})
+        }).collect();
+        let root_change = document_change(&cards[64].card, "原书文档：[原书 PDF](scholar:1)");
+        let batches = edit_batches(&cards, plan.iter().chain(root_change.iter()), FIGURE_BATCH_ITEMS).unwrap();
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [64, 1]);
+        let mut keys = HashSet::new();
+        let mut refs = HashSet::new();
+        for (item, card) in batches.iter().flatten().zip(&cards) {
+            let op_key = item["op_key"].as_str().unwrap();
+            let client_ref = item["client_ref"].as_str().unwrap();
+            assert!(op_key.starts_with("figures/attach/1/edit/") && keys.insert(op_key));
+            assert_eq!(client_ref.len(), 64);
+            assert!(refs.insert(client_ref));
+            assert_eq!(item["tool"], "edit_card");
+            assert_eq!(item["arguments"]["at"], card.card.address.as_str());
+            assert_eq!(item["arguments"]["card_id"], card.card_id.as_str());
+            assert_eq!(item["arguments"]["base_fingerprint"], card.base_fingerprint.as_str());
+            assert!(item["arguments"].get("base").is_none());
+        }
+        let retry = edit_batches(&cards, root_change.iter(), 1).unwrap();
+        assert_eq!(retry[0], batches[1]);
+    }
+
+    #[test]
+    fn batch_size_is_limited_by_utf8_authored_bytes() {
+        let cards = [book_card("K/1|a", "A", "Old", true), book_card("K", "Book", "Index", false)];
+        let body = "图".repeat(FIGURE_BATCH_BYTES / "图".len());
+        let plan = [json!({"address": "K/1|a", "body": body}), json!({"address": "K", "body": "x"})];
+        let batches = edit_batches(&cards, &plan, FIGURE_BATCH_ITEMS).unwrap();
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(batches[0][0]["arguments"]["body"].as_str().unwrap().len(), FIGURE_BATCH_BYTES);
+
+        let too_large = [json!({"address": "K/1|a", "body": format!("{body}x")})];
+        let error = edit_batches(&cards, &too_large, FIGURE_BATCH_ITEMS).unwrap_err();
+        assert!(error.to_string().contains("exceeds 921600 authored bytes"));
     }
 
     #[test]

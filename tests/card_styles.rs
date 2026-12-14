@@ -914,7 +914,7 @@ fn generation_3_to_5_migration_preserves_bindings_creates_backup_and_rejects_bad
     {
         let conn = writer::open(&db_path).unwrap();
         install_singleton_assignment_fixture(&conn, 3);
-        let status = scratch.cmd().arg("status").output().unwrap();
+        let status = scratch.cmd().args(["status", "--check-coords"]).output().unwrap();
         assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
         let stdout = String::from_utf8_lossy(&status.stdout);
         assert!(stdout.contains("coordinates: ok"), "{stdout}");

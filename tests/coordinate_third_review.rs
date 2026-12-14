@@ -165,13 +165,13 @@ fn status_reports_a_shelf_with_a_gap() {
     let one_coord = t0["coordinates"].as_array().unwrap().iter().find(|c| c["coord"] == "0/1").unwrap()["coord_id"].as_str().unwrap().to_string();
     let c1 = mcp.ok("add_coordinate", json!({"tree": "0", "parent_coord_id": &one_coord, "edge": "side", "target_at": "Gap2020"}));
     let c2 = mcp.ok("add_coordinate", json!({"tree": "0", "parent_coord_id": &one_coord, "edge": "side", "target_at": "Gap2020/1"}));
-    let healthy = scratch.cmd().arg("status").output().unwrap();
+    let healthy = scratch.cmd().args(["status", "--check-coords"]).output().unwrap();
     assert!(String::from_utf8_lossy(&healthy.stdout).contains("coordinates: ok"), "{healthy:?}");
     let db = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
     // Moving Secondary Coordinate c2 from slot 2 to slot 3 leaves a sparse gap (1, 3): still valid!
     db.execute("UPDATE coordinates SET slot = 3 WHERE coord_id = ?1", [c2["coord_id"].as_str().unwrap()]).unwrap();
     drop(db);
-    let sparse_ok = scratch.cmd().arg("status").output().unwrap();
+    let sparse_ok = scratch.cmd().args(["status", "--check-coords"]).output().unwrap();
     assert!(String::from_utf8_lossy(&sparse_ok.stdout).contains("coordinates: ok"), "sparse Side slots must stay valid: {sparse_ok:?}");
     let _ = c1;
 }

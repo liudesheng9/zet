@@ -7,9 +7,7 @@
 .DESCRIPTION
   A stand-in zt-digest answers the tool's commands from a small table, so the suite proves the step's own
   behaviour without an archive, a model or a provider:
-  - `start` releases the Model claims a stopped run left, lists the Model Cards, claims a block of up to
-    `-Take` ready Model units with the two-hour lease, and names only the models the block builds (skipped
-    forms, `-Only`, and already-built models left out);
+  - `start` forwards options to native `model-start` and preserves the compact plan and detail file;
   - `brief`, `derive`, `review`, `split` and `close` each run their one compiler command and save its jobs;
   - `fill` passes one manifest and its renewal claims to the compiler and rejects empty selections;
   - `finish` records the named units' checked completions in one command and reads the layer gate;
@@ -37,33 +35,55 @@ $ErrorActionPreference = 'Stop'
 $flat = $Rest -join ' '
 Add-Content -LiteralPath $env:MS_CALLS -Value $flat -Encoding utf8
 $cmd = "$($Rest[0]) $($Rest[1])"
-$stale = $env:MS_STALE -eq '1'
 function Emit($Value) { $Value | ConvertTo-Json -Compress -Depth 16; exit 0 }
 switch -Regex ($cmd) {
-    '^ledger status' {
-        if ($flat -match '-Held') {
-            Emit @{ schema_version = 1; owner = 'models block 1'; units = @(
-                    @{ id = 'models/g001-m0000@1'; token = 1; input_hash = 'ih-1'; inputs = @{ header = 'Key/2|c' } }
-                ) }
+    '^model-start ' {
+        if ($env:MS_START_FAILURE -eq 'exit') { Write-Output 'zt-digest model-start: the archive is unreachable'; exit 1 }
+        if ($env:MS_START_FAILURE -eq 'shape') { Emit @{ ok = $true } }
+        $laneIndex = [array]::IndexOf($Rest, '-Lane')
+        $suffix = if ($laneIndex -ge 0) { ".$($Rest[$laneIndex + 1])" } else { '' }
+        $workDir = $Rest[([array]::IndexOf($Rest, '-Work') + 1)]
+        $outDir = $Rest[([array]::IndexOf($Rest, '-Out') + 1)]
+        $detailDir = Join-Path $outDir 'models\drive-lines'
+        New-Item -ItemType Directory -Force $workDir, $detailDir | Out-Null
+        $detailPath = Join-Path $detailDir "start$suffix.json"
+        if ($env:MS_START_FAILURE -eq 'release') {
+            $refusal = @{ ok = $false; step = 'release'; code = 'held'; error = 'held claim could not be released' }
+            @{ line = $refusal; detail = @{ blocked = @(@{ unit = 'models/g001-m0000@1'; reason = 'held' }) } } |
+                ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $detailPath -Encoding utf8
+            $refusal.detail = $detailPath
+            $refusal | ConvertTo-Json -Compress
+            exit 2
         }
-        if ($flat -match ' -Units ') {
-            Emit @{ schema_version = 1; units = @(@{ id = 'models/g001-m0000@1'; state = 'claimed'; token = 1; input_hash = 'ih-1' }) }
+        $units = @(
+            @{ id = 'models/g001-m0000@1'; token = 1; input_hash = 'ih-1'; inputs = @{ header = 'Key/2|c' } },
+            @{ id = 'models/g002-m0001@1'; token = 1; input_hash = 'ih-2'; inputs = @{ model = 'Key/3|c' } },
+            @{ id = 'models/g003-m0002@1'; token = 1; input_hash = 'ih-3'; inputs = @{ header = 'Key/4|c' } }
+        )
+        $models = @(
+            @{ address = 'Key/2|c'; level = 'formal'; parts = 0; issues = 0 },
+            @{ address = 'Key/3|c'; level = 'concept'; form = 'theory'; parts = 0; issues = 0 },
+            @{ address = 'Key/4|c'; level = 'formal'; parts = 4; issues = 0 }
+        )
+        $batches = @(@{ kind = 'concept'; models = @('Key/3|c') }, @{ kind = 'formal'; models = @('Key/2|c') })
+        $plan = 'concept:3|c;formal:2|c'
+        if ($env:MS_START_PLAN -eq 'empirical') {
+            $batches = @(@{ kind = 'empirical'; models = @('Key/2|c') })
+            $plan = 'empirical:2|c'
         }
-        if ($flat -match '-Layer models') {
-            if ($stale) { Emit @{ schema_version = 1; layer = 'models'; units = @(@{ id = 'models/g001-m0000@1'; state = 'claimed'; token = 4 }) } }
-            Emit @{ schema_version = 1; layer = 'models'; units = @() }
+        if ($env:MS_START_PLAN -eq 'long') { $plan = 'formal:' + ('2|longaddress,' * 40) + '9|a' }
+        if ($env:MS_NO_UNITS -eq '1') { $units = @(); $models = @(); $batches = @(); $plan = '' }
+        $line = @{
+            ok = $true; units = $units.Count; claimed = $units.Count; models = $models.Count
+            batches = $batches.Count; plan = $plan; gate_complete = ($units.Count -eq 0); gate_open = $units.Count
         }
-        Emit @{ schema_version = 1; units = @() }
-    }
-    '^ledger reclaim' { Emit @{ schema_version = 1; reclaimed = @(@{ unit = 'models/g001-m0000@1'; state = 'ready'; released = $true }); blocked = @(); skipped = @() } }
-    '^ledger next' {
-        if ($env:MS_NO_UNITS -eq '1') { Emit @{ schema_version = 1; layer = 'models'; units = @() } }
-        if ($env:MS_RENAMED -eq '1') { Emit @{ schema_version = 1; layer = 'models'; units = '(3 units claimed)' } }
-        Emit @{ schema_version = 1; layer = 'models'; units = @(
-                @{ id = 'models/g001-m0000@1'; layer = 'models'; token = 1; input_hash = 'ih-1'; inputs = @{ header = 'Key/2|c' } },
-                @{ id = 'models/g002-m0001@1'; layer = 'models'; token = 1; input_hash = 'ih-2'; inputs = @{ model = 'Key/3|c' } },
-                @{ id = 'models/g003-m0002@1'; layer = 'models'; token = 1; input_hash = 'ih-3'; inputs = @{ header = 'Key/4|c' } }
-            ) }
+        ConvertTo-Json -InputObject $units -Depth 16 | Set-Content -LiteralPath (Join-Path $workDir "units$suffix.json") -Encoding utf8
+        ConvertTo-Json -InputObject $models -Depth 16 | Set-Content -LiteralPath (Join-Path $workDir "models$suffix.json") -Encoding utf8
+        ConvertTo-Json -InputObject $batches -Depth 16 | Set-Content -LiteralPath (Join-Path $workDir "batches$suffix.json") -Encoding utf8
+        @{ line = $line; detail = @{ units = $units; models = $models; batches = $batches } } |
+            ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $detailPath -Encoding utf8
+        $line.detail = $detailPath
+        Emit $line
     }
     '^ledger gate' { Emit @{ schema_version = 1; layer = 'models'; complete = $true; counts = @{ total = 3; done = 3; failed = 0; open = 0 } } }
     '^ledger hold' {
@@ -78,15 +98,6 @@ switch -Regex ($cmd) {
         $null = $flat -match ' -Units (\S+)'; $list = $Matches[1]
         $results = @($list.Split(',') | ForEach-Object { $i = $_.LastIndexOf(':'); @{ unit = $_.Substring(0, $i); token = [int]$_.Substring($i + 1); status = 'done'; disposition = 'verified' } })
         Emit @{ schema_version = 1; kind = 'finish_batch'; units = $results.Count; done = $results.Count; results = $results }
-    }
-    '^list-models' {
-        if ($env:MS_NO_LIST -eq '1') { Write-Output 'zt-digest list-models: the archive is unreachable'; exit 1 }
-        Emit @{ ok = $true; models = @(
-                @{ address = 'Key/2|c'; title = '模型一'; group = 1; level = $(if ($env:MS_EMPIRICAL -eq '1') { 'empirical' } else { 'formal' }); form = $null; parts = 0; issues = 0; faults = 0 },
-                @{ address = 'Key/3|c'; title = '模型二'; group = 2; level = 'concept'; form = 'theory'; parts = 0; issues = 0; faults = 0 },
-                @{ address = 'Key/4|c'; title = '模型三'; group = 3; level = $null; form = $null; parts = 4; issues = 0; faults = 0; todo = $(if ($env:MS_TODO -eq '1') { 1 } else { 0 }) },
-                @{ address = 'Key/5|c'; title = '模型四'; group = 4; level = 'formal'; form = $null; parts = 2; issues = 1; faults = 1 }
-            ) }
     }
     '^model ' {
         if ($env:MS_FAIL -and $flat -match $env:MS_FAIL) { Write-Output "zt-digest model: the compiler refused"; exit 1 }
@@ -149,15 +160,12 @@ function Step([string[]]$argv) {
 }
 $common = @('-Out', $out, '-Tool', $tool)
 
-# 1. start: the block is claimed, the block's models are named from the listing, and stopped claims are released first.
-$env:MS_STALE = '1'
+# 1. start invokes the native command once and forwards its artifacts and full plan.
 $start = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models block 1') + $common)
-$env:MS_STALE = ''
-Assert ($start.json -and $start.json.ok -eq $true -and $start.json.claimed -eq 3 -and $start.json.units -eq 3 -and $start.json.models -eq 3 -and $start.json.batches -eq 2 -and $start.json.plan -eq 'concept:3|c;formal:2|c') "start: three Model units claimed and the block's three models named ($($start.text))"
-$callsText = Get-Content -LiteralPath $calls -Raw
-Assert ($callsText -match 'ledger reclaim -Out .* -Layer models -All -Release') 'start: stopped Model claims are released in one command before the new plan'
-Assert ($callsText -match 'ledger next .* -Layer models -Take 8 -Owner models block 1 -Lease 7200 -Brief') 'start: one claim carries the owner and the two-hour lease'
-Assert ($callsText -match 'list-models -Staging .* -All -CitationKey Key') 'start: the listing is the book''s (one command)'
+Assert ($start.json -and $start.json.ok -eq $true -and $start.json.claimed -eq 3 -and $start.json.units -eq 3 -and $start.json.models -eq 3 -and $start.json.batches -eq 2 -and $start.json.plan -eq 'concept:3|c;formal:2|c') "start: forwards the block counts and plan ($($start.text))"
+$startCalls = @(Get-Content -LiteralPath $calls)
+Assert ($startCalls.Count -eq 1 -and $startCalls[0] -match '^model-start -Out .* -Work .*models\\drive -Owner models block 1 -Take 8 -Lease 7200 .* -CitationKey Key$') 'start: one native command carries the drive directory, owner, two-hour lease and Citation key'
+Assert ($start.text.Length -le 400 -and (Test-Path -LiteralPath $start.json.detail)) 'start: the compact reply links to the native detail file'
 $models = Get-Content -Raw (Join-Path $out 'models\drive\models.json') | ConvertFrom-Json
 Assert (@($models).Count -eq 3 -and @($models | Where-Object { $_.address -eq 'Key/3|c' })[0].form -eq 'theory' -and @($models | Where-Object { $_.address -eq 'Key/4|c' })[0].parts -eq 4) 'start: each named model keeps its form, level, parts and issues, so the module can plan the batch'
 $units = Get-Content -Raw (Join-Path $out 'models\drive\units.json') | ConvertFrom-Json
@@ -166,11 +174,9 @@ Assert (@($units).Count -eq 3 -and @($units)[0].id -eq 'models/g001-m0000@1') 's
 # 1b. model lanes (atkinson2015lectures): a lane's start keeps the other lanes' claims and saves its block files
 # under its own name, so blocks running side by side never read each other's units.
 $before = (Get-Content -LiteralPath $calls -Raw).Length
-$env:MS_STALE = '1'
 $lane = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models l2 block 1', '-Lane', 'l2', '-KeepClaims') + $common)
-$env:MS_STALE = ''
 $laneCalls = (Get-Content -LiteralPath $calls -Raw).Substring($before)
-Assert ($lane.json -and $lane.json.ok -eq $true -and $laneCalls -notmatch 'ledger reclaim' -and $laneCalls -notmatch 'ledger status -Out .* -Layer models') "lanes: a lane's start (-KeepClaims) releases no claim ($($lane.text))"
+Assert ($lane.json.ok -eq $true -and $laneCalls -match '^model-start .* -Lane l2 -KeepClaims' -and $lane.json.detail -like '*start.l2.json') "lanes: model-start preserves the lane and its claims ($($lane.text))"
 Assert ((Test-Path (Join-Path $out 'models\drive\units.l2.json')) -and (Test-Path (Join-Path $out 'models\drive\batches.l2.json'))) 'lanes: the lane saves its block files under its own name'
 $kept = Get-Content -Raw (Join-Path $out 'models\drive\units.json') | ConvertFrom-Json
 Assert (@($kept).Count -eq 3) 'lanes: another lane''s block files stay as they were'
@@ -237,14 +243,7 @@ Assert ($close.json -and $close.json.ok -eq $true -and -not $close.json.jobs -an
 $report = Step (@('-Step', 'report', '-Work', $work) + $common)
 Assert ($report.json -and $report.json.ok -eq $true -and @($report.json.models).Count -eq 1) "report: one report per model of the batch ($($report.text))"
 
-# 5. A claim line missing its units is read from the ledger. A garbled fill batch fails.
-$out2 = Join-Path $scratch 'out2'
-New-Item -ItemType Directory -Force $out2 | Out-Null
-$env:MS_RENAMED = '1'
-$renamed = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models block 1', '-Out', $out2, '-Tool', $tool))
-$env:MS_RENAMED = ''
-Assert ($renamed.json -and $renamed.json.ok -eq $true -and $renamed.json.claimed -eq 1 -and $renamed.json.units -eq 1) "lost claim line: the held units come from the ledger ($($renamed.text))"
-Assert ((Get-Content -LiteralPath $calls -Raw) -match 'ledger status -Out .* -Held models block 1') 'lost claim line: the fallback is the ledger read by owner'
+# 5. A garbled fill batch fails.
 $env:MS_GARBLED_FILL = '1'
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $garbled = Step $fillArgs
@@ -268,15 +267,19 @@ $bad = Step $fillArgs
 $env:MS_FAIL = ''
 Assert ($bad.json -and $bad.json.ok -eq $false -and $bad.json.step -eq 'fill') "fail: a failed command answers one ok:false line with its step ($($bad.text))"
 
-# 7. no ready unit is an empty block, never an error; a failed listing is one failed step.
+# 7. A native empty claim succeeds. Transport, reply-shape and release errors fail the step.
 $env:MS_NO_UNITS = '1'
 $empty = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models block 2') + $common)
 $env:MS_NO_UNITS = ''
 Assert ($empty.json -and $empty.json.ok -eq $true -and -not $empty.json.claimed -and -not $empty.json.units -and $empty.json.gate_complete -eq $true) "empty claim: no ready unit is an empty success with the gate ($($empty.text))"
-$env:MS_NO_LIST = '1'
-$noList = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models block 3') + $common)
-$env:MS_NO_LIST = ''
-Assert ($noList.json -and $noList.json.ok -eq $false -and $noList.json.step -eq 'list') "no listing: the start step stops with the listing's error ($($noList.text))"
+foreach ($failure in @('exit', 'shape', 'release')) {
+    $env:MS_START_FAILURE = $failure
+    $badStart = Step (@('-Step', 'start', '-CitationKey', 'Key') + $common)
+    $failedStep = if ($failure -eq 'release') { 'release' } else { 'start' }
+    Assert ($badStart.code -eq 0 -and $badStart.json.ok -eq $false -and $badStart.json.step -eq $failedStep) "start: $failure is reported as a failed step ($($badStart.text))"
+}
+$env:MS_START_FAILURE = ''
+
 
 # 8. #181: a start whose -CitationKey is empty falls back to the prepared run's manifest.json, so a resume's model
 # listing is the book's Models, never every Model of the Workspace.
@@ -285,39 +288,33 @@ New-Item -ItemType Directory -Force $manOut | Out-Null
 [IO.File]::WriteAllText((Join-Path $manOut 'manifest.json'), '{"citation_key":"ManifestKey"}', [Text.UTF8Encoding]::new($false))
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $manStart = Step (@('-Step', 'start', '-Take', '8', '-Owner', 'models block 4', '-Out', $manOut, '-Tool', $tool))
-Assert ($manStart.json -and $manStart.json.ok -eq $true -and (Get-Content -LiteralPath $calls -Raw) -match 'list-models -Staging .* -All -CitationKey ManifestKey') "manifest key: the model listing names the prepared run's Citation key when the step names none ($($manStart.text))"
+Assert ($manStart.json -and $manStart.json.ok -eq $true -and (Get-Content -LiteralPath $calls -Raw) -match 'model-start .* -CitationKey ManifestKey') "manifest key: model-start names the prepared run's Citation key when the step names none ($($manStart.text))"
 
-# 9. docs/empirical-models-proposal.md §8.5: an empirical model (level 3) batches apart, -PerEmpirical a batch.
-$empOut = Join-Path $scratch 'out-empirical'
-New-Item -ItemType Directory -Force $empOut | Out-Null
-$env:MS_EMPIRICAL = '1'
-$empStart = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models block 5', '-PerEmpirical', '1', '-Out', $empOut, '-Tool', $tool))
-$env:MS_EMPIRICAL = ''
-Assert ($empStart.json -and $empStart.json.ok -eq $true -and $empStart.json.plan -eq 'concept:3|c;empirical:2|c') "empirical: an empirical model is its own batch kind ($($empStart.text))"
+# 9. The optional selection, lease and batching controls reach the native command.
+$customWork = Join-Path $scratch 'custom work'
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$env:MS_START_PLAN = 'empirical'
+$custom = Step (@('-Step', 'start', '-Work', $customWork, '-CitationKey', 'Key', '-Lease', '3600',
+    '-Level', 'empirical', '-Only', 'Key/2|c', '-SkipForms', 'theory', '-Rebuild',
+    '-PerConcept', '3', '-PerSonnet', '6', '-PerEmpirical', '1', '-Lane', 'custom') + $common)
+$env:MS_START_PLAN = ''
+$customCalls = @(Get-Content -LiteralPath $calls)
+Assert ($custom.json.ok -and $custom.json.plan -eq 'empirical:2|c' -and (Test-Path -LiteralPath (Join-Path $customWork 'batches.custom.json'))) 'start: preserves the native plan and custom work directory'
+Assert ($customCalls.Count -eq 1 -and $customCalls[0] -match ' -Lease 3600 -PerConcept 3 -PerSonnet 6 -PerEmpirical 1 -CitationKey Key -Only Key/2\|c -SkipForms theory -Level empirical -Lane custom -Rebuild$') 'start: forwards all optional selection, lease and batching controls'
 
-# 9b. riboni2026presidential (2026-11-14): a reopened model with all its parts and no issue, but one part still
-# 待写 (the listing's `todo`), was left out of the plan as built; the block built nothing and its finish refused it again.
-$todoOut = Join-Path $scratch 'out-todo'
-New-Item -ItemType Directory -Force $todoOut | Out-Null
-$env:MS_TODO = '1'
-$todoStart = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models block 6', '-Out', $todoOut, '-Tool', $tool))
-$env:MS_TODO = ''
-Assert ($todoStart.json -and $todoStart.json.ok -eq $true -and $todoStart.json.plan.Split([char]59) -contains 'formal:2|c,4|c') "unwritten part: a built model whose listing names a 待写 part is planned again ($($todoStart.text))"
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$customBrief = Step (@('-Step', 'brief', '-Work', $customWork, '-Lane', 'custom', '-Models', 'Key/2|c') + $common)
+Assert ($customBrief.json.ok -and (Get-Content -LiteralPath $calls -Raw) -match 'ledger hold .* -Units models/g001-m0000@1:1,models/g002-m0001@1:1,models/g003-m0002@1:1') 'brief: renews the claims published in the custom work directory'
+$customFinish = Step (@('-Step', 'finish', '-Work', $customWork, '-Lane', 'custom', '-Units', 'models/g001-m0000@1:1') + $common)
+Assert ($customFinish.json.ok -and $customFinish.json.done -eq 1 -and (Get-Content -LiteralPath $calls -Raw) -match 'finish-batch -Out .* -Units models/g001-m0000@1:1') 'finish: settles the selected claim from the custom work directory'
 
-# 9c. furceri2026divide (2026-11-14): models 7|a, 8|a, 9|a had all their parts and no 待写, but their compiler build had
-# failed (state.json status `failed`). The resume left them out as built; their finish refused them again. The latest
-# compiler state of a model decides: a model whose latest state is not a completed build is planned again; a later
-# batch whose state is `reviewed` wins over an older `failed` one.
-$failOut = Join-Path $scratch 'out-failed-build'
-foreach ($d in @('m-old', 'm-new')) { New-Item -ItemType Directory -Force (Join-Path $failOut "models\$d") | Out-Null }
-$oldState = Join-Path $failOut 'models\m-old\state.json'
-$newState = Join-Path $failOut 'models\m-new\state.json'
-[IO.File]::WriteAllText($oldState, '{"models":{"Key/4|c":{"status":"failed"},"Key/5|c":{"status":"failed"}}}', [Text.UTF8Encoding]::new($false))
-[IO.File]::WriteAllText($newState, '{"models":{"Key/5|c":{"status":"reviewed"}}}', [Text.UTF8Encoding]::new($false))
-(Get-Item $oldState).LastWriteTime = (Get-Date).AddHours(-2)
-(Get-Item $newState).LastWriteTime = (Get-Date).AddHours(-1)
-$failStart = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Take', '8', '-Owner', 'models block 7', '-Out', $failOut, '-Tool', $tool))
-Assert ($failStart.json -and $failStart.json.ok -eq $true -and $failStart.json.plan.Split([char]59) -contains 'formal:2|c,4|c') "failed build: a model whose latest compiler state is failed is planned again ($($failStart.text))"
+$env:MS_START_PLAN = 'long'
+$longStart = Step (@('-Step', 'start', '-CitationKey', 'Key', '-Lane', 'long') + $common)
+$env:MS_START_PLAN = ''
+Assert ($longStart.json.ok -eq $false -and $longStart.json.error -like 'line_overflow*' -and $longStart.text.Length -le 400) 'start: an oversized plan fails within the compact reply limit'
+$longDetail = Get-Content -LiteralPath $longStart.json.detail -Raw | ConvertFrom-Json
+Assert ($longDetail.line.plan.Length -gt 400 -and $longDetail.line.plan.EndsWith('9|a')) 'start: overflow preserves the full native plan in the detail file'
+
 
 # 9. Live run 2026-10-26 (staging4): a line over 400 characters was answered as `{ok:true, detail}`, which the module
 # read as a fill with no jobs, so six models stayed unwritten. An overflow is now a failed step, never a silent

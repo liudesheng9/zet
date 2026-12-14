@@ -905,6 +905,11 @@ pub(crate) fn apply_with_patience(
         || items
             .iter()
             .any(|item| item["tool"] == "create_successor" && side_before(&item["arguments"]));
+    let scoped_preview = preview
+        && !track_moves
+        && items.iter().all(|item| {
+            matches!(item["tool"].as_str(), Some("edit_card" | "create_successor"))
+        });
     if needs_confirm && sequence {
         bail!(
             "tree operations (move_card, insert_card, delete_card) go in `items`, at most 64 per batch, not in `preview_items`"
@@ -967,6 +972,8 @@ pub(crate) fn apply_with_patience(
     } else {
         None
     };
+    // Keep the IDs available if a later item or the final projection fails.
+    let mut touched_card_ids = Vec::new();
     let simulated = simulate(
         &mut tx,
         root,
@@ -978,9 +985,12 @@ pub(crate) fn apply_with_patience(
         track_moves,
         needs_confirm,
         scope,
+        scoped_preview.then_some(&mut touched_card_ids),
     );
-    let preview_fks = if preview {
+    let preview_fks = if preview && !scoped_preview {
         crate::coord::verify_deferred_fks_in_preview(&tx)
+    } else if !touched_card_ids.is_empty() {
+        crate::coord::verify_deferred_fks_for_new_cards(&tx, &touched_card_ids)
     } else {
         Ok(())
     };
@@ -1233,6 +1243,7 @@ fn simulate(
     track_moves: bool,
     needs_confirm: bool,
     scope: &mut crate::scope::WriteScope,
+    mut touched_card_ids: Option<&mut Vec<String>>,
 ) -> Result<Simulated> {
     let mut follow = track_moves.then(|| Follow::start(tx, items)).transpose()?;
     let mut changes = crate::link_index::Changes::default();
@@ -1510,6 +1521,13 @@ fn simulate(
                         || binding["address_at_execution"] != address
                     {
                         bail!("invalid Card identity in receipt `{op_key}`");
+                    }
+                    // A successful preview item has already released its savepoint here.
+                    if !replay
+                        && tool == "create_successor"
+                        && let Some(touched) = touched_card_ids.as_deref_mut()
+                    {
+                        touched.push(card_id.to_string());
                     }
                     // Preserve the identity token for an exact replay even if its Card is retired.
                     // Only a live lookup can make it available to a new item or a write scope.

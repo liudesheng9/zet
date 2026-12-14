@@ -170,8 +170,15 @@ struct AuditView {
 
 impl AuditView {
     fn open(report: &Path) -> Result<Self> {
+        let dir = report.parent().unwrap_or_else(|| Path::new("."));
+        for name in ["audit-faults.txt", "audit-cards.json"] {
+            let path = dir.join(name);
+            if !path.is_file() {
+                bail!("missing audit companion {}", path.display());
+            }
+        }
         Ok(Self {
-            dir: report.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")),
+            dir: dir.to_path_buf(),
             report: util::read_json(report)?,
         })
     }
@@ -190,11 +197,9 @@ impl AuditView {
     /// The exact fault lines: `<address> <rule> <text>`.
     fn faults(&self) -> Result<Vec<Value>> {
         let path = self.dir.join("audit-faults.txt");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
         let mut faults = Vec::new();
-        for line in util::read_text(&path)?.lines() {
+        let text = util::read_text(&path).with_context(|| format!("missing or unreadable audit companion {}", path.display()))?;
+        for line in text.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -215,10 +220,8 @@ impl AuditView {
     fn cards(&self) -> Result<BTreeMap<String, Value>> {
         let path = self.dir.join("audit-cards.json");
         let mut cards = BTreeMap::new();
-        if !path.exists() {
-            return Ok(cards);
-        }
-        for card in ps::ps_items(&util::read_json(&path)?) {
+        let retained = util::read_json(&path).with_context(|| format!("missing or invalid audit companion {}", path.display()))?;
+        for card in ps::ps_items(&retained) {
             let address = ps::field(&card, "address");
             if address.is_empty() {
                 continue;
@@ -403,6 +406,29 @@ fn refresh_plan(changes: &Value, enabled: &BTreeSet<String>, variant: &str) -> V
     plan
 }
 
+/// Publish the companions before the report so a published audit always has its evidence beside it.
+fn retain_audit(out: &Path, source: &Path, report: &str, revision: u64, scheduling: bool) -> Result<PathBuf> {
+    let source_dir = source.parent().context("audit report has no directory")?;
+    let read_companion = |name: &str| {
+        let path = source_dir.join(name);
+        std::fs::read_to_string(&path).with_context(|| format!("missing or unreadable audit companion {}", path.display()))
+    };
+    let faults = read_companion("audit-faults.txt")?;
+    let cards = read_companion("audit-cards.json")?;
+    let sha = canon::hash_value(&json!([
+        canon::sha256_hex(report.as_bytes()),
+        canon::sha256_hex(faults.as_bytes()),
+        canon::sha256_hex(cards.as_bytes())
+    ]));
+    let prefix = if scheduling { "schedule-rev" } else { "rev" };
+    let dir = out.join(format!("finalize/audits/{prefix}-{revision}-{}", &sha[..12]));
+    ledger::publish_immutable(&dir.join("audit-faults.txt"), &faults)?;
+    ledger::publish_immutable(&dir.join("audit-cards.json"), &cards)?;
+    let path = dir.join("audit.json");
+    ledger::publish_immutable(&path, report)?;
+    Ok(path)
+}
+
 // --- plan -------------------------------------------------------------------------------------
 
 fn run_plan(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
@@ -421,7 +447,9 @@ fn run_plan(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     };
     let report_path = std::fs::canonicalize(&given)
         .with_context(|| format!("the scheduling audit report {} does not exist", given.display()))?;
-    let given_report = util::read_json(&report_path)?;
+    let report_text = std::fs::read_to_string(&report_path)?;
+    let given_report: Value = serde_json::from_str(report_text.trim_start_matches('\u{feff}'))
+        .context("invalid scheduling audit JSON")?;
     if given_report["complete"] != true {
         bail!("the scheduling audit report is incomplete; finalization cannot plan from it");
     }
@@ -436,8 +464,11 @@ fn run_plan(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     // 2026-11-23: a resume rebuilt a model and republished the Term cards after it, and the plan read Cards that
     // no longer existed): the fresh report becomes a new revision.
     if state != "done" || !ledger::publication_is_current(&conn, "audit")? {
+        let revision = given_report["archive_revision"].as_u64()
+            .context("the scheduling report omitted its archive revision")?;
+        let retained = retain_audit(&p.out, &report_path, &report_text, revision, true)?;
         let mut artifacts = BTreeMap::new();
-        artifacts.insert("report".to_string(), report_path.clone());
+        artifacts.insert("report".to_string(), retained);
         complete_publication(p, zt, "audit", Value::Null, &artifacts, &[])?;
     }
     let conn = ledger::connect(&p.out.join("ledger.sqlite3"), false)?;
@@ -1619,8 +1650,27 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     let plan_revision = plan["graph_revision"].as_u64().unwrap_or(0);
     // The final audit is always a fresh read after the corrections and refreshes, never the
     // report that scheduled them (R300).
+    let latest_dir = p.out.join("finalize/final-audit");
+    let private_audit = if a.report.trim().is_empty() {
+        std::fs::create_dir_all(&latest_dir)?;
+        let latest = std::fs::canonicalize(&latest_dir)?.join("audit.json");
+        let conn = ledger::connect(&p.out.join("ledger.sqlite3"), false)?;
+        let legacy_reference: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outputs WHERE output_key='report' AND kind='file' AND locator=?1)",
+            [latest.to_string_lossy().as_ref()], |row| row.get(0),
+        )?;
+        // An older publication can still bind the latest path. Preserve its bytes
+        // while producing the new immutable report.
+        if legacy_reference {
+            Some(tempfile::tempdir_in(p.out.join("finalize"))?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let report_path = if a.report.trim().is_empty() {
-        let dir = p.out.join("finalize").join("final-audit");
+        let dir = private_audit.as_ref().map_or(latest_dir.as_path(), tempfile::TempDir::path);
         let params = audit::Params {
             citation_key: must(&p.contract, "citation_key")?,
             orphan_targets: String::new(),
@@ -1645,8 +1695,11 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
         std::fs::canonicalize(&a.report)
             .with_context(|| format!("the final audit report {} does not exist", a.report))?
     };
-    let final_view = AuditView::open(&report_path)?;
-    let final_revision = final_view.graph_revision();
+    let report_text = std::fs::read_to_string(&report_path)?;
+    let final_report: Value = serde_json::from_str(report_text.trim_start_matches('\u{feff}'))
+        .context("invalid final audit JSON")?;
+    let final_revision = final_report["archive_revision"].as_u64()
+        .context("the final audit report omitted its archive revision")?;
     let changed = ps::ps_items(&changes["changed"]).len();
     if changed > 0 && final_revision <= plan_revision {
         bail!(
@@ -1666,10 +1719,12 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
         "changed_cards": refresh_scope(&changes, "audit", None)["changed_cards"],
         "touched_trees": changes["touched_trees"],
     });
-    let mut artifacts = BTreeMap::new();
-    artifacts.insert("report".to_string(), report_path.clone());
-    let published = complete_publication(p, zt, "audit", scope, &artifacts, &[])?;
+    let immutable_report = retain_audit(&p.out, &report_path, &report_text, final_revision, false)?;
+    let final_view = AuditView::open(&immutable_report)?;
     let faults = final_view.faults()?;
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert("report".to_string(), immutable_report);
+    let published = complete_publication(p, zt, "audit", scope, &artifacts, &[])?;
     let mut residual = Vec::new();
     let mut by_class: BTreeMap<String, i64> = BTreeMap::new();
     for fault in &faults {
@@ -2053,6 +2108,31 @@ mod stage_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_audits_retain_both_companions_and_refuse_missing_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("audit.json");
+        let report = r#"{"archive_revision":42,"complete":true}"#;
+        let faults = dir.path().join("audit-faults.txt");
+        let cards = dir.path().join("audit-cards.json");
+        std::fs::write(&source, report).unwrap();
+        std::fs::write(&faults, "K/1 R2 a fault\n").unwrap();
+        let err = retain_audit(dir.path(), &source, report, 42, true).unwrap_err();
+        assert!(err.to_string().contains("audit-cards.json"));
+        std::fs::write(&cards, "[]").unwrap();
+
+        for (scheduling, prefix) in [(true, "schedule-rev-42-"), (false, "rev-42-")] {
+            let retained = retain_audit(dir.path(), &source, report, 42, scheduling).unwrap();
+            assert!(retained.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with(prefix));
+            assert_eq!(retained, retain_audit(dir.path(), &source, report, 42, scheduling).unwrap());
+            let view = AuditView::open(&retained).unwrap();
+            assert_eq!(view.faults().unwrap()[0]["address"], "K/1");
+            assert!(view.cards().unwrap().is_empty());
+            std::fs::remove_file(retained.with_file_name("audit-cards.json")).unwrap();
+            assert!(AuditView::open(&retained).err().unwrap().to_string().contains("audit-cards.json"));
+        }
+    }
 
     fn fault(address: &str, rule: &str, text: &str) -> Value {
         // The line carries the checker's own advisory tag, as an audit line does.

@@ -201,7 +201,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     let key = a.required("CitationKey")?;
     let mut zt = crate::zt::start()?;
     if !a.flag("DryRun")
-        && let Some(refusal) = crate::lockcheck::preflight(&mut zt, "evidence-link", "link", &key)?
+        && let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "evidence-link", "link", &key)?
     {
         return crate::lockcheck::stop("evidence-link", &refusal);
     }

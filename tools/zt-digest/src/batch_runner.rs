@@ -129,12 +129,15 @@ pub(crate) fn validate_allowed_tool(tool: &str, args: &[String]) -> Result<()> {
             | "card"
             | "coverage"
             | "model"
+            | "model-start"
             | "model-context"
             | "model-explain"
             | "model-map"
             | "list-models"
             | "bridge"
             | "math"
+            | "math-settle"
+            | "math-check-settle"
             | "event"
             | "finding"
             | "gate"
@@ -192,7 +195,15 @@ fn absolutize(raw: &str, cwd: Option<&Path>) -> String {
         .unwrap_or_else(|_| raw.trim().to_string())
 }
 
-fn collect_request_path_args(bound_args: &[String], cwd: Option<&Path>) -> Vec<String> {
+fn collect_request_path_args(tool: &str, bound_args: &[String], cwd: Option<&Path>) -> Vec<String> {
+    let settle_out = if tool.eq_ignore_ascii_case("math-settle") {
+        crate::args::Args::parse(bound_args, &["Out", "Layer", "Evidence", "Owner", "Chunk", "Lease"], &[])
+            .ok()
+            .filter(|args| args.has("Out"))
+            .map(|args| PathBuf::from(absolutize(&args.str("Out"), cwd)))
+    } else {
+        None
+    };
     let mut out = Vec::new();
     let mut batches_files = Vec::new();
     let path_flags = [
@@ -208,6 +219,7 @@ fn collect_request_path_args(bound_args: &[String], cwd: Option<&Path>) -> Vec<S
         "-Allow",
         "-Moves",
         "-Outputs",
+        "-Evidence",
         "-Source",
         "-Register",
         "-Hub",
@@ -247,6 +259,13 @@ fn collect_request_path_args(bound_args: &[String], cwd: Option<&Path>) -> Vec<S
         "-Notes",
         "-Wait",
         "-TitleChars",
+        "-Chunk",
+        "-Lease",
+        "-Owner",
+        "-Take",
+        "-Layer",
+        "-Only",
+        "-SkipForms",
     ];
     let mut i = 0;
     while i < bound_args.len() {
@@ -278,10 +297,16 @@ fn collect_request_path_args(bound_args: &[String], cwd: Option<&Path>) -> Vec<S
             }
         }
         if let (Some(flag), Some(val)) = (matched_flag, val_opt) {
-            let abs = absolutize(&val, cwd);
+            let base = if flag.eq_ignore_ascii_case("-Evidence") {
+                settle_out.as_deref().or(cwd)
+            } else {
+                cwd
+            };
+            let abs = absolutize(&val, base);
             if flag.eq_ignore_ascii_case("-BatchesFile") {
                 batches_files.push(abs.clone());
             }
+            out.push("-File".to_string());
             out.push(abs);
             if consumed_next {
                 i += 1;
@@ -289,17 +314,18 @@ fn collect_request_path_args(bound_args: &[String], cwd: Option<&Path>) -> Vec<S
         } else if a.starts_with('-') {
             // Skip values of non-path flags (e.g. `-Model K/1`, `-CitationKey K`) so card
             // addresses with slashes are never misinterpreted as relative filesystem paths (H2).
-            if non_path_value_flags.iter().any(|f| a.eq_ignore_ascii_case(f))
-                && bound_args.get(i + 1).is_some()
-            {
-                i += 1;
+            let inline = crate::util::split_flag_arg(a);
+            let name = inline.map_or(a.as_str(), |(name, _)| name);
+            if non_path_value_flags.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                if inline.is_none() && bound_args.get(i + 1).is_some_and(|value| !value.starts_with('-')) {
+                    i += 1;
+                }
+            } else {
+                // Keep other options for the shared boxpin parser and its path flags.
+                out.push(a.clone());
             }
         } else {
-            // Only absolute filesystem paths outside flags can anchor a box pin.
-            let p = Path::new(a);
-            if p.is_absolute() {
-                out.push(absolutize(a, cwd));
-            }
+            out.push(a.clone());
         }
         i += 1;
     }
@@ -311,6 +337,7 @@ fn collect_request_path_args(bound_args: &[String], cwd: Option<&Path>) -> Vec<S
                     if let Some(s) = item.get(key).and_then(Value::as_str).map(str::trim)
                         && !s.is_empty()
                     {
+                        out.push("-File".to_string());
                         out.push(absolutize(s, cwd));
                     }
                 }
@@ -329,8 +356,7 @@ pub(crate) fn check_request_boxpin(
     session_config: Option<&str>,
 ) -> Result<()> {
     let bound = crate::util::bind_tool_args(tool, args);
-    let mut check_args = bound.clone();
-    check_args.extend(collect_request_path_args(&bound, cwd));
+    let check_args = collect_request_path_args(tool, &bound, cwd);
     let pin = zt_check::mcp::boxpin::find(&check_args, cwd)?;
     match (session_config, pin) {
         (None, Some(found)) => bail!(

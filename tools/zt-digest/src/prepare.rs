@@ -739,7 +739,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             held = Some(crate::zt::start()?);
         }
         let z = held.as_mut().context("no zt mcp process for the Literature tree")?;
-        if let Some(refusal) = crate::lockcheck::preflight(z, "prepare", "apply", &key)? {
+        if let Some(refusal) = crate::lockcheck::preflight_strict_allow_absent(z, "prepare", "apply", &key)? {
             return crate::lockcheck::stop("prepare", &refusal);
         }
     }
@@ -1216,6 +1216,10 @@ fn digest_states(staging: &str) -> Result<Option<std::collections::BTreeMap<i64,
 /// tree, or inferred address ever widens that scope (AC02, AC03). A Card two groups' receipts name
 /// is a preparation fault, and so is a receipt that names a Card the archive does not hold.
 pub fn link_cli(argv: &[String]) -> Result<i32> {
+    let _timing = crate::zt::timing("prepare-link");
+    use crate::card::relatedness::{CompactRelatednessBuilder, CompactScratch};
+    use std::borrow::Cow;
+
     let params = ["Staging", "TitleChars"];
     let a = Args::parse(&util::bind_positional(argv, &params)?, &params, &["Brief"])?;
     let staging = mandatory(&a, "Staging")?;
@@ -1229,7 +1233,7 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
     // still reads the locked tree while it asks, and it allocates nothing. One client does both that
     // ask and the pass itself.
     let mut zt = crate::zt::start()?;
-    if let Some(refusal) = crate::lockcheck::preflight(&mut zt, "prepare-link", "plan", &key)? {
+    if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "prepare-link", "plan", &key)? {
         return crate::lockcheck::stop("prepare-link", &refusal);
     }
     crate::ledger::drain_pending_if_any(Path::new(&staging))?;
@@ -1256,26 +1260,31 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
     }
     let cards_all = join_path(&staging, "cards-all.md");
     write(&cards_all, &text)?;
+    drop(text);
 
     // --- digest completion: the staging ledger is the authority, a folder without one has only its
     // write receipts (#92) ---
     let states = digest_states(&staging)?;
     let digest_state = if states.is_some() { "ledger" } else { "receipts" };
 
-    // --- every Card's authored text facts, once: bodies, kind facts, and the candidate catalogue ---
-    let addresses: Vec<String> = details.iter().flat_map(|tree| ps::ps_items(&tree["cards"]))
-        .map(|c| s(&c["address"])).collect();
-    let read = zt.cards(&addresses, "text")?;
-    let title_revision = details.first().and_then(|tree| tree["archive_revision"].as_u64());
-    if title_revision != Some(read.archive_revision) {
-        bail!("incomplete prepare-link input: changing view between titles and Card bodies");
+    let revision = details.first().and_then(|tree| tree["archive_revision"].as_u64())
+        .context("incomplete prepare-link input: changing view between titles and Card bodies")?;
+    // Use the title export's input order for ranking, including the order of equal scores.
+    let mut addresses = Vec::new();
+    let mut ranking_inputs = Vec::new();
+    let mut candidate_labels = ByAddress::new();
+    for tree in &details {
+        for card in tree["cards"].as_array().into_iter().flatten() {
+            let address = s(&card["address"]);
+            let title = s(&card["title"]);
+            let use_body = eq(&s(&card["workspace"]), "agent") && !eq(&s(&card["kind"]), "topic");
+            candidate_labels.set(&address, format!("{} {}", snapshot::mark(card), snapshot::cut(&title, title_chars)));
+            addresses.push(address);
+            ranking_inputs.push((title, use_body));
+        }
     }
-    let mut bodies: BTreeMap<String, Value> = BTreeMap::new();
-    for card in read.cards {
-        bodies.insert(ps::key(&s(&card["address"])), card);
-    }
-    if bodies.len() != addresses.len() {
-        bail!("read {} of {} required Cards", bodies.len(), addresses.len());
+    if candidate_labels.0.len() != addresses.len() {
+        bail!("read {} of {} required Cards", candidate_labels.0.len(), addresses.len());
     }
     // --- ownership: the group's own receipts, and its anchor. Nothing is inferred ---
     let mut owners: Vec<link_gap::Group> = Vec::new();
@@ -1290,7 +1299,7 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
                 if line.is_empty() {
                     continue;
                 }
-                if !bodies.contains_key(&ps::key(line)) {
+                if candidate_labels.get(line).is_none() {
                     bail!("incomplete prepare-link input: the receipt of group {n} names the missing Card `{line}`");
                 }
                 if !owned.iter().any(|at| eq(at, line)) {
@@ -1305,67 +1314,108 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let links_view = zt.list_links_for(&all_owned_and_anchors, Some(read.archive_revision))?;
-    let mut register_views = Vec::new();
-    for workspace in ["agent", "human"] {
-        register_views.push(zt.call(
-            "get_register",
-            json!({"workspace": workspace, "entry_offset": 0, "entry_limit": 1}),
-        )?);
+    let owned_keys: HashSet<String> = all_owned_and_anchors.iter().map(|at| ps::key(at)).collect();
+    let unowned = details.iter()
+        .filter(|tree| eq(&s(&tree["workspace"]), "agent"))
+        .flat_map(|tree| tree["cards"].as_array().into_iter().flatten())
+        .filter(|card| !eq(&s(&card["kind"]), "topic"))
+        .filter(|card| !owned_keys.contains(&ps::key(&s(&card["address"]))))
+        .count();
+    let (archive, archive_identity) = {
+        let links_view = zt.list_links_for(&all_owned_and_anchors, Some(revision))?;
+        let mut register_views = Vec::new();
+        for workspace in ["agent", "human"] {
+            register_views.push(zt.call(
+                "get_register",
+                json!({"workspace": workspace, "entry_offset": 0, "entry_limit": 1}),
+            )?);
+        }
+        let archive = link_gap::Archive::from_views(&details, &links_view, &register_views)?;
+        (archive, links_view["archive_identity"].clone())
+    };
+    drop(all_owned_and_anchors);
+    drop(details);
+
+    // Each chunk supplies ranking text in catalogue order. Only receipt-owned Cards need
+    // authored facts after tokenization because the gap classifier and job renderer use them.
+    let mut builder = CompactRelatednessBuilder::default();
+    let mut bodies = BTreeMap::new();
+    let mut card_ids = HashSet::new();
+    let mut addresses = addresses.into_iter();
+    let mut ranking_inputs = ranking_inputs.into_iter();
+    loop {
+        let chunk: Vec<_> = addresses.by_ref().take(200).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let (read, identity) = zt.cards_with_identity(&chunk, "text")?;
+        if read.archive_revision != revision {
+            bail!("incomplete prepare-link input: changing view between titles and Card bodies");
+        }
+        if identity.as_ref() != Some(&archive_identity) {
+            bail!("incomplete prepare-link input: changing read view (archive identity changed across chunks)");
+        }
+        for ((address, card), (title, use_body)) in chunk.into_iter().zip(read.cards).zip(&mut ranking_inputs) {
+            let address_key = ps::key(&address);
+            if ps::key(&s(&card["address"])) != address_key || !card_ids.insert(s(&card["card_id"])) {
+                bail!("incomplete prepare-link input: changing read view (card_id or address changed for `{address}`)");
+            }
+            let content = &card[if use_body { "body" } else { "excerpt" }];
+            let content = content.as_str().map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(s(content)));
+            builder.push_doc(address, &format!("{title} {title} {content}"));
+            if owned_keys.contains(&address_key) && let Value::Object(mut fields) = card {
+                fields.retain(|field, _| matches!(field.as_str(),
+                    "address" | "kind" | "type" | "term" | "facet" | "tree" | "title" | "excerpt"
+                    | "body" | "restatement" | "parent" | "parent_address" | "edge" | "links" | "kinds"
+                ));
+                bodies.insert(address_key, Value::Object(fields));
+            }
+        }
     }
-    let archive = link_gap::Archive::from_views(&details, &links_view, &register_views)?;
-    let facts = link_gap::Facts::new(&key, bodies, archive, read.archive_revision);
-    if zt.cards(&[], "text")?.archive_revision != read.archive_revision {
+    drop(card_ids);
+    drop(addresses);
+    drop(ranking_inputs);
+    drop(owned_keys);
+    let (probe, identity) = zt.cards_with_identity(&[], "text")?;
+    if probe.archive_revision != revision || identity.as_ref() != Some(&archive_identity) {
         bail!("incomplete prepare-link input: changing view while the gap scope is read");
     }
-    let scopes = link_gap::classify(&facts, &owners)?;
+    let (scopes, mut gap_cards) = {
+        let facts = link_gap::Facts::new(&key, bodies, archive, revision);
+        let scopes = link_gap::classify(&facts, &owners)?;
+        (scopes, facts.cards)
+    };
+    let gap_keys: HashSet<_> = scopes.iter().flat_map(|scope| &scope.gaps)
+        .map(|gap| ps::key(&gap.at)).collect();
+    gap_cards.retain(|at, _| gap_keys.contains(at));
 
     // --- candidate targets: the most similar Cards outside the gap Card's own group ---
-    let mut titles: ByAddress<String> = ByAddress::new();
-    let mut cards_by_address: ByAddress<Value> = ByAddress::new();
+    let card_model = (!gap_keys.is_empty()).then(|| builder.finish(80));
+    drop(gap_keys);
+    let mut scratch = CompactScratch::default();
     let ownership_key = |at: &str| ps::key(&ps::culture(at));
     let mut group_owned: HashMap<i64, HashSet<String>> = HashMap::new();
-    let card_model = if scopes.iter().any(|scope| !scope.gaps.is_empty()) {
+    if card_model.is_some() {
         for owner in &owners {
             group_owned.entry(owner.n).or_default().extend(owner.owned.iter().map(|at| ownership_key(at)));
         }
-        let mut documents = Vec::new();
-        for tree in &details {
-            for card in ps::ps_items(&tree["cards"]) {
-                let address = s(&card["address"]);
-                let title = s(&card["title"]);
-                titles.set(&address, title.clone());
-                let full = facts.cards.get(&ps::key(&address))
-                    .with_context(|| format!("incomplete candidate input: missing `{address}`"))?;
-                let content = if eq(&s(&card["workspace"]), "agent") && !eq(&s(&card["kind"]), "topic") {
-                    s(&full["body"])
-                } else {
-                    s(&full["excerpt"])
-                };
-                let text = format!("{title} {title} {content}");
-                cards_by_address.set(&address, card);
-                documents.push((address, text));
-            }
-        }
-        Some(Relatedness::new(&documents, 80))
-    } else {
-        None
-    };
-    let candidates_of = |address: &str, n: i64| -> Vec<String> {
+    }
+    let mut linked = HashSet::new();
+    let mut candidates_of = |address: &str, n: i64| -> Vec<String> {
         let Some(card_model) = &card_model else { return Vec::new() };
         let owned = group_owned.get(&n);
-        let mut linked: HashSet<String> = HashSet::new();
-        if let Some(full) = facts.cards.get(&ps::key(address)) {
+        linked.clear();
+        if let Some(full) = gap_cards.get(&ps::key(address)) {
             for target in ps::each(&full["links"]) {
                 linked.insert(ps::key(&s(&target)));
             }
         }
-        card_model.find(address, 5, |id| {
+        card_model.find_with_scratch(address, 5, |id| {
             owned.is_some_and(|owned| owned.contains(&ownership_key(id)))
                 || linked.contains(&ps::key(id))
                 || id.ends_with("/0")
                 || link_gap::is_book_place(id)
-        })
+        }, &mut scratch)
     };
 
     // --- per-group files, and the public scope evidence ---
@@ -1428,7 +1478,7 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
             &serde_json::to_string_pretty(&json!({
                 "schema_version": 1,
                 "book": key,
-                "archive_revision": read.archive_revision,
+                "archive_revision": revision,
                 "group": scope.json(),
                 "candidates": candidates,
             }))?,
@@ -1454,7 +1504,7 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
             line("本组没有语义缺口：所有卡片都已有有效的跨部分关系。写入命令的允许清单为空，不需要模型任务。");
         } else {
             for gap in &scope.gaps {
-                let card = facts.cards.get(&ps::key(&gap.at)).cloned().unwrap_or(Value::Null);
+                let card = gap_cards.get(&ps::key(&gap.at)).unwrap_or(&Value::Null);
                 line(&format!("### `{}` {}", gap.at, s(&card["title"])));
                 line("");
                 line(&format!("缺口：{}", gap.reasons.join("、")));
@@ -1465,9 +1515,8 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
                     .iter()
                     .map(|c| {
                         let address = s(c);
-                        let mark = cards_by_address.get(&address).map(snapshot::mark).unwrap_or_default();
-                        let title = titles.get(&address).cloned().unwrap_or_default();
-                        format!("`{address}`{mark} {}", snapshot::cut(&title, title_chars))
+                        let label = candidate_labels.get(&address).map(String::as_str).unwrap_or(" ");
+                        format!("`{address}`{label}")
                     })
                     .collect();
                 if !list.is_empty() {
@@ -1486,14 +1535,6 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
         }
         summary.push(json!({"n":n,"id":id,"owned":scope.owned.len(),"done":done,"digest":state,"blocked":false,"gaps":gap_addresses.len(),"skipped":scope.skipped.len(),"position":scope.position}));
     }
-    let owned_keys: HashSet<String> = owners.iter().flat_map(|group| group.owned.iter().map(|at| ps::key(at))).collect();
-    let unowned = details
-        .iter()
-        .filter(|tree| eq(&s(&tree["workspace"]), "agent"))
-        .flat_map(|tree| ps::ps_items(&tree["cards"]))
-        .filter(|card| !eq(&s(&card["kind"]), "topic"))
-        .filter(|card| !owned_keys.contains(&ps::key(&s(&card["address"]))))
-        .count();
     // S1: -Brief keeps the line short enough for a relay: the per-group summary becomes a map of gap counts.
     if a.flag("Brief") {
         let gaps: Map<String, Value> = summary.iter().map(|g| (s(&g["n"]), g["gaps"].clone())).collect();
@@ -1518,7 +1559,7 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
         "unowned": unowned,
         "digest_state": digest_state,
         "cards_all": cards_all,
-        "archive_revision": read.archive_revision,
+        "archive_revision": revision,
     })))?;
     Ok(0)
 }

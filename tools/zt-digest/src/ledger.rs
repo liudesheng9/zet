@@ -4,6 +4,7 @@ pub(crate) mod batch;
 mod cleanup_run;
 mod watch;
 pub(crate) mod finish_batch;
+mod model_start;
 use crate::event::layer::prop;
 use crate::link_gap;
 use crate::ps::{self, list, pipe, s, truthy};
@@ -114,7 +115,7 @@ const MATH_OBLIGATIONS: &[&str] = &["boundary", "proof"];
 
 /// The layer whose checked result a mathematics layer consumes, in the variant's
 /// declared stage order. The notation table precedes the proof and model work that
-/// depends on it, and the M1–M18 check describes the final audit revision (R238, R241).
+/// depends on it, and the M0–M21 check describes the final audit revision (R238, R241).
 fn math_prerequisite(layer: &str) -> Option<&'static str> {
     Some(match layer {
         "math-index" => return None,
@@ -861,8 +862,19 @@ fn configure_writer(conn: &Connection, path: &Path) -> Result<()> {
     wal.push("-wal");
     if std::fs::metadata(wal).is_ok_and(|meta| meta.len() > WAL_LIMIT as u64) {
         conn.busy_timeout(Duration::ZERO)?;
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let checkpoint = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        });
         conn.busy_timeout(Duration::from_secs(10))?;
+        match checkpoint {
+            Ok((busy, log, checkpointed)) if busy != 0 || checkpointed < log => {
+                util::emit_err(&format!(
+                    "ledger WAL checkpoint incomplete: busy={busy}, log={log}, checkpointed={checkpointed}"
+                ));
+            }
+            Err(error) => util::emit_err(&format!("ledger WAL checkpoint failed: {error}")),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -1546,6 +1558,10 @@ fn theory_record_matches(members: &[String], tools: &[String], order: &[String],
 /// (`math::is_proof_step`): a plan registered with premise or derivation steps narrows to the plan, the
 /// 证明 steps and the conclusion. Filtering only narrows an obligation, never widens it.
 fn planned_review_steps(plan: &Value) -> Result<std::collections::BTreeSet<String>> {
+    Ok(ordered_review_steps(plan)?.into_iter().collect())
+}
+
+fn ordered_review_steps(plan: &Value) -> Result<Vec<String>> {
     plan["steps"]
         .as_array()
         .context("the proof plan names no step")?
@@ -1606,7 +1622,7 @@ fn may_rebind_math_unit(stored_inputs: &Value, state: &str) -> bool {
 /// A Card's authored fingerprint with every Link target mapped back through `back` (current address ->
 /// the address it had when the fingerprint was recorded). A settle that deletes a part renumbers its
 /// siblings, and the archive rewrites the Links that named them; such a rewrite is no edit of the part.
-fn fingerprint_before_renames(card: &Value, back: &BTreeMap<String, String>) -> String {
+pub(crate) fn fingerprint_before_renames(card: &Value, back: &BTreeMap<String, String>) -> String {
     let body = card["body"].as_str().unwrap_or_default();
     let mut restored = body.to_string();
     for link in zt_check::text::link_occurrences(body).into_iter().rev() {
@@ -2919,56 +2935,102 @@ fn math_book_layer(unit: &str) -> Option<&'static str> {
 /// outputs are recorded, the claim is rechecked and the unit completes in one
 /// transaction. A repeated completion rereads the retained result instead of trusting a
 /// second file (R160).
+type MathOutputs = Vec<(String, String, String, String, Value)>;
+
+fn completion_artifact_relpath(layer: &str, unit: &str, token: i64, payload_sha256: &str) -> String {
+    let unit_hash = &canon::sha256_hex(unit.as_bytes())[..12];
+    let content_prefix = &payload_sha256[..12];
+    format!("math/completions/{layer}/{unit_hash}-t{token}-{content_prefix}.json")
+}
+
+fn reuse_math_record(p: &Prepared, unit: &str) -> Result<Value> {
+    let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
+    let stored: String =
+        conn.query_row("SELECT result_json FROM units WHERE id=?1", [unit], |r| r.get(0))?;
+    let mut stored: Value = serde_json::from_str(&stored)?;
+    check_file(&stored["result"], "mathematics completion")?;
+    stored["reused"] = json!(true);
+    Ok(stored)
+}
+
+fn publish_math_record(
+    out: &Path, unit: &str, token: i64, mut result: Value, legacy_file: Option<&str>,
+) -> Result<Value> {
+    let payload = serde_json::to_string_pretty(&result)?;
+    let payload_sha = canon::sha256_hex(payload.as_bytes());
+    let layer = field(&result, "layer")?;
+    let record = match legacy_file {
+        Some(file) if !matches!(layer, "boundary" | "proof" | "math-check") => {
+            publish(&out.join(file), &payload)?
+        }
+        _ => {
+            let relpath = completion_artifact_relpath(layer, unit, token, &payload_sha);
+            publish_immutable(&out.join(relpath), &payload)?
+        }
+    };
+    result["result"] = record;
+    Ok(result)
+}
+
 fn math_record(
     p: &Prepared,
     unit: &str,
     token: i64,
     claimed: &Claim,
     done: bool,
-    mut result: Value,
+    result: Value,
     outputs: &[(String, String, String, String, Value)],
-    file: &str,
+    legacy_file: Option<&str>,
 ) -> Result<Value> {
     if done {
-        let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
-        let stored: String =
-            conn.query_row("SELECT result_json FROM units WHERE id=?1", [unit], |r| {
-                r.get(0)
-            })?;
-        let mut stored: Value = serde_json::from_str(&stored)?;
-        check_file(&stored["result"], "mathematics completion")?;
-        stored["reused"] = json!(true);
-        return Ok(stored);
+        return reuse_math_record(p, unit);
     }
-    let record = publish(&p.out.join(file), &serde_json::to_string_pretty(&result)?)?;
-    result["result"] = record.clone();
+    let result = publish_math_record(&p.out, unit, token, result, legacy_file)?;
     let mut conn = writer(p)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_binding(&tx, p)?;
-    claim(&tx, unit, token)?;
+    let current = claim(&tx, unit, token)?;
+    if current.input_hash != claimed.input_hash {
+        bail!("stale_claim: input changed for {unit}");
+    }
+    if result["layer"] == "math-check" {
+        let (audit, revision, archive_revision) = checked_math_audit(&tx)?;
+        if result["audit"] != audit || result["audit_revision"] != revision {
+            bail!("the final audit publication changed during the math check");
+        }
+        verify_math_audit_revision(&result, archive_revision)?;
+    }
+    commit_math_record(&tx, unit, token, &current, &result, outputs)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn commit_math_record(
+    tx: &Transaction, unit: &str, token: i64, claimed: &Claim, result: &Value,
+    outputs: &[(String, String, String, String, Value)],
+) -> Result<()> {
+    let record = &result["result"];
     output(
-        &tx,
+        tx,
         unit,
         "result",
         "file",
-        field(&record, "path")?,
-        field(&record, "sha256")?,
-        &record,
+        field(record, "path")?,
+        field(record, "sha256")?,
+        record,
     )?;
     for (key, kind, locator, fingerprint, data) in outputs {
-        output(&tx, unit, key, kind, locator, fingerprint, data)?;
+        output(tx, unit, key, kind, locator, fingerprint, data)?;
     }
-    tx.execute("UPDATE units SET state='done',result_json=?2,completed_at=?3,lease_until=NULL,retry_after=NULL,fault_class=NULL,fault_json=NULL WHERE id=?1",params![unit,canon::canonical_json(&result),canon::utc_now_o()])?;
+    tx.execute("UPDATE units SET state='done',result_json=?2,completed_at=?3,lease_until=NULL,retry_after=NULL,fault_class=NULL,fault_json=NULL WHERE id=?1",params![unit,canon::canonical_json(result),canon::utc_now_o()])?;
     event(
-        &tx,
+        tx,
         unit,
         Some(&claimed.owner),
         Some(token),
         "completed",
         &json!({"layer":result["layer"],"disposition":result["disposition"],"checks":result["checks"]}),
-    )?;
-    tx.commit()?;
-    Ok(result)
+    )
 }
 
 /// The prepared run's own manifest, re-read where a verifier needs the frozen paths.
@@ -3048,7 +3110,7 @@ fn math_index_finish(p: &Prepared, unit: &str, token: i64, path: &Path) -> Resul
         "forms":forms,
         "checks":{"prepared_sections":sections,"indexed_statements":units.len()}
     });
-    math_record(p, unit, token, &claimed, done, result, &[], "math/completion-index.json")
+    math_record(p, unit, token, &claimed, done, result, &[], Some("math/completion-index.json"))
 }
 
 /// `math-docs/book@1`: each math prompt file is the frozen shared instruction file plus
@@ -3120,7 +3182,7 @@ fn math_docs_finish(p: &Prepared, unit: &str, token: i64, path: &Path) -> Result
             )
         })
         .collect::<Vec<_>>();
-    math_record(p, unit, token, &claimed, done, result, &outputs, "math/completion-docs.json")
+    math_record(p, unit, token, &claimed, done, result, &outputs, Some("math/completion-docs.json"))
 }
 
 /// `math-skeleton/book@1`: every indexed statement is accounted for exactly once, each
@@ -3286,7 +3348,7 @@ fn math_skeleton_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path:
             )
         })
         .collect::<Vec<_>>();
-    math_record(p, unit, token, &claimed, done, result, &outputs, "math/completion-skeleton.json")
+    math_record(p, unit, token, &claimed, done, result, &outputs, Some("math/completion-skeleton.json"))
 }
 
 /// `notation/book@1`: the notation table is applied and available. The retained answer
@@ -3382,402 +3444,18 @@ fn notation_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Pat
         "card":card_address,
         "checks":{"symbols":symbols,"applied":applied["applied"]}
     });
-    math_record(p, unit, token, &claimed, done, result, &outputs, "math/completion-notation.json")
+    math_record(p, unit, token, &claimed, done, result, &outputs, Some("math/completion-notation.json"))
 }
 
-/// One mathematical unit's boundary work (R239). Every candidate the plan enumerated
-/// keeps its own disposition; a supplied candidate carries its independent review; a
-/// rejected one is gone through the archive's confirmed deletion and names what was
-/// removed. A batch count is never the record, and no candidate may disappear silently.
 fn boundary_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Path) -> Result<Value> {
-    let registered = unit_inputs(p, unit)?;
-    let plan = registered["plan"].clone();
-    let at = field(&plan, "unit")?.to_string();
-    let _guard = unit_guard(p, unit)?;
-    let (claimed, _progress, _run, done, _hb) = finish_claim(p, unit, token)?;
-    let expected = p.out.join("math").join("boundary").join("settled.json");
-    let path = std::fs::canonicalize(path).context("boundary settle evidence does not exist")?;
-    if path != std::fs::canonicalize(&expected)? {
-        bail!("`{unit}` completes at the settled boundary record: {}", expected.display());
-    }
-    let settled = util::read_json(&path).context("invalid settled boundary record")?;
-    if settled["schema_version"] != 1 || settled["kind"] != "boundary_settle" {
-        bail!("invalid settled boundary record");
-    }
-    let mine = settled["candidates"]
-        .as_array()
-        .context("the settled boundary record enumerates no candidates")?
-        .iter()
-        .filter(|c| c["unit"] == json!(at))
-        .cloned()
-        .collect::<Vec<_>>();
-    if mine.is_empty() {
-        bail!("`{unit}` planned boundary work and the settle record holds no candidate for it");
-    }
-    let reviews = settled["reviews"]
-        .as_array()
-        .context("the settled boundary record holds no reviews")?;
-    let deletions = settled["deleted"]
-        .as_array()
-        .context("the settled boundary record holds no deletions")?;
-    // A confirmed deletion renumbers the later siblings. The settle keeps the archive's
-    // own mapping, and a recorded candidate resolves through it to the Card that holds
-    // it now, in the order the deletions ran (R239).
-    let renames = settled["renames"].as_array().cloned().unwrap_or_default();
-    let resolve = |address: &str| -> String {
-        let mut current = address.to_string();
-        for entry in &renames {
-            if let Some(next) = entry["moved"].get(&current).and_then(Value::as_str) {
-                current = next.to_string();
-            }
-        }
-        current
-    };
-    let mut kept = Vec::new();
-    let mut removed = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for candidate in &mine {
-        let address = field(candidate, "address")?;
-        if !seen.insert(address.to_string()) {
-            bail!("boundary candidate `{address}` is recorded twice");
-        }
-        if field(candidate, "facet")?.trim().is_empty() {
-            bail!("boundary candidate `{address}` names no facet");
-        }
-        let supplied = candidate["supplied"] == true;
-        let review = reviews
-            .iter()
-            .find(|r| field(r, "address").is_ok_and(|a| a == address));
-        let verdict = match review {
-            Some(review) => field(review, "verdict")?.to_string(),
-            // A supplied candidate is the one an independent review decides; a part the
-            // book itself gave needs no review.
-            None if supplied => {
-                bail!("the supplied boundary candidate `{address}` has no independent review")
-            }
-            None => "book".to_string(),
-        };
-        if verdict == "unreviewed" {
-            bail!("the supplied boundary candidate `{address}` has no independent review");
-        }
-        if !["wrong", "ok", "book"].contains(&verdict.as_str()) {
-            bail!("unknown boundary review verdict `{verdict}` for `{address}`");
-        }
-        let now = resolve(&address);
-        match deletions
-            .iter()
-            .find(|d| field(d, "address").is_ok_and(|a| a == address))
-        {
-            // A rejected supplied part, or the role part that named it, is removed through
-            // the archive's own confirmed deletion: the record names what went and the
-            // confirmation issued for exactly that Card.
-            Some(deletion) => {
-                if verdict == "wrong"
-                    && review
-                        .map(|r| r["reason"].as_str().unwrap_or_default().trim().is_empty())
-                        .unwrap_or(true)
-                {
-                    bail!("the rejected boundary candidate `{address}` names no reason");
-                }
-                if verdict != "wrong" && supplied {
-                    bail!("the supplied boundary candidate `{address}` was deleted without a review judging it wrong");
-                }
-                if field(deletion, "confirm")?.trim().is_empty()
-                    || field(deletion, "removed")?.trim().is_empty()
-                    || field(deletion, "reason")?.trim().is_empty()
-                {
-                    bail!("the deletion of `{address}` records no confirmed operation");
-                }
-                removed.push(json!({"address":address,"reason":field(deletion, "reason")?,"removed":field(deletion, "removed")?}));
-            }
-            None => {
-                if verdict == "wrong" {
-                    bail!("the rejected boundary candidate `{address}` was not deleted through the confirmed path");
-                }
-                if supplied && verdict != "ok" {
-                    bail!("the kept supplied boundary candidate `{address}` has no review judging it");
-                }
-                kept.push((address.to_string(), now, field(candidate, "fingerprint")?.to_string()));
-            }
-        }
-    }
-    // The archive decides which parts are there: a kept candidate is the same Card at
-    // the address the recorded mapping gives it, and a rejected one is gone from the
-    // unit's own model. Nothing may have vanished behind the count.
-    for candidate in &mine {
-        let Some(partner) = candidate["partner"].as_str().filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        if !removed
-            .iter()
-            .any(|r| field(r, "address").is_ok_and(|a| a == partner))
-        {
-            continue;
-        }
-        let address = field(candidate, "address")?;
-        if !deletions
-            .iter()
-            .any(|d| field(d, "address").is_ok_and(|a| a == address))
-        {
-            bail!(
-                "the part `{address}` that names the rejected `{partner}` was not deleted through the confirmed path"
-            );
-        }
-    }
-    let kept_addresses = kept.iter().map(|(_, now, _)| now.clone()).collect::<Vec<_>>();
-    let kept_cards = if kept_addresses.is_empty() {
-        Vec::new()
-    } else {
-        zt.cards(&kept_addresses, "text")?.cards
-    };
-    if kept_cards.len() != kept.len() {
-        bail!("a kept boundary candidate of `{at}` is gone from the archive");
-    }
-    // The renumbering after a deletion rewrites the Links that named a moved sibling: map each
-    // surviving candidate's current address back to its recorded one before comparing.
-    // The original addresses are the candidates and every rename key no earlier rename produced (a part
-    // the fill wrote moves too); a deleted address is no original.
-    let mut originals: BTreeSet<String> = mine.iter().filter_map(|c| field(c, "address").ok().map(str::to_string)).collect();
-    let mut produced: BTreeSet<String> = BTreeSet::new();
-    for entry in &renames {
-        for (from, to) in entry["moved"].as_object().into_iter().flatten() {
-            if !produced.contains(from) {
-                originals.insert(from.clone());
-            }
-            if let Some(to) = to.as_str() {
-                produced.insert(to.to_string());
-            }
-        }
-    }
-    let back: BTreeMap<String, String> = originals
-        .iter()
-        .filter(|a| !deletions.iter().any(|d| field(d, "address").is_ok_and(|x| x == a.as_str())))
-        .map(|a| (resolve(a), a.clone()))
-        .filter(|(now, was)| now != was)
-        .collect();
-    for ((address, now, fingerprint), card) in kept.iter().zip(&kept_cards) {
-        if field(card, "address")? != now || !same_recorded_part(card, &back, fingerprint) {
-            bail!("the kept boundary candidate `{address}` is no longer the part this settle recorded");
-        }
-    }
-    if !removed.is_empty() {
-        let model = zt.call("get_model", json!({"at":at}))?;
-        let parts = model["parts"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|part| field(part, "address").map(str::to_string))
-            .collect::<Result<Vec<_>>>()?;
-        let current = if parts.is_empty() {
-            Vec::new()
-        } else {
-            zt.cards(&parts, "text")?.cards
-        };
-        let present = current
-            .iter()
-            .map(crate::calls::authored_fingerprint)
-            .collect::<std::collections::BTreeSet<_>>();
-        for part in &removed {
-            if present.contains(field(part, "removed")?) {
-                bail!(
-                    "the rejected boundary candidate `{}` is recorded as deleted and is still part of {at}",
-                    field(part, "address")?
-                );
-            }
-        }
-    }
-    let result = json!({
-        "schema_version":1,
-        "kind":"boundary_completion",
-        "unit":unit,
-        "token":token,
-        "layer":"boundary",
-        "state":"done",
-        "reused":false,
-        "input_hash":claimed.input_hash,
-        "disposition":"settled",
-        "candidates":mine.len(),
-        "kept":kept.len(),
-        "removed":removed,
-        "renames":renames,
-        "need":plan["need"],
-        "checks":{"candidates":mine.len(),"kept":kept.len(),"removed":removed.len()}
-    });
-    let outputs = kept_cards
-        .iter()
-        .map(|card| {
-            (
-                format!("card/{}", field(card, "address").unwrap_or_default()),
-                "card".to_string(),
-                field(card, "address").unwrap_or_default().to_string(),
-                crate::calls::authored_fingerprint(card),
-                json!({"purpose":"boundary_candidate"}),
-            )
-        })
-        .collect::<Vec<_>>();
-    math_record(p, unit, token, &claimed, done, result, &outputs, "math/completion-boundary.json")
+    batch::finish_math_unit(p, unit, token, zt, path, batch::DoneBatchFamily::Boundary)
 }
 
-/// One selected formal result's proof review (R240). Every proof step of the unit as it
-/// stands now has a verdict: an accepted fix was written and kept every Link it had, an
-/// untouched step is the very Card the review read, and a refused correction stays a
-/// named obligation instead of quietly completing.
 fn proof_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Path) -> Result<Value> {
-    let registered = unit_inputs(p, unit)?;
-    let plan = registered["plan"].clone();
-    let at = field(&plan, "unit")?.to_string();
-    let _guard = unit_guard(p, unit)?;
-    let (claimed, _progress, _run, done, _hb) = finish_claim(p, unit, token)?;
-    let expected = p.out.join("math").join("proof").join("applied.json");
-    let path = std::fs::canonicalize(path).context("proof apply evidence does not exist")?;
-    if path != std::fs::canonicalize(&expected)? {
-        bail!("`{unit}` completes at the applied proof record: {}", expected.display());
-    }
-    let applied = util::read_json(&path).context("invalid applied proof record")?;
-    if applied["schema_version"] != 1 || applied["kind"] != "proof_apply" {
-        bail!("invalid applied proof record");
-    }
-    let planned = planned_review_steps(&plan)?;
-    // The current proof decides: every main-line step the review must cover is the step
-    // list of the unit's own model now, not the list the plan remembered.
-    let model = zt.call("get_model", json!({"at":at}))?;
-    let current = model["build"]["order"]
-        .as_array()
-        .context("the unit's model has no build order")?
-        .iter()
-        .filter(|step| step["line"] == "main")
-        .filter(|step| {
-            step["facet"]
-                .as_str()
-                .is_some_and(crate::math::is_proof_step)
-        })
-        .map(|step| field(step, "address").map(str::to_string))
-        .collect::<Result<std::collections::BTreeSet<_>>>()?;
-    if current.is_empty() {
-        bail!("`{unit}` was selected for proof review and its model has no proof step now");
-    }
-    if current != planned {
-        bail!("the proof of `{at}` changed since it was planned; re-run the proof review");
-    }
-    let mut reviewed = BTreeMap::<String, &Value>::new();
-    for row in applied["reviewed"]
-        .as_array()
-        .context("the applied proof record holds no review")?
-        .iter()
-        .filter(|row| row["unit"] == at)
-    {
-        let addr = field(row, "address")?.to_owned();
-        match reviewed.entry(addr) {
-            std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(row); }
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                bail!("the proof step `{}` is reviewed twice", entry.key());
-            }
-        }
-    }
-    let mut fixed = 0;
-    let mut untouched = Vec::new();
-    for step in &current {
-        let entry = reviewed.get(step).copied()
-            .with_context(|| format!("the selected proof step `{step}` was not reviewed"))?;
-        let verdict = field(entry, "verdict")?;
-        match verdict {
-            "ok" => untouched.push(step.clone()),
-            "fix" => {
-                if field(entry, "before")? == field(entry, "after")? {
-                    bail!("the accepted proof fix for `{step}` did not change the step");
-                }
-                fixed += 1;
-            }
-            "refused" => bail!(
-                "the refused correction of `{step}` in `{at}` remains a named obligation: {}",
-                field(entry, "reason")?
-            ),
-            other => bail!("unknown proof verdict `{other}` for `{step}`"),
-        }
-    }
-    // P1a M2.6 (M20): the statement was checked against the book, clause by clause: a verdict on
-    // the unit's head, `ok` or an accepted fix that changed it. A refused statement fix stays open.
-    let head_entry = reviewed.get(at.as_str()).copied();
-    match head_entry.map(|r| r["verdict"].as_str().unwrap_or_default()) {
-        Some("ok") => {}
-        Some("fix") => fixed += 1,
-        Some("refused") => bail!("the refused correction of the statement of `{at}` remains a named obligation"),
-        _ => bail!("the statement of `{at}` was not checked against the book (no verdict on the unit's head)"),
-    }
-    // The live head is the text the verdict judged: unchanged after `ok`, the written fix after `fix`.
-    if let Some(entry) = head_entry {
-        let head = zt.cards(&[at.clone()], "text")?.cards;
-        let live = head.first().map(crate::calls::authored_fingerprint).unwrap_or_default();
-        let want = if entry["verdict"] == "fix" { field(entry, "after")? } else { field(entry, "before")? };
-        if live != want {
-            bail!("the statement of `{at}` changed after its review without an accepted fix");
-        }
-    }
-    let addresses = current.iter().cloned().collect::<Vec<_>>();
-    let cards = zt.cards(&addresses, "text")?.cards;
-    if cards.len() != addresses.len() {
-        bail!("a reviewed proof step of `{at}` is gone from the archive");
-    }
-    for (address, card) in addresses.iter().zip(&cards) {
-        let entry = reviewed.get(address).copied().context("missing proof review entry")?;
-        let fingerprint = crate::calls::authored_fingerprint(card);
-        let body = card["body"].as_str().unwrap_or_default();
-        match field(entry, "verdict")? {
-            "ok" => {
-                if fingerprint != field(entry, "before")? {
-                    bail!("the reviewed proof step `{address}` changed after its review without an accepted fix");
-                }
-            }
-            "fix" => {
-                if fingerprint != field(entry, "after")? {
-                    bail!("the accepted proof fix for `{address}` is not the step the archive holds");
-                }
-                // A correction keeps every Link the step had: the plan cites its premises.
-                for link in entry["kept_links"]
-                    .as_array()
-                    .context("the accepted proof fix records no kept Link")?
-                {
-                    let link = link.as_str().context("invalid kept Link")?;
-                    if !body.contains(&format!("[[{link}")) {
-                        bail!("the accepted proof fix for `{address}` dropped the Link to `{link}`");
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let result = json!({
-        "schema_version":1,
-        "kind":"proof_completion",
-        "unit":unit,
-        "token":token,
-        "layer":"proof",
-        "state":"done",
-        "reused":false,
-        "input_hash":claimed.input_hash,
-        "disposition":"reviewed",
-        "steps":current.len(),
-        "fixed":fixed,
-        "untouched":untouched.len(),
-        "checks":{"proof_steps":current.len(),"fixed":fixed}
-    });
-    let outputs = cards
-        .iter()
-        .map(|card| {
-            (
-                format!("card/{}", field(card, "address").unwrap_or_default()),
-                "card".to_string(),
-                field(card, "address").unwrap_or_default().to_string(),
-                crate::calls::authored_fingerprint(card),
-                json!({"purpose":"proof_step"}),
-            )
-        })
-        .collect::<Vec<_>>();
-    math_record(p, unit, token, &claimed, done, result, &outputs, "math/completion-proof.json")
+    batch::finish_math_unit(p, unit, token, zt, path, batch::DoneBatchFamily::Proof)
 }
 
-/// `math-check/book@1`: the M1–M18 checks describe the revision the audit published.
+/// `math-check/book@1`: the M0–M21 checks describe the revision the audit published.
 /// The report is re-run against the archive the run holds now and must be exactly the
 /// retained one, so a stale or hand-written report cannot complete the layer (R241).
 fn math_check_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Path) -> Result<Value> {
@@ -3790,24 +3468,16 @@ fn math_check_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &P
     }
     let retained = util::read_json(&path).context("invalid retained math audit")?;
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
-    let audit = required_publication(&conn, "audit")?
-        .context("the final audit revision was never published")?;
-    // A check describes a revision the ledger has verified, never one that is still open
-    // or already failed: the final audit revision is the checked one (R241).
-    let audit_state: String =
-        conn.query_row("SELECT state FROM units WHERE id=?1", [&audit.0], |r| r.get(0))?;
-    if audit_state != "done" {
-        bail!("the final audit revision `{}` is not checked yet", audit.0);
-    }
-    let revision = audit
-        .0
-        .rsplit_once('@')
-        .and_then(|(_, r)| r.parse::<i64>().ok())
-        .context("invalid audit revision")?;
+    let (audit, revision, archive_revision) = checked_math_audit(&conn)?;
     // Read the checks again without writing: a refused completion must leave the
     // retained evidence exactly as the run published it.
     let fresh = crate::math::check_value(zt, field(&p.contract, "citation_key")?, &p.out.to_string_lossy())?;
-    if fresh["units"] != retained["units"]
+    verify_math_audit_revision(&fresh, archive_revision)?;
+    if fresh["key"] != retained["key"]
+        || ["archive_id", "archive_revision"].into_iter().any(|key| {
+            retained.get(key).is_some_and(|value| value != &fresh[key])
+        })
+        || fresh["units"] != retained["units"]
         || fresh["theories"] != retained["theories"]
         || fresh["forms"] != retained["forms"]
         || fresh["by_rule"] != retained["by_rule"]
@@ -3815,9 +3485,49 @@ fn math_check_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &P
         || fresh["faults"] != retained["faults"]
         || fresh["list"] != retained["list"]
     {
-        bail!("the retained math audit is not the M1–M18 report of the current revision");
+        bail!("the retained math audit is not the M0–M21 report of the current revision");
     }
-    let result = json!({
+    let result = math_check_result(unit, token, &claimed, &fresh, &audit, revision);
+    math_record(p, unit, token, &claimed, done, result, &[], None)
+}
+
+fn checked_math_audit(conn: &Connection) -> Result<(String, i64, Option<u64>)> {
+    let (audit, _) = required_publication(conn, "audit")?
+        .context("the final audit revision was never published")?;
+    let (state, raw): (String, Option<String>) = conn.query_row(
+        "SELECT state,result_json FROM units WHERE id=?1", [&audit],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if state != "done" {
+        bail!("the final audit revision `{audit}` is not checked yet");
+    }
+    let revision = audit.rsplit_once('@').and_then(|(_, r)| r.parse::<i64>().ok())
+        .context("invalid audit revision")?;
+    let result: Value = raw.as_deref().map(serde_json::from_str).transpose()
+        .context("invalid published audit result")?.unwrap_or(Value::Null);
+    let mut archive_revision = None;
+    for key in ["graph_revision", "archive_revision"] {
+        if let Some(value) = result.get(key) {
+            let observed = value.as_u64().with_context(|| format!("invalid published audit {key}"))?;
+            if *archive_revision.get_or_insert(observed) != observed {
+                bail!("the published audit records conflicting archive revisions");
+            }
+        }
+    }
+    Ok((audit, revision, archive_revision))
+}
+
+fn verify_math_audit_revision(report: &Value, published: Option<u64>) -> Result<()> {
+    if let Some(published) = published
+        && report["archive_revision"].as_u64() != Some(published)
+    {
+        bail!("the archive revision changed after the final audit was published at revision {published}");
+    }
+    Ok(())
+}
+
+fn math_check_result(unit: &str, token: i64, claimed: &Claim, report: &Value, audit: &str, revision: i64) -> Value {
+    json!({
         "schema_version":1,
         "kind":"math_check_completion",
         "unit":unit,
@@ -3826,17 +3536,145 @@ fn math_check_finish(p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &P
         "state":"done",
         "reused":false,
         "input_hash":claimed.input_hash,
-        "disposition":if retained["faults"] == 0 {"clean"} else {"faults"},
-        "units":retained["units"],
-        "theories":retained["theories"],
-        "faults":retained["faults"],
-        "blocking":fresh["blocking"],
-        "by_rule":retained["by_rule"],
-        "audit":audit.0,
+        "disposition":if report["faults"] == 0 {"clean"} else {"faults"},
+        "units":report["units"],
+        "theories":report["theories"],
+        "faults":report["faults"],
+        "blocking":report["blocking"],
+        "by_rule":report["by_rule"],
+        "audit":audit,
         "audit_revision":revision,
-        "checks":{"units":retained["units"],"theories":retained["theories"],"faults":retained["faults"]}
-    });
-    math_record(p, unit, token, &claimed, done, result, &[], "math/completion-check.json")
+        "archive_revision":report["archive_revision"],
+        "checks":{"units":report["units"],"theories":report["theories"],"faults":report["faults"]}
+    })
+}
+
+fn math_settle_owner_lease(a: &Args) -> Result<(String, i64)> {
+    let owner = a.str_or("Owner", "math-steps");
+    let lease = a.int_or("Lease", 1800)?;
+    if owner.trim().is_empty() || lease <= 0 || now_seconds().checked_add(lease).is_none() {
+        bail!("a nonempty -Owner and a positive -Lease in range are required");
+    }
+    Ok((owner, lease))
+}
+
+fn expired_math_claims(conn: &Connection, layer: &str, owner: &str, now: i64) -> Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,claim_token FROM units WHERE layer=?1 AND state='claimed' AND owner=?2
+         AND coalesce(lease_until,0)<=?3 ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![layer, owner, now], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn math_settle_cli(argv: &[String]) -> Result<i32> {
+    let _timing = crate::zt::timing("math-settle");
+    batch::math_settle(argv)
+}
+
+pub fn math_check_settle_cli(argv: &[String]) -> Result<i32> {
+    let _timing = crate::zt::timing("math-check-settle");
+    const UNIT: &str = "math-check/book@1";
+    let a = Args::parse(argv, &["Out", "Owner", "Lease"], &[])?;
+    if !a.positional.is_empty() {
+        bail!("unexpected math-check-settle positional arguments");
+    }
+    let (owner, lease) = math_settle_owner_lease(&a)?;
+    let (p, mut zt) = Prepared::open(&a.required("Out")?, false)?;
+    let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
+    verify_binding(&conn, &p)?;
+    let mut expired = expired_math_claims(&conn, "math-check", &owner, now_seconds())?;
+    expired.retain(|(unit, _)| unit == UNIT);
+    drop(conn);
+    if !expired.is_empty() {
+        reclaim_filtered(&p, None, Some("math-check"), None, false, None, Some(&expired), Some(&owner), false)?;
+    }
+    let _guard = unit_guard(&p, UNIT)?;
+    let (audit, revision, published_revision, token, claimed) = {
+        let mut conn = writer(&p)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_binding(&tx, &p)?;
+        let (audit, revision, published_revision) = checked_math_audit(&tx)?;
+        let now = now_seconds();
+        let state: String = tx.query_row("SELECT state FROM units WHERE id=?1", [UNIT], |r| r.get(0))
+            .context("the math-check unit is not registered")?;
+        if state == "done" {
+            reopen_units(&tx, &[UNIT.to_string()], "the math check ran again; its result is the current audit", now, true)?;
+        } else {
+            reconcile(&tx, now)?;
+        }
+        let lease = claim_lease(lease_seconds(), lease);
+        let held: Option<i64> = tx.query_row(
+            "SELECT claim_token FROM units WHERE id=?1 AND state='claimed' AND owner=?2 AND lease_until>?3",
+            params![UNIT, owner, now], |r| r.get(0),
+        ).optional()?;
+        let token = if let Some(token) = held {
+            renew_in_tx_with_lease(&tx, UNIT, token, lease)?;
+            token
+        } else {
+            let (input_hash, prior_token): (String, i64) = tx.query_row(
+                "SELECT input_hash,claim_token FROM units WHERE id=?1 AND state='ready'",
+                [UNIT], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?.context("the math-check unit has no resumable claim and is not ready to be claimed")?;
+            let token = prior_token.checked_add(1).context("claim token exhausted")?;
+            let until = now.checked_add(lease).context("claim lease out of range")?;
+            record_ready_claim(&tx, UNIT, &owner, token, &input_hash, until)?;
+            token
+        };
+        let claimed = claim(&tx, UNIT, token)?;
+        tx.commit()?;
+        (audit, revision, published_revision, token, claimed)
+    };
+    let _heartbeat = start_heartbeat(&p, UNIT, token);
+    let key = field(&p.contract, "citation_key")?;
+    let out = p.out.to_string_lossy();
+    let fault_claim = |code: &str, cause: String| -> Result<()> {
+        let mut conn = writer(&p)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_binding(&tx, &p)?;
+        let current = claim(&tx, UNIT, token)?;
+        let now = now_seconds();
+        let fault = json!({"unit":UNIT,"code":code,"cause":cause});
+        fail_claim(&tx, &p, UNIT, token, &current, "retryable", &fault, now)?;
+        reconcile(&tx, now)?;
+        tx.commit()?;
+        Ok(())
+    };
+    let complete = (|| -> Result<Value> {
+        let report = crate::math::check_value(&mut zt, key, &out)?;
+        if report["archive_id"] != p.contract["archive_identity"]["id"] {
+            bail!("archive identity changed during the math check");
+        }
+        let blocking = report["blocking"].as_u64().context("invalid math check blocking count")?;
+        let archive_revision = report["archive_revision"].as_u64().context("missing math check archive revision")?;
+        let mut summary = crate::math::write_check_report(&report, key, &out)?;
+        summary.as_object_mut().context("invalid math check summary")?.remove("forms");
+        verify_math_audit_revision(&report, published_revision)?;
+        if blocking == 0 {
+            let result = math_check_result(UNIT, token, &claimed, &report, &audit, revision);
+            math_record(&p, UNIT, token, &claimed, false, result, &[], None)?;
+        } else {
+            fault_claim("math_check_blocking", format!("math_check_blocking: {blocking} blocking fault(s)"))?;
+        }
+        summary["ok"] = json!(blocking == 0);
+        summary["settled"] = json!(u8::from(blocking == 0));
+        summary["settle_refused"] = json!(u8::from(blocking > 0));
+        summary["archive_revision"] = json!(archive_revision);
+        Ok(summary)
+    })();
+    let summary = match complete {
+        Ok(summary) => summary,
+        Err(error) => {
+            if let Err(fault_error) = fault_claim("math_settle_refused", format!("{error:#}")) {
+                util::emit_err(&format!("math-check-settle could not record refusal: {fault_error:#}"));
+            }
+            return Err(error);
+        }
+    };
+    util::print_line(&serde_json::to_string(&summary)?)?;
+    Ok(0)
 }
 
 /// Complete one note suggestion: it is applied as a checked Link, already present,
@@ -6208,6 +6046,20 @@ pub(crate) fn publication_finish(p: &Prepared, zt: &mut Zt, unit: &str, token: i
         stored["reused"] = json!(true);
         return Ok(stored);
     }
+    if layer == "audit" {
+        let artifact = &artifacts["report"];
+        let bytes = std::fs::read(field(artifact, "path")?)?;
+        if canon::sha256_hex(&bytes) != field(artifact, "sha256")? {
+            bail!("audit report changed while binding its archive revision");
+        }
+        let report: Value = serde_json::from_str(std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}'))
+            .context("invalid audit report JSON")?;
+        for key in ["graph_revision", "archive_revision"] {
+            if let Some(revision) = report.get(key) {
+                result[key] = json!(revision.as_u64().with_context(|| format!("invalid audit {key}"))?);
+            }
+        }
+    }
     let completion = publish(&completion_path, &serde_json::to_string_pretty(&result)?)?;
     result["completion"] = completion.clone();
     let mut conn = writer(p)?;
@@ -6890,6 +6742,11 @@ fn empty_unit_counts() -> Value {
     })
 }
 
+fn set_open_unit_count(counts: &mut Value) {
+    counts["open"] = json!(["registered", "ready", "claimed", "retry"].into_iter()
+        .map(|state| counts[state].as_u64().unwrap_or(0)).sum::<u64>());
+}
+
 /// R333: declared obligations and the state/disposition counts of each layer. `declared`
 /// is one per logical key (a superseded revision is history, not declared work).
 fn counts_of(units: &[Value]) -> (Value, Value) {
@@ -6935,12 +6792,10 @@ fn counts_of(units: &[Value]) -> (Value, Value) {
             }
         }
     }
-    total["open"] = json!(
-        total["registered"].as_u64().unwrap_or(0)
-            + total["ready"].as_u64().unwrap_or(0)
-            + total["claimed"].as_u64().unwrap_or(0)
-            + total["retry"].as_u64().unwrap_or(0)
-    );
+    set_open_unit_count(&mut total);
+    for counts in per_layer.values_mut() {
+        set_open_unit_count(counts);
+    }
     (total, Value::Object(per_layer.into_iter().collect()))
 }
 
@@ -7493,6 +7348,60 @@ fn status_read(out: &Path, layer: &str, placeholders: Option<Value>, with_inputs
     Ok(result)
 }
 
+fn status_counts_only(out: &Path, layer: &str) -> Result<Value> {
+    let conn = open_existing_db(&out.join("ledger.sqlite3"))?;
+    let tx = conn.unchecked_transaction()?;
+    let empty = || json!({
+        "total":0,"registered":0,"ready":0,"claimed":0,"retry":0,
+        "done":0,"failed":0,"blocked":0,"superseded":0,"open":0
+    });
+    let mut statement = tx.prepare(
+        "SELECT layer, state, COUNT(*) FROM units WHERE (?1='' OR layer=?1) GROUP BY layer, state",
+    )?;
+    let rows = statement.query_map([layer], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u64>(2)?))
+    })?;
+    let mut total = empty();
+    let mut per_layer = BTreeMap::new();
+    for row in rows {
+        let (layer, state, count) = row?;
+        let bucket = per_layer.entry(layer).or_insert_with(empty);
+        for counts in [bucket, &mut total] {
+            for key in ["total", state.as_str()] {
+                counts[key] = json!(counts[key].as_u64().unwrap_or(0) + count);
+            }
+        }
+    }
+    // Schema v2 stores superseded revisions as failed rows with a fault code.
+    // Inspect only possible supersessions so the rest of the projection uses row states alone.
+    if total["failed"] != 0 {
+        let mut superseded = tx.prepare(
+            r#"SELECT layer,fault_json FROM units WHERE state='failed' AND (?1='' OR layer=?1)
+               AND instr(fault_json,'"superseded"')>0"#,
+        )?;
+        let rows = superseded.query_map([layer], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (layer, fault) = row?;
+            if disposition_fault(Some(&fault))?["code"] == "superseded" {
+                let bucket = per_layer.get_mut(&layer).context("superseded unit has no layer count")?;
+                for counts in [bucket, &mut total] {
+                    counts["failed"] = json!(counts["failed"].as_u64().unwrap_or(0) - 1);
+                    counts["superseded"] = json!(counts["superseded"].as_u64().unwrap_or(0) + 1);
+                }
+            }
+        }
+    }
+    set_open_unit_count(&mut total);
+    for counts in per_layer.values_mut() {
+        set_open_unit_count(counts);
+    }
+    total["per_layer"] = json!(per_layer);
+    total["invocations"] = invocation_counts(&tx)?;
+    Ok(json!({"projection":"counts_only","counts":total}))
+}
+
 type ClaimDispositions = HashMap<String, (u64, u64)>;
 
 fn claim_dispositions(conn: &Connection, layer: &str) -> Result<ClaimDispositions> {
@@ -7566,8 +7475,10 @@ fn claim_counts(
         declared += n;
     }
     counts["declared"] = json!(declared);
-    counts["open"] = json!(["registered", "ready", "claimed", "retry"].into_iter()
-        .map(|state| counts[state].as_u64().unwrap_or(0)).sum::<u64>());
+    set_open_unit_count(&mut counts);
+    for bucket in per_layer.values_mut() {
+        set_open_unit_count(bucket);
+    }
     counts["per_layer"] = json!(per_layer);
     counts["invocations"] = invocations;
     Ok(counts)
@@ -8146,43 +8057,26 @@ fn pending_jobs(unit: &str, progress: &Value) -> Result<()> {
     Ok(())
 }
 
-/// One heartbeat write: extend the lease only while this exact token is the current claim.
+/// One heartbeat write: extend only unexpired claims for the exact tokens.
 /// The recorded fact is a timestamp and the process id, never an agent's claim of success.
 fn heartbeat_renew(
     out: &Path,
-    unit: &str,
-    token: i64,
+    targets: &[(String, i64)],
     seq: u64,
     interval: Duration,
 ) -> Result<()> {
     let mut conn = connect(&out.join("ledger.sqlite3"), true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, i64, Option<i64>, Option<String>)> = tx
-        .query_row(
-            "SELECT state,claim_token,lease_until,owner FROM units WHERE id=?1",
-            [unit],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let (state, current, lease, owner) =
-        row.with_context(|| format!("stale_claim: unknown unit {unit}"))?;
-    if state != "claimed" || current != token {
-        bail!("stale_claim: {unit} has no current claim for token {token}");
+    let mut active = Vec::new();
+    for (unit, token) in targets {
+        let Some((owner, until)) = extend_claim_lease(&tx, unit, *token, lease_seconds())? else { continue };
+        event(&tx, unit, Some(&owner), Some(*token), "renewed",
+            &json!({"lease_until":until,"heartbeat":{"pid":std::process::id(),"interval_ms":interval.as_millis() as u64,"seq":seq,"utc":canon::utc_now_o()}}))?;
+        active.push(unit);
     }
-    // A renewal never shortens a lease another owner/config already extended.
-    let until = (now_seconds() + lease_seconds()).max(lease.unwrap_or(0));
-    tx.execute(
-        "UPDATE units SET lease_until=?2 WHERE id=?1",
-        params![unit, until],
-    )?;
-    event(
-        &tx,
-        unit,
-        owner.as_deref(),
-        Some(token),
-        "renewed",
-        &json!({"lease_until":until,"heartbeat":{"pid":std::process::id(),"interval_ms":interval.as_millis() as u64,"seq":seq,"utc":canon::utc_now_o()}}),
-    )?;
+    if active.is_empty() {
+        bail!("stale_claim: heartbeat has no current claims");
+    }
     // R318: the same beat keeps the archive's active-run marker fresh, so the daemon's heartbeat
     // still names a run whose command is busy for minutes (an apply), and stops once the run is
     // gone because no command renews the marker any more.
@@ -8195,7 +8089,9 @@ fn heartbeat_renew(
         .and_then(|identity| identity["path"].as_str().map(std::path::PathBuf::from));
     tx.commit()?;
     if let Some(archive) = archive {
-        crate::zt::renew_active_run(&archive, out, Some(unit));
+        for unit in active {
+            crate::zt::renew_active_run(&archive, out, Some(unit));
+        }
     }
     Ok(())
 }
@@ -8204,7 +8100,11 @@ fn heartbeat_renew(
 /// work (R178). The returned `HeartbeatGuard` stops and joins the worker on drop (removing its
 /// registry entry) so batch commands never leak threads or keep finished/failed claims recent.
 fn start_heartbeat(p: &Prepared, unit: &str, token: i64) -> HeartbeatGuard {
-    let key = format!("{}|{unit}|{token}", p.out.display());
+    start_chunk_heartbeat(p, vec![(unit.to_owned(), token)])
+}
+
+fn start_chunk_heartbeat(p: &Prepared, targets: Vec<(String, i64)>) -> HeartbeatGuard {
+    let key = format!("{}|{}", p.out.display(), json!(targets));
     let registry = HEARTBEATS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let Ok(mut map) = registry.lock() else {
         return HeartbeatGuard::empty();
@@ -8216,7 +8116,6 @@ fn start_heartbeat(p: &Prepared, unit: &str, token: i64) -> HeartbeatGuard {
     let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let stop_thread = std::sync::Arc::clone(&stop);
     let out = p.out.clone();
-    let unit = unit.to_string();
     let interval = heartbeat_interval();
     let handle = std::thread::spawn(move || {
         let mut seq = 0u64;
@@ -8228,7 +8127,7 @@ fn start_heartbeat(p: &Prepared, unit: &str, token: i64) -> HeartbeatGuard {
                 }
             }
             seq += 1;
-            if let Err(error) = heartbeat_renew(&out, &unit, token, seq, interval) {
+            if let Err(error) = heartbeat_renew(&out, &targets, seq, interval) {
                 let text = error.to_string();
                 if text.contains("stale_claim") || text.contains("unknown unit") {
                     return;
@@ -8429,6 +8328,26 @@ fn superseded_successor_state(tx: &Transaction, state: &str, fault: Option<&str>
     Ok(followed.then_some(state))
 }
 
+fn dependency_states(tx: &Transaction, id: &str) -> Result<Vec<(String, String, String)>> {
+    let mut statement = tx.prepare_cached(
+        "SELECT d.needs_id,d.condition,u.state,u.fault_json FROM deps d
+         JOIN units u ON u.id=d.needs_id WHERE d.unit_id=?1 ORDER BY d.needs_id",
+    )?;
+    let rows = statement.query_map([id], |r| Ok((
+        r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?,
+    )))?;
+    rows.map(|row| {
+        let (need, condition, state, fault) = row?;
+        // The replacement of a superseded publication satisfies its dependent units.
+        let state = superseded_successor_state(tx, &state, fault.as_deref())?.unwrap_or(state);
+        Ok((need, condition, state))
+    }).collect()
+}
+
+fn dependency_ready(condition: &str, state: &str) -> bool {
+    state == "done" || (condition == "settled" && matches!(state, "failed" | "blocked"))
+}
+
 /// Dependency waiting consumes no attempt. Aggregates wait for their explicit enumeration barrier.
 fn reconcile(tx: &Transaction, now: i64) -> Result<()> {
     check_dependency_cycles(tx)?;
@@ -8464,27 +8383,7 @@ fn reconcile(tx: &Transaction, now: i64) -> Result<()> {
         let Some((layer, state, retry_after, fault_class, previous_fault, attempts)) = row else {
             continue;
         };
-        let mut deps=tx.prepare_cached("SELECT d.needs_id,d.condition,u.state,u.fault_json FROM deps d JOIN units u ON u.id=d.needs_id WHERE d.unit_id=?1 ORDER BY d.needs_id")?;
-        let deps = deps
-            .query_map([&id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        // A prerequisite that a later plan revision superseded stands for the unit that replaced it
-        // (`fault.by`), followed to the end of the chain (bedford2026learning, 2026-11-21: the Term-link
-        // pass stayed blocked on `termcards/book@1` after `termcards/book@2` published every row).
-        let deps = deps
-            .into_iter()
-            .map(|(need, condition, state, fault)| {
-                let state = superseded_successor_state(tx, &state, fault.as_deref())?.unwrap_or(state);
-                Ok((need, condition, state))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let deps = dependency_states(tx, &id)?;
         let failed = deps
             .iter()
             .filter(|(_, c, s)| c == "success" && matches!(s.as_str(), "failed" | "blocked"))
@@ -8500,9 +8399,7 @@ fn reconcile(tx: &Transaction, now: i64) -> Result<()> {
         let ready = if id == "cleanup/book@1" {
             open_runnable == 0
         } else {
-            deps.iter().all(|(_, c, s)| {
-                s == "done" || (c == "settled" && matches!(s.as_str(), "failed" | "blocked"))
-            })
+            deps.iter().all(|(_, c, s)| dependency_ready(c, s))
         };
         let aggregate = matches!(
             layer.as_str(),
@@ -8788,22 +8685,22 @@ fn next_once(
         let inputs: String = tx.query_row("SELECT inputs_json FROM units WHERE id=?1", [&id], |r| r.get(0))?;
         let token = old_token.checked_add(1).context("claim token exhausted")?;
         let lease_until = now + claim_lease(lease_seconds(), lease);
-        tx.execute("UPDATE units SET state='claimed',owner=?2,claim_token=?3,lease_until=?4,retry_after=NULL,attempts=attempts+1 WHERE id=?1",params![id,owner,token,lease_until])?;
+        record_ready_claim(&tx, &id, owner, token, &input_hash, lease_until)?;
         let claim = json!({"id":id,"owner":owner,"token":token,"lease_until":lease_until,"lease_seconds":lease_until-now,"input_hash":input_hash,"inputs":serde_json::from_str::<Value>(&inputs)?});
-        event(
-            &tx,
-            &id,
-            Some(owner),
-            Some(token),
-            "claimed",
-            &json!({"input_hash":input_hash,"lease_until":lease_until,"process":{"pid":std::process::id()}}),
-        )?;
         claimed.push(claim);
     }
     let observed_seq = max_event_seq(&tx)?;
     let reply = claim_projection(&tx, layer, &claimed, &dispositions, observed_seq)?;
     tx.commit()?;
     Ok((reply, observed_seq))
+}
+
+fn record_ready_claim(
+    tx: &Transaction, unit: &str, owner: &str, token: i64, input_hash: &str, lease_until: i64,
+) -> Result<()> {
+    tx.execute("UPDATE units SET state='claimed',owner=?2,claim_token=?3,lease_until=?4,retry_after=NULL,attempts=attempts+1 WHERE id=?1",params![unit,owner,token,lease_until])?;
+    event(tx, unit, Some(owner), Some(token), "claimed",
+        &json!({"input_hash":input_hash,"lease_until":lease_until,"process":{"pid":std::process::id()}}))
 }
 
 /// `ledger next -Brief`: the claimed units without their frozen inputs (the commands a block manager runs
@@ -9082,7 +8979,7 @@ fn reopen_units(tx: &Transaction, units: &[String], reason: &str, now: i64, rech
 
 #[allow(dead_code)]
 fn reclaim(p: &Prepared, only: Option<&str>, take: i64, release: bool) -> Result<Value> {
-    reclaim_filtered(p, only, None, Some(take), release, None, None, None)
+    reclaim_filtered(p, only, None, Some(take), release, None, None, None, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9095,6 +8992,7 @@ fn reclaim_filtered(
     token_fence: Option<i64>,
     fenced_units: Option<&[(String, i64)]>,
     owner_fence: Option<&str>,
+    refund_attempt: bool,
 ) -> Result<Value> {
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let tx = conn.unchecked_transaction()?;
@@ -9159,10 +9057,11 @@ fn reclaim_filtered(
                 let mut rows_out: Vec<(String, i64, Option<String>)> = match layer {
                     Some(l) => {
                         let mut statement = tx.prepare(
-                            "SELECT id,claim_token,owner FROM units WHERE state='claimed' AND layer=?1 AND (?3 OR coalesce(lease_until,0)<=?2) ORDER BY id",
+                            "SELECT id,claim_token,owner FROM units WHERE state='claimed' AND layer=?1
+                             AND (?3 OR coalesce(lease_until,0)<=?2) AND (?4 IS NULL OR owner=?4) ORDER BY id",
                         )?;
                         statement
-                            .query_map(params![l, now, release], |r| {
+                            .query_map(params![l, now, release, owner_fence], |r| {
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, i64>(1)?,
@@ -9173,10 +9072,11 @@ fn reclaim_filtered(
                     }
                     None => {
                         let mut statement = tx.prepare(
-                            "SELECT id,claim_token,owner FROM units WHERE state='claimed' AND (?2 OR coalesce(lease_until,0)<=?1) ORDER BY id",
+                            "SELECT id,claim_token,owner FROM units WHERE state='claimed'
+                             AND (?2 OR coalesce(lease_until,0)<=?1) AND (?3 IS NULL OR owner=?3) ORDER BY id",
                         )?;
                         statement
-                            .query_map(params![now, release], |r| {
+                            .query_map(params![now, release, owner_fence], |r| {
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, i64>(1)?,
@@ -9298,8 +9198,9 @@ fn reclaim_filtered(
         let new_token = current.checked_add(1).context("claim token exhausted")?;
         reopen_dependency_vertex(&tx, &unit)?;
         tx.execute(
-            "UPDATE units SET state='ready',owner=NULL,claim_token=?2,lease_until=NULL,retry_after=NULL,fault_class=NULL,fault_json=NULL WHERE id=?1",
-            params![unit, new_token],
+            "UPDATE units SET state='ready',owner=NULL,claim_token=?2,lease_until=NULL,retry_after=NULL,
+             fault_class=NULL,fault_json=NULL,attempts=max(0,attempts-?3) WHERE id=?1",
+            params![unit, new_token, refund_attempt && voluntary_surrender],
         )?;
         event(
             &tx,
@@ -9598,27 +9499,35 @@ fn check_claim(p: &Prepared, unit: &str, token: i64) -> Result<HeartbeatGuard> {
     Ok(start_heartbeat(p, unit, token))
 }
 
+fn extend_claim_lease(
+    tx: &rusqlite::Transaction<'_>,
+    unit: &str,
+    token: i64,
+    lease_secs: i64,
+) -> Result<Option<(String, i64)>> {
+    let now = now_seconds();
+    let requested = now.checked_add(lease_secs).context("claim lease out of range")?;
+    Ok(tx.query_row(
+        "UPDATE units SET lease_until=max(lease_until,?4)
+         WHERE id=?1 AND state='claimed' AND claim_token=?2 AND lease_until>?3
+         RETURNING owner,lease_until",
+        params![unit, token, now, requested],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?)
+}
+
 fn renew_in_tx_with_lease(
     tx: &rusqlite::Transaction<'_>,
     unit: &str,
     token: i64,
     lease_secs: i64,
 ) -> Result<Value> {
-    let claim = claim(tx, unit, token)?;
-    let current: Option<i64> = tx.query_row(
-        "SELECT lease_until FROM units WHERE id=?1",
-        [unit],
-        |r| r.get(0),
-    )?;
-    let until = (now_seconds() + lease_secs).max(current.unwrap_or(0));
-    tx.execute(
-        "UPDATE units SET lease_until=?2 WHERE id=?1",
-        params![unit, until],
-    )?;
+    let (owner, until) = extend_claim_lease(tx, unit, token, lease_secs)?
+        .with_context(|| format!("stale_claim: {unit} has no current unexpired claim for token {token}"))?;
     event(
         tx,
         unit,
-        Some(&claim.owner),
+        Some(&owner),
         Some(token),
         "renewed",
         &json!({"lease_until":until,"manager":{"pid":std::process::id()}}),
@@ -9784,6 +9693,8 @@ pub(crate) fn fault_class(code: &str) -> Result<&'static str> {
         | "missing_jobs"
         | "pending_jobs"
         | "read_view_changed"
+        | "math_check_blocking"
+        | "math_settle_refused"
         | "cleanup_waiting"
         | "lease_lost" => "retryable",
         "access_refused"
@@ -9814,7 +9725,18 @@ fn fail(p: &Prepared, unit: &str, token: i64, class: &str, fault: &Value) -> Res
     let mut conn = writer(p)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     verify_binding(&tx, p)?;
-    let claim = claim(&tx, unit, token)?;
+    let claimed = claim(&tx, unit, token)?;
+    let now = now_seconds();
+    let result = fail_claim(&tx, p, unit, token, &claimed, class, fault, now)?;
+    reconcile(&tx, now)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn fail_claim(
+    tx: &Transaction, p: &Prepared, unit: &str, token: i64, claim: &Claim,
+    class: &str, fault: &Value, now: i64,
+) -> Result<Value> {
     if fault_class(field(fault, "code")?)? != class {
         bail!("fault classification mismatch: code does not permit class {class}");
     }
@@ -9836,7 +9758,6 @@ fn fail(p: &Prepared, unit: &str, token: i64, class: &str, fault: &Value) -> Res
         .as_i64()
         .unwrap_or(DEFAULT_MAX_ATTEMPTS);
     let retry = class == "retryable" && claim.attempts < max_attempts;
-    let now = now_seconds();
     let retry_after = if retry {
         let mut jitter = [0u8; 1];
         getrandom::fill(&mut jitter).map_err(|e| anyhow::anyhow!("retry jitter: {e}"))?;
@@ -9846,19 +9767,17 @@ fn fail(p: &Prepared, unit: &str, token: i64, class: &str, fault: &Value) -> Res
     };
     let state = if retry { "retry" } else { "failed" };
     if retry {
-        reopen_dependency_vertex(&tx, unit)?;
+        reopen_dependency_vertex(tx, unit)?;
     }
     tx.execute("UPDATE units SET state=?2,owner=NULL,lease_until=NULL,retry_after=?3,fault_class=?4,fault_json=?5 WHERE id=?1",params![unit,state,retry_after,class,canon::canonical_json(fault)])?;
     event(
-        &tx,
+        tx,
         unit,
         Some(&claim.owner),
         Some(token),
         "faulted",
         &json!({"state":state,"class":class,"fault":fault,"attempt":claim.attempts,"attempt_budget_exhausted":class=="retryable" && !retry,"retry_after":retry_after}),
     )?;
-    reconcile(&tx, now)?;
-    tx.commit()?;
     Ok(json!({"unit":unit,"token":token,"state":state,"fault":fault,"retry_after":retry_after}))
 }
 
@@ -9897,6 +9816,183 @@ fn publish(path: &Path, text: &str) -> Result<Value> {
     let record = json!({"path":std::fs::canonicalize(path)?.to_string_lossy(),"sha256":canon::sha256_hex(text.as_bytes())});
     check_file(&record, "group job artifact")?;
     Ok(record)
+}
+
+pub(crate) fn publish_immutable(path: &Path, text: &str) -> Result<Value> {
+    use std::io::{ErrorKind, Write};
+
+    let sha = canon::sha256_hex(text.as_bytes());
+    let parent = path.parent().context("immutable artifact has no parent directory")?;
+    std::fs::create_dir_all(parent)?;
+    let verify = |bytes: &[u8]| -> Result<()> {
+        if canon::sha256_hex(bytes) != sha {
+            bail!("immutable completion artifact collision at {}: existing content differs", path.display());
+        }
+        Ok(())
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => verify(&bytes)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+            temp.write_all(text.as_bytes())?;
+            temp.as_file().sync_all()?;
+            match std::fs::hard_link(temp.path(), path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => verify(&std::fs::read(path)?)?,
+                Err(error) => return Err(error).with_context(|| format!("publish immutable artifact {}", path.display())),
+            }
+        }
+        Err(error) => return Err(error).with_context(|| format!("read immutable artifact {}", path.display())),
+    }
+    Ok(json!({"path":std::fs::canonicalize(path)?.to_string_lossy(), "sha256":sha}))
+}
+
+fn historical_math_payload(result: &Value, layer: &str, ordered_renames: Option<&Value>) -> Result<String> {
+    let mut payload = json!({
+        "schema_version":result["schema_version"], "kind":result["kind"],
+        "unit":result["unit"], "token":result["token"], "layer":result["layer"],
+        "state":result["state"], "reused":result["reused"], "input_hash":result["input_hash"],
+        "disposition":result["disposition"]
+    });
+    let checks = &result["checks"];
+    if layer == "boundary" {
+        payload["candidates"] = result["candidates"].clone();
+        payload["kept"] = result["kept"].clone();
+        let removed = result["removed"].as_array().context("missing historical boundary deletions")?;
+        payload["removed"] = json!(removed.iter().map(|row| json!({
+            "address":row["address"], "reason":row["reason"], "removed":row["removed"]
+        })).collect::<Vec<_>>());
+        payload["renames"] = ordered_renames.unwrap_or(&result["renames"]).clone();
+        payload["need"] = result["need"].clone();
+        payload["checks"] = json!({
+            "candidates":checks["candidates"], "kept":checks["kept"], "removed":checks["removed"]
+        });
+    } else {
+        for key in ["steps", "fixed", "untouched"] {
+            payload[key] = result[key].clone();
+        }
+        payload["checks"] = json!({"proof_steps":checks["proof_steps"], "fixed":checks["fixed"]});
+    }
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+/// Sources of the original insertion order. The retained hash decides whether a source
+/// belongs to the completion even when the latest settling pass has since changed.
+fn historical_boundary_renames(out: &Path) -> Vec<Value> {
+    let dir = out.join("math/boundary");
+    let mut sources = Vec::new();
+    if let Ok(settled) = util::read_json(dir.join("settled.json"))
+        && settled["renames"].is_array()
+    {
+        sources.push(settled["renames"].clone());
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("settle-moves.jsonl"))
+        && let Ok(rows) = text.lines().filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')))
+            .collect::<serde_json::Result<Vec<_>>>()
+    {
+        sources.push(json!(rows.into_iter().filter(|row| truthy(&row["moved"])).collect::<Vec<_>>()));
+    }
+    sources
+}
+
+fn recover_math_evidence(out: &Path) -> Result<Value> {
+    let out = std::fs::canonicalize(out)?;
+    let db = out.join("ledger.sqlite3");
+    let conn = connect(&db, false)?;
+    let read_tx = conn.unchecked_transaction()?;
+    let rows = read_tx.prepare(
+        "SELECT u.id,u.layer,u.claim_token,u.result_json,o.locator,o.fingerprint,o.data_json
+         FROM units u LEFT JOIN outputs o ON o.unit_id=u.id AND o.output_key='result' AND o.kind='file'
+         WHERE u.state='done' AND u.layer IN ('boundary','proof') ORDER BY u.id",
+    )?.query_map([], |r| Ok((
+        r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+        r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?,
+        r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?,
+    )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let checked = rows.len();
+    read_tx.commit()?;
+    let mut intact = 0;
+    let mut observed = HashMap::new();
+    let mut rename_sources = None;
+    let mut repairs = Vec::new();
+    for (unit, layer, token, raw, locator, fingerprint, data) in rows {
+        let raw = raw.with_context(|| format!("{unit}: missing completion result"))?;
+        let old = locator.with_context(|| format!("{unit}: missing completion output locator"))?;
+        let sha = fingerprint.with_context(|| format!("{unit}: missing completion output fingerprint"))?;
+        let data = data.with_context(|| format!("{unit}: missing completion output record"))?;
+        let mut result: Value = serde_json::from_str(&raw)?;
+        let mut output: Value = serde_json::from_str(&data)?;
+        if result["result"]["sha256"] != sha || output["sha256"] != sha
+            || result["result"]["path"] != old || output["path"] != old
+        {
+            bail!("{unit}: completion result and output evidence disagree");
+        }
+        if !observed.contains_key(&old) {
+            let path = out.join(&old);
+            let hash = match std::fs::read(&path) {
+                Ok(bytes) => Some(canon::sha256_hex(&bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+            };
+            observed.insert(old.clone(), hash);
+        }
+        if observed[&old].as_deref() == Some(sha.as_str()) {
+            intact += 1;
+            continue;
+        }
+        if result["unit"] != unit || result["layer"] != layer || result["token"] != token {
+            bail!("{unit}: historical completion identity disagrees with the ledger");
+        }
+        let mut payload = historical_math_payload(&result, &layer, None)?;
+        if canon::sha256_hex(payload.as_bytes()) != sha && layer == "boundary" {
+            let sources = rename_sources.get_or_insert_with(|| historical_boundary_renames(&out));
+            for renames in sources {
+                // Compare the maps independent of ordering before using the source's bytes.
+                if canon::canonical_json(renames) == canon::canonical_json(&result["renames"]) {
+                    payload = historical_math_payload(&result, &layer, Some(renames))?;
+                    if canon::sha256_hex(payload.as_bytes()) == sha {
+                        break;
+                    }
+                }
+            }
+        }
+        if canon::sha256_hex(payload.as_bytes()) != sha {
+            bail!("{unit}: cannot reconstruct immutable completion evidence with historical SHA-256 {sha}");
+        }
+        let path = out.join(completion_artifact_relpath(&layer, &unit, token, &sha));
+        // Keep the old row bytes for optimistic checks under the writer lock.
+        repairs.push((unit, token, old, sha, raw, data, path, payload, result.take(), output.take()));
+    }
+    let recovered = repairs.len();
+    if recovered != 0 {
+        for (_, _, _, _, _, _, path, payload, result, output) in &mut repairs {
+            let record = publish_immutable(path, payload)?;
+            result["result"]["path"] = record["path"].clone();
+            output["path"] = record["path"].clone();
+        }
+        let mut conn = open_db(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (unit, token, old, sha, raw, data, _, _, result, output) in repairs {
+            let new = field(&output, "path")?;
+            let units = tx.execute(
+                "UPDATE units SET result_json=?4 WHERE id=?1 AND state='done' AND claim_token=?2 AND result_json=?3",
+                params![unit, token, raw, canon::canonical_json(&result)],
+            )?;
+            let outputs = tx.execute(
+                "UPDATE outputs SET locator=?5,data_json=?6
+                 WHERE unit_id=?1 AND output_key='result' AND kind='file' AND locator=?2 AND fingerprint=?3 AND data_json=?4",
+                params![unit, old, sha, data, new, canon::canonical_json(&output)],
+            )?;
+            if units != 1 || outputs != 1 {
+                bail!("{unit}: completion evidence changed during recovery");
+            }
+            event(&tx, &unit, None, Some(token), "evidence_relocated",
+                &json!({"old_path":old,"new_path":new,"sha256":sha}))?;
+        }
+        tx.commit()?;
+    }
+    Ok(json!({"ok":true,"checked":checked,"intact":intact,"recovered":recovered,"failed":0}))
 }
 
 fn start_view(job: &Value, path: &Path, reused: bool, lease_until: i64) -> Value {
@@ -10752,6 +10848,12 @@ fn emission_faults(conn: &Connection) -> Result<Vec<Value>> {
         )?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut statement = conn.prepare("SELECT id,created_by FROM units WHERE created_by IS NOT NULL ORDER BY id")?;
+    for row in statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, producer) = row?;
+        children.entry(producer).or_default().push(id);
+    }
     let mut faults = Vec::new();
     let preparation = meta(conn, "preparation")?;
     if preparation["artifacts"].get("setup_calls").is_some() {
@@ -10833,11 +10935,8 @@ fn emission_faults(conn: &Connection) -> Result<Vec<Value>> {
                 }
             }
         }
-        let actual = conn
-            .prepare("SELECT id FROM units WHERE created_by=?1 ORDER BY id")?
-            .query_map([&producer], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
-        if actual != expected {
+        let actual = children.remove(&producer).unwrap_or_default();
+        if actual.iter().ne(expected.iter()) {
             faults.push(json!({"code":"producer_children_mismatch","unit":producer,"expected":expected,"actual":actual}));
         }
         let expected_outputs = moved_output_keys(
@@ -16313,11 +16412,72 @@ fn validate_pending_reviews(compiler: &Value, header: &str, require_files: bool)
     Ok(())
 }
 
+fn validate_rereview(compiler: &Value, header: &str) -> Result<()> {
+    let Some(value) = compiler.get("rereview").filter(|value| !value.is_null()) else {
+        return Ok(());
+    };
+    let Some(entries) = value.as_array() else {
+        bail!("invalid rereview field in model compiler state: expected an array");
+    };
+    for item in entries {
+        let raw = item.as_str().context("invalid rereview entry in model compiler state")?;
+        let Some((model, id)) = raw.rsplit_once('#') else {
+            bail!("malformed rereview reference: {raw}");
+        };
+        let model = model.trim();
+        let id = id.trim();
+        if model.is_empty() || id.is_empty() {
+            bail!("malformed rereview reference: {raw}");
+        }
+        if ps::eq(model, header) {
+            bail!("outstanding rereview for `{header}`: {raw}; run review -Changed before completing");
+        }
+    }
+    Ok(())
+}
+
 /// R218: the complete checked outcome of one Model unit, from its own compiler's step
 /// state and the authored Cards. It writes nothing; the caller publishes and commits.
 fn model_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Value, strict_review: bool) -> Result<Value> {
+    model_evidence_with_cache(p, zt, unit, token, inputs, strict_review, None)
+}
+
+/// Keep the report lookup shared by Model and Explain evidence. The live reader is used
+/// only when the caller's batch snapshot has no report for this head.
+fn model_evidence_report<'a>(
+    header: &str,
+    preloaded_models: Option<&'a HashMap<String, Value>>,
+    live: impl FnOnce() -> Result<Value>,
+) -> Result<std::borrow::Cow<'a, Value>> {
+    if let Some(report) = preloaded_models.and_then(|models| models.get(header)) {
+        Ok(std::borrow::Cow::Borrowed(report))
+    } else {
+        live().map(std::borrow::Cow::Owned)
+    }
+}
+
+fn verify_model_evidence_view(
+    p: &Prepared,
+    snapshot: &model_start::ModelSnapshot,
+    identity: Option<&Value>,
+    revision: Option<u64>,
+) -> Result<()> {
+    if identity != Some(&p.contract["archive_identity"]) {
+        bail!("archive_identity_mismatch: model evidence Cards differ from prepared contract");
+    }
+    if revision != Some(snapshot.revision) {
+        bail!("read_view_changed: model evidence Cards differ from the preloaded model revision");
+    }
+    Ok(())
+}
+
+fn model_evidence_with_cache(
+    p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Value, strict_review: bool,
+    preloaded: Option<&model_start::ModelSnapshot>,
+) -> Result<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     let header = model_header(inputs)?;
+    let preloaded = preloaded.filter(|snapshot| snapshot.models.contains_key(header));
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let (producer, producer_input_hash): (&str, &str) = if inputs["source"] == json!("model-map") {
         // S1 canonical models are produced by `zt-digest model-map -Step allocate` after all digest groups finish.
@@ -16429,11 +16589,16 @@ fn model_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Va
         bail!("missing review evidence: the plan has Derivation parts or is a Level 2 formal model, but review was not commanded");
     }
     validate_pending_reviews(&compiler, header, strict_review)?;
+    validate_rereview(&compiler, header)?;
     if ps::int(&entry["split"]).unwrap_or(0) > 0 && !entry["steps"]["split"].is_object() {
         bail!("missing split evidence: the model was split but no split command is recorded");
     }
     // The exact part map: every planned id, no unwritten Card, no Card outside the model.
-    let mut addresses = vec![header.to_string()];
+    let preloaded_head = preloaded.and_then(|snapshot| snapshot.head_cards.get(header));
+    let mut addresses = Vec::new();
+    if preloaded_head.is_none() {
+        addresses.push(header.to_string());
+    }
     let mut part_map = serde_json::Map::new();
     for (id, value) in ids {
         let address = s(value);
@@ -16449,12 +16614,18 @@ fn model_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Va
             bail!("the accepted plan's part `{id}` has no address in the model's part map");
         }
     }
-    let read = zt.cards(&addresses, "text")?;
-    let cards: BTreeMap<String, Value> = read
+    let (read, identity) = zt.cards_with_identity(&addresses, "text")?;
+    if let Some(snapshot) = preloaded {
+        verify_model_evidence_view(p, snapshot, identity.as_ref(), Some(read.archive_revision))?;
+    }
+    let mut cards: BTreeMap<String, Value> = read
         .cards
         .iter()
         .map(|card| Ok((field(card, "address")?.to_string(), card.clone())))
         .collect::<Result<_>>()?;
+    if let Some(card) = preloaded_head {
+        cards.insert(header.to_string(), card.clone());
+    }
     let head_card = cards
         .get(header)
         .with_context(|| format!("the Model Card `{header}` does not exist"))?;
@@ -16472,7 +16643,9 @@ fn model_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Va
     // The frozen fingerprint is the group's starting point: the model compiler is meant to
     // rewrite the Model Card, so completion records the current text without pretending the
     // Card is unchanged.
-    let model = zt.call("get_model", json!({"at":header}))?;
+    let model = model_evidence_report(header, preloaded.map(|snapshot| &snapshot.models), || {
+        zt.call("get_model", json!({"at":header}))
+    })?;
     let order: BTreeMap<String, Value> = model["build"]["order"]
         .as_array()
         .context("incomplete model build order")?
@@ -16871,7 +17044,10 @@ fn explanation_facts(
 
 /// Repeating a completed Model unit re-reads its Cards and its step state; a changed
 /// Card or plan makes the retained completion stale.
-fn model_done(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Value> {
+fn model_done(
+    p: &Prepared, zt: &mut Zt, unit: &str, token: i64,
+    preloaded: Option<&model_start::ModelSnapshot>,
+) -> Result<Value> {
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let tx = conn.unchecked_transaction()?;
     verify_binding(&tx, p)?;
@@ -16898,7 +17074,14 @@ fn model_done(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Value
     if canon::hash_value(&inputs) != field(&result, "unit_input_hash").unwrap_or("") {
         bail!("Model unit input hash mismatch");
     }
-    let current = model_evidence(p, zt, unit, token, &inputs, false)?;
+    let current = match preloaded {
+        Some(snapshot) => model_evidence_with_cache(p, zt, unit, token, &inputs, false, Some(snapshot))?,
+        None => model_evidence(p, zt, unit, token, &inputs, false)?,
+    };
+    if let Some(snapshot) = preloaded.filter(|snapshot| snapshot.models.contains_key(current["model"].as_str().unwrap_or_default())) {
+        let view = zt.archive_view()?;
+        verify_model_evidence_view(p, snapshot, view.get("archive_identity"), view["archive_revision"].as_u64())?;
+    }
     for key in ["parts", "card_fingerprints", "plan_hash", "steps", "explanation", "structure", "source_review"] {
         if current[key] != result[key] {
             bail!("completed Model unit changed ({key}); keep the checked result and re-run from a new claim");
@@ -16925,6 +17108,13 @@ fn model_finish(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, check_only: b
 }
 
 fn model_finish_with_mode(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, check_only: bool, strict_review: bool) -> Result<Value> {
+    model_finish_with_cache(p, zt, unit, token, check_only, strict_review, None)
+}
+
+fn model_finish_with_cache(
+    p: &Prepared, zt: &mut Zt, unit: &str, token: i64, check_only: bool, strict_review: bool,
+    preloaded: Option<&model_start::ModelSnapshot>,
+) -> Result<Value> {
     let _guard = unit_guard(p, unit)?;
     let (claimed, _progress, _run, done, _hb) = finish_claim(p, unit, token)?;
     let inputs = frozen_inputs(p, unit)?;
@@ -16932,14 +17122,17 @@ fn model_finish_with_mode(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, che
         bail!("Model unit input hash mismatch");
     }
     if done {
-        let mut result = model_done(p, zt, unit, token)?;
+        let mut result = model_done(p, zt, unit, token, preloaded)?;
         if check_only {
             result["check_only"] = json!(true);
             result["applied"] = json!(false);
         }
         return Ok(result);
     }
-    let mut result = model_evidence(p, zt, unit, token, &inputs, strict_review)?;
+    let mut result = match preloaded {
+        Some(snapshot) => model_evidence_with_cache(p, zt, unit, token, &inputs, strict_review, Some(snapshot))?,
+        None => model_evidence(p, zt, unit, token, &inputs, strict_review)?,
+    };
     result["input_hash"] = json!(claimed.input_hash);
     result["unit_input_hash"] = json!(claimed.input_hash);
     if check_only {
@@ -17042,6 +17235,10 @@ fn model_finish_with_mode(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, che
     completion_fault(p, "after_commit")?;
     tx.commit()?;
     Ok(result)
+}
+
+pub fn model_start_cli(argv: &[String]) -> Result<i32> {
+    model_start::cli(argv)
 }
 
 pub fn model_finish_cli(argv: &[String]) -> Result<i32> {
@@ -17502,9 +17699,13 @@ fn explain_chains(model: &Value) -> Result<Vec<Value>> {
 /// R301: enumerate the checked model's actual own Derivation parts and chains, verify both
 /// sections and the compiler's chain/size constraints, and refuse while any of that work is
 /// still unfinished. Nothing here trusts the registered need as the count of the work.
-fn explain_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Value) -> Result<Value> {
+fn explain_evidence(
+    p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &Value,
+    preloaded: Option<&model_start::ModelSnapshot>,
+) -> Result<Value> {
     use std::collections::BTreeMap;
     let header = field(inputs, "model")?;
+    let preloaded = preloaded.filter(|snapshot| snapshot.models.contains_key(header));
     let model_unit = field(inputs, "unit")?;
     let plan_hash = field(inputs, "plan_hash")?;
     let registered: BTreeSet<String> = inputs["parts"]
@@ -17547,7 +17748,9 @@ fn explain_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &
     if explained_at_build != registered {
         bail!("the Explain unit's registered scope is not the Model completion's recorded need");
     }
-    let model = zt.call("get_model", json!({"at":header}))?;
+    let model = model_evidence_report(header, preloaded.map(|snapshot| &snapshot.models), || {
+        zt.call("get_model", json!({"at":header}))
+    })?;
     let level = s(&model["level"]);
     let own: Vec<String> = model["build"]["order"]
         .as_array()
@@ -17562,7 +17765,10 @@ fn explain_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &
         }
     }
     let chains = explain_chains(&model)?;
-    let read = zt.cards(&own, "text")?;
+    let (read, identity) = zt.cards_with_identity(&own, "text")?;
+    if let Some(snapshot) = preloaded {
+        verify_model_evidence_view(p, snapshot, identity.as_ref(), Some(read.archive_revision))?;
+    }
     let cards: BTreeMap<String, Value> = read
         .cards
         .iter()
@@ -17711,7 +17917,10 @@ fn explain_evidence(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, inputs: &
 
 /// Repeating a completed Explain unit re-reads the checked model and its Cards; a changed part
 /// makes the retained completion stale instead of describing other text.
-fn explain_done(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Value> {
+fn explain_done(
+    p: &Prepared, zt: &mut Zt, unit: &str, token: i64,
+    preloaded: Option<&model_start::ModelSnapshot>,
+) -> Result<Value> {
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let tx = conn.unchecked_transaction()?;
     verify_binding(&tx, p)?;
@@ -17738,7 +17947,11 @@ fn explain_done(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Val
     if canon::hash_value(&inputs) != field(&result, "unit_input_hash").unwrap_or("") {
         bail!("Explain unit input hash mismatch");
     }
-    let current = explain_evidence(p, zt, unit, token, &inputs)?;
+    let current = explain_evidence(p, zt, unit, token, &inputs, preloaded)?;
+    if let Some(snapshot) = preloaded.filter(|snapshot| snapshot.models.contains_key(current["model"].as_str().unwrap_or_default())) {
+        let view = zt.archive_view()?;
+        verify_model_evidence_view(p, snapshot, view.get("archive_identity"), view["archive_revision"].as_u64())?;
+    }
     for key in ["explanation", "card_fingerprints", "plan_hash", "publication_inputs"] {
         if current[key] != result[key] {
             bail!("completed Explain unit changed ({key}); keep the checked result and re-run from a new claim");
@@ -17761,6 +17974,13 @@ fn explain_done(p: &Prepared, zt: &mut Zt, unit: &str, token: i64) -> Result<Val
 }
 
 fn explain_finish(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, check_only: bool) -> Result<Value> {
+    explain_finish_with_cache(p, zt, unit, token, check_only, None)
+}
+
+fn explain_finish_with_cache(
+    p: &Prepared, zt: &mut Zt, unit: &str, token: i64, check_only: bool,
+    preloaded: Option<&model_start::ModelSnapshot>,
+) -> Result<Value> {
     let _guard = unit_guard(p, unit)?;
     let (claimed, _progress, _run, done, _hb) = finish_claim(p, unit, token)?;
     let inputs = frozen_inputs(p, unit)?;
@@ -17768,14 +17988,14 @@ fn explain_finish(p: &Prepared, zt: &mut Zt, unit: &str, token: i64, check_only:
         bail!("Explain unit input hash mismatch");
     }
     if done {
-        let mut result = explain_done(p, zt, unit, token)?;
+        let mut result = explain_done(p, zt, unit, token, preloaded)?;
         if check_only {
             result["check_only"] = json!(true);
             result["applied"] = json!(false);
         }
         return Ok(result);
     }
-    let mut result = explain_evidence(p, zt, unit, token, &inputs)?;
+    let mut result = explain_evidence(p, zt, unit, token, &inputs, preloaded)?;
     result["input_hash"] = json!(claimed.input_hash);
     result["unit_input_hash"] = json!(claimed.input_hash);
     if check_only {
@@ -17971,6 +18191,28 @@ fn read_terms_job(
     Ok((path, job))
 }
 
+// The frozen enumeration hash selects the ordering used by the original claim.
+fn read_terms_job_replay(
+    p: &Prepared,
+    claimed: &Claim,
+    progress: &Value,
+    run: &Value,
+    token: i64,
+    max_candidates: i64,
+    explore_chars: i64,
+) -> Result<(PathBuf, Value, Value)> {
+    use crate::terms::{SectionSort, claimed_parts_with_sort};
+
+    let staging = p.out.to_string_lossy();
+    let data = claimed_parts_with_sort(&staging, max_candidates, explore_chars, SectionSort::Numeric)?;
+    if let Ok((path, job)) = read_terms_job(p, claimed, progress, run, token, &data) {
+        return Ok((path, job, data));
+    }
+    let data = claimed_parts_with_sort(&staging, max_candidates, explore_chars, SectionSort::Legacy)?;
+    let (path, job) = read_terms_job(p, claimed, progress, run, token, &data)?;
+    Ok((path, job, data))
+}
+
 fn terms_plan(
     p: &Prepared,
     token: i64,
@@ -17993,9 +18235,9 @@ fn terms_plan(
     if !progress["terms_config"].is_null() && progress["terms_config"] != parameters {
         bail!("Terms options are frozen for this prepared unit");
     }
-    let data = crate::terms::claimed_parts(&p.out.to_string_lossy(), max_candidates, explore_chars)?;
     if progress["terms_start"]["token"] == token {
-        let (path, job) = read_terms_job(p, &claimed, &progress, &run, token, &data)?;
+        let (path, job, _) =
+            read_terms_job_replay(p, &claimed, &progress, &run, token, max_candidates, explore_chars)?;
         if !done {
             renew(p, unit, token)?;
         }
@@ -18004,6 +18246,7 @@ fn terms_plan(
     if done {
         bail!("completed Terms unit has no accepted planning evidence");
     }
+    let data = crate::terms::claimed_parts(&p.out.to_string_lossy(), max_candidates, explore_chars)?;
     renew(p, unit, token)?;
     let work = p.out.join("terms");
     let directory = work.join(format!("claim-{token}"));
@@ -18107,8 +18350,8 @@ fn terms_merge(
     if progress["terms_config"] != terms_parameters(max_terms, max_candidates, explore_chars) {
         bail!("Terms options differ from the frozen planning evidence");
     }
-    let data = crate::terms::claimed_parts(&p.out.to_string_lossy(), max_candidates, explore_chars)?;
-    let (_, job) = read_terms_job(p, &claimed, &progress, &run, token, &data)?;
+    let (_, job, _) =
+        read_terms_job_replay(p, &claimed, &progress, &run, token, max_candidates, explore_chars)?;
     if progress["terms_merge"]["token"] == token {
         let record = &progress["terms_merge"]["job"];
         let merge = bound_json(record, "Terms merge artifact")?;
@@ -18332,8 +18575,8 @@ fn terms_apply(
     if progress["terms_config"] != terms_parameters(max_terms, max_candidates, explore_chars) {
         bail!("Terms options differ from the frozen planning evidence");
     }
-    let data = crate::terms::claimed_parts(&p.out.to_string_lossy(), max_candidates, explore_chars)?;
-    let (_, job) = read_terms_job(p, &claimed, &progress, &run, token, &data)?;
+    let (_, job, data) =
+        read_terms_job_replay(p, &claimed, &progress, &run, token, max_candidates, explore_chars)?;
     if done {
         return terms_done(p, zt, token);
     }
@@ -18648,7 +18891,7 @@ pub(crate) fn terms_cli(a: &Args) -> Result<i32> {
     // R328 (§15.2): the claimed Terms plan allocates the one Terms job and its apply writes the
     // table Card into the book's Literature tree. Both stop before their first file or Card when
     // that tree is locked by the owner.
-    if let Some(refusal) = crate::lockcheck::preflight(&mut zt, "terms", &step, &field(&p.contract, "citation_key")?)? {
+    if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "terms", &step, field(&p.contract, "citation_key")?)? {
         return crate::lockcheck::stop("terms", &refusal);
     }
     let (_, progress, _, _) = finish_claim_checked(&p, "terms/book@1", token)?;
@@ -21236,6 +21479,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
                 | "notes"
                 | "relocate"
                 | "math"
+                | "recover-math-evidence"
                 | "reclaim"
                 | "reopen"
                 | "resume-grant"
@@ -21245,9 +21489,10 @@ pub fn cli(argv: &[String]) -> Result<i32> {
                 | "resume"
         ) {
             bail!(
-                "ledger requires init, status, gate, next, renew, hold, done, fail, rerun-list, resume, publish, notes, relocate, math, reclaim, reopen, job, resource, report, watch, checkpoint or adopt"
+                "ledger requires init, status, gate, next, renew, hold, done, fail, rerun-list, resume, publish, notes, relocate, math, recover-math-evidence, reclaim, reopen, job, resource, report, watch, checkpoint or adopt"
             );
-        }        let params = if command == "report" || command == "resume" {
+        }
+        let params = if matches!(command.as_str(), "report" | "resume" | "recover-math-evidence") {
             vec!["Out"]
         } else if command == "next" {
             vec!["Out", "Layer", "Take", "Owner", "Wait", "Lease", "Prefix", "IdsFile"]
@@ -21290,7 +21535,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             } else if command == "resource" {
                 &["List", "Brief", "Counts"]
             } else if command == "status" {
-                &["Verify", "Summary"]
+                &["Verify", "Summary", "CountsOnly"]
             } else if command == "reclaim" {
                 &["Release", "All"]
             } else if command == "reopen" {
@@ -21579,7 +21824,11 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
     };
-    let result = if command == "publish" {
+    let result = if command == "recover-math-evidence" {
+        recover_math_evidence(Path::new(&a.str("Out")))?
+    } else if command == "status" && a.flag("CountsOnly") {
+        status_counts_only(Path::new(&a.str("Out")), &a.str("Layer"))?
+    } else if command == "publish" {
         let (p, _zt) = Prepared::open(&a.str("Out"), true)?;
         publication(&p, &a.str("Layer"), &a.str_or("Key", "book"), &a.str("Scope"))?
     } else if command == "resume-grant" {
@@ -21609,6 +21858,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             token_fence,
             parsed_reclaim_units.as_deref(),
             owner_fence.as_deref(),
+            false,
         )?
     } else if command == "job" {
         let (p, _zt) = Prepared::open(&a.str("Out"), false)?;
@@ -21965,7 +22215,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         // R328 (§15.2): a resume dispatches the retained run's work again, and that work writes this
         // book's Literature tree. It stops before it resets a unit or claims anything when the tree
         // is locked by the owner; the retained drafts, results and receipts stay exactly as they are.
-        if let Some(refusal) = crate::lockcheck::preflight(&mut zt, "ledger", "resume", &field(&p.contract, "citation_key")?)? {
+        if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "ledger", "resume", field(&p.contract, "citation_key")?)? {
             return crate::lockcheck::stop("ledger resume", &refusal);
         }
         resume_run(&p)?
@@ -22024,6 +22274,64 @@ pub fn cli(argv: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terms_job_replay_accepts_legacy_order_and_refuses_tampered_hashes() {
+        use crate::terms::{SectionSort, claimed_parts, claimed_parts_with_sort};
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::fs::canonicalize(dir.path()).unwrap();
+        let p = Prepared { out, contract: json!({}), hash: "preparation".into() };
+        let staging = p.out.to_string_lossy();
+        let sections = p.out.join("sections");
+        std::fs::create_dir(&sections).unwrap();
+        std::fs::write(sections.join("s99.md"), "# §99\n\n定义**一致收敛**。\n").unwrap();
+        std::fs::write(sections.join("s100.md"), "# §100\n\n定义**绝对收敛**。\n").unwrap();
+        std::fs::write(p.out.join("manifest.json"), json!({"citation_key": "K", "book_title": "书"}).to_string()).unwrap();
+        let token = 3;
+        let run = json!("run");
+        let claimed = Claim {
+            owner: "writer".into(),
+            input_hash: canon::hash_value(&json!({"preparation_hash": p.hash})),
+            attempts: 1,
+        };
+        let max_candidates = 160;
+        let explore_chars = 30000;
+        let legacy = claimed_parts_with_sort(&staging, max_candidates, explore_chars, SectionSort::Legacy).unwrap();
+        let numeric = claimed_parts(&staging, max_candidates, explore_chars).unwrap();
+        let legacy_hash = terms_data_hash(&legacy);
+        assert_ne!(legacy_hash, terms_data_hash(&numeric));
+        let directory = p.out.join(format!("terms/claim-{token}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("job.json");
+        let jobs: Vec<Value> = terms_job_parts(&legacy)
+            .iter()
+            .map(|_| json!({"permissions": {"archive_write": false}}))
+            .collect();
+        assert!(!jobs.is_empty());
+        let mut job = json!({
+            "schema_version": 1, "unit": "terms/book@1", "token": token, "run_id": run,
+            "unit_input_hash": claimed.input_hash, "expected_jobs": jobs.len(), "jobs": jobs,
+            "answer": p.out.join("terms/out/terms.json").to_string_lossy(), "artifacts": {},
+            "inputs": {"prompt_contract": 2, "plan_data_hash": legacy_hash},
+        });
+        job["input_hash"] = json!(canon::hash_value(&job["inputs"]));
+        let record = publish(&path, &job.to_string()).unwrap();
+        let mut progress = json!({"terms_start": {"token": token, "input_hash": job["input_hash"], "job": record}});
+        let (replay_path, replay_job, replay_data) =
+            read_terms_job_replay(&p, &claimed, &progress, &run, token, max_candidates, explore_chars).unwrap();
+        assert_eq!(replay_path, std::fs::canonicalize(&path).unwrap());
+        assert_eq!(replay_job, job);
+        assert_eq!(replay_data, legacy);
+
+        // Even if the artifact and input hashes are refreshed, a bogus enumeration matches neither order.
+        job["inputs"]["plan_data_hash"] = json!("0".repeat(64));
+        job["input_hash"] = json!(canon::hash_value(&job["inputs"]));
+        progress["terms_start"]["job"] = publish(&path, &job.to_string()).unwrap();
+        progress["terms_start"]["input_hash"] = job["input_hash"].clone();
+        let error = read_terms_job_replay(&p, &claimed, &progress, &run, token, max_candidates, explore_chars).unwrap_err();
+        assert!(error.to_string().contains("candidate enumeration mismatch"));
+    }
 
     fn frontier_fixture(conn: &Connection) {
         create_schema(conn).unwrap();
@@ -25510,10 +25818,62 @@ mod lean_status_tests {
             "UPDATE units SET result_json=?1 WHERE id='digest/g001@1'",
             [result.to_string()],
         ).unwrap();
-        for layer in ["", "digest", "terms", "links", "absent"] {
+        for layer in ["", "digest", "terms", "link", "models"] {
             let dispositions = claim_dispositions(&conn, layer).unwrap();
             let counts = claim_counts(&conn, layer, &dispositions, invocation_counts(&conn).unwrap()).unwrap();
             assert_eq!(counts, status(dir.path(), layer, None).unwrap()["counts"]);
+        }
+    }
+
+    #[test]
+    fn counts_only_cli_matches_full_status_for_filtered_and_unfiltered_reads() {
+        const STATES: [&str; 10] = [
+            "total", "registered", "ready", "claimed", "retry", "done", "failed", "blocked",
+            "superseded", "open",
+        ];
+        let dir = ledger();
+        let mut conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
+        conn.execute(
+            "UPDATE units SET result_json=?1 WHERE id='digest/g001@1'",
+            [r#"{"disposition":"no_work","outcomes":[{"outcome":"refused","disposition":"refused"}],"notes":[{"disposition":"refused"}]}"#],
+        ).unwrap();
+        let tx = conn.transaction().unwrap();
+        for state in ["registered", "claimed", "retry", "blocked"] {
+            tx.execute(
+                "INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,created_at)
+                 VALUES(?1,'terms',?2,1,?2,'{}','hash','now')",
+                params![format!("terms/{state}@1"), state],
+            ).unwrap();
+        }
+        event(&tx, "digest/g001@1", Some("test"), Some(1), "completed", &json!({})).unwrap();
+        tx.commit().unwrap();
+        for layer in ["", "digest", "terms", "link", "models"] {
+            let mut args = vec!["status".into(), "-Out".into(), path_to_string(dir.path()), "-CountsOnly".into()];
+            if !layer.is_empty() {
+                args.extend(["-Layer".into(), layer.into()]);
+            }
+            let capture = util::begin_capture(util::DEFAULT_CAPTURE_CAP);
+            assert_eq!(cli(&args).unwrap(), 0);
+            let report = capture.finish().last_json.unwrap();
+            assert_eq!(report["projection"], "counts_only");
+            let counts = &report["counts"];
+            let full = status(dir.path(), layer, None).unwrap();
+            let full = &full["counts"];
+            let actual_layers = counts["per_layer"].as_object().unwrap();
+            let expected_layers = full["per_layer"].as_object().unwrap();
+            assert_eq!(actual_layers.len(), expected_layers.len());
+            for state in STATES {
+                assert_eq!(counts[state], full[state], "{layer}: {state}");
+                for (key, expected) in expected_layers {
+                    assert_eq!(actual_layers[key][state], expected[state], "{key}: {state}");
+                }
+            }
+            assert_eq!(counts["invocations"], full["invocations"]);
+            for field in ["declared", "noop", "refused"] {
+                assert!(counts.get(field).is_none());
+            }
+            assert!(report.get("units").is_none());
+            assert!(report.get("coverage_faults").is_none());
         }
     }
 
@@ -25526,6 +25886,183 @@ mod lean_status_tests {
         let read = connect(&dir.path().join("ledger.sqlite3"), false).unwrap();
         let limit: i64 = read.pragma_query_value(None, "journal_size_limit", |r| r.get(0)).unwrap();
         assert_ne!(limit, WAL_LIMIT, "a reader changes nothing");
+    }
+}
+
+#[cfg(test)]
+mod math_completion_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn completion_artifacts_are_distinct_idempotent_and_write_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = canon::sha256_hex(b"first");
+        let rel = completion_artifact_relpath("boundary", "boundary/K/1|a@1", 2, &sha);
+        assert_ne!(rel, completion_artifact_relpath("boundary", "boundary/K/1|b@1", 2, &sha));
+        assert_ne!(rel, completion_artifact_relpath("boundary", "boundary/K/1|a@1", 3, &sha));
+        assert_ne!(rel, completion_artifact_relpath(
+            "boundary", "boundary/K/1|a@1", 2, &canon::sha256_hex(b"second"),
+        ));
+        let path = dir.path().join(rel);
+        let first = publish_immutable(&path, "first").unwrap();
+        let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old_time).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(publish_immutable(&path, "first").unwrap(), first);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let error = publish_immutable(&path, "second").unwrap_err().to_string();
+        assert!(error.contains("immutable completion artifact collision"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn recovery_recreates_three_overwritten_completion_payloads_and_preserves_history() {
+        let dir = lean_status_tests::ledger();
+        let db = dir.path().join("ledger.sqlite3");
+        let mut conn = connect(&db, true).unwrap();
+        let moves = json!([
+            {"i":0,"moved":{"K/1|z":"K/1|y","K/1|b":"K/1|a"}},
+            {"i":0,"moved":{"K/1|y":"K/1|x"}}
+        ]);
+        let log = moves.as_array().unwrap().iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        util::write_text(dir.path().join("math/boundary/settle-moves.jsonl"), &log).unwrap();
+        let mut originals = Vec::new();
+        let tx = conn.transaction().unwrap();
+        for (layer, key, token) in [("boundary", "K/1", 1), ("boundary", "K/2", 2), ("proof", "K/3", 3)] {
+            let unit = format!("{layer}/{key}@1");
+            let input_hash = canon::hash_value(&json!({}));
+            let result = if layer == "boundary" {
+                json!({
+                    "schema_version":1,"kind":"boundary_completion","unit":unit,"token":token,
+                    "layer":"boundary","state":"done","reused":false,"input_hash":input_hash,
+                    "disposition":"settled","candidates":2,"kept":1,
+                    "removed":[{"address":"K/1|a","reason":"wrong","removed":"original fingerprint"}],
+                    "renames":moves,"need":["example"],"checks":{"candidates":2,"kept":1,"removed":1}
+                })
+            } else {
+                json!({
+                    "schema_version":1,"kind":"proof_completion","unit":unit,"token":token,
+                    "layer":"proof","state":"done","reused":false,"input_hash":input_hash,
+                    "disposition":"reviewed","steps":3,"fixed":1,"untouched":2,
+                    "checks":{"proof_steps":3,"fixed":1}
+                })
+            };
+            let payload = serde_json::to_string_pretty(&result).unwrap();
+            let old_path = dir.path().join(format!("math/completion-{layer}.json"));
+            let record = publish(&old_path, &payload).unwrap();
+            let sha = field(&record, "sha256").unwrap().to_owned();
+            let old_path = field(&record, "path").unwrap().to_owned();
+            let mut stored = result;
+            stored["result"] = record.clone();
+            tx.execute(
+                "INSERT INTO units(id,layer,logical_key,revision,state,claim_token,inputs_json,input_hash,result_json,created_at)
+                 VALUES(?1,?2,?3,1,'done',?4,'{}',?5,?6,'now')",
+                params![unit, layer, key, token, input_hash, canon::canonical_json(&stored)],
+            ).unwrap();
+            output(&tx, &unit, "result", "file", &old_path, &sha, &record).unwrap();
+            event(&tx, &unit, None, Some(token), "completed", &json!({"sha256":sha})).unwrap();
+            originals.push((unit, layer, token, old_path, sha, payload));
+        }
+        tx.commit().unwrap();
+        for (_, _, _, path, _, _) in &originals {
+            std::fs::write(path, "overwritten by a later completion").unwrap();
+        }
+        let completed_events = || conn.prepare(
+            "SELECT seq,unit_id,claim_token,utc,facts_json FROM events WHERE event='completed' ORDER BY seq"
+        ).unwrap().query_map([], |r| Ok((
+            r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, String>(4)?,
+        ))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let history = completed_events();
+        let before: String = conn.query_row(
+            "SELECT result_json FROM units WHERE layer='proof'", [], |r| r.get(0)
+        ).unwrap();
+        conn.execute("UPDATE units SET result_json=json_set(result_json,'$.steps',99) WHERE layer='proof'", []).unwrap();
+        assert!(recover_math_evidence(dir.path()).unwrap_err().to_string().contains("historical SHA-256"));
+        assert!(!dir.path().join("math/completions").exists(), "all payloads must verify before publishing");
+        conn.execute("UPDATE units SET result_json=?1 WHERE layer='proof'", [&before]).unwrap();
+
+        let args = vec!["recover-math-evidence".into(), "-Out".into(), path_to_string(dir.path())];
+        let capture = util::begin_capture(util::DEFAULT_CAPTURE_CAP);
+        assert_eq!(cli(&args).unwrap(), 0);
+        assert_eq!(capture.finish().last_json.unwrap(), json!({"ok":true,"checked":3,"intact":0,"recovered":3,"failed":0}));
+        for (unit, layer, token, old, sha, payload) in originals {
+            let path = std::fs::canonicalize(dir.path().join(completion_artifact_relpath(layer, &unit, token, &sha))).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes, payload.as_bytes());
+            assert_eq!(canon::sha256_hex(&bytes), sha);
+            let row: (String, String, String, String) = conn.query_row(
+                "SELECT u.result_json,o.locator,o.fingerprint,o.data_json FROM units u
+                 JOIN outputs o ON o.unit_id=u.id WHERE u.id=?1 AND o.output_key='result'",
+                [&unit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            let new = path_to_string(&path);
+            let stored: Value = serde_json::from_str(&row.0).unwrap();
+            let output: Value = serde_json::from_str(&row.3).unwrap();
+            assert_eq!(row.1, new);
+            assert_eq!(row.2, sha);
+            assert_eq!(stored["result"], json!({"path":new,"sha256":sha}));
+            assert_eq!(output, stored["result"]);
+            let facts: String = conn.query_row(
+                "SELECT facts_json FROM events WHERE unit_id=?1 AND claim_token=?2 AND event='evidence_relocated'",
+                params![unit, token], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&facts).unwrap(), json!({"old_path":old,"new_path":new,"sha256":sha}));
+        }
+        assert_eq!(completed_events(), history);
+        assert_eq!(recover_math_evidence(dir.path()).unwrap(), json!({"ok":true,"checked":3,"intact":3,"recovered":0,"failed":0}));
+        let relocated: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE event='evidence_relocated'", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(relocated, 3);
+    }
+
+    #[test]
+    fn math_settle_excludes_already_seen_retries_before_limiting_the_page() {
+        use batch::DoneBatchFamily::{Boundary, Proof};
+        let dir = lean_status_tests::ledger();
+        let mut conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
+        let tx = conn.transaction().unwrap();
+        for (layer, family) in [("boundary", Boundary), ("proof", Proof)] {
+            let mut seen = HashSet::new();
+            for key in ["a", "b", "c"] {
+                tx.execute(
+                    "INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,created_at)
+                     VALUES(?1,?2,?3,1,'ready','{}','hash','now')",
+                    params![format!("{layer}/{key}@1"), layer, key],
+                ).unwrap();
+            }
+            for key in ["a", "b", "c"] {
+                // A retry whose backoff has already expired is ready alongside the unseen units.
+                let page = batch::ready_math_chunk(&tx, family, 1, &seen).unwrap();
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].unit, format!("{layer}/{key}@1"));
+                seen.insert(page[0].unit.clone());
+            }
+            assert!(batch::ready_math_chunk(&tx, family, 1, &seen).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn math_check_is_bound_to_the_latest_published_archive_revision() {
+        let dir = lean_status_tests::ledger();
+        let conn = connect(&dir.path().join("ledger.sqlite3"), true).unwrap();
+        let insert = |revision, result: &str| {
+            conn.execute(
+                "INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,result_json,created_at)
+                 VALUES(?1,'audit','book',?2,'done','{}','hash',?3,'now')",
+                params![format!("audit/book@{revision}"), revision, result],
+            ).unwrap();
+        };
+        insert(1_i64, r#"{"graph_revision":41}"#);
+        let (_, _, published) = checked_math_audit(&conn).unwrap();
+        assert!(verify_math_audit_revision(&json!({"archive_revision":41}), published).is_ok());
+        insert(2, r#"{"archive_revision":42}"#);
+        let (unit, revision, published) = checked_math_audit(&conn).unwrap();
+        assert_eq!((unit.as_str(), revision, published), ("audit/book@2", 2, Some(42)));
+        assert!(verify_math_audit_revision(&json!({"archive_revision":43}), published).is_err());
+        assert!(verify_math_audit_revision(&json!({"archive_revision":42}), published).is_ok());
     }
 }
 
@@ -25649,15 +26186,54 @@ mod p1_p2_acceleration_tests {
             "INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,owner,claim_token,attempts,lease_until,created_at) VALUES('models/m2@1','models','m2',1,'ready','{}','h2',NULL,8,1,NULL,'2026-01-01T00:00:00Z')",
             [],
         ).unwrap();
+        conn.execute(
+            "INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,owner,claim_token,attempts,lease_until,created_at) VALUES('models/m3@1','models','m3',1,'claimed','{}','h3','w1',9,1,?1,'2026-01-01T00:00:00Z')",
+            [now - 1],
+        ).unwrap();
         drop(conn);
 
-        let res = renew_batch(&p, &[("models/m1@1".into(), 7), ("models/m2@1".into(), 8)]).unwrap();
+        let expired = "models/m3@1";
+        let res = renew_batch(&p, &[("models/m1@1".into(), 7), ("models/m2@1".into(), 8), (expired.into(), 9)]).unwrap();
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["renewals"], json!(1));
         assert_eq!(res["renewed"].as_array().unwrap().len(), 1);
         assert_eq!(res["renewed"][0]["unit"], json!("models/m1@1"));
-        assert_eq!(res["released"].as_array().unwrap().len(), 1);
+        assert_eq!(res["released"].as_array().unwrap().len(), 2);
         assert_eq!(res["released"][0]["unit"], json!("models/m2@1"));
+        assert_eq!(res["released"][1]["unit"], json!(expired));
+        assert!(renew(&p, expired, 9).unwrap_err().to_string().contains("stale_claim"));
+        assert!(heartbeat_renew(&p.out, &[(expired.into(), 9)], 1, Duration::from_secs(1))
+            .unwrap_err().to_string().contains("stale_claim"));
+        let conn = connect(&db, false).unwrap();
+        let until: i64 = conn.query_row("SELECT lease_until FROM units WHERE id=?1", [expired], |r| r.get(0)).unwrap();
+        assert_eq!(until, now - 1);
+    }
+
+    #[test]
+    fn fenced_math_surrender_refunds_only_the_matching_claim() {
+        let (_dir, p) = test_prepared();
+        let db = p.out.join("ledger.sqlite3");
+        let conn = connect(&db, true).unwrap();
+        let ours = "proof/ours@1";
+        let foreign = "proof/foreign@1";
+        for (unit, owner) in [(ours, "settler"), (foreign, "other")] {
+            conn.execute(
+                "INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,owner,claim_token,attempts,lease_until,created_at)
+                 VALUES(?1,'proof',?1,1,'claimed','{}','hash',?2,7,2,?3,'now')",
+                params![unit, owner, now_seconds() + 60],
+            ).unwrap();
+        }
+        let targets = [(ours.to_string(), 7), (foreign.to_string(), 7)];
+        let report = reclaim_filtered(&p, None, Some("proof"), None, true, None, Some(&targets), Some("settler"), true).unwrap();
+        assert_eq!(report["reclaimed"][0]["unit"], ours);
+        assert_eq!(report["skipped"][0]["reason"], "owner_mismatch");
+        let state = |unit| {
+            conn.query_row("SELECT state,claim_token,attempts FROM units WHERE id=?1", [unit], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            }).unwrap()
+        };
+        assert_eq!(state(ours), ("ready".into(), 8, 1));
+        assert_eq!(state(foreign), ("claimed".into(), 7, 2));
     }
 
     #[test]
@@ -25695,6 +26271,33 @@ mod p1_p2_acceleration_tests {
         ok_bytes.extend_from_slice(br#"[{"address":"K/1|a|a|1","verdict":"ok"},{"address":"K/1|a|a|2","verdict":"ok"}]"#);
         std::fs::write(&rev, ok_bytes).unwrap();
         assert!(validate_pending_reviews(&compiler, "K/1|a", true).is_ok());
+    }
+
+    #[test]
+    fn validate_rereview_requires_well_formed_entries_and_matches_exact_model() {
+        let header = "K/1|a";
+        for compiler in [
+            json!({}),
+            json!({"rereview": null}),
+            json!({"rereview": []}),
+            json!({"rereview": ["K/1|ab#D1", "K/2|a#D1"]}),
+        ] {
+            validate_rereview(&compiler, header).unwrap();
+        }
+        for value in [json!({}), json!("K/1|a#D1")] {
+            let error = validate_rereview(&json!({"rereview": value}), header).unwrap_err();
+            assert!(error.to_string().contains("expected an array"));
+        }
+        for raw in ["K/1|a", "#D1", "K/1|a#", "K/1|a#   ", "   #D1"] {
+            let error = validate_rereview(&json!({"rereview": [raw]}), header).unwrap_err();
+            assert_eq!(error.to_string(), format!("malformed rereview reference: {raw}"));
+        }
+        let error = validate_rereview(&json!({"rereview": [123]}), header).unwrap_err();
+        assert!(error.to_string().contains("invalid rereview entry"));
+        for raw in ["K/1|a#D1", "K/1|a#D1~2", "k/1|a#D1", " K/1|a #D1"] {
+            let error = validate_rereview(&json!({"rereview": [raw]}), header).unwrap_err();
+            assert_eq!(error.to_string(), format!("outstanding rereview for `{header}`: {raw}; run review -Changed before completing"));
+        }
     }
 
     #[test]

@@ -20,6 +20,33 @@ $log = $env:FAKE_LOG
 Add-Content -LiteralPath $log -Value ($args -join ' ') -Encoding utf8
 $a = @($args)
 $get = { param($name) $i = [array]::IndexOf($a, "-$name"); if ($i -ge 0) { $a[$i + 1] } else { $null } }
+if ($a[0] -eq 'math-settle') {
+    if ($env:FAKE_NEXT_FAIL) { 'error: the ledger is locked'; exit 1 }
+    $layer = & $get 'Layer'
+    $queue = Join-Path $env:FAKE_DIR "queue-$layer.txt"
+    $ids = @(if (Test-Path $queue) { Get-Content $queue | Where-Object { $_ } })
+    $settled = 0
+    $refused = @()
+    foreach ($id in $ids) {
+        if ($env:FAKE_DONE_REFUSE -and $id -like $env:FAKE_DONE_REFUSE) {
+            if ($env:FAKE_FAIL_REFUSE -and $id -like $env:FAKE_FAIL_REFUSE) {
+                ConvertTo-Json -Compress -Depth 5 -InputObject @{ ok = $false; layer = $layer; settled = $settled; refused = $refused; error = "the $layer unit $id could not be failed: error: the ledger is busy" }
+                exit 1
+            }
+            $refused += "${id}: error: the proof of k/5|a has no proof step"
+        } else {
+            $settled++
+        }
+    }
+    Set-Content -LiteralPath $queue -Value @() -Encoding utf8
+    ConvertTo-Json -Compress -Depth 5 -InputObject @{ ok = $true; layer = $layer; settled = $settled; refused = $refused; error = $null }
+    exit 0
+}
+if ($a[0] -eq 'math-check-settle') {
+    if ($env:FAKE_NEXT_FAIL) { 'error: the math-check claim failed: the ledger is locked'; exit 1 }
+    ConvertTo-Json -Compress -Depth 5 -InputObject @{ ok = $true; units = 2; theories = 1; faults = 0; blocking = 0; by_rule = @{}; report = 'r.md'; settled = 1; settle_refused = 0 }
+    exit 0
+}
 if ($a[0] -eq 'math') {
     switch (& $get 'Step') {
         'check' { '{"ok":true,"units":2,"theories":1,"faults":0,"by_rule":{},"report":"r.md"}' }
@@ -100,46 +127,38 @@ function Invoke-Step([string]$Step, [hashtable]$Queues = @{}, [hashtable]$Env = 
 }
 
 try {
-    # The math check settles math-check/book@1 with the book's math audit.
+    # The math check settles math-check/book@1 in one single-pass command.
     $r = Invoke-Step 'check' @{ 'math-check' = @('math-check/book@1') }
     Assert ($r.json.ok -eq $true -and $r.json.settled -eq 1) 'check settles its one ledger unit'
-    $done = @($r.calls | Where-Object { $_ -like 'ledger done*' })
-    Assert ($done.Count -eq 1 -and $done[0] -like "*-Outputs $(Join-Path $r.out 'math-audit.json')") 'the math check completes with <out>\math-audit.json'
+    Assert (@($r.calls | Where-Object { $_ -like 'math-check-settle*' }).Count -eq 1) 'the math check calls native math-check-settle once'
     Assert (@($r.calls | Where-Object { $_ -like 'ledger next*' -and $_ -match '-Take (\d+)' -and [int]$Matches[1] -gt 64 }).Count -eq 0) 'no claim asks for more than 64 units'
 
     # Notation completes with math\notation\applied.json.
     $r = Invoke-Step 'notation-apply' @{ 'notation' = @('notation/book@1') }
     Assert ($r.json.settled -eq 1 -and @($r.calls | Where-Object { $_ -like "*-Outputs $(Join-Path $r.out 'math\notation\applied.json')" }).Count -eq 1) 'notation completes with math\notation\applied.json'
 
-    # Proof: 70 ready obligations are drained in pages of at most 64; a refused one is failed and named.
+    # Proof: 70 ready obligations settle in one native math-settle call; a refused one is named.
     $ids = @(1..70 | ForEach-Object { "proof/k-$_@1" })
     $r = Invoke-Step 'proof-apply' @{ 'proof' = $ids } @{ DONE_REFUSE = 'proof/k-3@1' }
-    Assert ($r.json.settled -eq 69) 'all 70 proof obligations are claimed across pages and 69 settle'
-    Assert (@($r.calls | Where-Object { $_ -like "*-Outputs $(Join-Path $r.out 'math\proof\applied.json')" }).Count -eq 70) 'proof completes with math\proof\applied.json'
-    Assert ($r.json.settle_refused -eq 1 -and @($r.calls | Where-Object { $_ -like 'ledger fail*proof/k-3@1*' }).Count -eq 1) 'the refused obligation is failed and counted'
-    # The ledger classifies the fault from its cause; a forced class it does not permit refuses the fail (pilot: proof/5|a).
-    Assert (-not @($r.calls | Where-Object { $_ -like 'ledger fail*' -and $_ -like '*-Class*' }).Count) 'a refused unit is failed without a forced class'
+    Assert ($r.json.settled -eq 69) 'all 70 proof obligations are drained natively and 69 settle'
+    Assert (@($r.calls | Where-Object { $_ -like 'math-settle*-Layer proof*-Evidence*proof*applied.json*' }).Count -eq 1) 'proof settles via native math-settle with math\proof\applied.json'
+    Assert ($r.json.settle_refused -eq 1) 'the refused obligation is counted'
     $detail = Get-Content -Raw (Join-Path $r.out 'math\drive-lines\proof-apply.json') | ConvertFrom-Json
     Assert ("$($detail.detail.settle.refused)" -like '*proof/k-3@1*') 'the detail names each refused unit and its reason'
 
-    # A refused unit that is claimable again is never left claimed: every claim ends in done or fail, and the
-    # drain still settles the others and stops (Astra round 6).
+    # A refused unit does not block the other obligations during native math-settle.
     $ids = @(1..5 | ForEach-Object { "proof/k-$_@1" })
     $r = Invoke-Step 'proof-apply' @{ 'proof' = $ids } @{ DONE_REFUSE = 'proof/k-2@1'; REQUEUE = '1' }
-    Assert ($r.json.settled -eq 4) 'the four other obligations settle while one keeps being refused'
-    $claims = @($r.calls | Where-Object { $_ -like 'claim proof/k-2@1' }).Count
-    $closed = @($r.calls | Where-Object { ($_ -like 'ledger done*proof/k-2@1*') -or ($_ -like 'ledger fail*proof/k-2@1*') }).Count
-    Assert ($claims -ge 2 -and $claims -eq @($r.calls | Where-Object { $_ -like 'ledger fail*proof/k-2@1*' }).Count) 'every claim of the refused unit is failed again, none is left held'
+    Assert ($r.json.settled -eq 4 -and $r.json.settle_refused -eq 1) 'the four other obligations settle while one is refused'
 
-    # A `ledger fail` that errors stops the step, but only after the rest of the claimed page is closed (Astra round 7).
+    # A native math-settle error stops the step.
     $ids = @(1..4 | ForEach-Object { "proof/k-$_@1" })
     $r = Invoke-Step 'proof-apply' @{ 'proof' = $ids } @{ DONE_REFUSE = 'proof/k-1@1'; FAIL_REFUSE = 'proof/k-1@1' }
-    Assert ($r.json.ok -eq $false) 'a failed ledger fail stops the step'
-    Assert (@(2..4 | Where-Object { $n = $_; @($r.calls | Where-Object { $_ -like "ledger done*proof/k-$n@1*" }).Count -eq 1 }).Count -eq 3) 'the rest of the page is still completed'
+    Assert ($r.json.ok -eq $false) 'a failed native settle stops the step'
 
-    # Boundary completes with math\boundary\settled.json.
+    # Boundary settles via native math-settle with math\boundary\settled.json.
     $r = Invoke-Step 'boundary-settle' @{ 'boundary' = @('boundary/k-1@1') }
-    Assert ($r.json.settled -eq 1 -and @($r.calls | Where-Object { $_ -like "*-Outputs $(Join-Path $r.out 'math\boundary\settled.json')" }).Count -eq 1) 'boundary completes with math\boundary\settled.json'
+    Assert ($r.json.settled -eq 1 -and @($r.calls | Where-Object { $_ -like 'math-settle*-Layer boundary*-Evidence*boundary*settled.json*' }).Count -eq 1) 'boundary settles via native math-settle with math\boundary\settled.json'
 
     # The skeleton settles index, docs and skeleton in order, then registers the unit builds (`ledger math`).
     $r = Invoke-Step 'skeleton' @{ 'math-index' = @('math-index/book@1'); 'math-docs' = @('math-docs/book@1'); 'math-skeleton' = @('math-skeleton/book@1') }
@@ -149,32 +168,28 @@ try {
     $register = [array]::FindIndex([string[]]$r.calls, [Predicate[string]] { param($c) $c -like 'ledger math*' })
     Assert ($doneSkeleton -ge 0 -and $register -gt $doneSkeleton) 'the unit builds are registered after the skeleton settles'
 
-    # A rerun of the check measures the archive now: a settled math-check unit is reopened, then settled again with the
-    # fresh audit (thompson pilot: mode math reran the check and the run report kept the old blocking count).
+    # A rerun of check calls native math-check-settle (which handles reopen + single-pass evaluation + commit).
     $doneCheck = '{"counts":{"per_layer":{"math-check":{"total":1,"done":1,"open":0}}}}'
     $r = Invoke-Step 'check' @{ 'math-check' = @('math-check/book@1') } @{ STATUS = $doneCheck }
-    $reopen = [array]::FindIndex([string[]]$r.calls, [Predicate[string]] { param($c) $c -like 'ledger reopen*math-check/book@1*' })
-    $settled = [array]::FindIndex([string[]]$r.calls, [Predicate[string]] { param($c) $c -like 'ledger done*math-check/book@1*' })
-    Assert ($reopen -ge 0 -and $settled -gt $reopen -and $r.json.settled -eq 1) 'check: a settled math-check unit is reopened and settled with the fresh audit'
+    Assert (@($r.calls | Where-Object { $_ -like 'math-check-settle*' }).Count -eq 1 -and $r.json.settled -eq 1) 'check: native math-check-settle handles recheck and settles once'
 
-    # A resume reads a math layer's ledger state (thompson pilot 2026-11-22: a resume re-planned the boundary stage and
-    # the ledger refused to rebind its open unit): registered, done and open obligations, and whether its evidence is there.
-    # The ledger's per-layer `open` leaves ready units out (pilot: 2|e ready, open 0): open is what is neither done nor failed.
-    $status = '{"counts":{"per_layer":{"boundary":{"total":13,"done":12,"noop":0,"superseded":0,"failed":0,"ready":1,"open":0}}}}'
+    # A resume reads a math layer's ledger state via -CountsOnly.
+    $status = '{"projection":"counts_only","counts":{"per_layer":{"boundary":{"total":13,"done":12,"noop":0,"superseded":0,"failed":0,"ready":1,"open":0}}}}'
     $r = Invoke-Step 'layer-state' @{} @{ LAYER = 'boundary'; STATUS = $status }
     Assert ($r.json.ok -eq $true -and $r.json.total -eq 13 -and $r.json.done -eq 12 -and $r.json.open -eq 1 -and $r.json.evidence -eq $true) 'layer-state: the boundary obligations and their evidence'
-    $mixedStatus = '{"counts":{"per_layer":{"boundary":{"total":5,"done":2,"noop":1,"superseded":1,"failed":1,"blocked":0,"registered":1,"ready":0,"claimed":0,"retry":0,"refused":1,"open":0}}}}'
+    Assert (@($r.calls | Where-Object { $_ -like 'ledger status*-CountsOnly*' }).Count -eq 1) 'layer-state uses -CountsOnly'
+    $mixedStatus = '{"projection":"counts_only","counts":{"per_layer":{"boundary":{"total":5,"done":2,"noop":1,"superseded":1,"failed":1,"blocked":0,"registered":1,"ready":0,"claimed":0,"retry":0,"refused":1,"open":0}}}}'
     $rMixed = Invoke-Step 'layer-state' @{} @{ LAYER = 'boundary'; STATUS = $mixedStatus }
     Assert ($rMixed.json.ok -eq $true -and $rMixed.json.open -eq 1 -and $rMixed.json.failed -eq 1 -and $rMixed.json.done -eq 2) 'layer-state: open/failed/done do not double-count noop or refused'
     $r = Invoke-Step 'layer-state' @{} @{ LAYER = 'proof'; STATUS = $status; NO_EVIDENCE = 'math\proof\applied.json' }
     Assert ($r.json.ok -eq $true -and -not $r.json.total -and -not $r.json.evidence) 'layer-state: a layer the ledger does not hold is 0 with no evidence (the compact line drops 0 and false)'
-    # The settle alone completes the open obligations with the layer's own evidence, and runs no compiler step.
+    # The settle alone completes the open obligations via native math-settle, and runs no compiler step.
     $r = Invoke-Step 'settle' @{ 'boundary' = @('boundary/k-5@1') } @{ LAYER = 'boundary' }
     Assert ($r.json.ok -eq $true -and $r.json.settled -eq 1 -and -not @($r.calls | Where-Object { $_ -like 'math *' }).Count) 'settle: the open boundary unit settles without a compiler step'
     $r = Invoke-Step 'settle' @{ 'proof' = @('proof/k-5@1') } @{ LAYER = 'proof' }
-    Assert (@($r.calls | Where-Object { $_ -like "*-Outputs $(Join-Path $r.out 'math\proof\applied.json')" }).Count -eq 1) 'settle: proof settles with math\proof\applied.json'
+    Assert (@($r.calls | Where-Object { $_ -like 'math-settle*-Layer proof*-Evidence*proof*applied.json*' }).Count -eq 1) 'settle: proof settles natively with math\proof\applied.json'
 
-    # A claim the CLI refuses stops the step: it never reads as a layer with nothing to settle.
+    # A claim/settle the CLI refuses stops the step: it never reads as a layer with nothing to settle.
     $r = Invoke-Step 'check' @{} @{ NEXT_FAIL = '1' }
     Assert ($r.json.ok -eq $false -and "$($r.json.error)" -like '*claim*') 'a refused claim fails the step'
     Write-Output 'all passed'

@@ -34,7 +34,8 @@ param(
     [ValidateRange(0, 7200)][int]$Lease = 0,
     [ValidateRange(0, 1000)][int]$MaxParts = 0,
     [string]$Limits = '',
-    [string]$Tool = 'zt-digest'
+    [string]$Tool = 'zt-digest',
+    [ValidateRange(0, 1000000)][int]$ExploreChars = 0
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'step-line.ps1')
@@ -209,7 +210,11 @@ function Start-Layer($Units) {
             if ($MaxParts -gt 0) { $argv += @('-MaxParts', "$MaxParts") }
             Run $argv
         }
-        'terms' { Run @('terms', '-Step', 'plan', '-Staging', $Out, '-Token', "$($firstUnit.token)") }
+        'terms' {
+            $argv = @('terms', '-Step', 'plan', '-Staging', $Out, '-Token', "$($firstUnit.token)")
+            if ($ExploreChars -gt 0) { $argv += @('-ExploreChars', "$ExploreChars") }
+            Run $argv
+        }
     }
     [pscustomobject]@{ unit = $firstUnit; group = (Group-Of $firstUnit.id); line = $one; jobs = (Jobs-Of $one.json); error = $(if ($one.json) { $null } else { (Tail $one.tail) }) }
 }

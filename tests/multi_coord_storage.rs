@@ -87,9 +87,16 @@ fn fresh_archive_installs_schema_v5_epoch_5_and_enforces_filing_floor_at_commit(
         }
     }
 
-    // `zt status` reports coordinates: ok.
-    let status = scratch.cmd().arg("status").output().expect("zt status");
-    assert!(status.status.success(), "zt status failed: {}", String::from_utf8_lossy(&status.stderr));
+    let status = scratch
+        .cmd()
+        .args(["status", "--check-coords"])
+        .output()
+        .expect("zt status --check-coords");
+    assert!(
+        status.status.success(),
+        "status --check-coords failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(stdout.contains("coordinates: ok"), "expected coordinates: ok, got:\n{stdout}");
 

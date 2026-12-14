@@ -208,7 +208,7 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
     let chunks = chunks_of(&applied_plan, &read.cards)?;
     // A Lock governs every write; the preflight names it before the first chunk. The archive stays
     // authoritative: a Lock that appears later refuses its chunk with the same typed answer.
-    if let Some(refusal) = lockcheck::preflight(zt, "term-link", "apply", &key)? {
+    if let Some(refusal) = lockcheck::preflight_strict(zt, "term-link", "apply", &key)? {
         let ran = Ran {
             chunks: chunks.iter().map(pending_state).collect(),
             stop: Some(Stop {

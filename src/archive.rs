@@ -950,17 +950,17 @@ pub(crate) fn card_counts(root: &Path) -> Result<Counts> {
     let conn = open_db(root)?;
     let total = conn
         .query_row("SELECT COUNT(*) FROM cards", [], |row| row.get(0))
-        .unwrap_or(0);
+        .context("count all Cards")?;
     let topics = conn
         .query_row("SELECT COUNT(*) FROM cards WHERE is_topic = 1", [], |row| {
             row.get(0)
         })
-        .unwrap_or(0);
+        .context("count Topic Cards")?;
     let literature = conn
         .query_row("SELECT COUNT(*) FROM cards WHERE is_lit = 1", [], |row| {
             row.get(0)
         })
-        .unwrap_or(0);
+        .context("count Literature Cards")?;
     Ok(Counts {
         total,
         topics,

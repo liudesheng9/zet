@@ -114,15 +114,6 @@ pub fn lock_of(zt: &mut Zt, at: &str) -> Result<Option<Lock>> {
     Ok(card.and_then(lock_fact))
 }
 
-/// The precheck itself: `Some(refusal)` when the destination Literature tree is Locked. An empty
-/// key names no book (a step that has no destination to check) and always passes.
-pub fn preflight(zt: &mut Zt, mode: &str, step: &str, key: &str) -> Result<Option<Value>> {
-    if key.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(lock_of(zt, key)?.map(|lock| refusal(mode, step, key, &lock)))
-}
-
 /// Fail-closed Lock parser for strict preflight (H7): accepts only explicit `lock: null` as
 /// unlocked, or a complete `{lock_id: i64, tree: key, since: non-empty string}` object as locked.
 /// Missing `lock`, `{}`, wrong-tree locks, missing/non-string `since`, or malformed values fail.
@@ -163,11 +154,12 @@ pub fn strict_lock_fact(card: &Value, key: &str) -> Result<Option<Lock>> {
 /// Validates a full `get_cards` JSON reply for `preflight_strict` (H7): checks `cards`, `missing`,
 /// and `complete` jointly so contradictory replies (e.g. `complete: true` alongside `missing: [K]`)
 /// fail closed instead of being read as unlocked.
-pub fn parse_strict_preflight_reply(
+fn parse_strict_preflight_reply(
     value: &Value,
     mode: &str,
     step: &str,
     key: &str,
+    allow_absent: bool,
 ) -> Result<Option<Value>> {
     let cards = value
         .get("cards")
@@ -191,27 +183,58 @@ pub fn parse_strict_preflight_reply(
             missing.len()
         );
     }
-    if !complete || cards.len() != 1 || cards[0]["address"].as_str() != Some(key) {
-        bail!("cannot verify Lock state of `{key}`: incomplete or missing tree root projection");
+    match (cards.as_slice(), missing.as_slice()) {
+        ([card], []) if card["address"].as_str() == Some(key) => {
+            Ok(strict_lock_fact(card, key)?.map(|lock| refusal(mode, step, key, &lock)))
+        }
+        ([], [absent]) if allow_absent && absent.as_str() == Some(key) => Ok(None),
+        _ => bail!("cannot verify Lock state of `{key}`: incomplete or missing tree root projection"),
     }
-    Ok(strict_lock_fact(&cards[0], key)?.map(|lock| refusal(mode, step, key, &lock)))
 }
 
-/// Fail-closed Lock preflight for commands that may destructively reset local work directories
-/// (H7): propagates read errors, malformed JSON, contradictory `complete`/`missing`, missing or
-/// malformed `lock`, or a missing root card instead of treating an unreadable Lock state as unlocked.
+/// Requires a valid projection of the existing Literature root before a mutation can proceed.
 pub fn preflight_strict(zt: &mut Zt, mode: &str, step: &str, key: &str) -> Result<Option<Value>> {
+    preflight_strict_inner(zt, mode, step, key, false)
+}
+
+/// Also accepts an explicit missing result for this root, so `prepare -Apply` can create it.
+pub fn preflight_strict_allow_absent(
+    zt: &mut Zt,
+    mode: &str,
+    step: &str,
+    key: &str,
+) -> Result<Option<Value>> {
+    preflight_strict_inner(zt, mode, step, key, true)
+}
+
+fn preflight_strict_inner(
+    zt: &mut Zt,
+    mode: &str,
+    step: &str,
+    key: &str,
+    allow_absent: bool,
+) -> Result<Option<Value>> {
     if key.trim().is_empty() {
         bail!("cannot verify Lock state: empty book key");
     }
     let reply = zt.request("get_cards", json!({ "addresses": [key], "view": "text" }))?;
-    if let Some(msg) = zt_check::mcp::reply_error(&reply) {
+    parse_strict_preflight_response(&reply, mode, step, key, allow_absent)
+}
+
+fn parse_strict_preflight_response(
+    reply: &Value,
+    mode: &str,
+    step: &str,
+    key: &str,
+    allow_absent: bool,
+) -> Result<Option<Value>> {
+    if let Some(msg) = zt_check::mcp::reply_error(reply) {
         bail!("cannot verify Lock state of `{key}`: {msg}");
     }
-    let text = zt_check::mcp::reply_text(&reply);
+    let text = zt_check::mcp::reply_text(reply);
     let value: Value = serde_json::from_str(&text)
         .with_context(|| format!("cannot verify Lock state of `{key}`: reply is not JSON"))?;
-    parse_strict_preflight_reply(&value, mode, step, key)
+    parse_strict_preflight_reply(&value, mode, step, key, allow_absent)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -449,16 +472,73 @@ mod tests {
         assert!(strict_lock_fact(&json!({"address": "K", "lock": "bad"}), "K").is_err());
         assert!(parse_strict_preflight_reply(
             &json!({"cards": [{"address": "K", "lock": null}], "missing": ["K"], "complete": true}),
-            "model-explain", "plan", "K"
+            "model-explain", "plan", "K", false
         ).is_err());
         assert!(parse_strict_preflight_reply(
             &json!({"cards": [{"address": "K", "lock": null}], "missing": [], "complete": true}),
-            "model-explain", "plan", "K"
+            "model-explain", "plan", "K", false
         ).unwrap().is_none());
         assert!(parse_strict_preflight_reply(
             &json!({"cards": [locked], "missing": [], "complete": true}),
-            "model-explain", "plan", "K"
+            "model-explain", "plan", "K", false
         ).unwrap().is_some());
+    }
+
+    fn get_cards_response(body: Value) -> Value {
+        json!({"result": {"content": [{"type": "text", "text": body.to_string()}]}})
+    }
+
+    #[test]
+    fn strict_allow_absent_accepts_only_confirmed_missing_root() {
+        let response = get_cards_response(json!({"cards": [], "missing": ["K"], "complete": false}));
+        assert_eq!(parse_strict_preflight_response(&response, "prepare", "apply", "K", true).unwrap(), None);
+        assert!(parse_strict_preflight_response(&response, "prepare", "apply", "K", false).is_err());
+        assert!(parse_strict_preflight_response(&response, "prepare", "apply", "Other", true).is_err());
+    }
+
+    #[test]
+    fn strict_allow_absent_returns_typed_refusal_for_locked_root() {
+        let response = get_cards_response(json!({
+            "cards": [{"address": "K", "lock": {"lock_id": 2, "tree": "K", "since": lock().since}}],
+            "missing": [], "complete": true,
+        }));
+        assert_eq!(
+            parse_strict_preflight_response(&response, "prepare", "apply", "K", true).unwrap(),
+            Some(refusal("prepare", "apply", "K", &lock())),
+        );
+    }
+
+    #[test]
+    fn strict_allow_absent_rejects_invalid_projections() {
+        for body in [
+            json!({"cards": [], "missing": ["K"], "complete": true}),
+            json!({"cards": [], "missing": ["K", "Other"], "complete": false}),
+            json!({"cards": [{"address": "K", "lock": null}], "missing": ["K"], "complete": false}),
+            json!({"cards": [], "missing": [], "complete": false}),
+            json!({"cards": [], "missing": [null], "complete": false}),
+            json!({"missing": ["K"], "complete": false}),
+            json!({"cards": [], "complete": false}),
+            json!({"cards": [], "missing": ["K"]}),
+            json!({"cards": [{"address": "Other", "lock": null}], "missing": [], "complete": true}),
+            json!({"cards": [{"address": "K", "lock": {"lock_id": 2}}], "missing": [], "complete": true}),
+            json!({"cards": [{"address": "K"}], "missing": [], "complete": true}),
+        ] {
+            let response = get_cards_response(body.clone());
+            assert!(parse_strict_preflight_response(&response, "prepare", "apply", "K", true).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn strict_allow_absent_rejects_error_and_non_json_replies() {
+        let mut tool_error = get_cards_response(json!({"cards": [], "missing": ["K"], "complete": false}));
+        tool_error["result"]["isError"] = json!(true);
+        for response in [
+            tool_error,
+            json!({"error": {"message": "archive unavailable"}}),
+            json!({"result": {"content": [{"type": "text", "text": "archive unavailable"}]}}),
+        ] {
+            assert!(parse_strict_preflight_response(&response, "prepare", "apply", "K", true).is_err(), "{response}");
+        }
     }
 
     #[test]

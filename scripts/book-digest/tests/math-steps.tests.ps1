@@ -15,8 +15,9 @@
     content managers read under <staging>\math\drive;
   - `notation-apply`, `boundary-apply`, `boundary-settle`, `proof-apply` and `theory-apply` run their one apply
     command and answer its line (the proof apply's counted `ok` stays nested, never the envelope's own `ok`);
+  - `proof-repair` applies once and settles immediately when no repair job is needed;
   - the sizing options reach the commands that take them;
-  - `check` is the read-only M1-M18 report;
+  - `check` runs the native audit and settlement in one call;
   - a failed command is one `ok:false` line with its step, never a half-written step.
 #>
 $ErrorActionPreference = 'Stop'
@@ -40,8 +41,10 @@ $ErrorActionPreference = 'Stop'
 $flat = $Rest -join ' '
 Add-Content -LiteralPath $env:MAS_CALLS -Value $flat -Encoding utf8
 function Emit($Value) { $Value | ConvertTo-Json -Compress -Depth 16; exit 0 }
-# The ledger (Bug D): no unit is ready in this stand-in, and `ledger math` registers nothing. The settlement
-# itself is pinned by math-steps-settle.tests.ps1.
+# The fallback book layers have no ready units in this stand-in, and `ledger math` registers nothing.
+if ($Rest[0] -eq 'ledger' -and $Rest[1] -eq 'status' -and $Rest -contains '-CountsOnly') {
+    Emit @{ projection = 'counts_only'; counts = @{ per_layer = @{ boundary = @{ total = 2; done = 1; ready = 1 } } } }
+}
 if ($Rest[0] -eq 'ledger') { if ($Rest[1] -eq 'next') { Emit @{ units = @() } }; Emit @{ schema_version = 1; units = @() } }
 $cmd = "$($Rest[0]) $($Rest[1])"
 if ($flat -match '-Step (\S+)') { $cmd = "$($Rest[0]) $($Matches[1])" }
@@ -49,7 +52,8 @@ if ($env:MAS_FAIL -and $flat -match $env:MAS_FAIL) { Write-Output "zt-digest mat
 if ($env:MAS_JSON_FAIL -and $flat -match $env:MAS_JSON_FAIL) { Write-Output '{"error":"untyped compiler failure"}'; exit 1 }
 if ($env:MAS_LOCK -and $flat -match $env:MAS_LOCK) { Emit @{ ok = $false; code = 'card_locked'; layer = 'math'; tree = 'Key'; lock_id = 9; message = 'locked by owner' } }
 # Each command writes its evidence where the real compiler does, so the step can settle it.
-$staging = if ($flat -match '-Staging (\S+)') { $Matches[1] } else { '' }
+$stagingIndex = [array]::IndexOf($Rest, '-Staging')
+$staging = if ($stagingIndex -ge 0) { $Rest[$stagingIndex + 1] } else { '' }
 function Evidence([string]$Rel, [string]$Root = $staging) {
     $path = Join-Path $Root $Rel
     New-Item -ItemType Directory -Force (Split-Path $path -Parent) | Out-Null
@@ -62,9 +66,22 @@ switch -Regex ($cmd) {
     '^math notation-apply' { if ($env:MAS_NO_ANSWER -ne '1') { Evidence 'math\notation\applied.json' } }
     '^math boundary-settle' { Evidence 'math\boundary\settled.json' }
     '^math proof-apply' { Evidence 'math\proof\applied.json' }
-    '^math check' { if ($flat -match '-Out (\S+)') { Evidence 'math-audit.json' $Matches[1] } }
 }
 switch -Regex ($cmd) {
+    '^math-settle ' {
+        $layer = $Rest[([array]::IndexOf($Rest, '-Layer') + 1)]
+        $refused = @(if ($layer -eq 'proof' -and $env:MAS_SETTLE_CLEAN -ne '1') { 'proof/k-2@1: missing proof step' })
+        Emit @{ ok = $true; layer = $layer; settled = 1; refused = $refused; error = $null }
+    }
+    '^math-check-settle ' {
+        if ($env:MAS_BAD_CHECK -eq 'shape') { Emit @{ ok = $true; units = 5 } }
+        $blocking = $env:MAS_BAD_CHECK -eq 'blocking'
+        $root = $Rest[([array]::IndexOf($Rest, '-Out') + 1)]
+        Evidence 'math-audit.json' $root
+        $summary = @{ ok = (-not $blocking); units = 5; theories = 2; faults = [int]$blocking; by_rule = @{ M1 = [int]$blocking }; report = 'D:\x\Key\math-audit.md'; settled = 1; settle_refused = 0 }
+        if ($env:MAS_BAD_CHECK -eq 'exit') { $summary | ConvertTo-Json -Compress; exit 1 }
+        Emit $summary
+    }
     '^math index-apply' { Emit @{ ok = $true; units = 5; forms = @{ theorem = 1; lemma = 1 }; examples = 1; exercises = 2; proofs = 2; cites = 3; file = 'D:\x\Key\math\index.json' } }
     '^math index' { Emit @{ ok = $true; sections = 4; chars = 9000; jobs = @(@{ id = 'ix-01'; files = @('D:\x\Key\math\index\ix-01.md'); prompt = 'p' }) } }
     '^math docs' { Emit @{ ok = $true; files = @('D:\x\Key\math\brief.zh.md', 'D:\x\Key\math\fill.zh.md') } }
@@ -78,11 +95,18 @@ switch -Regex ($cmd) {
     '^math boundary-apply' { Emit @{ created = 3; skipped_supplied = 0; jobs = @(@{ id = 'v-b-01'; files = @('D:\x\Key\math\review-prefix.md'); prompt = 'p' }) } }
     '^math boundary-settle' { Emit @{ kept = 1; deleted = 0; unreviewed = 0; parts = @() } }
     '^math boundary' { Emit @{ units = 2; jobs = @(@{ id = 'b-01'; files = @('D:\x\Key\math\boundary-prefix.md'); prompt = 'p' }) } }
-    '^math proof-apply' { Emit @{ ok = 3; fixed = 1; refused = 0; parts = @() } }
+    '^math proof-apply' {
+        $apply = @{ ok = 3; fixed = 1; refused = 0; parts = @() }
+        if ($env:MAS_REPAIR -notin @('legacy', 'legacy-zero')) { $apply.repair = [int]($env:MAS_REPAIR -eq 'needed') }
+        Emit $apply
+    }
+    '^math proof-repair' {
+        if ($env:MAS_REPAIR -eq 'legacy-zero') { Emit @{ ok = $true; repair = 0; jobs = @() } }
+        Emit @{ ok = $true; repair = 1; jobs = @(@{ id = 'p-01.r1'; files = @(); prompt = 'repair' }) }
+    }
     '^math proof' { Emit @{ units = 2; jobs = @(@{ id = 'p-01'; files = @('D:\x\Key\math\proof-prefix.md'); prompt = 'p' }) } }
     '^math theory-apply' { Emit @{ ok = $true; theories = 2; answered = 2 } }
     '^math theory' { Emit @{ theories = 2; jobs = @(@{ id = 't-01'; files = @('D:\x\Key\math\theory-prefix.md'); prompt = 'p' }) } }
-    '^math check' { Emit @{ ok = $true; units = 5; theories = 2; forms = @{ theorem = 1 }; faults = 0; by_rule = @{}; report = 'D:\x\Key\math-audit.md' } }
 }
 Emit @{ ok = $true }
 '@
@@ -128,6 +152,7 @@ Assert-Line $skeleton 'skeleton'
 Assert ($skeleton.json.index_units -eq 5 -and $skeleton.json.index_forms -eq 2 -and $skeleton.json.index_examples -eq 1 -and $skeleton.json.index_exercises -eq 2) 'skeleton: the index line keeps its unit, form, example and exercise counts'
 Assert ($skeleton.json.docs_files -eq 2 -and $skeleton.json.skeleton_units -eq 5 -and $skeleton.json.skeleton_theories -eq 2) 'skeleton: the prompt files and the applied skeleton keep their own counts'
 Assert ($skeletonCalls -match 'math -Step index-apply -Staging ' -and $skeletonCalls -match 'math -Step docs -Staging ' -and $skeletonCalls -match 'math -Step skeleton -Staging .* -Apply') 'skeleton: one process runs index-apply, docs and the applied skeleton'
+Assert ([regex]::Matches($skeletonCalls, 'ledger next .* -Take 16 ').Count -eq 3) 'skeleton: the book-layer claim page size is 16'
 
 # 2. notation: the plan command's jobs are saved for the stage's content manager.
 $notation = Step (@('-Step', 'notation') + $common)
@@ -149,8 +174,13 @@ Assert ($boundaryCalls -match 'math -Step boundary -Staging .* -UnitsPerJob 6 -S
 $boundaryApply = Step (@('-Step', 'boundary-apply', '-Supply', 'examples') + $common)
 $reviewJobs = Join-Path $out 'math\drive\boundary-review-jobs.json'
 Assert ($boundaryApply.json -and $boundaryApply.json.ok -eq $true -and $boundaryApply.json.created -eq 3 -and -not $boundaryApply.json.skipped_supplied -and $boundaryApply.json.jobs -eq 1 -and $boundaryApply.json.file -eq $reviewJobs) "boundary-apply: the parts and one review job ($($boundaryApply.text))"
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $boundarySettle = Step (@('-Step', 'boundary-settle') + $common)
-Assert ($boundarySettle.json -and $boundarySettle.json.ok -eq $true -and $boundarySettle.json.kept -eq 1 -and -not $boundarySettle.json.deleted) "boundary-settle: the reviewed parts settle ($($boundarySettle.text))"
+Assert ($boundarySettle.json -and $boundarySettle.json.ok -eq $true -and $boundarySettle.json.kept -eq 1 -and $boundarySettle.json.settled -eq 1) "boundary-settle: the reviewed parts settle ($($boundarySettle.text))"
+Assert ((Calls) -match 'math-settle -Out .* -Layer boundary -Evidence math/boundary/settled\.json -Owner math-steps boundary' -and (Calls) -notmatch 'ledger next') 'boundary-settle: uses native settlement with staging-relative evidence'
+$layerState = Step (@('-Step', 'layer-state', '-Layer', 'boundary') + $common)
+Assert ($layerState.json.ok -and $layerState.json.total -eq 2 -and $layerState.json.done -eq 1 -and $layerState.json.open -eq 1) 'layer-state: reads the counts-only projection'
+Assert ((Calls) -match 'ledger status -Out .* -Layer boundary -CountsOnly') 'layer-state: requests counts only'
 
 # 4. proof: the review plan, and the apply whose counted ok stays nested under applied.
 $proof = Step (@('-Step', 'proof', '-UnitsPerJob', '2') + $common)
@@ -159,6 +189,38 @@ Assert ($proof.json -and $proof.json.ok -eq $true -and $proof.json.units -eq 2 -
 Assert ((Calls) -match 'math -Step proof -Staging .* -UnitsPerJob 2') 'proof: the per-job size reaches the review plan'
 $proofApply = Step (@('-Step', 'proof-apply') + $common)
 Assert ($proofApply.json -and $proofApply.json.ok -eq $true -and $proofApply.json.steps_ok -eq 3 -and $proofApply.json.fixed -eq 1 -and -not $proofApply.json.refused) "proof-apply: the counted ok stays nested, so the envelope stays a boolean ($($proofApply.text))"
+Assert ($proofApply.json.settled -eq 1 -and $proofApply.json.settle_refused -eq 1 -and (Calls) -match 'math-settle -Out .* -Layer proof -Evidence math/proof/applied\.json -Owner math-steps proof') 'proof-apply: forwards native settlement counts and refusals'
+$env:MAS_FAIL = '^math-settle '
+$badSettle = Step (@('-Step', 'settle', '-Layer', 'proof') + $common)
+$env:MAS_FAIL = ''
+Assert ($badSettle.json.ok -eq $false -and $badSettle.json.step -eq 'proof settle') 'settle: a failed native settlement fails the step'
+
+$env:MAS_SETTLE_CLEAN = '1'
+foreach ($repairMode in @('native-zero', 'legacy-zero')) {
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $env:MAS_REPAIR = $repairMode
+    $noRepair = Step (@('-Step', 'proof-repair') + $common)
+    Assert ($noRepair.json.ok -and ((Get-Content -LiteralPath $noRepair.json.file -Raw).Trim() -eq '[]')) "proof-repair: $repairMode writes an empty jobs array"
+    $proofCalls = @(Get-Content -LiteralPath $calls)
+    $expectedCalls = if ($repairMode -eq 'native-zero') { 2 } else { 3 }
+    Assert ($proofCalls.Count -eq $expectedCalls -and $proofCalls[0] -like 'math -Step proof-apply *' -and
+        ($repairMode -eq 'native-zero' -or $proofCalls[1] -like 'math -Step proof-repair *') -and
+        $proofCalls[-1] -match '^math-settle -Out .* -Layer proof -Evidence math/proof/applied\.json -Owner math-steps proof$') "proof-repair: $repairMode settles after one apply"
+    $repairDetail = Get-Content -LiteralPath $noRepair.json.detail -Raw | ConvertFrom-Json
+    Assert ($noRepair.json.settled -eq 1 -and [int]$noRepair.json.settle_refused -eq 0 -and
+        $repairDetail.detail.settle.settled -eq 1 -and $repairDetail.detail.settle.refused.Count -eq 0) "proof-repair: $repairMode records clean settlement"
+}
+$env:MAS_SETTLE_CLEAN = ''
+foreach ($repairMode in @('needed', 'legacy')) {
+    Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+    $env:MAS_REPAIR = $repairMode
+    $repair = Step (@('-Step', 'proof-repair') + $common)
+    $repairCalls = @(Get-Content -LiteralPath $calls)
+    Assert ($repair.json.ok -and $repair.json.repair -eq 1 -and $repair.json.jobs -eq 1 -and
+        $repairCalls.Count -eq 2 -and $repairCalls[0] -like 'math -Step proof-apply *' -and
+        $repairCalls[1] -like 'math -Step proof-repair *' -and $null -eq $repair.json.settled) "proof-repair: $repairMode emits repair jobs and defers settlement"
+}
+$env:MAS_REPAIR = ''
 
 # 5. theory: the write plan with the main-results limit, and the applied cards.
 $theory = Step (@('-Step', 'theory', '-MainResults', '9') + $common)
@@ -169,12 +231,24 @@ $theoryApply = Step (@('-Step', 'theory-apply', '-MainResults', '9') + $common)
 Assert ($theoryApply.json -and $theoryApply.json.ok -eq $true -and $theoryApply.json.theories -eq 2 -and $theoryApply.json.answered -eq 2) "theory-apply: the rewritten cards and the answers ($($theoryApply.text))"
 Assert ((Calls) -match 'math -Step theory-apply -Staging .* -MainResults 9') 'theory-apply: the main-results limit reaches the apply'
 
-# 6. check: the read-only rules report, written where -Out names it.
+# 6. check: one native call writes the rules report and settles its ledger unit.
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $check = Step (@('-Step', 'check') + $common)
 $checkCalls = Calls
 Assert ($check.json -and $check.json.ok -eq $true -and $check.json.units -eq 5 -and $check.json.theories -eq 2 -and -not $check.json.faults) "check: the rules report answers its counts ($($check.text))"
-Assert ($checkCalls -match "math -Step check -Staging $([regex]::Escape($out)) -Out $([regex]::Escape($out))") 'check: the audit files are written in the staging folder'
+$checkLines = @($checkCalls.Trim() -split '\r?\n')
+Assert ($checkLines.Count -eq 1 -and $checkLines[0] -eq "math-check-settle -Out $out -Owner math-steps math-check" -and $check.json.settled -eq 1 -and $check.json.rules -eq 1) 'check: one native call returns the audit and settlement counts'
+foreach ($checkFailure in @('shape', 'exit', 'no-json')) {
+    $env:MAS_BAD_CHECK = $checkFailure
+    if ($checkFailure -eq 'no-json') { $env:MAS_FAIL = '^math-check-settle ' }
+    $badCheck = Step (@('-Step', 'check') + $common)
+    $env:MAS_FAIL = ''
+    Assert ($badCheck.code -eq 0 -and $badCheck.json.ok -eq $false -and $badCheck.json.step -eq 'check') "check: $checkFailure fails before reading the audit fields ($($badCheck.text))"
+}
+$env:MAS_BAD_CHECK = 'blocking'
+$blockingCheck = Step (@('-Step', 'check') + $common)
+$env:MAS_BAD_CHECK = ''
+Assert ($blockingCheck.json.ok -eq $false -and $blockingCheck.json.faults -eq 1 -and $blockingCheck.json.settled -eq 1) 'check: a settled audit can report blocking faults'
 
 # 7. a plan that prints no JSON line is one failed step, never a half-written one.
 $env:MAS_FAIL = 'math -Step boundary'

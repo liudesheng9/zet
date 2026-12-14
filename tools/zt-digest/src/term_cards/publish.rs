@@ -82,7 +82,7 @@ pub fn apply(p: &Params) -> Result<i32> {
     let mut zt = crate::zt::start()?;
     // A Lock governs every write; the preflight names it before the first batch. The archive stays
     // authoritative: a Lock that appears later refuses its batch with the same typed answer.
-    if let Some(refusal) = lockcheck::preflight(&mut zt, "term-cards", "apply", &key)? {
+    if let Some(refusal) = lockcheck::preflight_strict(&mut zt, "term-cards", "apply", &key)? {
         return lockcheck::stop("term-cards", &refusal);
     }
     // The limits the plan froze are the ones the reviewed chain was rendered with; the invocation

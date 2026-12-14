@@ -17,11 +17,10 @@
 //!   proof            one review job per -UnitsPerJob formal results; proof-apply writes the fixes
 //!                    that keep every Link
 //!   theory           one job per four Theory Cards; theory-apply rewrites each Theory Card
-//!   check            the math rules M1 to M18; math-audit.json and math-audit.md in -Out
+//!   check            the math rules M0–M21; math-audit.json and math-audit.md in -Out
 //!
 //! Every step prints compact JSON as its last line. One process holds one `zt mcp`; reads go as
-//! `Invoke-Zt` sent them (its direct path), writes through `calls::run` (the helper) with the
-//! options the script gave the helper. The instruction files `dsh-math-*.zh.md` are read from,
+//! `Invoke-Zt` sent them. Writes use the helper or identified archive batches. The instruction files `dsh-math-*.zh.md` are read from,
 //! and named in job files as, ZT_DIGEST_SCRIPTS (the forwarder sets it) or the scripts\book-digest
 //! folder of the repository this binary was built from.
 
@@ -32,13 +31,14 @@ mod text;
 use crate::args::Args;
 use crate::calls;
 use crate::ledger::edit_manifests_locked;
-use crate::model::{read_calls, read_one};
+use crate::model::read_one;
 use crate::ps::{self, CiMap, NL, eq, field, is_in, join, pipe, s, truthy};
 use crate::util;
 use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 use text::{RESULTS, dependency_map, form_zh, order_key, section_of, set_section};
@@ -360,13 +360,6 @@ pub(crate) fn exercise_faults(projection: &Value, cards_of: &dyn Fn(&str) -> Vec
         res.to_string()
     };
     let opening = |text: &str| -> String { opening_full(text).chars().take(12).collect() };
-    let title_label = |title: &str| -> Option<String> {
-        let t = title.trim();
-        let t = t.strip_prefix("习题").or_else(|| t.strip_prefix("问题")).unwrap_or(t).trim();
-        let end = t.find(['：', ':'])?;
-        let label = t[..end].trim_end_matches('*');
-        (!label.is_empty() && label.chars().all(|c| c.is_ascii_digit() || c == '.')).then(|| label.trim_end_matches('.').to_string())
-    };
     let card_source_spans = |card: &Value| -> Vec<(String, usize, usize)> {
         let mut spans = Vec::new();
         let push_from = |text: &str, spans: &mut Vec<(String, usize, usize)>| {
@@ -404,56 +397,125 @@ pub(crate) fn exercise_faults(projection: &Value, cards_of: &dyn Fn(&str) -> Vec
         field(card, "body").contains("**题目**") || field(card, "title").trim_start().starts_with("习题「")
     };
     let objects = ps::list(&projection["objects"]);
-    let exercises: Vec<&Value> = objects.iter().copied().filter(|o| field(o, "kind") == "exercise").collect();
+    let mut chapters = Vec::new();
+    let mut seen_chapters = HashSet::new();
+    let mut exercises_by_chapter: HashMap<String, Vec<&Value>> = HashMap::new();
+    let mut printed_parts: HashMap<(String, String), Vec<&Value>> = HashMap::new();
+    for object in objects {
+        let kind = field(object, "kind");
+        if kind == "exercise" {
+            let chapter = field(&object["key"], "chapter");
+            if seen_chapters.insert(chapter.clone()) {
+                chapters.push(chapter.clone());
+            }
+            exercises_by_chapter.entry(chapter).or_default().push(object);
+        } else if matches!(kind.as_str(), "hint" | "answer") {
+            printed_parts.entry((field(object, "destination"), kind)).or_default().push(object);
+        }
+    }
     let mut out = Vec::new();
-    let mut chapters: Vec<String> = exercises.iter().map(|e| field(&e["key"], "chapter")).collect();
-    chapters.dedup();
     for chapter in &chapters {
         let cards = cards_of(chapter);
-        let ch_exercises: Vec<&Value> = exercises.iter().copied().filter(|e| field(&e["key"], "chapter") == *chapter).collect();
-        let numbered_labels: Vec<String> = ch_exercises
-            .iter()
-            .map(|e| field(&e["key"], "label"))
-            .filter(|l| !l.starts_with("after-") && !l.starts_with("start-"))
-            .collect();
-        // A Card that claims an exercise label this chapter does not have.
-        for c in &cards {
-            if let Some(l) = title_label(&field(c, "title"))
-                && !numbered_labels.contains(&l)
-            {
-                out.push(format!("[[{}]] claims exercise {l}, which chapter {chapter} does not print", field(c, "address")));
+        let ch_exercises = &exercises_by_chapter[chapter];
+        let mut numbered = Vec::new();
+        let mut labels: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_number: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut unnumbered_ex = Vec::new();
+        for &exercise in ch_exercises {
+            let label = field(&exercise["key"], "label");
+            if label.starts_with("after-") || label.starts_with("start-") {
+                unnumbered_ex.push(exercise);
+                continue;
+            }
+            let label = source::canonical_exercise_label(chapter, &label).unwrap_or(label);
+            let idx = numbered.len();
+            let (_, number) = source::exercise_section_and_number(&label);
+            by_number.entry(number.to_owned()).or_default().push(idx);
+            labels.entry(label.clone()).or_default().push(idx);
+            numbered.push((label, exercise));
+        }
+
+        let mut hits = vec![Vec::<&Value>::new(); numbered.len()];
+        let mut unnumbered_cards = Vec::new();
+        let mut unmatched = Vec::new();
+        for card in &cards {
+            let title = field(card, "title");
+            let label = title.contains(['：', ':']).then(|| source::canonical_exercise_label(chapter, &title)).flatten();
+            let Some(label) = label else {
+                if is_unnumbered_exercise_card(card) {
+                    unnumbered_cards.push(card);
+                }
+                continue;
+            };
+            let exact = labels.get(&label).map(Vec::as_slice).unwrap_or_default();
+            let (section, number) = source::exercise_section_and_number(&label);
+            let same_number = by_number.get(number).map(Vec::as_slice).unwrap_or_default();
+            let is_bare_alternative = |printed: &str| {
+                source::exercise_section_and_number(printed).0.is_some() != section.is_some()
+            };
+            let overlaps = same_number.iter().copied()
+                .filter(|&idx| {
+                    let (printed, exercise) = &numbered[idx];
+                    (exact.is_empty() || printed == &label || is_bare_alternative(printed))
+                        && span_overlaps_card(exercise, card)
+                }).collect::<Vec<_>>();
+            let aliases;
+            let matches = if !overlaps.is_empty() {
+                overlaps.as_slice()
+            } else if !exact.is_empty() {
+                exact
+            } else {
+                aliases = same_number.iter().copied()
+                    .filter(|&idx| is_bare_alternative(&numbered[idx].0)).collect::<Vec<_>>();
+                aliases.as_slice()
+            };
+            if let [idx] = matches {
+                hits[*idx].push(card);
+            } else {
+                unmatched.push((card, Some(label), matches.len() > 1));
+            }
+        }
+        // Give the source locator a chance across the whole chapter once label matches are known.
+        // Freeze the available exercises so two Cards claiming the same span still report a conflict.
+        unnumbered_cards.retain(|card| {
+            if unnumbered_ex.iter().any(|ex| span_overlaps_card(ex, card)) {
+                true
+            } else {
+                unmatched.push((*card, None, false));
+                false
+            }
+        });
+        let available_numbered = hits.iter().map(Vec::is_empty).collect::<Vec<_>>();
+        let available_unnumbered = unnumbered_ex.iter().copied()
+            .filter(|ex| !unnumbered_cards.iter().any(|card| span_overlaps_card(ex, card)))
+            .collect::<Vec<_>>();
+        for (card, label, ambiguous) in unmatched {
+            let overlaps = numbered.iter().enumerate().filter(|(idx, (_, ex))| {
+                available_numbered[*idx] && span_overlaps_card(ex, card)
+            }).map(|(idx, _)| Some(idx)).chain(
+                available_unnumbered.iter().filter(|ex| span_overlaps_card(ex, card)).map(|_| None),
+            ).collect::<Vec<_>>();
+            let at = field(card, "address");
+            match (overlaps.as_slice(), label) {
+                ([Some(idx)], _) => hits[*idx].push(card),
+                ([None], _) => unnumbered_cards.push(card),
+                ([], Some(label)) if !ambiguous => {
+                    out.push(format!("[[{at}]] claims exercise {label}, which chapter {chapter} does not print"));
+                }
+                (_, Some(label)) => out.push(format!("[[{at}]] has an ambiguous exercise label {label} in chapter {chapter}")),
+                ([], None) => out.push(format!("[[{at}]] is an unnumbered exercise Card with no matching exercise in chapter {chapter}")),
+                (_, None) => out.push(format!("[[{at}]] has an ambiguous exercise source span in chapter {chapter}")),
             }
         }
         let mut matched: Vec<(&Value, &Value)> = Vec::new();
-        let mut claimed_addrs: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for ex in ch_exercises.iter().copied().filter(|e| {
-            let l = field(&e["key"], "label");
-            !l.starts_with("after-") && !l.starts_with("start-")
-        }) {
-            let id = field(ex, "id");
-            let label = field(&ex["key"], "label");
-            let hits: Vec<&Value> = cards.iter().filter(|c| title_label(&field(c, "title")).as_deref() == Some(label.as_str())).collect();
-            match hits.as_slice() {
-                [one] => {
-                    claimed_addrs.insert(field(one, "address"));
-                    matched.push((ex, *one));
-                }
+        for ((_, exercise), cards) in numbered.into_iter().zip(hits) {
+            let id = field(exercise, "id");
+            match cards.as_slice() {
+                [one] => matched.push((exercise, *one)),
                 [] => out.push(format!("exercise {id} has no Card")),
                 many => out.push(format!("exercise {id} has {} Cards: {}", many.len(), many.iter().map(|c| field(c, "address")).collect::<Vec<_>>().join(", "))),
             }
         }
-        let unnumbered_ex: Vec<&Value> = ch_exercises
-            .iter()
-            .copied()
-            .filter(|e| {
-                let l = field(&e["key"], "label");
-                l.starts_with("after-") || l.starts_with("start-")
-            })
-            .collect();
-        let unnumbered_cards: Vec<&Value> = cards
-            .iter()
-            .filter(|c| !claimed_addrs.contains(&field(c, "address")) && title_label(&field(c, "title")).is_none() && is_unnumbered_exercise_card(c))
-            .collect();
         // Strict 1:1 bijection between unnumbered `after-*` exercises and unclaimed exercise Cards via source locator.
         let mut card_claim_count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut ex_hits: Vec<(&Value, Vec<&Value>)> = Vec::new();
@@ -487,16 +549,19 @@ pub(crate) fn exercise_faults(projection: &Value, cards_of: &dyn Fn(&str) -> Vec
                 out.push(format!("[[{at}]] is an unnumbered exercise Card with no matching exercise in chapter {chapter}"));
             }
         }
-        // Compute full squeezed openings across this chapter so exercises sharing a 12-char prefix
-        // (e.g. after-2.19-5 vs after-2.19-7) still require a distinguishing question prefix.
-        let ch_open_fulls: Vec<(String, String)> = ch_exercises
-            .iter()
-            .filter_map(|e| {
-                let st = ps::list(&e["statement"]).first().copied()?;
-                let own = span_text(st).split("提示").next().unwrap_or_default().to_string();
-                Some((field(e, "id"), opening_full(&own)))
-            })
-            .collect();
+        // Exercises sharing a 12-character prefix still need a distinguishing quote.
+        let mut openings = HashMap::new();
+        let mut by_opening: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for &exercise in ch_exercises {
+            if let Some(statement) = ps::list(&exercise["statement"]).first() {
+                let id = field(exercise, "id");
+                let own = span_text(statement);
+                let full = opening_full(own.split("提示").next().unwrap_or_default());
+                let prefix = full.chars().take(12).collect::<String>();
+                by_opening.entry(prefix.clone()).or_default().push((id.clone(), full.clone()));
+                openings.insert(id, (prefix, full));
+            }
+        }
         for (ex, card) in matched {
             let id = field(ex, "id");
             let at = field(card, "address");
@@ -513,16 +578,12 @@ pub(crate) fn exercise_faults(projection: &Value, cards_of: &dyn Fn(&str) -> Vec
             let flat_q = squeeze(q_slice);
             let flat_h = squeeze(h_slice);
             let flat_a = squeeze(a_slice);
-            if let Some(st) = ps::list(&ex["statement"]).first() {
-                let own = span_text(st);
-                let own = own.split("提示").next().unwrap_or_default().to_string();
-                let full = opening_full(&own);
-                let mut need_len = 12usize;
-                let open_12: String = full.chars().take(12).collect();
-                if open_12.chars().count() >= 12 {
-                    for (other_id, other_full) in &ch_open_fulls {
-                        if other_id != &id && other_full.chars().take(12).collect::<String>() == open_12 && other_full != &full {
-                            let common = full.chars().zip(other_full.chars()).take_while(|(a, b)| a == b).count();
+            if let Some((prefix, full)) = openings.get(&id) {
+                let mut need_len = 12;
+                if prefix.chars().count() == need_len {
+                    for (other_id, other) in &by_opening[prefix] {
+                        if other_id != &id && other != full {
+                            let common = full.chars().zip(other.chars()).take_while(|(a, b)| a == b).count();
                             need_len = need_len.max((common + 1).min(full.chars().count()));
                         }
                     }
@@ -532,12 +593,12 @@ pub(crate) fn exercise_faults(projection: &Value, cards_of: &dyn Fn(&str) -> Vec
                     out.push(format!("exercise {id} [[{at}]] does not render the question as the book writes it ({open}…)"));
                 }
             }
-            let parts = |role: &str| -> Vec<&Value> { objects.iter().filter(|o| field(o, "kind") == role && field(o, "destination") == format!("exercise:{id}")).copied().collect() };
+            let destination = format!("exercise:{id}");
             for (role, heading, what, flat_field) in [
                 ("hint", "**提示**", "hint", &flat_h),
                 ("answer", "**答案**", "answer", &flat_a),
             ] {
-                let printed = parts(role);
+                let printed = printed_parts.get(&(destination.clone(), role.to_string())).map(Vec::as_slice).unwrap_or_default();
                 if printed.is_empty() {
                     if role == "answer" && body.contains(heading) {
                         out.push(format!("exercise {id} [[{at}]] writes an answer the book does not print"));
@@ -1039,6 +1100,376 @@ fn render_boundary_pieces(item: &Value, unit: &str, none: bool) -> (Vec<Boundary
     (pieces, skipped)
 }
 
+const MATH_BATCH_ITEMS: usize = 64;
+const MATH_BATCH_BYTES: usize = 900 * 1024;
+
+#[derive(PartialEq, Eq)]
+struct MathArchiveView {
+    identity: Value,
+    revision: u64,
+}
+
+impl MathArchiveView {
+    fn from_response(value: &Value) -> Result<Self> {
+        let identity = value["archive_identity"].clone();
+        identity["id"].as_str().filter(|id| !id.is_empty()).context("math read has no archive identity")?;
+        let revision = value["archive_revision"].as_u64().context("math read has no archive revision")?;
+        Ok(Self { identity, revision })
+    }
+
+    fn require_same(&self, other: &Self) -> Result<()> {
+        if self != other {
+            bail!("changing view: math read expected archive {} revision {}, observed archive {} revision {}",
+                self.identity["id"], self.revision, other.identity["id"], other.revision);
+        }
+        Ok(())
+    }
+}
+
+fn read_math_cards(zt: &mut Zt, addresses: &[String]) -> Result<(HashMap<String, Value>, MathArchiveView)> {
+    let mut seen = HashSet::new();
+    let addresses = addresses.iter().filter(|at| seen.insert(at.to_ascii_lowercase())).cloned().collect::<Vec<_>>();
+    let (read, identity) = zt.cards_with_identity(&addresses, "text")?;
+    let identity = identity.context("math Card read has no archive identity")?;
+    let mut cards = HashMap::with_capacity(read.cards.len());
+    for card in read.cards {
+        let at = field(&card, "address").to_ascii_lowercase();
+        if at.is_empty() || cards.insert(at.clone(), card).is_some() {
+            bail!("math Card read returned an empty or duplicate address: {at:?}");
+        }
+    }
+    Ok((cards, MathArchiveView { identity, revision: read.archive_revision }))
+}
+
+fn math_card<'a>(cards: &'a HashMap<String, Value>, at: &str) -> Result<&'a Value> {
+    cards.get(&at.to_ascii_lowercase()).with_context(|| format!("math Card read is missing {at:?}"))
+}
+
+fn math_work_lock(work: &str, name: &str) -> Result<std::fs::File> {
+    let path = join(work, name);
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).read(true).open(&path)?;
+    file.try_lock().with_context(|| format!("math work is already running: {path}"))?;
+    Ok(file)
+}
+
+fn math_run_key(staging: &str, citation_key: &str) -> Result<String> {
+    let folder = std::fs::canonicalize(staging)?;
+    Ok(crate::canon::sha256_hex(&serde_json::to_vec(&json!([folder.to_string_lossy(), citation_key]))?))
+}
+
+fn math_operation_key(run: &str, step: &str, item: &Value) -> Result<String> {
+    let item = crate::canon::sha256_hex(&serde_json::to_vec(item)?);
+    Ok(format!("math-{run}/book/1/{step}/{item}"))
+}
+
+fn save_math_checkpoint(path: &str, value: &Value) -> Result<()> {
+    util::write_atomic(path, &ps::json_pretty(value))
+}
+
+/// Pack committed batches in order, treating each counterexample and its role as one group.
+fn math_batch_ranges(ops: &[Value]) -> Result<Vec<std::ops::Range<usize>>> {
+    let item_bytes = |op: &Value| ["title", "body"].iter()
+        .filter_map(|field| op["arguments"][*field].as_str()).map(str::len).sum::<usize>();
+    let mut chunks = Vec::new();
+    let (mut start, mut end, mut bytes) = (0, 0, 0);
+    while end < ops.len() {
+        let next = end + 1 + usize::from(ops.get(end + 1).is_some_and(|op| op["partner_ref"].is_string()));
+        let group_bytes = ops[end..next].iter().map(item_bytes).sum::<usize>();
+        if group_bytes > MATH_BATCH_BYTES {
+            bail!("math batch item or counterexample pair exceeds {MATH_BATCH_BYTES} authored bytes");
+        }
+        if next - start > MATH_BATCH_ITEMS || bytes + group_bytes > MATH_BATCH_BYTES {
+            chunks.push(start..end);
+            start = end;
+            bytes = 0;
+        }
+        bytes += group_bytes;
+        end = next;
+    }
+    if start < end {
+        chunks.push(start..end);
+    }
+    Ok(chunks)
+}
+
+fn math_batch_items(ops: &[Value]) -> Vec<Value> {
+    ops.iter().map(|op| json!({
+        "op_key": op["op_key"], "client_ref": op["client_ref"], "tool": op["tool"], "arguments": op["arguments"],
+    })).collect()
+}
+
+fn math_batch_call(zt: &mut Zt, request: Value) -> Result<Value> {
+    calls::identified_batch_reply(zt.request("apply_batch", request)?, "math batch reply is not JSON")
+}
+
+fn math_batch_receipts<'a>(reply: &'a Value, ops: &[Value]) -> Result<&'a [Value]> {
+    let rows = reply["results"].as_array().filter(|rows| rows.len() == ops.len())
+        .context("math batch returned an incomplete receipt list")?;
+    for (row, op) in rows.iter().zip(ops) {
+        if row["op_key"] != op["op_key"] || row["client_ref"] != op["client_ref"] || !row["result"].is_object() {
+            bail!("unexpected math batch receipt for {}", op["op_key"]);
+        }
+    }
+    Ok(rows)
+}
+
+fn plan_boundary_ops(run: &str, name: &str, batch: &[Value], answer: &Value, none: bool) -> Result<(Vec<Value>, usize)> {
+    let mut ops = Vec::new();
+    let mut skipped = 0;
+    for (item_idx, item) in pipe(&answer["items"]).into_iter().enumerate() {
+        let unit = field(item, "unit");
+        if !batch.iter().any(|at| eq(&s(at), &unit)) {
+            bail!("boundary answer {name} includes an unplanned unit {unit:?}");
+        }
+        let (pieces, item_skipped) = render_boundary_pieces(item, &unit, none);
+        skipped += item_skipped;
+        let mut counter: Option<(String, String)> = None;
+        for (piece_idx, piece) in pieces.into_iter().enumerate() {
+            let partner = counter.take().filter(|_| piece.role);
+            let partner_ref = partner.as_ref().map(|(reference, _)| reference);
+            let partner_key = partner.as_ref().map(|(_, key)| key);
+            let client_ref = format!("b{}", ops.len());
+            let mut body = piece.body;
+            if let Some(partner) = partner_ref {
+                body = format!("{body}\n\n去掉 {} 的反例：[[@@{partner}]]。", piece.hypothesis);
+            }
+            let mut arguments = json!({ "at": unit, "kind": "side", "facet": piece.facet, "title": piece.title, "body": body });
+            if piece.emphasis {
+                arguments["emphasis"] = json!("core");
+            }
+            let op_key = math_operation_key(run, "boundary-apply", &json!([name, unit, item_idx, piece_idx, arguments, partner_key]))?;
+            ops.push(json!({
+                "op_key": op_key, "client_ref": client_ref, "tool": "create_successor", "arguments": arguments,
+                "unit": unit, "facet": piece.facet, "supplied": piece.supplied, "role": piece.role, "partner_ref": partner_ref,
+            }));
+            counter = COUNTER_FACET.is_match(&piece.facet).then_some((client_ref, op_key));
+        }
+    }
+    Ok((ops, skipped))
+}
+
+fn read_settle_journal(path: &str) -> Result<Vec<Value>> {
+    if !ps::exists(path) {
+        return Ok(Vec::new());
+    }
+    ps::read_lines(path)?.into_iter().filter(|line| !line.trim().is_empty())
+        .map(|line| ps::parse_json(&line).with_context(|| format!("invalid boundary journal {path}")))
+        .collect()
+}
+
+/// Install a whole append atomically so interruption cannot leave a torn JSONL record.
+fn append_settle_journal(path: &str, rows: &[Value]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut text = if ps::exists(path) { std::fs::read_to_string(path)? } else { String::new() };
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for row in rows {
+        text.push_str(&serde_json::to_string(row)?);
+        text.push('\n');
+    }
+    util::write_atomic(path, &text)
+}
+
+fn resolve_settle_address(original: &str, moves: &[Value]) -> String {
+    let mut current = original;
+    for entry in moves {
+        if let Some(next) = entry["moved"].get(current).and_then(Value::as_str) {
+            current = next;
+        }
+    }
+    current.to_string()
+}
+
+fn settle_rename_back(moves: &[Value], deleted_keys: &HashSet<String>) -> BTreeMap<String, String> {
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    // Moves within one deletion are simultaneous. Resolve destinations through later deletions.
+    for entry in moves.iter().rev() {
+        let step = entry["moved"].as_object().into_iter().flatten().filter_map(|(from, to)| {
+            let to = to.as_str()?;
+            Some((from.clone(), resolved.get(to).cloned().unwrap_or_else(|| to.to_string())))
+        }).collect::<Vec<_>>();
+        resolved.extend(step);
+    }
+    let mut produced = HashSet::new();
+    let mut originals = BTreeSet::new();
+    for entry in moves {
+        if let Some(moved) = entry["moved"].as_object() {
+            for from in moved.keys() {
+                if !produced.contains(from.as_str()) {
+                    originals.insert(from.as_str());
+                }
+            }
+            for to in moved.values().filter_map(Value::as_str) {
+                produced.insert(to);
+            }
+        }
+    }
+    originals.into_iter().filter(|from| !deleted_keys.contains(&from.to_ascii_lowercase()))
+        .filter_map(|from| {
+            let to = resolved.get(from)?;
+            (to.as_str() != from).then(|| (to.clone(), from.to_string()))
+        }).collect()
+}
+
+fn sync_settle_moves(path: &str, moves: &mut Vec<Value>, deletions: &[Value]) -> Result<()> {
+    let seen = moves.iter().filter_map(|row| row["op_key"].as_str()).collect::<HashSet<_>>();
+    let missing = deletions.iter().enumerate().filter_map(|(i, row)| {
+        let key = row["op_key"].as_str()?;
+        (!seen.contains(key)).then(|| json!({"i": i, "op_key": key, "moved": row["moved"]}))
+    }).collect::<Vec<_>>();
+    append_settle_journal(path, &missing)?;
+    moves.extend(missing);
+    Ok(())
+}
+
+fn preview_boundary_deletes(zt: &mut Zt, ops: &[Value]) -> Result<Value> {
+    let preview = math_batch_call(zt, json!({"preview": true, "lean": true, "items": math_batch_items(ops)}))?;
+    math_batch_receipts(&preview, ops)?;
+    let expected = ops.iter().map(|op| field(&op["arguments"], "at").to_ascii_lowercase()).collect::<BTreeSet<_>>();
+    let deleted = preview["plan"]["deleted"].as_array().context("boundary deletion preview has no delete list")?;
+    let actual = deleted.iter().map(|at| s(at).to_ascii_lowercase()).collect::<BTreeSet<_>>();
+    if preview["complete"] != true || actual != expected || expected.len() != deleted.len() || expected.len() != ops.len() {
+        bail!("boundary deletion preview would delete a different set of Cards: {}", preview["plan"]["deleted"]);
+    }
+    Ok(preview)
+}
+
+fn verify_boundary_candidate_fingerprint(
+    candidate: &Value,
+    original: Option<&Value>,
+    card: &Value,
+    back: &BTreeMap<String, String>,
+    at: &str,
+    target: &str,
+) -> Result<String> {
+    let restored_fp = crate::ledger::fingerprint_before_renames(card, back);
+    if let Some(reviewed) = candidate["reviewed_fingerprint"].as_str().filter(|s| !s.is_empty())
+        && restored_fp != reviewed
+    {
+        bail!("boundary candidate {at:?} at {target:?} changed since boundary review");
+    }
+    if let Some(prior) = original.and_then(|card| card["fingerprint"].as_str())
+        && restored_fp != prior
+    {
+        bail!("boundary candidate {at:?} at {target:?} changed since settlement began");
+    }
+    Ok(restored_fp)
+}
+
+fn verify_boundary_delete_target(
+    record: &Value,
+    address: &str,
+    card: &Value,
+    back: &BTreeMap<String, String>,
+) -> Result<()> {
+    if !record["card_id"].is_null() && record["card_id"] != card["card_id"] {
+        bail!("boundary deletion target {address:?} changed Card identity");
+    }
+    let expected = if record["reviewed_fingerprint"].is_null() {
+        &record["removed"]
+    } else {
+        &record["reviewed_fingerprint"]
+    };
+    if expected.as_str() != Some(crate::ledger::fingerprint_before_renames(card, back).as_str()) {
+        bail!("boundary candidate {address} changed after review; re-review before deleting");
+    }
+    Ok(())
+}
+
+fn verify_boundary_delete_targets(
+    pending: &Value,
+    preview: &Value,
+    back: &BTreeMap<String, String>,
+    read_cards: impl FnOnce(&[String]) -> Result<(HashMap<String, Value>, MathArchiveView)>,
+) -> Result<()> {
+    let records = pending["records"].as_array().context("invalid pending boundary deletions")?;
+    let addresses = records.iter().map(|record| field(record, "target")).collect::<Vec<_>>();
+    let (cards, view) = read_cards(&addresses)?;
+    if pending["archive_id"] != view.identity["id"] {
+        bail!("boundary delete target read belongs to a different archive");
+    }
+    if preview["archive_revision"].as_u64() != Some(view.revision) {
+        bail!("changing view: boundary delete targets changed after preview");
+    }
+    for (record, address) in records.iter().zip(&addresses) {
+        verify_boundary_delete_target(record, address, math_card(&cards, address)?, back)?;
+    }
+    Ok(())
+}
+
+/// Replay the exact confirmed chunk if a previous process lost the response or died before
+/// journaling it. If confirmation expired before any commit, preview the original targets again.
+fn commit_boundary_deletes(
+    zt: &mut Zt,
+    pending_path: &str,
+    deletion_log: &str,
+    pending: &mut Value,
+    deletions: &mut Vec<Value>,
+    back: &BTreeMap<String, String>,
+) -> Result<Option<u64>> {
+    let ops = pending["operations"].as_array().context("invalid pending boundary operations")?.clone();
+    let items = math_batch_items(&ops);
+    let reply = match math_batch_call(zt, json!({"items": items, "confirm": pending["confirm"]})) {
+        Err(error) if format!("{error:#}").contains("plan_changed:") => {
+            let preview = preview_boundary_deletes(zt, &ops)?;
+            verify_boundary_delete_targets(pending, &preview, back, |addresses| read_math_cards(zt, addresses))?;
+            pending["confirm"] = preview["plan_hash"].clone();
+            save_math_checkpoint(pending_path, pending)?;
+            math_batch_call(zt, json!({"items": items, "confirm": pending["confirm"]}))?
+        }
+        other => other?,
+    };
+    if reply["applied"] != true {
+        bail!("boundary deletion batch did not commit");
+    }
+    let rows = math_batch_receipts(&reply, &ops)?;
+    let records = pending["records"].as_array().filter(|records| records.len() == rows.len())
+        .context("pending boundary deletion record count disagrees with receipts")?;
+    let mut published = Vec::new();
+    for (row, record) in rows.iter().zip(records) {
+        let result = &row["result"];
+        if !result["moved"].is_object() || !result["deleted"].as_array().is_some_and(|items| items.len() == 1) {
+            bail!("boundary deletion receipt is incomplete for {}", record["address"]);
+        }
+        published.push(json!({
+            "address": record["address"], "unit": record["unit"], "reason": record["reason"],
+            "confirm": pending["confirm"], "removed": record["removed"], "facet": record["facet"],
+            "moved": result["moved"], "op_key": row["op_key"],
+        }));
+    }
+    append_settle_journal(deletion_log, &published)?;
+    deletions.extend(published);
+    save_math_checkpoint(pending_path, &Value::Null)?;
+    Ok(rows.last().and_then(|row| row["result"]["archive_revision"].as_u64()))
+}
+
+fn read_proof_verdicts(out: &str) -> Result<(Vec<Value>, Map<String, Value>)> {
+    let mut hashes = Map::new();
+    let mut last = HashMap::new();
+    let mut position = 0;
+    for name in proof_answer_order(ps::child_files(out, "p-", ".json")) {
+        let bytes = std::fs::read(join(out, &name))?;
+        let answer = ps::parse_json(std::str::from_utf8(&bytes)?.trim_start_matches('\u{FEFF}'))?;
+        hashes.insert(name, json!(crate::canon::sha256_hex(&bytes)));
+        for verdict in pipe(&answer["verdicts"]) {
+            last.insert(field(verdict, "address").to_ascii_lowercase(), (position, verdict.clone()));
+            position += 1;
+        }
+    }
+    let mut verdicts = last.into_values().collect::<Vec<_>>();
+    verdicts.sort_unstable_by_key(|(i, _)| *i);
+    Ok((verdicts.into_iter().map(|(_, verdict)| verdict).collect(), hashes))
+}
+
+fn proof_repair_addresses(applied: &Value) -> Vec<String> {
+    pipe(&applied["reviewed"]).into_iter().filter(|row| {
+        row["verdict"] == "refused" && !ps::list(&row["dropped_links"]).is_empty()
+    }).map(|row| field(row, "address")).collect()
+}
+
 fn write_failure_error(prefix: &str, done: Vec<calls::Done>, failure: calls::Failure) -> anyhow::Error {
     if let Some(refusal) = failure.refusal.as_ref().filter(|r| crate::lockcheck::is_planning_stop(r)) {
         return crate::lockcheck::Stopped(refusal.clone()).into();
@@ -1084,29 +1515,6 @@ impl Compiler {
     fn write_one(&mut self, tool: &str, arguments: Value) -> Result<Value> {
         let written = self.write(&[json!({ "tool": tool, "arguments": arguments })], "", "")?;
         Ok(written.into_iter().next().map(Value::String).unwrap_or(Value::Null))
-    }
-
-    /// `Invoke-Zt` with a call that is not a read: it went through the helper, so a failure is
-    /// `zt-mcp failed: <the helper's lines>`. The answers that are JSON objects, in order.
-    fn helper(&mut self, calls: &[Value]) -> Result<Vec<Value>> {
-        let (done, failure) = calls::run(self.zt()?, calls, &mut calls::Options::new())?;
-        if let Some(failure) = failure {
-            return Err(write_failure_error("zt-mcp failed", done, failure));
-        }
-        Ok(done.into_iter().filter_map(|d| d.value).collect())
-    }
-
-    /// The same, keeping every renumbering the archive reported: `-Moves` writes one line
-    /// per call whose address mapping moved Cards, which is the only record of what a
-    /// deletion renamed (R239).
-    fn helper_moves(&mut self, calls: &[Value], moves: &str) -> Result<Vec<Value>> {
-        let mut options = calls::Options::new();
-        options.moves = moves.to_string();
-        let (done, failure) = calls::run(self.zt()?, calls, &mut options)?;
-        if let Some(failure) = failure {
-            return Err(write_failure_error("zt-mcp failed", done, failure));
-        }
-        Ok(done.into_iter().filter_map(|d| d.value).collect())
     }
 
     /// `Get-Zt $address [$tool]`.
@@ -1995,12 +2403,16 @@ impl Compiler {
             Ok(a) => a,
             Err(e) => return Ok(vec![format!("答案不是合法的 JSON：{e}")]),
         };
+        self.boundary_answer_faults(name, &batch, &answer)
+    }
+
+    fn boundary_answer_faults(&self, name: &str, batch: &[String], answer: &Value) -> Result<Vec<String>> {
         let none = eq(&self.p.supply, "none");
         let meta = self.unit_meta_map();
         let mut entries: Vec<Value> = Vec::new();
         for (idx, item) in pipe(&answer["items"]).into_iter().enumerate() {
             let unit = field(item, "unit");
-            if !is_in(&unit, &batch) {
+            if !is_in(&unit, batch) {
                 return Ok(vec![format!("`{name}` 答案包含不属于本作业的单元 `{unit}`")]);
             }
             let (form, level) = meta.get(&unit).cloned().unwrap_or_default();
@@ -2047,77 +2459,135 @@ impl Compiler {
 
     fn step_boundary_apply(&mut self) -> Result<()> {
         let bw = self.boundary_work();
+        let _lock = math_work_lock(&bw, "boundary-write.lock")?;
         let state_file = join(&bw, "state.json");
         let mut state = read_json(&state_file)?;
-        if !state.is_object() {
-            bail!("Cannot index into a null array.");
+        if !state["batches"].is_object() || !state["created"].is_object() {
+            bail!("boundary state has no batches or created list");
+        }
+        if state["apply_ops"].is_null() {
+            state["apply_ops"] = json!({});
+        } else if !state["apply_ops"].is_object() {
+            bail!("invalid boundary operation checkpoint");
         }
         let batch_names = ps::keys(&state["batches"]);
-        let mut pre_faults: Vec<String> = Vec::new();
-        for name in &batch_names {
-            let file = join(&bw, &format!("out\\{name}.json"));
-            if ps::exists(&file) {
-                pre_faults.extend(self.boundary_draft_faults(name)?);
-            }
-        }
-        if !pre_faults.is_empty() {
-            bail!("boundary drafts failed zt-check: {}", pre_faults.join(" | "));
-        }
+        let run = math_run_key(&self.p.staging, &self.key)?;
         let none = eq(&self.p.supply, "none");
-        let mut reviews: Vec<Value> = Vec::new();
-        let mut made = 0;
-        let mut skipped = 0;
-        for name in batch_names {
+        let mut pre_faults = Vec::new();
+        for name in &batch_names {
             let file = join(&bw, &format!("out\\{name}.json"));
             if !ps::exists(&file) {
                 continue;
             }
-            let answer = read_json(&file)?;
-            let batch: Vec<String> = pipe(&state["batches"][&name]).into_iter().map(s).collect();
-            let mut created: Vec<Value> = Vec::new();
-            for item in pipe(&answer["items"]) {
-                let unit = field(item, "unit");
-                if !is_in(&unit, &batch) {
+            let answer_bytes = std::fs::read(&file)?;
+            let hash = crate::canon::sha256_hex(&answer_bytes);
+            let frozen = &state["apply_ops"][name];
+            if frozen.is_object() {
+                if frozen["answer_hash"] != hash {
+                    bail!("boundary answer {name} changed after its operations were frozen");
+                }
+                continue;
+            }
+            if state["created"][name].is_array() {
+                // A completed batch from before identified boundary writes.
+                continue;
+            }
+            let batch = state["batches"][name].as_array().context("invalid boundary batch")?;
+            let answer = ps::parse_json(std::str::from_utf8(&answer_bytes)?.trim_start_matches('\u{FEFF}'))?;
+            let units = batch.iter().map(s).collect::<Vec<_>>();
+            pre_faults.extend(self.boundary_answer_faults(name, &units, &answer)?);
+            let (ops, skipped) = plan_boundary_ops(&run, name, batch, &answer, none)?;
+            math_batch_ranges(&ops)?;
+            state["apply_ops"][name] = json!({"answer_hash": hash, "operations": ops, "skipped_supplied": skipped, "receipts": []});
+        }
+        if !pre_faults.is_empty() {
+            bail!("boundary drafts failed zt-check: {}", pre_faults.join(" | "));
+        }
+        if state["apply_ops"].as_object().is_some_and(|batches| !batches.is_empty()) {
+            let view = self.zt()?.archive_view()?;
+            let id = &view["archive_identity"]["id"];
+            if state["apply_archive_id"].is_null() {
+                state["apply_archive_id"] = id.clone();
+            } else if &state["apply_archive_id"] != id {
+                bail!("boundary operations were frozen for a different archive");
+            }
+            save_math_checkpoint(&state_file, &state)?;
+        }
+
+        let mut made = 0;
+        let mut skipped = 0;
+        for name in &batch_names {
+            let Some(ops) = state["apply_ops"][name]["operations"].as_array().cloned() else {
+                made += ps::list(&state["created"][name]).len();
+                continue;
+            };
+            skipped += state["apply_ops"][name]["skipped_supplied"].as_u64().unwrap_or(0) as usize;
+            let mut receipts = state["apply_ops"][name]["receipts"].as_array().context("invalid boundary receipts")?.clone();
+            let mut created = state["created"][name].as_array().cloned().unwrap_or_default();
+            if receipts.len() != created.len() || receipts.len() > ops.len() {
+                bail!("boundary checkpoint for {name} has inconsistent receipts");
+            }
+            for chunk in math_batch_ranges(&ops)? {
+                if chunk.end <= receipts.len() {
                     continue;
                 }
-                let (pieces, item_skipped) = render_boundary_pieces(item, &unit, none);
-                skipped += item_skipped;
-                // A counterexample first, so its hypothesis role can link it.
-                let mut last = Value::Null;
-                for p in pieces {
-                    let mut body = p.body.clone();
-                    if p.role && truthy(&last) {
-                        body = format!("{body}\n\n去掉 {} 的反例：[[{}]]。", p.hypothesis, s(&last));
-                    }
-                    let mut arguments = json!({ "at": unit, "kind": "side", "facet": p.facet, "title": p.title, "body": body });
-                    if p.emphasis {
-                        arguments["emphasis"] = json!("core");
-                    }
-                    let address = self.write_one("create_successor", arguments)?;
-                    made += 1;
-                    created.push(obj(vec![
-                        ("address", address.clone()),
-                        ("unit", json!(unit)),
-                        ("facet", json!(p.facet)),
-                        ("supplied", json!(p.supplied)),
-                        ("partner", if p.role { last.clone() } else { Value::Null }),
-                    ]));
-                    last = if COUNTER_FACET.is_match(&p.facet) { address } else { Value::Null };
+                if chunk.start != receipts.len() {
+                    bail!("boundary checkpoint for {name} ends inside a batch");
                 }
-            }
-            match state["created"].as_object_mut() {
-                Some(map) => {
-                    map.insert(name.clone(), Value::Array(created.clone()));
+                let chunk = &ops[chunk];
+                let reply = math_batch_call(self.zt()?, json!({"items": math_batch_items(chunk)}))?;
+                let rows = math_batch_receipts(&reply, chunk)?;
+                let mut addresses = HashMap::new();
+                for (op, row) in chunk.iter().zip(rows) {
+                    let receipt = &row["result"];
+                    let address = receipt["address"].as_str().filter(|at| !at.is_empty()).context("boundary create receipt has no address")?;
+                    let reviewed = receipt["after_fingerprint"].as_str().filter(|fp| !fp.is_empty())
+                        .context("boundary create receipt has no after_fingerprint")?;
+                    let partner = op["partner_ref"].as_str().map(|reference| {
+                        addresses.get(reference).copied().context("boundary role receipt has no counterexample in its batch")
+                    }).transpose()?;
+                    addresses.insert(op["client_ref"].as_str().context("boundary operation has no reference")?, address);
+                    created.push(json!({
+                        "address": address, "unit": op["unit"], "facet": op["facet"], "supplied": op["supplied"],
+                        "partner": partner, "card_id": receipt["card_id"], "reviewed_fingerprint": reviewed,
+                    }));
                 }
-                None => bail!("Cannot index into a null array."),
+                receipts.extend_from_slice(rows);
+                state["created"][name] = json!(created);
+                state["apply_ops"][name]["receipts"] = json!(receipts);
+                save_math_checkpoint(&state_file, &state)?;
             }
-            let supplied: Vec<&Value> = created.iter().filter(|c| truthy(&c["supplied"])).collect();
+            if ops.is_empty() && state["created"][name].is_null() {
+                state["created"][name] = json!([]);
+                save_math_checkpoint(&state_file, &state)?;
+            }
+            made += created.len();
+        }
+
+        let mut addresses = Vec::new();
+        for name in &batch_names {
+            for candidate in pipe(&state["created"][name]).into_iter().filter(|c| truthy(&c["supplied"])) {
+                addresses.extend([field(candidate, "unit"), field(candidate, "address")]);
+            }
+        }
+        let cards = if addresses.is_empty() { HashMap::new() } else { read_math_cards(self.zt()?, &addresses)?.0 };
+        let mut reviews = Vec::new();
+        for name in batch_names {
+            let supplied: Vec<&Value> = pipe(&state["created"][&name]).into_iter().filter(|c| truthy(&c["supplied"])).collect();
             if !supplied.is_empty() {
                 let mut sb = format!("# 复核任务 {name}{NL}{NL}");
                 sb.push_str(&format!("把结论写入 `{}`。只读本文件。{NL}{NL}", join(&bw, &format!("out\\v-{name}.json"))));
                 for c in supplied {
-                    let unit_card = self.get(&c["unit"], "get_card")?;
-                    let card = self.get(&c["address"], "get_card")?;
+                    let unit_card = math_card(&cards, &field(c, "unit"))?;
+                    let card = math_card(&cards, &field(c, "address"))?;
+                    if c["card_id"].is_string() && c["card_id"] != card["card_id"] {
+                        bail!("boundary candidate {} moved before its review was written", c["address"]);
+                    }
+                    if let Some(reviewed) = c["reviewed_fingerprint"].as_str()
+                        && reviewed != calls::authored_fingerprint(card)
+                    {
+                        bail!("boundary candidate {} changed before its review was written", c["address"]);
+                    }
                     sb.push_str(&format!("## [[{}]] {}：{}{NL}{NL}{}{NL}{NL}", field(c, "address"), field(c, "facet"), field(&card, "title"), field(&card, "body")));
                     sb.push_str(&format!(
                         "### 所属单元 [[{}]] {}{NL}{NL}{}{NL}{NL}",
@@ -2140,7 +2610,6 @@ impl Compiler {
                 ]));
             }
         }
-        save_json(&state_file, &state)?;
         out_last(&obj(vec![("created", json!(made)), ("skipped_supplied", json!(skipped)), ("jobs", json!(reviews))]))
     }
 
@@ -2197,7 +2666,16 @@ impl Compiler {
 
     fn step_boundary_settle(&mut self) -> Result<()> {
         let bw = self.boundary_work();
-        let state = read_json(&join(&bw, "state.json"))?;
+        let _lock = math_work_lock(&bw, "boundary-write.lock")?;
+        let state_file = join(&bw, "state.json");
+        let mut state = read_json(&state_file)?;
+        for (name, batch) in state["apply_ops"].as_object().into_iter().flatten() {
+            let planned = batch["operations"].as_array().context("invalid frozen boundary operations")?;
+            let receipts = batch["receipts"].as_array().context("invalid boundary create receipts")?;
+            if planned.len() != receipts.len() {
+                bail!("boundary batch {name} is still being applied");
+            }
+        }
         let mut wrong: CiMap<String> = CiMap::new();
         let mut kept = 0;
         // Every candidate keeps its own disposition: what it is, whether the book gave it,
@@ -2250,67 +2728,177 @@ impl Compiler {
                 }
             }
         }
-        // Delete the last Card first: deleting a Side successor renames its later siblings.
-        let mut order: Vec<(String, String)> = wrong.keys().into_iter().map(|a| (order_key(&a), a)).collect();
-        ps::ps_sort(&mut order, |a, b| ps::culture_cmp(&b.0, &a.0));
-        // Read every candidate before anything moves, so the record carries what each
-        // address held. That fingerprint is how the ledger finds the same part again
-        // after a confirmed deletion renumbered its neighbours.
-        let addresses: Vec<String> = candidates.iter().map(|c| field(c, "address")).collect();
-        let reads: Vec<(&str, Value)> = addresses.iter().map(|at| ("get_card", json!({ "at": at }))).collect();
-        let cards = if reads.is_empty() { Vec::new() } else { read_calls(self.zt()?, &reads)? };
-        for candidate in candidates.iter_mut() {
-            let at = field(candidate, "address");
-            let card = cards.iter().find(|c| eq(&field(c, "address"), &at));
-            if let Some(map) = candidate.as_object_mut() {
-                map.insert("fingerprint".into(), card.map(crate::calls::authored_fingerprint).map(Value::String).unwrap_or(Value::Null));
-            }
-        }
-        let mut deleted: Vec<Value> = Vec::new();
-        // Deleting a Side successor renumbers its later siblings, so the settle keeps the
-        // archive's own mapping. That mapping is how a recorded candidate still resolves
-        // to its Card after a rejected neighbour is gone.
         let moves_log = join(&bw, "settle-moves.jsonl");
-        if ps::exists(&moves_log) {
-            std::fs::remove_file(&moves_log)?;
+        let deletion_log = join(&bw, "settle-deletions.jsonl");
+        let pending_path = join(&bw, "settle-pending.json");
+        let settled_file = join(&bw, "settled.json");
+        let mut renames = read_settle_journal(&moves_log)?;
+        let mut deleted = read_settle_journal(&deletion_log)?;
+        let previous = read_math_artifact(&settled_file)?.unwrap_or(Value::Null);
+        if renames.is_empty() && let Some(prior_moves) = previous["renames"].as_array() {
+            append_settle_journal(&moves_log, prior_moves)?;
+            renames.extend_from_slice(prior_moves);
         }
-        for (_, address) in order {
-            // Read the part before it goes: the record keeps what was removed and the
-            // confirmation the archive issued for exactly that Card.
-            let card = self.get(&json!(address), "get_card")?;
-            let removed = crate::calls::authored_fingerprint(&card);
-            let plan = self.helper(&[json!({ "tool": "delete_card", "arguments": { "at": address } })])?.into_iter().next().unwrap_or(Value::Null);
-            let confirm = field(&plan, "confirm");
-            let mut moved = Value::Null;
-            if !confirm.is_empty() {
-                let answers = self.helper_moves(
-                    &[json!({ "tool": "delete_card", "arguments": { "at": address, "confirm": confirm.clone() } })],
-                    &moves_log,
-                )?;
-                moved = answers.into_iter().next().unwrap_or(Value::Null);
+        // Completed settlements from the old implementation predate the deletion journal.
+        if deleted.is_empty() && previous["deleted"].is_array() {
+            deleted = previous["deleted"].as_array().cloned().unwrap_or_default();
+            append_settle_journal(&deletion_log, &deleted)?;
+        }
+
+        let mut pending = read_math_artifact(&pending_path)?.unwrap_or(Value::Null);
+        if pending.is_object() {
+            let recorded = deleted.iter().filter_map(|row| row["op_key"].as_str()).collect::<HashSet<_>>();
+            let ops = pending["operations"].as_array().context("invalid pending boundary operations")?;
+            let already = ops.iter().filter(|op| op["op_key"].as_str().is_some_and(|key| recorded.contains(key))).count();
+            if already == 0 {
+                let records = pending["records"].as_array().context("invalid pending boundary deletions")?;
+                if records.iter().any(|record| {
+                    wrong.get(&field(record, "address")).map(String::as_str) != record["reason"].as_str()
+                }) {
+                    bail!("boundary review changed while a confirmed deletion batch is pending");
+                }
+                let view = self.zt()?.archive_view()?;
+                if view["archive_identity"]["id"] != pending["archive_id"] {
+                    bail!("boundary deletion batch belongs to a different archive");
+                }
+                sync_settle_moves(&moves_log, &mut renames, &deleted)?;
+                let deleted_keys = deleted.iter().map(|row| field(row, "address").to_ascii_lowercase()).collect::<HashSet<_>>();
+                let back = settle_rename_back(&renames, &deleted_keys);
+                commit_boundary_deletes(self.zt()?, &pending_path, &deletion_log, &mut pending, &mut deleted, &back)?;
+            } else if already == ops.len() {
+                save_math_checkpoint(&pending_path, &Value::Null)?;
+            } else {
+                bail!("boundary deletion journal ends inside a committed batch");
             }
-            let candidate = candidates.iter().find(|c| field(c, "address") == address);
-            let reason = wrong.get(&address).cloned().unwrap_or_default();
-            deleted.push(obj(vec![
-                ("address", json!(address)),
-                ("unit", candidate.map(|c| c["unit"].clone()).unwrap_or(Value::Null)),
-                ("reason", json!(reason)),
-                ("confirm", json!(confirm)),
-                ("removed", json!(removed)),
-                ("facet", card["facet"].clone()),
-                ("moved", moved["moved"].clone()),
-            ]));
         }
-        let mut renames: Vec<Value> = Vec::new();
-        if ps::exists(&moves_log) {
-            for line in ps::read_lines(&moves_log)? {
-                if line.trim().is_empty() {
-                    continue;
+        sync_settle_moves(&moves_log, &mut renames, &deleted)?;
+
+        let deleted_by_address = deleted.iter().map(|row| (field(row, "address").to_ascii_lowercase(), row)).collect::<HashMap<_, _>>();
+        let mut deleted_keys = deleted_by_address.keys().cloned().collect::<HashSet<_>>();
+        let mut back = settle_rename_back(&renames, &deleted_keys);
+        let mut live = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut addresses = Vec::new();
+        for candidate in &candidates {
+            let original = field(candidate, "address");
+            let key = original.to_ascii_lowercase();
+            if original.is_empty() || !seen.insert(key.clone()) {
+                bail!("empty or duplicate boundary candidate address {original:?}");
+            }
+            if deleted_by_address.contains_key(&key) {
+                if wrong.get(&original).is_none() {
+                    bail!("boundary candidate {original:?} was deleted by an earlier review");
                 }
-                let entry = ps::parse_json(&line)?;
-                if truthy(&entry["moved"]) {
-                    renames.push(entry);
+                continue;
+            }
+            let target = resolve_settle_address(&original, &renames);
+            addresses.push(target.clone());
+            live.insert(key, target);
+        }
+        let (cards, view) = read_math_cards(self.zt()?, &addresses)
+            .context("cannot settle boundary: a surviving candidate Card is missing or the Card read failed")?;
+        for field in ["apply_archive_id", "settle_archive_id"] {
+            if state[field].is_string() && state[field] != view.identity["id"] {
+                bail!("boundary candidates belong to a different archive");
+            }
+        }
+        state["settle_archive_id"] = view.identity["id"].clone();
+        let mut current_revision = Some(view.revision);
+        let mut original_cards = state["settle_cards"].as_object().cloned().unwrap_or_default();
+        for candidate in pipe(&previous["candidates"]) {
+            let original = field(candidate, "address").to_ascii_lowercase();
+            if candidate["fingerprint"].is_string() && !original_cards.contains_key(&original) {
+                original_cards.insert(original, json!({"fingerprint": candidate["fingerprint"], "card_id": candidate["card_id"]}));
+            }
+        }
+        for candidate in &mut candidates {
+            let at = field(candidate, "address");
+            let key = at.to_ascii_lowercase();
+            if let Some(target) = live.get(&key) {
+                let card = math_card(&cards, target)?;
+                let restored_fp = verify_boundary_candidate_fingerprint(
+                    candidate, original_cards.get(&key), card, &back, &at, target,
+                )?;
+                let original = original_cards.entry(key.clone()).or_insert_with(|| json!({
+                    "fingerprint": restored_fp, "card_id": card["card_id"],
+                }));
+                let expected_id = candidate["card_id"].as_str().or_else(|| original["card_id"].as_str());
+                if expected_id.is_some() && expected_id != card["card_id"].as_str() {
+                    bail!("boundary candidate {at:?} resolves to a different Card at {target:?}");
                 }
+            }
+            candidate["fingerprint"] = original_cards.get(&key).map(|c| c["fingerprint"].clone())
+                .or_else(|| deleted_by_address.get(&key).map(|row| row["removed"].clone()))
+                .filter(Value::is_string).with_context(|| format!("missing fingerprint for boundary candidate {at:?}"))?;
+        }
+        state["settle_cards"] = Value::Object(original_cards);
+        save_math_checkpoint(&state_file, &state)?;
+
+        // Delete the last Card first. Each preview translates start-of-batch addresses through
+        // its own moves. The journal performs the same translation between committed batches.
+        let mut order = wrong.keys().into_iter().filter(|at| live.contains_key(&at.to_ascii_lowercase())).collect::<Vec<_>>();
+        ps::ps_sort(&mut order, |a, b| ps::culture_cmp(&order_key(&live[&b.to_ascii_lowercase()]), &order_key(&live[&a.to_ascii_lowercase()])));
+        let by_address = candidates.iter().map(|c| (field(c, "address").to_ascii_lowercase(), c)).collect::<HashMap<_, _>>();
+        let run = math_run_key(&self.p.staging, &self.key)?;
+        let mut start = 0;
+        while start < order.len() {
+            let mut size = MATH_BATCH_ITEMS.min(order.len() - start);
+            let (ops, records, preview) = loop {
+                let mut ops = Vec::new();
+                let mut records = Vec::new();
+                for at in &order[start..start + size] {
+                    let key = at.to_ascii_lowercase();
+                    let candidate = by_address[&key];
+                    let target = resolve_settle_address(&field(candidate, "address"), &renames);
+                    let card = math_card(&cards, &live[&key])?;
+                    let op_key = math_operation_key(&run, "boundary-settle", &json!([candidate["address"], target, card["card_id"]]))?;
+                    ops.push(json!({
+                        "op_key": op_key, "client_ref": format!("d{}", start + ops.len()), "tool": "delete_card",
+                        "arguments": {"at": target},
+                    }));
+                    let record = json!({
+                        "address": candidate["address"], "unit": candidate["unit"], "facet": card["facet"],
+                        "target": target, "card_id": card["card_id"], "removed": candidate["fingerprint"],
+                        "reviewed_fingerprint": candidate["reviewed_fingerprint"],
+                        "reason": wrong.get(at),
+                    });
+                    // Later batches verify fresh Cards at the preview revision.
+                    if start == 0 {
+                        verify_boundary_delete_target(&record, &target, card, &back)?;
+                    }
+                    records.push(record);
+                }
+                match preview_boundary_deletes(self.zt()?, &ops) {
+                    Ok(preview) => break (ops, records, preview),
+                    Err(error) if size > 1 && format!("{error:#}").contains("a batch may rename or delete at most") => size /= 2,
+                    Err(error) => return Err(error),
+                }
+            };
+            let mut pending = json!({
+                "archive_id": view.identity["id"], "operations": ops, "records": records,
+                "confirm": preview["plan_hash"].as_str().context("boundary deletion preview has no plan hash")?,
+            });
+            if preview["archive_revision"].as_u64() != current_revision || start > 0 {
+                verify_boundary_delete_targets(&pending, &preview, &back, |addresses| read_math_cards(self.zt()?, addresses))?;
+            }
+            save_math_checkpoint(&pending_path, &pending)?;
+            let first_new_deletion = deleted.len();
+            current_revision = commit_boundary_deletes(self.zt()?, &pending_path, &deletion_log, &mut pending, &mut deleted, &back)?;
+            sync_settle_moves(&moves_log, &mut renames, &deleted)?;
+            deleted_keys.extend(deleted[first_new_deletion..].iter().map(|row| field(row, "address").to_ascii_lowercase()));
+            back = settle_rename_back(&renames, &deleted_keys);
+            start += size;
+        }
+        renames.retain(|entry| truthy(&entry["moved"]) && (entry["op_key"].is_null()
+            || entry["moved"].as_object().is_some_and(|moved| !moved.is_empty())));
+        for row in renames.iter_mut().chain(&mut deleted) {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("op_key");
+            }
+        }
+        for candidate in &mut candidates {
+            if let Some(candidate) = candidate.as_object_mut() {
+                candidate.remove("card_id");
             }
         }
         let settled = obj(vec![
@@ -2323,7 +2911,7 @@ impl Compiler {
             ("kept", json!(kept)),
             ("unreviewed", json!(unreviewed)),
         ]);
-        save_json(&join(&bw, "settled.json"), &settled)?;
+        save_math_checkpoint(&settled_file, &settled)?;
         out_last(&obj(vec![("kept", json!(kept)), ("deleted", json!(deleted.len())), ("unreviewed", json!(unreviewed)), ("parts", json!(deleted))]))
     }
 
@@ -2429,8 +3017,30 @@ impl Compiler {
     }
 
     fn step_proof_apply(&mut self) -> Result<()> {
-        let out = join(&self.proof_work(), "out");
-        let plan = read_json(&join(&self.proof_work(), "plan.json"))?;
+        let pw = self.proof_work();
+        let _lock = math_work_lock(&pw, "proof-write.lock")?;
+        let out = join(&pw, "out");
+        let plan = read_json(&join(&pw, "plan.json"))?;
+        let plan_hash = crate::canon::sha256_hex(&serde_json::to_vec(&plan)?);
+        let (verdicts, verdict_hashes) = read_proof_verdicts(&out)?;
+        let pending_file = join(&pw, "apply-pending.json");
+        let mut recovered = Value::Null;
+        if let Some(mut checkpoint) = read_math_artifact(&pending_file)?.filter(Value::is_object) {
+            let recheck = checkpoint["recheck"] == true;
+            if checkpoint["plan_hash"] != plan_hash
+                || (!recheck && checkpoint["applied"]["verdict_hashes"].as_object() != Some(&verdict_hashes))
+            {
+                bail!("proof answers or plan changed while a write checkpoint is pending");
+            }
+            let view = self.zt()?.archive_view()?;
+            if view["archive_identity"]["id"] != checkpoint["applied"]["archive_id"] {
+                bail!("proof edits were frozen for a different archive");
+            }
+            if !recheck {
+                return self.finish_proof_apply(&pw, &plan, &verdicts, &mut checkpoint);
+            }
+            recovered = checkpoint["applied"].take();
+        }
         // Which unit each reviewed step belongs to: the ledger completes one unit at a time
         // and reads the reviewed steps and the applied fixes back from this record (R240).
         let mut owner: CiMap<String> = CiMap::new();
@@ -2464,29 +3074,30 @@ impl Compiler {
         let mut reviewed: Vec<Value> = Vec::new();
         // The results of fixes this plan already accepted, in earlier apply rounds or before a crash:
         // that text is current too, beside the text the plan froze.
-        let applied_file = join(&self.proof_work(), "applied.json");
-        let mut accepted: Map<String, Value> = if ps::exists(&applied_file) { read_json(&applied_file)?["accepted"].as_object().cloned().unwrap_or_default() } else { Map::new() };
-        // The text each earlier written fix replaced: a plan frozen before 0.63.0 holds no fingerprints, and a fix in
-        // place keeps the before its write recorded (Rudin pilot 2026-11-23, 1|u|a|1).
+        let applied_file = join(&pw, "applied.json");
+        let prior = if recovered.is_object() { recovered } else { read_math_artifact(&applied_file)?.unwrap_or(Value::Null) };
+        let mut accepted = prior["accepted"].as_object().cloned().unwrap_or_default();
         let mut written_before: CiMap<String> = CiMap::new();
-        if ps::exists(&applied_file) {
-            for r in pipe(&read_json(&applied_file)?["reviewed"]) {
-                if field(r, "verdict") == "fix" && field(r, "before") != field(r, "after") && !field(r, "before").is_empty() {
-                    written_before.insert(&field(r, "address"), field(r, "before"));
-                }
+        for r in pipe(&prior["reviewed"]) {
+            if r["verdict"] == "fix" && r["after"].is_string() && r["before"] != r["after"] && !field(r, "before").is_empty() {
+                written_before.insert(&field(r, "address"), field(r, "before"));
             }
         }
-        // Every answer's verdicts, a repair answer after the answer it corrects: the last verdict on an
-        // address is the one that stands (the proof repair round, Rudin pilot 2026-11-23).
-        let mut verdicts: Vec<Value> = Vec::new();
-        for name in proof_answer_order(ps::child_files(&out, "p-", ".json")) {
-            let answer = read_json(&join(&out, &name))?;
-            for v in pipe(&answer["verdicts"]) {
-                let address = field(v, "address");
-                verdicts.retain(|w| !eq(&field(w, "address"), &address));
-                verdicts.push(v.clone());
-            }
+        let addresses = verdicts.iter().filter_map(|v| {
+            let address = field(v, "address");
+            owner.get(&address).is_some().then_some(address)
+        }).collect::<Vec<_>>();
+        let (cards, view) = read_math_cards(self.zt()?, &addresses)?;
+        if prior["archive_id"].is_string() && prior["archive_id"] != view.identity["id"] {
+            bail!("applied proof belongs to a different archive");
         }
+        accepted.retain(|address, expected| {
+            cards.get(&address.to_ascii_lowercase()).is_some_and(|card| {
+                expected.as_str() == Some(calls::authored_fingerprint(card).as_str())
+            })
+        });
+        let run = math_run_key(&self.p.staging, &self.key)?;
+        let mut edits = Vec::new();
         {
             for v in &verdicts {
                 let address = field(v, "address");
@@ -2498,17 +3109,17 @@ impl Compiler {
                     continue;
                 };
                 let verdict = field(v, "verdict");
-                let card = self.get(&json!(address), "get_card")?;
-                let before = crate::calls::authored_fingerprint(&card);
+                let card = math_card(&cards, &address)?;
+                let before = crate::calls::authored_fingerprint(card);
                 // The term-link pass after the review wraps words in Term links: the text the reviewer read is
                 // the same text, read with each Term link as its label.
                 let read_as = {
-                    let mut plain = card.clone();
+                    let mut plain = (*card).clone();
                     plain["body"] = json!(crate::term_link::unlinked(&field(&card, "body")));
                     crate::calls::authored_fingerprint(&plain)
                 };
                 let stale = frozen.get(&address).is_some_and(|fp| *fp != before && *fp != read_as) && accepted.get(&address).and_then(Value::as_str) != Some(before.as_str());
-                if !matches!(verdict.as_str(), "ok" | "fix") || stale {
+                if stale || !matches!(verdict.as_str(), "ok" | "fix") {
                     let why = if stale { "the text changed after the review was planned".to_string() } else { format!("unknown verdict {verdict:?}") };
                     refused.push(obj(vec![("address", json!(address)), ("reason", json!(why))]));
                     reviewed.push(obj(vec![
@@ -2546,7 +3157,7 @@ impl Compiler {
                     reviewed.push(obj(entry));
                 };
                 let uform = forms.get(&address).map(String::as_str).unwrap_or("");
-                let (new, kept) = match judge_proof_fix(&card, &field(v, "body"), heads.get(&address).is_some(), uform, "formal")? {
+                let (new, kept) = match judge_proof_fix(card, &field(v, "body"), heads.get(&address).is_some(), uform, "formal")? {
                     FixJudgement::Refused { why, dropped } => {
                         let why = if why == "no body" { format!("no body: {reason}") } else { why };
                         refuse(why, dropped, &mut refused, &mut reviewed);
@@ -2574,11 +3185,15 @@ impl Compiler {
                     }
                     FixJudgement::Write { body, kept } => (body, kept),
                 };
-                self.write(&[json!({ "tool": "edit_card", "arguments": { "at": address, "body": new } })], "", "")?;
-                let after = self.get(&json!(address), "get_card")?;
-                if field(&after, "body") != new {
-                    bail!("the accepted proof fix for `{address}` is not the body that was written");
+                let mut arguments = json!({"at": card["address"], "body": new, "base_fingerprint": before});
+                if card["card_id"].is_string() {
+                    arguments["card_id"] = card["card_id"].clone();
                 }
+                let op_key = math_operation_key(&run, "proof-apply", &json!([plan_hash, view.revision, arguments]))?;
+                edits.push(json!({
+                    "op_key": op_key, "client_ref": format!("p{}", edits.len()), "tool": "edit_card",
+                    "arguments": arguments, "review_index": reviewed.len(),
+                }));
                 fixed += 1;
                 reviewed.push(obj(vec![
                     ("unit", json!(unit)),
@@ -2586,25 +3201,98 @@ impl Compiler {
                     ("verdict", json!("fix")),
                     ("reason", json!(reason)),
                     ("before", json!(before)),
-                    ("after", json!(crate::calls::authored_fingerprint(&after))),
                     ("kept_links", json!(kept)),
                 ]));
-                accepted.insert(address.clone(), json!(crate::calls::authored_fingerprint(&after)));
             }
         }
-        save_json(
-            &join(&self.proof_work(), "applied.json"),
-            &obj(vec![
-                ("schema_version", json!(1)),
-                ("kind", json!("proof_apply")),
-                ("reviewed", json!(reviewed)),
-                ("ok", json!(ok)),
-                ("fixed", json!(fixed)),
-                ("refused", json!(refused.len())),
-                ("accepted", Value::Object(accepted)),
-            ]),
-        )?;
-        out_last(&obj(vec![("ok", json!(ok)), ("fixed", json!(fixed)), ("refused", json!(refused.len())), ("parts", json!(refused))]))
+        let applied = json!({
+            "schema_version": 1, "kind": "proof_apply", "reviewed": reviewed, "ok": ok, "fixed": fixed,
+            "refused": refused.len(), "accepted": accepted, "archive_id": view.identity["id"],
+            "archive_revision": view.revision, "verdict_hashes": verdict_hashes,
+        });
+        let repair_cards = proof_repair_addresses(&applied).into_iter().map(|at| {
+            Ok((at.to_ascii_lowercase(), math_card(&cards, &at)?.clone()))
+        }).collect::<Result<HashMap<_, _>>>()?;
+        math_batch_ranges(&edits)?;
+        let mut checkpoint = json!({
+            "plan_hash": plan_hash, "applied": applied, "refused_parts": refused, "edits": edits,
+            "completed": 0, "repair_cards": repair_cards,
+        });
+        if !edits.is_empty() {
+            save_math_checkpoint(&pending_file, &checkpoint)?;
+        }
+        self.finish_proof_apply(&pw, &plan, &verdicts, &mut checkpoint)
+    }
+
+    fn finish_proof_apply(&mut self, pw: &str, plan: &Value, verdicts: &[Value], checkpoint: &mut Value) -> Result<()> {
+        let pending_file = join(pw, "apply-pending.json");
+        let edits = checkpoint["edits"].as_array().context("proof checkpoint has no edits")?.clone();
+        let mut completed = checkpoint["completed"].as_u64().context("proof checkpoint has no receipt count")? as usize;
+        for range in math_batch_ranges(&edits)? {
+            if range.end <= completed {
+                continue;
+            }
+            if range.start != completed {
+                bail!("proof checkpoint ends inside a batch");
+            }
+            completed = range.end;
+            let chunk = &edits[range];
+            let raw = self.zt()?.request("apply_batch", json!({"items": math_batch_items(chunk)}))?;
+            if calls::refusal_of(&raw).is_some_and(|refusal| refusal["code"] == "write_conflict") {
+                // This batch rolled back. Retain earlier receipts and let the next apply judge
+                // the remaining verdicts against fresh text rather than retry the stale guard.
+                checkpoint["recheck"] = json!(true);
+                save_math_checkpoint(&pending_file, checkpoint)?;
+            }
+            let reply = calls::identified_batch_reply(raw, "proof edit batch reply is not JSON")?;
+            for (op, row) in chunk.iter().zip(math_batch_receipts(&reply, chunk)?) {
+                let after = row["result"]["after_fingerprint"].as_str().filter(|after| !after.is_empty())
+                    .context("proof edit receipt has no after_fingerprint")?;
+                let index = op["review_index"].as_u64().context("proof edit has no review index")? as usize;
+                let reviewed = checkpoint["applied"]["reviewed"].get_mut(index).context("proof edit has no reviewed row")?;
+                let address = field(reviewed, "address");
+                reviewed["after"] = json!(after);
+                checkpoint["applied"]["accepted"][address] = json!(after);
+            }
+            checkpoint["completed"] = json!(completed);
+            save_math_checkpoint(&pending_file, checkpoint)?;
+        }
+        if completed != edits.len() {
+            bail!("proof checkpoint receipt count exceeds its edits");
+        }
+        if !edits.is_empty() {
+            let accepted = checkpoint["applied"]["accepted"].as_object().context("proof checkpoint has no accepted fingerprints")?;
+            let addresses = accepted.keys().cloned().collect::<Vec<_>>();
+            let (live, view) = read_math_cards(self.zt()?, &addresses)?;
+            if view.identity["id"] != checkpoint["applied"]["archive_id"] {
+                bail!("proof edit readback belongs to a different archive");
+            }
+            let changed = accepted.iter().find_map(|(address, expected)| {
+                live.get(&address.to_ascii_lowercase()).is_none_or(|card| {
+                    expected.as_str() != Some(calls::authored_fingerprint(card).as_str())
+                }).then(|| address.clone())
+            });
+            if let Some(address) = changed {
+                checkpoint["recheck"] = json!(true);
+                save_math_checkpoint(&pending_file, checkpoint)?;
+                bail!("proof edit at {address} no longer matches live Card; re-review before publishing");
+            }
+            checkpoint["applied"]["archive_revision"] = json!(view.revision);
+        }
+        let cards = serde_json::from_value(checkpoint["repair_cards"].clone())?;
+        let applied = &mut checkpoint["applied"];
+        let jobs = self.compute_proof_repair_from_applied(pw, plan, applied, verdicts, &cards)?;
+        applied["repair"] = json!(jobs.len());
+        applied["repair_jobs"] = json!(jobs);
+        save_math_checkpoint(&join(pw, "applied.json"), applied)?;
+        if ps::exists(&pending_file) {
+            save_math_checkpoint(&pending_file, &Value::Null)?;
+        }
+        let applied = &checkpoint["applied"];
+        out_last(&json!({
+            "ok": applied["ok"], "fixed": applied["fixed"], "refused": applied["refused"],
+            "parts": checkpoint["refused_parts"], "repair": applied["repair"],
+        }))
     }
 
     /// The proof repair round (Rudin pilot 2026-11-23): a fix the apply refused because it drops Links goes
@@ -2614,14 +3302,49 @@ impl Compiler {
     /// repair answer that drops Links again stays refused, and the unit keeps its named obligation.
     fn step_proof_repair(&mut self) -> Result<()> {
         let pw = self.proof_work();
-        let out = join(&pw, "out");
         let applied_file = join(&pw, "applied.json");
         let plan_file = join(&pw, "plan.json");
         if !ps::exists(&applied_file) || !ps::exists(&plan_file) {
-            return out_last(&obj(vec![("ok", json!(true)), ("repair", json!(0)), ("jobs", json!([]))]));
+            return out_last(&json!({"ok": true, "repair": 0, "jobs": []}));
+        }
+        let _lock = math_work_lock(&pw, "proof-write.lock")?;
+        let applied = read_json(&applied_file)?;
+        if read_math_artifact(&join(&pw, "apply-pending.json"))?.is_some_and(|pending| pending.is_object()) {
+            bail!("proof apply still has pending edits");
+        }
+        if applied["repair"] == 0 {
+            return out_last(&json!({"ok": true, "repair": 0, "jobs": []}));
+        }
+        let (verdicts, hashes) = read_proof_verdicts(&join(&pw, "out"))?;
+        if let Some(jobs) = applied["repair_jobs"].as_array() {
+            if applied["verdict_hashes"].as_object() != Some(&hashes) {
+                bail!("proof answers changed since proof-apply recorded its repair jobs");
+            }
+            return out_last(&json!({"ok": true, "repair": jobs.len(), "jobs": jobs}));
+        }
+        // Legacy applied records only need a read of the refused Cards that can be repaired.
+        let addresses = proof_repair_addresses(&applied);
+        if addresses.is_empty() {
+            return out_last(&json!({"ok": true, "repair": 0, "jobs": []}));
         }
         let plan = read_json(&plan_file)?;
-        let applied = read_json(&applied_file)?;
+        let (cards, _) = read_math_cards(self.zt()?, &addresses)?;
+        let jobs = self.compute_proof_repair_from_applied(&pw, &plan, &applied, &verdicts, &cards)?;
+        out_last(&json!({"ok": true, "repair": jobs.len(), "jobs": jobs}))
+    }
+
+    fn compute_proof_repair_from_applied(
+        &self,
+        pw: &str,
+        plan: &Value,
+        applied: &Value,
+        verdicts: &[Value],
+        cards: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>> {
+        if proof_repair_addresses(applied).is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = join(pw, "out");
         let mut heads: CiMap<bool> = CiMap::new();
         for entry in pipe(&plan["units"]) {
             if truthy(&entry["model"]) {
@@ -2629,11 +3352,9 @@ impl Compiler {
             }
         }
         // Each address's last verdict: the refused text and the reviewer's reason.
-        let mut last: CiMap<Value> = CiMap::new();
-        for name in proof_answer_order(ps::child_files(&out, "p-", ".json")) {
-            for v in pipe(&read_json(&join(&out, &name))?["verdicts"]) {
-                last.insert(&field(v, "address"), v.clone());
-            }
+        let mut last = CiMap::new();
+        for verdict in verdicts {
+            last.insert(&field(verdict, "address"), verdict);
         }
         // The batch that reviewed each unit.
         let mut batch_of: CiMap<String> = CiMap::new();
@@ -2669,8 +3390,8 @@ impl Compiler {
             ));
             for r in items {
                 let address = field(r, "address");
-                let card = self.get(&json!(address), "get_card")?;
-                let before = last.get(&address).cloned().unwrap_or(Value::Null);
+                let card = math_card(cards, &address)?;
+                let before = last.get(&address).copied().unwrap_or(&Value::Null);
                 let dropped: Vec<String> = ps::list(&r["dropped_links"]).iter().map(|l| format!("[[{}]]", s(l))).collect();
                 sb.push_str(&format!("## [[{address}]]{NL}{NL}被删掉的链接：{}{NL}{NL}", dropped.join("、")));
                 if heads.get(&address).is_some() {
@@ -2688,8 +3409,8 @@ impl Compiler {
             ]));
             sent[name.as_str()] = json!({ "addresses": items.iter().map(|r| r["address"].clone()).collect::<Vec<_>>() });
         }
-        save_json(&repair_file, &sent)?;
-        out_last(&obj(vec![("ok", json!(true)), ("repair", json!(jobs.len())), ("jobs", json!(jobs))]))
+        save_math_checkpoint(&repair_file, &sent)?;
+        Ok(jobs)
     }
 
     /// The self-check of one proof review answer (`p-NN`, or a repair answer `p-NN.r1`): one fault per line, then
@@ -3153,13 +3874,15 @@ pub(crate) fn recover_theory(key: &str, chapter: &str, heads: &[Value]) -> Resul
 /// the heads that happen to exist (M0, docs/math-digest-redesign-proposal.md §6.1).
 pub(crate) fn missing_units(allocation: &Value, heads: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
-    let mut taken: Vec<String> = Vec::new();
+    let mut taken = HashSet::new();
+    let by_address = heads.iter().map(|head| (field(head, "address").to_ascii_lowercase(), head)).collect::<HashMap<_, _>>();
     for u in pipe(&allocation["units"]) {
         let id = field(u, "id");
         let address = field(u, "address");
         let form = field(u, "form");
         // The head must be a unit head (never a Theory Card) of the unit's own form, used by one unit only.
-        let head = heads.iter().find(|h| eq(&field(h, "address"), &address));
+        let canonical = address.to_ascii_lowercase();
+        let head = by_address.get(&canonical);
         let fits = head.is_some_and(|h| {
             let f = field(h, "form");
             !eq(&f, "theory") && !form.is_empty() && eq(&f, &form)
@@ -3168,10 +3891,8 @@ pub(crate) fn missing_units(allocation: &Value, heads: &[Value]) -> Vec<String> 
             out.push(format!("{id} (no address)"));
         } else if !fits {
             out.push(format!("{id} [[{address}]]"));
-        } else if taken.iter().any(|t| eq(t, &address)) {
+        } else if !taken.insert(canonical) {
             out.push(format!("{id} [[{address}]] (shares its head)"));
-        } else {
-            taken.push(address);
         }
     }
     out
@@ -3291,284 +4012,424 @@ fn math_source_fault(projection: &Value, sections: &[index::Section]) -> Option<
         .map(|leaf| format!("the source projection has no coverage for leaf {}", leaf.id))
 }
 
-/// The M1–M18 report of one book: every indexed unit and Theory Card with the rules it
-/// breaks, without writing anything. `math -Step check` writes it; the ledger's
-/// `math-check` compares the same read against the retained audit (R241).
-pub(crate) fn check_value(zt: &mut Zt, key: &str, staging: &str) -> Result<Value> {
-    let key = key.to_string();
-    {
-        let tree = read_one(zt, "get_tree", json!({ "tree": key }))?;
-        let heads: Vec<Value> = pipe(&tree["cards"])
-            .into_iter()
-            .filter(|c| eq(&field(c, "type"), "model") && !truthy(&c["facet"]) && truthy(&c["form"]))
-            .cloned()
-            .collect();
-        let models: Vec<Value> = if heads.is_empty() {
-            Vec::new()
-        } else {
-            let calls: Vec<(&str, Value)> = heads.iter().map(|h| ("get_model", json!({ "at": h["address"] }))).collect();
-            read_calls(zt, &calls)?
-        };
-        let mut faults: Vec<Value> = Vec::new();
-        let mut add = |rule: &str, address: Value, text: Value| {
-            faults.push(obj(vec![("rule", json!(rule)), ("address", address), ("text", text)]));
-        };
-        if !tree["cards"].is_array() || tree["complete"] == false {
-            add("M0", json!(key), json!("the tree read has an incomplete Card denominator"));
-        }
-        let manifest = read_math_artifact(&join(staging, "manifest.json"))?;
-        let type_is_math = pipe(&tree["cards"]).iter().any(|card| card["literature_type"] == "mathematics");
-        let math_required = type_is_math || !heads.is_empty()
-            || manifest.as_ref().is_some_and(|manifest| manifest["run_contract"]["variant"] == "math");
-        let work = join(staging, "math");
-        let allocation = read_math_artifact(&join(&work, "units.json"))?;
-        let index = read_math_artifact(&join(&work, "index.json"))?;
-        for (rule, fault) in math_denominator_faults(index.as_ref(), allocation.as_ref(), math_required) {
-            add(rule, json!(key), json!(fault));
-        }
-        let sections = match (&index, &manifest) {
-            (Some(index), Some(manifest)) if manifest["groups"].is_array() => {
-                match prepared_sections(staging, manifest) {
-                    Ok(sections) => {
-                        if let Some(fault) = math_source_fault(&index["projection"], &sections) {
-                            add("M19", json!(key), json!(fault));
-                        }
-                        sections
-                    }
-                    Err(error) => {
-                        add("M19", json!(key), json!(format!("incomplete prepared source: {error}")));
-                        Vec::new()
-                    }
-                }
-            }
-            (Some(_), _) if math_required => {
-                add("M19", json!(key), json!("the prepared section denominator is missing from manifest.json"));
-                Vec::new()
-            }
-            _ => Vec::new(),
-        };
-        // M0: every indexed unit of the frozen allocation is a unit head of the tree now.
-        if let Some(allocation) = &allocation {
-            for gap in missing_units(allocation, &heads) {
-                add("M0", json!(key), json!(format!("the indexed unit {gap} is not a unit of the tree")));
-            }
-            if let Some(index) = &index {
-                // M21 (P1a): every exercise has one faithful Card in its chapter's exercise group.
-                // Each chapter's own exercise group, read once with bodies (and optional retained src spans).
-                let cards_book_src = {
-                    let p = join(&join(staging, "cards-book"), "state.json");
-                    if Path::new(&p).is_file() {
-                        read_json(&p).ok().and_then(|s| s["src"].as_object().cloned()).unwrap_or_default()
-                    } else {
-                        Map::new()
-                    }
-                };
-                let manifest_groups = manifest.as_ref().map(|m| pipe(&m["groups"])).unwrap_or_default();
-                let mut by_chapter: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
-                for c in ps::list(&allocation["chapters"]) {
-                    let chapter_id = field(c, "chapter_id");
-                    let mut grp_nums: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-                    if let Some(n) = c["exercise_group"].as_i64() {
-                        grp_nums.insert(n);
-                    }
-                    for g in ps::list(&c["exercise_groups"]) {
-                        if let Some(n) = g.as_i64() {
-                            grp_nums.insert(n);
-                        }
-                    }
-                    for o in ps::list(&index["projection"]["objects"]) {
-                        if field(o, "kind") == "exercise" && field(&o["key"], "chapter") == chapter_id {
-                            for sp in ps::list(&o["statement"]) {
-                                let sec = field(sp, "section");
-                                for mg in &manifest_groups {
-                                    if let Some(n) = mg["n"].as_i64()
-                                        && pipe(&mg["sections"]).into_iter().any(|x| eq(&s(x), &sec))
-                                    {
-                                        grp_nums.insert(n);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if grp_nums.is_empty() {
-                        continue;
-                    }
-                    let in_set: Vec<String> = pipe(&tree["cards"])
-                        .into_iter()
-                        .map(|x| field(x, "address"))
-                        .filter(|a| grp_nums.iter().any(|g| *a == format!("{key}/{g}") || a.starts_with(&format!("{key}/{g}|"))))
-                        .collect();
-                    let mut cards: Vec<Value> = Vec::new();
-                    match zt.cards(&in_set, "text") {
-                        Ok(read) if tree["archive_revision"].as_u64().is_none_or(|rev| rev == read.archive_revision) => {
-                            for mut card in read.cards {
-                                let addr = field(&card, "address");
-                                if card.get("src").is_none_or(|v| !truthy(v))
-                                    && let Some(src_val) = cards_book_src.get(&addr)
-                                {
-                                    card["src"] = src_val.clone();
-                                }
-                                cards.push(card);
-                            }
-                        }
-                        Ok(_) => add("M21", json!(key), json!(format!("exercise Card read for {chapter_id} changed archive revision"))),
-                        Err(error) => add("M21", json!(key), json!(format!("incomplete exercise Card read for {chapter_id}: {error}"))),
-                    }
-                    by_chapter.insert(chapter_id, cards);
-                }
-                let lines = |file: &str| sections.iter().find(|section| section.file == file)
-                    .map(|section| section.lines.clone()).unwrap_or_default();
-                let cards_of = |chapter: &str| by_chapter.get(chapter).cloned().unwrap_or_default();
-                for f in exercise_faults(&index["projection"], &cards_of, &lines) {
-                    add("M21", json!(key), json!(f));
-                }
-            }
-        }
-        for (i, head) in heads.iter().enumerate() {
-            let model = models.get(i).cloned().unwrap_or(Value::Null);
-            let form = field(head, "form");
-            let address = field(head, "address");
-            let card = read_one(zt, "get_card", json!({ "at": address }))?;
-            let body = field(&card, "body");
-            let at = || json!(address);
-            if model["head"]["address"].as_str() != Some(address.as_str())
-                || !model["parts"].is_array() || !model["math"].is_object()
-                || !card["body"].is_string()
-            {
-                add("M0", at(), json!("the math Model or Card read is incomplete"));
-                continue;
-            }
-            if eq(&form, "theory") {
-                for f in pipe(&model["math"]["faults"]) {
-                    add("M17", at(), f["fix"].clone());
-                }
-                for c in pipe(&model["math"]["cycle"]) {
-                    add("M4", at(), c["fix"].clone());
-                }
-                if crate::report::is_placeholder(&field(&card, "title"), &body) {
-                    add("M1", at(), json!("Theory Card still holds 待写"));
-                }
-                continue;
-            }
-            let result = is_in(&form, RESULTS);
-            let formal = eq(&field(head, "level"), "formal");
-            // M1: one claim in the title, no skeleton left.
-            let title = field(&card, "title");
-            if crate::report::is_placeholder(&title, &body) {
-                add("M1", at(), json!("the unit still holds 待写"));
-            }
-            if ps::len16(&title) > 40 {
-                add("M1", at(), json!(format!("title over 40 characters: {title}")));
-            }
-            // M2: labels.
-            let labels: Vec<String> = pipe(&model["math"]["labels"]).into_iter().map(s).collect();
-            if result && !labels.iter().any(|l| STARTS_H.is_match(l)) {
-                add("M2", at(), json!("a result labels its hypotheses (H1), (H2), …"));
-            }
-            if eq(&form, "definition") && !labels.iter().any(|l| STARTS_C.is_match(l)) {
-                add("M2", at(), json!("a definition labels its clauses (C1), (C2), …"));
-            }
-            // M3: reach-in.
-            for r in pipe(&model["build"]["reach_in"]) {
-                add("M3", at(), r["fix"].clone());
-            }
-            for c in pipe(&model["build"]["closure"]) {
-                add("M3", at(), c["fix"].clone());
-            }
-            // M5: each hypothesis used in a proof part, or explained by its role part.
-            let parts = pipe(&model["parts"]);
-            let proof: Vec<&&Value> = parts.iter().filter(|p| M5_FACET.is_match(&field(p, "facet"))).collect();
-            if result && formal && !proof.is_empty() {
-                let text = proof.iter().map(|p| format!("{}\n{}", field(p, "title"), field(p, "body"))).collect::<Vec<_>>().join("\n");
-                for h in labels.iter().filter(|l| STARTS_H.is_match(l)) {
-                    let used = Regex::new(&format!(r"(?i)\b{h}\b"))?;
-                    if !used.is_match(&text) {
-                        add("M5", at(), json!(format!("hypothesis {h} appears in no proof step and no 假设作用 part")));
-                    }
-                }
-            }
-            // M6, M7, M13, M14: the unit report.
-            for f in pipe(&model["math"]["faults"]) {
-                let kind = field(f, "fault");
-                let rule = if eq(&kind, "no_example") || eq(&kind, "no_nonexample") {
-                    "M6"
-                } else if eq(&kind, "no_intuition") || eq(&kind, "no_plan") {
-                    "M7"
-                } else if eq(&kind, "over_budget") {
-                    "M13"
-                } else {
-                    "M14"
-                };
-                add(rule, at(), f["fix"].clone());
-            }
-            // M8: the proof plan names its method.
-            for p in parts.iter().filter(|p| PLAN_FACET.is_match(&field(p, "facet"))) {
-                if !METHODS.is_match(&format!("{}\n{}", field(p, "title"), field(p, "body"))) {
-                    add("M8", p["address"].clone(), json!("the proof plan names no method (直接, 反证, 逆否, 归纳, 构造, 分情形, 对角线)"));
-                }
-            }
-            // M9: a formal result states its symbols (the setting's 符号表) or cites the notation table.
-            if result && formal {
-                let all = parts.iter().map(|p| field(p, "body")).collect::<Vec<_>>().join("\n");
-                if !all.contains("符号表") && !pipe(&model["build"]["cited"]).into_iter().any(|c| NOTATION_TITLE.is_match(&field(c, "title"))) {
-                    add("M9", at(), json!("no symbol table in the premises and no Link to the notation table"));
-                }
-            }
-            // M10: a supplied part is marked.
-            for p in parts.iter().filter(|p| CONTRAST_FACET.is_match(&field(p, "facet"))) {
-                let b = field(p, "body");
-                if b.contains('补') && !MARKED.is_match(&b) {
-                    add("M10", p["address"].clone(), json!("a supplied item carries the mark （补：书中未给）"));
-                }
-            }
-            // M12: an exercise answer stands under ## 答案.
-            for p in parts.iter().filter(|p| EXERCISE_FACET.is_match(&field(p, "facet"))) {
-                let b = field(p, "body");
-                if b.contains("答案") && !ANSWER_HEADING.is_match(&b) {
-                    add("M12", p["address"].clone(), json!("an exercise answer stands under ## 答案"));
-                }
-            }
-            // M16: the Model Card states the proof idea in one sentence.
-            if let Some(m) = IDEA.captures(&body) {
-                let idea = INLINE_MATH.replace_all(&m[1], "x");
-                if SENTENCE_END.find_iter(&idea).count() > 1 {
-                    add("M16", at(), json!("the Model Card states the proof idea in more than one sentence"));
-                }
-            }
-        }
-        let mut by_rule: CiMap<i64> = CiMap::new();
-        for f in &faults {
-            bump(&mut by_rule, &field(f, "rule"));
-        }
-        let mut forms: CiMap<i64> = CiMap::new();
-        for h in &heads {
-            bump(&mut forms, &field(h, "form"));
-        }
-        // Blocking: M0, M19 and M21 (P1a), and an M1 placeholder (a long title is advice).
-        let blocking = faults.iter().filter(|f| is_in(&field(f, "rule"), &["M0", "M19", "M21"]) || (eq(&field(f, "rule"), "M1") && field(f, "text").contains("待写"))).count();
-        let units = heads.iter().filter(|h| !eq(&field(h, "form"), "theory")).count();
-        let theories = heads.iter().filter(|h| eq(&field(h, "form"), "theory")).count();
-        let report = obj(vec![
-            ("key", json!(key)),
-            ("units", json!(units)),
-            ("theories", json!(theories)),
-            ("forms", counts(&forms)),
-            ("faults", json!(faults.len())),
-            ("blocking", json!(blocking)),
-            ("by_rule", counts(&by_rule)),
-            ("list", json!(faults)),
-        ]);
-        Ok(report)
-    }
+struct MathSnapshot {
+    archive: MathArchiveView,
+    tree: Value,
+    tree_models: Value,
+    cards: HashMap<String, Value>,
+    manifest: Option<Value>,
+    allocation: Option<Value>,
+    index: Option<Value>,
+    sections: Result<Vec<index::Section>, String>,
+    cards_book_src: Map<String, Value>,
 }
 
-/// Write the M1–M18 report and its Markdown view, and answer with the step's last line.
+/// A bounded model read, with a distinct outcome when the reply cap requires a smaller request.
+fn read_math_models(zt: &mut Zt, args: Value) -> Result<Option<Value>> {
+    use zt_check::mcp::{reply_error, reply_text};
+
+    let mut raw = zt.request("get_tree_models", args)?;
+    if let Some(message) = reply_error(&raw) {
+        let fault = calls::refusal_of(&raw).or_else(|| serde_json::from_str::<Value>(&reply_text(&raw)).ok());
+        match fault.as_ref().and_then(|fault| fault["code"].as_str()) {
+            Some("read_limit") => return Ok(None),
+            Some("revision_drift") => bail!("changing view: math model snapshot: {message}"),
+            _ => bail!("get_tree_models: {message}"),
+        }
+    }
+    let value = match raw.get_mut("result").and_then(|result| result.get_mut("structuredContent"))
+        .map(Value::take).unwrap_or(Value::Null)
+    {
+        Value::Null => serde_json::from_str(&reply_text(&raw)).context("get_tree_models reply is not JSON")?,
+        value => value,
+    };
+    Ok(Some(value))
+}
+
+fn read_math_models_in_chunks(zt: &mut Zt, key: &str, tree: &Value, revision: u64) -> Result<Value> {
+    let cards = tree["cards"].as_array().context("math tree read has no Cards")?;
+    if tree["complete"] != true {
+        bail!("cannot enumerate Model heads from an incomplete math tree read");
+    }
+    let heads = cards.iter().filter(|card| card["type"] == "model" && card["facet"].is_null())
+        .map(|card| card["address"].as_str().filter(|at| !at.is_empty())
+            .context("math tree Model head has no address"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut width = heads.len().div_ceil(2).max(1);
+    let mut archive: Option<MathArchiveView> = None;
+    let mut models = Vec::with_capacity(heads.len());
+    let mut head_cards = Map::new();
+    while models.len() < heads.len() {
+        let start = models.len();
+        let chunk = &heads[start..(start + width).min(heads.len())];
+        let Some(mut reply) = read_math_models(zt, json!({
+            "tree": key, "heads": chunk, "include_bodies": true, "expected_archive_revision": revision,
+        }))? else {
+            if chunk.len() == 1 {
+                bail!("get_tree_models read_limit for Model head {}", chunk[0]);
+            }
+            width = chunk.len() / 2;
+            continue;
+        };
+        let observed = MathArchiveView::from_response(&reply)?;
+        if observed.revision != revision {
+            bail!("changing view: math tree revision {revision}, model chunk revision {}", observed.revision);
+        }
+        if let Some(expected) = &archive {
+            expected.require_same(&observed)?;
+        } else {
+            archive = Some(observed);
+        }
+        if reply["complete"] != true || !reply["missing"].as_array().is_some_and(Vec::is_empty)
+            || reply["count"].as_u64() != Some(chunk.len() as u64)
+        {
+            bail!("incomplete math Model chunk for {key:?}");
+        }
+        let rows = reply["models"].take();
+        let mut bodies = reply["head_cards"].take();
+        let Value::Array(rows) = rows else { bail!("math Model chunk has no models") };
+        let bodies = bodies.as_object_mut().context("math Model chunk has no head_cards")?;
+        if rows.len() != chunk.len() || bodies.len() != chunk.len() {
+            bail!("math Model chunk count does not match the requested heads");
+        }
+        for (&at, model) in chunk.iter().zip(rows) {
+            let body = bodies.remove(at).with_context(|| format!("math Model chunk has no Card for {at}"))?;
+            if model["head"]["address"] != at || head_cards.insert(at.to_owned(), body).is_some() {
+                bail!("unexpected or duplicate math Model chunk head {at}");
+            }
+            models.push(model);
+        }
+    }
+    let archive = match archive {
+        Some(archive) => archive,
+        None => MathArchiveView::from_response(&zt.archive_view()?)?,
+    };
+    if archive.revision != revision {
+        bail!("changing view: math tree revision {revision}, archive revision {}", archive.revision);
+    }
+    Ok(json!({
+        "tree": key, "archive_identity": archive.identity, "archive_revision": revision,
+        "complete": true, "missing": [], "count": models.len(), "models": models, "head_cards": head_cards,
+    }))
+}
+
+fn load_math_snapshot(zt: &mut Zt, key: &str, staging: &str) -> Result<MathSnapshot> {
+    let mut read_view = || {
+        let tree_models = read_math_models(zt, json!({"tree": key, "include_bodies": true}))?;
+        // The tree also supplies model forms and the root's literature type for M0.
+        let tree = zt.call("get_tree", json!({"tree": key}))?;
+        let revision = tree["archive_revision"].as_u64().context("math tree read has no archive revision")?;
+        let tree_models = match tree_models {
+            Some(models) => models,
+            None => read_math_models_in_chunks(zt, key, &tree, revision)?,
+        };
+        let archive = MathArchiveView::from_response(&tree_models)?;
+        if revision != archive.revision {
+            bail!("changing view: model snapshot revision {}, tree revision {revision}", archive.revision);
+        }
+        let addresses = pipe(&tree["cards"]).into_iter().filter(|card| card["type"] != "model")
+            .map(|card| field(card, "address")).collect::<Vec<_>>();
+        let (cards, card_view) = match read_math_cards(zt, &addresses) {
+            Ok(read) => read,
+            Err(error) if util::is_changing_view(&error) => return Err(error),
+            Err(error) => {
+                // A rename can surface as a missing address in the first Card chunk.
+                // Check the fence before treating it as an incomplete stable snapshot.
+                let current = MathArchiveView::from_response(&zt.archive_view()?)?;
+                archive.require_same(&current)?;
+                return Err(error);
+            }
+        };
+        archive.require_same(&card_view)?;
+        Ok((archive, tree_models, tree, cards))
+    };
+    let mut waits = [1, 2].into_iter();
+    let (archive, tree_models, tree, cards) = loop {
+        match read_view() {
+            Ok(view) => break view,
+            Err(error) if util::is_changing_view(&error) => {
+                let Some(seconds) = waits.next() else {
+                    util::emit_err(&format!("{error:#}"));
+                    bail!("math snapshot for {key:?} could not stay on one archive revision across three reads");
+                };
+                util::emit_err(&format!("changing view; reading again in {seconds} s: {error:#}"));
+                std::thread::sleep(std::time::Duration::from_secs(seconds));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let manifest = read_math_artifact(&join(staging, "manifest.json"))?;
+    let work = join(staging, "math");
+    let allocation = read_math_artifact(&join(&work, "units.json"))?;
+    let index = read_math_artifact(&join(&work, "index.json"))?;
+    let sections = match (&index, &manifest) {
+        (Some(_), Some(manifest)) if manifest["groups"].is_array() => {
+            prepared_sections(staging, manifest).map_err(|error| format!("incomplete prepared source: {error}"))
+        }
+        _ => Ok(Vec::new()),
+    };
+    let cards_book_src = read_json(&join(&join(staging, "cards-book"), "state.json"))
+        .ok().and_then(|state| state["src"].as_object().cloned()).unwrap_or_default();
+    Ok(MathSnapshot { archive, tree, tree_models, cards, manifest, allocation, index, sections, cards_book_src })
+}
+
+fn snapshot_exercise_faults(snapshot: &MathSnapshot, key: &str, allocation: &Value, projection: &Value) -> Vec<String> {
+    let mut groups_by_section: HashMap<String, Vec<i64>> = HashMap::new();
+    if let Some(manifest) = &snapshot.manifest {
+        for group in pipe(&manifest["groups"]) {
+            if let Some(n) = group["n"].as_i64() {
+                for section in pipe(&group["sections"]) {
+                    groups_by_section.entry(s(section).to_lowercase()).or_default().push(n);
+                }
+            }
+        }
+    }
+    let mut chapter_groups: HashMap<String, BTreeSet<i64>> = HashMap::new();
+    for chapter in ps::list(&allocation["chapters"]) {
+        let groups = chapter_groups.entry(field(chapter, "chapter_id")).or_default();
+        groups.extend(chapter["exercise_group"].as_i64());
+        groups.extend(ps::list(&chapter["exercise_groups"]).into_iter().filter_map(Value::as_i64));
+    }
+    for exercise in ps::list(&projection["objects"]).into_iter().filter(|object| object["kind"] == "exercise") {
+        if let Some(groups) = chapter_groups.get_mut(&field(&exercise["key"], "chapter")) {
+            for span in ps::list(&exercise["statement"]) {
+                if let Some(numbers) = groups_by_section.get(&field(span, "section").to_lowercase()) {
+                    groups.extend(numbers.iter().copied());
+                }
+            }
+        }
+    }
+
+    let mut cards_by_group: HashMap<i64, Vec<&Value>> = HashMap::new();
+    let prefix = format!("{}/", key.to_ascii_lowercase());
+    for entry in pipe(&snapshot.tree["cards"]) {
+        let addr = field(entry, "address").to_ascii_lowercase();
+        if let Some(group) = addr.strip_prefix(&prefix).and_then(|rest| rest.split('|').next())
+            .and_then(|group| group.parse::<i64>().ok())
+            && let Some(card) = snapshot.cards.get(&addr)
+        {
+            cards_by_group.entry(group).or_default().push(card);
+        }
+    }
+    let sections = snapshot.sections.as_deref().unwrap_or_default().iter()
+        .map(|section| (section.file.as_str(), &section.lines)).collect::<HashMap<_, _>>();
+    let lines = |file: &str| sections.get(file).map(|lines| (**lines).clone()).unwrap_or_default();
+    let cards_of = |chapter: &str| chapter_groups.get(chapter).into_iter().flatten()
+        .flat_map(|n| cards_by_group.get(n).into_iter().flatten()).map(|&card| {
+            let mut card = card.clone();
+            if !truthy(&card["src"]) && let Some(src) = snapshot.cards_book_src.get(&field(&card, "address")) {
+                card["src"] = src.clone();
+            }
+            card
+        }).collect();
+    exercise_faults(projection, &cards_of, &lines)
+}
+
+/// The M0–M21 report of one book, evaluated from one archive revision.
+pub(crate) fn check_value(zt: &mut Zt, key: &str, staging: &str) -> Result<Value> {
+    evaluate_math(&load_math_snapshot(zt, key, staging)?, key)
+}
+
+fn evaluate_math(snapshot: &MathSnapshot, key: &str) -> Result<Value> {
+    let tree = &snapshot.tree;
+    let heads = pipe(&tree["cards"]).into_iter()
+        .filter(|card| eq(&field(card, "type"), "model") && !truthy(&card["facet"]) && truthy(&card["form"]))
+        .cloned().collect::<Vec<_>>();
+    let models = pipe(&snapshot.tree_models["models"]).into_iter()
+        .filter_map(|model| Some((model["head"]["address"].as_str()?, model)))
+        .collect::<HashMap<_, _>>();
+    let head_cards = &snapshot.tree_models["head_cards"];
+    let mut faults = Vec::new();
+    let mut add = |rule: &str, address: Value, text: Value| {
+        faults.push(obj(vec![("rule", json!(rule)), ("address", address), ("text", text)]));
+    };
+    if !tree["cards"].is_array() || tree["complete"] != true
+        || snapshot.tree_models["complete"] != true
+        || !snapshot.tree_models["missing"].as_array().is_some_and(Vec::is_empty)
+        || snapshot.tree_models["count"].as_u64() != Some(models.len() as u64)
+        || !head_cards.is_object()
+    {
+        add("M0", json!(key), json!("the tree read has an incomplete Card denominator"));
+    }
+    let type_is_math = pipe(&tree["cards"]).iter().any(|card| card["literature_type"] == "mathematics");
+    let math_required = type_is_math || !heads.is_empty()
+        || snapshot.manifest.as_ref().is_some_and(|manifest| manifest["run_contract"]["variant"] == "math");
+    for (rule, fault) in math_denominator_faults(snapshot.index.as_ref(), snapshot.allocation.as_ref(), math_required) {
+        add(rule, json!(key), json!(fault));
+    }
+    if let Some(index) = &snapshot.index {
+        match &snapshot.sections {
+            Ok(sections) if snapshot.manifest.as_ref().is_some_and(|manifest| manifest["groups"].is_array()) => {
+                if let Some(fault) = math_source_fault(&index["projection"], sections) {
+                    add("M19", json!(key), json!(fault));
+                }
+            }
+            Err(fault) => add("M19", json!(key), json!(fault)),
+            _ if math_required => add("M19", json!(key), json!("the prepared section denominator is missing from manifest.json")),
+            _ => {}
+        }
+    }
+    // M0: every indexed unit of the frozen allocation is a unit head of the tree now.
+    if let Some(allocation) = &snapshot.allocation {
+        for gap in missing_units(allocation, &heads) {
+            add("M0", json!(key), json!(format!("the indexed unit {gap} is not a unit of the tree")));
+        }
+        if let Some(index) = &snapshot.index {
+            for fault in snapshot_exercise_faults(snapshot, key, allocation, &index["projection"]) {
+                add("M21", json!(key), json!(fault));
+            }
+        }
+    }
+    for head in &heads {
+        let form = field(head, "form");
+        let address = field(head, "address");
+        let model = models.get(address.as_str()).copied().unwrap_or(&Value::Null);
+        let card = &head_cards[&address];
+        let body = field(card, "body");
+        let at = || json!(address);
+        if model["head"]["address"].as_str() != Some(address.as_str())
+            || !model["parts"].is_array() || !model["math"].is_object()
+            || !card["body"].is_string()
+        {
+            add("M0", at(), json!("the math Model or Card read is incomplete"));
+            continue;
+        }
+        if eq(&form, "theory") {
+            for f in pipe(&model["math"]["faults"]) {
+                add("M17", at(), f["fix"].clone());
+            }
+            for c in pipe(&model["math"]["cycle"]) {
+                add("M4", at(), c["fix"].clone());
+            }
+            if crate::report::is_placeholder(&field(card, "title"), &body) {
+                add("M1", at(), json!("Theory Card still holds 待写"));
+            }
+            continue;
+        }
+        let result = is_in(&form, RESULTS);
+        let formal = eq(&field(head, "level"), "formal");
+        // M1: one claim in the title, no skeleton left.
+        let title = field(card, "title");
+        if crate::report::is_placeholder(&title, &body) {
+            add("M1", at(), json!("the unit still holds 待写"));
+        }
+        if ps::len16(&title) > 40 {
+            add("M1", at(), json!(format!("title over 40 characters: {title}")));
+        }
+        // M2: labels.
+        let labels: Vec<String> = pipe(&model["math"]["labels"]).into_iter().map(s).collect();
+        if result && !labels.iter().any(|l| STARTS_H.is_match(l)) {
+            add("M2", at(), json!("a result labels its hypotheses (H1), (H2), …"));
+        }
+        if eq(&form, "definition") && !labels.iter().any(|l| STARTS_C.is_match(l)) {
+            add("M2", at(), json!("a definition labels its clauses (C1), (C2), …"));
+        }
+        // M3: reach-in.
+        for r in pipe(&model["build"]["reach_in"]) {
+            add("M3", at(), r["fix"].clone());
+        }
+        for c in pipe(&model["build"]["closure"]) {
+            add("M3", at(), c["fix"].clone());
+        }
+        // M5: each hypothesis used in a proof part, or explained by its role part.
+        let parts = pipe(&model["parts"]);
+        let proof: Vec<&&Value> = parts.iter().filter(|p| M5_FACET.is_match(&field(p, "facet"))).collect();
+        if result && formal && !proof.is_empty() {
+            let text = proof.iter().map(|p| format!("{}\n{}", field(p, "title"), field(p, "body"))).collect::<Vec<_>>().join("\n");
+            for h in labels.iter().filter(|l| STARTS_H.is_match(l)) {
+                let used = Regex::new(&format!(r"(?i)\b{h}\b"))?;
+                if !used.is_match(&text) {
+                    add("M5", at(), json!(format!("hypothesis {h} appears in no proof step and no 假设作用 part")));
+                }
+            }
+        }
+        // M6, M7, M13, M14: the unit report.
+        for f in pipe(&model["math"]["faults"]) {
+            let kind = field(f, "fault");
+            let rule = if eq(&kind, "no_example") || eq(&kind, "no_nonexample") {
+                "M6"
+            } else if eq(&kind, "no_intuition") || eq(&kind, "no_plan") {
+                "M7"
+            } else if eq(&kind, "over_budget") {
+                "M13"
+            } else {
+                "M14"
+            };
+            add(rule, at(), f["fix"].clone());
+        }
+        // M8: the proof plan names its method.
+        for p in parts.iter().filter(|p| PLAN_FACET.is_match(&field(p, "facet"))) {
+            if !METHODS.is_match(&format!("{}\n{}", field(p, "title"), field(p, "body"))) {
+                add("M8", p["address"].clone(), json!("the proof plan names no method (直接, 反证, 逆否, 归纳, 构造, 分情形, 对角线)"));
+            }
+        }
+        // M9: a formal result states its symbols (the setting's 符号表) or cites the notation table.
+        if result && formal {
+            let all = parts.iter().map(|p| field(p, "body")).collect::<Vec<_>>().join("\n");
+            if !all.contains("符号表") && !pipe(&model["build"]["cited"]).into_iter().any(|c| NOTATION_TITLE.is_match(&field(c, "title"))) {
+                add("M9", at(), json!("no symbol table in the premises and no Link to the notation table"));
+            }
+        }
+        // M10: a supplied part is marked.
+        for p in parts.iter().filter(|p| CONTRAST_FACET.is_match(&field(p, "facet"))) {
+            let b = field(p, "body");
+            if b.contains('补') && !MARKED.is_match(&b) {
+                add("M10", p["address"].clone(), json!("a supplied item carries the mark （补：书中未给）"));
+            }
+        }
+        // M12: an exercise answer stands under ## 答案.
+        for p in parts.iter().filter(|p| EXERCISE_FACET.is_match(&field(p, "facet"))) {
+            let b = field(p, "body");
+            if b.contains("答案") && !ANSWER_HEADING.is_match(&b) {
+                add("M12", p["address"].clone(), json!("an exercise answer stands under ## 答案"));
+            }
+        }
+        // M16: the Model Card states the proof idea in one sentence.
+        if let Some(m) = IDEA.captures(&body) {
+            let idea = INLINE_MATH.replace_all(&m[1], "x");
+            if SENTENCE_END.find_iter(&idea).count() > 1 {
+                add("M16", at(), json!("the Model Card states the proof idea in more than one sentence"));
+            }
+        }
+    }
+    let mut by_rule: CiMap<i64> = CiMap::new();
+    for f in &faults {
+        bump(&mut by_rule, &field(f, "rule"));
+    }
+    let mut forms: CiMap<i64> = CiMap::new();
+    for h in &heads {
+        bump(&mut forms, &field(h, "form"));
+    }
+    // Blocking: M0, M19 and M21 (P1a), and an M1 placeholder (a long title is advice).
+    let blocking = faults.iter().filter(|f| is_in(&field(f, "rule"), &["M0", "M19", "M21"]) || (eq(&field(f, "rule"), "M1") && field(f, "text").contains("待写"))).count();
+    let units = heads.iter().filter(|h| !eq(&field(h, "form"), "theory")).count();
+    let theories = heads.iter().filter(|h| eq(&field(h, "form"), "theory")).count();
+    let report = obj(vec![
+        ("key", json!(key)),
+        ("archive_id", snapshot.archive.identity["id"].clone()),
+        ("archive_revision", json!(snapshot.archive.revision)),
+        ("units", json!(units)),
+        ("theories", json!(theories)),
+        ("forms", counts(&forms)),
+        ("faults", json!(faults.len())),
+        ("blocking", json!(blocking)),
+        ("by_rule", counts(&by_rule)),
+        ("list", json!(faults)),
+    ]);
+    Ok(report)
+}
+
+/// Write the M0–M21 report and its Markdown view, and answer with the step's last line.
 pub(crate) fn check_report(zt: &mut Zt, key: &str, out: &str, staging: &str) -> Result<Value> {
     let report = check_value(zt, key, staging)?;
+    write_check_report(&report, key, out)
+}
+
+pub(crate) fn write_check_report(report: &Value, key: &str, out: &str) -> Result<Value> {
     let units = report["units"].clone();
     let theories = report["theories"].clone();
     let faults = report["faults"].as_u64().unwrap_or_default();
-    save_json(&join(out, "math-audit.json"), &report)?;
+    save_json(&join(out, "math-audit.json"), report)?;
     let mut md = format!("# 数学规则审计：{key}{NL}{NL}");
     md.push_str(&format!("单元 {units} 个，理论卡 {theories} 张，问题 {faults} 处。{NL}{NL}"));
     md.push_str(&format!("| 规则 | 数量 |{NL}| --- | --- |{NL}"));
@@ -3616,8 +4477,10 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     };
     // -CoreBudget is a parameter of the script that no step uses.
     a.int_or("CoreBudget", 3)?;
-    let manifest = read_json(&join(&p.staging, "manifest.json"))?;
-    let key = field(&manifest, "citation_key");
+    let manifest_path = join(&p.staging, "manifest.json");
+    let manifest = read_json(&manifest_path)?;
+    let key = manifest["citation_key"].as_str().filter(|key| !key.trim().is_empty())
+        .with_context(|| format!("{manifest_path} requires a non-empty citation_key"))?.to_owned();
     let title = field(&manifest, "book_title");
     // R328 (§15.2): a math step that allocates a job or writes Cards in the book's Literature tree
     // stops before its first file or Card when that tree is locked by the owner. `index` and `docs`
@@ -3628,7 +4491,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         None
     } else {
         let mut client = crate::zt::start()?;
-        if let Some(refusal) = crate::lockcheck::preflight(&mut client, "math", &p.step, &key)? {
+        if let Some(refusal) = crate::lockcheck::preflight_strict(&mut client, "math", &p.step, &key)? {
             return crate::lockcheck::stop("math", &refusal);
         }
         Some(client)
@@ -4227,6 +5090,245 @@ mod tests {
             FixJudgement::Refused { why, .. } => assert!(why.contains("R3"), "expected R3 refusal on in-place broken text, got: {why}"),
             other => panic!("expected Refused on broken in-place fix, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn canonical_exercise_titles_accept_chapter_and_section_qualifiers() {
+        for (title, label) in [
+            ("习题 1（2）：题目", "1"),
+            ("习题 1 ( 2 )：题目", "1"),
+            ("习题 1（Ch. 2）：题目", "1"),
+            ("习题 1 (Ch. 2): 题目", "1"),
+            ("习题 1（第 2 章）：题目", "1"),
+            ("第 10 节问题 1*：题目", "10.1"),
+            ("第 A 节问题 2. *：题目", "A.2"),
+        ] {
+            assert_eq!(source::canonical_exercise_label("ch2", title).as_deref(), Some(label), "{title}");
+        }
+        assert_eq!(source::canonical_exercise_label("ch2", "习题 1 文献附注：题目"), None);
+        assert_eq!(source::canonical_exercise_label("ch2", "习题 ..：题目"), None);
+    }
+
+    #[test]
+    fn exercise_labels_use_source_spans_and_visit_chapters_once() {
+        let projection = json!({"objects": [
+            {"id": "ch2:exercise:9.1", "kind": "exercise", "key": {"chapter": "ch2", "label": "9.1"}, "statement": [{"section": "s02.md", "line": 1, "end": 1}]},
+            {"id": "ch3:exercise:1", "kind": "exercise", "key": {"chapter": "ch3", "label": "1"}, "statement": [{"section": "s03.md", "line": 1, "end": 1}]},
+            {"id": "ch2:exercise:10.2", "kind": "exercise", "key": {"chapter": "ch2", "label": "10.2"}, "statement": [{"section": "s02.md", "line": 2, "end": 2}]}
+        ]});
+        let lines = |file: &str| match file {
+            "s02.md" => vec!["9.1. 证明每个有限集合都是紧的。".to_string(), "10.2. 证明每个开集都是其内部。".to_string()],
+            "s03.md" => vec!["1. 证明有限集的任意子集也是有限集。".to_string()],
+            _ => Vec::new(),
+        };
+        for title in ["问题 1：有限集合", "习题 1（2）：有限集合", "第 10 节问题 1*：有限集合"] {
+            let visits = std::cell::RefCell::new(Vec::new());
+            let cards_of = |chapter: &str| {
+                visits.borrow_mut().push(chapter.to_string());
+                match chapter {
+                    "ch2" => vec![
+                        json!({"address": "k/2|a", "title": title, "body": "**题目**：证明每个有限集合都是紧的。\n\n来源：[[k]] s02.md:1"}),
+                        json!({"address": "k/2|b", "title": "第 10 节问题 2*：开集", "body": "**题目**：证明每个开集都是其内部。"}),
+                    ],
+                    "ch3" => vec![
+                        json!({"address": "k/3|a", "title": "习题 1（Ch. 3）：有限集", "body": "**题目**：证明有限集的任意子集也是有限集。"}),
+                    ],
+                    _ => Vec::new(),
+                }
+            };
+            let faults = exercise_faults(&projection, &cards_of, &lines);
+            assert!(faults.is_empty(), "{title}: {faults:?}");
+            assert_eq!(visits.into_inner(), ["ch2", "ch3"]);
+        }
+    }
+
+    #[test]
+    fn section_prefixed_exercise_titles_match_bare_labels_and_chapter_spans() {
+        for (title, printed, locator) in [
+            ("第 10 节问题 1*：题目", "1", None),
+            ("问题 1：题目", "10.1", None),
+            ("第 10 节问题 1*：题目", "9.2", Some("s02.md:1")),
+        ] {
+            let projection = json!({"objects": [{
+                "id": format!("ch2:exercise:{printed}"), "kind": "exercise",
+                "key": {"chapter": "ch2", "label": printed},
+                "statement": [{"section": "s02.md", "line": 1, "end": 1}],
+            }]});
+            let cards = |_: &str| vec![json!({"address": "k/2|a", "title": title,
+                "body": "**题目**：证明每个有限集合都是紧的。", "src": locator})];
+            let lines = |_: &str| vec![format!("{printed}. 证明每个有限集合都是紧的。")];
+            let faults = exercise_faults(&projection, &cards, &lines);
+            assert!(faults.is_empty(), "{title} / {printed}: {faults:?}");
+        }
+    }
+
+    #[test]
+    fn exercise_labels_still_block_missing_duplicates_and_ambiguous_locators() {
+        let mut projection = json!({"objects": [
+            {"id": "ch2:exercise:9.1", "kind": "exercise", "key": {"chapter": "ch2", "label": "9.1"}, "statement": [{"section": "s02.md", "line": 1, "end": 1}]}
+        ]});
+        let lines = |_: &str| vec!["9.1. 证明每个有限集合都是紧的。".to_string()];
+        let exact = json!({"address": "k/2|a", "title": "习题 9.1：有限集合", "body": "**题目**：证明每个有限集合都是紧的。"});
+        let bare = json!({"address": "k/2|b", "title": "问题 1：有限集合", "body": "**题目**：证明每个有限集合都是紧的。", "src": "s02.md:1"});
+        let missing = exercise_faults(&projection, &|_| Vec::new(), &lines);
+        assert_eq!(missing, ["exercise ch2:exercise:9.1 has no Card"]);
+        let duplicate = exercise_faults(&projection, &|_| vec![exact.clone(), bare.clone()], &lines);
+        assert_eq!(duplicate, ["exercise ch2:exercise:9.1 has 2 Cards: k/2|a, k/2|b"]);
+
+        projection["objects"].as_array_mut().unwrap().push(json!({
+            "id": "ch2:exercise:10.1", "kind": "exercise", "key": {"chapter": "ch2", "label": "10.1"},
+            "statement": [{"section": "s02.md", "line": 1, "end": 1}],
+        }));
+        let ambiguous = exercise_faults(&projection, &|_| vec![bare.clone()], &lines);
+        assert!(ambiguous.iter().any(|fault| fault.contains("ambiguous exercise label 1")), "{ambiguous:?}");
+        assert_eq!(ambiguous.iter().filter(|fault| fault.ends_with("has no Card")).count(), 2);
+
+        let mut no_source = bare;
+        no_source["src"] = Value::Null;
+        let unsupported = exercise_faults(&projection, &|_| vec![no_source.clone()], &lines);
+        assert_eq!(unsupported.iter().filter(|fault| fault.ends_with("has no Card")).count(), 2);
+    }
+
+    #[test]
+    fn boundary_settlement_checks_kept_candidates_against_review_and_checkpoint() {
+        let at = "k/1|a";
+        let target = "k/1|b";
+        let mut card = json!({"address": target, "card_id": "card-a", "title": "Example", "body": "See [[K/2|e|d]]."});
+        let reviewed = calls::authored_fingerprint(&card);
+        let kept = json!({"address": at, "card_id": "card-a", "reviewed_fingerprint": reviewed});
+        let original = json!({"fingerprint": reviewed, "card_id": "card-a"});
+        assert_eq!(
+            verify_boundary_candidate_fingerprint(&kept, None, &card, &BTreeMap::new(), at, target).unwrap(),
+            reviewed,
+        );
+
+        let moves = [json!({"moved": {"K/2|e|d": "K/2|e|c"}}), json!({"moved": {"K/2|e|c": "K/2|e|b"}})];
+        let back = settle_rename_back(&moves, &HashSet::new());
+        card["body"] = json!("See [[K/2|e|b]].");
+        assert_eq!(
+            verify_boundary_candidate_fingerprint(&kept, Some(&original), &card, &back, at, target).unwrap(),
+            reviewed,
+        );
+
+        card["body"] = json!("Changed after review. See [[K/2|e|b]].");
+        let error = verify_boundary_candidate_fingerprint(&kept, None, &card, &back, at, target).unwrap_err();
+        assert_eq!(error.to_string(), "boundary candidate \"k/1|a\" at \"k/1|b\" changed since boundary review");
+
+        let mut legacy = kept;
+        legacy["reviewed_fingerprint"] = json!("");
+        let error = verify_boundary_candidate_fingerprint(&legacy, Some(&original), &card, &back, at, target).unwrap_err();
+        assert_eq!(error.to_string(), "boundary candidate \"k/1|a\" at \"k/1|b\" changed since settlement began");
+
+        // Deleting |y produces simultaneous moves |aa -> |z and |z -> |y (|aa sorts before |z).
+        let moves = vec![json!({"moved": {"K/2|aa": "K/2|z", "K/2|z": "K/2|y"}})];
+        let back_z = settle_rename_back(&moves, &HashSet::new());
+        assert_eq!(back_z.get("K/2|y").map(String::as_str), Some("K/2|z"));
+        assert_eq!(back_z.get("K/2|z").map(String::as_str), Some("K/2|aa"));
+    }
+
+    #[test]
+    fn boundary_delete_verification_rejects_changed_text_with_the_same_card_id() {
+        let address = "k/1|a";
+        let mut card = json!({"address": address, "card_id": "card-a", "title": "Example", "body": "See [[K/2|e|d]]."});
+        let reviewed = calls::authored_fingerprint(&card);
+        let preview = json!({"archive_revision": 42});
+        let back = BTreeMap::from([("K/2|e|b".into(), "K/2|e|d".into())]);
+        card["body"] = json!("See [[K/2|e|b]].");
+        let verify = |record: Value, card: Value| {
+            verify_boundary_delete_targets(
+                &json!({"archive_id": "archive-a", "records": [record]}),
+                &preview,
+                &back,
+                |addresses| {
+                    assert_eq!(addresses, &[address.to_owned()]);
+                    Ok((HashMap::from([(address.to_owned(), card)]),
+                        MathArchiveView { identity: json!({"id": "archive-a"}), revision: 42 }))
+                },
+            )
+        };
+        let mut record = json!({"target": address, "card_id": "card-a", "reviewed_fingerprint": reviewed, "removed": reviewed});
+        verify(record.clone(), card.clone()).unwrap();
+        card["body"] = json!("Changed after review. See [[K/2|e|b]].");
+        let error = verify(record.clone(), card.clone()).unwrap_err();
+        assert_eq!(error.to_string(), "boundary candidate k/1|a changed after review; re-review before deleting");
+
+        let mut legacy = record.clone();
+        legacy["reviewed_fingerprint"] = Value::Null;
+        assert!(verify(legacy, card.clone()).unwrap_err().to_string().contains("changed after review"));
+
+        record["removed"] = json!(calls::authored_fingerprint(&card));
+        assert!(verify(record, card).unwrap_err().to_string().contains("changed after review"));
+    }
+
+    #[test]
+    fn settle_rename_journal_keeps_prior_attempts_and_composes_moves_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settle-moves.jsonl");
+        let path = path.to_str().unwrap();
+        let legacy = json!({"i": 0, "attempt": "first", "moved": {"k/1|d": "k/1|c", "k/1|c": "k/1|b"}});
+        append_settle_journal(path, std::slice::from_ref(&legacy)).unwrap();
+        let first_bytes = std::fs::read(path).unwrap();
+        let deletions = [
+            json!({"op_key": "second", "address": "k/1|a", "moved": {"k/1|c": "k/1|b", "k/1|b": "k/1|a"}}),
+            json!({"op_key": "third", "address": "k/1|z", "moved": {}}),
+        ];
+        let mut moves = read_settle_journal(path).unwrap();
+        assert_eq!(resolve_settle_address("k/1|d", &moves), "k/1|c");
+        sync_settle_moves(path, &mut moves, &deletions).unwrap();
+        let full_bytes = std::fs::read(path).unwrap();
+        assert!(full_bytes.starts_with(&first_bytes));
+        let mut recovered = read_settle_journal(path).unwrap();
+        sync_settle_moves(path, &mut recovered, &deletions).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), full_bytes);
+        assert_eq!(recovered[0], legacy);
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(resolve_settle_address("k/1|d", &recovered), "k/1|b");
+        assert_eq!(resolve_settle_address("k/1|c", &recovered), "k/1|a");
+    }
+
+    #[test]
+    fn boundary_operations_freeze_stable_keys_and_keep_linked_pairs_in_one_chunk() {
+        let unit = "k/1|a";
+        let batch = [json!(unit)];
+        let example = json!({"unit": unit, "example": {"title": "例子", "body": "例子的正文。"}});
+        let mut items = vec![example; 63];
+        items.push(json!({
+            "unit": unit, "hypothesis": "H1", "title": "假设的作用", "role": "假设用于第一步。",
+            "counterexample": {"title": "反例", "body": "去掉假设后的反例。", "supplied": true},
+        }));
+        let answer = json!({"items": items});
+        let (ops, skipped) = plan_boundary_ops("run", "b-01", &batch, &answer, false).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(ops, plan_boundary_ops("run", "b-01", &batch, &answer, false).unwrap().0);
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let state_file = state_file.to_str().unwrap();
+        save_math_checkpoint(state_file, &json!({"apply_ops": {"b-01": {"operations": ops}}})).unwrap();
+        assert_eq!(read_json(state_file).unwrap()["apply_ops"]["b-01"]["operations"], json!(ops));
+        assert_eq!(ops.iter().map(|op| field(op, "op_key")).collect::<HashSet<_>>().len(), 65);
+        assert_eq!(math_batch_ranges(&ops).unwrap(), [0..63, 63..65]);
+        let pair = math_batch_items(&ops[63..65]);
+        assert_eq!(ops[64]["partner_ref"], pair[0]["client_ref"]);
+        let link = format!("[[@@{}]]", field(&pair[0], "client_ref"));
+        assert!(field(&pair[1]["arguments"], "body").contains(&link));
+
+        let mut changed = answer.clone();
+        changed["items"][63]["counterexample"]["body"] = json!("另一段反例正文。");
+        let (changed_ops, _) = plan_boundary_ops("run", "b-01", &batch, &changed, false).unwrap();
+        assert_eq!(ops[62]["op_key"], changed_ops[62]["op_key"]);
+        assert_ne!(ops[63]["op_key"], changed_ops[63]["op_key"]);
+        assert_ne!(ops[64]["op_key"], changed_ops[64]["op_key"]);
+        let (without_supplied, skipped) = plan_boundary_ops("run", "b-01", &batch, &answer, true).unwrap();
+        assert_eq!(skipped, 1);
+        assert!(without_supplied[63]["partner_ref"].is_null());
+
+        let mut bytes_bound = vec![ops[0].clone(), ops[63].clone(), ops[64].clone()];
+        bytes_bound[0]["arguments"]["body"] = json!("a".repeat(MATH_BATCH_BYTES - 40));
+        assert_eq!(math_batch_ranges(&bytes_bound).unwrap(), [0..1, 1..3]);
+
+        let mut oversized = ops[63..65].to_vec();
+        oversized[0]["arguments"]["body"] = json!("a".repeat(MATH_BATCH_BYTES));
+        assert!(math_batch_ranges(&oversized).unwrap_err().to_string().contains("authored bytes"));
     }
 
     #[test]

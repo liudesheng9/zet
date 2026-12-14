@@ -185,7 +185,11 @@ fn slice1_create_seed_allocate_and_grammar() {
     }
 
     // 9. Schema v5, coord::check, link check, and parent-first dump ordering.
-    let status = scratch.cmd().arg("status").output().expect("zt status");
+    let status = scratch
+        .cmd()
+        .args(["status", "--check-coords"])
+        .output()
+        .expect("zt status --check-coords");
     let status_out = String::from_utf8_lossy(&status.stdout);
     assert!(status.status.success(), "{status_out}");
     assert!(status_out.contains("coordinates: ok"), "{status_out}");

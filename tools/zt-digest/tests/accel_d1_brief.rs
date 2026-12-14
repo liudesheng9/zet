@@ -303,7 +303,7 @@ fn d1_brief_batch_cache_matches_uncached_model_context_and_reduces_rpcs() {
     assert_eq!(count_tool(&trace, "get_tree"), 1, "get_tree called once for Curr2025 only: {trace:?}");
     let preflight_calls = trace
         .iter()
-        .filter(|e| e["tool"] == "get_cards" && e["address_count"] == 1)
+        .filter(|e| e["tool"] == "get_cards" && e["address_count"] == 1 && e["view"] == "text")
         .count();
     assert_eq!(preflight_calls, 1, "lockcheck::preflight cached per steady revision: {trace:?}");
 }

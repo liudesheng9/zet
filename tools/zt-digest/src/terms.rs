@@ -35,6 +35,7 @@ use anyhow::{Context, Result, bail};
 use std::io::Write;
 use regex::Regex;
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -53,6 +54,7 @@ static FUNCTION_WORDS: LazyLock<Regex> = LazyLock::new(|| {
 static BAD_TERM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[|`\n]").unwrap());
 static BAD_AVOID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[|`、\n]").unwrap());
 static TERM_TABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^术语表").unwrap());
+static SECTION_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)^s([0-9]+)\.md$").unwrap());
 
 const PROMPT: &str = "按以上说明选出本书的术语，写出 JSON 文件。最后只回复一行 JSON。";
 
@@ -106,7 +108,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     // locked by the owner; `precheck`, `report` and a plan without `-Apply` never ask.
     if p.step == "plan" || p.apply {
         let mut zt = crate::zt::start()?;
-        if let Some(refusal) = crate::lockcheck::preflight(&mut zt, "terms", &p.step, &key)? {
+        if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "terms", &p.step, &key)? {
             return crate::lockcheck::stop("terms", &refusal);
         }
     }
@@ -137,13 +139,32 @@ fn first(n: i64) -> Result<usize> {
     Ok(n as usize)
 }
 
-/// `Get-ChildItem -LiteralPath <dir> -Filter 's*.md' -File | Sort-Object Name`: the file names.
-fn section_files(dir: &str) -> Result<Vec<String>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SectionSort {
+    Numeric,
+    Legacy,
+}
+
+fn numeric_section_cmp(a: &str, b: &str) -> Ordering {
+    let number = |name: &str| SECTION_NAME.captures(name).and_then(|m| m[1].parse::<u64>().ok());
+    match (number(a), number(b)) {
+        (Some(a_num), Some(b_num)) => a_num.cmp(&b_num).then_with(|| ps::culture_cmp(a, b)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => ps::culture_cmp(a, b),
+    }
+}
+
+/// The `s*.md` filenames in reading order, or in the old `Sort-Object Name` order for replay.
+fn section_files(dir: &str, sort: SectionSort) -> Result<Vec<String>> {
     if !std::path::Path::new(dir).is_dir() {
         bail!("Cannot find path '{dir}' because it does not exist.");
     }
     let mut names = ps::child_files(dir, "s", ".md");
-    ps::ps_sort(&mut names, |a, b| ps::culture_cmp(a, b));
+    match sort {
+        SectionSort::Numeric => ps::ps_sort(&mut names, |a, b| numeric_section_cmp(a, b)),
+        SectionSort::Legacy => ps::ps_sort(&mut names, |a, b| ps::culture_cmp(a, b)),
+    }
     Ok(names)
 }
 
@@ -207,7 +228,7 @@ fn frequent_groups(texts: &[String], min_count: i64, max: usize) -> Vec<(String,
 
 fn plan_data(p: &Params, manifest: &Value, key: &str, work: &str, out: &str) -> Result<Value> {
     let sections = ps::join(&p.staging, "sections");
-    let files = section_files(&sections)?;
+    let files = section_files(&sections, SectionSort::Numeric)?;
     let head = format!("# 术语任务：《{}》", pstr(manifest, "book_title"));
     let scan = scan_candidates(&p.staging, manifest, &files, p.max_candidates, &head, &ps::join(out, "terms.json"), None, 6, 60)?;
     let job = ps::join(work, "job.md");
@@ -373,12 +394,21 @@ fn split_parts(sections: &str, files: &[String], explore_chars: i64) -> Result<V
 /// sections, each with its own candidates, and the explorer and merge instructions. A part keeps the
 /// frequent word groups seen at least 4 times in its own sections (at most 80).
 pub(crate) fn claimed_parts(staging: &str, max_candidates: i64, explore_chars: i64) -> Result<Value> {
+    claimed_parts_with_sort(staging, max_candidates, explore_chars, SectionSort::Numeric)
+}
+
+pub(crate) fn claimed_parts_with_sort(
+    staging: &str,
+    max_candidates: i64,
+    explore_chars: i64,
+    sort: SectionSort,
+) -> Result<Value> {
     let manifest = common::manifest(staging)?;
     let key = pstr(&manifest, "citation_key");
     let title = pstr(&manifest, "book_title");
     let out = ps::join(&ps::join(staging, "terms"), "out");
     let sections = ps::join(staging, "sections");
-    let files = section_files(&sections)?;
+    let files = section_files(&sections, sort)?;
     let split = split_parts(&sections, &files, explore_chars.max(1))?;
     let total = split.len();
     let mut parts = Vec::new();
@@ -828,6 +858,37 @@ mod tests {
         let short = staging(&[3000, 4000]);
         let one = claimed_parts(&short.path().to_string_lossy(), 160, 30000).unwrap();
         assert_eq!(one["parts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn section_files_sort_numerically_with_culture_ties_and_legacy_order() {
+        let dir = staging(&[]);
+        let sections = dir.path().join("sections");
+        for name in ["s100.md", "s99.md", "s10.md", "s2.md", "s02.md", "S3.MD", "s-notes.md", "s２.md"] {
+            std::fs::write(sections.join(name), "正文").unwrap();
+        }
+        let sections = sections.to_string_lossy();
+        let numeric = section_files(&sections, SectionSort::Numeric).unwrap();
+        assert_eq!(numeric, ["s02.md", "s2.md", "S3.MD", "s10.md", "s99.md", "s100.md", "s-notes.md", "s２.md"]);
+        let legacy = section_files(&sections, SectionSort::Legacy).unwrap();
+        let position = |name: &str| legacy.iter().position(|file| file == name).unwrap();
+        assert!(position("s100.md") < position("s99.md"));
+        assert!(position("s10.md") < position("s2.md"));
+    }
+
+    #[test]
+    fn claimed_parts_emit_numeric_explorer_ranges() {
+        let dir = staging(&[]);
+        for name in ["s100.md", "s99.md", "s10.md", "s02.md"] {
+            std::fs::write(dir.path().join("sections").join(name), "正文").unwrap();
+        }
+        let staging = dir.path().to_string_lossy();
+        let numeric = claimed_parts_with_sort(&staging, 160, 4, SectionSort::Numeric).unwrap();
+        assert_eq!(numeric["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(numeric["parts"][0]["files"], json!(["s02.md", "s10.md"]));
+        assert_eq!(numeric["parts"][1]["files"], json!(["s99.md", "s100.md"]));
+        assert!(numeric["parts"][1]["job_text"].as_str().unwrap().contains("`sections/s99.md` 到 `sections/s100.md`"));
+        assert_eq!(claimed_parts(&staging, 160, 4).unwrap(), numeric);
     }
 
     // The merge job sees every explorer row, grouped by term (case ignored), with the part that

@@ -107,7 +107,9 @@ pub fn current_child_edit_patience() -> u64 {
 }
 
 /// The read limit a program client asks its own `zt mcp` for (`ZT_READ_LIMIT_BYTES`, zt 0.53.1).
-const READ_LIMIT: usize = 64 * 1024 * 1024;
+/// - 2026-12-12 (`stein2011functional`): whole-archive `export_titles` reached ~69 MiB (`69,019,310 > 67,108,864`)
+///   and tripped 64 MiB; raised to match `src/mcp.rs`'s 256 MiB per-connection cap while keeping `MAX_REPLY_LINE` at 1 GiB.
+const READ_LIMIT: usize = 256 * 1024 * 1024;
 
 /// The longest reply line the client reads: kept well above the archive's `ZT_READ_LIMIT_BYTES` cap (256 MiB)
 /// while still bounding a runaway line.
@@ -125,18 +127,18 @@ pub const SERVICE_WAIT: Duration = Duration::from_secs(120);
 /// long enough not to spin.
 const SERVICE_POLL: Duration = Duration::from_millis(500);
 
-/// One observation may wait for `zt status`'s own bounded restart attempt (at most 30 seconds)
+/// One observation may wait for `zt status --quick`'s own bounded restart attempt (at most 30 seconds)
 /// before it counts as no observation at all.
 const SERVICE_OBSERVATION: Duration = Duration::from_secs(45);
 
-/// What one `zt status` observation reported about the service and the archive it serves.
+/// What one `zt status --quick` observation reported about the service and the archive it serves.
 #[derive(Clone, Debug)]
 pub struct ServiceFacts {
     pub up: bool,
     pub pid: Option<String>,
     pub archive_root: Option<std::path::PathBuf>,
     pub revision: Option<u64>,
-    /// The version the running daemon reports, when `zt status` names it (R332).
+    /// The version the running daemon reports, when `zt status --quick` names it (R332).
     pub version: Option<String>,
     /// R319: the previous daemon ended without a normal exit record.
     pub last_exit_abnormal: bool,
@@ -150,7 +152,7 @@ pub fn observed_service() -> Option<ServiceFacts> {
     SERVICE.lock().ok().and_then(|facts| facts.clone())
 }
 
-/// Clears any cached service observation so the next start re-observes `zt status`.
+/// Clears any cached service observation so the next start re-observes `zt status --quick`.
 pub fn invalidate_observed_service() {
     if let Ok(mut guard) = SERVICE.lock() {
         *guard = None;
@@ -158,27 +160,40 @@ pub fn invalidate_observed_service() {
 }
 
 /// One observation of the service, from the same program this client starts. `None` when the
-/// program did not answer like `zt status` at all (an isolated seam standing in for the MCP
+/// program did not answer like `zt status --quick` at all (an isolated seam standing in for the MCP
 /// server, for example, or one that does not answer within the observation bound), so a
 /// stand-in never turns into a false service state.
 pub fn observe_service(program: &str) -> Result<Option<ServiceFacts>> {
-    let Some(output) = run_bounded(program, "status", SERVICE_OBSERVATION)
-        .inspect_err(|_| invalidate_observed_service())? else {
+    let Some(output) = run_bounded(program, &["status", "--quick"], SERVICE_OBSERVATION)
+        .inspect_err(|_| invalidate_observed_service())?
+    else {
         invalidate_observed_service();
         return Ok(None);
     };
     let text = String::from_utf8_lossy(&output.stdout);
+    let Some(facts) = parse_service_status(&text) else {
+        invalidate_observed_service();
+        return Ok(None);
+    };
+    if facts.up {
+        if let Ok(mut current) = SERVICE.lock() {
+            *current = Some(facts.clone());
+        }
+    } else {
+        invalidate_observed_service();
+    }
+    Ok(Some(facts))
+}
+
+fn parse_service_status(text: &str) -> Option<ServiceFacts> {
     let field = |name: &str| {
         text.lines()
             .find_map(|line| line.trim().strip_prefix(name))
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty() && value != "<unset>")
     };
-    let Some(state) = field("state: ") else {
-        invalidate_observed_service();
-        return Ok(None);
-    };
-    let facts = ServiceFacts {
+    let state = field("state: ")?;
+    Some(ServiceFacts {
         up: state == "up",
         pid: field("pid: "),
         archive_root: field("archive_root: ").map(std::path::PathBuf::from),
@@ -193,31 +208,23 @@ pub fn observe_service(program: &str) -> Result<Option<ServiceFacts>> {
         last_exit_abnormal: text
             .lines()
             .any(|line| line.trim_start().starts_with("last_exit: abnormal")),
-    };
-    if facts.up {
-        if let Ok(mut current) = SERVICE.lock() {
-            *current = Some(facts.clone());
-        }
-    } else {
-        invalidate_observed_service();
-    }
-    Ok(Some(facts))
+    })
 }
 
-/// One bounded run of `<program> <argument>`: `None` when it did not finish in time, so a program
+/// One bounded run of `<program> <arguments>`: `None` when it did not finish in time, so a program
 /// that is not `zt` can never stall the caller. The child is killed and reaped, never left behind.
 fn run_bounded(
     program: &str,
-    argument: &str,
+    arguments: &[&str],
     timeout: Duration,
 ) -> Result<Option<std::process::Output>> {
     let mut child = Command::new(program)
-        .arg(argument)
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("failed to query `{program} {argument}`"))?;
+        .with_context(|| format!("failed to query `{program} {}`", arguments.join(" ")))?;
     let until = Instant::now() + timeout;
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
@@ -1004,6 +1011,38 @@ pub(crate) use reply_line_tests::stub_tool;
 mod reply_line_tests {
     use super::*;
 
+    #[test]
+    fn quick_status_output_supplies_service_facts() {
+        let facts = parse_service_status(concat!(
+            "state: up\r\n",
+            "pid: 42\r\n",
+            "gui: http://127.0.0.1:9000\r\n",
+            "archive_root: archive with spaces\r\n",
+            "sqlite: archive with spaces/zt.sqlite3\r\n",
+            "revision: 123\r\n",
+            "daemon: version=0.64.0 started=111 last_heartbeat=222\r\n",
+            "last_exit: abnormal pid 41 version 0.64.0\r\n",
+        ))
+        .expect("quick status");
+        assert!(facts.up);
+        assert_eq!(facts.pid.as_deref(), Some("42"));
+        assert_eq!(
+            facts.archive_root.as_deref(),
+            Some(std::path::Path::new("archive with spaces"))
+        );
+        assert_eq!(facts.revision, Some(123));
+        assert_eq!(facts.version.as_deref(), Some("0.64.0"));
+        assert!(facts.last_exit_abnormal);
+
+        let down = parse_service_status("state: down\narchive_root: <unset>\n")
+            .expect("unconfigured quick status");
+        assert!(!down.up);
+        assert!(down.archive_root.is_none());
+        assert!(down.pid.is_none());
+        assert!(down.revision.is_none());
+        assert!(!down.last_exit_abnormal);
+    }
+
     fn stub_client(
         respond: impl FnOnce(Receiver<Exchange>, Sender<std::result::Result<Value, String>>)
             + Send
@@ -1057,8 +1096,9 @@ mod reply_line_tests {
     /// limit does not bound (atkinson2015lectures: over 32 MiB).
     #[test]
     fn the_reply_line_cap_stays_above_the_read_limit_the_client_asks_for() {
+        assert_eq!(super::READ_LIMIT, 256 * 1024 * 1024, "matches zt mcp's 256 MiB ZT_READ_LIMIT_BYTES cap");
         assert!(super::MAX_REPLY_LINE > super::READ_LIMIT);
-        assert!(super::MAX_REPLY_LINE >= 64 * 1024 * 1024 * 2, "room for a whole-archive Link list");
+        assert!(super::MAX_REPLY_LINE >= 256 * 1024 * 1024 * 2, "room for a whole-archive Link list");
     }
 
     #[test]

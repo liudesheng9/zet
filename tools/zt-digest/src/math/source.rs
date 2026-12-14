@@ -44,6 +44,41 @@ static ITEM_HEADING: LazyLock<Regex> = LazyLock::new(|| {
 });
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:[.．]\d+)*").unwrap());
 
+/// Normalize the printed and rendered labels within a chapter, keeping any section prefix
+/// so the caller can try the exact label before falling back to the exercise number or span.
+pub(crate) fn canonical_exercise_label(_chapter: &str, title: &str) -> Option<String> {
+    static SECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^第\s*([0-9A-Za-z]+)\s*节").unwrap());
+    static CHAPTER_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\(\s*(?:ch\.\s*|第\s*)?[0-9]+\s*章?\s*\)|（\s*(?:ch\.\s*|第\s*)?[0-9]+\s*章?\s*）)$").unwrap()
+    });
+    let trim_suffix = |c: char| c == '*' || c == '.' || c.is_whitespace();
+    let mut label = title.trim().split(['：', ':']).next()?.trim();
+    let mut section = None;
+    if let Some(prefix) = SECTION.captures(label) {
+        section = prefix.get(1).map(|m| m.as_str());
+        label = label[prefix.get(0)?.end()..].trim_start();
+    }
+    label = label.strip_prefix("习题").or_else(|| label.strip_prefix("问题")).unwrap_or(label).trim();
+    label = label.trim_end_matches(trim_suffix);
+    if let Some(qualifier) = CHAPTER_SUFFIX.find(label) {
+        label = label[..qualifier.start()].trim_end_matches(trim_suffix);
+    }
+    if !label.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    match section {
+        Some(sec) if !label.contains('.') => Some(format!("{sec}.{label}")),
+        _ => Some(label.to_string()),
+    }
+}
+
+pub(crate) fn exercise_section_and_number(label: &str) -> (Option<&str>, &str) {
+    match label.rsplit_once('.') {
+        Some((section, number)) => (Some(section), number),
+        None => (None, label),
+    }
+}
+
 fn squeeze(text: &str) -> String {
     SPACE.replace_all(text, "").to_string()
 }
@@ -350,7 +385,14 @@ pub fn candidates(sections: &[Section]) -> Vec<Candidate> {
                 let exercise = layout.in_exercises(p);
                 let re = if exercise { &*EXERCISE_LABEL } else { &*MAIN_LABEL };
                 if let Some(m) = re.captures(&sec.lines[n - 1]) {
-                    out.push(Candidate { chapter: layout.chapter(p), exercise, label: m[1].to_string(), section: sec.file.clone(), line: n });
+                    let chapter = layout.chapter(p);
+                    let label = if exercise {
+                        let Some(label) = canonical_exercise_label(&chapter, &m[1]) else { continue };
+                        label
+                    } else {
+                        m[1].to_string()
+                    };
+                    out.push(Candidate { chapter, exercise, label, section: sec.file.clone(), line: n });
                 }
             }
         }

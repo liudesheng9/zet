@@ -57,8 +57,8 @@ fn b1_cross_connection_refile_protected_by_destination_lock_and_clean_status() {
     assert_eq!(refiled["applied"], true);
     assert_eq!(refiled["address"], handle, "cross-Connection refile keeps permanent handle");
 
-    // `zt status` must report coordinates: ok (no path mismatch!).
-    let st = scratch.cmd().arg("status").output().unwrap();
+    // The coordinate audit must accept the updated paths.
+    let st = scratch.cmd().args(["status", "--check-coords"]).output().unwrap();
     let st_out = String::from_utf8_lossy(&st.stdout);
     assert!(st.status.success() && st_out.contains("coordinates: ok"), "{st_out}");
 

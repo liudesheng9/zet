@@ -9,10 +9,16 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub use zt_check::mcp::ServiceFacts;
 
-type PoolKey = (bool, u64);
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PoolKey {
+    scope_mode: String,
+    edit_patience_ms: u64,
+    archive_id: String,
+}
 
 /// The staging folder this invocation was given, which ties its marker to one prepared run.
 static STAGING: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -26,17 +32,48 @@ thread_local! {
     static POOL: RefCell<Option<(PoolKey, zt_check::mcp::Zt)>> = const { RefCell::new(None) };
 }
 
-fn current_pool_key() -> PoolKey {
-    (
-        zt_check::mcp::scope::literature_only(),
-        zt_check::mcp::current_child_edit_patience(),
+fn current_pool_key(facts: Option<&ServiceFacts>) -> Option<PoolKey> {
+    let root = facts?.archive_root.as_deref()?;
+    let scope_mode = if zt_check::mcp::scope::literature_only() {
+        "literature"
+    } else {
+        "open"
+    };
+    Some(PoolKey {
+        scope_mode: scope_mode.to_string(),
+        edit_patience_ms: zt_check::mcp::current_child_edit_patience().saturating_mul(1000),
+        archive_id: archive_pool_identity(root)?,
+    })
+}
+
+/// Service status supplies the root. Read the persisted identity without an MCP request so an
+/// archive replaced at the same path gets a different key.
+fn archive_pool_identity(root: &Path) -> Option<String> {
+    let db = root.join("zt.sqlite3");
+    match db.try_exists() {
+        Ok(false) => {
+            let root = root.canonicalize().ok()?;
+            return Some(root.to_string_lossy().into_owned());
+        }
+        Ok(true) => {}
+        Err(_) => return None,
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
+    .ok()?;
+    conn.busy_timeout(Duration::ZERO).ok()?;
+    let id: String = conn
+        .query_row("SELECT value FROM metadata WHERE key='archive_id'", [], |row| row.get(0))
+        .ok()?;
+    (!id.trim().is_empty()).then_some(id)
 }
 
 /// Owned `zt mcp` handle that returns healthy default-scoped clients to the batch thread-local pool on Drop.
 pub struct Zt {
     inner: Option<zt_check::mcp::Zt>,
-    poolable: bool,
+    pool_key: Option<PoolKey>,
 }
 
 impl Deref for Zt {
@@ -58,8 +95,10 @@ impl Drop for Zt {
         let Some(mut client) = self.inner.take() else {
             return;
         };
-        if self.poolable && POOL_ENABLED.with(Cell::get) && client.is_alive() {
-            let key = current_pool_key();
+        if let Some(key) = self.pool_key.take()
+            && POOL_ENABLED.with(Cell::get)
+            && client.is_alive()
+        {
             POOL.with(|cell| {
                 *cell.borrow_mut() = Some((key, client));
             });
@@ -87,6 +126,33 @@ pub fn evict_pooled() {
         drop(cell.borrow_mut().take());
     });
     zt_check::mcp::invalidate_observed_service();
+}
+
+/// Emits a single elapsed-time line when the timed phase ends.
+pub struct TimingGuard {
+    label: &'static str,
+    started: Option<Instant>,
+}
+
+/// Starts the phase timer when `ZT_TIMING=1`.
+pub fn timing(label: &'static str) -> TimingGuard {
+    let enabled = std::env::var("ZT_TIMING").is_ok_and(|value| value == "1");
+    TimingGuard {
+        label,
+        started: enabled.then(Instant::now),
+    }
+}
+
+impl Drop for TimingGuard {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            crate::util::emit_err(&format!(
+                "[zt-timing] {}: {}ms",
+                self.label,
+                started.elapsed().as_millis(),
+            ));
+        }
+    }
 }
 
 fn extract_flag_value(argv: &[String], name: &str) -> Option<String> {
@@ -151,37 +217,38 @@ pub fn start() -> Result<Zt> {
 /// `--beneath <file>`): the server then refuses every write of this connection outside them.
 pub fn start_with(declarations: &[String]) -> Result<Zt> {
     let pool_enabled = POOL_ENABLED.with(Cell::get) && declarations.is_empty();
-    if pool_enabled {
-        let wanted = current_pool_key();
-        let cached = POOL.with(|cell| cell.borrow_mut().take());
-        if let Some((key, mut client)) = cached {
-            if key == wanted && client.is_alive() {
-                if let Some(facts) = zt_check::mcp::observed_service() {
-                    renew_marker(&facts);
-                }
-                return Ok(Zt {
-                    inner: Some(client),
-                    poolable: true,
-                });
-            }
-            let alive = client.is_alive();
-            drop(client);
-            if !alive {
-                zt_check::mcp::invalidate_observed_service();
-            }
+    let cached = if pool_enabled {
+        POOL.with(|cell| cell.borrow_mut().take())
+    } else {
+        None
+    };
+    // Resolve the currently configured archive even on a pool hit. An earlier status could
+    // point at a different root. Stand-ins have no observed identity and open normally.
+    let facts = match service_program() {
+        Some(program) => zt_check::mcp::ensure_service(&program, zt_check::mcp::SERVICE_WAIT)?,
+        None => None,
+    };
+    let wanted = if pool_enabled { current_pool_key(facts.as_ref()) } else { None };
+    if let Some((key, mut client)) = cached
+        && wanted.as_ref() == Some(&key)
+        && client.is_alive()
+    {
+        if let Some(facts) = &facts {
+            renew_marker(facts);
         }
+        return Ok(Zt {
+            inner: Some(client),
+            pool_key: Some(key),
+        });
     }
 
-    if let Some(program) = service_program() {
-        zt_check::mcp::ensure_service(&program, zt_check::mcp::SERVICE_WAIT)?;
-    }
     let client = zt_check::mcp::Zt::start_with(declarations)?;
-    if let Some(facts) = zt_check::mcp::observed_service() {
-        renew_marker(&facts);
+    if let Some(facts) = &facts {
+        renew_marker(facts);
     }
     Ok(Zt {
         inner: Some(client),
-        poolable: declarations.is_empty(),
+        pool_key: wanted,
     })
 }
 
@@ -255,6 +322,151 @@ pub fn now_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn drop_keeps_creation_key_and_start_reuses_only_an_exact_match() {
+        const ROOT_ENV: &str = "ZT_DIGEST_POOL_TEST_ROOT";
+        let Some(root) = std::env::var_os(ROOT_ENV).map(PathBuf::from) else {
+            // Isolate the process-wide scope, patience and service selection from other tests.
+            let root = tempfile::tempdir().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let shim = write_pool_service_shim(root.path());
+            let output = Command::new(&exe)
+                .args(["--exact", "zt::tests::drop_keeps_creation_key_and_start_reuses_only_an_exact_match", "--nocapture"])
+                .env(ROOT_ENV, root.path())
+                .env("ZT_DIGEST_POOL_TEST_EXE", &exe)
+                .env("ZT_CHECK_ZT", shim)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+
+        assert_eq!(
+            archive_pool_identity(&root).unwrap(),
+            root.canonicalize().unwrap().to_string_lossy().into_owned(),
+        );
+        let db = rusqlite::Connection::open(root.join("zt.sqlite3")).unwrap();
+        db.execute_batch("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT);
+                          INSERT INTO metadata VALUES ('archive_id', 'archive-a');").unwrap();
+
+        begin_batch_pool();
+        zt_check::mcp::scope::set_literature_only(false);
+        zt_check::mcp::child_edit_patience(7);
+        let mut expected = PoolKey {
+            scope_mode: "open".into(),
+            edit_patience_ms: 7000,
+            archive_id: "archive-a".into(),
+        };
+        let client = start_with(&[]).unwrap();
+        assert_eq!(client.pool_key.as_ref(), Some(&expected));
+        let same_version = client.server_version();
+        drop(client);
+        let client = start_with(&[]).unwrap();
+        assert_eq!(client.server_version(), same_version);
+
+        let restart = |client: Zt, wanted: &PoolKey| {
+            let version = client.server_version();
+            let created = client.pool_key.clone();
+            drop(client);
+            POOL.with(|pool| assert_eq!(pool.borrow().as_ref().map(|(key, _)| key), created.as_ref()));
+            let next = start_with(&[]).unwrap();
+            assert_eq!(next.pool_key.as_ref(), Some(wanted));
+            assert_ne!(next.server_version(), version);
+            next
+        };
+
+        zt_check::mcp::scope::set_literature_only(true);
+        expected.scope_mode = "literature".into();
+        let client = restart(client, &expected);
+        zt_check::mcp::child_edit_patience(19);
+        expected.edit_patience_ms = 19000;
+        let client = restart(client, &expected);
+        db.execute("UPDATE metadata SET value = 'archive-b' WHERE key = 'archive_id'", []).unwrap();
+        expected.archive_id = "archive-b".into();
+        drop(restart(client, &expected));
+        drain_batch_pool();
+    }
+
+    fn write_pool_service_shim(root: &Path) -> PathBuf {
+        #[cfg(windows)]
+        let (name, script) = ("zt.cmd", concat!(
+            "@echo off\r\n",
+            "set \"ZT_DIGEST_POOL_TEST_MODE=%~1\"\r\n",
+            "\"%ZT_DIGEST_POOL_TEST_EXE%\" --exact zt::tests::pool_service_fixture --nocapture\r\n",
+        ));
+        #[cfg(unix)]
+        let (name, script) = ("zt", concat!(
+            "#!/bin/sh\n",
+            "export ZT_DIGEST_POOL_TEST_MODE=\"$1\"\n",
+            "exec \"$ZT_DIGEST_POOL_TEST_EXE\" --exact zt::tests::pool_service_fixture --nocapture\n",
+        ));
+        let shim = root.join(name);
+        std::fs::write(&shim, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        shim
+    }
+
+    #[test]
+    fn pool_service_fixture() {
+        use std::io::{self, BufRead, Write};
+        let Ok(mode) = std::env::var("ZT_DIGEST_POOL_TEST_MODE") else {
+            return;
+        };
+        if mode == "status" {
+            println!("state: up");
+            println!("archive_root: {}", std::env::var("ZT_DIGEST_POOL_TEST_ROOT").unwrap());
+            return;
+        }
+        assert_eq!(mode, "mcp");
+        let mut stdout = io::stdout().lock();
+        for line in io::stdin().lock().lines() {
+            let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if let Some(id) = message.get("id") {
+                assert_eq!(message["method"], "initialize");
+                let version = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
+                let reply = json!({"jsonrpc": "2.0", "id": id, "result": {"serverInfo": {"version": version}}});
+                writeln!(stdout, "{reply}").unwrap();
+                stdout.flush().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn timing_is_silent_unless_enabled_and_formats_milliseconds() {
+        const CHILD_ENV: &str = "ZT_DIGEST_TIMING_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            drop(timing("test phase"));
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for setting in [None, Some("0"), Some("1")] {
+            let mut command = Command::new(&exe);
+            command
+                .args(["--exact", "zt::tests::timing_is_silent_unless_enabled_and_formats_milliseconds", "--nocapture"])
+                .env(CHILD_ENV, "1");
+            match setting {
+                Some(value) => { command.env("ZT_TIMING", value); }
+                None => { command.env_remove("ZT_TIMING"); }
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            if setting == Some("1") {
+                let ms = stderr.trim_end_matches(['\r', '\n'])
+                    .strip_prefix("[zt-timing] test phase: ").unwrap()
+                    .strip_suffix("ms").unwrap();
+                assert!(!ms.is_empty() && ms.bytes().all(|byte| byte.is_ascii_digit()), "{stderr:?}");
+            } else {
+                assert!(stderr.is_empty(), "{stderr:?}");
+            }
+        }
+    }
 
     #[test]
     fn note_invocation_resets_staging_and_unit_and_parses_inline_flags() {

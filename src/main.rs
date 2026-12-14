@@ -105,7 +105,9 @@ fn run() -> Result<()> {
         [cmd] if cmd == "help" => cmd_help(),
         [cmd] if cmd == "up" => cmd_up(),
         [cmd] if cmd == "down" => cmd_down(),
-        [cmd] if cmd == "status" => cmd_status(),
+        [cmd] if cmd == "status" => cmd_status(false),
+        [cmd, flag] if cmd == "status" && flag == "--quick" => cmd_status(true),
+        [cmd, flag] if cmd == "status" && flag == "--check-coords" => cmd_status_check_coords(),
         [cmd, flag] if cmd == "status" && flag == "--check-links" => link_index::command(false),
         [cmd, flag] if cmd == "status" && flag == "--check-locks" => cmd_status_check_locks(),
         [cmd] if cmd == "reindex" => link_index::command(true),
@@ -1788,12 +1790,12 @@ fn cmd_down() -> Result<()> {
     Ok(())
 }
 
-fn cmd_status() -> Result<()> {
+fn cmd_status(quick: bool) -> Result<()> {
     let config = Config::load()?;
     let Some(root) = config.archive_root else {
         println!("state: down");
         println!("archive_root: <unset>");
-        if let Some(line) = autostart::status_line() {
+        if !quick && let Some(line) = autostart::status_line() {
             println!("{line}");
         }
         return Ok(());
@@ -1829,12 +1831,14 @@ fn cmd_status() -> Result<()> {
             record_field(&previous, "panicked"),
         );
     }
-    println!(
-        "cards: {}",
-        card_counts(&root).map(|c| c.total).unwrap_or(0)
-    );
+    if quick {
+        return Ok(());
+    }
+    match card_counts(&root) {
+        Ok(counts) => println!("cards: {}", counts.total),
+        Err(error) => println!("cards: unavailable ({error:#})"),
+    }
     println!("{}", lock_status_line(&root));
-    println!("{}", coordinate_status_line(&root));
     println!("sessions: {}", session::session_count(&root));
     if let Some(line) = autostart::status_line() {
         println!("{line}");
@@ -1853,31 +1857,49 @@ fn lock_status_line(root: &Path) -> String {
     read_lock_status(root).unwrap_or_else(|error| format!("locks: unavailable ({error:#})"))
 }
 
-/// The `coordinates:` line of ordinary status: the coordinate storage's own integrity (identity
-/// rows, tree shapes, home stations, dense Topic-side mounts), each fault on its own line.
-fn coordinate_status_line(root: &Path) -> String {
-    if !db_path(root).exists() {
-        return "coordinates: unavailable (no archive database yet)".to_string();
-    }
+/// Audit the coordinate storage in one snapshot, even when the service is down.
+fn cmd_status_check_coords() -> Result<()> {
+    let config = Config::load()?;
+    let Some(root) = config.archive_root else {
+        println!("state: down");
+        println!("archive_root: <unset>");
+        println!("coordinates: unavailable (archive_root is unset)");
+        bail!("archive_root is unset");
+    };
+    println!("archive_root: {}", root.display());
+
     // One read transaction: a tree deleted between two of the check's queries is no fault.
-    let report = open_db(root).and_then(|conn| {
+    let report = open_existing_db(&root).and_then(|conn| {
         let read = conn.unchecked_transaction()?;
-        coord::check(&read)
+        // Detect schema read errors before coord::check probes whether coordinates are installed.
+        coord::table_exists(&read, "card_identity").context("read coordinate schema")?;
+        let report = coord::check(&read)?;
+        read.commit()?;
+        Ok(report)
     });
-    match report {
-        Ok(report) if report["installed"] == false => "coordinates: not installed".to_string(),
-        Ok(report) if report["ok"] == true => "coordinates: ok".to_string(),
-        Ok(report) => {
-            let faults = report["faults"].as_array().cloned().unwrap_or_default();
-            let mut line = format!("coordinates: {} fault(s)", faults.len());
-            for fault in faults {
-                line.push_str(&format!("
-coordinate fault: {fault}"));
-            }
-            line
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            println!("coordinates: unavailable ({error:#})");
+            return Err(error);
         }
-        Err(error) => format!("coordinates: unavailable ({error:#})"),
+    };
+    if report["installed"] == false {
+        println!("coordinates: not installed");
+    } else if report["ok"] == true {
+        println!("coordinates: ok");
+    } else {
+        let faults = report["faults"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        println!("coordinates: {} fault(s)", faults.len());
+        for fault in faults {
+            println!("coordinate fault: {fault}");
+        }
+        bail!("coordinate integrity check failed");
     }
+    Ok(())
 }
 
 fn read_lock_status(root: &Path) -> Result<String> {
@@ -2085,6 +2107,8 @@ fn cmd_help() -> Result<()> {
         .map(|root| is_service_up(root))
         .unwrap_or(false);
     println!("zt commands:");
+    println!("  zt status --quick");
+    println!("  zt status --check-coords");
     println!("  zt status --check-links");
     println!("  zt status --check-locks");
     println!("  zt reindex");

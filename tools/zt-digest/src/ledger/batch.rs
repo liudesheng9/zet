@@ -844,6 +844,852 @@ fn settle_group_or_link(
 pub(super) enum DoneBatchFamily {
     TermCardsJob,
     CitedCardsJob,
+    Boundary,
+    Proof,
+}
+
+/// Immutable evidence is parsed once and borrowed by these indexes for the full drain.
+struct BoundaryEvidence<'a> {
+    candidates: &'a [Value],
+    candidates_by_unit: HashMap<&'a str, Vec<usize>>,
+    reviews_by_addr: HashMap<&'a str, &'a Value>,
+    deletions_by_addr: HashMap<&'a str, &'a Value>,
+    partners_by_addr: HashMap<(&'a str, &'a str), &'a str>,
+    renames: &'a [Value],
+    resolved: HashMap<String, String>,
+    base_back: BTreeMap<String, String>,
+}
+
+fn first_by_address(rows: &[Value]) -> HashMap<&str, &Value> {
+    let mut index = HashMap::new();
+    for row in rows {
+        if let Ok(address) = field(row, "address") {
+            index.entry(address).or_insert(row);
+        }
+    }
+    index
+}
+
+impl<'a> BoundaryEvidence<'a> {
+    fn new(settled: &'a Value) -> Result<Self> {
+        let candidates = settled["candidates"].as_array()
+            .context("the settled boundary record enumerates no candidates")?;
+        let reviews_by_addr = first_by_address(settled["reviews"].as_array()
+            .context("the settled boundary record holds no reviews")?);
+        let deletions_by_addr = first_by_address(settled["deleted"].as_array()
+            .context("the settled boundary record holds no deletions")?);
+        let mut candidates_by_unit: HashMap<_, Vec<_>> = HashMap::new();
+        let mut partners_by_addr = HashMap::new();
+        for (i, candidate) in candidates.iter().enumerate() {
+            let Some(unit) = candidate["unit"].as_str() else { continue };
+            candidates_by_unit.entry(unit).or_default().push(i);
+            if let (Some(address), Some(partner)) = (candidate["address"].as_str(), candidate["partner"].as_str())
+                && !partner.is_empty()
+            {
+                partners_by_addr.entry((unit, address)).or_insert(partner);
+            }
+        }
+        let renames = settled["renames"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut resolved: HashMap<String, String> = HashMap::new();
+        // Moves within one deletion are simultaneous. Only later entries can resolve
+        // the destination of an entry; a later sibling may move through several addresses.
+        for entry in renames.iter().rev() {
+            let step = entry["moved"].as_object().into_iter().flatten().filter_map(|(from, to)| {
+                let to = to.as_str()?;
+                Some((from.clone(), resolved.get(to).cloned().unwrap_or_else(|| to.to_string())))
+            }).collect::<Vec<_>>();
+            resolved.extend(step);
+        }
+        let mut produced = HashSet::new();
+        let mut originals = BTreeSet::new();
+        for entry in renames {
+            if let Some(moved) = entry["moved"].as_object() {
+                for from in moved.keys() {
+                    if !produced.contains(from.as_str()) {
+                        originals.insert(from.as_str());
+                    }
+                }
+                for to in moved.values().filter_map(Value::as_str) {
+                    produced.insert(to);
+                }
+            }
+        }
+        let base_back = originals.into_iter().filter(|from| !deletions_by_addr.contains_key(*from))
+            .filter_map(|from| {
+                let to = resolved.get(from)?;
+                (to.as_str() != from).then(|| (to.clone(), from.to_string()))
+            }).collect();
+        Ok(Self { candidates, candidates_by_unit, reviews_by_addr, deletions_by_addr,
+            partners_by_addr, renames, resolved, base_back })
+    }
+
+    fn candidates_for(&self, unit: &str) -> impl Iterator<Item = &'a Value> + '_ {
+        let candidates = self.candidates;
+        self.candidates_by_unit.get(unit).into_iter().flatten().map(move |i| &candidates[*i])
+    }
+
+    fn resolve<'b>(&'b self, address: &'b str) -> &'b str {
+        self.resolved.get(address).map(String::as_str).unwrap_or(address)
+    }
+
+    fn rename_back(&self, candidates: &[&Value]) -> Result<std::borrow::Cow<'_, BTreeMap<String, String>>> {
+        let mut back = std::borrow::Cow::Borrowed(&self.base_back);
+        for candidate in candidates {
+            let from = field(candidate, "address")?;
+            let to = self.resolve(from);
+            if from != to && !self.deletions_by_addr.contains_key(from)
+                && back.get(to).is_none_or(|existing| existing.as_str() < from)
+            {
+                back.to_mut().insert(to.to_string(), from.to_string());
+            }
+        }
+        Ok(back)
+    }
+
+    fn needs_model(&self, head: &str) -> bool {
+        self.candidates_for(head).any(|row| row["address"].as_str()
+            .is_some_and(|at| self.deletions_by_addr.contains_key(at)))
+    }
+}
+
+struct ProofEvidence<'a> {
+    reviewed: &'a [Value],
+    verdicts_by_unit: HashMap<&'a str, Vec<usize>>,
+    verdicts_by_addr: HashMap<(&'a str, &'a str), &'a Value>,
+    accepted_fps: HashMap<(&'a str, &'a str), &'a str>,
+}
+
+impl<'a> ProofEvidence<'a> {
+    fn new(applied: &'a Value) -> Result<Self> {
+        let reviewed = applied["reviewed"].as_array().context("the applied proof record holds no review")?;
+        let mut verdicts_by_unit: HashMap<_, Vec<_>> = HashMap::new();
+        let mut verdicts_by_addr = HashMap::new();
+        let mut accepted_fps = HashMap::new();
+        for (i, row) in reviewed.iter().enumerate() {
+            let Some(unit) = row["unit"].as_str() else { continue };
+            verdicts_by_unit.entry(unit).or_default().push(i);
+            if let Ok(address) = field(row, "address") {
+                verdicts_by_addr.entry((unit, address)).or_insert(row);
+                let key = if row["verdict"] == "fix" { "after" } else { "before" };
+                if let Ok(fingerprint) = field(row, key) {
+                    accepted_fps.entry((unit, address)).or_insert(fingerprint);
+                }
+            }
+        }
+        Ok(Self { reviewed, verdicts_by_unit, verdicts_by_addr, accepted_fps })
+    }
+
+    fn verify_unique_verdicts(&self, unit: &str) -> Result<()> {
+        let mut seen = HashSet::new();
+        for i in self.verdicts_by_unit.get(unit).into_iter().flatten() {
+            let address = field(&self.reviewed[*i], "address")?;
+            if !seen.insert(address) {
+                bail!("the proof step `{address}` is reviewed twice");
+            }
+        }
+        Ok(())
+    }
+
+    fn verdict(&self, unit: &str, address: &str) -> Option<&'a Value> {
+        self.verdicts_by_addr.get(&(unit, address)).copied()
+    }
+
+    fn accepted_fingerprint(&self, unit: &str, address: &str, row: &'a Value) -> Result<&'a str> {
+        self.accepted_fps.get(&(unit, address)).copied().map_or_else(
+            || field(row, if row["verdict"] == "fix" { "after" } else { "before" }),
+            Ok,
+        )
+    }
+}
+
+enum MathSettleEvidence<'a> {
+    Boundary(BoundaryEvidence<'a>),
+    Proof(ProofEvidence<'a>),
+}
+
+struct LoadedMathEvidence {
+    value: Value,
+    path: PathBuf,
+    sha256: String,
+}
+
+impl LoadedMathEvidence {
+    fn verify_unchanged(&self) -> Result<()> {
+        let bytes = std::fs::read(&self.path).context("math settle evidence changed during settlement")?;
+        if canon::sha256_hex(&bytes) != self.sha256 {
+            bail!("math settle evidence changed during settlement");
+        }
+        Ok(())
+    }
+}
+
+impl<'a> MathSettleEvidence<'a> {
+    fn read(out: &Path, family: DoneBatchFamily, path: &Path) -> Result<LoadedMathEvidence> {
+        let (relative, kind) = match family {
+            DoneBatchFamily::Boundary => ("math/boundary/settled.json", "boundary_settle"),
+            DoneBatchFamily::Proof => ("math/proof/applied.json", "proof_apply"),
+            _ => bail!("math settlement requires boundary or proof"),
+        };
+        let expected = out.join(relative);
+        let path = std::fs::canonicalize(out.join(path)).context("math settle evidence does not exist")?;
+        if path != std::fs::canonicalize(&expected)? {
+            bail!("math settle requires the evidence at {}", expected.display());
+        }
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let sha256 = canon::sha256_hex(&bytes);
+        let value: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+            .with_context(|| format!("{} is not JSON", path.display()))?;
+        if value["schema_version"] != 1 || value["kind"] != kind {
+            bail!("invalid {kind} evidence");
+        }
+        // Older applied reports lack verdict_hashes. Verify every answer when the map is present.
+        if family == DoneBatchFamily::Proof
+            && let Some(hashes) = value.get("verdict_hashes")
+        {
+            let hashes = hashes.as_object().context("proof verdict_hashes must be an object")?;
+            verify_proof_answer_hashes(&out.join("math/proof/out"), hashes)?;
+        }
+        Ok(LoadedMathEvidence { value, path, sha256 })
+    }
+
+    fn new(family: DoneBatchFamily, value: &'a Value) -> Result<Self> {
+        match family {
+            DoneBatchFamily::Boundary => Ok(Self::Boundary(BoundaryEvidence::new(value)?)),
+            DoneBatchFamily::Proof => Ok(Self::Proof(ProofEvidence::new(value)?)),
+            _ => bail!("math settlement requires boundary or proof"),
+        }
+    }
+
+    fn verify(&self, target: &MathSettleTarget, snapshot: &MathSettleSnapshot) -> Result<(Value, MathOutputs)> {
+        match self {
+            Self::Boundary(index) => verify_boundary(target, index, snapshot),
+            Self::Proof(index) => verify_proof(target, index, snapshot),
+        }
+    }
+
+    fn snapshot(&self, p: &Prepared, zt: &mut Zt, targets: &[MathSettleTarget]) -> Result<MathSettleSnapshot> {
+        let mut snapshot = MathSettleSnapshot::default();
+        let mut heads = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        let mut needs_models = false;
+        for target in targets {
+            let Ok(head) = field(&target.plan, "unit") else { continue };
+            match self {
+                Self::Boundary(index) => {
+                    let head_now = index.resolve(head);
+                    heads.insert(head_now.to_string());
+                    addresses.insert(head_now.to_string());
+                    needs_models |= index.needs_model(head);
+                    for candidate in index.candidates_for(head) {
+                        if let Ok(address) = field(candidate, "address")
+                            && !index.deletions_by_addr.contains_key(address)
+                        {
+                            addresses.insert(index.resolve(address).to_string());
+                        }
+                    }
+                }
+                Self::Proof(_) => {
+                    needs_models = true;
+                    heads.insert(head.to_string());
+                    addresses.insert(head.to_string());
+                    if let Ok(steps) = planned_review_steps(&target.plan) {
+                        addresses.extend(steps);
+                    }
+                }
+            }
+        }
+        let identity = &p.contract["archive_identity"];
+        let mut model_revision = None;
+        if needs_models {
+            let key = field(&p.contract, "citation_key")?;
+            let mut response = zt.call("get_tree_models", json!({"tree":key,"heads":heads}))?;
+            if response["tree"] != key || response["complete"] != true || &response["archive_identity"] != identity {
+                bail!("incomplete or mismatched archive view for math settlement models");
+            }
+            model_revision = Some(response["archive_revision"].as_u64().context("missing math model archive revision")?);
+            let models = response["models"].as_array_mut().context("missing math models")?;
+            for model in models.drain(..) {
+                let head = field(&model["head"], "address")?.to_string();
+                snapshot.models.insert(head, model);
+            }
+            if let Self::Boundary(index) = self {
+                for target in targets {
+                    if let Ok(head) = field(&target.plan, "unit")
+                        && index.needs_model(head)
+                        && let Some(model) = snapshot.models.get(index.resolve(head))
+                    {
+                        // The deletion verifier checks every current part for the removed
+                        // fingerprint, including parts outside the candidate list.
+                        addresses.extend(boundary_model_parts(model).filter_map(Result::ok).map(str::to_string));
+                    }
+                }
+            }
+        }
+        if !addresses.is_empty() {
+            let addresses = addresses.into_iter().collect::<Vec<_>>();
+            let (cards, revision) = match zt.cards_with_identity(&addresses, "text") {
+                Ok((read, observed_identity)) => {
+                    if observed_identity.as_ref() != Some(identity) {
+                        bail!("archive identity changed during math settlement");
+                    }
+                    (addresses.into_iter().zip(read.cards).collect(), read.archive_revision)
+                }
+                Err(error) if error.to_string().starts_with("incomplete Card read: ")
+                    && error.to_string().contains("required addresses; missing") =>
+                {
+                    // Recover the readable Cards in one optional bulk read so a missing
+                    // Card can refuse its own units while independent units still settle.
+                    let before = zt.archive_view()?;
+                    let read = zt.cards_optional(&addresses, "text")?;
+                    let after = zt.archive_view()?;
+                    if [&before, &after].into_iter().any(|view| {
+                        &view["archive_identity"] != identity || view["archive_revision"] != read.archive_revision
+                    }) {
+                        bail!("changing read view during math settlement");
+                    }
+                    (read.resolved.into_iter().collect(), read.archive_revision)
+                }
+                Err(error) => return Err(error),
+            };
+            if model_revision.is_some_and(|expected| revision != expected) {
+                bail!("changing read view across the math models and Cards");
+            }
+            snapshot.cards = cards;
+        }
+        Ok(snapshot)
+    }
+}
+
+fn verify_proof_answer_hashes(dir: &Path, hashes: &serde_json::Map<String, Value>) -> Result<()> {
+    for (name, digest) in hashes {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':']) {
+            bail!("invalid proof answer filename `{name}` in applied.json");
+        }
+        let path = dir.join(name);
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("cannot read hashed proof answer {}", path.display()))?;
+        let observed = canon::sha256_hex(&bytes);
+        if digest.as_str() != Some(observed.as_str()) {
+            bail!("proof answer `{name}` changed since applied.json was written");
+        }
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if hashes.is_empty() && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("cannot list {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let folded = name.to_string_lossy().to_ascii_lowercase();
+        if folded.starts_with("p-") && folded.ends_with(".json")
+            && !name.to_str().is_some_and(|name| hashes.contains_key(name))
+        {
+            bail!("unhashed proof answer {} appeared after applied.json was written", entry.path().display());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct MathSettleSnapshot {
+    models: HashMap<String, Value>,
+    cards: HashMap<String, Value>,
+}
+
+impl MathSettleSnapshot {
+    fn model(&self, head: &str) -> Result<&Value> {
+        self.models.get(head).with_context(|| format!("the archive has no model at `{head}`"))
+    }
+
+    fn card(&self, address: &str) -> Result<&Value> {
+        self.cards.get(address).with_context(|| format!("the archive has no Card at `{address}`"))
+    }
+}
+
+pub(super) struct MathSettleTarget {
+    pub(super) unit: String,
+    token: i64,
+    input_hash: String,
+    plan: Value,
+}
+
+fn boundary_model_parts(model: &Value) -> impl Iterator<Item = Result<&str>> {
+    model["parts"].as_array().into_iter().flatten().map(|part| field(part, "address"))
+}
+
+fn math_card_output(card: &Value, purpose: &str) -> Result<(String, String, String, String, Value)> {
+    let address = field(card, "address")?;
+    Ok((format!("card/{address}"), "card".to_string(), address.to_string(),
+        crate::calls::authored_fingerprint(card), json!({"purpose":purpose})))
+}
+
+/// One mathematical unit's boundary work (R239). Every candidate the plan enumerated
+/// keeps its own disposition; a supplied candidate carries its independent review; a
+/// rejected one is gone through the archive's confirmed deletion and names what was
+/// removed. A batch count is never the record, and no candidate may disappear silently.
+fn verify_boundary(
+    target: &MathSettleTarget, evidence: &BoundaryEvidence<'_>, snapshot: &MathSettleSnapshot,
+) -> Result<(Value, MathOutputs)> {
+    let MathSettleTarget { unit, token, input_hash, plan } = target;
+    let at = field(plan, "unit")?;
+    let mine = evidence.candidates_for(at).collect::<Vec<_>>();
+    if mine.is_empty() {
+        bail!("`{unit}` planned boundary work and the settle record holds no candidate for it");
+    }
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for candidate in &mine {
+        let address = field(candidate, "address")?;
+        if !seen.insert(address.to_string()) {
+            bail!("boundary candidate `{address}` is recorded twice");
+        }
+        if field(candidate, "facet")?.trim().is_empty() {
+            bail!("boundary candidate `{address}` names no facet");
+        }
+        let supplied = candidate["supplied"] == true;
+        let review = evidence.reviews_by_addr.get(address).copied();
+        let verdict = match review {
+            Some(review) => field(review, "verdict")?.to_string(),
+            // A supplied candidate is the one an independent review decides; a part the
+            // book itself gave needs no review.
+            None if supplied => {
+                bail!("the supplied boundary candidate `{address}` has no independent review")
+            }
+            None => "book".to_string(),
+        };
+        if verdict == "unreviewed" {
+            bail!("the supplied boundary candidate `{address}` has no independent review");
+        }
+        if !["wrong", "ok", "book"].contains(&verdict.as_str()) {
+            bail!("unknown boundary review verdict `{verdict}` for `{address}`");
+        }
+        let now = evidence.resolve(address);
+        match evidence.deletions_by_addr.get(address).copied() {
+            // A rejected supplied part, or the role part that named it, is removed through
+            // the archive's own confirmed deletion: the record names what went and the
+            // confirmation issued for exactly that Card.
+            Some(deletion) => {
+                if verdict == "wrong"
+                    && review
+                        .map(|r| r["reason"].as_str().unwrap_or_default().trim().is_empty())
+                        .unwrap_or(true)
+                {
+                    bail!("the rejected boundary candidate `{address}` names no reason");
+                }
+                if verdict != "wrong" && supplied {
+                    bail!("the supplied boundary candidate `{address}` was deleted without a review judging it wrong");
+                }
+                if field(deletion, "confirm")?.trim().is_empty()
+                    || field(deletion, "removed")?.trim().is_empty()
+                    || field(deletion, "reason")?.trim().is_empty()
+                {
+                    bail!("the deletion of `{address}` records no confirmed operation");
+                }
+                removed.push(json!({"address":address,"reason":field(deletion, "reason")?,"removed":field(deletion, "removed")?}));
+            }
+            None => {
+                if verdict == "wrong" {
+                    bail!("the rejected boundary candidate `{address}` was not deleted through the confirmed path");
+                }
+                if supplied && verdict != "ok" {
+                    bail!("the kept supplied boundary candidate `{address}` has no review judging it");
+                }
+                kept.push((address, now, field(candidate, "fingerprint")?));
+            }
+        }
+    }
+    // The archive decides which parts are there: a kept candidate is the same Card at
+    // the address the recorded mapping gives it, and a rejected one is gone from the
+    // unit's own model. Nothing may have vanished behind the count.
+    let removed_addresses = removed.iter().map(|row| field(row, "address"))
+        .collect::<Result<HashSet<_>>>()?;
+    let back = evidence.rename_back(&mine)?;
+    for candidate in &mine {
+        let address = field(candidate, "address")?;
+        if let Some(partner) = evidence.partners_by_addr.get(&(at, address))
+            && removed_addresses.contains(partner)
+            && !evidence.deletions_by_addr.contains_key(address)
+        {
+            bail!("the part `{address}` that names the rejected `{partner}` was not deleted through the confirmed path");
+        }
+    }
+    let mut outputs = Vec::with_capacity(kept.len());
+    for (address, now, fingerprint) in &kept {
+        let card = snapshot.card(now)
+            .with_context(|| format!("a kept boundary candidate of `{at}` is gone from the archive"))?;
+        if field(card, "address")? != *now || !same_recorded_part(card, &back, fingerprint) {
+            bail!("the kept boundary candidate `{address}` is no longer the part this settle recorded");
+        }
+        outputs.push(math_card_output(card, "boundary_candidate")?);
+    }
+    if !removed.is_empty() {
+        let model = snapshot.model(evidence.resolve(at))?;
+        let present = boundary_model_parts(model)
+            .map(|address| Ok(crate::calls::authored_fingerprint(snapshot.card(address?)?)))
+            .collect::<Result<HashSet<_>>>()?;
+        for part in &removed {
+            if present.contains(field(part, "removed")?) {
+                bail!(
+                    "the rejected boundary candidate `{}` is recorded as deleted and is still part of {at}",
+                    field(part, "address")?
+                );
+            }
+        }
+    }
+    let result = json!({
+        "schema_version":1,
+        "kind":"boundary_completion",
+        "unit":unit,
+        "token":token,
+        "layer":"boundary",
+        "state":"done",
+        "reused":false,
+        "input_hash":input_hash,
+        "disposition":"settled",
+        "candidates":mine.len(),
+        "kept":kept.len(),
+        "removed":removed,
+        "renames":evidence.renames,
+        "need":plan["need"],
+        "checks":{"candidates":mine.len(),"kept":kept.len(),"removed":removed.len()}
+    });
+    Ok((result, outputs))
+}
+
+/// One selected formal result's proof review (R240). Every proof step of the unit as it
+/// stands now has a verdict: an accepted fix was written and kept every Link it had, an
+/// untouched step is the very Card the review read, and a refused correction stays a
+/// named obligation instead of quietly completing.
+fn verify_proof(
+    target: &MathSettleTarget, evidence: &ProofEvidence<'_>, snapshot: &MathSettleSnapshot,
+) -> Result<(Value, MathOutputs)> {
+    let MathSettleTarget { unit, token, input_hash, plan } = target;
+    let at = field(plan, "unit")?;
+    let planned = ordered_review_steps(plan)?;
+    // Check the proof as it stands now, including every main-line proof step.
+    let model = snapshot.model(at)?;
+    let current = model["build"]["order"]
+        .as_array()
+        .context("the unit's model has no build order")?
+        .iter()
+        .filter(|step| step["line"] == "main")
+        .filter(|step| {
+            step["facet"]
+                .as_str()
+                .is_some_and(crate::math::is_proof_step)
+        })
+        .map(|step| field(step, "address").map(str::to_string))
+        .collect::<Result<Vec<_>>>()?;
+    if current.is_empty() {
+        bail!("`{unit}` was selected for proof review and its model has no proof step now");
+    }
+    if current != planned {
+        bail!("the proof of `{at}` changed since it was planned; re-run the proof review");
+    }
+    evidence.verify_unique_verdicts(at)?;
+    let mut fixed = 0;
+    let mut untouched = 0;
+    for step in &current {
+        let entry = evidence.verdict(at, step)
+            .with_context(|| format!("the selected proof step `{step}` was not reviewed"))?;
+        let verdict = field(entry, "verdict")?;
+        match verdict {
+            "ok" => untouched += 1,
+            "fix" => {
+                if field(entry, "before")? == field(entry, "after")? {
+                    bail!("the accepted proof fix for `{step}` did not change the step");
+                }
+                fixed += 1;
+            }
+            "refused" => bail!(
+                "the refused correction of `{step}` in `{at}` remains a named obligation: {}",
+                field(entry, "reason")?
+            ),
+            other => bail!("unknown proof verdict `{other}` for `{step}`"),
+        }
+    }
+    // P1a M2.6 (M20): the statement was checked against the book, clause by clause: a verdict on
+    // the unit's head, `ok` or an accepted fix that changed it. A refused statement fix stays open.
+    let head_entry = evidence.verdict(at, at).with_context(|| format!(
+        "the statement of `{at}` was not checked against the book (no verdict on the unit's head)"
+    ))?;
+    match field(head_entry, "verdict")? {
+        "ok" => {}
+        "fix" => {
+            if field(head_entry, "before")? == field(head_entry, "after")? {
+                bail!("the accepted statement fix for `{at}` did not change the head");
+            }
+            fixed += 1;
+        }
+        "refused" => bail!("the refused correction of the statement of `{at}` remains a named obligation"),
+        verdict => bail!("unknown statement verdict `{verdict}` for `{at}`"),
+    }
+    // The live head is the text the verdict judged: unchanged after `ok`, the written fix after `fix`.
+    let live = crate::calls::authored_fingerprint(snapshot.card(at)?);
+    let want = evidence.accepted_fingerprint(at, at, head_entry)?;
+    if live != want {
+        bail!("the statement of `{at}` changed after its review without an accepted fix");
+    }
+    let mut outputs = Vec::with_capacity(current.len());
+    for address in &current {
+        let card = snapshot.card(address)
+            .with_context(|| format!("a reviewed proof step of `{at}` is gone from the archive"))?;
+        let entry = evidence.verdict(at, address).context("missing proof review entry")?;
+        let fingerprint = crate::calls::authored_fingerprint(card);
+        let body = card["body"].as_str().unwrap_or_default();
+        match field(entry, "verdict")? {
+            "ok" => {
+                if fingerprint != evidence.accepted_fingerprint(at, address, entry)? {
+                    bail!("the reviewed proof step `{address}` changed after its review without an accepted fix");
+                }
+            }
+            "fix" => {
+                if fingerprint != evidence.accepted_fingerprint(at, address, entry)? {
+                    bail!("the accepted proof fix for `{address}` is not the step the archive holds");
+                }
+                // A correction keeps every Link the step had: the plan cites its premises.
+                let links = zt_check::text::link_occurrences(body);
+                for link in entry["kept_links"]
+                    .as_array()
+                    .context("the accepted proof fix records no kept Link")?
+                {
+                    let link = link.as_str().context("invalid kept Link")?;
+                    if !links.iter().any(|occurrence| occurrence.target.eq_ignore_ascii_case(link)) {
+                        bail!("the accepted proof fix for `{address}` dropped the Link to `{link}`");
+                    }
+                }
+            }
+            _ => {}
+        }
+        outputs.push(math_card_output(card, "proof_step")?);
+    }
+    let result = json!({
+        "schema_version":1,
+        "kind":"proof_completion",
+        "unit":unit,
+        "token":token,
+        "layer":"proof",
+        "state":"done",
+        "reused":false,
+        "input_hash":input_hash,
+        "disposition":"reviewed",
+        "steps":current.len(),
+        "fixed":fixed,
+        "untouched":untouched,
+        "checks":{"proof_steps":current.len(),"fixed":fixed}
+    });
+    Ok((result, outputs))
+}
+
+pub(super) fn finish_math_unit(
+    p: &Prepared, unit: &str, token: i64, zt: &mut Zt, path: &Path, family: DoneBatchFamily,
+) -> Result<Value> {
+    let _guard = unit_guard(p, unit)?;
+    let (claimed, _, _, done, _heartbeat) = finish_claim(p, unit, token)?;
+    if done {
+        return reuse_math_record(p, unit);
+    }
+    let path = std::path::absolute(path)?;
+    let loaded = MathSettleEvidence::read(&p.out, family, &path)?;
+    let evidence = MathSettleEvidence::new(family, &loaded.value)?;
+    let target = MathSettleTarget {
+        unit: unit.to_string(), token, input_hash: claimed.input_hash.clone(),
+        plan: unit_inputs(p, unit)?["plan"].clone(),
+    };
+    let snapshot = evidence.snapshot(p, zt, std::slice::from_ref(&target))?;
+    let (result, outputs) = evidence.verify(&target, &snapshot)?;
+    math_record(p, unit, token, &claimed, false, result, &outputs, None)
+}
+
+pub(super) fn ready_math_chunk(
+    tx: &Transaction, family: DoneBatchFamily, chunk: i64, seen_units: &HashSet<String>,
+) -> Result<Vec<MathSettleTarget>> {
+    math_chunk(tx, family, chunk, seen_units, None)
+}
+
+fn math_chunk(
+    tx: &Transaction, family: DoneBatchFamily, chunk: i64, seen_units: &HashSet<String>,
+    held: Option<(&str, i64)>,
+) -> Result<Vec<MathSettleTarget>> {
+    let layer = match family {
+        DoneBatchFamily::Boundary => "boundary",
+        DoneBatchFamily::Proof => "proof",
+        _ => bail!("math settlement requires boundary or proof"),
+    };
+    let mut statement = tx.prepare(
+        "SELECT id,claim_token,input_hash,inputs_json FROM units
+         WHERE layer=?1 AND id NOT IN (SELECT value FROM json_each(?2))
+           AND ((?4 IS NULL AND state='ready')
+             OR (state='claimed' AND owner=?4 AND lease_until>?5))
+         ORDER BY logical_key,revision,id LIMIT ?3",
+    )?;
+    let (owner, now) = held.map_or((None, 0), |(owner, now)| (Some(owner), now));
+    let rows = statement.query_map(params![layer, serde_json::to_string(seen_units)?, chunk, owner, now], |row| {
+        Ok((row.get(0)?, row.get::<_, i64>(1)?, row.get(2)?, row.get::<_, String>(3)?))
+    })?;
+    rows.map(|row| {
+        let (unit, prior_token, input_hash, raw) = row?;
+        let mut inputs: Value = serde_json::from_str(&raw)?;
+        let token = if held.is_some() { prior_token } else { prior_token.checked_add(1).context("claim token exhausted")? };
+        Ok(MathSettleTarget { unit, token, input_hash, plan: inputs["plan"].take() })
+    }).collect()
+}
+
+pub(super) fn math_settle(argv: &[String]) -> Result<i32> {
+    let a = Args::parse(argv, &["Out", "Layer", "Evidence", "Chunk", "Owner", "Lease"], &[])?;
+    if !a.positional.is_empty() {
+        bail!("unexpected math-settle positional arguments");
+    }
+    let layer = a.choice("Layer", &["boundary", "proof"])?;
+    let family = if layer == "boundary" { DoneBatchFamily::Boundary } else { DoneBatchFamily::Proof };
+    let chunk = a.int_or("Chunk", 32)?;
+    if chunk <= 0 {
+        bail!("-Chunk must be positive");
+    }
+    let (owner, lease) = math_settle_owner_lease(&a)?;
+    let path = PathBuf::from(a.required("Evidence")?);
+    let (p, mut zt) = Prepared::open(&a.required("Out")?, false)?;
+    let loaded = MathSettleEvidence::read(&p.out, family, &path)?;
+    let evidence = MathSettleEvidence::new(family, &loaded.value)?;
+    let mut conn = writer(&p)?;
+    verify_binding(&conn, &p)?;
+    let lease = claim_lease(lease_seconds(), lease);
+    let mut seen_units = HashSet::new();
+    let mut refused = Vec::new();
+    let mut settled = 0;
+    loop {
+        let observed_at = now_seconds();
+        let mut expired = expired_math_claims(&conn, &layer, &owner, observed_at)?;
+        expired.retain(|(unit, _)| !seen_units.contains(unit));
+        if !expired.is_empty() {
+            let release = reclaim_filtered(&p, None, Some(&layer), None, false, None, Some(&expired), Some(&owner), false)?;
+            for entry in ["blocked", "skipped"].into_iter().flat_map(|key| ps::list(&release[key])) {
+                let unit = field(entry, "unit")?;
+                seen_units.insert(unit.to_string());
+                refused.push(format!("{unit}: {}", field(entry, "reason")?));
+            }
+        }
+        let mut guards = Vec::new();
+        let targets = {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            verify_binding(&tx, &p)?;
+            let now = now_seconds();
+            reconcile(&tx, now)?;
+            let mut page = math_chunk(&tx, family, chunk, &seen_units, Some((&owner, observed_at)))?;
+            let resumed = !page.is_empty();
+            if !resumed {
+                page = ready_math_chunk(&tx, family, chunk, &seen_units)?;
+            }
+            if page.is_empty() {
+                tx.commit()?;
+                break;
+            }
+            let until = now.checked_add(lease).context("claim lease out of range")?;
+            let mut targets = Vec::new();
+            for target in page {
+                let guard = match unit_guard(&p, &target.unit) {
+                    Ok(guard) => guard,
+                    Err(error) if error.to_string().starts_with("lock_busy:") => {
+                        seen_units.insert(target.unit.clone());
+                        refused.push(format!("{}: {error:#}", target.unit));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if resumed {
+                    match renew_in_tx_with_lease(&tx, &target.unit, target.token, lease) {
+                        Ok(_) => {}
+                        // The next iteration reclaims a lease that expired during this scan.
+                        Err(error) if error.to_string().starts_with("stale_claim:") => continue,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    record_ready_claim(&tx, &target.unit, &owner, target.token, &target.input_hash, until)?;
+                }
+                seen_units.insert(target.unit.clone());
+                guards.push(guard);
+                targets.push(target);
+            }
+            tx.commit()?;
+            targets
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        let fenced = targets.iter().map(|target| (target.unit.clone(), target.token)).collect::<Vec<_>>();
+        let heartbeat = start_chunk_heartbeat(&p, fenced.clone());
+        let snapshot = match evidence.snapshot(&p, &mut zt, &targets) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                drop(heartbeat);
+                drop(guards);
+                let error = match reclaim_filtered(
+                    &p, None, Some(&layer), None, true, None, Some(&fenced), Some(&owner), true,
+                ) {
+                    Ok(release) if release["reclaimed"].as_array().is_some_and(|rows| rows.len() == fenced.len()) => {
+                        format!("{error:#}")
+                    }
+                    Ok(release) => format!("{error:#}; claim surrender incomplete: {release}"),
+                    Err(release_error) => format!("{error:#}; claim surrender failed: {release_error:#}"),
+                };
+                util::print_line(&serde_json::to_string(&json!({
+                    "ok":false,"layer":layer,"settled":settled,"refused":refused,"error":error
+                }))?)?;
+                return Ok(1);
+            }
+        };
+        let outcomes = targets.iter().map(|target| -> Result<_> {
+            let (result, outputs) = evidence.verify(target, &snapshot)?;
+            let result = publish_math_record(&p.out, &target.unit, target.token, result, None)?;
+            Ok((result, outputs))
+        }).collect::<Vec<_>>();
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_binding(&tx, &p)?;
+        let now = now_seconds();
+        for (target, outcome) in targets.iter().zip(outcomes) {
+            let MathSettleTarget { unit, token, input_hash, .. } = target;
+            let claimed = claim(&tx, unit, *token)?;
+            if &claimed.input_hash != input_hash {
+                bail!("stale_claim: input changed for {unit}");
+            }
+            let progress: String = tx.query_row("SELECT progress_json FROM units WHERE id=?1", [unit], |r| r.get(0))?;
+            pending_jobs(unit, &serde_json::from_str(&progress)?)?;
+            let outcome = outcome.and_then(|verified| {
+                if let Some((need, _, state)) = dependency_states(&tx, unit)?.into_iter()
+                    .find(|(_, condition, state)| !dependency_ready(condition, state))
+                {
+                    bail!("prerequisite `{need}` became {state} during math settlement");
+                }
+                Ok(verified)
+            });
+            match outcome {
+                Ok((result, outputs)) => {
+                    commit_math_record(&tx, unit, *token, &claimed, &result, &outputs)?;
+                    settled += 1;
+                }
+                Err(error) => {
+                    let reason = format!("math_settle_refused: {error:#}");
+                    let fault = json!({"unit":unit,"code":"math_settle_refused","cause":reason});
+                    fail_claim(&tx, &p, unit, *token, &claimed, "retryable", &fault, now)?;
+                    refused.push(format!("{unit}: {reason}"));
+                }
+            }
+        }
+        reconcile(&tx, now)?;
+        loaded.verify_unchanged()?;
+        tx.commit()?;
+    }
+    util::print_line(&serde_json::to_string(&json!({
+        "ok":true,"layer":layer,"settled":settled,"refused":refused,"error":Value::Null
+    }))?)?;
+    Ok(0)
 }
 
 /// Validates that all targets in `ledger done -Units|-UnitsFile` belong to one shared-readiness
@@ -899,6 +1745,7 @@ pub(super) fn done_batch(
             "cited_cards_readiness",
             "rows",
         ),
+        _ => bail!("use math-settle for boundary and proof settlement"),
     };
     if !expected_path.is_file() {
         bail!(
@@ -987,6 +1834,7 @@ pub(super) fn done_batch(
                 &snapshot_sha,
                 &index,
             ),
+            _ => unreachable!("math settlement uses its own evidence index"),
         };
         match outcome {
             Ok(v) => {
@@ -1276,6 +2124,103 @@ fn citedcards_job_finish_indexed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_chunk_resumes_only_unexpired_unseen_claims_of_the_same_owner() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        for (key, owner, until) in [("a", "owner", 60), ("b", "other", 60), ("c", "owner", 30), ("d", "owner", 60)] {
+            tx.execute(
+                "INSERT INTO units(id,layer,logical_key,revision,state,inputs_json,input_hash,owner,claim_token,lease_until,created_at)
+                 VALUES(?1,'proof',?1,1,'claimed','{}','hash',?2,7,?3,'now')",
+                params![key, owner, until],
+            ).unwrap();
+        }
+        let seen = HashSet::from(["a".to_string()]);
+        let resumed = math_chunk(&tx, DoneBatchFamily::Proof, 1, &seen, Some(("owner", 30))).unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!((resumed[0].unit.as_str(), resumed[0].token), ("d", 7));
+    }
+
+    #[test]
+    fn math_settle_evidence_refuses_changed_or_missing_bytes_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (family, relative, kind) in [
+            (DoneBatchFamily::Boundary, "math/boundary/settled.json", "boundary_settle"),
+            (DoneBatchFamily::Proof, "math/proof/applied.json", "proof_apply"),
+        ] {
+            let path = dir.path().join(relative);
+            let value = json!({"schema_version": 1, "kind": kind});
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("\u{feff}{value}")).unwrap();
+            let loaded = MathSettleEvidence::read(dir.path(), family, &path).unwrap();
+            assert_eq!(loaded.value, value);
+            loaded.verify_unchanged().unwrap();
+
+            // Removing the BOM preserves the parsed value but changes the evidence bytes.
+            std::fs::write(&path, value.to_string()).unwrap();
+            let changed = loaded.verify_unchanged().unwrap_err();
+            assert_eq!(changed.to_string(), "math settle evidence changed during settlement");
+            std::fs::remove_file(&path).unwrap();
+            let missing = loaded.verify_unchanged().unwrap_err();
+            assert_eq!(missing.to_string(), "math settle evidence changed during settlement");
+        }
+    }
+
+    #[test]
+    fn proof_answer_hashes_refuse_modified_missing_or_unlisted_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = dir.path().join("p-one.json");
+        std::fs::write(&answer, "{}").unwrap();
+        let hashes = json!({"p-one.json":canon::sha256_hex(b"{}")});
+        let hashes = hashes.as_object().unwrap();
+        verify_proof_answer_hashes(dir.path(), hashes).unwrap();
+        std::fs::write(&answer, "{ }").unwrap();
+        assert!(verify_proof_answer_hashes(dir.path(), hashes).unwrap_err().to_string().contains("changed"));
+        std::fs::remove_file(&answer).unwrap();
+        assert!(verify_proof_answer_hashes(dir.path(), hashes).unwrap_err().to_string().contains("cannot read"));
+        std::fs::write(&answer, "{}").unwrap();
+        std::fs::write(dir.path().join("P-extra.JSON"), "{}").unwrap();
+        assert!(verify_proof_answer_hashes(dir.path(), hashes).unwrap_err().to_string().contains("unhashed"));
+    }
+
+    #[test]
+    fn proof_verification_requires_a_changed_head_and_exact_kept_link_targets() {
+        let head = "K/2|a";
+        let step = "K/2|a|a";
+        let steps = json!([{"address":step,"facet":"结论","line":"main"}]);
+        let target = MathSettleTarget {
+            unit: "proof/unit@1".into(), token: 1, input_hash: "hash".into(),
+            plan: json!({"unit":head,"steps":steps}),
+        };
+        let mut snapshot = MathSettleSnapshot::default();
+        snapshot.models.insert(head.into(), json!({"build":{"order":steps}}));
+        let head_card = json!({"address":head,"body":"checked statement"});
+        let head_fingerprint = crate::calls::authored_fingerprint(&head_card);
+        snapshot.cards.insert(head.into(), head_card);
+        for (head_before, body, expected) in [
+            (head_fingerprint.as_str(), "valid [[K/1]]", Some("did not change the head")),
+            ("older", "different [[K/10]]", Some("dropped the Link")),
+            ("older", "different [[K/1|a]]", Some("dropped the Link")),
+            ("older", "exact [[premise@k/1]]", None),
+        ] {
+            let step_card = json!({"address":step,"body":body});
+            let applied = json!({"reviewed":[
+                {"unit":head,"address":head,"verdict":"fix","before":head_before,"after":head_fingerprint},
+                {"unit":head,"address":step,"verdict":"fix","before":"older",
+                 "after":crate::calls::authored_fingerprint(&step_card),"kept_links":["K/1"]}
+            ]});
+            snapshot.cards.insert(step.into(), step_card);
+            let evidence = ProofEvidence::new(&applied).unwrap();
+            let verified = verify_proof(&target, &evidence, &snapshot);
+            if let Some(expected) = expected {
+                assert!(verified.unwrap_err().to_string().contains(expected));
+            } else {
+                assert!(verified.is_ok());
+            }
+        }
+    }
 
     #[test]
     fn layer_group_targets_require_canonical_unique_ids() {

@@ -13,6 +13,7 @@
 //! `model-deps -Units|-UnitsFile` is the batch form of `model-deps`: every planned model's
 //! references in one process with a single `Zt` client.
 use super::*;
+use super::model_start::ModelSnapshot;
 use std::time::Instant;
 
 /// Default bounded `-Take` when `-All` is not specified.
@@ -97,6 +98,70 @@ fn group_of(unit: &str) -> Result<u64> {
     Ok(n)
 }
 
+/// Look up the frozen inputs for current claims and completed replays only. The per-unit
+/// verifier still checks the token, input hash, and all completion evidence under its guard.
+fn preload_models(p: &Prepared, zt: &mut Zt, targets: &[(String, i64)]) -> Result<Option<ModelSnapshot>> {
+    let mut models = targets.iter().filter(|(unit, _)| {
+        unit.starts_with("models/") || unit.starts_with("explain/")
+    }).peekable();
+    if models.peek().is_none() {
+        return Ok(None);
+    }
+    let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
+    let mut inputs = conn.prepare_cached(
+        "SELECT inputs_json FROM units WHERE id=?1 AND claim_token=?2 AND state IN ('claimed','done')",
+    )?;
+    let mut heads = BTreeSet::new();
+    for (unit, token) in models {
+        let raw: Option<String> = inputs.query_row(params![unit, token], |row| row.get(0)).optional()?;
+        let Some(raw) = raw else { continue };
+        let value: Value = serde_json::from_str(&raw)?;
+        let head = if unit.starts_with("models/") { model_header(&value) } else { field(&value, "model") };
+        if let Ok(head) = head {
+            heads.insert(head.to_string());
+        }
+    }
+    let key = field(&p.contract, "citation_key")?;
+    model_start::read_models(key, &p.contract["archive_identity"], &heads, |tool, args| zt.call(tool, args))
+}
+
+fn preload_for_batch(
+    p: &Prepared,
+    zt: &mut Zt,
+    targets: &[(String, i64)],
+    stop_reason: &mut Option<&'static str>,
+) -> Option<ModelSnapshot> {
+    match preload_models(p, zt, targets) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if batch::is_transport_fault(&error) {
+                *stop_reason = Some("transport");
+            } else if batch::is_archive_identity_fault(&error) {
+                *stop_reason = Some("archive_identity");
+            }
+            if stop_reason.is_some() {
+                util::emit_err(&format!("zt-digest finish-batch: {error:#}"));
+            }
+            // Other read failures leave the unit's existing checked path to diagnose it.
+            None
+        }
+    }
+}
+
+fn verify_batch_archive(
+    p: &Prepared, zt: &mut Zt, snapshot: &mut Option<ModelSnapshot>,
+) -> Result<()> {
+    let view = zt.archive_view()?;
+    if view["archive_identity"] != p.contract["archive_identity"] {
+        bail!("archive_identity_mismatch: live archive identity differs from prepared contract");
+    }
+    if snapshot.as_ref().is_some_and(|snapshot| view["archive_revision"].as_u64() != Some(snapshot.revision)) {
+        // Other lanes may write between finishes. Future units can read the new view.
+        *snapshot = None;
+    }
+    Ok(())
+}
+
 /// The unit's own checked finish, the same call its single command makes.
 fn finish_one(
     p: &Prepared,
@@ -104,13 +169,14 @@ fn finish_one(
     unit: &str,
     token: i64,
     cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+    models: Option<&ModelSnapshot>,
 ) -> Result<Value> {
     match unit.split('/').next().unwrap_or_default() {
         "cards" => cards_finish_with_cache(p, zt, group_of(unit)?, token, false, cache),
         "events" => empirical_finish(p, zt, &EVENTS, group_of(unit)?, token, false),
         "findings" => empirical_finish(p, zt, &FINDINGS, group_of(unit)?, token, false),
-        "models" => model_finish(p, zt, unit, token, false),
-        "explain" => explain_finish(p, zt, unit, token, false),
+        "models" => model_finish_with_cache(p, zt, unit, token, false, false, models),
+        "explain" => explain_finish_with_cache(p, zt, unit, token, false, models),
         other => bail!("no checked finish for layer {other}"),
     }
 }
@@ -148,8 +214,9 @@ fn settle_one(
     unit: &str,
     token: i64,
     cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+    models: Option<&ModelSnapshot>,
 ) -> (Value, Value, Option<Value>, bool, bool) {
-    let finished = finish_one(p, zt, unit, token, cache);
+    let finished = finish_one(p, zt, unit, token, cache, models);
     let transport_dead = finished.as_ref().err().is_some_and(batch::is_transport_fault);
     let archive_mismatch = finished.as_ref().err().is_some_and(batch::is_archive_identity_fault);
     let cause = match &finished {
@@ -360,6 +427,7 @@ fn finish_explained(
     p: &Prepared,
     zt: &mut Zt,
     completion: &Value,
+    models: Option<&ModelSnapshot>,
 ) -> Result<(Option<Value>, Option<Value>, bool, bool)> {
     let unit = completion["explain_unit"].as_str().unwrap_or_default();
     if unit.is_empty() {
@@ -377,7 +445,7 @@ fn finish_explained(
         let state = ready_state(p, unit)?.unwrap_or_else(|| "unknown".into());
         return Ok((Some(json!({"unit": unit, "status": state})), None, false, false));
     };
-    let finished = explain_finish(p, zt, unit, token, false);
+    let finished = explain_finish_with_cache(p, zt, unit, token, false, models);
     if let Err(error) = &finished
         && let Some(refusal) = crate::lockcheck::stopped_refusal(error)
     {
@@ -446,6 +514,11 @@ pub(super) fn finish_batch(
     let mut remaining = Vec::new();
     let mut lock: Option<Value> = None;
     let mut stop_reason: Option<&'static str> = None;
+    let mut models = if started.elapsed().as_secs() < budget {
+        preload_for_batch(p, zt, targets, &mut stop_reason)
+    } else {
+        None
+    };
 
     for (idx, (unit, token)) in targets.iter().enumerate() {
         if lock.is_some() || stop_reason.is_some() || started.elapsed().as_secs() >= budget {
@@ -458,7 +531,7 @@ pub(super) fn finish_batch(
             continue;
         }
         if idx > 0
-            && let Err(error) = verify_live_archive_identity(p, zt)
+            && let Err(error) = verify_batch_archive(p, zt, &mut models)
         {
             let msg = format!("{error:#}");
             stop_reason = Some(if batch::is_transport_fault(&error) {
@@ -472,7 +545,7 @@ pub(super) fn finish_batch(
             continue;
         }
         let (entry, record, refusal, transport_dead, archive_mismatch) =
-            settle_one(p, zt, unit, *token, cache.as_deref_mut());
+            settle_one(p, zt, unit, *token, cache.as_deref_mut(), models.as_ref());
         let mut explain_lock: Option<Value> = None;
         let mut explain_transport_dead = false;
         let mut explain_archive_mismatch = false;
@@ -482,7 +555,7 @@ pub(super) fn finish_batch(
             && unit.starts_with("models/")
             && matches!(entry["status"].as_str(), Some("done" | "partial"))
         {
-            match finish_explained(p, zt, &record["result"]) {
+            match finish_explained(p, zt, &record["result"], models.as_ref()) {
                 Ok((Some(explain), ex_refusal, ex_dead, ex_arch)) => {
                     explains.push(explain);
                     explain_lock = ex_refusal;
@@ -690,6 +763,11 @@ fn drain_layer(
         if targets.is_empty() {
             break;
         }
+        let mut models = if started.elapsed().as_secs() < budget {
+            preload_for_batch(p, zt, &targets, &mut stop_reason)
+        } else {
+            None
+        };
         for (unit, token) in targets {
             let idx = all_targets.len();
             admitted.insert(unit.clone());
@@ -707,7 +785,7 @@ fn drain_layer(
                 continue;
             }
             if idx > 0
-                && let Err(error) = verify_live_archive_identity(p, zt)
+                && let Err(error) = verify_batch_archive(p, zt, &mut models)
             {
                 let msg = format!("{error:#}");
                 stop_reason = Some(if batch::is_transport_fault(&error) {
@@ -721,7 +799,7 @@ fn drain_layer(
                 continue;
             }
             let (entry, record, refusal, transport_dead, archive_mismatch) =
-                settle_one(p, zt, &unit, token, cache.as_deref_mut());
+                settle_one(p, zt, &unit, token, cache.as_deref_mut(), models.as_ref());
             let mut explain_lock: Option<Value> = None;
             let mut explain_transport_dead = false;
             let mut explain_archive_mismatch = false;
@@ -731,7 +809,7 @@ fn drain_layer(
                 && unit.starts_with("models/")
                 && matches!(entry["status"].as_str(), Some("done" | "partial"))
             {
-                match finish_explained(p, zt, &record["result"]) {
+                match finish_explained(p, zt, &record["result"], models.as_ref()) {
                     Ok((Some(explain), ex_refusal, ex_dead, ex_arch)) => {
                         explains.push(explain);
                         explain_lock = ex_refusal;
@@ -1024,6 +1102,34 @@ pub fn model_deps_batch_with_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_and_explain_evidence_reuse_the_preloaded_report() {
+        let heads = BTreeSet::from(["K/1|a".to_string(), "K/2|a".to_string()]);
+        let snapshot = model_start::read_models("K", &json!({"id": "test"}), &heads, |tool, args| {
+            assert_eq!(tool, "get_tree_models");
+            assert_eq!(args["heads"], json!(["K/1|a", "K/2|a"]));
+            Ok(json!({
+                "tree":"K", "archive_identity":{"id":"test"}, "archive_revision":7, "complete":true, "missing":[],
+                "models":[
+                    {"head":{"address":"K/1|a"},"build":{"order":[]}},
+                    {"head":{"address":"K/2|a"},"build":{"order":[{"address":"K/2|a|a","derivation":true}]}},
+                ],
+                "head_cards":{"K/2|a":{"address":"K/2|a","body":"checked"}},
+            }))
+        }).unwrap().unwrap();
+        for head in &heads {
+            let report = model_evidence_report(head, Some(&snapshot.models), || {
+                panic!("evidence should not issue get_model for {head}")
+            }).unwrap();
+            assert!(std::ptr::eq(report.as_ref(), &snapshot.models[head]));
+        }
+        assert_eq!(snapshot.head_cards["K/2|a"]["body"], "checked");
+        let live = model_evidence_report("K/3|a", Some(&snapshot.models), || {
+            Ok(json!({"head": {"address": "K/3|a"}}))
+        }).unwrap();
+        assert_eq!(live["head"]["address"], "K/3|a");
+    }
 
     #[test]
     fn a_batch_names_supported_units_once_without_eight_unit_cap() {

@@ -2,7 +2,8 @@
 //! publishes, and explicitly applies report-first cross-book Bridges. Every step prints compact
 //! JSON last. Plan, precheck, report, and preview never edit Cards.
 //!
-//!   plan      reads the archive (list_trees, get_tree, get_model for math heads, get_card),
+//!   plan      reads the archive (list_trees, get_tree, get_tree_models for math heads,
+//!             get_cards for term tables, get_card for endpoints),
 //!             picks up to -MaxSources source Cards of -CitationKey, finds up to -Candidates
 //!             similar Cards in other books (plus at most two term matches), freezes them in
 //!             <Work>\plan.json, and writes one judge job per twelve sources
@@ -25,13 +26,13 @@ use crate::canon;
 mod report;
 
 use crate::args::Args;
-use crate::audit::book_of::{self, BookIndex};
+use crate::audit::{self, book_of::{self, BookIndex}};
 use crate::card::relatedness::Relatedness;
 use crate::check::Check;
 use crate::ps::{self, ps_array, ps_count, ps_items, s, truthy};
 use crate::util;
 use crate::zt::Zt;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use canon::{is_refusal, ordinal_cmp, refuse};
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -41,7 +42,7 @@ use std::sync::LazyLock;
 use zt_check::mcp::{reply_error, reply_text};
 
 const PARAMS: [&str; 14] = ["Step", "Staging", "CitationKey", "Work", "Profile", "MaxSources", "Candidates", "Books", "Job", "ReportId", "Accept", "AcceptEarlier", "Report", "At"];
-const READ_TOOLS: [&str; 4] = ["list_trees", "get_tree", "get_card", "get_model"];
+const READ_TOOLS: [&str; 3] = ["list_trees", "get_tree", "get_card"];
 const JOB_PROMPT: &str = "按任务文件完成桥接判断，运行 SELF-CHECK，只回复一行 JSON。";
 const CHUNK: usize = 40;
 const WORKERS: usize = 6;
@@ -262,6 +263,43 @@ fn read_retry(zt: &mut Option<Zt>, calls: &[Value]) -> std::result::Result<Vec<V
         }
     }
     Err("zt mcp closed".into())
+}
+
+fn read_math_priorities(
+    tree: &str,
+    heads: &[&str],
+    allow_legacy: bool,
+    mut request: impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<HashMap<String, i64>> {
+    let reports = match audit::read_tree_models(tree, heads, heads.len(), None, allow_legacy, &mut request)? {
+        Some(reports) => reports,
+        None => audit::read_models_individually(heads, &mut request)?,
+    };
+    let mut priority = HashMap::new();
+    for report in &reports {
+        if ceq(get(report, "form"), "theory") {
+            let mut ats = ps_array(&report["math"]["main_results"]);
+            ats.extend(ps_array(&report["math"]["objects"]));
+            for at in ats {
+                if truthy(&at) {
+                    priority.insert(s(&at), 0);
+                }
+            }
+        }
+    }
+    for report in &reports {
+        let at = s(&report["head"]["address"]);
+        if priority.contains_key(&at) {
+            continue;
+        }
+        let load = &report["math"]["load"];
+        if ceq(get(report, "form"), "definition") {
+            priority.insert(at, 1);
+        } else if cin(get(report, "form"), &["axiom", "theorem", "proposition", "lemma", "corollary"]) && load.as_f64().is_some_and(|n| n >= 2.0) {
+            priority.insert(at, 2);
+        }
+    }
+    Ok(priority)
 }
 
 pub(super) struct Bridge {
@@ -507,9 +545,9 @@ impl Bridge {
         }
         let book_of_card = |card: &Value| index.book_of.get(&field_of(card, "address")).cloned();
         let math = self.profile == "math";
-        let mut priority: HashMap<String, i64> = HashMap::new();
-        if math {
-            let heads: Vec<Value> = summaries
+        let allow_legacy = crate::zt::service_program().is_none();
+        let priority = if math {
+            let heads = summaries
                 .iter()
                 .filter(|c| {
                     ceq(get(c, "workspace"), "agent")
@@ -518,33 +556,13 @@ impl Bridge {
                         && !truthy(get(c, "facet"))
                         && truthy(get(c, "form"))
                 })
-                .map(|c| json!({ "tool": "get_model", "arguments": { "at": get(c, "address") } }))
-                .collect();
-            let reports = self.read_zt(&heads)?;
-            for report in &reports {
-                if ceq(get(report, "form"), "theory") {
-                    let mut ats = ps_array(&report["math"]["main_results"]);
-                    ats.extend(ps_array(&report["math"]["objects"]));
-                    for at in ats {
-                        if truthy(&at) {
-                            priority.insert(s(&at), 0);
-                        }
-                    }
-                }
-            }
-            for report in &reports {
-                let at = s(&report["head"]["address"]);
-                if priority.contains_key(&at) {
-                    continue;
-                }
-                let load = &report["math"]["load"];
-                if ceq(get(report, "form"), "definition") {
-                    priority.insert(at, 1);
-                } else if cin(get(report, "form"), &["axiom", "theorem", "proposition", "lemma", "corollary"]) && load.as_f64().is_some_and(|n| n >= 2.0) {
-                    priority.insert(at, 2);
-                }
-            }
-        }
+                .map(|c| get(c, "address").as_str().context("Bridge model head is missing its address"))
+                .collect::<Result<Vec<_>>>()?;
+            let zt = self.zt.as_mut().context("Bridge archive client is missing")?;
+            read_math_priorities(&self.key, &heads, allow_legacy, |tool, args| zt.request(tool, args))?
+        } else {
+            HashMap::new()
+        };
         let mut ordered: Vec<(String, Value)> = Vec::new();
         let mut keys: HashSet<String> = HashSet::new();
         for card in &summaries {
@@ -573,12 +591,26 @@ impl Bridge {
         ordered.sort_by(|a, b| ordinal_cmp(&a.0, &b.0));
         let cut = (self.max_sources as usize).min(ordered.len());
         let sources: Vec<Value> = ordered[..cut].iter().map(|(_, c)| c.clone()).collect();
-        let term_cards: Vec<Value> = summaries
+        let term_cards: Vec<String> = summaries
             .iter()
             .filter(|c| ceq(get(c, "workspace"), "agent") && index.category.get(&field_of(c, "address")).is_some_and(|k| k == "terms"))
-            .map(|c| json!({ "tool": "get_card", "arguments": { "at": get(c, "address") } }))
+            .map(|c| field_of(c, "address"))
             .collect();
-        let term_reads = self.read_zt(&term_cards)?;
+        let term_reads = if term_cards.is_empty() {
+            Vec::new()
+        } else {
+            let zt = self.zt.as_mut().context("Bridge archive client is missing")?;
+            match zt.cards_with_identity(&term_cards, "text") {
+                Ok((read, _)) => read.cards,
+                Err(error) if allow_legacy && audit::unknown_tool(&error.to_string(), "get_cards") => {
+                    let calls: Vec<Value> = term_cards.iter()
+                        .map(|at| json!({ "tool": "get_card", "arguments": { "at": at } }))
+                        .collect();
+                    self.read_zt(&calls)?
+                }
+                Err(error) => return Err(error).context("incomplete Bridge term table read"),
+            }
+        };
         let mut term_tables = Map::new();
         let mut terms: Vec<String> = Vec::new();
         for card in &term_reads {
@@ -1094,6 +1126,45 @@ pub fn cli(argv: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn math_bridge_bulk_reports_keep_the_per_head_priorities() {
+        let heads = ["Book/1", "Book/2", "Book/3", "Book/4", "Book/5", "Book/6"];
+        let report = |at, form, math| json!({
+            "head": {"address": at}, "form": form, "math": math, "parts": [], "build": {},
+        });
+        let reports = [
+            report(heads[0], "theorem", json!({"load": 1})),
+            report(heads[1], "definition", json!({})),
+            report(heads[2], "definition", json!({})),
+            report(heads[3], "lemma", json!({"load": 2})),
+            report(heads[4], "axiom", json!({"load": 1})),
+            report(heads[5], "theory", json!({"main_results": [heads[0]], "objects": [heads[1]]})),
+        ];
+        let reply = |value| json!({"result": {"structuredContent": value}});
+        let bulk = read_math_priorities("Book", &heads, false, |tool, args| {
+            assert_eq!(tool, "get_tree_models");
+            assert_eq!(args, json!({"tree": "Book", "heads": heads}));
+            Ok(reply(json!({"models": reports, "archive_revision": 7, "complete": true, "missing": []})))
+        }).unwrap();
+        let mut legacy_calls = 0;
+        let legacy = read_math_priorities("Book", &heads, true, |tool, args| {
+            if tool == "get_tree_models" {
+                return Ok(json!({"error": {"code": -32602, "message": "unknown tool `get_tree_models`"}}));
+            }
+            assert_eq!(tool, "get_model");
+            assert_eq!(args["at"], heads[legacy_calls]);
+            let model = reports[legacy_calls].clone();
+            legacy_calls += 1;
+            Ok(reply(model))
+        }).unwrap();
+        assert_eq!(legacy_calls, heads.len());
+        assert_eq!(bulk, legacy);
+        assert_eq!(bulk, HashMap::from([
+            (heads[0].to_owned(), 0), (heads[1].to_owned(), 0),
+            (heads[2].to_owned(), 1), (heads[3].to_owned(), 2),
+        ]));
+    }
 
     #[test]
     fn endpoints_fingerprint_their_fields() {

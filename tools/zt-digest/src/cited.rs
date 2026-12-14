@@ -112,7 +112,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         step => {
             let mut zt = crate::zt::start()?;
             if step == "plan" || p.apply {
-                if let Some(refusal) = crate::lockcheck::preflight(&mut zt, "cited", step, &key)? {
+                if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "cited", step, &key)? {
                     return crate::lockcheck::stop("cited", &refusal);
                 }
             }

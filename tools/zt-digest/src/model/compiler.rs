@@ -21,7 +21,7 @@
 
 use crate::ps::{self, CiMap, each, list, pipe, s, truthy};
 use super::text::{self, derives, line_of, ref_of};
-use super::{Scripts, context, get_card, get_model, read_calls};
+use super::{Scripts, context, get_model, read_calls};
 use crate::args::Args;
 use crate::calls;
 use crate::check::Check;
@@ -41,6 +41,8 @@ macro_rules! pattern {
 }
 
 pattern!(SLUG, r"[\\/|]");
+pattern!(CITATION_KEY, r"^[A-Za-z][A-Za-z0-9_-]{0,127}$");
+pattern!(RESERVED_CITATION_KEY, r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$");
 pattern!(OTHER_REF, r"(?i)^(.+)#(.+)$");
 pattern!(
     CONNECTION_HANDLE,
@@ -188,6 +190,26 @@ struct Compiler {
     silent_out: bool,
     last_out: Option<Value>,
     brief_cache: Option<context::BriefBatchCache>,
+    model_cache: CiMap<Value>,
+    card_cache: CiMap<Value>,
+    preexisting_ops: HashSet<(String, String)>,
+    receipt_addresses: CiMap<ReceiptAddresses>,
+    #[cfg(test)]
+    archive_call: Option<Box<dyn FnMut(&str, Value) -> Result<Value>>>,
+}
+
+struct ReceiptAddresses {
+    by_id: HashMap<String, String>,
+    missing_card_ids: bool,
+}
+
+const BUILD_BATCH_ITEMS: usize = 64;
+const BUILD_BATCH_BYTES: usize = 900 * 1024;
+
+#[derive(Default)]
+struct BuildBatch {
+    ops: Vec<Value>,
+    bytes: usize,
 }
 
 /// What explain-apply would do with one job's result file.
@@ -206,6 +228,23 @@ struct Candidate {
     facet: String,
     body: String,
     old: String,
+    base: String,
+}
+
+fn edit_base(card: &Value) -> Result<&str> {
+    card["text"].as_str().context("Card read omitted the authored text needed to guard an edit")
+}
+
+fn check_split_skeleton_body(address: &str, current: &str, initial: &str, skeleton: &str) -> Result<bool> {
+    let normalize = |body: &str| body.trim().replace("\r\n", "\n");
+    let current = normalize(current);
+    if current == normalize(skeleton) {
+        Ok(false)
+    } else if current == normalize(initial) {
+        Ok(true)
+    } else {
+        bail!("split Card {address} was modified outside split recovery; refusing to overwrite");
+    }
 }
 
 /// What a split hands to the conversation that continues.
@@ -238,6 +277,12 @@ fn add_follow(follow: &mut CiMap<Follow>, r: Follow) {
     }
     let entry = Follow { model: r.model, job: r.job, text: format!("{text}{}\n", r.text), ids, cards };
     follow.insert(&key, entry);
+}
+
+fn rereview_entry_parts(raw: &str) -> Option<(&str, &str)> {
+    let (model, id) = raw.rsplit_once('#')?;
+    let (model, id) = (model.trim(), id.trim());
+    (!model.is_empty() && !id.is_empty()).then_some((model, id))
 }
 
 /// The 修正 notes for one model's build faults that a writer can repair in the Card it wrote:
@@ -684,13 +729,13 @@ fn cli_inner(
         p.step.as_str(),
         "brief" | "apply" | "derive" | "review" | "split" | "close" | "report" | "resume" | "explain" | "explain-apply"
     ) {
-        let key = crate::lockcheck::key_from_staging(&p.staging);
+        let key = (!p.staging.trim().is_empty()).then(|| staging_citation_key(&p.staging)).transpose()?;
         let mut client = match pre_zt {
             Some(client) => client,
             None => crate::zt::start()?,
         };
-        if !key.is_empty()
-            && let Some(refusal) = crate::lockcheck::preflight(&mut client, "model", &p.step, &key)?
+        if let Some(key) = key
+            && let Some(refusal) = crate::lockcheck::preflight_strict(&mut client, "model", &p.step, &key)?
         {
             return Ok((crate::lockcheck::stop("model", &refusal)?, refusal));
         }
@@ -733,6 +778,9 @@ fn new_compiler_with_state(
         None if ps::exists(&state_file) => util::read_json(&state_file)?,
         None => json!({ "order": [], "models": {}, "jobs": {}, "rereview": [], "reviews": [], "seq": 0 }),
     };
+    let preexisting_ops = state["models"].as_object().into_iter().flatten().flat_map(|(model, state)| {
+        state["ops"].as_object().into_iter().flatten().map(move |(key, _)| (model.to_lowercase(), key.clone()))
+    }).collect();
     Ok(Compiler {
         helper,
         check: "zt-check".into(),
@@ -750,6 +798,12 @@ fn new_compiler_with_state(
         silent_out,
         last_out: None,
         brief_cache: None,
+        model_cache: CiMap::new(),
+        card_cache: CiMap::new(),
+        preexisting_ops,
+        receipt_addresses: CiMap::new(),
+        #[cfg(test)]
+        archive_call: None,
     })
 }
 
@@ -780,6 +834,14 @@ fn norm_work_key(path: &str) -> String {
     norm_fs_key(path)
 }
 
+fn staging_citation_key(staging: &str) -> Result<String> {
+    let manifest = crate::organize::common::manifest(staging)?;
+    let key = manifest["citation_key"].as_str()
+        .filter(|key| CITATION_KEY.is_match(key) && !RESERVED_CITATION_KEY.is_match(key))
+        .with_context(|| format!("manifest.json in {staging} requires a valid citation_key"))?;
+    Ok(key.to_string())
+}
+
 fn validate_batches_manifest(
     step: &str,
     staging: &str,
@@ -794,11 +856,7 @@ fn validate_batches_manifest(
     if staging.trim().is_empty() {
         bail!("-BatchesFile requires an explicit -Staging folder");
     }
-    let manifest = crate::organize::common::manifest(staging)?;
-    let key = crate::organize::common::pstr(&manifest, "citation_key").trim().to_string();
-    if key.is_empty() {
-        bail!("manifest.json in {staging} has an empty citation_key");
-    }
+    let key = staging_citation_key(staging)?;
     let raw = util::read_json(batches_file).with_context(|| format!("invalid -BatchesFile {batches_file}"))?;
     let items = raw.as_array().context("-BatchesFile must be a JSON array")?;
     let mut specs = Vec::with_capacity(items.len());
@@ -1172,11 +1230,7 @@ fn run_batches(
                 && view_before.is_some()
                 && unlocked_view.as_ref() == view_before.as_ref();
             if needs_lock_preflight && !skip_preflight {
-                let pf_res = if is_brief && !key.trim().is_empty() {
-                    crate::lockcheck::preflight_strict(&mut zt, "model", &base_p.step, &key)
-                } else {
-                    crate::lockcheck::preflight(&mut zt, "model", &base_p.step, &key)
-                };
+                let pf_res = crate::lockcheck::preflight_strict(&mut zt, "model", &base_p.step, &key);
                 match pf_res {
                     Ok(Some(refusal)) => {
                         batch_results.push(json!({ "work": spec.work, "status": "locked", "refusal": refusal }));
@@ -1764,7 +1818,10 @@ impl Compiler {
             "validate" => self.step_validate()?,
             "apply" => self.step_apply()?,
             "derive" => self.step_derive()?,
-            "review" => self.step_review()?,
+            "review" => {
+                self.prefetch_tree_models(&self.order())?;
+                self.step_review(Self::model_of)?;
+            }
             "review-audit" => return self.step_review_audit(),
             "split" => return self.step_split(),
             "close" => self.step_close()?,
@@ -2249,11 +2306,73 @@ impl Compiler {
     }
 
     fn reads(&mut self, calls: &[(&str, Value)]) -> Result<Vec<Value>> {
+        #[cfg(test)]
+        if let Some(call) = self.archive_call.as_mut() {
+            return calls.iter().map(|(tool, args)| call(tool, args.clone())).collect();
+        }
         read_calls(self.zt()?, calls)
     }
 
+    fn archive_read(&mut self, tool: &str, args: Value) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(call) = self.archive_call.as_mut() {
+            return call(tool, args);
+        }
+        super::read_one(self.zt()?, tool, args)
+    }
+
+    fn prefetch_tree_models(&mut self, heads: &[String]) -> Result<()> {
+        let Some(first) = heads.first() else { return Ok(()) };
+        let tree = first.split('/').next().unwrap_or_default();
+        let mut cache = self.brief_cache.take().unwrap_or_default();
+        #[cfg(test)]
+        let mocked = self.archive_call.is_some();
+        #[cfg(not(test))]
+        let mocked = false;
+        if mocked {
+            let view = self.archive_read("get_tree_models", context::tree_model_args(tree, heads))?;
+            cache.store_heads(heads, &view)?;
+        } else {
+            cache.prefetch_heads(self.zt()?, tree, heads)?;
+        }
+        if self.p.step == "brief" {
+            self.model_cache = CiMap::new();
+            self.card_cache = CiMap::new();
+            for (at, model) in cache.models_by_head.iter() {
+                self.model_cache.insert(at, model.clone());
+            }
+            for (at, card) in cache.head_cards_by_addr.iter() {
+                self.card_cache.insert(at, card.clone());
+            }
+            self.brief_cache = Some(cache);
+        } else {
+            self.model_cache = cache.models_by_head;
+            self.card_cache = cache.head_cards_by_addr;
+        }
+        Ok(())
+    }
+
+    fn ensure_tree_models(&mut self, heads: &[String]) -> Result<()> {
+        if heads.iter().any(|at| !self.model_cache.contains(at)) {
+            self.prefetch_tree_models(heads)?;
+        }
+        Ok(())
+    }
+
+    fn invalidate_model_reads(&mut self) {
+        self.card_cache = CiMap::new();
+        self.model_cache = CiMap::new();
+        self.unit_cache.clear();
+        if let Some(cache) = self.brief_cache.as_mut() {
+            cache.invalidate_archive();
+        }
+    }
+
     fn card(&mut self, at: &Value) -> Result<Value> {
-        get_card(self.zt()?, at)
+        if let Some(card) = at.as_str().and_then(|at| self.card_cache.get(at)) {
+            return Ok(card.clone());
+        }
+        self.archive_read("get_card", json!({"at": at}))
     }
 
     /// A Card that the archive does not hold is `None`, not a transport failure.
@@ -2267,12 +2386,30 @@ impl Compiler {
     }
 
     fn model_of(&mut self, at: &Value) -> Result<Value> {
+        if let Some(model) = at.as_str().and_then(|at| self.model_cache.get(at)) {
+            return Ok(model.clone());
+        }
+        #[cfg(test)]
+        if let Some(call) = self.archive_call.as_mut() {
+            return call("get_model", json!({"at": at}));
+        }
         get_model(self.zt()?, at)
     }
 
     /// `Invoke-Write`: writes through the helper with -Moves; every address the
     /// state holds follows each moved map. Returns the addresses of `N ok` lines.
     fn write(&mut self, calls: Vec<Value>) -> Result<Vec<String>> {
+        self.invalidate_model_reads();
+        if calls.iter().any(|call| call["tool"] != "edit_card") {
+            self.receipt_addresses = CiMap::new();
+        }
+        #[cfg(test)]
+        if let Some(call_archive) = self.archive_call.as_mut() {
+            return calls.into_iter().map(|call| {
+                let result = call_archive(call["tool"].as_str().unwrap(), call["arguments"].clone())?;
+                Ok(s(&result["address"]))
+            }).collect();
+        }
         let moves = ps::join(&self.p.work, "moves.tmp");
         let _ = std::fs::remove_file(&moves);
         let mut options = calls::Options::new();
@@ -2316,6 +2453,8 @@ impl Compiler {
     /// `Update-Moved`: part ids and job addresses follow a moved map.
     fn update_moved(&mut self, map: &Value) {
         let Some(map) = map.as_object().filter(|m| !m.is_empty()) else { return };
+        self.receipt_addresses = CiMap::new();
+        self.invalidate_model_reads();
         if let Some(models) = self.state["models"].as_object_mut() {
             for m in models.values_mut() {
                 if m["building"] == true {
@@ -2760,17 +2899,27 @@ impl Compiler {
         let op = self.m(model)["ops"][key].clone();
         let id = op["part_id"].as_str().context("part operation has no planned ID")?;
         if op["complete"] == true {
-            let card_id = op["card_id"].as_str().context("completed part operation lacks a Card id")?;
-            return self.receipt_card_address(model, card_id);
+            if self.preexisting_part_op(model, key) {
+                let card_id = op["card_id"].as_str().context("completed part operation lacks a Card id")?;
+                return self.receipt_card_address(model, card_id);
+            }
+            return self.m(model)["ids"][id].as_str().or_else(|| op["address"].as_str())
+                .map(str::to_owned).context("completed part operation lacks an address");
         }
         let receipt = self.part_op_receipt(model, key, &op)?;
         let card_id = receipt["card_id"].as_str().filter(|id| !id.is_empty())
             .context("part operation receipt has no Card id")?;
+        let address = receipt["address"].as_str().filter(|at| !at.is_empty())
+            .context("part operation receipt has no address")?;
         let all_moves = receipt_moves(&receipt).context(MergeLedgerFailure)?;
         self.record_part_moves(key, &all_moves, receipt["archive_revision"].as_u64())
             .context(MergeLedgerFailure)?;
-        let address = self.receipt_card_address(model, card_id)?;
         self.update_moved(&json!(all_moves));
+        let address = if self.preexisting_part_op(model, key) {
+            self.receipt_card_address(model, card_id)?
+        } else {
+            address.to_string()
+        };
         let m = self.m_mut(model);
         m["ids"][id] = json!(address);
         m["ops"][key]["card_id"] = json!(card_id);
@@ -2780,6 +2929,10 @@ impl Compiler {
         Ok(address)
     }
 
+    fn preexisting_part_op(&self, model: &str, key: &str) -> bool {
+        self.preexisting_ops.contains(&(model.to_lowercase(), key.to_string()))
+    }
+
     fn part_op_receipt(&mut self, model: &str, key: &str, op: &Value) -> Result<Value> {
         if !op["receipt"].is_null() {
             return Ok(op["receipt"].clone());
@@ -2787,21 +2940,23 @@ impl Compiler {
         let requests = part_op_requests(key, op)?;
         // Replayed guard edits assert the old anchor, which may legitimately have changed
         // since placement. Use the saved placement receipt and verify its Card by identity.
-        let replay = if requests.len() > 1 {
-            self.preview_part_replay(key, &requests)?
-        } else {
-            None
-        };
+        let replay = self.saved_part_replay(model, key, op)?;
         let receipt = if let Some(receipt) = replay {
             receipt
         } else if requests.len() == 1 && requests[0].1["tool"] == "delete_card" {
             let args = &requests[0].1["arguments"];
             let from = args["at"].as_str().context("merge is missing the source address")?;
             let into = args["into"].as_str().context("merge is missing the target address")?;
+            self.invalidate_model_reads();
+            self.receipt_addresses = CiMap::new();
             calls::invoke_identified_single_delete(
                 self.zt()?, key, from, into, op["source_id"].as_str(), op["target_id"].as_str(),
             )?
         } else {
+            self.invalidate_model_reads();
+            if matches!(op["call"]["tool"].as_str(), Some("move_card" | "insert_card")) {
+                self.receipt_addresses = CiMap::new();
+            }
             let rows = calls::invoke_identified_keys(self.zt()?, &requests)?;
             rows.last().filter(|r| r["op_key"].as_str() == Some(key) && r["result"].is_object())
                 .context("part write returned no matching operation receipt")?["result"].clone()
@@ -2811,35 +2966,63 @@ impl Compiler {
         Ok(receipt)
     }
 
-    fn preview_part_replay(&mut self, key: &str, requests: &[(String, Value)]) -> Result<Option<Value>> {
-        let items = requests.iter().enumerate().map(|(i, (op_key, call))| {
-            json!({
-                "op_key": op_key, "client_ref": i.to_string(),
-                "tool": call["tool"], "arguments": call["arguments"],
-            })
-        }).collect::<Vec<_>>();
-        let reply = self.zt()?.call("apply_batch", json!({"preview": true, "items": items}))?;
+    fn apply_part_batch(&mut self, items: &[Value], preview: bool) -> Result<Vec<(bool, Value)>> {
+        let mut request = json!({"items": items});
+        if preview {
+            request["preview"] = json!(true);
+        } else {
+            self.invalidate_model_reads();
+        }
+        #[cfg(test)]
+        let reply = if let Some(call) = self.archive_call.as_mut() {
+            call("apply_batch", request)?
+        } else {
+            let raw = self.zt()?.request("apply_batch", request)?;
+            calls::identified_batch_reply(raw, "invalid model batch reply")?
+        };
+        #[cfg(not(test))]
+        let reply = {
+            let raw = self.zt()?.request("apply_batch", request)?;
+            calls::identified_batch_reply(raw, "invalid model batch reply")?
+        };
         for row in list(&reply["refusals"]) {
             let refusal = &row["refusal"];
             if crate::lockcheck::is_planning_stop(refusal) {
                 return Err(crate::lockcheck::Stopped(refusal.clone()).into());
             }
         }
-        if reply["preview"] != true || reply["applied"] != false || reply["complete"] != true {
-            bail!("part preview refused {key}: {}", util::compact(&reply["refusals"]));
+        if (preview && (reply["preview"] != true || reply["applied"] != false || reply["complete"] != true))
+            || (!preview && (reply["preview"] == true || reply["applied"] == false))
+        {
+            bail!("part batch refused: {}", util::compact(&reply["refusals"]));
         }
-        let row = reply["results"].as_array().filter(|rows| rows.len() == requests.len())
-            .and_then(|rows| rows.last())
-            .filter(|row| row["op_key"].as_str() == Some(key) && row["replayed"].is_boolean() && row["result"].is_object())
-            .context("part preview returned no matching operation result")?;
-        Ok((row["replayed"] == true).then(|| row["result"].clone()))
+        let rows = reply["results"].as_array().filter(|rows| rows.len() == items.len())
+            .context("part batch returned a different number of results")?;
+        rows.iter().zip(items).map(|(row, item)| {
+            if row["op_key"] != item["op_key"] || row["client_ref"] != item["client_ref"] || !row["result"].is_object() {
+                bail!("part batch returned a mismatched result for {}", s(&item["op_key"]));
+            }
+            let replayed = row["replayed"].as_bool().context("part batch result lacks a replay flag")?;
+            Ok((replayed, row["result"].clone()))
+        }).collect()
     }
 
-    fn saved_part_replay(&mut self, key: &str, op: &Value) -> Result<Option<Value>> {
+    fn preview_batch_replay(&mut self, items: &[Value]) -> Result<Vec<Option<Value>>> {
+        Ok(self.apply_part_batch(items, true)?.into_iter()
+            .map(|(replayed, result)| replayed.then_some(result)).collect())
+    }
+
+    fn saved_part_replay(&mut self, model: &str, key: &str, op: &Value) -> Result<Option<Value>> {
         if !op["receipt"].is_null() {
             return Ok(Some(op["receipt"].clone()));
         }
-        self.preview_part_replay(key, &part_op_requests(key, op)?)
+        if !self.preexisting_part_op(model, key) {
+            return Ok(None);
+        }
+        let items: Vec<Value> = part_op_requests(key, op)?.into_iter().enumerate().map(|(i, (op_key, call))| {
+            json!({"op_key": op_key, "client_ref": i.to_string(), "tool": call["tool"], "arguments": call["arguments"]})
+        }).collect();
+        Ok(self.preview_batch_replay(&items)?.pop().flatten())
     }
 
     fn finish_merge_receipt(&mut self, model: &str, key: &str, op: &Value, receipt: &Value) -> Result<()> {
@@ -2847,7 +3030,9 @@ impl Compiler {
         self.record_part_moves(key, &all_moves, receipt["archive_revision"].as_u64())
             .context(MergeLedgerFailure)?;
         let target_id = op["target_id"].as_str().context("merge is missing the target Card id")?;
-        self.receipt_card_address(model, target_id)?;
+        if self.preexisting_part_op(model, key) {
+            self.receipt_card_address(model, target_id)?;
+        }
         self.update_moved(&json!(all_moves));
         let op = &mut self.m_mut(model)["ops"][key];
         op["receipt"] = receipt.clone();
@@ -2876,7 +3061,28 @@ impl Compiler {
         } else {
             model.split('/').next().unwrap_or_default()
         };
-        let card = self.zt()?.call("list_coordinates", json!({"card_id": card_id}))?;
+        if !self.receipt_addresses.contains(tree) {
+            let result = self.archive_read("export_titles", json!({"tree": tree, "workspace": "agent"}))?;
+            let titles = result["titles"].as_array().context("export_titles omitted titles")?;
+            let mut addresses = ReceiptAddresses { by_id: HashMap::new(), missing_card_ids: false };
+            for row in titles {
+                let Some(id) = row["card_id"].as_str().filter(|id| !id.is_empty()) else {
+                    addresses.missing_card_ids = true;
+                    continue;
+                };
+                let at = row["address"].as_str().filter(|at| !at.is_empty()).context("export_titles omitted address")?;
+                addresses.by_id.insert(id.to_string(), at.to_string());
+            }
+            self.receipt_addresses.insert(tree, addresses);
+        }
+        let addresses = self.receipt_addresses.get(tree).expect("loaded receipt addresses");
+        if let Some(address) = addresses.by_id.get(card_id) {
+            return Ok(address.clone());
+        }
+        if !addresses.missing_card_ids {
+            bail!("no live filing coordinate for Card {card_id} in the tree of {model}");
+        }
+        let card = self.archive_read("list_coordinates", json!({"card_id": card_id}))?;
         filing_address_for_id(&card, card_id, tree)
             .map(str::to_owned)
             .with_context(|| format!("no live filing coordinate for Card {card_id} in the tree of {model}"))
@@ -3729,7 +3935,11 @@ impl Compiler {
                 let old = body(&parts[k - 1]);
                 let new = text::set_chain_line(&old, &text::chain_line(k, parts.len(), &tos));
                 if !ps::eq(&new, old.trim()) {
-                    edits.push(json!({ "tool": "edit_card", "arguments": { "at": parts[k - 1], "body": new } }));
+                    let card = self.card(&json!(parts[k - 1]))?;
+                    if card["body"].as_str() != Some(old.as_str()) {
+                        bail!("{} changed while updating chain positions", parts[k - 1]);
+                    }
+                    edits.push(json!({ "tool": "edit_card", "arguments": { "at": parts[k - 1], "body": new, "base": edit_base(&card)? } }));
                 }
             }
         }
@@ -4003,6 +4213,7 @@ impl Compiler {
         let mut skipped = Vec::new();
         let mut resumed: Vec<Value> = Vec::new();
         let models = self.model_list();
+        self.prefetch_tree_models(&models)?;
         begin_batch_order(&mut self.state, &models);
         for model in models {
             let st = self.model_of(&json!(model))?;
@@ -4360,27 +4571,107 @@ impl Compiler {
     }
 
     fn preflight_build_replays(&mut self, model: &str, plan: &Value, plan_hash: &str) -> Result<()> {
+        let pending = self.pending_build_ops(model)?;
+        if !pending.is_empty() {
+            let items = Self::build_batch_items(&pending);
+            let receipts = self.preview_batch_replay(&items)?;
+            for (op, receipt) in pending.iter().zip(receipts).filter_map(|(op, receipt)| receipt.map(|r| (op, r))) {
+                self.update_moved(&receipt["moved"]);
+                let card_id = receipt["card_id"].as_str().context("replayed build part lacks a Card id")?;
+                let address = self.receipt_card_address(model, card_id)?;
+                self.m_mut(model)["ids"][&s(&op["part_id"])] = json!(address);
+            }
+        }
         let placements = list(&plan["parts"]).into_iter().map(|p| ("build-place", s(&p["id"])));
         let merges = list(&plan["merge"]).into_iter().map(|m| ("merge-cleanup", s(&m["from"])));
         for (step, id) in placements.chain(merges) {
             let key = self.part_op_key(model, plan_hash, step, &id);
             let op = self.m(model)["ops"][&key].clone();
-            if op.is_null() || op["complete"] == true {
+            if op.is_null() || op["complete"] == true || !op["client_ref"].is_null() {
                 continue;
             }
-            let receipt = self.saved_part_replay(&key, &op)?;
+            let receipt = self.saved_part_replay(model, &key, &op)?;
             let Some(receipt) = receipt else { continue };
             if step == "merge-cleanup" {
                 self.update_moved(&json!(merge_receipt_moves(&op, &receipt)?));
             } else {
                 let card_id = receipt["card_id"].as_str().filter(|id| !id.is_empty())
                     .context("part operation receipt has no Card id")?;
-                let address = self.receipt_card_address(model, card_id)?;
                 self.update_moved(&receipt["moved"]);
+                let address = self.receipt_card_address(model, card_id)?;
                 self.m_mut(model)["ids"][&id] = json!(address);
             }
         }
         Ok(())
+    }
+
+    fn pending_build_ops(&self, model: &str) -> Result<Vec<Value>> {
+        let Some(batch) = self.m(model).get("pending_build_batch") else { return Ok(Vec::new()) };
+        let keys = batch.as_array().filter(|keys| !keys.is_empty() && keys.len() <= BUILD_BATCH_ITEMS)
+            .context("invalid pending model build batch")?;
+        keys.iter().enumerate().map(|(i, key)| {
+            let key = key.as_str().context("pending build batch lacks an operation key")?;
+            let op = &self.m(model)["ops"][key];
+            let client_ref = format!("p{i}");
+            if !self.preexisting_part_op(model, key) || op["op_key"].as_str() != Some(key)
+                || op["client_ref"].as_str() != Some(client_ref.as_str()) || op["complete"] == true
+                || op["call"]["tool"] != "create_successor" || !op["part_id"].is_string()
+            {
+                bail!("invalid saved placement batch for {model}: {key}");
+            }
+            Ok(op.clone())
+        }).collect()
+    }
+
+    fn build_batch_items(ops: &[Value]) -> Vec<Value> {
+        ops.iter().map(|op| json!({
+            "op_key": op["op_key"], "client_ref": op["client_ref"],
+            "tool": op["call"]["tool"], "arguments": op["call"]["arguments"],
+        })).collect()
+    }
+
+    fn flush_build_batch(&mut self, model: &str, batch: &mut BuildBatch) -> Result<()> {
+        if batch.ops.is_empty() {
+            return Ok(());
+        }
+        let m = self.m_mut(model);
+        m["pending_build_batch"] = json!(batch.ops.iter().map(|op| &op["op_key"]).collect::<Vec<_>>());
+        for op in &batch.ops {
+            m["ops"][&s(&op["op_key"])] = op.clone();
+        }
+        self.save_state()?;
+        self.finish_build_batch(model, &batch.ops)?;
+        *batch = BuildBatch::default();
+        Ok(())
+    }
+
+    fn finish_build_batch(&mut self, model: &str, ops: &[Value]) -> Result<()> {
+        let items = Self::build_batch_items(ops);
+        let rows = self.apply_part_batch(&items, false)?;
+        if rows.iter().any(|(replayed, _)| !replayed) {
+            self.receipt_addresses = CiMap::new();
+        }
+        // Validate every receipt before updating any binding or recording any ledger moves.
+        let receipts = rows.iter().map(|(_, receipt)| {
+            let address = receipt["address"].as_str().filter(|at| !at.is_empty()).context("build receipt lacks an address")?;
+            let card_id = receipt["card_id"].as_str().filter(|id| !id.is_empty()).context("build receipt lacks a Card id")?;
+            Ok((address, card_id, receipt_moves(receipt)?))
+        }).collect::<Result<Vec<_>>>()?;
+        for ((op, (_, receipt)), (address, card_id, moves)) in ops.iter().zip(&rows).zip(receipts) {
+            let key = op["op_key"].as_str().context("build operation lacks a key")?;
+            let id = op["part_id"].as_str().context("build operation lacks a part id")?;
+            self.record_part_moves(key, &moves, receipt["archive_revision"].as_u64()).context(MergeLedgerFailure)?;
+            self.update_moved(&json!(moves));
+            let m = self.m_mut(model);
+            m["ids"][id] = json!(address);
+            let saved = &mut m["ops"][key];
+            saved["receipt"] = receipt.clone();
+            saved["card_id"] = json!(card_id);
+            saved["address"] = json!(address);
+            saved["complete"] = json!(true);
+        }
+        self.m_mut(model).as_object_mut().expect("build state").remove("pending_build_batch");
+        self.save_state()
     }
 
     fn step_apply_only(
@@ -4463,14 +4754,48 @@ impl Compiler {
     #[allow(clippy::too_many_arguments)]
     fn place_build_part(
         &mut self, model: &str, plan_hash: &str, part: &Value, plan: &Value, formal_model: bool,
-        relation: &str, anchor: &str,
+        relation: &str, reference: &Value, batch: &mut BuildBatch,
     ) -> Result<()> {
         let id = s(&part["id"]);
         let key = self.part_op_key(model, plan_hash, "build-place", &id);
+        let moved = truthy(&part["move"]);
+        let mut fields = json!({
+            "title": part["title"], "facet": part["facet"], "type": "model",
+            "body": if formal_model { super::formal::initial_skeleton(part, plan) } else { "待写".to_string() },
+        });
+        if truthy(&part["emphasis"]) {
+            fields["emphasis"] = part["emphasis"].clone();
+        } else if derives(part) && !ps::eq(&line_of(part), "off") {
+            fields["emphasis"] = json!("aside");
+        }
+        let bytes = ["title", "body"].iter().map(|field| fields[*field].as_str().map_or(0, str::len)).sum::<usize>();
+        let reference_text = s(reference);
+        let local_id = reference_text.split_once('#').filter(|(head, _)| *head == model)
+            .map_or(reference_text.as_str(), |(_, id)| id);
+        if !moved && relation != "before" && bytes > BUILD_BATCH_BYTES {
+            bail!("model part {id} exceeds {BUILD_BATCH_BYTES} authored bytes");
+        }
+        if moved || relation == "before" || batch.ops.len() == BUILD_BATCH_ITEMS || batch.bytes + bytes > BUILD_BATCH_BYTES {
+            self.flush_build_batch(model, batch)?;
+        }
+        let mut pending_anchor = batch.ops.iter().find(|op| op["part_id"].as_str() == Some(local_id))
+            .map(|op| format!("@@{}", s(&op["client_ref"])));
+        if relation == "after" && (pending_anchor.is_none() || batch.ops.iter().any(|op| {
+            let args = &op["call"]["arguments"];
+            args["kind"] == "direct" && args["at"].as_str() == pending_anchor.as_deref()
+        })) {
+            // An anchor outside the chunk may already have a Direct successor. Resolve it
+            // after the earlier placements and keep insertions on the confirmed path.
+            self.flush_build_batch(model, batch)?;
+            pending_anchor = None;
+        }
+        let anchor = match pending_anchor.as_ref() {
+            Some(anchor) => anchor.clone(),
+            None => self.resolve(reference, model)?,
+        };
         if anchor.is_empty() {
             bail!("model part {id} has no placement anchor");
         }
-        let moved = truthy(&part["move"]);
         let call = if moved {
             let at = self.id_address(model, &id);
             if at.is_empty() {
@@ -4484,21 +4809,19 @@ impl Compiler {
             }
             json!({"tool": "move_card", "arguments": args})
         } else {
-            let body = if formal_model {
-                super::formal::initial_skeleton(part, plan)
+            if pending_anchor.is_some() && relation == "after" {
+                fields["at"] = json!(anchor);
+                fields["kind"] = json!("direct");
+                json!({"tool": "create_successor", "arguments": fields})
             } else {
-                "待写".to_string()
-            };
-            let mut fields = json!({
-                "title": part["title"], "facet": part["facet"], "type": "model", "body": body,
-            });
-            if truthy(&part["emphasis"]) {
-                fields["emphasis"] = part["emphasis"].clone();
-            } else if derives(part) && !ps::eq(&line_of(part), "off") {
-                fields["emphasis"] = json!("aside");
+                self.create_part_call(fields, relation, &anchor)?
             }
-            self.create_part_call(fields, relation, anchor)?
         };
+        if call["tool"] == "create_successor" && call["anchor_guard"].is_null() {
+            batch.ops.push(json!({"part_id": id, "op_key": key, "client_ref": format!("p{}", batch.ops.len()), "call": call}));
+            batch.bytes += bytes;
+            return Ok(());
+        }
         let address = self.write_part_op(model, &key, &id, call)?;
         if moved {
             let m = self.m_mut(model);
@@ -4536,13 +4859,17 @@ impl Compiler {
             bail!("plan changed during an interrupted model build");
         }
         if same_plan {
+            let pending = self.pending_build_ops(model)?;
+            if !pending.is_empty() {
+                self.finish_build_batch(model, &pending)?;
+            }
             // A committed merge may already have shifted the placements below. Apply its
             // historical map before refreshing the IDs of those placements by identity.
             for merge in list(&plan["merge"]) {
                 let key = self.part_op_key(model, &plan_hash, "merge-cleanup", &s(&merge["from"]));
                 let op = self.m(model)["ops"][&key].clone();
                 if !op.is_null() && op["complete"] != true
-                    && let Some(receipt) = self.saved_part_replay(&key, &op)?
+                    && let Some(receipt) = self.saved_part_replay(model, &key, &op)?
                 {
                     self.finish_merge_receipt(model, &key, &op, &receipt)?;
                 }
@@ -4634,7 +4961,7 @@ impl Compiler {
         // Preserve already-allocated live archive addresses on retry so an interrupted build does
         // not orphan Cards and allocate duplicates (Astra H8).
         let prev_ids = if same_plan { self.m(model)["ids"].as_object().cloned().unwrap_or_default() } else { Map::new() };
-        let live_addrs = self.tree_addresses(model)?;
+        let live_addrs = if same_plan && !prev_ids.is_empty() { self.tree_addresses(model)? } else { HashSet::new() };
         let own_prefix = format!("{}|", model.to_lowercase());
         let mut reused: HashSet<String> = HashSet::new();
         let mut ids = Map::new();
@@ -4684,7 +5011,6 @@ impl Compiler {
             m["titles"] = Value::Object(titles);
             m["facets"] = Value::Object(facets);
         }
-        self.save_state()?;
         // Material of merged parts goes into the job of the part that takes it in.
         for mg in list(&plan["merge"]) {
             let original = s(&mg["from"]);
@@ -4702,7 +5028,6 @@ impl Compiler {
                 into["old"] = json!(joined);
             }
         }
-        self.save_state()?;
         let defer_formal_level = formal_model && !list(&st["parts"]).is_empty();
         let mut edit = json!({ "at": model });
         if !defer_formal_level {
@@ -4710,9 +5035,13 @@ impl Compiler {
         }
         if truthy(&plan["title"]) {
             edit["title"] = plan["title"].clone();
-        } else if let Some(title) = cleared_title(&s(&self.card(&json!(model))?["title"])) {
-            // A unit skeleton's title (`4.1 幂法则：待写`) never survives a build the architect left untitled.
-            edit["title"] = json!(title);
+        } else {
+            let card = self.card(&json!(model))?;
+            if let Some(title) = cleared_title(&s(&card["title"])) {
+                // A unit skeleton's title (`4.1 幂法则：待写`) never survives a build the architect left untitled.
+                edit["title"] = json!(title);
+                edit["base"] = json!(edit_base(&card)?);
+            }
         }
         if edit.as_object().is_some_and(|o| o.len() > 1) {
             self.edits(vec![json!({ "tool": "edit_card", "arguments": edit })])?;
@@ -4720,6 +5049,7 @@ impl Compiler {
 
         // Main line, in build order. A new part goes before the next kept part, or after the last one.
         let main: Vec<usize> = (0..parts.len()).filter(|&i| ps::eq(&line_of(&parts[i]), "main")).collect();
+        let mut batch = BuildBatch::default();
         let mut previous: Option<usize> = None;
         for (k, &index) in main.iter().enumerate() {
             let part = &parts[index];
@@ -4727,13 +5057,13 @@ impl Compiler {
             if !truthy(&part["existing"]) && !reused.contains(&id) {
                 let anchor = main[k + 1..].iter().find(|&&i| truthy(&parts[i]["existing"]));
                 let (relation, anchor) = if let Some(&kept) = anchor {
-                    ("before", self.id_address(model, &s(&parts[kept]["id"])))
+                    ("before", parts[kept]["id"].clone())
                 } else if let Some(prev) = previous {
-                    ("after", self.id_address(model, &s(&parts[prev]["id"])))
+                    ("after", parts[prev]["id"].clone())
                 } else {
-                    ("side_of", model.to_string())
+                    ("side_of", json!(model))
                 };
-                self.place_build_part(model, &plan_hash, part, &plan, formal_model, relation, &anchor)?;
+                self.place_build_part(model, &plan_hash, part, &plan, formal_model, relation, &anchor, &mut batch)?;
             }
             previous = Some(index);
         }
@@ -4746,17 +5076,18 @@ impl Compiler {
                 continue;
             }
             let (relation, anchor) = if formal_model && truthy(&part["after"]) {
-                ("after", self.resolve(&part["after"], model)?)
+                ("after", &part["after"])
             } else {
-                ("side_of", self.resolve(&part["of"], model)?)
+                ("side_of", &part["of"])
             };
-            self.place_build_part(model, &plan_hash, part, &plan, formal_model, relation, &anchor)?;
+            self.place_build_part(model, &plan_hash, part, &plan, formal_model, relation, anchor, &mut batch)?;
         }
         for part in &parts {
             if ps::eq(&line_of(part), "off") && !truthy(&part["existing"]) && !reused.contains(&s(&part["id"])) {
-                self.place_build_part(model, &plan_hash, part, &plan, formal_model, "side_of", model)?;
+                self.place_build_part(model, &plan_hash, part, &plan, formal_model, "side_of", &json!(model), &mut batch)?;
             }
         }
+        self.flush_build_batch(model, &mut batch)?;
         // Merged parts: only a part without successors can go (a delete takes its successors with it).
         for mg in list(&plan["merge"]) {
             let original = s(&mg["from"]);
@@ -4800,20 +5131,30 @@ impl Compiler {
             self.finish_merge_receipt(model, &key, &op, &receipt)?;
         }
         // A refilled part loses its body to the skeleton: keep the old body for the job that rewrites it.
-        self.m_mut(model)["old"] = json!({});
-        let refill: Vec<Value> = parts.iter().filter(|p| truthy(&p["existing"]) && truthy(&p["refill"])).cloned().collect();
+        if !same_plan {
+            self.m_mut(model)["old"] = json!({});
+        }
+        let refill: Vec<&Value> = parts.iter().filter(|p| {
+            (truthy(&p["existing"]) || truthy(&p["move"])) && truthy(&p["refill"])
+        }).collect();
+        let mut refill_bases = CiMap::new();
         if !refill.is_empty() {
             let mut calls = Vec::new();
             for p in &refill {
                 calls.push(("get_card", json!({ "at": self.resolve(&p["id"], model)? })));
             }
             let cards = self.reads(&calls)?;
-            for (k, p) in refill.iter().enumerate() {
-                let body = cards.get(k).map(|c| c["body"].clone()).unwrap_or(Value::Null);
-                if !s(&body).trim().is_empty() && !TODO_BODY.is_match(&s(&body)) {
-                    self.m_mut(model)["old"][&s(&p["id"])] = json!(s(&body));
+            for (p, card) in refill.iter().zip(cards) {
+                let id = s(&p["id"]);
+                refill_bases.insert(&id, edit_base(&card)?.to_string());
+                let body = s(&card["body"]);
+                if truthy(&p["existing"]) && !body.trim().is_empty() && !TODO_BODY.is_match(&body)
+                    && self.m(model)["old"][&id].is_null()
+                {
+                    self.m_mut(model)["old"][&id] = json!(body);
                 }
             }
+            self.save_state()?;
         }
         // Skeleton bodies, now that every address is final.
         let mut edits = Vec::new();
@@ -4839,6 +5180,7 @@ impl Compiler {
                 }
                 if truthy(&p["refill"]) {
                     change.insert("body".into(), json!(self.skeleton(p, &plan, model, step_prev.as_ref(), is_math_unit)?));
+                    change.insert("base".into(), json!(refill_bases.get(&s(&p["id"])).context("missing refill edit base")?));
                 }
                 if change.len() > 1 {
                     edits.push(json!({ "tool": "edit_card", "arguments": change }));
@@ -4884,7 +5226,7 @@ impl Compiler {
         if let Some(divisions) = divisions_section(&plan, |id| self.resolve(&json!(id), model))? {
             body = text::set_section(&body, "分部", &divisions);
         }
-        let mut head_edit = json!({ "at": model, "body": body });
+        let mut head_edit = json!({ "at": model, "body": body, "base": edit_base(&card)? });
         if defer_formal_level {
             head_edit["level"] = plan["level"].clone();
         }
@@ -5017,21 +5359,30 @@ impl Compiler {
     /// job file tells the reviewer to re-read the stored Derivation Cards from the archive instead of
     /// trusting its memory. With `-IndependentReview` the first round is a new conversation
     /// (`<slug>:review`) whose job file carries the Card bodies, and a later round continues it.
-    fn step_review(&mut self) -> Result<()> {
+    fn step_review(&mut self, read_model: fn(&mut Self, &Value) -> Result<Value>) -> Result<()> {
         let mut jobs = Vec::new();
         let independent = self.p.independent_review;
+        let mut covered_rereviews: Vec<(String, String)> = Vec::new();
         for model in self.order() {
             let is_formal_model_hint = ps::eq(&s(&self.m(&model)["level"]), "formal")
                 && !truthy(&self.m(&model)["math_unit"]);
-            // A model resumed for its unwritten parts kept its review: only a resumed derive round (status
-            // `derived`) or a resumed 0-derivation Level 2 formal model not yet reviewed (status != `reviewed`
-            // and no `steps.review`) is reviewed again (Astra H13).
+            // A model resumed for unwritten parts keeps its review unless it has resumed derivations,
+            // still needs its first formal review, or carries outstanding rereview targets.
             let needs_first_formal_review = is_formal_model_hint
                 && !ps::eq(&s(&self.m(&model)["status"]), "reviewed")
                 && !self.m(&model)["steps"]["review"].is_object();
+            let rereview_ids: Vec<String> = list(&self.state["rereview"])
+                .into_iter()
+                .filter_map(Value::as_str)
+                .filter_map(rereview_entry_parts)
+                .filter(|(m, _)| ps::eq(m, &model))
+                .map(|(_, id)| id.to_string())
+                .collect();
+            let has_outstanding_rereview = !rereview_ids.is_empty();
             if truthy(&self.m(&model)["resumed"])
                 && !ps::eq(&s(&self.m(&model)["status"]), "derived")
                 && !needs_first_formal_review
+                && !has_outstanding_rereview
             {
                 continue;
             }
@@ -5054,23 +5405,23 @@ impl Compiler {
             if !review_ready {
                 continue;
             }
-            let st = self.model_of(&json!(model))?;
+            let st = read_model(self, &json!(model))?;
             let is_formal_model = ps::eq(&s(&st["level"]), "formal") && !is_math_unit_structure(&st);
             let mut bodies: CiMap<Value> = CiMap::new();
             for p in list(&st["parts"]) {
                 bodies.insert(&s(&p["address"]), p.clone());
             }
-            let mut touched = Vec::new();
-            for r in list(&self.state["rereview"]).into_iter().cloned().collect::<Vec<_>>() {
-                touched.push(self.resolve(&r, &model)?);
-            }
             // Only the model's own parts: a shared part belongs to its home model.
+            let mut touched = Vec::new();
             let mut own = Vec::new();
             let mut src_by_addr: CiMap<Vec<String>> = CiMap::new();
             for id in ps::keys(&self.m(&model)["ids"]) {
                 let p = self.plan_part(&model, &id)?;
                 if !p.as_ref().is_some_and(|p| truthy(&p["take"])) {
                     let addr = self.id_address(&model, &id);
+                    if ps::is_in(&id, &rereview_ids) {
+                        touched.push(addr.clone());
+                    }
                     own.push(addr.clone());
                     if let Some(p) = p {
                         let spans: Vec<String> = pipe(&p["src"]).into_iter().map(s).filter(|x| !x.is_empty()).collect();
@@ -5238,6 +5589,7 @@ impl Compiler {
                     "address_to_id": Value::Object(addr_to_id),
                 }));
                 self.state["pending_reviews"] = Value::Array(pending);
+                covered_rereviews.extend(assigned_ids.into_iter().map(|id| (model.clone(), id)));
                 jobs.push(job);
             }
             let scheduled = jobs.len() - before;
@@ -5248,7 +5600,15 @@ impl Compiler {
                 self.record_step(&model, "review", json!({"jobs":scheduled,"changed":self.p.changed,"rounds":1}));
             }
         }
-        self.state["rereview"] = json!([]);
+        if let Some(entries) = self.state.get_mut("rereview").and_then(Value::as_array_mut) {
+            entries.retain(|entry| {
+                !entry.as_str().and_then(rereview_entry_parts).is_some_and(|(model, id)| {
+                    covered_rereviews.iter().any(|(covered_model, covered_id)| {
+                        ps::eq(covered_model, model) && ps::eq(covered_id, id)
+                    })
+                })
+            });
+        }
         self.save_state()?;
         self.out_last(&json!({ "jobs": jobs }))
     }
@@ -5451,7 +5811,13 @@ impl Compiler {
             self.m_mut(model)["added"][new_id.as_str()] = added_entry;
             // Persist the new ID and any renamed addresses immediately after archive allocation (Astra #2).
             self.save_state()?;
-            self.edits(vec![json!({ "tool": "edit_card", "arguments": { "at": address, "body": start } })])?;
+            let split_card = self.card(&json!(address))?;
+            let current_body = split_card["body"].as_str().context("split Card read omitted its body")?;
+            if check_split_skeleton_body(&address, current_body, &init_split_body, &start)? {
+                self.edits(vec![json!({ "tool": "edit_card", "arguments": {
+                    "at": address, "body": start, "base": edit_base(&split_card)?
+                } })])?;
+            }
             prev_id = new_id.clone();
             if main_index >= 0 && !main.contains(new_id) {
                 let mut list_now: Vec<Value> = list(&self.m(model)["main"]).into_iter().cloned().collect();
@@ -5471,7 +5837,8 @@ impl Compiler {
         let own_address = self.id_address(model, id);
         if derive && !cuts.is_empty() {
             // The part now ends at the first cut: its 结果 is the cut, and its 解读 must be written again.
-            let body = s(&self.card(&self.m(model)["ids"][id].clone())?["body"]);
+            let card = self.card(&json!(own_address))?;
+            let body = s(&card["body"]);
             let mut sections = text::split_sections(&body);
             for sec in &mut sections {
                 if ps::eq(&sec.head, "结果") {
@@ -5481,7 +5848,7 @@ impl Compiler {
                     sec.lines = vec!["待写".into()];
                 }
             }
-            edits.push(json!({ "tool": "edit_card", "arguments": { "at": self.m(model)["ids"][id], "body": text::join_sections(&sections) } }));
+            edits.push(json!({ "tool": "edit_card", "arguments": { "at": own_address, "body": text::join_sections(&sections), "base": edit_base(&card)? } }));
         }
         if derive {
             let last = new.last().map(|n| self.id_address(model, n)).unwrap_or_default();
@@ -5523,7 +5890,7 @@ impl Compiler {
                         if body != old_body {
                             edits.push(json!({
                                 "tool": "edit_card",
-                                "arguments": { "at": cand_at, "body": body }
+                                "arguments": { "at": cand_at, "body": body, "base": edit_base(&cand_card)? }
                             }));
                         }
                     }
@@ -5548,7 +5915,7 @@ impl Compiler {
                 })
                 .collect();
             lines.splice(at + 1..at + 1, added);
-            edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": lines.join("\n") } }));
+            edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": lines.join("\n"), "base": edit_base(&head)? } }));
         }
         self.edits(edits)?;
         if pending["finished"] != true {
@@ -5853,6 +6220,7 @@ impl Compiler {
     }
 
     fn step_review_audit(&mut self) -> Result<i32> {
+        // Ownership comes from the saved review assignments and plan IDs. This audit needs no archive read.
         let (audit_errors, _, _, consumed, counts) = self.audit_and_collect_reviews(true)?;
         let verdicts = json!({ "ok": counts[0], "fix": counts[1], "split": counts[2] });
         if !audit_errors.is_empty() {
@@ -5972,7 +6340,9 @@ impl Compiler {
             }
         }
         // A split renumbers the parts after it: the 共用 lines of the other models follow.
-        self.refresh_shared()?;
+        if !seen.is_empty() {
+            self.refresh_shared_for(&seen)?;
+        }
         let jobs = self.follow_jobs(&follow)?;
         self.consume_reviews(&consumed);
         for model in &seen {
@@ -6113,7 +6483,12 @@ impl Compiler {
     }
 
     fn step_close(&mut self) -> Result<()> {
-        let refreshed = self.refresh_shared()?;
+        let heads = self.order();
+        self.prefetch_tree_models(&heads)?;
+        let refreshed = self.refresh_shared_for(&[])?;
+        if refreshed > 0 {
+            self.prefetch_tree_models(&heads)?;
+        }
         self.snapshot_structures()?;
         let mut follow: CiMap<Follow> = CiMap::new();
         let mut unowned: Vec<Value> = Vec::new();
@@ -6241,8 +6616,11 @@ impl Compiler {
     /// current address map. A split in one model renumbers its later parts, and the 结构 list of another
     /// model that takes one of them in kept the old address (grossman2002integration trial 7: 3|a named
     /// `2|a|a|12` for π_m after a split in 2|a moved it to `2|a|a|13`, and model-finish refused 3|a).
-    fn refresh_shared(&mut self) -> Result<usize> {
+    /// An empty filter refreshes every importer during close or report.
+    fn refresh_shared_for(&mut self, changed_models: &[String]) -> Result<usize> {
         let mut edits = Vec::new();
+        let mut importing = Vec::new();
+        let changed = changed_models.iter().map(|model| model.to_ascii_lowercase()).collect::<Vec<_>>();
         for model in self.order() {
             if !ps::exists(&ps::join(&self.dir(&model), "plan.json")) {
                 continue;
@@ -6252,10 +6630,30 @@ impl Compiler {
                 continue;
             }
             let plan = self.plan(&model)?;
+            if list(&plan["parts"]).into_iter().any(|p| {
+                if !truthy(&p["take"]) {
+                    return false;
+                }
+                if changed.is_empty() {
+                    return true;
+                }
+                let take = s(&p["take"]).to_ascii_lowercase();
+                match take.split_once('#') {
+                    Some((source, _)) => changed.iter().any(|head| head == source),
+                    None => changed.iter().any(|head| {
+                        take.strip_prefix(head.as_str()).is_some_and(|suffix| suffix.starts_with('|'))
+                    }),
+                }
+            }) {
+                importing.push((model, plan));
+            }
+        }
+        self.ensure_tree_models(&importing.iter().map(|(model, _)| model.clone()).collect::<Vec<_>>())?;
+        for (model, plan) in importing {
             let card = self.card(&json!(model))?;
             let body = s(&card["body"]);
             if let Some(rebuilt) = self.with_imports(&body, &plan, &model)? {
-                edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": rebuilt } }));
+                edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": rebuilt, "base": edit_base(&card)? } }));
             }
         }
         let n = edits.len();
@@ -6348,7 +6746,7 @@ impl Compiler {
             let list = list.strip_prefix("**结构**\n\n").unwrap_or(&list).to_string();
             let body = text::set_section(&body, "结构", &format!("**结构**\n\n{list}"));
             let body = self.with_imports(&body, &plan, &model)?.unwrap_or(body);
-            edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": body } }));
+            edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": body, "base": edit_base(&card)? } }));
         }
         let n = edits.len();
         self.edits(edits)?;
@@ -6390,7 +6788,7 @@ impl Compiler {
                 fixed = rebuilt;
             }
             if fixed != body {
-                edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": fixed } }));
+                edits.push(json!({ "tool": "edit_card", "arguments": { "at": model, "body": fixed, "base": edit_base(&card)? } }));
             }
             self.m_mut(&model)["structure_close"] = Value::Null;
             self.m_mut(&model)["imports_close"] = Value::Null;
@@ -6603,9 +7001,17 @@ impl Compiler {
     fn report_line(&mut self) -> Result<Value> {
         // A close writer may have re-sent a whole Model Card from an older copy: its 结构 list goes back
         // to the one the compiler wrote, and the 共用 lines follow the current addresses.
-        self.restore_structures()?;
-        self.complete_structures()?;
-        self.refresh_shared()?;
+        let heads = self.order();
+        self.ensure_tree_models(&heads)?;
+        if self.restore_structures()? > 0 {
+            self.prefetch_tree_models(&heads)?;
+        }
+        if self.complete_structures()? > 0 {
+            self.prefetch_tree_models(&heads)?;
+        }
+        if self.refresh_shared_for(&[])? > 0 {
+            self.prefetch_tree_models(&heads)?;
+        }
         let mut reports = Vec::new();
         for model in self.order() {
             let st = self.model_of(&json!(model))?;
@@ -7111,7 +7517,7 @@ impl Compiler {
                 r.refused.push(format!("{a}: inserting the explanation would change 起点, a step, or 结果"));
                 continue;
             }
-            r.candidates.push(Candidate { address: a.clone(), title: s(&card["title"]), facet: s(&card["facet"]), body: new, old: body });
+            r.candidates.push(Candidate { address: a.clone(), title: s(&card["title"]), facet: s(&card["facet"]), body: new, old: body, base: edit_base(&card)?.to_string() });
         }
         if r.candidates.is_empty() {
             return Ok(r);
@@ -7295,7 +7701,7 @@ impl Compiler {
                 done.push((id.clone(), first(t)));
             }
             for c in &r.candidates {
-                edits.push(json!({ "tool": "edit_card", "arguments": { "at": c.address, "body": c.body } }));
+                edits.push(json!({ "tool": "edit_card", "arguments": { "at": c.address, "body": c.body, "base": c.base } }));
                 applied += 1;
                 done.push((id.clone(), c.address.clone()));
             }
@@ -7726,6 +8132,38 @@ pub(crate) fn cleared_title(title: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn split_recovery_edits_only_the_initial_body() {
+        let address = "k/1|a";
+        let initial = "Starting point\nPlaceholder";
+        let skeleton = "Starting point\nDepends on the previous Card";
+        let check = |body| super::check_split_skeleton_body(address, body, initial, skeleton);
+
+        assert!(check("  Starting point\r\nPlaceholder\r\n").unwrap());
+        assert!(!check("\r\nStarting point\r\nDepends on the previous Card  ").unwrap());
+        assert_eq!(
+            check("Edited by another writer").unwrap_err().to_string(),
+            "split Card k/1|a was modified outside split recovery; refusing to overwrite"
+        );
+    }
+
+    #[test]
+    fn staged_model_preflight_requires_a_valid_manifest_citation_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().to_str().unwrap();
+        let path = dir.path().join("manifest.json");
+        assert!(super::staging_citation_key(staging).is_err());
+        for manifest in [
+            json!({}), json!({"citation_key":1}), json!({"citation_key":" "}),
+            json!({"citation_key":"K/1"}), json!({"citation_key":"Lpt1"}),
+        ] {
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            assert!(super::staging_citation_key(staging).unwrap_err().to_string().contains("citation_key"));
+        }
+        std::fs::write(&path, r#"{"citation_key":"K_1"}"#).unwrap();
+        assert_eq!(super::staging_citation_key(staging).unwrap(), "K_1");
+    }
+
     #[test]
     fn a_unit_skeleton_head_is_unwritten_for_skip_and_resume() {
         // Astra round 6: the body-only test took `**陈述**：待写。` as written, so a partly built unit was skipped.
@@ -8276,6 +8714,210 @@ mod tests {
         }
     }
 
+    const BUILD_HEAD: &str = "K/1|a";
+    const BUILD_ADDRESSES: [&str; 4] = ["K/1|a|a", "K/1|a|a|1", "K/1|a|a|a", "K/1|a|b"];
+
+    fn scaffold_compiler(work: &std::path::Path) -> super::Compiler {
+        let mut params = test_params("apply", work.to_str().unwrap(), "");
+        params.max_parts = 4;
+        super::new_compiler(params, test_docs(), String::new(), String::new(), String::new(), None, true).unwrap()
+    }
+
+    fn write_scaffold_plan(compiler: &mut super::Compiler) {
+        compiler.state["order"] = json!([BUILD_HEAD]);
+        compiler.state["models"][BUILD_HEAD] = json!({"status": "planned"});
+        let dir = std::path::PathBuf::from(compiler.dir(BUILD_HEAD));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parts = json!([
+            {"id": "S", "line": "side", "of": "A", "title": "Side", "facet": "背景", "spec": "Write the context"},
+            {"id": "A", "title": "First", "facet": "机制", "spec": "Describe the first step"},
+            {"id": "O", "line": "off", "title": "Off", "facet": "局限", "spec": "Describe the limitation"},
+            {"id": "B", "title": "Second", "facet": "结论", "spec": "Describe the conclusion"},
+        ]);
+        std::fs::write(dir.join("plan.json"), json!({
+            "model": BUILD_HEAD, "level": "concept", "title": "Model", "card": "The question", "parts": parts,
+        }).to_string()).unwrap();
+    }
+
+    #[derive(Default)]
+    struct ScaffoldArchive {
+        items: Vec<super::Value>,
+        allocations: usize,
+        requests: Vec<String>,
+        lose_reply: bool,
+    }
+
+    fn attach_scaffold_archive(compiler: &mut super::Compiler, archive: &std::rc::Rc<std::cell::RefCell<ScaffoldArchive>>) {
+        let archive = archive.clone();
+        let state_file = compiler.state_file.clone();
+        compiler.archive_call = Some(Box::new(move |tool, args| {
+            let mut archive = archive.borrow_mut();
+            archive.requests.push(tool.to_string());
+            Ok(match tool {
+                "get_model" => {
+                    assert_eq!(args["at"], BUILD_HEAD);
+                    let parts: Vec<_> = BUILD_ADDRESSES[..archive.allocations].iter()
+                        .map(|at| json!({"address": at, "filed": true})).collect();
+                    let order: Vec<_> = BUILD_ADDRESSES[..archive.allocations].iter().zip(["main", "main", "side", "off"])
+                        .map(|(at, line)| json!({"address": at, "line": line})).collect();
+                    json!({"head": {"address": BUILD_HEAD}, "parts": parts, "build": {"order": order}})
+                }
+                "get_card" => {
+                    assert_eq!(args["at"], BUILD_HEAD);
+                    json!({"address": BUILD_HEAD, "title": "Model", "body": "The question", "text": "# Model\n\nThe question"})
+                }
+                "edit_card" => json!({"address": args["at"]}),
+                "apply_batch" => {
+                    assert_ne!(args["preview"], true, "ordinary placements must use native replay");
+                    let items = args["items"].as_array().unwrap();
+                    let addresses: Vec<_> = items.iter().map(|i| i["arguments"]["at"].as_str().unwrap()).collect();
+                    assert_eq!(addresses, [BUILD_HEAD, "@@p0", "@@p0", BUILD_HEAD]);
+                    let kinds: Vec<_> = items.iter().map(|i| i["arguments"]["kind"].as_str().unwrap()).collect();
+                    assert_eq!(kinds, ["side", "direct", "side", "side"]);
+                    let saved = crate::util::read_json(&state_file).unwrap();
+                    let model = &saved["models"][BUILD_HEAD];
+                    assert_eq!(model["building"], true);
+                    let replayed = !archive.items.is_empty();
+                    for (index, (item, id)) in items.iter().zip(["A", "B", "S", "O"]).enumerate() {
+                        assert_eq!(item["client_ref"], json!(format!("p{index}")));
+                        let key = item["op_key"].as_str().unwrap();
+                        assert_eq!(model["pending_build_batch"][index], key);
+                        assert_eq!(model["ops"][key]["part_id"], id);
+                        assert_eq!(model["ops"][key]["call"]["arguments"], item["arguments"]);
+                        assert!(model["ids"][id].is_null());
+                    }
+                    if replayed {
+                        assert_eq!(&archive.items, items);
+                    } else {
+                        archive.items = items.clone();
+                        archive.allocations += items.len();
+                    }
+                    if archive.lose_reply {
+                        archive.lose_reply = false;
+                        anyhow::bail!("connection closed after the batch committed");
+                    }
+                    let results: Vec<_> = items.iter().zip(BUILD_ADDRESSES).enumerate().map(|(i, (item, at))| json!({
+                        "op_key": item["op_key"], "client_ref": item["client_ref"], "replayed": replayed,
+                        "result": {"card_id": format!("card-{i}"), "address": at},
+                    })).collect();
+                    json!({"results": results})
+                }
+                "export_titles" => {
+                    assert_eq!(args, json!({"tree": "K", "workspace": "agent"}));
+                    let titles: Vec<_> = BUILD_ADDRESSES.iter().enumerate()
+                        .map(|(i, at)| json!({"card_id": format!("card-{i}"), "address": at})).collect();
+                    json!({"titles": titles})
+                }
+                "get_tree" => {
+                    let cards: Vec<_> = BUILD_ADDRESSES.iter().map(|at| json!({"address": at})).collect();
+                    json!({"complete": true, "cards": cards})
+                }
+                _ => panic!("unexpected archive call {tool}: {args}"),
+            })
+        }));
+    }
+
+    fn assert_scaffold_receipts(compiler: &super::Compiler, archive: &ScaffoldArchive) {
+        let saved = crate::util::read_json(&compiler.state_file).unwrap();
+        let model = &saved["models"][BUILD_HEAD];
+        assert!(model.get("pending_build_batch").is_none());
+        for (i, (id, at)) in ["A", "B", "S", "O"].into_iter().zip(BUILD_ADDRESSES).enumerate() {
+            let op = &model["ops"][archive.items[i]["op_key"].as_str().unwrap()];
+            assert_eq!(op["complete"], true);
+            assert_eq!(op["card_id"], json!(format!("card-{i}")));
+            assert_eq!(op["receipt"]["address"], at);
+            assert_eq!(op["address"], at);
+            assert_eq!(model["ids"][id], at);
+        }
+        assert_eq!(archive.allocations, BUILD_ADDRESSES.len());
+    }
+
+    #[test]
+    fn fresh_model_build_batches_ordinary_parts_and_uses_receipt_addresses() {
+        let work = tempfile::tempdir().unwrap();
+        let mut compiler = scaffold_compiler(work.path());
+        write_scaffold_plan(&mut compiler);
+        let archive = std::rc::Rc::new(std::cell::RefCell::new(ScaffoldArchive::default()));
+        attach_scaffold_archive(&mut compiler, &archive);
+        assert_eq!(compiler.build_model(BUILD_HEAD, None, Some(&json!({}))).unwrap().len(), 1);
+        let archive = archive.borrow();
+        assert_scaffold_receipts(&compiler, &archive);
+        assert_eq!(archive.requests.iter().filter(|tool| *tool == "apply_batch").count(), 1);
+        assert!(!archive.requests.iter().any(|tool| matches!(tool.as_str(), "get_tree" | "export_titles" | "list_coordinates")));
+    }
+
+    #[test]
+    fn interrupted_model_batch_replays_every_saved_client_ref_and_receipt() {
+        let work = tempfile::tempdir().unwrap();
+        let mut compiler = scaffold_compiler(work.path());
+        write_scaffold_plan(&mut compiler);
+        let archive = std::rc::Rc::new(std::cell::RefCell::new(ScaffoldArchive {
+            lose_reply: true, ..ScaffoldArchive::default()
+        }));
+        attach_scaffold_archive(&mut compiler, &archive);
+        let lost = compiler.build_model(BUILD_HEAD, None, Some(&json!({}))).unwrap_err();
+        assert!(lost.to_string().contains("after the batch committed"));
+        drop(compiler);
+
+        let mut resumed = scaffold_compiler(work.path());
+        attach_scaffold_archive(&mut resumed, &archive);
+        assert_eq!(resumed.build_model(BUILD_HEAD, None, Some(&json!({}))).unwrap().len(), 1);
+        let archive = archive.borrow();
+        assert_scaffold_receipts(&resumed, &archive);
+        assert_eq!(archive.requests.iter().filter(|tool| *tool == "apply_batch").count(), 2);
+        assert_eq!(archive.requests.iter().filter(|tool| *tool == "export_titles").count(), 1);
+        assert!(!archive.requests.iter().any(|tool| tool == "list_coordinates"));
+    }
+
+    #[test]
+    fn fix_only_split_skips_refreshing_shared_cards() {
+        let work = tempfile::tempdir().unwrap();
+        let mut compiler = scaffold_compiler(work.path());
+        write_scaffold_plan(&mut compiler);
+        let dir = std::path::PathBuf::from(compiler.dir(BUILD_HEAD));
+        std::fs::write(dir.join("plan.json"), json!({"parts": [
+            {"id": "A"}, {"id": "I", "take": "K/2|a|a", "use": "Imported premise"},
+        ]}).to_string()).unwrap();
+        let review = dir.join("review-01.json");
+        std::fs::write(&review, json!([{ "address": BUILD_ADDRESSES[0], "verdict": "fix", "reason": "Clarify the definition" }]).to_string()).unwrap();
+        compiler.state["models"][BUILD_HEAD]["ids"] = json!({"A": BUILD_ADDRESSES[0], "I": "K/2|a|a"});
+        compiler.archive_call = Some(Box::new(|tool, _| panic!("fix-only split must not call {tool}")));
+        assert_eq!(compiler.step_split().unwrap(), 0);
+        assert_eq!(compiler.state["rereview"], json!([format!("{BUILD_HEAD}#A")]));
+        assert_eq!(compiler.last_out.as_ref().unwrap()["jobs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn close_reads_one_snapshot_for_structures_faults_and_report() {
+        let work = tempfile::tempdir().unwrap();
+        let mut compiler = scaffold_compiler(work.path());
+        compiler.p.report = true;
+        compiler.state["order"] = json!([BUILD_HEAD, "K/2|a"]);
+        compiler.state["models"] = json!({(BUILD_HEAD): {"status": "failed"}, "K/2|a": {"status": "failed"}});
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = calls.clone();
+        let body = "**结构**\n\nA retained section.";
+        compiler.archive_call = Some(Box::new(move |tool, args| {
+            assert_eq!(tool, "get_tree_models");
+            assert_eq!(args, json!({"tree": "K", "heads": [BUILD_HEAD, "K/2|a"], "include_bodies": true}));
+            count.set(count.get() + 1);
+            let models: Vec<_> = [BUILD_HEAD, "K/2|a"].into_iter().map(|at| json!({
+                "head": {"address": at, "body": body}, "parts": [], "build": {"order": [], "level": "concept"},
+            })).collect();
+            Ok(json!({"tree": "K", "complete": true, "archive_revision": 42, "archive_identity": "fixture",
+                "missing": [], "models": models, "head_cards": {
+                    (BUILD_HEAD): {"address": BUILD_HEAD, "body": body}, "K/2|a": {"address": "K/2|a", "body": body},
+                },
+            }))
+        }));
+        compiler.step_close().unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(compiler.m(BUILD_HEAD)["structure_close"].is_null(), "the report restored the saved section");
+        let line = compiler.last_out.as_ref().unwrap();
+        assert_eq!(line["status"], "clean");
+        assert_eq!(line["report"]["models"].as_array().unwrap().len(), 2);
+    }
+
     #[test]
     fn resolve_distinguishes_connection_handles_from_plan_references() {
         let work = tempfile::tempdir().unwrap();
@@ -8519,6 +9161,69 @@ mod tests {
         assert_eq!(key, "K");
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[1].models, "K/2|a,K/3|a");
+    }
+
+    fn changed_review_compiler(work: &std::path::Path, status: &str, rereview: serde_json::Value) -> super::Compiler {
+        let mut params = test_params("review", work.to_str().unwrap(), "");
+        params.changed = true;
+        params.independent_review = true;
+        let mut compiler = super::new_compiler(
+            params, test_docs(), String::new(), String::new(), String::new(), None, true,
+        ).unwrap();
+        compiler.state["order"] = json!(["K/1|a"]);
+        compiler.state["models"] = json!({
+            "K/1|a": {
+                "resumed": true, "status": status, "level": "formal", "derive": ["D1"],
+                "ids": {"D1": "K/1|a|a|1"},
+            },
+        });
+        compiler.state["rereview"] = rereview;
+        let model_dir = work.join(super::slug_of("K/1|a"));
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("plan.json"), json!({
+            "parts": [{"id": "D1", "facet": "推导", "derive": true}],
+        }).to_string()).unwrap();
+        compiler
+    }
+
+    #[test]
+    fn changed_review_schedules_resumed_derivation_and_preserves_other_models_rereview() {
+        for entry in ["K/1|a#D1", " k/1|a # d1 "] {
+            let work = tempfile::tempdir().unwrap();
+            let mut compiler = changed_review_compiler(work.path(), "reviewed", json!([entry, "K/2|b#D2"]));
+            compiler.step_review(|_, at| {
+                assert_eq!(at.as_str(), Some("K/1|a"));
+                Ok(json!({
+                    "level": "formal",
+                    "build": {"chains": [{"parts": ["K/1|a|a|1"]}]},
+                }))
+            }).unwrap();
+
+            let response = compiler.last_out.as_ref().unwrap();
+            let jobs = response["jobs"].as_array().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0]["addresses"], json!(["K/1|a|a|1"]));
+            let saved = crate::util::read_json(&compiler.state_file).unwrap();
+            let pending = saved["pending_reviews"].as_array().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0]["model"], "K/1|a");
+            assert_eq!(pending[0]["ids"], json!(["D1"]));
+            assert_eq!(pending[0]["addresses"], jobs[0]["addresses"]);
+            assert_eq!(saved["rereview"], json!(["K/2|b#D2"]));
+        }
+    }
+
+    #[test]
+    fn changed_review_preserves_rereview_when_the_resumed_model_is_not_ready() {
+        let work = tempfile::tempdir().unwrap();
+        let rereview = json!(["K/1|a#D1", "K/1|a#   ", 123]);
+        let mut compiler = changed_review_compiler(work.path(), "brief", rereview.clone());
+        compiler.step_review(|_, _| panic!("a model in brief status must not be read for review")).unwrap();
+
+        assert_eq!(compiler.last_out.as_ref().unwrap()["jobs"], json!([]));
+        let saved = crate::util::read_json(&compiler.state_file).unwrap();
+        assert!(crate::ps::list(&saved["pending_reviews"]).is_empty());
+        assert_eq!(saved["rereview"], rereview);
     }
 
     #[test]

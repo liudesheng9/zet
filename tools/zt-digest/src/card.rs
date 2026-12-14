@@ -2197,10 +2197,9 @@ impl Compiler {
         let addresses = ps::select_unique(addresses);
         let mut current: HashMap<String, Value> = HashMap::new();
         if !addresses.is_empty() {
-            let calls: Vec<Value> = addresses.iter().map(|a| json!({ "tool": "get_card", "arguments": { "at": a } })).collect();
-            let read = calls::invoke(self.zt()?, &calls)?;
-            for (a, v) in addresses.iter().zip(read) {
-                current.insert(ci(a), v);
+            let (read, _) = self.zt()?.cards_with_identity(&addresses, "text")?;
+            for (at, card) in addresses.iter().zip(read.cards) {
+                current.insert(ci(at), card);
             }
         }
         let mut counts: Vec<(&str, i64)> = ["fix", "split", "unfaithful", "ok", "merge", "add", "skip", "refused", "retried", "orphan_links", "orphan_none", "unread"]
@@ -2275,32 +2274,43 @@ impl Compiler {
                         && eq(&field(now, "title"), field(&entry, "title").trim())
                         && eq(&trim_end(&field(now, "body")), &trim_end(&field(&entry, "body")))
                     {
-                        self.state["applied"][&a] = json!({ "job": id, "verdict": verdict, "note": field(&entry, "note") });
                         if eq(&verdict, "split") && !self.split_recorded(&a, id) {
-                            let side_titles: Vec<String> = ps_items(&now["sides"]).iter().map(|x| field(x, "title").trim().to_string()).collect();
+                            // Recovery also needs side Cards, which the lean before-state read omits.
+                            let full = self.zt()?.call("get_card", json!({ "at": a }))?;
+                            if field(&full, "title") != field(now, "title") || field(&full, "body") != field(now, "body") {
+                                bail!("incomplete Card apply: changing read view for split parent `{a}`");
+                            }
+                            let side_titles: Vec<String> = ps_items(&full["sides"]).iter().map(|x| field(x, "title").trim().to_string()).collect();
                             for part in ps_array(&entry["split"]) {
                                 if !is_in(field(&part, "title").trim(), &side_titles) {
                                     late_splits.push((a.clone(), part));
                                 }
                             }
                         }
+                        self.state["applied"][&a] = json!({ "job": id, "verdict": verdict, "note": field(&entry, "note") });
                         continue;
                     }
-                    let changed = match &now {
-                        None => true,
-                        Some(now) => {
-                            !eq(&field(now, "title"), &field(&old, "title")) || !eq(&trim_end(&field(now, "body")), &trim_end(&field(&old, "body")))
-                        }
+                    let Some(now) = &now else {
+                        refuse(&mut self.state, &mut counts, "the Card changed since the plan".into());
+                        continue;
                     };
-                    if changed {
+                    if !eq(&field(now, "title"), &field(&old, "title"))
+                        || !eq(&trim_end(&field(now, "body")), &trim_end(&field(&old, "body")))
+                    {
                         refuse(&mut self.state, &mut counts, "the Card changed since the plan".into());
                         continue;
                     }
+                    let Some(base) = now["text"].as_str() else {
+                        refuse(&mut self.state, &mut counts, "the Card read has no stored text for a guarded edit".into());
+                        continue;
+                    };
                     if let Some(why) = self.test_rewrite(&old, &entry)? {
                         refuse(&mut self.state, &mut counts, why);
                         continue;
                     }
-                    edits.push(json!({ "tool": "edit_card", "arguments": { "at": a, "title": field(&entry, "title").trim(), "body": trim_end(&field(&entry, "body")) } }));
+                    edits.push(json!({ "tool": "edit_card", "arguments": {
+                        "at": a, "title": field(&entry, "title").trim(), "body": trim_end(&field(&entry, "body")), "base": base
+                    } }));
                     entries.insert(ci(&a), entry);
                 }
                 // The edits first; a split Card only for an edit that is written, and only once.
@@ -3262,9 +3272,19 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         // before their first file or Card when the book's Literature tree is locked by the owner;
         // `check`, `report` and `precheck` are read-only (R327) and read a locked tree normally.
         if p.step == "plan" || p.step == "apply" {
-            let key = if p.book.is_empty() { crate::lockcheck::key_from_staging(&p.staging) } else { p.book.clone() };
+            let key = if a.has("Staging") {
+                let staged_key = crate::lockcheck::key_from_staging(&p.staging);
+                if staged_key.trim().is_empty() {
+                    bail!("cannot verify Lock state: -Staging requires a manifest.json with a non-empty citation_key");
+                }
+                if p.book.is_empty() { staged_key } else { p.book.clone() }
+            } else {
+                p.book.clone()
+            };
             let mut client = crate::zt::start()?;
-            if let Some(refusal) = crate::lockcheck::preflight(&mut client, "card", &p.step, &key)? {
+            if !key.trim().is_empty()
+                && let Some(refusal) = crate::lockcheck::preflight_strict(&mut client, "card", &p.step, &key)?
+            {
                 return crate::lockcheck::stop("card", &refusal);
             }
             zt = Some(client);

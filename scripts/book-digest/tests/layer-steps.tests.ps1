@@ -369,6 +369,7 @@ $fix = Get-Content -Raw (Join-Path $out 'layer-steps\explain\apply-jobs.json') |
 Assert (@($fix).Count -eq 1 -and (Get-Content -Raw (Join-Path $out 'layer-steps\explain\apply-jobs.json')) -match 'continue.*x1' -and @($fix)[0].unit -eq 'explain/g001-m0000@1') 'explain apply: the fix job keeps its continue and the block''s unit'
 
 # 7. terms: start plans the explorers, apply lists the one merge job, finish applies the table and completes the unit.
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $terms = Step (@('-Step', 'start', '-Layer', 'terms', '-Owner', 'terms') + $common)
 $merge = Step (@('-Step', 'apply', '-Layer', 'terms', '-Owner', 'terms') + $common)
 Assert-Line $merge 'terms merge'
@@ -387,6 +388,15 @@ Assert-Line $termsFinish 'terms finish'
 Assert ($terms.json -and $terms.json.ok -eq $true -and $termsFinish.json -and $termsFinish.json.ok -eq $true -and $termsFinish.json.done -eq 1 -and $termsFinish.json.terms -eq 2 -and $termsFinish.json.card -eq 'Key/1|a' -and $termsFinish.json.with_avoid -eq 1) "terms: the plan and the apply complete the one unit, and the line carries the words-to-avoid count ($($termsFinish.text))"
 $tCalls = Get-Content -LiteralPath $calls -Raw
 Assert ($tCalls -match 'terms -Step plan -Staging .*-Token 1' -and $tCalls -match 'terms -Step merge -Staging .*-Token 1' -and $tCalls -match 'terms -Step apply -Staging .*-Token 1 -Apply') 'terms: the apply carries the claimed unit''s token'
+
+# 7b. terms: the start forwards a positive explorer budget to plan.
+$planCalls = @(Get-Content -LiteralPath $calls | Where-Object { $_ -like 'terms -Step plan *' })
+Assert ($planCalls.Count -eq 1 -and $planCalls[0] -eq "terms -Step plan -Staging $out -Token 1") 'terms start: the default omits -ExploreChars from plan'
+
+Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+$termsOverride = Step (@('-Step', 'start', '-Layer', 'terms', '-Owner', 'terms', '-ExploreChars', '45000') + $common)
+$planCalls = @(Get-Content -LiteralPath $calls | Where-Object { $_ -like 'terms -Step plan *' })
+Assert ($termsOverride.json.ok -eq $true -and $planCalls.Count -eq 1 -and $planCalls[0] -eq "terms -Step plan -Staging $out -Token 1 -ExploreChars 45000") 'terms start: forwards -ExploreChars 45000 to plan'
 
 # 8. a claim that fails is tried three times, and a claim line without its units asks the ledger.
 $env:LS_CLAIM_FAIL = '2'

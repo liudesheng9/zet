@@ -13,7 +13,7 @@ paths:
   - "tests/literature_subtrees.rs"
   - "tests/multi_coord_*.rs"
 synced: cbd3c82ebe3b
-updated: 2026-12-08
+updated: 2026-12-13
 ---
 
 # First-class multi-coordinate Cards and Connection trees
@@ -34,7 +34,7 @@ Each path identifies one Coordinate in its host Tree. A Card is cited by its cur
 
 | | |
 |---|---|
-| Entry points | `connection::run(root, access, tool, args)` (MCP, GUI `POST /api/connection`, Session); `coord::{check_generation, ensure_schema, register_root_card_tx, register_regular_card_tx, register_regular_card_at_tx, register_connection_native_tx, sync_filing_moves_tx, check_model_term_splice_guard, check}`; `coord_lock::{snapshot, capture, host_locked, ensure_delete_allowed, ensure_moves_allowed, drift, review_source}`; `dependencies::{get, seed}` |
+| Entry points | `connection::run(root, access, tool, args)` (MCP, GUI `POST /api/connection`, Session); `coord::{check_generation, ensure_schema, register_root_card_tx, register_regular_card_tx, register_regular_card_at_tx, register_connection_native_tx, sync_filing_moves_tx, check_model_term_splice_guard, verify_deferred_fks_for_new_cards, check}`; `coord_lock::{snapshot, capture, host_locked, ensure_delete_allowed, ensure_moves_allowed, drift, review_source}`; `dependencies::{get, seed}` |
 | Key files | `src/coord.rs` (Tree records, Card identity, paths and schema); `src/connection.rs` (read and write operations); `src/coord_lock.rs` (Coordinate seals, pins and drift reviews); `src/dependencies.rs` (Dependency Lens and seeding) |
 | Depends on | [Service, CLI and storage](service-and-cli.md) for the SQLite archive, edit lock and Tree Lock gate; [Cards, Workspaces and Links](cards-and-links.md) for authored text, Links and Access |
 | Used by | [Card operations](card-operations.md), [MCP server](mcp-server.md), [GUI](gui.md), and [Terminal Session](session.md) |

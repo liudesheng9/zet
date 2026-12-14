@@ -397,7 +397,7 @@ impl Server {
                 Ok(match call_tool(name, arguments, &mut self.scope) {
                     Ok(value) => {
                         let result = tool_result(version, value, false);
-                        if matches!(name, "get_cards" | "get_tree" | "export_titles" | "get_terms") || (name == "apply_batch" && arguments["preview"] == true) {
+                        if matches!(name, "get_cards" | "get_tree" | "get_tree_models" | "export_titles" | "get_terms") || (name == "apply_batch" && arguments["preview"] == true) {
                             let size = serde_json::to_vec(&result)
                                 .map_err(|e| {
                                     RpcError::invalid_params(&format!(
@@ -429,6 +429,7 @@ impl Server {
                         error
                             .downcast_ref::<crate::read::Limit>()
                             .map(crate::read::Limit::value)
+                            .or_else(|| error.downcast_ref::<crate::read::RevisionDrift>().map(crate::read::RevisionDrift::value))
                             .or_else(||error.downcast_ref::<crate::batch::Conflict>().map(crate::batch::Conflict::value))
                             .or_else(|| error.downcast_ref::<crate::tree_lock::Refusal>().map(crate::tree_lock::Refusal::value))
                             .or_else(|| error.downcast_ref::<crate::tree_lock::IndexRefusal>().map(crate::tree_lock::IndexRefusal::value))
@@ -578,12 +579,32 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
             crate::read::tree(&root, &tree, bodies, term_links)
         }
         "export_titles" => {
-            crate::read::titles(&root, ops::optional_workspace(args)?, optional_zone(args)?)
+            let tree = args.get("tree")
+                .map(|v| v.as_str().context("argument `tree` must be a string"))
+                .transpose()?;
+            crate::read::titles(&root, ops::optional_workspace(args)?, optional_zone(args)?, tree)
         }
         "get_card" | "get_cards" => card_read(&root, name, args, scope),
         "get_model" => {
             let at = ops::string_arg(args, "at")?;
             crate::read::model(&root, &at)
+        }
+        "get_tree_models" => {
+            let tree = ops::string_arg(args, "tree")?;
+            let heads = args.get("heads")
+                .map(|v| {
+                    v.as_array().context("argument `heads` must be an array")?.iter()
+                        .map(|v| v.as_str().map(str::to_string).context("each head must be a string"))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let revision = args.get("expected_archive_revision")
+                .map(|v| v.as_i64().context("argument `expected_archive_revision` must be an integer"))
+                .transpose()?;
+            crate::read::tree_models(
+                &root, &tree, &heads, ops::optional_bool(args, "include_bodies")?, revision,
+            )
         }
         "get_hub" => {
             let at = ops::string_arg(args, "at")?;
@@ -1100,8 +1121,8 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "export_titles",
             "Export titles",
-            "Read titles in one selected-text pass, filtered by Workspace and Zone. Each row carries `restatement` when the Card holds the derived navigation role of an accepted restatement entry (a `## 同述入口` section), so a title-only reader never treats an entry as a claim, and the Card's active Lock facts (`lock`, `pinned_by`) so a destination plan sees the Cards a Lock freezes. Includes count and archive revision; no bodies.",
-            json!({"workspace":workspace_filter,"zone":{"type":"string","enum":["topic","literature","connection","all"]}}),
+            "Read titles in one selected-text pass, filtered by Tree, Workspace and Zone. Each row carries the live `card_id` when available, `restatement` when the Card holds the derived navigation role of an accepted restatement entry (a `## 同述入口` section), and its active Lock facts (`lock`, `pinned_by`). Includes count and archive revision; no bodies.",
+            json!({"tree":{"type":"string","description":"Select the root and Cards filed in this tree."},"workspace":workspace_filter,"zone":{"type":"string","enum":["topic","literature","connection","all"]}}),
             &[],
             true,
             false,
@@ -1130,6 +1151,20 @@ fn tool_definitions() -> Vec<Value> {
             "Read a whole model from its Model Card or any of its Model parts: `models` (every model the Card belongs to; the first is shown); the Model Card; its parts, in the order the Model Card names them and then in filing order, with their facets, emphasis, and bodies, whether each is filed under the Model Card or joined by its Link (`filed`), and the other models it serves (`also`); the `relations` between parts (each Link from one part to another, with its `kind` (rests-on, illustrates, contrasts, relaxes, corresponds, objects, or refers) and the sentence that makes it); the `loose` parts in no relation; the `neighbours`, Links between the model and Cards outside it either way, with kind and sentence; how many outside Cards discuss it; and `issues` (a part that belongs to no model). `level` is the Model Card's elaboration level (concept, formal, or null), and `build` gives the build order, the Derivation chains (`chains`: each run of Derivation parts with the members `after` and `before` it), and the faults (`closure`, `reach_in` (a rests-on Link into a part of another mathematical unit), `forward`, `unanchored`, `import_target` (an `**引入**` line that names no part of another model), `import_cycle` (an imported block that rests on this model), and for a concept model `beyond_level`); `cited` lists the cited premises (rests-on Links to the Model Card of a mathematical unit, or to the book's notation table), which are no fault; `tolerated` lists premises of shared parts that stay in their home model (a `单卡` import leaves them; `整块` brings them in), and `false_share` the Links from the Model Card outside `结构` and `**引入**` that still make another model's part a member. `imports` lists each `**引入**` line (root, title, mode `card`/`block`/`model`, home, members, closure, interface: its result and notation Cards) and each legacy （共用） share; `lent` (on a home model) lists the Model Cards that import its blocks. Each build-order entry of a shared part names its `import` (or `legacy`), and a closure Card carries `premise`. `blocks` gives one `shared` block per import. `form` is the Math form; `math` is the unit report (labels, tiers, core, crux, budget, faults, theories, load, building_block, used_by, and `study`: the stations of Learn mode) or, for a Theory Card, the theory report (units in dependency order with weight and load, main_results, objects, cycle, forward, tools, users, faults, and study passes).",
             json!({ "at": at }),
             &["at"],
+            true,
+            false,
+        ),
+        tool(
+            "get_tree_models",
+            "Get tree models",
+            "Read Model Cards, mathematical units, and theories at one archive revision. Omit `heads` or pass an empty list for all Model heads filed in `tree` in reading order. Explicit heads are resolved in request order and unavailable heads are listed in `missing`. Each entry has the same report and bodies as `get_model`. Set `include_bodies` for an additional `head_cards` map with the authored Card text, Link facts and active Lock facts. Pass `expected_archive_revision` to refuse a changing view.",
+            json!({
+                "tree":{"type":"string","description":"Citation key or Topic tree id."},
+                "heads":{"type":"array","items":{"type":"string"}},
+                "include_bodies":{"type":"boolean","default":false},
+                "expected_archive_revision":{"type":"integer"},
+            }),
+            &["tree"],
             true,
             false,
         ),

@@ -26,8 +26,8 @@
 
   #180: each step prints ONE compact JSON line: `ok` first, then the counts, the packed plans and the file paths
   the module reads, at most 400 characters. The full data (the tool's own lines, the per-model report rows) goes
-  to <staging>\models\drive-lines\<step>.json, named in the line as `detail`. The architect batching is step
-  logic now: `start` reads the listing and answers `batches` as `concept:<addresses>|formal:<addresses>`.
+  to <staging>\models\drive-lines\<step>.json, named in the line as `detail`. Native `model-start` claims the
+  block and returns its architect plan as `concept:<addresses>;formal:<addresses>`.
   Files stay under <staging>\models\drive; a batch step names its files after its batch folder (jobs.<batch>.json).
 #>
 param(
@@ -62,7 +62,8 @@ param(
     [switch]$SkipRenew,
     [string]$Lane = '',
     [switch]$KeepClaims,
-    [string]$Tool = 'zt-digest'
+    [string]$Tool = 'zt-digest',
+    [int]$Lease = 7200
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -106,11 +107,18 @@ function Run([string[]]$CommandArgs) {
 # A lane's block files (atkinson2015lectures, 2026-11-01): blocks run side by side, so the files a block keeps
 # between its steps carry the lane's name; a batch's own files already carry its batch folder (Batch-File).
 function Lane-File([string]$Name) {
-    if (-not $Lane -or @('units.json', 'models.json', 'batches.json', 'models-all.json') -notcontains $Name) { return $Name }
+    if (-not $Lane -or @('units.json', 'models.json', 'batches.json') -notcontains $Name) { return $Name }
     return "$([IO.Path]::GetFileNameWithoutExtension($Name)).$Lane$([IO.Path]::GetExtension($Name))"
 }
 function Save($Name, $Value) { ConvertTo-Json -InputObject $Value -Depth 64 | Set-Content -LiteralPath (Join-Path $Drive (Lane-File $Name)) -Encoding utf8 }
-function Load($Name) { $p = Join-Path $Drive (Lane-File $Name); if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw -Encoding utf8 | ConvertFrom-Json -Depth 64 } }
+# A custom start publishes its block manifests in -Work. Ordinary compiler batches also pass -Work,
+# but read the shared block's manifests in models/drive when their own directory has no manifest.
+$ManifestDrive = $Drive
+if ($Work.Trim() -and ($Step -in @('start', 'finish') -or
+    (Test-Path -LiteralPath (Join-Path $Work (Lane-File 'units.json')) -PathType Leaf))) {
+    $ManifestDrive = $Work
+}
+function Load($Name) { $p = Join-Path $ManifestDrive (Lane-File $Name); if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Raw -Encoding utf8 | ConvertFrom-Json -Depth 64 } }
 # The step's answer: its compact line and the detail file beside it (#180).
 function Reply($Value, $Detail = $null) { Send-StepLine -Line $Value -Detail $Detail -Name $LineName -Out $ModelWork }
 function Fail([string]$Where, $Result) { Send-StepFail -Step $Where -Reason "$(@($Result.tail) | Select-Object -Last 1)" -Name $LineName -Out $ModelWork }
@@ -213,68 +221,29 @@ if (($PSBoundParameters.ContainsKey('Models') -or $Step -in @('brief', 'fill', '
 
 switch ($Step) {
     'start' {
-        # A start begins the branch: release any Model claim a stopped run held in one command.
-        # A lane beside other lanes keeps their claims (-KeepClaims): only the stage's first start releases.
-        if (-not $KeepClaims) {
-            $rel = Run @('ledger', 'reclaim', '-Out', $Out, '-Layer', 'models', '-All', '-Release')
-            if ($rel.code -ne 0) { Fail 'release' $rel; break }
-            if ($rel.json -and (@($rel.json.blocked).Count -or @($rel.json.skipped).Count)) {
-                $first = @(@($rel.json.blocked) + @($rel.json.skipped))[0]
-                Send-StepFail -Step 'release' -Reason "$($first.unit): $($first.reason)" -Name $LineName -Out $ModelWork -Detail $rel.json
-                break
-            }
+        if ($Lane) { $LineName = "start.$Lane" }
+        $argv = @('model-start', '-Out', $Out, '-Work', $ManifestDrive, '-Owner', $Owner,
+            '-Take', "$Take", '-Lease', "$Lease", '-PerConcept', "$PerConcept",
+            '-PerSonnet', "$PerSonnet", '-PerEmpirical', "$PerEmpirical")
+        if ($CitationKey) { $argv += @('-CitationKey', $CitationKey) }
+        if ($Only) { $argv += @('-Only', $Only) }
+        if ($SkipForms) { $argv += @('-SkipForms', $SkipForms) }
+        if ($Level) { $argv += @('-Level', $Level) }
+        if ($Lane) { $argv += @('-Lane', $Lane) }
+        if ($KeepClaims) { $argv += '-KeepClaims' }
+        if ($Rebuild) { $argv += '-Rebuild' }
+        $r = Run ($argv + $Docs)
+        $stop = Planning-Stop $r
+        if ($stop) { Fail-PlanningStop 'start' $stop $r.json }
+        $releaseFailed = $r.json.step -eq 'release' -and $r.json.ok -eq $false -and $r.json.detail
+        if (-not $releaseFailed -and ($r.code -ne 0 -or -not $r.json -or $r.json.ok -ne $true -or
+            $null -eq $r.json.claimed -or $r.json.plan -isnot [string])) {
+            Fail 'start' $r
         }
-        $listed = Run @('list-models', '-Staging', $Out, '-All', '-CitationKey', $CitationKey)
-        if (-not $listed.json -or -not ($listed.json.models -is [Array])) { Fail 'list' $listed; break }
-        $all = @(@($listed.json.models) | Where-Object { $_ -and $_.address })
-        Save 'models-all.json' $all
-        $claim = Run @('ledger', 'next', '-Out', $Out, '-Layer', 'models', '-Take', "$Take", '-Owner', $Owner, '-Lease', '7200', '-Brief')
-        if (-not $claim.json) { Fail 'claim' $claim; break }
-        $claimUnits = @($claim.json.units | Where-Object { $_ -and $_.id -like 'models/*' })
-        # A claim line that lost its units (or their Model address) is never read as an empty claim: the
-        # units this owner still holds come from the ledger.
-        if (-not ($claim.json.units -is [Array]) -or @($claimUnits | Where-Object { -not (Address $_) }).Count) {
-            $read = Run @('ledger', 'status', '-Out', $Out, '-Held', $Owner)
-            if ($read.json -and ($read.json.units -is [Array])) { $claimUnits = @($read.json.units | Where-Object { $_ -and $_.id -like 'models/*' }) }
-        }
-        Save 'units.json' $claimUnits
-        $gate = Run @('ledger', 'gate', '-Out', $Out, '-Layer', 'models', '-Brief')
-        $wanted = @($claimUnits | ForEach-Object { Address $_ } | Where-Object { $_ })
-        # The block's models, as the listing holds them: which of them are built and how they batch is this
-        # step's plan (a skipped form, an already-built model, a level change), never a second listing.
-        $blockModels = @($all | Where-Object { $wanted -contains $_.address })
-        Save 'models.json' $blockModels
-        # Not `$only`: the `-Only` parameter's type constraint also holds for a local of the same name.
-        $onlyList = @("$Only".Split(',') | Where-Object { $_ })
-        $skipped = @("$SkipForms".Split(',') | Where-Object { $_ })
-        $todo = @($blockModels | Where-Object { $skipped -notcontains "$($_.form)" })
-        if ($onlyList.Count) { $todo = @($todo | Where-Object { $onlyList -contains "$($_.address)" }) }
-        # A model with all its parts and no issue is built, unless the listing names a part still 待写 (`todo`,
-        # riboni2026presidential 2026-11-14: a reopened model was left out as built and its finish refused it again).
-        # furceri2026divide (2026-11-14): a model whose compiler build failed can still have all its parts and no
-        # 待写; the latest compiler state (models\*\state.json, newest file wins) decides, as the finish's check does.
-        $buildOf = @{}
-        foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $Out 'models') -Directory -ErrorAction SilentlyContinue | ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'state.json') -ErrorAction SilentlyContinue } | Where-Object { $_ } | Sort-Object LastWriteTime)) {
-            $st = try { Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json -AsHashtable } catch { $null }
-            if ($st -and $st.models -is [System.Collections.IDictionary]) { foreach ($k in $st.models.Keys) { $buildOf[$k.ToLowerInvariant()] = "$($st.models[$k].status)" } }
-        }
-        $failedBuild = { param($m) $b = $buildOf["$($m.address)".ToLowerInvariant()]; $b -and @('built', 'derived', 'reviewed') -notcontains $b }
-        $todo = @($todo | Where-Object { $Rebuild -or ($Level -and "$($_.level)" -ne $Level) -or (& $failedBuild $_) -or -not ([int]$_.parts -gt 0 -and -not [bool]$_.issues -and -not [int]$_.todo -and -not [int]$_.faults) })
-        $groupOf = { param($m) $g = [int]$m.group; if (-not $g) { $g = [int]("$($m.address)".Split('/')[1].Split('|')[0]) }; $g }
-        $todo = @($todo | Sort-Object @{ Expression = { & $groupOf $_ } }, @{ Expression = { "$($_.address)" } })
-        $concept = @($todo | Where-Object { $(if ($Level) { $Level } else { "$($_.level)" }) -eq 'concept' })
-        $empirical = @($todo | Where-Object { $(if ($Level) { $Level } else { "$($_.level)" }) -eq 'empirical' })
-        $formal = @($todo | Where-Object { @('concept', 'empirical') -notcontains $(if ($Level) { $Level } else { "$($_.level)" }) })
-        $batches = @()
-        for ($i = 0; $i -lt $concept.Count; $i += [Math]::Max(1, $PerConcept)) { $batches += @{ kind = 'concept'; models = @($concept[$i..([Math]::Min($i + [Math]::Max(1, $PerConcept) - 1, $concept.Count - 1))] | ForEach-Object { "$($_.address)" }) } }
-        for ($i = 0; $i -lt $formal.Count; $i += [Math]::Max(1, $PerSonnet)) { $batches += @{ kind = 'formal'; models = @($formal[$i..([Math]::Min($i + [Math]::Max(1, $PerSonnet) - 1, $formal.Count - 1))] | ForEach-Object { "$($_.address)" }) } }
-        for ($i = 0; $i -lt $empirical.Count; $i += [Math]::Max(1, $PerEmpirical)) { $batches += @{ kind = 'empirical'; models = @($empirical[$i..([Math]::Min($i + [Math]::Max(1, $PerEmpirical) - 1, $empirical.Count - 1))] | ForEach-Object { "$($_.address)" }) } }
-        Save 'batches.json' $batches
-        # The plan as one short string: `concept:a,b|formal:c` (#180).
-        $plan = (@($batches | ForEach-Object { "$($_.kind):$((@($_.models | ForEach-Object { Short "$_" })) -join ',')" }) -join ';')
-        $line = @{ ok = $true; units = $claimUnits.Count; claimed = $claimUnits.Count; models = $blockModels.Count; batches = $batches.Count; plan = $plan }
-        if ($gate.json -and $gate.json.counts) { $line.gate_complete = ($gate.json.complete -eq $true); $line.gate_open = [int]$gate.json.counts.open }
-        Reply $line @{ units = $claimUnits; models = $blockModels; batches = $batches; gate = $gate.json }
+        # The workflow reads each model address from plan. Keep it whole and let the line writer enforce the limit.
+        # The native command already wrote the full detail and the lane's block files.
+        Write-Output (Step-FitLine (Step-LineFields (ConvertTo-StepFields $r.json)) $LineName (Step-LineDir $ModelWork))
+        exit 0
     }
     'brief' {
         Renew

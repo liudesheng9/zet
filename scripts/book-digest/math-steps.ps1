@@ -18,11 +18,11 @@
   boundary-settle delete each supplied part a review judged wrong
   proof           one proof-review job per -UnitsPerJob formal results             -> math\drive\proof-jobs.json
   proof-apply     write each fixed proof body that keeps every Link, then settle the proof obligations
-  proof-repair    write the fixes that keep their Links (no settle), then one repair job per batch with a fix
-                  refused for dropped Links                                        -> math\drive\proof-repair-jobs.json
+  proof-repair    write the fixes that keep their Links and settle when no repair is needed, or emit one job
+                  per batch with a fix refused for dropped Links                  -> math\drive\proof-repair-jobs.json
   theory          one job per four Theory Cards                                    -> math\drive\theory-jobs.json
   theory-apply    rewrite each Theory Card from the answers
-  check           the M1-M18 math rules on every unit and Theory Card (read-only)  -> math-audit.json
+  check           run the math audit and settle its ledger unit                    -> math-audit.json
 
   Each step prints one compact JSON line. A step a tool command failed answers {ok:false, step, error} and
   exits 0: its caller reads the line and stops the stage with its reason. Files stay under <staging>\math\drive.
@@ -102,12 +102,8 @@ function Math([string]$StepName, [string[]]$Extra = @()) {
     }
     return $res
 }
-# Bug D (docs/math-digest-redesign-proposal.md): each math step settles its own ledger units, so the run
-# report and the stage outputs tell the same story. Every ready unit of the layer is claimed and completed with
-# the layer's evidence file, page by page (the CLI claims at most 64 at once); a unit the ledger refuses (a changed
-# archive, an unmet proof) is failed (retryable) for the next resume and named in `refused`. A claim the CLI refuses,
-# or a missing evidence file, is an `error`: it never reads as a layer with nothing to settle. A unit that is not
-# ready yet (its dependencies are open) is not claimed and stays for the step that meets them.
+# Each math step settles its own ready ledger units with its evidence. Boundary and proof drain in the native
+# command. The book layers below still use ledger next/done/fail for their single unit.
 # A refused unit is failed with the ledger's fault document (the ledger classifies it from the cause): the CLI reads -Fault as a file path or JSON
 # text, never plain words (thompson1914calculus pilot, 2026-11-22: a plain-text fault stopped the boundary stage).
 function Fail-Settle([string]$Id, $Token, [string]$Why) {
@@ -116,10 +112,19 @@ function Fail-Settle([string]$Id, $Token, [string]$Why) {
 }
 function Settle([string]$Layer, [string]$Evidence) {
     $result = [ordered]@{ layer = $Layer; settled = 0; refused = @(); error = $null }
+    if ($Layer -in @('boundary', 'proof')) {
+        $r = Run @('math-settle', '-Out', $Out, '-Layer', $Layer, '-Evidence', $Evidence, '-Owner', "math-steps $Layer")
+        if ($r.code -eq 0 -and $r.json -and $r.json.ok -eq $true -and $r.json.refused -is [Array] -and $null -ne $r.json.settled) {
+            return [ordered]@{ layer = $Layer; settled = [int]$r.json.settled; refused = @($r.json.refused); error = $r.json.error }
+        }
+        $result.error = "the $Layer settlement failed (exit $($r.code)): $($r.tail)"
+        return $result
+    }
     if (-not (Test-Path -LiteralPath $Evidence)) { $result.error = "no evidence file $Evidence"; return $result }
+    $pageSize = 16
     $seen = @{}
     while ($true) {
-        $claim = Run @('ledger', 'next', '-Out', $Out, '-Layer', $Layer, '-Take', '16', '-Lease', '1800', '-Brief', '-Owner', "math-steps $Layer")
+        $claim = Run @('ledger', 'next', '-Out', $Out, '-Layer', $Layer, '-Take', "$pageSize", '-Lease', '1800', '-Brief', '-Owner', "math-steps $Layer")
         if ($claim.code -ne 0 -or -not $claim.json -or -not ($claim.json.PSObject.Properties.Name -contains 'units')) {
             $result.error = "the $Layer claim failed: $($claim.tail)"
             return $result
@@ -154,7 +159,7 @@ function Settle([string]$Layer, [string]$Evidence) {
         if ($result.error) { return $result }
         # A page of repeats only that is not full holds no unseen unit: the drain is over. A full page of repeats
         # may hide unseen units behind them; the next page shows them (each repeat spends one attempt).
-        if (-not $fresh -and $page.Count -lt 64) { break }
+        if (-not $fresh -and $page.Count -lt $pageSize) { break }
     }
     return $result
 }
@@ -175,14 +180,14 @@ function Save-Jobs([string]$Name, $Result) {
 }
 
 # The evidence file each per-unit mathematics layer completes with (the compiler writes it at its last step).
-$Evidence = @{ boundary = (Join-Path $Work 'boundary\settled.json'); proof = (Join-Path $Work 'proof\applied.json') }
+$Evidence = @{ boundary = 'math/boundary/settled.json'; proof = 'math/proof/applied.json' }
 
 switch ($Step) {
     'layer-state' {
         # A resume starts a math stage from the ledger (thompson1914calculus pilot, 2026-11-22: a resume planned the
         # boundary stage again and the ledger refused to rebind its open unit): the layer's obligations and evidence.
         if (-not $Layer) { Send-StepFail -Step 'layer-state' -Reason 'layer-state needs -Layer' -Name $LineName -Out $Work }
-        $r = Run @('ledger', 'status', '-Out', $Out, '-Layer', $Layer)
+        $r = Run @('ledger', 'status', '-Out', $Out, '-Layer', $Layer, '-CountsOnly')
         if ($r.code -ne 0 -or -not $r.json) { Fail 'layer-state' $r }
         $c = $r.json.counts.per_layer.$Layer
         $n = { param($v) [int]$(if ($null -eq $v) { 0 } else { $v }) }
@@ -195,7 +200,7 @@ switch ($Step) {
         Reply ([ordered]@{
             ok = $true; layer = $Layer
             total = $total; done = $done; open = $open; failed = $failedCount
-            evidence = (Test-Path -LiteralPath $Evidence[$Layer])
+            evidence = (Test-Path -LiteralPath (Join-Path $Out $Evidence[$Layer]))
         }) $r.json.counts
     }
     'settle' {
@@ -277,7 +282,7 @@ switch ($Step) {
     'boundary-settle' {
         $r = Math 'boundary-settle'
         if ($r.code -ne 0 -or -not $r.json) { Fail 'boundary-settle' $r }
-        Reply-Settled ([ordered]@{ ok = $true; kept = [int]$r.json.kept; deleted = [int]$r.json.deleted; unreviewed = [int]$r.json.unreviewed }) (Settle 'boundary' (Join-Path $Work 'boundary\settled.json')) $r.json
+        Reply-Settled ([ordered]@{ ok = $true; kept = [int]$r.json.kept; deleted = [int]$r.json.deleted; unreviewed = [int]$r.json.unreviewed }) (Settle 'boundary' $Evidence.boundary) $r.json
     }
     'proof' {
         $r = Math 'proof' @('-UnitsPerJob', "$UnitsPerJob")
@@ -294,17 +299,27 @@ switch ($Step) {
         $r = Math 'proof-apply'
         if ($r.code -ne 0 -or -not $r.json) { Fail 'proof-apply' $r }
         # The reviewed proofs settle; an unmet one waits on its unit's build and stays a gap of the run (Bug C).
-        Reply-Settled ([ordered]@{ ok = $true; steps_ok = [int]$r.json.ok; fixed = [int]$r.json.fixed; refused = [int]$r.json.refused; parts = (Count-Of $r.json.parts) }) (Settle 'proof' (Join-Path $Work 'proof\applied.json')) $r.json
+        Reply-Settled ([ordered]@{ ok = $true; steps_ok = [int]$r.json.ok; fixed = [int]$r.json.fixed; refused = [int]$r.json.refused; parts = (Count-Of $r.json.parts) }) (Settle 'proof' $Evidence.proof) $r.json
     }
     'proof-repair' {
-        # The proof repair round (Rudin pilot 2026-11-23): the apply writes every fix that keeps its Links, then a
-        # fix refused for dropped Links goes back to its reviewer once. proof-apply runs again after the jobs and settles.
+        # Apply once. Only a fix refused for dropped Links goes back to its reviewer before settlement.
         $a = Math 'proof-apply'
         if ($a.code -ne 0 -or -not $a.json) { Fail 'proof-apply' $a }
-        $r = Math 'proof-repair'
-        if ($r.code -ne 0 -or -not $r.json -or $r.json.ok -ne $true) { Fail 'proof-repair' $r }
+        if ($null -ne $a.json.repair -and [int]$a.json.repair -eq 0) {
+            $r = @{ json = @{ ok = $true; repair = 0; jobs = @() } }
+        } else {
+            $r = Math 'proof-repair'
+            if ($r.code -ne 0 -or -not $r.json -or $r.json.ok -ne $true) { Fail 'proof-repair' $r }
+        }
+        $repairCount = if ($null -ne $a.json.repair) { [int]$a.json.repair } else { [int]$r.json.repair }
         $saved = Save-Jobs 'proof-repair-jobs.json' $r
-        Reply @{ ok = $true; fixed = [int]$a.json.fixed; refused = [int]$a.json.refused; repair = [int]$r.json.repair; jobs = $saved.count; file = $saved.file } @{ apply = $a.json; repair = $r.json }
+        $line = [ordered]@{ ok = $true; fixed = [int]$a.json.fixed; refused = [int]$a.json.refused; repair = $repairCount; jobs = $saved.count; file = $saved.file }
+        $detail = @{ apply = $a.json; repair = $r.json }
+        if ($repairCount -eq 0) {
+            Reply-Settled $line (Settle 'proof' $Evidence['proof']) $detail
+        } else {
+            Reply $line $detail
+        }
     }
     'theory' {
         $r = Math 'theory' @('-MainResults', "$MainResults")
@@ -318,17 +333,18 @@ switch ($Step) {
         Reply @{ ok = ($r.json.ok -ne $false); theories = [int]$r.json.theories; answered = [int]$r.json.answered } $r.json
     }
     'check' {
-        $r = Math 'check' @('-Out', $Out)
+        $r = Run @('math-check-settle', '-Out', $Out, '-Owner', 'math-steps math-check')
         if ($r.code -ne 0 -or -not $r.json) { Fail 'check' $r }
-        # The check measures the archive now: a math-check unit a former check settled is reopened, so its recorded
-        # result (the blocking count the run report reads) is this check's (thompson pilot, mode math).
-        $state = Run @('ledger', 'status', '-Out', $Out, '-Layer', 'math-check')
-        $settledBefore = $state.json.counts.per_layer.'math-check'.done
-        if ($settledBefore -and [int]$settledBefore -gt 0) {
-            $reopen = Run @('ledger', 'reopen', '-Out', $Out, '-Units', 'math-check/book@1', '-Recheck', '-Reason', 'the math check ran again; its result is the current audit')
-            if ($reopen.code -ne 0) { Fail 'math-check reopen' $reopen }
+        if ($null -eq $r.json.units -or $r.json.by_rule -isnot [pscustomobject] -or
+            $null -eq $r.json.settled -or $r.json.ok -isnot [bool]) {
+            $r.tail = "invalid math-check-settle response: $($r.tail)"
+            Fail 'check' $r
         }
-        Reply-Settled ([ordered]@{ ok = ($r.json.ok -ne $false); units = [int]$r.json.units; theories = [int]$r.json.theories; faults = [int]$r.json.faults; rules = (Keys-Of $r.json.by_rule); report = "$($r.json.report)" }) (Settle 'math-check' (Join-Path $Out 'math-audit.json')) $r.json
+        Reply ([ordered]@{
+            ok = $r.json.ok; units = [int]$r.json.units; theories = [int]$r.json.theories; faults = [int]$r.json.faults
+            rules = (Keys-Of $r.json.by_rule); report = "$($r.json.report)"
+            settled = [int]$r.json.settled; settle_refused = [int]$r.json.settle_refused
+        }) $r.json
     }
 }
 

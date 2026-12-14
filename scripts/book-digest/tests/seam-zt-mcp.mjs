@@ -165,7 +165,7 @@ async function handle(line) {
   const tool = message.method === 'tools/call' ? message.params.name : ''
   const at = (message.params && message.params.arguments) || {}
   if (tool && env.ZT_TRACE_TOOLS) {
-    const trace = { tool, process_id: process.pid, address_count: at.addresses?.length, item_count: at.items?.length }
+    const trace = { tool, process_id: process.pid, address_count: at.addresses?.length, item_count: at.items?.length, view: at.view }
     if (tool === 'scholar_archive_read') {
       trace.scholar_tool = at.tool
       trace.work_id = at.arguments?.work_id
@@ -197,6 +197,7 @@ async function handle(line) {
   if (tool === 'get_tree' && env.ZT_FAIL_TREE && at.tree === env.ZT_FAIL_TREE) return send(fault(message.id, 'simulated unavailable tree'))
   if (tool === 'export_titles' && env.ZT_FAIL_EXPORT_TITLES) return send(fault(message.id, 'simulated unavailable title export'))
   if (tool === 'get_model' && env.ZT_FAIL_MODEL && at.at === env.ZT_FAIL_MODEL) return send(fault(message.id, 'simulated unavailable model'))
+  if (tool === 'get_tree_models' && env.ZT_FAIL_MODEL && (!Array.isArray(at.heads) || at.heads.includes(env.ZT_FAIL_MODEL))) return send(fault(message.id, 'simulated unavailable model'))
   if (tool === 'get_card' && flag(env.ZT_FAIL_FLAG) && at.at === env.ZT_FAIL_CARD) return send(fault(message.id, 'simulated unavailable target after persistence'))
   if (tool === 'edit_card' && env.ZT_RACE_TARGET && at.at === env.ZT_RACE_TARGET && env.ZT_RACE_FLAG && !flag(env.ZT_RACE_FLAG)) {
     fs.writeFileSync(env.ZT_RACE_FLAG, '')

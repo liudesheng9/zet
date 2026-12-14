@@ -1470,7 +1470,7 @@ fn plan(p: &Params) -> Result<i32> {
     let manifest = book_manifest(p)?;
     let key = pstr(&manifest, "citation_key");
     let mut zt = crate::zt::start()?;
-    if let Some(refusal) = crate::lockcheck::preflight(&mut zt, "term-cards", "plan", &key)? {
+    if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "term-cards", "plan", &key)? {
         return crate::lockcheck::stop("term-cards", &refusal);
     }
     let fresh = read_fresh(p, &manifest, &mut zt)?;

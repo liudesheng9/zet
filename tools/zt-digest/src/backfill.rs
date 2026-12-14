@@ -108,7 +108,7 @@ pub(crate) fn run(a: &Args) -> Result<i32> {
             "not_prepared",
             "the staging folder has no frozen run contract; prepare this book with mode full first, then backfill its Terms",
         ));
-        return finish(&manifest, &manifest_path, &staging, step, &key, "", &contract, &Facts::default(), &conflicts);
+        return finish(None, &staging, step, &key, "", &contract, &Facts::default(), &conflicts);
     }
     if !Path::new(&ps::join(&staging, "ledger.sqlite3")).is_file() {
         conflicts.push(conflict(
@@ -117,16 +117,17 @@ pub(crate) fn run(a: &Args) -> Result<i32> {
         ));
     }
 
-    // The owner's Lock comes first: the branch can neither unlock nor route around it (S25-AC05).
+    // Verify the owner's Lock before repairing slices or recording any backfill result.
     let mut zt = crate::zt::start()?;
-    if let Some(lock) = lockcheck::lock_of(&mut zt, &key)? {
-        return lockcheck::stop("prepare", &lockcheck::refusal("prepare", step, &key, &lock));
+    if let Some(refusal) = lockcheck::preflight_strict(&mut zt, "prepare", step, &key)? {
+        return lockcheck::stop("prepare", &refusal);
     }
+    let publication = Some((&manifest, manifest_path.as_str()));
     let tree = match zt.call("get_tree", json!({"tree": key})) {
         Ok(tree) => tree,
         Err(error) => {
             conflicts.push(conflict("no_tree", format!("the Literature tree {key} cannot be read: {error}")));
-            return finish(&manifest, &manifest_path, &staging, step, &key, "", &contract, &Facts::default(), &conflicts);
+            return finish(publication, &staging, step, &key, "", &contract, &Facts::default(), &conflicts);
         }
     };
     let archive_revision = tree["archive_revision"].as_u64().unwrap_or(0);
@@ -179,7 +180,7 @@ pub(crate) fn run(a: &Args) -> Result<i32> {
     // Incomplete generation is debt to show, never a reason to rerun a fresh digest (S25-AC07).
     facts.drafts = drafts(&staging);
 
-    finish(&manifest, &manifest_path, &staging, step, &key, &tree["tree"].as_str().unwrap_or_default().to_string(), &contract, &facts, &conflicts)
+    finish(publication, &staging, step, &key, tree["tree"].as_str().unwrap_or_default(), &contract, &facts, &conflicts)
 }
 
 /// The book must live in the agent Workspace: a digest writes no human Card (Access, R0487). The
@@ -611,8 +612,7 @@ fn drafts(staging: &str) -> Value {
 /// Write the record, the manifest's `backfill` facts and the answer line, then answer the exit code:
 /// 0 when the book can take the backfill, 1 when a conflict stops it.
 fn finish(
-    manifest: &Value,
-    manifest_path: &str,
+    publication: Option<(&Value, &str)>,
     staging: &str,
     step: &str,
     key: &str,
@@ -655,13 +655,16 @@ fn finish(
         "complete": complete,
         "created_at": canon::utc_now_o(),
     });
-    let record_path = ps::join(staging, RECORD);
-    let mut manifest_out = manifest.clone();
-    manifest_out["backfill"] = record.clone();
-    util::write_atomic(&record_path, &ps::json_pretty(&record))?;
-    util::write_atomic(manifest_path, &ps::json_pretty(&manifest_out))?;
     // The answer line is one compact JSON object a relay carries whole; the record keeps every term.
     let mut answer = record.clone();
+    if let Some((manifest, manifest_path)) = publication {
+        let record_path = ps::join(staging, RECORD);
+        let mut manifest_out = manifest.clone();
+        manifest_out["backfill"] = record.clone();
+        util::write_atomic(&record_path, &ps::json_pretty(&record))?;
+        util::write_atomic(manifest_path, &ps::json_pretty(&manifest_out))?;
+        answer["record"] = json!(record_path);
+    }
     if let Some(list) = answer.get_mut("list")
         && let Some(terms) = list.get_mut("terms")
         && let Some(array) = terms.as_array_mut()
@@ -671,7 +674,6 @@ fn finish(
         array.truncate(32);
         list["terms_omitted"] = json!(omitted);
     }
-    answer["record"] = json!(record_path);
     if complete {
         answer["ok"] = json!(true);
         util::print_line(&ps::json_compact(&answer))?;

@@ -46,30 +46,35 @@ pub fn list_cli(argv: &[String]) -> Result<i32> {
 static WS_NEWLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\r?\n\s*").unwrap());
 
 /// `Invoke-Zt` with a batch of reads, as zt-calls.ps1 ran it (its direct
-/// path, one `zt mcp`): the answers that are JSON objects, in order. A failed
+/// path, one `zt mcp`): one JSON object per call, in order. A failed
 /// call stops the batch with `zt-mcp failed: <i> error <message>`.
 pub(crate) fn read_calls(zt: &mut Zt, calls: &[(&str, Value)]) -> Result<Vec<Value>> {
     let mut values = Vec::new();
     for (i, (tool, arguments)) in calls.iter().enumerate() {
         let reply = zt.request(tool, arguments.clone())?;
-        if let Some(message) = reply_error(&reply) {
-            anyhow::bail!("zt-mcp failed: {i} error {}", WS_NEWLINE.replace_all(&message, " "));
-        }
-        if reply["result"]["structuredContent"].is_object() {
-            values.push(reply["result"]["structuredContent"].clone());
-            continue;
-        }
-        let text = reply_text(&reply);
-        if text.trim_start().starts_with('{') {
-            values.push(serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("Conversion from JSON failed with error: {e}"))?);
-        }
+        values.push(read_response(i, &reply)?);
     }
     Ok(values)
 }
 
-/// One read: its answer, or null when the answer is not a JSON object.
+fn read_response(i: usize, reply: &Value) -> Result<Value> {
+    if let Some(message) = reply_error(reply) {
+        anyhow::bail!("zt-mcp failed: {i} error {}", WS_NEWLINE.replace_all(&message, " "));
+    }
+    if let Some(value) = reply["result"].get("structuredContent").filter(|v| v.is_object()) {
+        return Ok(value.clone());
+    }
+    let text = reply_text(reply);
+    if text.trim_start().starts_with('{') {
+        return serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("zt-mcp failed: {i} error invalid JSON: {e}"));
+    }
+    anyhow::bail!("zt-mcp failed: {i} error unexpected non-object response")
+}
+
+/// One read, with the same object requirement as a group of reads.
 pub(crate) fn read_one(zt: &mut Zt, tool: &str, arguments: Value) -> Result<Value> {
-    Ok(read_calls(zt, &[(tool, arguments)])?.into_iter().next().unwrap_or(Value::Null))
+    read_response(0, &zt.request(tool, arguments)?)
 }
 
 /// `get_card` / `get_model` at an address (the address as the script passed it).
@@ -104,5 +109,25 @@ impl Scripts {
 
     pub fn file(&self, name: &str) -> String {
         ps::join(&self.dir, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_response_rejects_non_objects_at_their_original_position() {
+        for reply in [
+            json!({"result": {"structuredContent": []}}),
+            json!({"result": {"content": [{"text": "[]"}]}}),
+            json!({"result": {"content": [{"text": "null"}]}}),
+            json!({"result": {"content": [{"text": "plain text"}]}}),
+            json!({"result": {"content": []}}),
+        ] {
+            assert_eq!(read_response(1, &reply).unwrap_err().to_string(),
+                "zt-mcp failed: 1 error unexpected non-object response");
+        }
+        assert_eq!(read_response(2, &json!({"result": {"content": [{"text": " {\"ok\":true}"}]}})).unwrap(), json!({"ok": true}));
     }
 }

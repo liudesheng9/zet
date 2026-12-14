@@ -1052,9 +1052,10 @@ pub(crate) fn run(layer: &dyn Layer, step: &str, staging: &str, work: &str, job:
     // by the owner; `precheck` and `report` read the tree normally and never ask.
     if step == "plan" || (step == "apply" && write) {
         let spec = layer.spec();
-        let key = crate::lockcheck::key_from_staging(staging);
+        let manifest = crate::organize::common::manifest(staging)?;
+        let key = ps::s(prop(&manifest, "citation_key"));
         let mut zt = crate::zt::start()?;
-        if let Some(refusal) = crate::lockcheck::preflight(&mut zt, spec.tool, step, &key)? {
+        if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, spec.tool, step, &key)? {
             return crate::lockcheck::stop(spec.tool, &refusal);
         }
     }

@@ -398,7 +398,7 @@ const db=new DatabaseSync(p);db.prepare("insert into units(id,layer,logical_key,
     $organizedContribution = @($organized.contributions | ForEach-Object { $_.unit })
     Assert ($organized.unit -ceq 'organize/book@2' -and ($organizedContribution -contains 'theory/book@4') -and ($organizedContribution -contains 'link/g001@1') -and ('organize/book@1' -in $organized.superseded)) 'the final publication follows the completed theory revision and Link units it consumes'
 
-    # --- the M1-M18 check describes the final audit revision ---------------------------------------
+    # --- the M0–M21 check describes the final audit revision ---------------------------------------
     $null = Math 'check' @('-Out',$out)
     $blockedCheck = Claim 'math-check'
     Assert (@($blockedCheck.units).Count -eq 0) 'the final math check waits for the audit revision'
@@ -439,10 +439,10 @@ const db=new DatabaseSync(p);db.prepare("insert into units(id,layer,logical_key,
     $stale.units = $stale.units + 1
     [IO.File]::WriteAllText($checkFile, ($stale | ConvertTo-Json -Depth 20), $utf8)
     $staleRefused = @(& $Digest ledger done -Out $out -Unit $checkUnit -Token $checkToken -Outputs $checkFile 2>&1)
-    Assert ($LASTEXITCODE -eq 1 -and ($staleRefused -join ' ').Contains('not the M1–M18 report of the current revision')) "a stale math audit cannot complete the final check ($($staleRefused -join ' '))"
+    Assert ($LASTEXITCODE -eq 1 -and ($staleRefused -join ' ').Contains('not the M0–M21 report of the current revision')) "a stale math audit cannot complete the final check ($($staleRefused -join ' '))"
     [IO.File]::WriteAllBytes($checkFile, $auditBytes)
     $checkDone = Run-Digest @('ledger','done','-Out',$out,'-Unit',$checkUnit,'-Token',$checkToken,'-Outputs',$checkFile)
-    Assert ($checkDone.state -eq 'done' -and $checkDone.audit -ceq 'audit/book@3' -and $checkDone.audit_revision -eq 3 -and $checkDone.units -eq 3 -and $checkDone.theories -eq 2) 'the final math check names the final audit revision its M1-M18 report describes'
+    Assert ($checkDone.state -eq 'done' -and $checkDone.audit -ceq 'audit/book@3' -and $checkDone.audit_revision -eq 3 -and $checkDone.units -eq 3 -and $checkDone.theories -eq 2) 'the final math check names the final audit revision its M0–M21 report describes'
     Assert ($checkDone.faults -ge 1 -and $checkDone.by_rule.M1 -ge 1) 'the final check reports the rules the book still breaks instead of claiming a clean pass'
 
     # --- the drained obligations never rebuilt the model unit ---------------------------------------

@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
+use zt_check::mcp::{reply_error, reply_text};
 use zt_check::{core::Limits, text::TitleContext};
 
 pub struct Params {
@@ -309,6 +310,142 @@ fn run_rereading_with<T>(waits: &[u64], sleep: impl FnMut(u64), step: impl FnMut
     util::retry_changing_view(true, waits, sleep, step)
 }
 
+pub(crate) fn unknown_tool(message: &str, tool: &str) -> bool {
+    let message = message.trim();
+    let message = message.strip_prefix("zt: ").unwrap_or(message).to_ascii_lowercase();
+    let Some(name) = message.strip_prefix("unknown tool") else { return false };
+    let name = name.trim_start_matches(':').trim().trim_matches(['`', '\'', '"']);
+    name.is_empty() || name == tool
+}
+
+fn model_reply_value(mut reply: Value) -> Result<Value> {
+    if let Some(value) = reply.pointer_mut("/result/structuredContent").filter(|v| !v.is_null()) {
+        return Ok(value.take());
+    }
+    serde_json::from_str(&reply_text(&reply)).context("model reply is not JSON")
+}
+
+fn validate_model(at: &str, model: &Value) -> Result<()> {
+    if model["head"]["address"].as_str() != Some(at) || !model["parts"].is_array() || !model["build"].is_object() {
+        bail!("incomplete model `{at}`: missing head, parts or build");
+    }
+    Ok(())
+}
+
+pub(crate) fn read_models_individually(
+    heads: &[&str],
+    request: &mut impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    heads.iter().map(|&at| {
+        let reply = request("get_model", json!({"at": at}))
+            .with_context(|| format!("incomplete model `{at}`"))?;
+        if let Some(message) = reply_error(&reply) {
+            bail!("incomplete model `{at}`: {message}");
+        }
+        let model = model_reply_value(reply).with_context(|| format!("incomplete model `{at}`"))?;
+        validate_model(at, &model)?;
+        Ok(model)
+    }).collect()
+}
+
+/// One tree's ordered model contexts, with smaller requests if the reply hits the read limit.
+/// `None` means a stand-in explicitly reported that it lacks the bulk tool.
+pub(crate) fn read_tree_models(
+    tree: &str,
+    heads: &[&str],
+    max_heads: usize,
+    mut revision: Option<u64>,
+    allow_legacy: bool,
+    request: &mut impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<Option<Vec<Value>>> {
+    let mut models = Vec::with_capacity(heads.len());
+    let mut width = max_heads.max(1);
+    while models.len() < heads.len() {
+        let start = models.len();
+        let chunk = &heads[start..(start + width).min(heads.len())];
+        let reply = request("get_tree_models", json!({"tree": tree, "heads": chunk}))
+            .with_context(|| format!("get_tree_models for `{tree}`"))?;
+        if let Some(message) = reply_error(&reply) {
+            let fault = model_reply_value(reply).unwrap_or(Value::Null);
+            let message = fault["error"].as_str().unwrap_or(&message);
+            if allow_legacy && start == 0 && unknown_tool(message, "get_tree_models") {
+                return Ok(None);
+            }
+            if fault["code"] == "read_limit" && chunk.len() > 1 {
+                width = chunk.len() / 2;
+                continue;
+            }
+            bail!("get_tree_models for `{tree}`: {message}");
+        }
+
+        let mut view = model_reply_value(reply)?;
+        let observed = view["archive_revision"].as_u64()
+            .with_context(|| format!("get_tree_models for `{tree}` omitted archive_revision"))?;
+        if *revision.get_or_insert(observed) != observed {
+            bail!("get_tree_models for `{tree}`: changing view across archive revisions");
+        }
+        if let Some(at) = view["missing"].as_array().and_then(|missing| missing.first()) {
+            bail!("incomplete model {at}: get_tree_models did not find the requested head");
+        }
+        if view["complete"] == false {
+            bail!("get_tree_models for `{tree}` returned an incomplete view");
+        }
+        let rows = view.get_mut("models").and_then(Value::as_array_mut)
+            .with_context(|| format!("get_tree_models for `{tree}` omitted models"))?;
+        if rows.len() != chunk.len() {
+            bail!("get_tree_models for `{tree}` returned {} models for {} heads", rows.len(), chunk.len());
+        }
+        for (&at, model) in chunk.iter().zip(rows.drain(..)) {
+            validate_model(at, &model)?;
+            models.push(model);
+        }
+    }
+    Ok(Some(models))
+}
+
+fn read_audit_models(
+    heads: &[&str],
+    revision: u64,
+    allow_legacy: bool,
+    mut request: impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    const MAX_HEADS: usize = 256;
+    let mut groups: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
+    let mut tree_indices = HashMap::new();
+    for (index, &at) in heads.iter().enumerate() {
+        let tree = at.split('/').next().unwrap_or(at);
+        let group = *tree_indices.entry(tree).or_insert_with(|| {
+            groups.push((tree, Vec::new()));
+            groups.len() - 1
+        });
+        groups[group].1.push((index, at));
+    }
+
+    let mut models = vec![Value::Null; heads.len()];
+    for (tree, group) in groups {
+        let tree_heads: Vec<&str> = group.iter().map(|&(_, at)| at).collect();
+        let label = if tree_heads.len() == 1 {
+            format!("incomplete audit model `{}`", tree_heads[0])
+        } else {
+            format!("incomplete audit model read for `{tree}`")
+        };
+        let Some(reports) = read_tree_models(tree, &tree_heads, MAX_HEADS, Some(revision), allow_legacy, &mut request)
+            .with_context(|| label.clone())?
+        else {
+            return read_models_individually(heads, &mut request)
+                .with_context(|| if heads.len() == 1 {
+                    format!("incomplete audit model `{}`", heads[0])
+                } else {
+                    "incomplete audit model read".to_string()
+                });
+        };
+        for ((index, _), report) in group.into_iter().zip(reports) {
+            models[index] = report;
+        }
+    }
+    Ok(models)
+}
+
 /// The audit; `host` prints a progress line (Write-Host).
 pub fn run(zt: &mut Zt, p: &Params, host: &mut dyn FnMut(&str)) -> Result<Outcome> {
     let out_dir = p.out.clone();
@@ -404,15 +541,12 @@ pub fn run(zt: &mut Zt, p: &Params, host: &mut dyn FnMut(&str)) -> Result<Outcom
 
     // Complete model contexts are required only for the requested report scope.
     let heads: Vec<&Value> = if p.skip_models { Vec::new() } else { scope.iter().copied().filter(|c| eq(&category(c), "model")).collect() };
-    let structures: Vec<Value> = heads.iter().map(|head| {
-        let at = field(head,"address");
-        let model = zt.call("get_model",json!({"at":at}))
-            .with_context(||format!("incomplete audit model `{at}`"))?;
-        if model["head"]["address"].as_str()!=Some(at.as_str()) || !model["parts"].is_array() || !model["build"].is_object() {
-            bail!("incomplete audit model `{at}`: missing head, parts or build");
-        }
-        Ok(model)
-    }).collect::<Result<_>>()?;
+    let head_addresses = heads.iter()
+        .map(|head| head["address"].as_str().context("incomplete audit model: missing address"))
+        .collect::<Result<Vec<_>>>()?;
+    let structures = read_audit_models(&head_addresses, revision, crate::zt::service_program().is_none(), |tool, args| {
+        zt.request(tool, args)
+    }).context("incomplete audit model read")?;
     // address (case ignored) -> (title, body)
     let mut bodies: HashMap<String, (String, String)> = HashMap::new();
     let mut facets: HashMap<String, String> = HashMap::new();
@@ -1179,6 +1313,73 @@ pub(crate) fn model_self_sufficient(m: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_batches_by_tree_and_preserves_head_order_with_or_without_bulk_support() {
+        let heads = ["Beta/2", "Alpha/1", "Beta/1"];
+        let model = |at: &str| json!({"head": {"address": at}, "parts": [], "build": {}});
+        for bulk_supported in [true, false] {
+            let mut calls = Vec::new();
+            let models = read_audit_models(&heads, 7, true, |tool, args| {
+                calls.push((tool.to_owned(), args.clone()));
+                if tool == "get_model" {
+                    return Ok(model_reply(model(args["at"].as_str().unwrap())));
+                }
+                if !bulk_supported {
+                    return Ok(json!({"error": {"code": -32602, "message": "unknown tool `get_tree_models`"}}));
+                }
+                let models: Vec<_> = args["heads"].as_array().unwrap().iter()
+                    .map(|at| model(at.as_str().unwrap())).collect();
+                Ok(model_reply(json!({"archive_revision": 7, "models": models, "missing": [], "complete": true})))
+            }).unwrap();
+            assert_eq!(models, heads.map(model).to_vec());
+            let beta = ("get_tree_models".to_owned(), json!({"tree": "Beta", "heads": ["Beta/2", "Beta/1"]}));
+            if bulk_supported {
+                assert_eq!(calls, [beta, ("get_tree_models".to_owned(), json!({"tree": "Alpha", "heads": ["Alpha/1"]}))]);
+            } else {
+                let expected = std::iter::once(beta)
+                    .chain(heads.map(|at| ("get_model".to_owned(), json!({"at": at}))))
+                    .collect::<Vec<_>>();
+                assert_eq!(calls, expected);
+            }
+        }
+    }
+
+    fn model_reply(value: Value) -> Value {
+        json!({"result": {"structuredContent": value}})
+    }
+
+    #[test]
+    fn audit_shrinks_model_reads_on_limits_and_refuses_a_changed_revision() {
+        let addresses: Vec<String> = (1..=257).map(|index| format!("Book/{index}")).collect();
+        let heads: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        for last_revision in [7, 8] {
+            let mut widths = Vec::new();
+            let result = read_audit_models(&heads, 7, true, |tool, args| {
+                assert_eq!(tool, "get_tree_models");
+                let chunk = args["heads"].as_array().unwrap();
+                widths.push(chunk.len());
+                if chunk.len() > 128 {
+                    return Ok(json!({"result": {"isError": true, "structuredContent": {
+                        "error": "reply limit", "code": "read_limit", "limit_kind": "reply_bytes",
+                    }}}));
+                }
+                let revision = if chunk[0] == "Book/257" { last_revision } else { 7 };
+                let models: Vec<_> = chunk.iter().map(|at| json!({
+                    "head": {"address": at}, "parts": [], "build": {},
+                })).collect();
+                Ok(model_reply(json!({"archive_revision": revision, "models": models, "missing": [], "complete": true})))
+            });
+            assert_eq!(widths, [256, 128, 128, 1]);
+            if last_revision == 7 {
+                let models = result.unwrap();
+                let observed: Vec<&str> = models.iter().map(|m| m["head"]["address"].as_str().unwrap()).collect();
+                assert_eq!(observed, heads);
+            } else {
+                assert!(util::is_changing_view(&result.unwrap_err()));
+            }
+        }
+    }
 
     #[test]
     fn an_unwritten_model_is_never_self_sufficient() {

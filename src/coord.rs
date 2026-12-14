@@ -631,6 +631,77 @@ pub(crate) fn verify_deferred_fks_in_preview(conn: &Connection) -> Result<()> {
     verify_coordinate_fks(conn, "preview")
 }
 
+/// Check the outgoing foreign keys of new successor identities and their Coordinates.
+/// The supplied IDs drive indexed lookups on both child tables.
+pub(crate) fn verify_deferred_fks_for_new_cards(conn: &Connection, card_ids: &[String]) -> Result<()> {
+    if card_ids.is_empty() || !installed(conn) {
+        return Ok(());
+    }
+
+    let mut card_ids: Vec<_> = card_ids.iter().map(String::as_str).collect();
+    card_ids.sort_unstable();
+    card_ids.dedup();
+
+    for chunk in card_ids.chunks(200) {
+        let values = vec!["(?)"; chunk.len()].join(", ");
+        let mut check = conn.prepare_cached(&format!(
+            "WITH touched(card_id) AS (VALUES {values}),
+             live_identities AS (
+                 SELECT i.rowid AS child_rowid, i.card_id, i.card_row, i.filing_coord_id, i.owner_workspace
+                 FROM touched CROSS JOIN card_identity AS i ON i.card_id = touched.card_id
+                 WHERE i.status = 'live'
+             ),
+             card_coordinates AS (
+                 SELECT c.rowid AS child_rowid, c.card_id, c.tree_id, c.host_workspace, c.parent_coord_id
+                 FROM touched CROSS JOIN coordinates AS c ON c.card_id = touched.card_id
+             )
+             SELECT child_rowid, 'card_identity', 'card_row', 'cards'
+             FROM live_identities AS i
+             WHERE NOT EXISTS (SELECT 1 FROM cards AS c WHERE c.row_id = i.card_row)
+             UNION ALL
+             SELECT child_rowid, 'card_identity', 'filing_coord_id, card_id, owner_workspace', 'coordinates'
+             FROM live_identities AS i
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM coordinates AS c WHERE c.coord_id = i.filing_coord_id
+                     AND c.card_id = i.card_id AND c.host_workspace = i.owner_workspace
+             )
+             UNION ALL
+             SELECT child_rowid, 'coordinates', 'card_id', 'card_identity'
+             FROM card_coordinates AS c
+             WHERE NOT EXISTS (SELECT 1 FROM card_identity AS i WHERE i.card_id = c.card_id)
+             UNION ALL
+             SELECT child_rowid, 'coordinates', 'tree_id, host_workspace', 'trees'
+             FROM card_coordinates AS c
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM trees AS t WHERE t.tree_id = c.tree_id AND t.workspace = c.host_workspace
+             )
+             UNION ALL
+             SELECT child_rowid, 'coordinates', 'tree_id, parent_coord_id', 'coordinates'
+             FROM card_coordinates AS c
+             WHERE c.parent_coord_id IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM coordinates AS p WHERE p.tree_id = c.tree_id AND p.coord_id = c.parent_coord_id
+             )
+             LIMIT 1"
+        ))?;
+        let violation = check
+            .query_row(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .optional()?;
+        if let Some((rowid, table, columns, parent)) = violation {
+            bail!(
+                "preview foreign-key violation in {table} (rowid {rowid}, foreign key on {columns}) referencing {parent}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn verify_coordinate_fks(conn: &Connection, operation: &str) -> Result<()> {
     let mut check =
         conn.prepare_cached("SELECT rowid, parent, fkid FROM pragma_foreign_key_check(?1)")?;
@@ -3233,7 +3304,8 @@ mod tests {
     use super::{
         Coordinate, Handle, SCHEMA_VERSION, TREE_COLUMNS, TreeRole, apply_host_delete,
         classify_delete, identity, is_card_address, resolve_coord, schema_version,
-        tree_by_public_key, verify_deferred_fks_in_preview, writer_fence_sql,
+        tree_by_public_key, verify_deferred_fks_for_new_cards, verify_deferred_fks_in_preview,
+        writer_fence_sql,
     };
     use crate::{Access, Workspace, connection, tree_lock};
     use rusqlite::params;
@@ -3373,6 +3445,36 @@ mod tests {
         assert!(message.ends_with("referencing coordinates"), "{message}");
         preview.rollback().expect("roll back preview");
         verify_deferred_fks_in_preview(&preview).expect("valid after rollback");
+    }
+
+    #[test]
+    fn scoped_preview_rejects_another_cards_filing_in_the_second_chunk() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::initialize_database(dir.path())?;
+        let mut conn = crate::open_db(dir.path())?;
+        let tx = conn.transaction()?;
+        let (first, _) =
+            crate::ops::create_topic_tx(&tx, Access::Owner, Workspace::Human, "# First topic\n")?;
+        let (second, _) =
+            crate::ops::create_topic_tx(&tx, Access::Owner, Workspace::Human, "# Second topic\n")?;
+        let first = resolve_coord(&tx, &first)?;
+        let second = resolve_coord(&tx, &second)?;
+        // The other Coordinate exists and has the same Workspace, but belongs to a different Card.
+        tx.execute(
+            "UPDATE card_identity SET filing_coord_id = ?1 WHERE card_id = ?2",
+            params![second.coord_id, first.card_id],
+        )?;
+        verify_deferred_fks_for_new_cards(&tx, std::slice::from_ref(&second.card_id))?;
+
+        let mut touched: Vec<_> = (0..200).map(|index| format!("!{index}")).collect();
+        touched.extend([first.card_id.clone(), first.card_id]);
+        let error = verify_deferred_fks_for_new_cards(&tx, &touched)
+            .expect_err("wrong Card in the composite filing reference");
+        let message = error.to_string();
+        assert!(message.starts_with("preview foreign-key violation in card_identity"), "{message}");
+        assert!(message.contains("filing_coord_id"), "{message}");
+        assert!(message.ends_with("referencing coordinates"), "{message}");
+        Ok(())
     }
 
     #[test]

@@ -305,7 +305,7 @@ fn acceptance_3_commit_enforced_floor_and_concurrency() {
     // After the concurrent race, native_handle MUST still have >= 1 Coordinate and clean status!
     let remaining = mcp.ok("list_coordinates", json!({"at": &native_handle}));
     assert!(!remaining["coordinates"].as_array().unwrap().is_empty(), "Card must retain >= 1 Coordinate");
-    let status = scratch.cmd().arg("status").output().unwrap();
+    let status = scratch.cmd().args(["status", "--check-coords"]).output().unwrap();
     assert!(status.status.success());
     let st_out = String::from_utf8_lossy(&status.stdout);
     assert!(st_out.contains("coordinates: ok"), "{st_out}");
@@ -749,17 +749,17 @@ fn acceptance_8_live_scale_d_zt_copy_migration_and_portability() {
         }
     }
 
-    // 4. Verify plain `zt status` (`coordinates: ok`), `zt status --check-locks` (`integrity: ok`), and `zt status --check-links`!
-    let t_plain = Instant::now();
-    let st_plain = zt().arg("status").output().unwrap();
-    let st_plain_out = String::from_utf8_lossy(&st_plain.stdout);
+    // 4. Verify the Coordinate, Tree Lock and Link integrity checks.
+    let t_coords = Instant::now();
+    let st_coords = zt().args(["status", "--check-coords"]).output().unwrap();
+    let st_coords_out = String::from_utf8_lossy(&st_coords.stdout);
     assert!(
-        st_plain.status.success() && st_plain_out.contains("coordinates: ok"),
-        "zt status failed:\n{}\n{}",
-        st_plain_out,
-        String::from_utf8_lossy(&st_plain.stderr)
+        st_coords.status.success() && st_coords_out.contains("coordinates: ok"),
+        "status --check-coords failed:\n{}\n{}",
+        st_coords_out,
+        String::from_utf8_lossy(&st_coords.stderr)
     );
-    eprintln!("[acceptance_8] `zt status` (with coord::check on 62k) completed in {:.2?}", t_plain.elapsed());
+    eprintln!("[acceptance_8] `zt status --check-coords` completed in {:.2?}", t_coords.elapsed());
 
     let t_status = Instant::now();
     let st_locks = zt().args(["status", "--check-locks"]).output().unwrap();

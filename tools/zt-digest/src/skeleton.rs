@@ -78,7 +78,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     // the Literature Card index and the Topic bodies. Both read the locked tree normally, and both
     // stop before their first file or Card when the book's Literature tree is locked by the owner.
     if p.step == "plan" || p.apply {
-        if let Some(refusal) = crate::lockcheck::preflight(zt.get()?, "skeleton", &p.step, &key)? {
+        if let Some(refusal) = crate::lockcheck::preflight_strict(zt.get()?, "skeleton", &p.step, &key)? {
             return crate::lockcheck::stop("skeleton", &refusal);
         }
     }

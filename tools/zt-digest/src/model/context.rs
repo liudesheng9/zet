@@ -10,7 +10,7 @@
 //! models. Prints one compact JSON line:
 //! {"model","group","anchor","sections","parts","context"}.
 
-use crate::ps::{self, each, pipe, s, truthy};
+use crate::ps::{self, CiMap, each, pipe, s, truthy};
 use super::read_calls;
 use crate::args::Args;
 use crate::util;
@@ -18,7 +18,7 @@ use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 static GROUP_OF_ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^/]+/(\d+)(\||$)").unwrap());
@@ -34,12 +34,16 @@ pub(crate) struct BriefBatchCache {
     manifest: Option<Option<Value>>,
     math_loaded: bool,
     math_units_by_address: HashMap<String, String>,
+    math_heads_by_address: HashMap<String, Value>,
+    math_address_by_id: HashMap<String, String>,
     math_objects_by_id: HashMap<String, Value>,
     math_examples_by_unit: HashMap<String, Vec<Value>>,
     owned_groups: Option<Vec<(String, Vec<String>)>>,
     raw_bytes: HashMap<String, Option<Vec<u8>>>,
     archive_revision: Option<u64>,
     archive_identity: Option<Value>,
+    pub(crate) models_by_head: CiMap<Value>,
+    pub(crate) head_cards_by_addr: CiMap<Value>,
     own_tree_by_key: HashMap<String, Value>,
     anchor_cards: HashMap<String, Option<Value>>,
     other_catalogue_trees: Option<Vec<(String, Vec<Value>)>>,
@@ -53,6 +57,8 @@ impl BriefBatchCache {
             self.manifest = None;
             self.math_loaded = false;
             self.math_units_by_address.clear();
+            self.math_heads_by_address.clear();
+            self.math_address_by_id.clear();
             self.math_objects_by_id.clear();
             self.math_examples_by_unit.clear();
             self.owned_groups = None;
@@ -71,10 +77,65 @@ impl BriefBatchCache {
     pub(crate) fn invalidate_archive(&mut self) {
         self.archive_revision = None;
         self.archive_identity = None;
+        self.models_by_head = CiMap::new();
+        self.head_cards_by_addr = CiMap::new();
         self.own_tree_by_key.clear();
         self.anchor_cards.clear();
         self.other_catalogue_trees = None;
         self.catalogue_lines_by_key.clear();
+    }
+
+    pub(crate) fn prefetch_heads(&mut self, zt: &mut Zt, tree: &str, heads: &[String]) -> Result<()> {
+        let view = super::read_one(zt, "get_tree_models", tree_model_args(tree, heads))?;
+        self.store_heads(heads, &view)
+    }
+
+    pub(crate) fn store_heads(&mut self, heads: &[String], view: &Value) -> Result<()> {
+        let models = view["models"].as_array().context("get_tree_models omitted models")?;
+        let cards = view["head_cards"].as_object().context("get_tree_models omitted head_cards")?;
+        let missing = view["missing"].as_array().context("get_tree_models omitted missing heads")?;
+        let revision = view["archive_revision"].as_u64().context("get_tree_models omitted archive revision")?;
+        if view["complete"] != true || view["archive_identity"].is_null() || models.len() + missing.len() != heads.len() {
+            bail!("incomplete model snapshot for {}", s(&view["tree"]));
+        }
+        self.sync_archive_view(revision, &view["archive_identity"]);
+        self.models_by_head = CiMap::new();
+        self.head_cards_by_addr = CiMap::new();
+        let requested = heads.iter().filter(|head| !missing.iter().any(|at| at.as_str() == Some(head.as_str())));
+        for (requested, model) in requested.zip(models) {
+            let at = model["head"]["address"].as_str().filter(|at| !at.is_empty())
+                .context("get_tree_models returned a model without a head address")?;
+            let card = cards.get(at).filter(|card| card.is_object()).context("get_tree_models omitted a head Card")?;
+            self.models_by_head.insert(requested, model.clone());
+            self.head_cards_by_addr.insert(requested, card.clone());
+        }
+        Ok(())
+    }
+
+    /// The lean head view omits navigation. Read full Cards together when a brief needs it.
+    fn prefetch_head_links(&mut self, zt: &mut Zt) -> Result<()> {
+        let heads: Vec<String> = self.head_cards_by_addr.iter()
+            .filter(|(_, card)| !card["inbound"].is_array() || !card["outbound"].is_array())
+            .map(|(head, _)| head.clone()).collect();
+        for chunk in heads.chunks(200) {
+            let view = super::read_one(zt, "get_cards", json!({"addresses": chunk, "view": "full"}))?;
+            if view["archive_revision"].as_u64() != self.archive_revision
+                || Some(&view["archive_identity"]) != self.archive_identity.as_ref()
+            {
+                bail!("read_view_changed: archive changed while reading model head Links");
+            }
+            let cards = view["cards"].as_array().filter(|cards| cards.len() == chunk.len())
+                .context("incomplete model head Links")?;
+            for (head, card) in chunk.iter().zip(cards) {
+                if card["requested"].as_str() != Some(head.as_str())
+                    || !card["inbound"].is_array() || !card["outbound"].is_array()
+                {
+                    bail!("incomplete model head Links for {head}");
+                }
+                self.head_cards_by_addr.insert(head, card.clone());
+            }
+        }
+        Ok(())
     }
 
     fn load_raw_bytes(&mut self, staging: &str, rel_path: &str) -> Result<Option<&[u8]>> {
@@ -159,15 +220,32 @@ impl BriefBatchCache {
         }
         let units_file = ps::join(staging, "math\\units.json");
         let index_file = ps::join(staging, "math\\index.json");
-        if ps::exists(&units_file) && ps::exists(&index_file) {
+        if ps::exists(&units_file) {
             let units = util::read_json(&units_file)?;
-            for u in pipe(&units["units"]) {
-                let addr = s(&u["address"]).to_ascii_lowercase();
-                let oid = s(&u["object_id"]);
-                if !addr.is_empty() && !oid.is_empty() {
-                    self.math_units_by_address.entry(addr).or_insert(oid);
+            for (kind, is_unit) in [("units", true), ("theories", false)] {
+                for head in units[kind].as_array().into_iter().flatten() {
+                    let Some(address) = head["address"].as_str().filter(|address| !address.is_empty()) else {
+                        continue;
+                    };
+                    let addr = address.to_ascii_lowercase();
+                    if is_unit {
+                        self.math_units_by_address
+                            .entry(addr.clone())
+                            .or_insert_with(|| s(&head["object_id"]));
+                    }
+                    self.math_heads_by_address.entry(addr).or_insert_with(|| head.clone());
+                    self.math_address_by_id.insert(ps::key(address), address.to_string());
+                    for id in [head["id"].as_str(), head["object_id"].as_str()].into_iter().flatten() {
+                        if !id.is_empty() {
+                            self.math_address_by_id
+                                .entry(ps::key(id))
+                                .or_insert_with(|| address.to_string());
+                        }
+                    }
                 }
             }
+        }
+        if !self.math_units_by_address.is_empty() && ps::exists(&index_file) {
             let index = util::read_json(&index_file)?;
             for obj in each(&index["projection"]["objects"]) {
                 let id = s(&obj["id"]);
@@ -188,6 +266,41 @@ impl BriefBatchCache {
         self.math_loaded = true;
         Ok(())
     }
+}
+
+fn scoped_same_book_others<'a>(cards: &'a Value, model: &str, cache: &BriefBatchCache) -> Vec<&'a Value> {
+    let others = pipe(cards).into_iter().filter(|card| {
+        ps::eq(&s(&card["type"]), "model")
+            && !card["type"].is_null()
+            && !truthy(&card["facet"])
+            && !ps::eq(&s(&card["address"]), model)
+    });
+    let model_addr = model.to_ascii_lowercase();
+    let Some(unit) = cache.math_heads_by_address.get(&model_addr)
+        .filter(|_| cache.math_units_by_address.contains_key(&model_addr))
+    else {
+        return others.collect();
+    };
+    let Some(chapter_id) = unit["chapter_id"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return others.collect();
+    };
+    let cited_addresses: HashSet<String> = unit["cites"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|cite| cache.math_address_by_id.get(&ps::key(cite)))
+        .map(|address| address.to_ascii_lowercase())
+        .collect();
+    others
+        .filter(|other| {
+            let address = s(&other["address"]).to_ascii_lowercase();
+            cited_addresses.contains(&address)
+                || cache.math_heads_by_address.get(&address)
+                    .and_then(|head| head["chapter_id"].as_str())
+                    .is_some_and(|other_chapter| ps::eq(other_chapter, chapter_id))
+        })
+        .collect()
 }
 
 /// The group the Model Card's source line names: the first `§x.y` it cites that a group's heading opens
@@ -340,6 +453,10 @@ pub fn build(zt: &mut Zt, staging: &str, model: &str, out: &str) -> Result<Value
     build_with_cache(zt, staging, model, out, None)
 }
 
+pub(crate) fn tree_model_args(tree: &str, heads: &[String]) -> Value {
+    json!({"tree": tree, "heads": heads, "include_bodies": true})
+}
+
 pub(crate) fn build_with_cache(
     zt: &mut Zt,
     staging: &str,
@@ -354,44 +471,31 @@ pub(crate) fn build_with_cache(
         }
     }
     let key = model.split('/').next().unwrap_or_default().to_string();
-    let cached_found = if let Some(c) = cache.as_deref_mut() {
+    let (mut card, mut structure, mut found) = (None, None, None);
+    if let Some(c) = cache.as_deref_mut() {
         c.ensure_staging(staging);
-        c.own_tree_by_key.get(&key).cloned()
-    } else {
-        None
+        c.prefetch_head_links(zt)?;
+        card = c.head_cards_by_addr.get(model).cloned();
+        structure = c.models_by_head.get(model).cloned();
+        found = c.own_tree_by_key.get(&key).cloned();
+    }
+    let card = match card {
+        Some(card) => card,
+        None => super::get_card(zt, &json!(model))?,
     };
-    let (card, structure, found) = if let Some(found) = cached_found {
-        let answers = read_calls(
-            zt,
-            &[
-                ("get_card", json!({ "at": model })),
-                ("get_model", json!({ "at": model })),
-            ],
-        )?;
-        (
-            answers.first().cloned().unwrap_or(Value::Null),
-            answers.get(1).cloned().unwrap_or(Value::Null),
-            found,
-        )
+    let structure = match structure {
+        Some(structure) => structure,
+        None => super::read_one(zt, "get_model", json!({"at": model}))?,
+    };
+    let found = if let Some(found) = found {
+        found
     } else {
-        let answers = read_calls(
-            zt,
-            &[
-                ("get_card", json!({ "at": model })),
-                ("get_model", json!({ "at": model })),
-                // The book's own tree, not search_cards: a search stops at 200 results.
-                ("get_tree", json!({ "tree": key })),
-            ],
-        )?;
-        let found = answers.get(2).cloned().unwrap_or(Value::Null);
+        // The book's own tree, not search_cards: a search stops at 200 results.
+        let found = super::read_one(zt, "get_tree", json!({"tree": key}))?;
         if let Some(c) = cache.as_deref_mut() {
             c.own_tree_by_key.insert(key.clone(), found.clone());
         }
-        (
-            answers.first().cloned().unwrap_or(Value::Null),
-            answers.get(1).cloned().unwrap_or(Value::Null),
-            found,
-        )
+        found
     };
 
     // Which group wrote the Model Card: the one its source line names first (a reorganized tree renumbers the
@@ -568,7 +672,12 @@ pub(crate) fn build_with_cache(
         _ => None,
     };
     // A mathematics unit reads its own passages first (P1a M2.5); its group's sections stay a lookup.
-    let owned = owned_passages_with_cache(staging, model, cache.as_deref_mut())?;
+    let mut local_cache = BriefBatchCache::default();
+    let owned = owned_passages_with_cache(
+        staging,
+        model,
+        Some(cache.as_deref_mut().unwrap_or(&mut local_cache)),
+    )?;
     for text in &owned {
         line(text);
     }
@@ -664,10 +773,7 @@ pub(crate) fn build_with_cache(
         line("");
     }
 
-    let others: Vec<&Value> = pipe(&found["cards"])
-        .into_iter()
-        .filter(|c| ps::eq(&s(&c["type"]), "model") && !c["type"].is_null() && !truthy(&c["facet"]) && !ps::eq(&s(&c["address"]), model))
-        .collect();
+    let others = scoped_same_book_others(&found["cards"], model, cache.as_deref().unwrap_or(&local_cache));
     if !others.is_empty() {
         line("## 本书的其他模型（可链接；不要重复它们的内容）");
         line("");
@@ -838,8 +944,87 @@ pub(crate) fn block_catalogue(rows: &[Value], key: &str, max: usize) -> Vec<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::block_catalogue;
-    use serde_json::json;
+    use super::{BriefBatchCache, block_catalogue, scoped_same_book_others};
+    use serde_json::{Value, json};
+
+    fn same_book_fixture(cites: &[&str]) -> (tempfile::TempDir, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let math = dir.path().join("math");
+        std::fs::create_dir(&math).unwrap();
+        let units = json!({
+            "units": [
+                {"address": "K/1|a", "chapter_id": "ch1", "id": "定理 1.20"},
+                {"address": "K/1|b", "chapter_id": "ch1", "object_id": "ch1:theorem:1.21"},
+                {"address": "K/1|c", "chapter_id": "ch1"},
+                {"address": "K/1|d", "chapter_id": "ch1"},
+                {"address": "K/2|a", "chapter_id": "ch2", "cites": cites},
+                {"address": "K/2|b", "chapter_id": "CH2"},
+                {"address": "K/2|b|1", "chapter_id": "ch2"},
+                {"address": "K/3|a", "chapter_id": "ch3"},
+                {"address": "K/4|a", "chapter_id": " "}
+            ],
+            "theories": [{"address": "K/2|t", "chapter_id": "ch2"}]
+        });
+        std::fs::write(math.join("units.json"), units.to_string()).unwrap();
+        let mut cards: Vec<Value> = [
+            "K/3|a", "K/1|b", "K/2|a", "K/2|t", "K/1|c", "K/2|b", "K/1|a", "K/1|d", "K/4|a", "K/4|b",
+        ]
+        .into_iter()
+        .map(|address| json!({"address": address, "type": "model"}))
+        .collect();
+        cards.extend([
+            json!({"address": "K/2|b|1", "type": "model", "facet": "result"}),
+            json!({"address": "K/2|c", "type": "idea"}),
+            json!({"address": "K/2|d", "type": null}),
+        ]);
+        (dir, json!(cards))
+    }
+
+    fn same_book_addresses<'a>(cards: &'a Value, model: &str, cache: &BriefBatchCache) -> Vec<&'a str> {
+        scoped_same_book_others(cards, model, cache)
+            .into_iter()
+            .map(|card| card["address"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn math_unit_catalogue_keeps_chapter_heads_and_resolves_citations_in_card_order() {
+        let (dir, cards) = same_book_fixture(&["定理 1.20", "CH1:THEOREM:1.21", "k/1|d"]);
+        let mut cache = BriefBatchCache::default();
+        cache.ensure_math_loaded(&dir.path().to_string_lossy()).unwrap();
+        assert_eq!(
+            same_book_addresses(&cards, "k/2|a", &cache),
+            ["K/1|b", "K/2|t", "K/2|b", "K/1|a", "K/1|d"],
+        );
+    }
+
+    #[test]
+    fn math_unit_catalogue_skips_unallocated_citations() {
+        let (dir, cards) = same_book_fixture(&["定理 1.20", "外部引理", "OtherBook/1|b"]);
+        let mut cache = BriefBatchCache::default();
+        cache.ensure_math_loaded(&dir.path().to_string_lossy()).unwrap();
+        assert_eq!(same_book_addresses(&cards, "K/2|a", &cache), ["K/2|t", "K/2|b", "K/1|a"]);
+    }
+
+    #[test]
+    fn same_book_catalogue_keeps_all_heads_when_unit_chapter_is_unavailable() {
+        let (dir, cards) = same_book_fixture(&[]);
+        let mut cache = BriefBatchCache::default();
+        cache.ensure_math_loaded(&dir.path().to_string_lossy()).unwrap();
+        let all_heads = &cards.as_array().unwrap()[..10];
+        for model in ["K/4|a", "K/4|b", "K/2|t"] {
+            let expected: Vec<&Value> = all_heads.iter().filter(|card| card["address"] != model).collect();
+            assert_eq!(scoped_same_book_others(&cards, model, &cache), expected);
+        }
+
+        let without_units = tempfile::tempdir().unwrap();
+        cache.ensure_math_loaded(&without_units.path().to_string_lossy()).unwrap();
+        assert!(cache.math_heads_by_address.is_empty() && cache.math_address_by_id.is_empty());
+        assert_eq!(
+            same_book_addresses(&cards, "K/2|a", &cache),
+            ["K/3|a", "K/1|b", "K/2|t", "K/1|c", "K/2|b", "K/1|a", "K/1|d", "K/4|a", "K/4|b"],
+        );
+    }
 
     // #212 (I7 of #205): the architect sees the building blocks of other books' models, so a plan can
     // import one (owner decision 4) instead of restating it: per model its setting (a 整块 block) and

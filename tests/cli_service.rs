@@ -636,6 +636,138 @@ fn service_bootstraps_configured_archive_root_and_reports_status() {
         .stdout(predicate::str::contains("service already stopped"));
 }
 
+#[test]
+fn quick_and_plain_status_report_service_health_without_a_coordinate_audit() {
+    let home = TestHome::new();
+    home.configure_and_up();
+
+    let quick = home.cmd().args(["status", "--quick"]).assert().success();
+    let stdout = String::from_utf8_lossy(&quick.get_output().stdout);
+    for field in ["state: up", "pid:", "archive_root:", "revision:"] {
+        assert!(stdout.lines().any(|line| line.starts_with(field)), "{stdout}");
+    }
+    for field in ["cards:", "locks:", "coordinates:", "sessions:", "autostart:"] {
+        assert!(!stdout.lines().any(|line| line.starts_with(field)), "{stdout}");
+    }
+
+    home.cmd()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("cards: 0"))
+        .stdout(predicate::str::contains("locks:"))
+        .stdout(predicate::str::contains("sessions: 0"))
+        .stdout(predicate::str::contains("coordinates:").not());
+}
+
+#[test]
+fn status_check_coords_reports_faults_while_the_service_is_down() {
+    let home = TestHome::new();
+    home.configure_and_up();
+    home.create_topic_and_base();
+    home.cmd().arg("down").assert().success();
+
+    home.cmd()
+        .args(["status", "--check-coords"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("archive_root:"))
+        .stdout(predicate::str::contains("coordinates: ok"));
+
+    let db = writer::open(home.archive_root.join("zt.sqlite3")).expect("open db");
+    db.pragma_update(None, "foreign_keys", "OFF")
+        .expect("allow an orphaned identity in the fixture");
+    assert_eq!(
+        db.execute(
+            "UPDATE card_identity SET card_row = -1 WHERE last_address = '0/0'",
+            [],
+        )
+        .expect("corrupt the identity of the Topic Card"),
+        1
+    );
+    drop(db);
+
+    home.cmd()
+        .args(["status", "--check-coords"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(" fault(s)"))
+        .stdout(predicate::str::contains("coordinate fault:"))
+        .stdout(predicate::str::contains("identity_without_card"));
+    assert!(!home.archive_root.join("zt.pid").exists());
+}
+
+#[test]
+fn status_handles_unconfigured_missing_and_unreadable_archives() {
+    let home = TestHome::new();
+    home.cmd()
+        .args(["status", "--quick"])
+        .assert()
+        .success()
+        .stdout("state: down\narchive_root: <unset>\n");
+    home.cmd()
+        .args(["status", "--check-coords"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("archive_root: <unset>"))
+        .stdout(predicate::str::contains("coordinates: unavailable ("));
+
+    home.cmd()
+        .args(["config", "set", "archive_root"])
+        .arg(&home.archive_root)
+        .assert()
+        .success();
+    fs::create_dir_all(&home.archive_root).expect("archive root");
+    let path = home.archive_root.join("zt.sqlite3");
+    home.cmd()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("cards: 0"));
+    home.cmd()
+        .args(["status", "--check-coords"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("coordinates: unavailable ("));
+    assert!(!path.exists());
+
+    Connection::open(&path)
+        .expect("open db")
+        .execute_batch("CREATE TABLE cards (row_id INTEGER PRIMARY KEY)")
+        .expect("create a fixture without coordinate storage");
+    home.cmd()
+        .args(["status", "--check-coords"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("coordinates: not installed"));
+
+    fs::write(&path, b"not a sqlite database").expect("corrupt fixture db");
+    home.cmd()
+        .args(["status", "--check-coords"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("coordinates: unavailable ("));
+}
+
+#[test]
+fn status_reports_a_card_count_failure_as_unavailable() {
+    let home = TestHome::new();
+    home.configure_and_up();
+    home.cmd().arg("down").assert().success();
+
+    let db = writer::open(home.archive_root.join("zt.sqlite3")).expect("open db");
+    db.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE cards")
+        .expect("drop the cards table");
+    drop(db);
+
+    home.cmd()
+        .arg("status")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("cards: unavailable ("))
+        .stdout(predicate::str::contains("cards: 0").not());
+}
+
 /// S28 (#170, US093): the executable publishes its own version and capability contract, so a
 /// release check can tell the executable, rule, diagnostic and archive-schema contracts apart
 /// without reading the source tree. `zt version` stays the one plain human line.

@@ -201,6 +201,8 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
         "register" => register::cli(&rest),
         "bridge" => bridge::cli(&rest),
         "math" => math::cli(&rest),
+        "math-settle" => ledger::math_settle_cli(&rest),
+        "math-check-settle" => ledger::math_check_settle_cli(&rest),
         "event" => event::cli(&rest),
         "finding" => finding::cli(&rest),
         "terms" => terms::cli(&rest),
@@ -235,6 +237,7 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
         "book-cards-finish" => ledger::book_cards_finish_cli(&rest),
         "events-finish" => ledger::events_finish_cli(&rest),
         "findings-finish" => ledger::findings_finish_cli(&rest),
+        "model-start" => ledger::model_start_cli(&rest),
         "model-finish" => ledger::model_finish_cli(&rest),
         "explain-finish" => ledger::explain_finish_cli(&rest),
         "cleanup-finish" => ledger::cleanup_finish_cli(&rest),
@@ -267,7 +270,7 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
             Ok(0)
         }
         _ => {
-            util::emit_err("usage: zt-digest <tool> [-Name value ...]\ntools: call, grow, service-wait, audit, backup, card, coverage, model, model-context, model-explain, model-map, list-models, hub, register, join, topic-home, bridge, math, event, finding, gate,\n       terms, term-cards, term-link, term-pilot, skeleton, organize-survey, organize-apply, figures, prepare, prepare-link, source-faults, snapshot-topics, ledger, finalize, concepts, pilot, publish, resolve, group-start, group-finish, link-finish, cards-finish, book-cards-finish, events-finish, findings-finish, model-finish, explain-finish, cleanup-finish, cleanup-run, model-deps, finish-batch, batch");
+            util::emit_err("usage: zt-digest <tool> [-Name value ...]\ntools: call, grow, service-wait, audit, backup, card, coverage, model, model-context, model-explain, model-map, list-models, hub, register, join, topic-home, bridge, math, math-settle, math-check-settle, event, finding, gate,\n       terms, term-cards, term-link, term-pilot, skeleton, organize-survey, organize-apply, figures, prepare, prepare-link, source-faults, snapshot-topics, ledger, finalize, concepts, pilot, publish, resolve, group-start, group-finish, link-finish, cards-finish, book-cards-finish, events-finish, findings-finish, model-finish, explain-finish, cleanup-finish, cleanup-run, model-deps, finish-batch, batch");
             Ok(2)
         }
     };
