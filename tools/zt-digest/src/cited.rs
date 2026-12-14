@@ -157,13 +157,17 @@ static SECTION_NUMBER: LazyLock<Regex> =
 static NOTE_MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:\$\s*\^\s*\{?\s*[0-9]+\s*\}?\s*\$|\^[0-9]+|[¹²³⁴⁵⁶⁷⁸⁹⁰]+|[0-9]{1,3}\.\s)").unwrap());
 
+/// A heading's words without the emphasis marks and escapes the OCR wrapped them in: `\* Select Bibliography \*`
+/// (cribiore2001gymnastics, 2026-12-14: the list was missed and the book had no Cited list) and a closing colon.
+fn bare_heading(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '\\' | ':' | '：'))
+}
+
 fn is_reference_heading(text: &str, custom: &str) -> bool {
-    let lower = text
-        .trim_end_matches(['*', '\\', ':', '：'])
-        .trim();
+    let lower = bare_heading(text);
     let lower = SECTION_NUMBER.replace(lower, "").trim().to_lowercase();
     REFERENCE_HEADINGS.contains(&lower.as_str())
-        || custom.split(',').map(|h| h.trim().to_lowercase()).any(|h| !h.is_empty() && h == lower)
+        || custom.split(',').map(|h| bare_heading(h).to_lowercase()).any(|h| !h.is_empty() && h == lower)
 }
 
 /// Whether the section after a heading goes on with a reference list: at least half of its lines
@@ -192,12 +196,12 @@ fn section_goes_on(lines: &[&str], from: usize) -> bool {
 /// An operator's heading that opens endnotes: the notes run on through one subheading per chapter, whatever
 /// those chapters' notes quote, and end at the index (sylla2018hamilton, 2026-11-17).
 fn is_notes_heading(text: &str) -> bool {
-    let t = SECTION_NUMBER.replace(text.trim_end_matches([':', '：']).trim(), "").trim().to_lowercase();
+    let t = SECTION_NUMBER.replace(bare_heading(text), "").trim().to_lowercase();
     matches!(t.as_str(), "notes" | "endnotes" | "注释" | "尾注" | "注")
 }
 
 fn is_index_heading(text: &str) -> bool {
-    let t = text.trim().to_lowercase();
+    let t = bare_heading(text).to_lowercase();
     t == "index" || t.ends_with(" index") || t == "索引" || t.ends_with("索引")
 }
 
@@ -335,6 +339,16 @@ pub fn ids(entries: &[Entry]) -> Vec<String> {
     for id in &base {
         *counts.entry(id.as_str()).or_default() += 1;
     }
+    // The ids the list's own year letters take (`Bowman and Woolf 1994a`): an unlettered work of the same base
+    // skips them (cribiore2001gymnastics: `Bowman and Thomas 1994` was given `bowman1994a` beside it).
+    let taken: std::collections::HashSet<String> = entries
+        .iter()
+        .zip(&base)
+        .filter_map(|(e, id)| {
+            let suffix: String = e.year.chars().skip(4).collect();
+            (!suffix.is_empty()).then(|| format!("{id}{suffix}"))
+        })
+        .collect();
     let mut seen: HashMap<&str, usize> = HashMap::new();
     entries
         .iter()
@@ -345,10 +359,15 @@ pub fn ids(entries: &[Entry]) -> Vec<String> {
                 return format!("{id}{suffix}");
             }
             if counts[id.as_str()] > 1 && e.parsed {
-                let n = seen.entry(id.as_str()).or_default();
-                let letter = (b'a' + (*n as u8)) as char;
-                *n += 1;
-                return format!("{id}{letter}");
+                loop {
+                    let n = seen.entry(id.as_str()).or_default();
+                    let letter = (b'a' + (*n as u8)) as char;
+                    *n += 1;
+                    let candidate = format!("{id}{letter}");
+                    if !taken.contains(&candidate) {
+                        return candidate;
+                    }
+                }
             }
             id.clone()
         })
@@ -423,7 +442,7 @@ pub(crate) fn line_headings(lines: &[(usize, String, bool)], groups: &Value) -> 
         let anchor = pstr(group, "anchor");
         for heading in group["headings"].as_array().into_iter().flatten() {
             if let Some(text) = heading.as_str() {
-                anchors.entry(text.trim().to_string()).or_insert_with(|| anchor.clone());
+                anchors.entry(bare_heading(text).to_string()).or_insert_with(|| anchor.clone());
             }
         }
     }
@@ -432,7 +451,8 @@ pub(crate) fn line_headings(lines: &[(usize, String, bool)], groups: &Value) -> 
     lines
         .iter()
         .map(|(_, line, _)| {
-            if let Some(text) = heading_text(line) {
+            // A location names its heading without the OCR's emphasis marks (`\* 导论 \*` is 导论).
+            if let Some(text) = heading_text(line).map(|t| bare_heading(&t).to_string()) {
                 if HAN.is_match(&text) {
                     current = Some(text.clone());
                 }
@@ -1035,6 +1055,38 @@ mod tests {
         for heading in ["IX Conclusion", "IV 文献综述的方法", "Ixion references"] {
             assert!(!is_reference_heading(heading, ""), "{heading}");
         }
+    }
+
+    #[test]
+    fn an_unlettered_work_skips_the_letters_the_list_already_uses() {
+        let entry = |row: usize, year: &str| Entry {
+            row,
+            raw: String::new(),
+            entry: String::new(),
+            authors: "Bowman, Alan K.".into(),
+            surname: "Bowman".into(),
+            year: year.into(),
+            title: format!("t{row}"),
+            venue: String::new(),
+            parsed: true,
+        };
+        let got = ids(&[entry(1, "1994"), entry(2, "1994a"), entry(3, "1994b")]);
+        assert_eq!(got, vec!["bowman1994c", "bowman1994a", "bowman1994b"]);
+    }
+
+    #[test]
+    fn a_heading_wrapped_in_escaped_stars_still_opens_the_list() {
+        // cribiore2001gymnastics: `# \* Select Bibliography \*` ... `# \* Index \*`.
+        assert!(is_reference_heading("\\* Select Bibliography \\*", ""));
+        assert!(is_reference_heading("*References*", ""));
+        assert!(is_index_heading("\\* Index \\*"));
+        assert!(is_notes_heading("\\* Notes \\*"));
+        let source = "# \\* Conclusion \\*\n\nText.\n\n# \\* Select Bibliography \\*\n\n# 精选参考文献\n\nBeck, Frederick A. 1975. Album of Greek Education. Sydney.\\\nBonner, Stanley F. 1949. Roman Declamation. Liverpool.\n\n# \\* Index \\*\n\nAchilles, 34\n";
+        let inside: Vec<usize> = reference_lines(source, "").into_iter().filter(|(_, _, i)| *i).map(|(n, _, _)| n).collect();
+        assert_eq!(inside, vec![6, 8, 9, 10, 11]);
+        let lines = reference_lines("# \\* 导论 \\*\n\nSee Beck 1975.\n", "");
+        let groups = json!([{ "anchor": "k/1", "headings": ["\\* 导论 \\*"] }]);
+        assert_eq!(line_headings(&lines, &groups)[2], (Some("导论".to_string()), Some("k/1".to_string())));
     }
 
     #[test]
