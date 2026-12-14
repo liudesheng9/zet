@@ -98,7 +98,8 @@ export function parseSource(source) {
       continue
     }
     const b = items[i + 1]
-    if (b && b.t === a.t && a.t !== 'img' && a.t !== 'h' && canon(a.text) === canon(b.text)) {
+    // a heading printed twice in a row is its own translation (a name: `3.2.2 Nājid b. Muslim`); shown once like a citation
+    if (b && b.t === a.t && a.t !== 'img' && (a.t !== 'h' || (!a.zh && b.level === a.level && b.from - a.to <= 2)) && canon(a.text) === canon(b.text)) {
       // the translation keeps the original as it is (a citation): show it once
       pairs.push({ ...a, en: a.text, zhText: '', to: b.to, same: true })
       i++

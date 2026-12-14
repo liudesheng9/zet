@@ -70,7 +70,8 @@ export async function connect() {
 // ---------- text ----------
 export const cjk = (s) => (s.match(/[\u3400-\u9fff\uff00-\uffef\u3000-\u303f]/g) || []).length
 /** Chinese text. A one-character Chinese heading (油) counts too. */
-export const isZh = (s) => cjk(s) >= 2 || (cjk(s) === 1 && s.replace(/[\s#*]/g, '').length <= 2)
+// a numbered note line whose text opens in Chinese (`97 见 Burton, Qurʾānic Exegesis, 46.`) is the Chinese twin
+export const isZh = (s) => cjk(s) >= 2 || (cjk(s) === 1 && s.replace(/[\s#*]/g, '').length <= 2) || /^\s*\d{1,3}\\?\.?\s+\p{Script=Han}/u.test(s)
 export const clip = (s, n) => { s = s.replace(/\s+/g, ' ').trim(); return [...s].length > n ? [...s].slice(0, n).join('') + '…' : s }
 /** Text without note marks, HTML tags, escapes and math dollars: for titles and matching. */
 export const plain = (s) => s.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/\$\s*\^\s*\{[^}]*\}\s*\$/g, '').replace(/\^\{[^}]*\}/g, '').replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]/g, '').replace(/<[^>]+>/g, ' ').replace(/\\([\[\]])/g, '$1').replace(/\$/g, '')

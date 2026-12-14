@@ -70,9 +70,21 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
     let label = d.label
     let body, title
     let rest = ps
+    // spec.chapterHeader: a print that opens each chapter on the book's running header (an Oxford Scholarship
+    // Online chapter PDF: book title, author, print date, ISBN, DOI). That header, up to the next heading, is the
+    // first Card of the division's chain, so the division's own title heading leads it.
+    let printHead = []
+    if (spec.chapterHeader && d.kind !== 'front' && d.kind !== 'part' && rest[0]?.t === 'h' && plain(rest[0].en || '').trim().replace(/-+/g, '-') === spec.chapterHeader.replace(/-+/g, '-')) {
+      let j = 1
+      while (j < rest.length && rest[j].t !== 'h') j++
+      printHead = rest.slice(0, j); rest = rest.slice(j)
+    }
     if (d.n != null) {
       // chapter: number decoration, English title heading(s), Chinese title heading(s), author line(s)
       const hs = []
+      // d.numberLine: the division's number printed as a plain line above its title (`MORE-TO-KNOW IV`)
+      const numberLines = new Set()
+      if (d.numberLine && rest[0]?.t === 'p' && rest[1]?.t === 'h') { numberLines.add(rest[0]); hs.push(rest[0]); rest = rest.slice(1) } else
       // a chapter number printed as a bare line (`4`) is its number heading
       if (rest.length && rest[0].t === 'p' && !rest[0].zhText && /^\d{1,2}$/.test((rest[0].en || '').trim())) { hs.push(rest[0]); rest = rest.slice(1) }
       // a chapter heading the source broke in two: its first line a paragraph (`CHAPTER IX.—That to give…`), the rest a heading
@@ -86,18 +98,20 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         if (hs.some((x) => x.zhText && !isChapterNumber(x.en || x.zhText)) && !isHeadingDeco(h.en || h.zhText) && !(d.titleHeadings && titles < d.titleHeadings)) break
         hs.push(h); rest = rest.slice(1)
       }
-      const titleHs = hs.filter((h) => !isHeadingDeco(h.en || h.zhText) && !isChapterNumber(h.en || h.zhText))
+      const titleHs = hs.filter((h) => !isHeadingDeco(h.en || h.zhText) && !isChapterNumber(h.en || h.zhText) && !numberLines.has(h))
       const authors = []
-      while (rest.length && rest[0].t === 'p' && !rest[0].zhText && rest[0].en.length < 60) { authors.push(rest[0]); rest = rest.slice(1) }
+      // d.authorLines: that many lines after the title form the author block (a translated subtitle, then the author)
+      if (d.authorLines) while (rest.length && rest[0].t === 'p' && authors.length < d.authorLines) { authors.push(rest[0]); rest = rest.slice(1) }
+      while (!d.authorLines && rest.length && rest[0].t === 'p' && !rest[0].zhText && rest[0].en.length < 60) { authors.push(rest[0]); rest = rest.slice(1) }
       const named = authors.length
       // spec.authorLine (an edited volume): the line after the title names the chapter's author, translated or not
-      if (spec.authorLine && !authors.length && rest[0]?.t === 'p' && (rest[0].en || '').length < 160) {
+      if (spec.authorLine && !d.authorLines && !authors.length && rest[0]?.t === 'p' && (rest[0].en || '').length < 160) {
         authors.push(rest[0]); rest = rest.slice(1)
         // a subtitle printed as a paragraph (`Myths and Realities` / `神话与现实`) and the untranslated name after it
         while (rest.length && rest[0].t === 'p' && !rest[0].zhText && rest[0].en.length < 60 && !/[.。!?]$/.test(rest[0].en.trim()) && authors.length < 4) { authors.push(rest[0]); rest = rest.slice(1) }
       }
       // … or, after an untranslated name, the line that names its place (short, ending no sentence)
-      if (spec.authorLine && named && authors.length === named && rest[0]?.t === 'p' && (rest[0].en || '').length < 160 && (rest[0].zhText || '').length < 100 && !/[.。!?！？]['"”’]?$/.test((rest[0].en || rest[0].zhText || '').trim())) { authors.push(rest[0]); rest = rest.slice(1) }
+      if (spec.authorLine && !d.authorLines && named && authors.length === named && rest[0]?.t === 'p' && (rest[0].en || '').length < 160 && (rest[0].zhText || '').length < 100 && !/[.。!?！？]['"”’]?$/.test((rest[0].en || rest[0].zhText || '').trim())) { authors.push(rest[0]); rest = rest.slice(1) }
       // a chapter whose heading the source lost takes its title from divisions.json (en, zh, note: where it comes from)
       // d.subtitle: the last title heading is a subtitle, joined with a colon (`Power and Money on the Ḥajj: Connections…`)
       const enT = (d.subtitle ? titleHs.map((h) => h.en).filter(Boolean).join(': ') : titleHs.map((h) => h.en).filter(Boolean).join(' ')) || d.en || ''
@@ -106,7 +120,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       // the number is in the title already: 第 1 章　景观 -> 景观, Chapter 1. The Landscape -> The Landscape
       title = d.title || `第 ${d.n} 章 ${zhT.replace(/^第\s*[0-9一二三四五六七八九十百]{1,4}\s*章[\s　:：.—–]+/, '').replace(/^chapter\s+[ivxlc0-9]+\.?\s*[—–-]+\s*/i, '') || enT.replace(/^chapter\s+\S+?[.:]?\s+/i, '')}`.replace(/\s*\$\^\{[^}]*\}\$/g, '') // a note mark stays in the body only
       // the book's own number heading (`Chapter I`, `第一章`) when it has one, else the bare number
-      const numHs = hs.filter((h) => isChapterNumber(h.en || h.zhText)).flatMap((h) => [h.en, h.zhText]).filter(Boolean).map((t) => `**${t}**`)
+      const numHs = hs.filter((h) => isChapterNumber(h.en || h.zhText) || numberLines.has(h)).flatMap((h) => [h.en, h.zhText]).filter(Boolean).map((t) => `**${t}**`)
       // no bare number when the division names itself (a preface) or, with spec.numberInTitle, the title carries it (`CHAPTER IX.—That…`)
       const own = (d.title && (!d.n || new RegExp(`^${d.n}\\b`).test(enT))) || (spec.numberInTitle && /^chapter\s+[ivxlc0-9]+\b/i.test(enT))
       body = [...(numHs.length ? numHs : own ? [] : [`**${d.n}**`]), enT && `**${enT}**`, zhT && `**${zhT}**`, authors.map((a) => [a.en, a.zhText].filter(Boolean).join('\n\n')).join('\n\n'), !titleHs.length && d.note].filter(Boolean).join('\n\n')
@@ -213,6 +227,10 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         chainAdd({ kind: 'list', num: `${label}·0`, title: `${label}·0 书名页：${spec.title.en}`, body: [...imgs, ...lines].join('\n\n'), pairs: tp.map((p) => p.i), from: tp[0].from, to: Math.max(...tp.map((p) => p.to)) })
       }
     }
+    if (printHead.length) {
+      const lines = printHead.filter((p) => p.t !== 'img').map((p) => [p.en, p.zhText].filter(Boolean).join('  \n'))
+      chainAdd({ kind: 'list', num: `${label}·0`, title: `${label}·0 页眉：${spec.chapterHeader}`, body: lines.join('\n\n'), pairs: printHead.map((p) => p.i), from: printHead[0].from, to: Math.max(...printHead.map((p) => p.to)) })
+    }
     // A block of several footnotes with no blank line between them (`12 D. Bonneau…\n13 Ibid. 184…`, or
     // `$^{58}$ …\n$^{59}$ …`) is one note a number, when its lines open on consecutive numbers.
     {
@@ -318,9 +336,10 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         const parts = { pre: [], notes: [] }
         let n = from
         for (const line of (text || '').split('\n')) {
-          const m = line.match(/^\s*(\d{1,3})\\?\.?\s/) // continuation lines may be indented (`   2 The reason…`)
-          const no = m ? +m[1] : null
-          if (no != null && ((no >= n && no <= n + 2) || seen.has(no))) { parts.notes.push({ no, lines: [line] }); if (no >= n) n = no + 1 }
+          // continuation lines may be indented (`   2 The reason…`); a number may stand in brackets (`(2) Qirṭās…`, `（2）另见…`, `$^{(28)}$ Loebenstein…`)
+          const m = line.match(/^\s*(?:[(（](\d{1,3})[)）]\s*|\$\^\{\((\d{1,3})\)\}\$\s*|(\d{1,3})\\?\.?\s)/)
+          const no = m ? +(m[1] || m[2] || m[3]) : null
+          if (no != null && ((no >= n && no <= n + 2) || seen.has(no) || (m[1] || m[2]) && no >= n)) { parts.notes.push({ no, lines: [line] }); if (no >= n) n = no + 1 }
           else if (parts.notes.length) parts.notes.at(-1).lines.push(line)
           else parts.pre.push(line)
         }
@@ -361,6 +380,32 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         const looseText = [pre, ...kept.map((x) => x.text)].filter(Boolean).join('\n')
         return [...(looseText ? [{ ...q, zhText: looseText }] : []), ...lost.map((x) => ({ ...q, t: 'note', mark: String(x.no), en: '', zhText: x.text }))]
       })
+      // a Chinese block the parser could not pair with its English block (the two halves break at different lines):
+      // each numbered Chinese note in it goes to the English note of its number in the same section that has none
+      {
+        const NO = /^\s*(?:[(（](\d{1,3})[)）]\s*|\$\^\{\((\d{1,3})\)\}\$\s*|(\d{1,3})\\?\.?\s)/
+        const secs = []
+        let cur = null
+        for (let k = zone; k < rest.length; k++) {
+          const q = rest[k]
+          if (q.t === 'h') { cur = { notes: new Map(), zh: [] }; secs.push(cur); continue }
+          if (!cur) continue
+          if (q.t === 'note' && q.en && !q.zhText) cur.notes.set(q.mark, q)
+          else if (q.t === 'p' && !q.en && q.zhText) cur.zh.push(q)
+        }
+        const drop = new Set()
+        for (const s of secs) for (const z of s.zh) {
+          const parts = []
+          for (const line of z.zhText.split('\n')) { const m = line.match(NO); if (m) parts.push({ no: m[1] || m[2] || m[3], lines: [line] }); else if (parts.length) parts.at(-1).lines.push(line); else parts.push({ no: null, lines: [line] }) }
+          const left = []
+          for (const x of parts) {
+            const note = x.no && s.notes.get(x.no)
+            if (note && !note.zhText) { note.zhText = tidy(x.lines); note.extra = [...(note.extra || []), z.i] } else left.push(...x.lines)
+          }
+          if (!left.length) drop.add(z); else if (left.length < z.zhText.split('\n').length) z.zhText = tidy(left)
+        }
+        rest = rest.filter((q) => !drop.has(q))
+      }
     }
     for (let k = 0; k < rest.length; k++) {
       let p = rest[k]
@@ -413,7 +458,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         // the next paragraphs past the note run are searched too, and the note waits there for its paragraph
         const ahead = (mark) => {
           const re = markRe(mark, bare)
-          for (let j = k + 1, seen = 0; j < rest.length && seen < 2; j++) {
+          for (let j = k + 1, seen = 0; j < rest.length && seen < 3; j++) {
             const q = rest[j]
             // the page may print its notes before a section heading and the marked paragraph after it
             if (q.t !== 'p' || /^\d{1,3}\.?\s/.test(plain(q.en || q.zhText || '').trim())) continue

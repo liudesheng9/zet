@@ -317,3 +317,58 @@ test('a superscript after a unit is no note mark', () => {
   assert.equal(markRe('2').test('labor structures.² Some workshops'), true)
   assert.equal(markRe('2').test('labor structures. $^{2}$ Some workshops'), true)
 })
+
+test('bracketed note numbers under a notes heading; a Chinese block the parser left unpaired goes to its English notes by number', () => {
+  const src = ['# T', '', '# 题', '',
+    'Taxes rose.$^{1}$ Grain was shipped.$^{2}$', '', '赋税上升。$^{1}$ 粮食被运出。$^{2}$', '',
+    '# Notes:', '', '# 注：', '',
+    '(1) Morony 1984, 107.\n(2) $^{(2)}$ Gascou 1983.', '', '',
+    '$^{(2)}$ Worp 2004.', '', '',
+    '（1）Morony 1984，107。\n（2）Gascou 1983。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, notesHeading: 'Notes:' }, {})
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.deepEqual(notes.map((n) => n.mark), ['1', '2', '2'])
+  assert.match(notes[0].body, /^\(1\) Morony 1984, 107\.\n\n（1）Morony 1984，107。$/)
+  assert.ok(!plan.some((n) => n.kind === 'p' && /^（1）/.test(n.body))) // no Chinese-only Card is left
+})
+
+test('chapterHeader: a running header printed above each chapter title is the chain\'s first Card, not the title', () => {
+  const src = ['# Shaping a State: The World', '', '# 塑造一个国家：世界', '', 'Petra M. Sijpesteijn', '', 'DOI:10.1093/x.003.0002', '',
+    '# The Egyptian Context', '', '# 埃及的背景', '', 'Egypt lies on the Nile.', '', '埃及位于尼罗河畔。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, chapterHeader: 'Shaping a State: The World' }, {})
+  const [c] = plan.filter((n) => n.kind === 'chapter')
+  assert.equal(c.title, '第 1 章 埃及的背景')
+  const head = plan.find((n) => n.kind === 'list' && /页眉/.test(n.title))
+  assert.match(head.body, /^Shaping a State: The World {2}\n塑造一个国家：世界\n\nPetra M\. Sijpesteijn/)
+  assert.equal(plan.findIndex((n) => n === head) < plan.findIndex((n) => n.kind === 'p'), true)
+})
+
+test('numberLine: a division number printed as a plain line above the title goes into the chapter Card', () => {
+  const src = ['MORE-TO-KNOW IV', '', '# A Golden Age?', '', '# 黄金时代？', '', 'Isabel Toral', '',
+    'The Tigris feeds the canals of the city, and the city grew along them for a century and more.', '', '底格里斯河为城中运河供水，城市沿运河生长了一个多世纪。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, authorLine: true, divisions: [{ key: 'm4', kind: 'chapter', n: 0, label: '拓展四', from: 1, to: 1e9, numberLine: true }] }, {})
+  const [c] = plan.filter((n) => n.kind === 'chapter')
+  assert.match(c.title, /黄金时代/)
+  assert.match(c.body, /\*\*MORE-TO-KNOW IV\*\*/)
+  assert.match(c.body, /Isabel Toral/)
+  assert.equal(plan.filter((n) => n.kind === 'p').length, 1)
+})
+
+test('authorLines: exactly n paragraphs after the title form the author block (a subtitle, then the author)', () => {
+  const src = ['CHAPTER 15', '', '# Prose Writing', '', '# 散文写作', '', 'An Overview', '', '概览', '', 'Isabel Toral', '', 'Isabel Toral（伊莎贝尔·托拉尔）', '',
+    '## Introduction', '', '## 引言', '', 'Prose flourished in the city for three centuries.', '', '散文在城中繁荣了三个世纪。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), { ...spec, authorLine: true, divisions: [{ key: 'c15', kind: 'chapter', n: 15, from: 1, to: 1e9, authorLines: 2 }] }, {})
+  const [c] = plan.filter((n) => n.kind === 'chapter')
+  assert.match(c.body, /An Overview/)
+  assert.match(c.body, /伊莎贝尔·托拉尔/)
+  assert.equal(plan.filter((n) => n.kind === 'p').length, 1)
+})
+
+test('a heading printed twice in a row with the same text is one section, not two', () => {
+  const src = ['# T', '', '# 题', '', '## 3.2.2 Nājid b. Muslim', '', '## 3.2.2 Nājid b. Muslim', '',
+    'Nājid is named in twenty-seven letters edited here.', '', '本书所编校的二十七封书信中提到 Nājid。', ''].join('\n')
+  const plan = buildPlan(parseSource(src), spec, {})
+  const secs = plan.filter((n) => n.kind === 'section')
+  assert.equal(secs.length, 1)
+  assert.equal(plan.filter((n) => n.kind === 'p')[0].parent, secs[0].id)
+})

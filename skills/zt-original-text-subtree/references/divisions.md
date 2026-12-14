@@ -37,6 +37,8 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 | Parts with their own introductions (`n: 0` chapters), titles broken over two headings, a glossary and two indexes | `morony2005iraq` |
 | An edited volume in Parts with a lettered sub-part, subtitles, notes printed two to a line | `kennedy2025land` |
 | A `notes` division with a section per chapter, escaped note periods, lettered appendices, two indexes | `donner1981conquests` |
+| Parts of chapters and short "More to know" pieces (`numberLine`), a chapter with a subtitle (`authorLines`), loose numbered notes | `scheiner2022baghdad` |
+| An Oxford Scholarship Online export: a running header above every chapter (`chapterHeader`), bracketed notes `(12)` under `Notes:`, an edition of 38 texts as `n: 0` chapters, five indexes | `sijpesteijn2013shaping` |
 
 ## Book settings
 
@@ -49,6 +51,7 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 - `notesHeading` (optional, for example `"Notes"`): each chapter ends on a heading with this English text, and the numbered lines after it are that chapter's notes. Each note goes to the paragraph or heading of the chapter that carries its mark.
 - `dropCaps` (optional, `true`): the book opens chapters on a decorative initial (an image under 16 KB between the heading and a paragraph of 200 or more characters). When the paragraph lost its first letter (`fter the battle`), the image is glued in front of the text. Otherwise it is left out as an ornament.
 - `authorLine` (optional, `true`): an edited volume prints the author's name and place under each chapter title. The first paragraph under 160 characters after the title goes into the chapter Card. A name the source left untranslated takes one more short line (the affiliation), and short untranslated lines right after the author line (a subtitle paragraph, then the name) are taken too, up to four in all. Check that no chapter opens on a short paragraph of text.
+- `chapterHeader` (optional, the header's English text): the source repeats a running header at the head of every chapter (an online export prints the book title, its Chinese, the author, the print date, the ISBN and the DOI). Every block from that heading up to the next heading becomes the chain's first Card, `<label>·0 页眉：<header>`, so the chapter's own title heading is read as the title. Runs of hyphens compare as one (`Mid--Eighth` is `Mid-Eighth`).
 - `numberInTitle` (optional, `true`): the chapter headings name their own numbers (`CHAPTER IX.—That to give…`), so the chapter Card gets no separate bold number line. A heading broken into a paragraph and a heading (`CHAPTER IX.—That to give new Institutions to a State` / `# must be the work of one Man.`) is read as one title.
 
 ## Division fields
@@ -71,6 +74,8 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
   - `en`, `zh`: the titles to use when the source prints none, for example when the source lost the chapter's first page. Take them from the Literature tree and say so in `note`.
   - `note`: an editor's line added to the chapter Card, for a fault of the source (`（原书此章的首页在中英对照文档中缺失……）`).
   - `titleHeadings`: the number of English title headings (default 1). Use 2 when the source breaks a title or prints a subtitle as a second heading (`ADMINISTRATIVE THEORY` / `AND PRACTICE`; `Power and Money on the Ḥajj` / `Connections between…`).
+  - `numberLine` (`true`): the division's number is printed as a plain line above the title heading (`MORE-TO-KNOW IV`). That line goes into the chapter Card as its bold number line.
+  - `authorLines` (a number): exactly that many paragraphs after the title form the author block (a subtitle `An Overview` / `概览`, then the author). The automatic `authorLine` rules are skipped for the division. Use it where a short subtitle would otherwise be read as the author and the real author left in the text.
   - `subtitle` (`true`): the last title heading is a subtitle, joined to the title with a colon (`: ` and `：`) in place of a space.
   - A `title` override drops the bold number line only when the English title itself opens on the number; otherwise the number stays (`**12**` above `Introduction: Trade in…`).
 - A sub-part that the source prints between chapters (`B. ECONOMIC INITIATIVES FROM RELIGIOUS COMMUNITIES`) or a Part's own introduction is a `chapter` with `n: 0`, a `title` and a `label` (`II.B`, `II·导言`).
@@ -85,7 +90,11 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 - A run of numbered note lines printed in English first and then in Chinese is paired by number. Several notes printed in one block with no blank line between them (`12 …` / `13 …`) become one Card each.
 - A numbered verse (half-lines set apart by spaces, or short indented lines) is not a note.
 - An unnumbered block in a notes zone that continues a cut note (it begins lowercase, or the note does not end a sentence) is joined to that note.
-- A note number is read with a markdown-escaped period (`27\. On Usāma`) and on an indented line (`   2 The reason…`).
+- A note number is read with a markdown-escaped period (`27\. On Usāma`) and on an indented line (`   2 The reason…`). In a notes zone it is also read in brackets, `(12)`, `（12）` and `$^{(12)}$`, with or without a space after the bracket. A bracketed number may skip ahead of the last note (a run of notes the source lost); a plain number may not, because a plain number can open a line of text.
+- A Chinese note block that the parser could not pair with its English block (the two halves break at different lines) is cut by number, and each Chinese note goes to the English note of its number in the same notes section that has no Chinese yet.
+- A numbered note line whose text opens in Chinese (`97 见 Burton, Qurʾānic Exegesis, 46.`) is the Chinese twin of its note, not an English line.
+- A note waits up to two paragraphs for the paragraph that carries its mark.
+- A heading printed twice in a row with the same text (a name the translation keeps: `3.2.2 Nājid b. Muslim`) is one heading and its twin, not two sections.
 - Two notes printed on one line (`$^{26}$ Spufford… 137. $^{27}$ Spufford… 251.`) are cut at the next mark, unless that number opens a line of its own in the division: then the mark sits in body text the OCR glued to the note, and the note stays whole.
 - A numbered note line printed before the paragraph that carries its mark (one of the next two paragraphs, across a heading) goes to that paragraph, unless the same number is printed again soon after it (a numbered verse line).
 - A reprinted note (the source prints a page's notes twice) goes to the host of its first print when no paragraph of its own page carries the mark.
