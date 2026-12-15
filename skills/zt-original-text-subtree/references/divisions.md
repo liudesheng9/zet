@@ -39,6 +39,9 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 | A `notes` division with a section per chapter, escaped note periods, lettered appendices, two indexes | `donner1981conquests` |
 | Parts of chapters and short "More to know" pieces (`numberLine`), a chapter with a subtitle (`authorLines`), loose numbered notes | `scheiner2022baghdad` |
 | An Oxford Scholarship Online export: a running header above every chapter (`chapterHeader`), bracketed notes `(12)` under `Notes:`, an edition of 38 texts as `n: 0` chapters, five indexes | `sijpesteijn2013shaping` |
+| An appendix of 93 student dossiers as a `part` of `n: 0` chapters (each dossier's letters are its sections), notes inline | `cribiore2007libanius` |
+| Parts, one of them with no heading in the text (`from: 0`), a numbered conclusion after the last Part as `back` with a `title`, notes glued under paragraphs | `meredith2026craftworkers` |
+| A whole-book `notes` division with a section per chapter, HTML `<sup>` marks in a table, reprinted note runs | `becker2006fear` |
 
 ## Book settings
 
@@ -61,7 +64,7 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
   - `front`: front matter. It always comes first and needs `title` (the Card title).
   - `part`: a Part. Its chapters become its Side successors. A Part whose heading the source lacks (only the contents names it) has `from: 0, to: -1`, with `en`/`zh` taken from the contents. With `verbatim: true`, the Part Card holds its source blocks as they stand (a half-title page `DISCOURSES` / `BOOK I.`), and `label` is its Card title.
   - `chapter`: needs `n`, its number. The chapter Card is read from the chapter's own first headings (English title, Chinese title), a bare number line before them (`4`), and the author lines after them. A chapter without a number in the book (a preface between chapters) takes `n: 0` and a `title`.
-  - `back`: an introduction, conclusion, appendix, bibliography or other matter with prose and no chapter number. It needs a Chinese `label` (`导论`, `附录 A`). Its head takes its own heading and the translation; later headings open its sections. A heading `APPENDIX 1` followed by its title heading counts as one heading.
+  - `back`: an introduction, conclusion, appendix, bibliography or other matter with prose and no chapter number. It needs a Chinese `label` (`导论`, `附录 A`). A `title` replaces the Card title, for a numbered chapter that must stand after the last Part (`第 12 章 结语`). Its head takes its own heading and the translation; later headings open its sections. A heading `APPENDIX 1` followed by its title heading counts as one heading.
   - `index`: an index. Entries are grouped 40 to a Card. Give a `label` such as `索引一`.
   - `plates`: a plates section. Figures form its chain. A numbered line right after an image (`2. Google Earth image of Lahun area.`) is its caption.
   - `notes`: endnotes gathered at the back. Give `sections`, a map from each section heading's English text to the division whose paragraphs carry its marks (`{"Chapter 1": "c1", "Timeline": "front"}`). Each note becomes a Side successor of the paragraph or heading that carries its mark; a note whose mark is not found stays under its section. Use `back` instead when the text lost its marks.
@@ -86,8 +89,9 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 
 ## What plan.mjs does by itself
 
-- A note mark is found in four forms: `$^{12}$`, `^12^`, a Unicode superscript (`¹²`), and, under `numberedNotes: "bare"`, digits glued to a word. A `*` note under a chapter title whose Card ends on `\*` is that chapter's author note (a bold `**…**` line does not count); otherwise a `*` note goes to the last table that holds a `*`. A table caption is found in any case (`TABLE 1`). A superscript right after a unit (`6.74 m²`, `2 km²`) is no note mark.
+- A note mark is found in five forms: `$^{12}$`, an HTML `<sup>12</sup>` (in tables), `^12^`, a Unicode superscript (`¹²`), and, under `numberedNotes: "bare"`, digits glued to a word. A `*` note under a chapter title whose Card ends on `\*` is that chapter's author note (a bold `**…**` line does not count); otherwise a `*` note goes to the last table that holds a `*`. A table caption is found in any case (`TABLE 1`). A superscript right after a unit (`6.74 m²`, `2 km²`) is no note mark.
 - A run of numbered note lines printed in English first and then in Chinese is paired by number. Several notes printed in one block with no blank line between them (`12 …` / `13 …`) become one Card each.
+- Notes the OCR glued under a paragraph's last lines (no blank line between them) are cut off the paragraph (`parse.mjs`), and the glued Chinese paragraph goes up beside the English one, so both runs of notes pair by number. A glued head that is the run's previous note printed bare (`52 Quibusdam…` before `$^{53}$`) is a note. A note line in Latin letters that carries Chinese punctuation (`*Asterius Amas. Or.* 3 (PG 40.209)。`) is the Chinese twin. A line of body text glued after a run of notes (no mark opens it, it opens on a capital or a Chinese character, and it carries a later note's mark) is cut off as a paragraph, and it pairs with its glued translation after the Chinese notes.
 - A numbered verse (half-lines set apart by spaces, or short indented lines) is not a note.
 - An unnumbered block in a notes zone that continues a cut note (it begins lowercase, or the note does not end a sentence) is joined to that note.
 - A note number is read with a markdown-escaped period (`27\. On Usāma`) and on an indented line (`   2 The reason…`). In a notes zone it is also read in brackets, `(12)`, `（12）` and `$^{(12)}$`, with or without a space after the bracket. A bracketed number may skip ahead of the last note (a run of notes the source lost); a plain number may not, because a plain number can open a line of text.
@@ -106,7 +110,7 @@ The full bowman file is `D:\zt-digest\bowman2007oxyrhynchus\subtree-original\div
 - The first headings of a book are usually its contents page: chapter titles with page numbers. The division starts at the heading that opens the chapter's text, far below. `source.mjs`'s draft falls into this trap, so check every `from`.
 - An edited volume puts a chapter number heading (`1`) and an ornament before the title. Start `from` at the number heading. Ornaments (`∵`, `~`, a bare Roman numeral) are skipped.
 - One English heading followed by its Chinese translation counts as one heading. The Chinese one closes a chapter's title block.
-- A heading like `Chapter I` or `第 2 章` is a chapter number: the title is the heading after it. The Card title drops a number the title already holds (`第 1 章　景观` gives `第 1 章 景观`).
+- A heading like `Chapter I` or `第 2 章` is a chapter number: the title is the heading after it. The Card title drops a number the title already holds (`第 1 章　景观` gives `第 1 章 景观`; a bare `2 二元对立之外…` gives `第 2 章 二元对立之外…`).
 - Images under 2,000 bytes are ornaments (a flourish under a heading) and are left out. An image on a line with text is a glyph in the text and stays there. An image that no caption claims before the next heading becomes a figure beside the paragraph it follows.
 - A source can print a page twice (two translations of one page) or lose a page. The copy keeps what the source holds, in source order. Report a lost page and a missing run of notes as faults of the source, and write a chapter's lost title into `en`/`zh` and `note`.
 - `plan.mjs` warns `unplaced` for any source block that no Card holds. A non-zero count usually means a range gap or overlap.

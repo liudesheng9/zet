@@ -318,6 +318,12 @@ test('a superscript after a unit is no note mark', () => {
   assert.equal(markRe('2').test('labor structures. $^{2}$ Some workshops'), true)
 })
 
+test('an HTML <sup> mark inside a table cell is a note mark', () => {
+  assert.equal(markRe('116').test('<td>gnōstikaí<sup>116</sup></td>'), true)
+  assert.equal(markRe('12').test('a<sup>11, 12</sup> b'), true)
+  assert.equal(markRe('16').test('x<sup>116</sup>'), false)
+})
+
 test('bracketed note numbers under a notes heading; a Chinese block the parser left unpaired goes to its English notes by number', () => {
   const src = ['# T', '', '# 题', '',
     'Taxes rose.$^{1}$ Grain was shipped.$^{2}$', '', '赋税上升。$^{1}$ 粮食被运出。$^{2}$', '',

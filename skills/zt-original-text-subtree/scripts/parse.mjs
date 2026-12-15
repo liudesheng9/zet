@@ -10,6 +10,8 @@ const NOTE = /^(?:\$\s*\^\s*\{\s*([0-9a-z*†‡]{1,3})\s*\}\s*\$|\^\{([0-9]{1,3
 const CAPTION = /(^|\n)(Figure\s|Fig\.\s|Plate\s|图\s*[0-9]|图版\s)/
 const TABLECAP = /^(Table\s+[0-9]|表\s*[0-9])/i
 
+// a note in Latin letters is the Chinese twin when it carries Chinese punctuation (`*Asterius Amas. Or.* 3 (PG 40.209)。`)
+const noteZh = (t) => isZh(t) || /[。，；：]/.test(t)
 function noteMark(t) {
   const m = t.match(NOTE)
   const sup = { '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9', '⁰': '0' }
@@ -53,18 +55,58 @@ export function parseSource(source) {
     for (const p of imgs) items.push({ t: 'img', path: p, from: b.from, to: b.to })
     if (!text) continue
     const base = { from: b.from, to: b.to, text, zh: isZh(text) }
+    // a page's notes the OCR glued under the last lines of a paragraph (no blank line between them):
+    // the lines before the first note line are the paragraph's, the rest are notes; a head that is itself
+    // the run's previous note printed bare (`52 Quibusdam…` before `$^{53}$`) is a note too
+    const ls = text.split('\n')
+    const k = ls.findIndex((l, j) => j > 0 && NOTE.test(l) && !/^\$\^\{[^}]*\}\$\s*$/.test(l))
+    if (k > 0 && !NOTE.test(ls[0]) && !/^#{1,6}\s|^<table/i.test(text)) {
+      const head = ls.slice(0, k).join('\n'), next = noteMark(ls[k])
+      const bare = head.match(/^(\d{1,3})\s+\S/)
+      if (bare && /^\d+$/.test(next) && +bare[1] === +next - 1) items.push({ ...base, text: head, zh: isZh(head), t: 'note', mark: bare[1] })
+      else items.push({ ...base, text: head, zh: isZh(head), t: 'p', glued: true })
+      const parts = []
+      for (const line of ls.slice(k)) { if (NOTE.test(line)) parts.push(line); else parts[parts.length - 1] += '\n' + line }
+      for (const t of parts) items.push({ ...base, text: t, zh: noteZh(t), t: 'note', mark: noteMark(t) })
+      continue
+    }
     if (/^#{1,6}\s/.test(text)) items.push({ ...base, t: 'h', level: text.match(/^#+/)[0].length, text: text.replace(/^#+\s*/, '').trim() })
     else if (/^<table/i.test(text)) items.push({ ...base, t: 'table' })
     else if (NOTE.test(text) && !/^\$\^\{[^}]*\}\$\s*$/.test(text)) {
       // one block may hold several notes, one per line that opens on a note mark
       const parts = []
+      let tail = null
       for (const line of text.split('\n')) {
-        if (NOTE.test(line) || !parts.length) parts.push(line); else parts[parts.length - 1] += '\n' + line
+        // a line of body text the OCR glued after the notes: no mark opens it, and it carries a later note's mark
+        const top = Math.max(0, ...parts.map((x) => +noteMark(x) || 0))
+        const later = [...line.matchAll(/\$\^\{\s*(\d{1,3})\s*\}\$/g)].some((m) => +m[1] > top)
+        if (tail !== null) tail += '\n' + line
+        else if (parts.length && !NOTE.test(line) && later && /^[A-Z“"\p{Script=Han}]/u.test(line)) tail = line
+        else if (NOTE.test(line) || !parts.length) parts.push(line); else parts[parts.length - 1] += '\n' + line
       }
-      for (const t of parts) items.push({ ...base, text: t, zh: isZh(t), t: 'note', mark: noteMark(t) })
+      for (const t of parts) items.push({ ...base, text: t, zh: noteZh(t), t: 'note', mark: noteMark(t) })
+      if (tail !== null) items.push({ ...base, text: tail, zh: isZh(tail), t: 'p', gluedTail: true })
     } else if (CAPTION.test(text)) items.push({ ...base, t: 'cap' })
     else if (TABLECAP.test(text)) items.push({ ...base, t: 'tcap' })
     else items.push({ ...base, t: 'p' })
+  }
+
+  // a glued paragraph's translation is glued to the translated notes in the same way: it goes up beside the
+  // English paragraph, so the English notes and the Chinese notes stand as one run and pair by number
+  for (let i = 0; i < items.length; i++) {
+    if (!items[i].glued || items[i].zh) continue
+    let j = i + 1
+    while (j < items.length && items[j].t === 'note' && !items[j].zh) j++
+    if (j > i + 1 && items[j]?.glued && items[j].zh) items.splice(i + 1, 0, ...items.splice(j, 1))
+  }
+
+  // a paragraph glued after the English notes waits until the Chinese notes have passed, so both runs pair
+  // by number and the paragraph pairs with its glued translation
+  for (let i = 0; i < items.length; i++) {
+    if (!items[i].gluedTail || items[i].zh) continue
+    let j = i + 1
+    while (j < items.length && items[j].t === 'note' && items[j].zh) j++
+    if (j > i + 1 && items[j]?.gluedTail && items[j].zh) { const [x] = items.splice(i, 1); items.splice(j - 1, 0, x); i = j - 1 }
   }
 
   // ---------- 3. pair each English block with the Chinese block after it ----------

@@ -12,14 +12,14 @@ export const isHeadingDeco = (t) => /^(\$?\\?(because|sim|approx)|\\~|~|∵|\d{1
 /** A chapter number heading ("Chapter I", "第 2 章", "第三章"). It opens a chapter's title block; the title follows it. */
 export const isChapterNumber = (t) => /^(chapter\s+([0-9]{1,2}|[ivxl]{1,6}|(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)(-(one|two|three|four|five|six|seven|eight|nine))?)|第\s*[0-9一二三四五六七八九十]{1,3}\s*章)$/i.test(plain(t.replace(/^#+\s*/, '')).trim())
 const SUP = { 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' }
-/** A note's mark in the text: `$^{12}$` (also inside `$^{11,12,13}$`), pandoc `^12^`, or Unicode superscripts `¹²` standing alone (not part of `¹²³`). */
+/** A note's mark in the text: `$^{12}$` (also inside `$^{11,12,13}$`), HTML `<sup>12</sup>` (in tables), pandoc `^12^`, or Unicode superscripts `¹²` standing alone (not part of `¹²³`). */
 export const markRe = (mark, bare = false) => {
   const sup = /^\d{1,3}$/.test(mark) ? [...mark].map((c) => SUP[c]).join('') : null
   // bare (numberedNotes only): a plain number glued to a word, `land,57 but` / `土地，57但`; never after a digit or a space
   const glued = bare && sup ? `|(?<=[A-Za-z\u3400-\u9fff][.,;:'’”)，。；：）]?)${mark}(?![0-9])` : ''
   // a mark may share its braces with the next notes of a run: `$^{8,9}$`; a superscript after a unit (`6.74 m²`, `2 km²`) is no mark
   const list = sup ? `(?:\\d{1,3}\\s*,\\s*)*${mark}(?:\\s*,\\s*\\d{1,3})*` : mark.replace(/[*]/g, '\\*')
-  return new RegExp(`(\\^\\s*\\{\\s*${list}\\s*\\})|(\\^${mark.replace(/[*]/g, '\\*')}\\^)${sup ? `|(?<![⁰¹²³⁴-⁹]|\\d\\s?[kcdm]?m)${sup}(?![⁰¹²³⁴-⁹])` : ''}${glued}${mark === '*' ? '|\\\\\\*' : ''}`)
+  return new RegExp(`(\\^\\s*\\{\\s*${list}\\s*\\})|(<sup>\\s*${list}\\s*</sup>)|(\\^${mark.replace(/[*]/g, '\\*')}\\^)${sup ? `|(?<![⁰¹²³⁴-⁹]|\\d\\s?[kcdm]?m)${sup}(?![⁰¹²³⁴-⁹])` : ''}${glued}${mark === '*' ? '|\\\\\\*' : ''}`)
 }
 /** A numbered verse, not a note: half-lines set apart by a run of spaces, or short indented lines (`us,\n    whom God`). */
 export const isVerse = (en) => { const t = (en || '').trim(), ls = t.split('\n'); return /\S {3,}\S/.test(ls[0]) || (ls.length > 1 && /\n {2,}\S/.test(t) && ls.every((l) => l.trim().length < 80)) }
@@ -118,7 +118,8 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       // Chinese halves of a broken heading join without a space
       const zhT = (d.subtitle ? titleHs.map((h) => h.zhText).filter(Boolean).join('：') : titleHs.map((h) => h.zhText).filter(Boolean).reduce((a, t) => (a && /[\u3400-\u9fff，、；：]$/.test(a) && /^[\u3400-\u9fff]/.test(t) ? a + t : [a, t].filter(Boolean).join(' ')), '')) || d.zh || ''
       // the number is in the title already: 第 1 章　景观 -> 景观, Chapter 1. The Landscape -> The Landscape
-      title = d.title || `第 ${d.n} 章 ${zhT.replace(/^第\s*[0-9一二三四五六七八九十百]{1,4}\s*章[\s　:：.—–]+/, '').replace(/^chapter\s+[ivxlc0-9]+\.?\s*[—–-]+\s*/i, '') || enT.replace(/^chapter\s+\S+?[.:]?\s+/i, '')}`.replace(/\s*\$\^\{[^}]*\}\$/g, '') // a note mark stays in the body only
+      // the number the chapter Card already gives goes: `第 2 章 …`, or a bare `2 二元对立之外…`
+      title = d.title || `第 ${d.n} 章 ${zhT.replace(/^第\s*[0-9一二三四五六七八九十百]{1,4}\s*章[\s　:：.—–]+/, '').replace(new RegExp(`^${d.n}[\\s　.:：]+(?=\\D)`), '').replace(/^chapter\s+[ivxlc0-9]+\.?\s*[—–-]+\s*/i, '') || enT.replace(/^chapter\s+\S+?[.:]?\s+/i, '')}`.replace(/\s*\$\^\{[^}]*\}\$/g, '') // a note mark stays in the body only
       // the book's own number heading (`Chapter I`, `第一章`) when it has one, else the bare number
       const numHs = hs.filter((h) => isChapterNumber(h.en || h.zhText) || numberLines.has(h)).flatMap((h) => [h.en, h.zhText]).filter(Boolean).map((t) => `**${t}**`)
       // no bare number when the division names itself (a preface) or, with spec.numberInTitle, the title carries it (`CHAPTER IX.—That…`)
@@ -143,7 +144,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
       while (rest.length && rest[0].t === 'h' && !(hs.length && (d.kind === 'notes' || (hs.some((x) => x.zhText) && !hs.every(bareNo))))) { hs.push(rest[0]); rest = rest.slice(1) }
       const enT = hs.map((h) => h.en).filter(Boolean).join(' ')
       const zhT = hs.map((h) => h.zhText).filter(Boolean).join(' ')
-      title = d.plates ? `图版 ${zhT}`.replace('图版 图版', '图版') : (zhT.startsWith(d.label) ? zhT : `${d.label} ${zhT}`.trim()).replace(/\s*\$\^\{[^}]*\}\$/g, '') // a note mark stays in the body only
+      title = d.title ? d.title : d.plates ? `图版 ${zhT}`.replace('图版 图版', '图版') : (zhT.startsWith(d.label) ? zhT : `${d.label} ${zhT}`.trim()).replace(/\s*\$\^\{[^}]*\}\$/g, '') // a note mark stays in the body only
       body = [enT && `**${enT}**`, zhT && `**${zhT}**`].filter(Boolean).join('\n\n') || `**${d.label}**`
       head = add({ kind: 'division', parent: prevTop ? prevTop.id : 'ROOT', edge: 'direct', title, body, pairs: hs.map((p) => p.i), from: d.from, to: d.to, division: d.key })
       prevTop = head
