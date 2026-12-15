@@ -31,7 +31,7 @@ The digest's group Cards each held one or two sections, and several held the end
 
 `stenger2022education~1`: 1,882 Cards (4 divisions, 7 chapters with the Conclusion as chapter 7 as the source numbers it, 37 sections, 626 paragraphs, 1,180 notes, 28 lists). There are 19 page splits joined, unplaced 0, and source lines not verbatim 0.
 
-**Notes.** The counts per chapter show these faults of the source, which the copy keeps as they stand:
+**Notes as first built** (corrected afterwards, see *Source check* below). The counts per chapter showed these faults of the source:
 - Notes lost: chapter 1 notes 74 and 75 (the marks stand in the text).
 - Notes printed twice: chapter 1 (124, 147, 148), chapter 3 (64–66), chapter 4 (71, 74, 76), chapter 5 (50, 95, 178, 186), chapter 6 (39, 120) and chapter 7 (1).
 - Ten notes stand under a paragraph that shows no mark for them. These are reprints filed by position, or notes whose marks the text lost.
@@ -39,3 +39,34 @@ The digest's group Cards each held one or two sections, and several held the end
 Five notes in Latin letters with a Chinese full stop now pair with their English note (the `parse.mjs` fix recorded in `meredith2026craftworkers.md`).
 
 **Link.** 478 Literature Cards with sources (coverage 454, lead 9, heading 14, text 1), unlinked 0. The one text match was wrong: the §3.2 summary `5|b` had matched note 40 and now takes its section heading (`hand-links.json`). Side coordinates: 1,639. `verify.mjs`: 1,883 stations, 0 faults, `sourceBlocksNotVerbatim` 0. Backup: `D:\zt\backups\zt.sqlite3.pre-original-stenger2022education-20261214`.
+
+## Structure Card, 2026-12-14
+
+The owner's rule after this run: organizing always rewrites the structure Card. `/10` now follows the organized tree. It lists 卷首, the Introduction, chapters 1–6 and the Conclusion in order. Each division has one line and its numbered sections as 关键卡片. The Term list and the Cited list follow.
+
+## Source check against the PDF, 2026-12-14
+
+The owner's rule: a subtree build checks the bilingual Markdown against the PDF and corrects what differs. A subagent compared every English block and every Greek line with a Poppler text layer that keeps the Greek. It counted the notes in both languages and checked numbers, eras and negations in all 1,734 body pairs. The owner then limited the check to clear faults. Report and fixes: `D:\zt\backups\source-normalize-20261214\stenger2022education.source-audit.md` and `.source-fixes.json` (214 entries).
+
+| Kind | Fix entries | What |
+|---|---:|---|
+| Text printed twice | 51 | 18 places, mostly notes repeated at the foot of a note block (chapter 1 notes 124, 146–148; chapter 3 notes 64–66; chapter 4 notes 71, 74, 76; chapter 5 notes 50, 95, 178, 186; chapter 6 notes 39, 120; chapter 7 note 1 and others) |
+| Note lost | 1 | chapter 1 notes 74–75, restored from PDF p. 45 with a new Chinese translation |
+| Notes cut or glued | 11 | the end of chapter 2 note 115 filed as a paragraph; body text glued into chapter 3 note 121 and chapter 6 note 80 |
+| Note marks | 12 | chapter 2 note 199 and chapter 4 notes 118–119 moved under the paragraphs that carry their marks |
+| Headings | 60 | chapters 3 and 6 had their number and title as two headings; 27 sections were set at chapter level |
+| OCR | 78 | 8 English or Latin places ("sic omnes", "the son of" for "the origin of", "convenirent", "inveniantur", "spiritalis"), 18 Greek places (some change the sense: ἕως, ἀεὶ, Χριστιανοῖς, ἢ), 35 lines of italics set as TeX math |
+| Mistranslation | 1 | the Chinese made Proclus a relative of Tatianus; the print says "son", and the Chinese followed the OCR error |
+
+The note count now equals the highest number in every division (Introduction 53, chapters 1–6 159/199/165/204/196/177, Conclusion 5), and notes whose host shows no mark fell from 10 to 0.
+
+**Corrections made.**
+- Archive files: the bilingual Markdown (file 4664) and the OCR Markdown, which got 41 English, Latin and Greek word fixes and the restored notes 74–75. Ten Greek fixes and "sic omnes" found no unique place there, because the OCR Markdown spells those lines differently. Backups are `*.before-audit-fixes` in `D:\zt\backups\source-normalize-20261214\`. Relinked in the Scholar Archive on 2026-12-15 with notes that name the new SHA-256.
+- Subtree: `stenger2022education~1` was updated in place by `sync.mjs`. It made 547 edits (most are renumbered titles), 8 new Cards, 65 moves, 18 Side reorders and 37 deletions, and 0 stations are out of place. The subtree now has 1,853 Cards: 619 paragraphs and 1,158 notes. Relinked: 478 Literature Cards with sources, unlinked 0, Side coordinates 1,621. `verify.mjs`: 1,854 stations, 0 faults, `sourceBlocksNotVerbatim` 0.
+- Literature Cards:
+  - `6|b|4|a|1` (Proclus, 塔提阿努斯之子);
+  - `4|f` (*scientia spiritalis*);
+  - `7|b|2` (*convenirent*).
+
+**Left as they are.** 47 notes keep a Greek or Latin quotation untranslated, as the English notes do. The bibliography's `VI$^{e}$ siècle` superscripts are in the print.
+
