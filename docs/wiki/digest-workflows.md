@@ -457,6 +457,10 @@ The economics entry point at `C:\Users\chenx\.gemini\config\skills\zt-econ-diges
 
 The math swarm adds Statement Finder, Skeleton, and optional Notation after Prepare. It runs Boundary, Proof, and any outstanding Explain work after Models. Step 4b waits for Link, Cited Cards, and Term Cards, then goes directly to enabled Theory and Organize, or to Organize when Theory is disabled. Rust makes the per-group Link units direct inputs to these publications, and Organize consumes the current Theory revision when enabled. The finish sequence runs Finalize, the math check against the current audit revision, then Cleanup and batch verification. Step 6.5 moves the Term and Cited lists and checks the result. Both the shared core and `zt_math_swarm.py` are implemented and contract-tested; the copied-box Rudin pilot remains pending. [Math swarm restart map](../agents/zt-math-digest-swarm-job-map.md) · [Economics swarm restart map](../agents/zt-econ-digest-swarm-job-map.md)
 
+The economics swarm runs Events, Findings, Models, Evidence-Link and post-digest passes. Its Step 2.5 Model Map uses one `gemini-4-neon-medium` call per book.
+
+The `/zt-history-digest-swarm` entrypoint, `scripts/zt_history_swarm.py` under the history skill directory, selects `HISTORY_PROFILE` on the same core. It processes bilingual Scholar Archive Markdown with `-GroupBy chapter` into Literature reading notes in `D:/zt`, with zero Model, Event, Finding or Math layers. Multipart groups run solo through every `then` part. The coordinator bundles eligible short single-section groups and advances directly from the per-group Card check to Step 4a. The run ends with batch Verify and Tail-Lists. See the [history swarm restart map](../agents/zt-history-digest-swarm-job-map.md).
+
 ### Modes term-cards and term-link: one book's Term backfill (S25, #168)
 
 A backfill adds the Term Cards and Term links of one already digested book; it never digests that book again.
@@ -814,6 +818,8 @@ Gaps:
 - **A full digest changes the slip-box.** Take a database backup, ask the user before the run, never deploy zt during a run.
 
 ## Change history
+
+- `2026-12-14` — Document the three Antigravity digest swarms and the approved history swarm pipeline. See the [history swarm proposal](../history-digest-swarm-proposal.md).
 
 - `2026-12-08` — The claim driver recovers the owner's held units from the ledger before retrying a claim whose reply was lost or unusable.
 
