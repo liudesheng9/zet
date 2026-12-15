@@ -44,3 +44,30 @@ All are recorded in `links.hand.json` (102 entries).
 Side coordinates: 1,751. `verify.mjs`: 4,906 stations, 0 faults. The GUI shows the subtree and its Side successors. Backup before the writes: `D:\zt\backups\zt.sqlite3.pre-original-scheiner-sijpesteijn-20261214`.
 
 A rule for `link.mjs` remains open: a Card under a division's main Card could take sources from that division only. This book needed the rule for its edition of 38 texts. The rule is not in the script, because the books already built have not been checked against it.
+
+## Source check against the PDF, 2026-12-15
+
+A full source audit compared the bilingual Markdown (file 1295, 23,379 lines) with the OCR Markdown (file 1293) and the PDF (file 1294, 596 pages). Report and fixes: `D:\zt\backups\source-normalize-2026-12-15\sijpesteijn2013shaping.source-audit.md` and `.source-fixes.json` (625 entries; net line count 23,379 → 23,651).
+
+| Kind | Fix entries | Summary |
+|---|---:|---|
+| Text printed twice / OSO footers & logos | 320 | 5 leaked OSO footer triads, Bib running header, glued Abbreviations dup, reprinted notes, duplicate Part II Chinese runs |
+| Italic transliterations/terms set as TeX math | 88 | `$...$` → `*...*` (excluding dimensions and superscripts) |
+| English/Arabic OCR | 47 | `ḥayʿa`→`ḍayʿa`, `diagramhon`→`diagraphon`, `PLond.`→`P.Lond.`, `اثناس`/`اتناسيوس`, `Bawił`→`Bawīṭ`, `tabouularios`→`taboularios`, `Quzum`→`Qulzum`, `Ḥarība`→`ḍarība`, `tābiʿ`→`ṭābiʿ`, `qabaqtahu`→`qabaḍtahu`, Text 9/28/31 garbles, 4 `$$` Arabic wrappers |
+| Section heading levels | 38 | Escaped `\#` headings and Ch. 1 / Ch. 3 section levels |
+| Missing Chinese / relocated ZH twins | 35 | 30 Ch. 2 duplicate-run translations moved under EN notes, Ch. 2 n. 347, Text 39 L4, `由 ` prefix on Texts 9/10/12 Side B |
+| Page splits joined | 34 | 7 EN+ZH splits (`Graeco-`/`Roman`, `Ishqūh/`/`Aphroditō`) and 3 wrapped commentary splits |
+| Note marks | 31 | Misread superscripts (`89–91`), `(³)`→`(3)`, literal `\n` splits in Ch. 2 notes |
+| Cut footnotes / commentary | 19 | Cut tails completed from duplicates/PDF, Ch. 3 n. 488 split rejoined |
+| Lost notes restored from PDF | 5 | Ch. 3 nn. 203–217, Ch. 4 nn. 102–116, and Text 14 comm 12–14 restored verbatim with Chinese |
+| Missing headings | 4 | Intro § heading and Text 8 `# Notes:` / `# 注释：` restored |
+| Misaligned Chinese (1-Han lines) | 3 | `t20` L15, `t37` L5, `c3` n. 446 `参见` expanded so alignment pairs EN+ZH |
+| Mistranslation | 1 | Untranslated era `285–246 BC` → `公元前 285–246 年` in Ch. 1 n. 103 |
+
+**Corrections made.**
+- Archive files: the bilingual Markdown (file 1295, new SHA-256 `5e5ddf54c9d73c31f59347d3217911dcac9918f02ccf4b824039ff100e2304f2`) and the OCR Markdown (file 1293: 74 OCR/italic-math fixes, 8 `$$` lines removed, and 5 restored/cut note blocks, new SHA-256 `c32cb01a6799594087848001531eaa3af89f7619392b25e3d1bc2e6a1dfae9df`). Backups are `*.before-audit-fixes` in `D:\zt\backups\source-normalize-2026-12-15\`. Both files were relinked in the Scholar Archive on 2026-12-15 (`committed`).
+- Subtree: `sijpesteijn2013shaping~2` was brought in line in place by `sync.mjs` (`subtree-original-v2`). It made 2,443 edits, 66 new Cards, 1,186 moves, 52 Side reorders and 149 deletions, with `wrongPlaces: 0` and 0 faults. The subtree now has 4,822 planned Cards (`9` divisions, `1` part, `43` chapters, `337` sections, `2,562` paragraphs, `1,464` notes, `51` figures, `2` tables, `353` lists; all 52 images mapped; 51 page splits joined; `unplaced: 0`, `notesWhoseHostShowsNoMark: 1` [Text 2 n. 3 omitted superscript `3` in PDF pp. 327–328]). Relinked: 1,095 Literature Cards with sources (`coverage` 1,007, `lead` 46, `within` 26, `text` 10, `heading` 4; 102 `links.hand.json` entries carried over), Side coordinates 1,726 (`sides.mjs --prune`: 10 added, 8 pruned). `verify.mjs`: 4,823 stations (`2,894` direct, `1,928` side, `1` root), 0 faults, `sourceBlocksNotVerbatim: 8` (all `&#91;`/`&#93;` erasure marks). Batch SQLite backup before the sync: `D:\zt\backups\zt.sqlite3.pre-source-sync-16books-20261215`.
+- Literature Cards that repeated a corrected error: `4|d|h|22` (`Quzum` → `Qulzum`).
+
+**Left as they are.** Print typos present in the published OUP PDF (`un Militär`, `assasination`, `governership`, `Belligio`, `occassions`, `ear's`, `status absolutis`, omitted Text 2 n. 3 superscript, missing Text 18) are preserved verbatim.
+
