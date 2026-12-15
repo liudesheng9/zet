@@ -148,3 +148,113 @@ fn a_batch_of_creates_and_edits_needs_no_hash() {
     assert_eq!(done["results"][0]["result"]["address"], "0/2|b");
     assert!(done.get("applied").is_none() && done.get("plan_hash").is_none(), "{done}");
 }
+
+#[test]
+fn connection_tree_creates_moves_reorders_detaches_and_identity_deletes_batch_cleanly() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+
+    // Seed a Literature book and an attached original-text Connection subtree.
+    mcp.ok(
+        "create_literature",
+        json!({"bibtex": "@book{TestBook,\n  title = {Test Book},\n  year = {2024}\n}", "body": "Root."}),
+    );
+    mcp.ok("create_successor", json!({"at": "TestBook", "title": "Ch 1", "body": "Ch 1."}));
+    let sub = mcp.ok(
+        "create_connection_tree",
+        json!({"title": "原文", "attached_to": "TestBook", "purpose": "原文"}),
+    );
+    let tree = sub["tree"].as_str().unwrap().to_string();
+    let root_pid = sub["root_placement_id"].as_str().unwrap().to_string();
+
+    // 1. Batch create_connection_card with @@client_ref parent->child chaining (no confirm needed).
+    let create_items = json!([
+        {"op_key": "conn/t/1/create/c0", "client_ref": "c0", "tool": "create_connection_card",
+         "arguments": {"tree": tree, "parent_placement_id": root_pid, "edge": "direct", "title": "Ch 1", "body": "Chapter 1", "type": "idea"}},
+        {"op_key": "conn/t/1/create/c1", "client_ref": "c1", "tool": "create_connection_card",
+         "arguments": {"tree": tree, "parent_placement_id": "@@c0", "edge": "side", "title": "Note A", "body": "First note", "type": "idea"}},
+        {"op_key": "conn/t/1/create/c2", "client_ref": "c2", "tool": "create_connection_card",
+         "arguments": {"tree": tree, "parent_placement_id": "@@c0", "edge": "side", "title": "Note B", "body": "Second note", "type": "idea"}},
+        {"op_key": "conn/t/1/create/c3", "client_ref": "c3", "tool": "create_connection_card",
+         "arguments": {"tree": tree, "parent_placement_id": "@@c0", "edge": "direct", "title": "Para 1", "body": "Paragraph 1", "type": "idea"}},
+    ]);
+    let created = mcp.ok("apply_batch", json!({"items": create_items}));
+    assert!(created.get("applied").is_none());
+    let c0 = &created["results"][0]["result"];
+    let c1 = &created["results"][1]["result"];
+    let c2 = &created["results"][2]["result"];
+    let c3 = &created["results"][3]["result"];
+    assert_eq!(c0["coord"], format!("{tree}/1"));
+    assert_eq!(c1["coord"], format!("{tree}/1|a"));
+    assert_eq!(c2["coord"], format!("{tree}/1|b"));
+    assert_eq!(c3["coord"], format!("{tree}/2"));
+
+    // Replay create batch returns identical receipts.
+    let created_replay = mcp.ok("apply_batch", json!({"items": create_items}));
+    assert!(created_replay["results"].as_array().unwrap().iter().all(|r| r["replayed"] == true));
+
+    // 2. Mount c2 as a Secondary Coordinate under TestBook/1 (MC3).
+    mcp.ok(
+        "add_coordinates",
+        json!({"tree": "TestBook", "parent": "TestBook/1", "edge": "side", "targets": [c2["address"]]}),
+    );
+    let lit_coords = mcp.ok("list_coordinates", json!({"at": c2["address"]}));
+    let sec_coord_id = lit_coords["coordinates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["tree"] == "TestBook")
+        .unwrap()["coord_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Batch move_placement + reorder_coordinates (preview + confirm + replay).
+    // Move c1 under c3 (side), then swap or reorder c0's remaining sides.
+    let struct_items = json!([
+        {"op_key": "conn/t/1/move/m0", "client_ref": "m0", "tool": "move_placement",
+         "arguments": {"placement_id": c1["placement_id"], "destination": {"parent_placement_id": c3["placement_id"], "edge": "side"}}},
+        {"op_key": "conn/t/1/move/m1", "client_ref": "m1", "tool": "move_placement",
+         "arguments": {"placement_id": c2["placement_id"], "destination": {"parent_placement_id": c3["placement_id"], "edge": "side"}}},
+        {"op_key": "conn/t/1/reorder/r0", "client_ref": "r0", "tool": "reorder_coordinates",
+         "arguments": {"tree": tree, "parent_coord_id": c3["placement_id"], "order": [c2["placement_id"], c1["placement_id"]]}},
+    ]);
+    let preview = mcp.ok("apply_batch", json!({"items": struct_items, "preview": true, "lean": true}));
+    assert_eq!(preview["complete"], true, "{preview}");
+    let plan_hash = preview["plan_hash"].as_str().unwrap().to_string();
+    let unconfirmed = mcp.ok("apply_batch", json!({"items": struct_items}));
+    assert_eq!(unconfirmed["applied"], false);
+    let moved = mcp.ok("apply_batch", json!({"items": struct_items, "confirm": plan_hash}));
+    assert_eq!(moved["applied"], true, "{moved}");
+    let moved_replay = mcp.ok("apply_batch", json!({"items": struct_items, "confirm": plan_hash}));
+    assert!(moved_replay["results"].as_array().unwrap().iter().all(|r| r["replayed"] == true));
+
+    let tree_coords = mcp.ok("get_tree_coordinates", json!({"tree": tree}));
+    let by_card: std::collections::BTreeMap<_, _> = tree_coords["coordinates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| (x["coord_id"].as_str().unwrap(), x["coord"].as_str().unwrap()))
+        .collect();
+    assert_eq!(by_card[c2["placement_id"].as_str().unwrap()], format!("{tree}/2|a"));
+    assert_eq!(by_card[c1["placement_id"].as_str().unwrap()], format!("{tree}/2|b"));
+
+    // 4. Batch detach_coordinate + delete_card (by card_id with children: reattach).
+    let del_items = json!([
+        {"op_key": "conn/t/1/detach/d0", "client_ref": "d0", "tool": "detach_coordinate",
+         "arguments": {"coord_id": sec_coord_id, "children": "reattach"}},
+        {"op_key": "conn/t/1/del/x0", "client_ref": "x0", "tool": "delete_card",
+         "arguments": {"card_id": c2["card_id"], "children": "reattach"}},
+    ]);
+    let del_preview = mcp.ok("apply_batch", json!({"items": del_items, "preview": true, "lean": true}));
+    assert_eq!(del_preview["complete"], true, "{del_preview}");
+    let del_hash = del_preview["plan_hash"].as_str().unwrap().to_string();
+    let del_done = mcp.ok("apply_batch", json!({"items": del_items, "confirm": del_hash}));
+    assert_eq!(del_done["applied"], true, "{del_done}");
+    let del_replay = mcp.ok("apply_batch", json!({"items": del_items, "confirm": del_hash}));
+    assert!(del_replay["results"].as_array().unwrap().iter().all(|r| r["replayed"] == true));
+
+    // Verify c2 is gone and links check is clean.
+    mcp.refused("get_card", json!({"at": c2["address"]}));
+    links_ok(&scratch);
+}

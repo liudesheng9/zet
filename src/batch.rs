@@ -170,13 +170,19 @@ impl Follow {
     }
 
     fn address_fields(tool: &str) -> impl Iterator<Item = &'static str> {
-        [
-            "at", "before", "after", "side_of", "into", "from", "through", "parent", "sources",
-            "side", "direct",
-        ]
-        .into_iter()
-        // move_card's to is a vacant slot and remains subject to tree_ops' batch rules.
-        .chain((tool == "relink").then_some("to"))
+        let fields: &[&str] = if is_connection_batch_tool(tool) {
+            &[]
+        } else {
+            &[
+                "at", "before", "after", "side_of", "into", "from", "through", "parent",
+                "sources", "side", "direct",
+            ]
+        };
+        fields
+            .iter()
+            .copied()
+            // move_card's to is a vacant slot and remains subject to tree_ops' batch rules.
+            .chain((tool == "relink").then_some("to"))
     }
 
     fn map_addresses(value: &Value, map: &mut impl FnMut(&str) -> Result<String>) -> Result<Value> {
@@ -840,6 +846,48 @@ pub(crate) fn apply_as(
     apply_with_patience(root, access, args, scope, crate::ops::EDIT_PATIENCE)
 }
 
+fn is_connection_batch_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "create_connection_card"
+            | "move_placement"
+            | "move_coordinate"
+            | "reorder_coordinates"
+            | "detach_coordinate"
+    )
+}
+
+fn is_structural_item(tool: &str) -> bool {
+    crate::tree_ops::is_structural(tool)
+        || matches!(
+            tool,
+            "move_placement" | "move_coordinate" | "reorder_coordinates" | "detach_coordinate"
+        )
+}
+
+fn is_identity_delete(tool: &str, args: &Value) -> bool {
+    tool == "delete_card"
+        && args.get("at").is_none_or(Value::is_null)
+        && args.get("card_id").is_some_and(Value::is_string)
+}
+
+fn has_card_output(tool: &str, args: &Value) -> bool {
+    if is_identity_delete(tool, args) {
+        return false;
+    }
+    if is_connection_batch_tool(tool) {
+        return matches!(
+            tool,
+            "create_connection_card" | "move_placement" | "move_coordinate"
+        );
+    }
+    !crate::tree_ops::is_structural(tool)
+        || matches!(
+            tool,
+            "insert_card" | "move_card" | "move_span" | "indent" | "outdent"
+        )
+}
+
 pub(crate) fn apply_with_patience(
     root: &Path,
     access: crate::Access,
@@ -899,7 +947,7 @@ pub(crate) fn apply_with_patience(
     let needs_confirm = items.iter().any(|item| {
         item["tool"]
             .as_str()
-            .is_some_and(crate::tree_ops::is_structural)
+            .is_some_and(is_structural_item)
     });
     let track_moves = needs_confirm
         || items
@@ -908,7 +956,10 @@ pub(crate) fn apply_with_patience(
     let scoped_preview = preview
         && !track_moves
         && items.iter().all(|item| {
-            matches!(item["tool"].as_str(), Some("edit_card" | "create_successor"))
+            matches!(
+                item["tool"].as_str(),
+                Some("edit_card" | "create_successor" | "create_connection_card")
+            )
         });
     if needs_confirm && sequence {
         bail!(
@@ -1136,11 +1187,18 @@ fn replay_scope_args(
     Ok(resolve(&arguments, refs, 0).checked().ok())
 }
 
+struct CoordEffect {
+    deleted: BTreeSet<String>,
+    filing_moves: BTreeMap<String, String>,
+    displaced_card_id: Option<String>,
+}
+
 /// One item's result. A successful preview publishes this only after releasing its savepoint.
 struct ItemOutcome {
     result: Value,
     wrote: bool,
     tree: Option<crate::tree_ops::Applied>,
+    coord: Option<CoordEffect>,
 }
 
 struct Draft {
@@ -1274,13 +1332,14 @@ fn simulate(
             bail!("duplicate client_ref `{client_ref}`");
         }
         let tool = item["tool"].as_str().context("missing item tool")?;
-        let tree_dispatch = crate::tree_ops::is_structural(tool);
-        let shifting = tool == "create_successor" && side_before(&item["arguments"]);
+        let raw = &item["arguments"];
+        let tree_dispatch =
+            crate::tree_ops::is_structural(tool) && !is_identity_delete(tool, raw);
+        let shifting = tool == "create_successor" && side_before(raw);
         let prior = load_receipt(tx, op_key)?;
         let legacy = prior
             .as_ref()
             .is_some_and(|receipt| receipt.result["identity_hash"] != true);
-        let raw = &item["arguments"];
         let addresses = if legacy { &historical_refs } else { &refs };
         let normalized = if sequence {
             let mut normalized = resolve_before(raw, addresses, chunk_start)?;
@@ -1400,6 +1459,7 @@ fn simulate(
                     result: prior.result,
                     wrote: false,
                     tree: None,
+                    coord: None,
                 });
             }
             apply_item(
@@ -1442,6 +1502,7 @@ fn simulate(
                 mut result,
                 wrote,
                 tree,
+                coord,
             }) => {
                 let address = result["address"]
                     .as_str()
@@ -1454,8 +1515,19 @@ fn simulate(
                     written += 1;
                 }
                 card_written |= wrote;
-                if wrote && !track_moves {
+                if wrote && !track_moves && !is_connection_batch_tool(tool) {
                     changed.insert(address.to_string());
+                }
+                if !replay
+                    && tool == "create_connection_card"
+                    && let Some(touched) = touched_card_ids.as_deref_mut()
+                {
+                    if let Some(card_id) = card_id {
+                        touched.push(card_id.to_string());
+                    }
+                    if let Some(displaced) = coord.as_ref().and_then(|c| c.displaced_card_id.as_ref()) {
+                        touched.push(displaced.clone());
+                    }
                 }
                 if let Some(follow) = follow.as_mut() {
                     if let Some(applied) = tree {
@@ -1482,6 +1554,29 @@ fn simulate(
                             }
                             true
                         });
+                    } else if let Some(coord) = coord {
+                        if !coord.deleted.is_empty() {
+                            follow.removed(&coord.deleted);
+                        }
+                        if !coord.filing_moves.is_empty() {
+                            follow.renamed(&coord.filing_moves);
+                        }
+                        if !coord.deleted.is_empty() || !coord.filing_moves.is_empty() {
+                            refs.retain(|name, bound| {
+                                if coord.deleted.contains(bound.as_str()) {
+                                    gone.insert(name.clone());
+                                    verified_history.remove(name);
+                                    if let Some(card_id) = ref_ids.get(name) {
+                                        made.remove(card_id);
+                                    }
+                                    return false;
+                                }
+                                if let Some(new) = coord.filing_moves.get(bound.as_str()) {
+                                    *bound = new.clone();
+                                }
+                                true
+                            });
+                        }
                     } else if !replay && shifting {
                         let mapping = serde_json::from_value(result["moved"].clone())
                             .context("invalid Side-before filing mapping")?;
@@ -1514,52 +1609,56 @@ fn simulate(
                     }
                 }
                 historical_refs.insert(client_ref.to_string(), address.to_string());
-                if let Some(card_id) = card_id {
-                    let binding = &result["client_binding"];
-                    if binding["ref"] != client_ref
-                        || binding["card_id"] != card_id
-                        || binding["address_at_execution"] != address
-                    {
-                        bail!("invalid Card identity in receipt `{op_key}`");
-                    }
-                    // A successful preview item has already released its savepoint here.
-                    if !replay
-                        && tool == "create_successor"
-                        && let Some(touched) = touched_card_ids.as_deref_mut()
-                    {
-                        touched.push(card_id.to_string());
-                    }
-                    // Preserve the identity token for an exact replay even if its Card is retired.
-                    // Only a live lookup can make it available to a new item or a write scope.
-                    ref_ids.insert(client_ref.to_string(), card_id.to_string());
-                    if let Some(live) = receipt_address(tx, &result)? {
-                        // Replay can resolve references for other items. Growing the Card still
-                        // requires this connection to have scope for the original create.
-                        if created
-                            && (!replay
-                                || replay_scope_args(tx, tool, raw, &result, &refs)?
-                                    .is_some_and(|arguments| {
-                                        scope.check(tx, tool, &arguments, &made).is_ok()
-                                    }))
+                if has_card_output(tool, raw) {
+                    if let Some(card_id) = card_id {
+                        let binding = &result["client_binding"];
+                        if binding["ref"] != client_ref
+                            || binding["card_id"] != card_id
+                            || binding["address_at_execution"] != address
                         {
-                            made.insert(card_id.to_string());
+                            bail!("invalid Card identity in receipt `{op_key}`");
                         }
-                        refs.insert(client_ref.to_string(), live);
-                        verified_history.insert(client_ref.to_string(), address.to_string());
-                    } else {
-                        gone.insert(client_ref.to_string());
+                        // A successful preview item has already released its savepoint here.
+                        if !replay
+                            && tool == "create_successor"
+                            && let Some(touched) = touched_card_ids.as_deref_mut()
+                        {
+                            touched.push(card_id.to_string());
+                        }
+                        // Preserve the identity token for an exact replay even if its Card is retired.
+                        // Only a live lookup can make it available to a new item or a write scope.
+                        ref_ids.insert(client_ref.to_string(), card_id.to_string());
+                        if let Some(live) = receipt_address(tx, &result)? {
+                            // Replay can resolve references for other items. Growing the Card still
+                            // requires this connection to have scope for the original create.
+                            if created
+                                && (!replay
+                                    || replay_scope_args(tx, tool, raw, &result, &refs)?
+                                        .is_some_and(|arguments| {
+                                            scope.check(tx, tool, &arguments, &made).is_ok()
+                                        }))
+                            {
+                                made.insert(card_id.to_string());
+                            }
+                            refs.insert(client_ref.to_string(), live);
+                            verified_history.insert(client_ref.to_string(), address.to_string());
+                        } else {
+                            gone.insert(client_ref.to_string());
+                        }
+                        if (preview || track_moves)
+                            && let Some(expected) = result["after_fingerprint"].as_str()
+                        {
+                            drafts.insert(
+                                card_id.to_string(),
+                                Draft {
+                                    op_key: op_key.to_string(),
+                                    fingerprint: expected.to_string(),
+                                },
+                            );
+                        }
                     }
-                    if (preview || track_moves)
-                        && let Some(expected) = result["after_fingerprint"].as_str()
-                    {
-                        drafts.insert(
-                            card_id.to_string(),
-                            Draft {
-                                op_key: op_key.to_string(),
-                                fingerprint: expected.to_string(),
-                            },
-                        );
-                    }
+                } else if is_identity_delete(tool, raw) {
+                    gone.insert(client_ref.to_string());
                 }
                 let fields = result
                     .as_object_mut()
@@ -1767,7 +1866,8 @@ fn apply_item(
     } else {
         None
     };
-    let (mut result, wrote, tree) = if tree_dispatch {
+    let card_output = has_card_output(tool, &arguments);
+    let (mut result, wrote, tree, coord, coord_live_sources) = if tree_dispatch {
         let applied = crate::tree_ops::apply_tx(root, conn, access, tool, &arguments, changes)?;
         let mut result = json!({
             "address": applied.address,
@@ -1777,7 +1877,46 @@ fn apply_item(
             "plan": applied.lines,
         });
         applied.accepted.attach(&mut result);
-        (result, applied.changed, Some(applied))
+        (result, applied.changed, Some(applied), None, Vec::new())
+    } else if is_identity_delete(tool, &arguments) {
+        let (result, deleted, mapping, changed_live_sources) =
+            crate::ops::delete_identity_tx_into(
+                conn,
+                access,
+                &arguments,
+                changes,
+                &mut |_, _, _| Ok(None),
+                None,
+            )?;
+        (
+            result,
+            true,
+            None,
+            Some(CoordEffect {
+                deleted,
+                filing_moves: mapping,
+                displaced_card_id: None,
+            }),
+            changed_live_sources,
+        )
+    } else if is_connection_batch_tool(tool) {
+        let batch =
+            crate::connection::apply_batch_tx(root, conn, access, tool, &arguments, changes)?;
+        let mut result = batch.value;
+        if result.get("address").and_then(Value::as_str).is_none() {
+            result["address"] = json!(batch.address);
+        }
+        (
+            result,
+            batch.changed,
+            None,
+            Some(CoordEffect {
+                deleted: BTreeSet::new(),
+                filing_moves: batch.filing_moves,
+                displaced_card_id: batch.displaced_card_id,
+            }),
+            batch.changed_live_sources,
+        )
     } else {
         let before = if tool == "edit_card" {
             let at = arguments["at"].as_str().context("missing edit at")?;
@@ -1845,15 +1984,13 @@ fn apply_item(
             changes.resync(conn, at)?;
         }
         result["before_fingerprint"] = json!(before);
-        (result, wrote, None)
+        (result, wrote, None, None, Vec::new())
     };
 
     if let Some(parent_card_id) = parent_card_id {
         result["parent_card_id"] = json!(parent_card_id);
     }
-    let has_card_output = !tree_dispatch
-        || matches!(tool, "insert_card" | "move_card" | "move_span" | "indent" | "outdent");
-    if has_card_output {
+    if card_output {
         let address = result["address"]
             .as_str()
             .context("write result missing address")?;
@@ -1889,6 +2026,12 @@ fn apply_item(
                 record_rewrite(card_id, draft, at)?;
             }
         }
+    } else if !coord_live_sources.is_empty() {
+        for (card_id, at) in &coord_live_sources {
+            if let Some(draft) = verified.get(card_id.as_str()) {
+                record_rewrite(card_id, draft, at)?;
+            }
+        }
     } else {
         for (card_id, draft) in verified {
             if let Some(at) = crate::coord::address_of_card_id(conn, card_id)? {
@@ -1899,7 +2042,7 @@ fn apply_item(
     if !rewrites.is_empty() {
         result["draft_rewrites"] = Value::Object(rewrites);
     }
-    if !preview && wrote && (tree.is_some() || result.get("moved").is_some()) {
+    if !preview && wrote && (tree.is_some() || coord.is_some() || result.get("moved").is_some()) {
         // The batch fills this from the finalized transaction revision.
         result["archive_revision"] = Value::Null;
     }
@@ -1913,6 +2056,7 @@ fn apply_item(
         result,
         wrote,
         tree,
+        coord,
     })
 }
 

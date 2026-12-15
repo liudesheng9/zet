@@ -16,7 +16,7 @@ paths:
   - "tests/tree_models_and_reads.rs"
   - ".mcp.json"
 synced: cbd3c82ebe3b
-updated: 2026-12-13
+updated: 2026-12-15
 ---
 
 # MCP server
@@ -651,4 +651,5 @@ The Lock paragraph itself is checked end to end by `scripts/book-digest/tests/ag
 - `2026-12-06` — `read::titles` (`export_titles` in `src/read.rs`) now reads stored `card_title` and `is_restatement` columns via SQL `CASE WHEN card_title IS NULL OR is_restatement IS NULL THEN text ELSE '' END` so steady archives skip parsing every Card body, while legacy NULL rows still fall back to `parse_card_text`.
 - `2026-11-01` — zt **0.53.1**: the read-reply limit (`reply_bytes`, 8 MiB) is per connection: a program client may raise it for its own `zt mcp` process with `ZT_READ_LIMIT_BYTES` (8–256 MiB; a value below the default keeps the default). LLM clients keep 8 MiB, so a tool result stays small. zt-check's MCP client (used by zt-digest) asks for 64 MiB, because the 4,400-Card tree of atkinson2015lectures was an 8.8 MB `get_tree` reply without bodies. Test `a_program_client_may_raise_the_reply_limit_for_its_connection`.
 - `2026-12-11` — **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`): `src/scope.rs` enforces Literature write isolation (`literature_target` parses `place:`/`handle`/`~` strictly before `/`), blocking edits, links, and indirect Citation-key renames touching attached subtrees (`Hart1995~1`); `src/read.rs` excludes Connection trees from `zone: "literature"` (`export_titles` / `list_trees`) while serving them under `zone: "connection"`; `src/mcp.rs` exposes `attached_to` in `create_connection_tree` and `seed_connection_tree` schemas.
+- `2026-12-15` — **Connection & Coordinate tools in `apply_batch`**: `src/mcp.rs` exposes `create_connection_card`, `move_placement`, `move_coordinate`, `reorder_coordinates`, `detach_coordinate`, and `card_id`-based `delete_card` in `apply_batch`'s `tool` schema enum and description.
 

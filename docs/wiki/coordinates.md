@@ -13,7 +13,7 @@ paths:
   - "tests/literature_subtrees.rs"
   - "tests/multi_coord_*.rs"
 synced: cbd3c82ebe3b
-updated: 2026-12-13
+updated: 2026-12-15
 ---
 
 # First-class multi-coordinate Cards and Connection trees
@@ -164,3 +164,4 @@ cargo test --bin zt gui::tests::the_connection
 - 2026-12-11: **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`, schema v5): `Handle` & `Coordinate` grammar extended with attached subtree handles (`<citation_key>~<n>`, `<key>~<n>#<m>`, `<key>~<n>/<k>`); `trees` adds `attached_tree_id`, `subtree_num`, `next_subtree_seq`; atomic per-book subtree allocation; Citation-key rename & Literature refile cascade across attached subtree handles while keeping `~` handles permanent; lock triggers & `tree_lock` member validation across both standalone and attached handles; parent book delete / `--keep-root` refusal while any attached subtree exists (`tests/literature_subtrees.rs`).
 - 2026-12-11: **Literature Subtree Highlighting & Station Lag Fix** (`docs/literature-subtree-highlighting-lag-proposal.en.md`): replaced the N-hop `coord::coordinate_path` loop in `src/coord.rs` with a single `WITH RECURSIVE ancestors` CTE preserving all 5 integrity checks (cycle, missing parent, cross-tree parent, non-root chain end, missing parent slot); added `"edge": row.edge.id()` to `connection::card_places_lightweight_with_styles` (`src/connection.rs`).
 - 2026-12-11: **MC3 admits a book's own subtree Cards** (zt 0.78.0): `check_admission` and `check_literature_survivors` in `src/connection.rs` call `literature_owns`, so a Card filed in `<key>~k` may take Secondary Coordinates in `<key>` (`tests/literature_subtrees.rs::mc3_a_book_admits_repeated_coordinates_of_its_own_subtree_cards_only`).
+- `2026-12-15`: **Connection/Coordinate batching in `apply_batch`**: `src/connection.rs` adds `connection::apply_batch_tx` and `BatchCoordResult` to execute `create_connection_card`, `move_placement`, `move_coordinate`, `reorder_coordinates`, and `detach_coordinate` inside a single `apply_batch` transaction (sharing `link_index::Changes` and omitting per-op `coordinates` arrays when `in_batch == true`); `station_in` resolves Connection Handles (`coord::is_handle`) via `card_handles JOIN card_identity` so `@@client_ref` parent->child chaining works inside Connection batches (`tests/structural_batch.rs`).

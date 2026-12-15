@@ -1,12 +1,13 @@
 // Step 7. Give each Literature Card its original-text Cards as Side successors: Secondary Coordinates
 // of the subtree Cards, appended after the Card's own Side successors (needs zt 0.78.0, MC3).
 // One original-text Card may stand under several Literature Cards. Idempotent: a target already
-// under the Card is skipped; --prune also detaches original-text Coordinates links.json no longer names.
-// usage: node sides.mjs <key> [--work <dir>] [--dry] [--prune]
+// under the Card is skipped; --prune also detaches original-text Coordinates links.json no longer names
+// (batched via apply_batch in chunks <=64 when supported by zt).
+// usage: node sides.mjs <key> [--work <dir>] [--dry] [--prune] [--allow-slow-serial]
 import crypto from 'node:crypto'
-import { args, connect, read, write, has, db } from './lib.mjs'
+import { args, connect, read, write, has, db, chunkBatchItems } from './lib.mjs'
 
-const { key, work, flags } = args('usage: node sides.mjs <key> [--work <dir>] [--dry] [--prune]')
+const { key, work, flags } = args('usage: node sides.mjs <key> [--work <dir>] [--dry] [--prune] [--allow-slow-serial]')
 const links = read(work, 'links.json')
 const state = read(work, 'state.json')
 const sub = read(work, 'subtree.json')
@@ -20,10 +21,11 @@ const placed = d.prepare(`select c.coord_id, c.card_id from coordinates c
   where c.tree_id = ? and c.parent_coord_id = ? and c.edge = 'side' and f.tree_id = ?`)
 const cardOf = d.prepare('select i.card_id from card_identity i join coordinates f on f.coord_id = i.filing_coord_id where f.coord_id = ?')
 
-const z = flags.has('--dry') ? null : await connect()
 const done = has(work, 'sides-done.json') ? read(work, 'sides-done.json') : {}
-let added = 0, pruned = 0, cards = 0
 const faults = []
+const addOps = []
+const pruneOps = []
+let cards = 0
 for (const [at, ids] of Object.entries(links)) {
   const host = filing.get(at)
   if (!host) { faults.push(`${at}: no such Card`); continue }
@@ -35,25 +37,79 @@ for (const [at, ids] of Object.entries(links)) {
   const stale = have.filter((r) => !wantCards.has(r.card_id))
   if (!missing.length && !(flags.has('--prune') && stale.length)) continue
   cards++
-  if (flags.has('--dry')) { added += missing.length; pruned += flags.has('--prune') ? stale.length : 0; continue }
-  if (missing.length) {
-    const handles = missing.map((id) => state[id].handle)
-    const op = crypto.createHash('sha1').update(`${SUB}|${at}|${handles.join(',')}`).digest('hex').slice(0, 16)
-    const r = await z.call('add_coordinates', { tree: key, parent: at, edge: 'side', targets: handles, op_key: `orig-side-${op}` })
-    if (r.error || !r.value?.applied) { faults.push(`${at}: ${JSON.stringify(r.error ?? r.value).slice(0, 300)}`); break }
-    added += r.value.added.length
-    done[at] = [...(done[at] || []), ...r.value.added.map((x) => x.coord)]
-  }
+  if (missing.length) addOps.push({ at, handles: missing.map((id) => state[id].handle) })
   if (flags.has('--prune')) {
-    for (const s of stale) {
-      const plan = await z.call('detach_coordinate', { coord_id: s.coord_id, children: 'reattach', reattach_to: host.coord })
-      const v = plan.value
-      const r = v && v.applied === false ? await z.call('detach_coordinate', { coord_id: s.coord_id, children: 'reattach', reattach_to: host.coord, confirm: v.confirm, plan_hash: v.plan_hash, expected_revision: v.expected_revision }) : plan
-      if (r.error) faults.push(`${at} prune ${s.coord_id}: ${JSON.stringify(r.error).slice(0, 300)}`); else pruned++
-    }
+    for (const s of stale) pruneOps.push({ at, coord_id: s.coord_id, reattach_to: host.coord })
   }
-  if (cards % 50 === 0) { write(work, 'sides-done.json', done); console.log(new Date().toISOString(), cards, at) }
 }
+
+if (flags.has('--dry')) {
+  const added = addOps.reduce((s, x) => s + x.handles.length, 0)
+  const pruned = pruneOps.length
+  const estBatchedSec = Math.max(1, Math.round(addOps.length * 0.08 + Math.ceil(pruned / 64) * 0.6))
+  const estSerialSec = Math.round(addOps.length * 0.08 + pruned * 2.5)
+  console.log(JSON.stringify({
+    dry: true, cardsChanged: cards, added, pruned,
+    estimatedWallSecondsBatched: estBatchedSec, estimatedWallSecondsSerial: estSerialSec,
+    faults,
+  }, null, 1))
+  d.close?.()
+  process.exit(0)
+}
+
+const z = await connect()
+const supported = await z.batchTools()
+const canBatchDetach = supported.has('detach_coordinate')
+if (!canBatchDetach && pruneOps.length > 50 && !flags.has('--allow-slow-serial')) {
+  console.error(`SLOW-TRAP GUARD: ${pruneOps.length} unbatched detach_coordinate prune op(s) (~${Math.max(1, Math.round(pruneOps.length * 2.5 / 60))} min serial) because connected zt lacks detach_coordinate in apply_batch. Rebuild/install updated zt, or pass --allow-slow-serial.`)
+  z.close()
+  d.close?.()
+  process.exit(3)
+}
+
+let added = 0, pruned = 0, processed = 0
+for (const { at, handles } of addOps) {
+  const op = crypto.createHash('sha1').update(`${SUB}|${at}|${handles.join(',')}`).digest('hex').slice(0, 16)
+  const r = await z.call('add_coordinates', { tree: key, parent: at, edge: 'side', targets: handles, op_key: `orig-side-${op}` })
+  if (r.error || !r.value?.applied) { faults.push(`${at}: ${JSON.stringify(r.error ?? r.value).slice(0, 300)}`); break }
+  added += r.value.added.length
+  done[at] = [...(done[at] || []), ...r.value.added.map((x) => x.coord)]
+  processed++
+  if (processed % 50 === 0) { write(work, 'sides-done.json', done); console.log(new Date().toISOString(), processed, at) }
+}
+
+if (pruneOps.length) {
+  const safeKey = key.replace(/[^A-Za-z0-9_.-]/g, '_') || 'book'
+  const runTag = crypto.createHash('sha1').update(pruneOps.map((p) => p.coord_id).join(',')).digest('hex').slice(0, 12)
+  const singleDetach = async (p) => {
+    const plan = await z.call('detach_coordinate', { coord_id: p.coord_id, children: 'reattach', reattach_to: p.reattach_to })
+    const v = plan.value
+    const r = v && v.applied === false ? await z.call('detach_coordinate', { coord_id: p.coord_id, children: 'reattach', reattach_to: p.reattach_to, confirm: v.confirm, plan_hash: v.plan_hash, expected_revision: v.expected_revision }) : plan
+    if (r.error) faults.push(`${p.at} prune ${p.coord_id}: ${JSON.stringify(r.error).slice(0, 300)}`); else pruned++
+  }
+  if (canBatchDetach) {
+    const items = pruneOps.map((p, i) => ({
+      op_key: `origprune-${runTag}/${safeKey}/1/detach/${p.coord_id}`,
+      client_ref: `p_${i}`,
+      tool: 'detach_coordinate',
+      arguments: { coord_id: p.coord_id, children: 'reattach', reattach_to: p.reattach_to },
+      _meta: p,
+    }))
+    for (const chunk of chunkBatchItems(items, 64, 900 * 1024)) {
+      const payload = chunk.map(({ _meta, ...rest }) => rest)
+      const preview = await z.call('apply_batch', { items: payload, preview: true, lean: true })
+      if (!preview.error && preview.value?.complete && preview.value?.plan_hash) {
+        const res = await z.call('apply_batch', { items: payload, confirm: preview.value.plan_hash })
+        if (!res.error && res.value?.applied) { pruned += chunk.length; continue }
+      }
+      for (const entry of chunk) await singleDetach(entry._meta)
+    }
+  } else {
+    for (const p of pruneOps) await singleDetach(p)
+  }
+}
+
 write(work, 'sides-done.json', done)
-z?.close()
-console.log(JSON.stringify({ dry: flags.has('--dry'), cardsChanged: cards, added, pruned, faults }, null, 1))
+z.close()
+d.close?.()
+console.log(JSON.stringify({ dry: false, cardsChanged: cards, added, pruned, faults }, null, 1))

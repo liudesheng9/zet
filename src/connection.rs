@@ -609,6 +609,22 @@ fn station_in(conn: &Connection, shape: &TreeShape, text: &str) -> Result<Placem
         .or_else(|| shape.by_id.get(text).map(|p| &p.coord_id))
     {
         Some(id) => shape.by_id[id].clone(),
+        None if coord::is_handle(text) => {
+            let filing_id: Option<String> = conn
+                .query_row(
+                    "SELECT i.filing_coord_id FROM card_handles h
+                     JOIN card_identity i ON i.card_id = h.card_id
+                     WHERE h.handle = ?1 AND i.status = 'live'",
+                    [text],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            match filing_id.and_then(|id| shape.by_id.get(&id).cloned()) {
+                Some(row) => row,
+                None => coord::resolve_coord(conn, text)?,
+            }
+        }
         None => coord::resolve_coord(conn, text)?,
     };
     if row.tree_id != shape.tree.tree_id {
@@ -1609,30 +1625,72 @@ fn allocate_native_handle(conn: &Connection, tree: &TreeRecord) -> Result<(u64, 
     Ok((local, format!("{}#{local}", tree.public_key)))
 }
 
+pub(crate) struct BatchCoordResult {
+    pub(crate) value: Value,
+    pub(crate) address: String,
+    pub(crate) changed: bool,
+    pub(crate) filing_moves: BTreeMap<String, String>,
+    pub(crate) displaced_card_id: Option<String>,
+    pub(crate) changed_live_sources: Vec<(String, String)>,
+}
+
+pub(crate) fn apply_batch_tx(
+    root: &Path,
+    conn: &Connection,
+    access: Access,
+    tool: &str,
+    args: &Value,
+    changes: &mut crate::link_index::Changes,
+) -> Result<BatchCoordResult> {
+    match tool {
+        "create_connection_card" => create_native_into(root, conn, access, args, Some(changes)),
+        "move_placement" | "move_coordinate" => {
+            move_station_into(conn, access, tool, args, 0, Some(changes), true)
+        }
+        "reorder_coordinates" => {
+            reorder_coordinates_into(conn, access, tool, args, 0, Some(changes), true)
+        }
+        "detach_coordinate" => unplace_into(conn, access, tool, args, 0, Some(changes), true),
+        other => bail!("`{other}` is not a Connection batch operation"),
+    }
+}
+
 fn create_native(ctx: &mut Ctx) -> Result<Value> {
-    let conn = ctx.conn;
-    let tree = coord::resolve_tree(conn, arg_str(ctx.args, "tree")?)?;
-    ensure_host_writable(conn, ctx.access, &Host(tree.clone()))?;
-    let card_type = opt_str(ctx.args, "type")?
+    let batch = create_native_into(ctx.root, ctx.conn, ctx.access, ctx.args, None)?;
+    ctx.changed = batch.changed;
+    Ok(batch.value)
+}
+
+fn create_native_into(
+    root: &Path,
+    conn: &Connection,
+    access: Access,
+    args: &Value,
+    changes: Option<&mut crate::link_index::Changes>,
+) -> Result<BatchCoordResult> {
+    let tree = coord::resolve_tree(conn, arg_str(args, "tree")?)?;
+    ensure_host_writable(conn, access, &Host(tree.clone()))?;
+    let card_type = opt_str(args, "type")?
         .map(CardType::parse)
         .transpose()?
         .unwrap_or(CardType::Idea);
     ensure_native_type(card_type)?;
-    let title = opt_str(ctx.args, "title")?.unwrap_or_default();
-    let body = opt_str(ctx.args, "body")?.unwrap_or_default();
+    let title = opt_str(args, "title")?.unwrap_or_default();
+    let body = opt_str(args, "body")?.unwrap_or_default();
     let shape = shape_of(conn, &tree)?;
-    let slot = slot_arg(conn, &shape, ctx.args)?;
+    let slot = slot_arg(conn, &shape, args)?;
     let displaced = (slot.edge == EdgeKind::Direct)
         .then(|| shape.direct.get(&slot.parent))
         .flatten();
+    let displaced_card_id = displaced.map(|id| shape.by_id[id].card_id.clone());
     let affected = displaced.into_iter().cloned().collect();
-    let (_, decisions, missing) = gloss_review(&[&shape], &affected, ctx.args)?;
+    let (_, decisions, missing) = gloss_review(&[&shape], &affected, args)?;
     require_gloss_decisions(&missing)?;
-    let gloss = opt_str(ctx.args, "gloss")?
+    let gloss = opt_str(args, "gloss")?
         .map(|g| plain_line(g, "gloss", coord::GLOSS_MAX))
         .transpose()?;
     let text = crate::compose_card_text(title, body, "");
-    crate::artifact::require_present(ctx.root, &text)?;
+    crate::artifact::require_present(root, &text)?;
     let (local, handle) = allocate_native_handle(conn, &tree)?;
     let accepted = crate::gate::check_proposed(
         conn,
@@ -1677,9 +1735,12 @@ fn create_native(ctx: &mut Ctx) -> Result<Value> {
         gloss.as_deref(),
     )?;
     apply_glosses(conn, &decisions)?;
-    crate::link_index::sync_source(conn, &handle)?;
+    if let Some(changes) = changes {
+        changes.resync(conn, &handle)?;
+    } else {
+        crate::link_index::sync_source(conn, &handle)?;
+    }
     let shape = shape_of(conn, &tree)?;
-    ctx.changed = true;
     let mut value = coordinate_result(&shape.by_id[&coord_id], &shape, &handle, true);
     value["applied"] = json!(true);
     value["address"] = json!(handle);
@@ -1688,7 +1749,14 @@ fn create_native(ctx: &mut Ctx) -> Result<Value> {
     value["card_id"] = json!(card_id);
     value["changed"] = json!(true);
     accepted.attach(&mut value);
-    Ok(value)
+    Ok(BatchCoordResult {
+        value,
+        address: handle,
+        changed: true,
+        filing_moves: BTreeMap::new(),
+        displaced_card_id,
+        changed_live_sources: Vec::new(),
+    })
 }
 
 fn edit_gloss(ctx: &mut Ctx) -> Result<Value> {
@@ -1839,39 +1907,60 @@ fn changed_parents(before: &[&TreeShape], after: &[&TreeShape]) -> BTreeSet<Stri
 }
 
 fn move_station(ctx: &mut Ctx) -> Result<Value> {
-    let conn = ctx.conn;
-    let (moving, host) = station_arg(conn, ctx.args)?;
+    let batch = move_station_into(
+        ctx.conn,
+        ctx.access,
+        ctx.tool,
+        ctx.args,
+        ctx.revision,
+        None,
+        false,
+    )?;
+    ctx.changed = batch.changed;
+    Ok(batch.value)
+}
+
+fn move_station_into(
+    conn: &Connection,
+    access: Access,
+    tool: &str,
+    args: &Value,
+    revision: u64,
+    changes: Option<&mut crate::link_index::Changes>,
+    in_batch: bool,
+) -> Result<BatchCoordResult> {
+    let (moving, host) = station_arg(conn, args)?;
     let source = &host.0;
-    if ctx.tool == "move_placement" && source.role != TreeRole::Connection {
+    if tool == "move_placement" && source.role != TreeRole::Connection {
         bail!("move_placement is for Connection trees; use move_coordinate for other trees");
     }
-    ensure_host_writable(conn, ctx.access, &host)?;
+    ensure_host_writable(conn, access, &host)?;
     if moving.edge == EdgeKind::Root {
         bail!("the defining root Coordinate does not move");
     }
     let from = shape_of(conn, source)?;
-    let destination = ctx.args.get("destination").unwrap_or(ctx.args);
+    let destination = args.get("destination").unwrap_or(args);
     let target = opt_str(destination, "tree")?
         .map(|at| coord::resolve_any_tree(conn, at))
         .transpose()?
         .unwrap_or_else(|| source.clone());
     let cross_tree = target.tree_id != source.tree_id;
-    if ctx.tool == "move_placement" && target.role != TreeRole::Connection {
+    if tool == "move_placement" && target.role != TreeRole::Connection {
         bail!("move_placement is for Connection trees; use move_coordinate for other trees");
     }
-    ensure_host_writable(conn, ctx.access, &Host(target.clone()))?;
+    ensure_host_writable(conn, access, &Host(target.clone()))?;
     let to = if cross_tree {
         shape_of(conn, &target)?
     } else {
         from.clone()
     };
     let slot = slot_arg(conn, &to, destination)?;
-    let mode = opt_str(ctx.args, "mode")?;
+    let mode = opt_str(args, "mode")?;
     let span_end = if mode == Some("span") {
         let end = station_in(
             conn,
             &from,
-            required_alias(ctx.args, &["through_coord_id", "span_end_coord_id"])?,
+            required_alias(args, &["through_coord_id", "span_end_coord_id"])?,
         )?;
         if end.edge == EdgeKind::Root {
             bail!("a move span cannot include the defining root Coordinate");
@@ -1882,7 +1971,7 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
     };
     let branch = match mode {
         Some("subtree" | "alone" | "span") => false,
-        None => ctx.tool == "move_placement",
+        None => tool == "move_placement",
         Some(other) => bail!("unknown move mode `{other}`; expected subtree, alone or span"),
     };
     let alone = mode == Some("alone");
@@ -1907,7 +1996,7 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
     }
     if moved.contains(&slot.parent)
         || !cross_tree
-            && (span_end.is_some() || ctx.tool == "move_coordinate" && alone)
+            && (span_end.is_some() || tool == "move_coordinate" && alone)
             && from.subtree(&moving.coord_id).contains(&slot.parent)
     {
         bail!("coordinate cycle: cannot move a Coordinate under itself or its descendant");
@@ -1926,13 +2015,25 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
                 && slot.explicit.is_none()
                 && from.side.get(old_parent).and_then(|ids| ids.last()) == Some(&moving.coord_id));
     if same_slot {
-        if opt_str(ctx.args, "confirm")?.is_some() {
+        if !in_batch && opt_str(args, "confirm")?.is_some() {
             bail!("stale plan: the Coordinate is already at that slot");
         }
-        return Ok(
-            json!({"applied": true, "coord_id": moving.coord_id, "placement_id": moving.coord_id,
-            "coord": from.coord[&moving.coord_id], "changed": false}),
-        );
+        let identity = coord::identity(conn, &moving.card_id)?.context("unknown Card identity")?;
+        let address = identity.last_address;
+        let mut value = json!({"applied": true, "coord_id": moving.coord_id, "placement_id": moving.coord_id,
+            "coord": from.coord[&moving.coord_id], "changed": false});
+        if in_batch {
+            value["address"] = json!(address);
+            value["card_id"] = json!(moving.card_id);
+        }
+        return Ok(BatchCoordResult {
+            value,
+            address,
+            changed: false,
+            filing_moves: BTreeMap::new(),
+            displaced_card_id: None,
+            changed_live_sources: Vec::new(),
+        });
     }
     if slot.before.as_ref().is_some_and(|id| moved.contains(id)) {
         bail!("`before` cannot name a moving Coordinate");
@@ -1969,7 +2070,7 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
                     return Err(filing_displacement(filing, "change the Home tree"));
                 }
                 let card = live_card(conn, &row.card_id)?.0;
-                check_filing_destination(conn, ctx.access, &card, source, &target)?;
+                check_filing_destination(conn, access, &card, source, &target)?;
                 check_literature_survivors(conn, &row.card_id, &target, &moved)?;
                 cross_tree_filing_changes.push(FilingChange {
                     card_id: filing.card_id.clone(),
@@ -2120,7 +2221,7 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
         .filter(|id| filings.contains_key(id))
         .collect();
     let affected = changed_parents(&before_shapes, &after_shapes);
-    let (review, decisions, missing) = gloss_review(&before_shapes, &affected, ctx.args)?;
+    let (review, decisions, missing) = gloss_review(&before_shapes, &affected, args)?;
     let (mapping, mut filing_changes) = filing_path_changes(
         conn,
         &before_shapes,
@@ -2153,7 +2254,7 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
     if !filing_changes.is_empty() {
         crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Filing(&filing_changes))?;
     }
-    check_filing_mapping(conn, ctx.access, &mapping)?;
+    check_filing_mapping(conn, access, &mapping)?;
     if !repositioned.is_empty() {
         let ids: Vec<_> = repositioned.iter().map(|row| row.coord_id.clone()).collect();
         park(conn, &from, &ids)?;
@@ -2170,8 +2271,10 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
             )?;
         }
     }
-    let mut changes = crate::link_index::Changes::default();
-    write_filing_mapping(conn, &mapping, &mut changes)?;
+    let mut local_changes = crate::link_index::Changes::default();
+    let finish_local = changes.is_none();
+    let changes_ref = changes.unwrap_or(&mut local_changes);
+    write_filing_mapping(conn, &mapping, changes_ref)?;
     for card in &moved_filings {
         check_refile_gate(conn, card)?;
     }
@@ -2190,27 +2293,39 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
     let effects = json!({"moved": moved, "gloss_review": review, "filing_moves": mapping,
         "connections_unchanged": internal.iter().map(|e| &e.connection_id).collect::<Vec<_>>(),
         "connections_deleted": boundary.iter().map(|e| &e.connection_id).collect::<Vec<_>>()});
-    if let Some(plan) = ctx.confirmed("move", &lines, &effects)? {
-        return Ok(plan);
+    if !in_batch
+        && let Some(plan) = confirm_plan(conn, tool, args, revision, "move", &lines, &effects)?
+    {
+        return Ok(BatchCoordResult {
+            value: plan,
+            address: String::new(),
+            changed: false,
+            filing_moves: BTreeMap::new(),
+            displaced_card_id: None,
+            changed_live_sources: Vec::new(),
+        });
     }
-    if !boundary.is_empty() && opt_str(ctx.args, "boundary_edges")? != Some("delete") {
+    if !boundary.is_empty() && opt_str(args, "boundary_edges")? != Some("delete") {
         bail!("cross-tree move has boundary connections; pass boundary_edges: delete");
     }
     require_gloss_decisions(&missing)?;
     apply_glosses(conn, &decisions)?;
-    if !mapping.is_empty() {
-        changes.finish(conn)?;
+    if finish_local && !mapping.is_empty() {
+        local_changes.finish(conn)?;
     }
     let identity = coord::identity(conn, &moving.card_id)?.context("unknown Card identity")?;
     let address = identity.last_address;
     let is_filing = identity.filing_coord_id.as_deref() == Some(moving.coord_id.as_str());
     let mut result = coordinate_result(&after.by_id[&moving.coord_id], &after, &address, is_filing);
+    if in_batch {
+        result["address"] = json!(address);
+    }
     result["applied"] = json!(true);
     result["changed"] = json!(true);
     result["connections_unchanged"] = json!(internal.len());
     result["connections_deleted"] = effects["connections_deleted"].clone();
     result["gloss_reviewed"] = json!(decisions.keys().collect::<Vec<_>>());
-    if ctx.tool == "move_placement" {
+    if !in_batch && tool == "move_placement" {
         result["coordinates"] = json!(
             after
                 .order
@@ -2221,21 +2336,48 @@ fn move_station(ctx: &mut Ctx) -> Result<Value> {
                 .collect::<Vec<_>>()
         );
     }
-    ctx.changed = true;
-    Ok(result)
+    Ok(BatchCoordResult {
+        value: result,
+        address,
+        changed: true,
+        filing_moves: mapping,
+        displaced_card_id: None,
+        changed_live_sources: Vec::new(),
+    })
 }
 
 fn reorder_coordinates(ctx: &mut Ctx) -> Result<Value> {
-    let conn = ctx.conn;
-    let tree = coord::resolve_any_tree(conn, arg_str(ctx.args, "tree")?)?;
-    ensure_host_writable(conn, ctx.access, &Host(tree.clone()))?;
+    let batch = reorder_coordinates_into(
+        ctx.conn,
+        ctx.access,
+        ctx.tool,
+        ctx.args,
+        ctx.revision,
+        None,
+        false,
+    )?;
+    ctx.changed = batch.changed;
+    Ok(batch.value)
+}
+
+fn reorder_coordinates_into(
+    conn: &Connection,
+    access: Access,
+    tool: &str,
+    args: &Value,
+    revision: u64,
+    changes: Option<&mut crate::link_index::Changes>,
+    in_batch: bool,
+) -> Result<BatchCoordResult> {
+    let tree = coord::resolve_any_tree(conn, arg_str(args, "tree")?)?;
+    ensure_host_writable(conn, access, &Host(tree.clone()))?;
     let shape = shape_of(conn, &tree)?;
     let parent = station_in(
         conn,
         &shape,
-        required_alias(ctx.args, &["parent_coord_id", "parent_coord", "parent"])?,
+        required_alias(args, &["parent_coord_id", "parent_coord", "parent"])?,
     )?;
-    let order = ctx.args["order"]
+    let order = args["order"]
         .as_array()
         .context("order must list the Side children")?
         .iter()
@@ -2259,10 +2401,21 @@ fn reorder_coordinates(ctx: &mut Ctx) -> Result<Value> {
         bail!("order must name every Side child of the parent exactly once");
     }
     if order.as_slice() == siblings {
-        if opt_str(ctx.args, "confirm")?.is_some() {
+        if !in_batch && opt_str(args, "confirm")?.is_some() {
             bail!("stale plan: the Side children already have this order");
         }
-        return Ok(json!({"applied": true, "changed": false, "order": order}));
+        let mut value = json!({"applied": true, "changed": false, "order": order});
+        if in_batch {
+            value["address"] = json!(tree.handle());
+        }
+        return Ok(BatchCoordResult {
+            value,
+            address: tree.handle(),
+            changed: false,
+            filing_moves: BTreeMap::new(),
+            displaced_card_id: None,
+            changed_live_sources: Vec::new(),
+        });
     }
     let filings = snapshot_filings(conn, &[&shape])?;
     let repositioned: BTreeMap<_, _> = order
@@ -2305,41 +2458,89 @@ fn reorder_coordinates(ctx: &mut Ctx) -> Result<Value> {
     if !filing_changes.is_empty() {
         crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::Filing(&filing_changes))?;
     }
-    check_filing_mapping(conn, ctx.access, &mapping)?;
+    check_filing_mapping(conn, access, &mapping)?;
     let mut lines = vec![format!(
         "reorder {} Side Coordinates of {}",
         order.len(),
         shape.coord[&parent.coord_id]
     )];
     append_filing_changes(&mut lines, &mapping);
-    if let Some(plan) = ctx.confirmed(
-        "reorder",
-        &lines,
-        &json!({"order": order, "filing_moves": mapping}),
-    )? {
-        return Ok(plan);
+    if !in_batch
+        && let Some(plan) = confirm_plan(
+            conn,
+            tool,
+            args,
+            revision,
+            "reorder",
+            &lines,
+            &json!({"order": order, "filing_moves": mapping}),
+        )?
+    {
+        return Ok(BatchCoordResult {
+            value: plan,
+            address: String::new(),
+            changed: false,
+            filing_moves: BTreeMap::new(),
+            displaced_card_id: None,
+            changed_live_sources: Vec::new(),
+        });
     }
     let ids: Vec<_> = repositioned.keys().map(|&id| id.to_string()).collect();
     park(conn, &shape, &ids)?;
     for (id, row) in repositioned {
         set_position(conn, id, &tree, &parent.coord_id, EdgeKind::Side, row.slot)?;
     }
-    apply_filing_mapping(conn, &mapping)?;
-    ctx.changed = true;
-    Ok(json!({"applied": true, "changed": true, "tree": tree.handle(), "order": order}))
+    if let Some(changes) = changes {
+        write_filing_mapping(conn, &mapping, changes)?;
+    } else {
+        apply_filing_mapping(conn, &mapping)?;
+    }
+    let mut value = json!({"applied": true, "changed": true, "tree": tree.handle(), "order": order});
+    if in_batch {
+        value["address"] = json!(tree.handle());
+    }
+    Ok(BatchCoordResult {
+        value,
+        address: tree.handle(),
+        changed: true,
+        filing_moves: mapping,
+        displaced_card_id: None,
+        changed_live_sources: Vec::new(),
+    })
 }
 
 fn unplace(ctx: &mut Ctx) -> Result<Value> {
-    let conn = ctx.conn;
-    let (row, host) = station_arg(conn, ctx.args)?;
-    ensure_host_writable(conn, ctx.access, &host)?;
+    let batch = unplace_into(
+        ctx.conn,
+        ctx.access,
+        ctx.tool,
+        ctx.args,
+        ctx.revision,
+        None,
+        false,
+    )?;
+    ctx.changed = batch.changed;
+    Ok(batch.value)
+}
+
+fn unplace_into(
+    conn: &Connection,
+    access: Access,
+    tool: &str,
+    args: &Value,
+    revision_arg: u64,
+    changes: Option<&mut crate::link_index::Changes>,
+    in_batch: bool,
+) -> Result<BatchCoordResult> {
+    let (row, host) = station_arg(conn, args)?;
+    ensure_host_writable(conn, access, &host)?;
     if row.edge == EdgeKind::Root {
         bail!("the defining root cannot be detached; use delete_card to remove the tree");
     }
     let tree = &host.0;
     let shape = shape_of(conn, tree)?;
     let subtree = shape.subtree(&row.coord_id);
-    let policy = opt_str(ctx.args, "children")?;
+    let policy = opt_str(args, "children")?;
     let removed = match policy {
         Some("detach") => subtree.clone(),
         Some("reattach") => vec![row.coord_id.clone()],
@@ -2347,7 +2548,7 @@ fn unplace(ctx: &mut Ctx) -> Result<Value> {
         None => bail!("the Coordinate has successors: pass children: reattach or detach"),
         Some(other) => bail!("unknown children policy `{other}`; expected reattach or detach"),
     };
-    let reattach_to = opt_str(ctx.args, "reattach_to")?
+    let reattach_to = opt_str(args, "reattach_to")?
         .map(|target| station_in(conn, &shape, target))
         .transpose()?;
     if let Some(target) = &reattach_to
@@ -2358,7 +2559,7 @@ fn unplace(ctx: &mut Ctx) -> Result<Value> {
         );
     }
     let removed_set: BTreeSet<String> = removed.iter().cloned().collect();
-    let replacement = opt_str(ctx.args, "replacement_filing_coord_id")?
+    let replacement = opt_str(args, "replacement_filing_coord_id")?
         .map(|target| coord::resolve_coord(conn, target))
         .transpose()?;
     let mut refilings = Vec::new();
@@ -2393,7 +2594,7 @@ fn unplace(ctx: &mut Ctx) -> Result<Value> {
             let card = live_card(conn, card_id)?.0;
             let change = check_refile(
                 conn,
-                ctx.access,
+                access,
                 &card,
                 &identity,
                 replacement,
@@ -2441,7 +2642,7 @@ fn unplace(ctx: &mut Ctx) -> Result<Value> {
     }
     let after = shape_of(conn, tree)?;
     let affected = changed_parents(&[&shape], &[&after]);
-    let (review, decisions, missing) = gloss_review(&[&shape], &affected, ctx.args)?;
+    let (review, decisions, missing) = gloss_review(&[&shape], &affected, args)?;
     let (mut mapping, filing_changes) = filing_path_changes(
         conn,
         &[&shape],
@@ -2463,12 +2664,14 @@ fn unplace(ctx: &mut Ctx) -> Result<Value> {
             mapping.insert(card.address.clone(), target_address);
         }
     }
-    check_filing_mapping(conn, ctx.access, &mapping)?;
+    check_filing_mapping(conn, access, &mapping)?;
     for (_, change) in &refilings {
         set_filing(conn, change)?;
     }
-    let mut changes = crate::link_index::Changes::default();
-    write_filing_mapping(conn, &mapping, &mut changes)?;
+    let mut local_changes = crate::link_index::Changes::default();
+    let finish_local = changes.is_none();
+    let changes_ref = changes.unwrap_or(&mut local_changes);
+    write_filing_mapping(conn, &mapping, changes_ref)?;
     for (card, _) in &refilings {
         check_refile_gate(conn, card)?;
     }
@@ -2492,25 +2695,49 @@ fn unplace(ctx: &mut Ctx) -> Result<Value> {
     append_filing_changes(&mut lines, &mapping);
     let effects = json!({"removed": removed, "gloss_review": review, "filing_moves": mapping,
         "connections_deleted": incident.iter().map(|e| &e.connection_id).collect::<Vec<_>>()});
-    if let Some(plan) = ctx.confirmed(
-        if ctx.tool == "unplace" {
-            "unplace"
-        } else {
-            "detach"
-        },
-        &lines,
-        &effects,
-    )? {
-        return Ok(plan);
+    if !in_batch
+        && let Some(plan) = confirm_plan(
+            conn,
+            tool,
+            args,
+            revision_arg,
+            if tool == "unplace" {
+                "unplace"
+            } else {
+                "detach"
+            },
+            &lines,
+            &effects,
+        )?
+    {
+        return Ok(BatchCoordResult {
+            value: plan,
+            address: String::new(),
+            changed: false,
+            filing_moves: BTreeMap::new(),
+            displaced_card_id: None,
+            changed_live_sources: Vec::new(),
+        });
     }
     require_gloss_decisions(&missing)?;
     apply_glosses(conn, &decisions)?;
-    if !mapping.is_empty() {
-        changes.finish(conn)?;
+    if finish_local && !mapping.is_empty() {
+        local_changes.finish(conn)?;
     }
-    ctx.changed = true;
-    Ok(json!({"applied": true, "changed": true, "removed": removed,
-        "connections_deleted": effects["connections_deleted"], "filing_moves": mapping}))
+    let address = shape.coord[&row.coord_id].clone();
+    let mut value = json!({"applied": true, "changed": true, "removed": removed,
+        "connections_deleted": effects["connections_deleted"], "filing_moves": mapping});
+    if in_batch {
+        value["address"] = json!(address);
+    }
+    Ok(BatchCoordResult {
+        value,
+        address,
+        changed: true,
+        filing_moves: mapping,
+        displaced_card_id: None,
+        changed_live_sources: Vec::new(),
+    })
 }
 
 fn rebind(ctx: &mut Ctx) -> Result<Value> {

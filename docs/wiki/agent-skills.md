@@ -5,7 +5,7 @@ paths:
   - "skills/**"
   - "scripts/install-agent-integrations.ps1"
 synced: f1a113d96258
-updated: 2026-12-12
+updated: 2026-12-15
 ---
 
 # Agent skills and integrations
@@ -566,4 +566,5 @@ Gaps: `-Allow` has unit tests only (`allow_refusal` in `tools/zt-digest/src/call
 - `2026-10-10` `4e990a0` — Scholar Archive tools in the `zt` skill.
 - `2026-10-10` `f3eec44` — `zt` skill, its `agents/openai.yaml`, and the Claude Code and Codex installer.
 - `2026-10-16` — Wiki doc created.
+- `2026-12-15` — `zt-original-text-subtree`: `sync.mjs` and `sides.mjs --prune` now batch edits, creates, moves, reorders, detaches, and identity deletes via `apply_batch` (`<=64` items / `<=900 KiB`, shared `authoredFingerprint`, `authoredBytes`, `chunkBatchItems`, and `batchTools` capability detection in `lib.mjs`), gracefully falling back on older `zt` binaries while enforcing a `--dry` wall-clock estimate and pre-flight slow-trap guard (`>50` unbatched planned ops refused without `--allow-slow-serial`). Verified by `skills/zt-original-text-subtree/scripts/sync.test.mjs`.
 

@@ -998,6 +998,28 @@ pub(crate) fn delete_identity_tx_scoped(
     confirm: &mut dyn FnMut(&str, &[String], &Value) -> Result<Option<Value>>,
     scope: Option<&mut WriteScope>,
 ) -> Result<Value> {
+    let mut changes = Changes::default();
+    let (value, _deleted, _mapping, _changed_live_sources) =
+        delete_identity_tx_into(conn, access, args, &mut changes, confirm, scope)?;
+    if value["applied"] == true {
+        changes.finish(conn)?;
+    }
+    Ok(value)
+}
+
+pub(crate) fn delete_identity_tx_into(
+    conn: &Connection,
+    access: Access,
+    args: &Value,
+    changes: &mut Changes,
+    confirm: &mut dyn FnMut(&str, &[String], &Value) -> Result<Option<Value>>,
+    scope: Option<&mut WriteScope>,
+) -> Result<(
+    Value,
+    BTreeSet<String>,
+    BTreeMap<String, String>,
+    Vec<(String, String)>,
+)> {
     let _rewrites = if let Some(scope) = scope {
         let tool = "delete_card";
         scope.bind(conn)?;
@@ -1066,11 +1088,15 @@ pub(crate) fn delete_identity_tx_scoped(
         "gloss_review": review, "delete_state": delete_identity_state_hash(&plan.delete_set, &state)});
     if would_capture_link {
         if let Some(preview) = confirm(&plan.confirmation, &lines, &effects)? {
-            return Ok(preview);
+            return Ok((
+                preview,
+                BTreeSet::new(),
+                BTreeMap::new(),
+                Vec::new(),
+            ));
         }
         bail!("a surviving Card would take over a Link to the deleted Card; pass `into` and review the new plan");
     }
-    let mut changes = Changes::default();
     let mut rewrites: BTreeMap<_, _> = mapping
         .iter()
         .filter(|(old, _)| !crate::coord::is_handle(old))
@@ -1122,8 +1148,9 @@ pub(crate) fn delete_identity_tx_scoped(
     }
     crate::connection::check_filing_mapping(conn, access, &mapping)?;
     crate::spread::follow(conn, &BTreeMap::new(), &plan.delete_set)?;
-    crate::connection::write_filing_mapping(conn, &mapping, &mut changes)?;
+    crate::connection::write_filing_mapping(conn, &mapping, changes)?;
 
+    let mut changed_live_sources = Vec::new();
     if let Some(into) = &plan.into {
         let target = mapping.get(into).unwrap_or(into);
         let redirects_term = captured.iter().any(|(_, _, parsed)| {
@@ -1148,16 +1175,27 @@ pub(crate) fn delete_identity_tx_scoped(
                 rusqlite::params![text, title, restatement, source.row_id],
             )?;
             changes.resync(conn, &address)?;
+            changed_live_sources.push((id, address));
         }
     }
     if let Some(preview) = confirm(&plan.confirmation, &lines, &effects)? {
-        return Ok(preview);
+        return Ok((
+            preview,
+            BTreeSet::new(),
+            BTreeMap::new(),
+            Vec::new(),
+        ));
     }
     crate::connection::require_gloss_decisions(&missing_gloss)?;
-    changes.finish(conn)?;
-    Ok(json!({"applied": true, "changed": true, "card_id": card_id,
-        "deleted": 1, "removed": removed, "removed_coordinates": removed,
-        "missing_coordinates": missing_coordinates, "moved": mapping}))
+    let deleted = plan.delete_set;
+    Ok((
+        json!({"applied": true, "changed": true, "address": card.address, "card_id": card_id,
+            "deleted": 1, "removed": removed, "removed_coordinates": removed,
+            "missing_coordinates": missing_coordinates, "moved": mapping}),
+        deleted,
+        mapping,
+        changed_live_sources,
+    ))
 }
 
 /// Move a Regular Card inside its Workspace: with its successors, or alone.
@@ -1803,11 +1841,47 @@ pub(crate) fn canonical_write_args(name: &str, args: &Value) -> Result<Value> {
             if args.get("at").is_none_or(Value::is_null)
                 && args.get("card_id").is_some_and(Value::is_string)
             {
-                bail!("delete_card in apply_batch takes `at`; call delete_card directly to use `card_id`");
+                let map = canonical.as_object_mut().expect("an object");
+                for key in ["confirm", "plan_hash", "expected_revision", "preview", "op_key"] {
+                    map.remove(key);
+                }
+                canonical["card_id"] = json!(string_arg(args, "card_id")?);
+                let children = optional_string(args, "children")?;
+                canonical["children"] = json!(if children.is_empty() {
+                    "reattach".to_string()
+                } else {
+                    children
+                });
+                let into = optional_string(args, "into")?;
+                canonical["into"] = json!((!into.is_empty()).then_some(into));
+            } else {
+                canonical["at"] = json!(string_arg(args, "at")?);
+                let into = optional_string(args, "into")?;
+                canonical["into"] = json!((!into.is_empty()).then_some(into));
             }
-            canonical["at"] = json!(string_arg(args, "at")?);
-            let into = optional_string(args, "into")?;
-            canonical["into"] = json!((!into.is_empty()).then_some(into));
+        }
+        "create_connection_card" => {
+            canonical["tree"] = json!(string_arg(args, "tree")?);
+            let edge = optional_string(args, "edge")?;
+            canonical["edge"] = json!(if edge.is_empty() {
+                "direct".to_string()
+            } else {
+                edge
+            });
+            let card_type = optional_string(args, "type")?;
+            canonical["type"] = json!(if card_type.is_empty() {
+                "idea".to_string()
+            } else {
+                card_type
+            });
+            canonical["title"] = json!(optional_string(args, "title")?);
+            canonical["body"] = json!(optional_string(args, "body")?);
+        }
+        "move_placement" | "move_coordinate" | "reorder_coordinates" | "detach_coordinate" => {
+            let map = canonical.as_object_mut().expect("an object");
+            for key in ["confirm", "plan_hash", "expected_revision", "preview", "op_key"] {
+                map.remove(key);
+            }
         }
         // Span, outline, reorder and relink items (S4 #232, S5 #233): an omitted `through` is the
         // span of one Card, so it is written out; lists keep their order.

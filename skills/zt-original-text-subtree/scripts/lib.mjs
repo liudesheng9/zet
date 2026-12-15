@@ -2,6 +2,7 @@
 // `zt mcp`, read-only access to the live archive, and the text helpers every step uses.
 import fs from 'node:fs'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
 
 export const ARCHIVE_DB = process.env.ZT_ARCHIVE_DB || 'D:/zt/zt.sqlite3'
@@ -32,7 +33,10 @@ export async function db() {
 
 /** One `zt mcp` process; `call(tool, args)` resolves to {value} or {error}. */
 export async function connect() {
-  const proc = spawn(process.env.ZT_EXE || 'zt', ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const ztExe = process.env.ZT_EXE || 'zt'
+  const proc = ztExe.endsWith('.mjs')
+    ? spawn(process.execPath, [ztExe, 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'] })
+    : spawn(ztExe, ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'] })
   let buf = ''
   const waiting = new Map()
   let next = 1
@@ -64,7 +68,75 @@ export async function connect() {
     if (msg.result?.isError) return { error: value }
     return { value }
   }
-  return { call, close: () => proc.stdin.end() }
+  let cachedBatchTools = null
+  async function batchTools() {
+    if (cachedBatchTools) return cachedBatchTools
+    const msg = await rpc('tools/list', {})
+    const tools = msg.result?.tools || []
+    const batch = tools.find((t) => t.name === 'apply_batch')
+    const en = batch?.inputSchema?.properties?.items?.items?.properties?.tool?.enum
+    cachedBatchTools = new Set(Array.isArray(en) ? en : [])
+    return cachedBatchTools
+  }
+  return { call, batchTools, close: () => proc.stdin.end() }
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const entries = Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`)
+    return `{${entries.join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+/** Exact authored fingerprint matching src/batch.rs::fingerprint_card. */
+export function authoredFingerprint(card) {
+  const type = card.type || 'idea'
+  const authored = {
+    title: card.title ?? '',
+    body: card.body ?? '',
+    bibtex: card.bibtex ?? null,
+    type,
+    facet: card.facet ?? null,
+    emphasis: card.emphasis ?? null,
+    level: type === 'model' ? (card.level ?? null) : null,
+    hub_level: type === 'hub' ? (card.level ?? null) : null,
+    form: card.form ?? null,
+  }
+  if (card.term) authored.term = card.term
+  return crypto.createHash('sha256').update(canonicalJson(authored)).digest('hex')
+}
+
+/** Authored byte count matching src/batch.rs::authored_bytes. */
+export function authoredBytes(argumentsObj) {
+  let bytes = 0
+  for (const field of ['title', 'body', 'text', 'bibtex']) {
+    if (typeof argumentsObj?.[field] === 'string') bytes += Buffer.byteLength(argumentsObj[field], 'utf8')
+  }
+  if (typeof argumentsObj?.owned_paragraph?.text === 'string') {
+    bytes += Buffer.byteLength(argumentsObj.owned_paragraph.text, 'utf8')
+  }
+  return bytes
+}
+
+/** Split batch items into chunks bounded by item count (<=64) and authored bytes (<=900 KiB). */
+export function chunkBatchItems(items, maxItems = 64, maxBytes = 900 * 1024) {
+  const chunks = []
+  let cur = []
+  let curBytes = 0
+  for (const item of items) {
+    const b = authoredBytes(item.arguments)
+    if (cur.length > 0 && (cur.length >= maxItems || curBytes + b > maxBytes)) {
+      chunks.push(cur)
+      cur = []
+      curBytes = 0
+    }
+    cur.push(item)
+    curBytes += b
+  }
+  if (cur.length > 0) chunks.push(cur)
+  return chunks
 }
 
 // ---------- text ----------

@@ -10,7 +10,7 @@ paths:
   - "scripts/tree-ops-bench.mjs"
   - "tests/scoped_preview_fks.rs"
 synced: cbd3c82ebe3b
-updated: 2026-12-13
+updated: 2026-12-15
 ---
 
 # Card operations
@@ -629,4 +629,5 @@ Pitfalls:
 - `2026-10-16` — Wiki doc created.
 - `2026-12-11` — **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`): `ops` delete/rename and `tree_ops` handle attached subtree coordinates (`<key>~<n>#<m>`); `Snapshot::literature_key`, `Snapshot::model_head`, and `Snapshot::trees` keep attached subtrees distinct from Literature trees; `src/card_style.rs` migrates `tree_style_assignments` cleanly during v4->v5 upgrades; `src/place.rs` allows host-preserving Literature refiles across subtrees.
 - `2026-12-11` — **Literature Subtree Highlighting & Station Lag Fix** (`docs/literature-subtree-highlighting-lag-proposal.en.md`): `Snapshot` adds lazy `cards_by_tree` and `card_by_id` `OnceLock` indexes (`src/ops.rs`) so `tree_cards_raw()` and UUID Card lookups skip eager `Summaries` allocation when `Summaries` is not already initialized.
+- `2026-12-15` — **Connection & Coordinate `apply_batch` support**: `ops::delete_identity_tx_into` shares the caller's `link_index::Changes` accumulator, `ops::canonical_write_args` canonicalizes `create_connection_card`, `move_placement`, `move_coordinate`, `reorder_coordinates`, `detach_coordinate`, and identity `delete_card` (`card_id`), and `src/batch.rs` executes them in `<=64`-item atomic batches (`plan_hash` confirmation for structural Coordinate items; `scoped_preview` covering `create_connection_card` and displaced cards). Tests: `tests/structural_batch.rs::connection_tree_creates_moves_reorders_detaches_and_identity_deletes_batch_cleanly`.
 
