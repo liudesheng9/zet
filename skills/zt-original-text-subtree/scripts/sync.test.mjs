@@ -220,6 +220,53 @@ test('batched sync.mjs handles edits, creates, moves, reorders, cross-tree detac
     assert.equal(pruneOut.pruned, 1)
     assert.deepEqual(pruneOut.faults, [])
 
+    // Deep (>3-level) direct chain moved under a newly inserted parent must settle with wrongPlaces === 0
+    const workV4 = path.join(box.digestRoot, key, 'subtree-original-v4')
+    fs.mkdirSync(workV4, { recursive: true })
+    const planV4 = [
+      planV3[0],
+      planV3[1],
+      planV3[2],
+      planV3[3],
+      planV3[4],
+      { id: 'n_ins', parent: 'n5_v2', edge: 'direct', kind: 'p', title: '1·2b 插入段', body: 'Inserted parent.\n\n插入父段。', from: 25, to: 26 },
+      { ...planV3[5], id: 'n7_v4', parent: 'n_ins' },
+      { ...planV3[6], id: 'n8_v4', parent: 'n7_v4' },
+      { ...planV3[7], parent: 'n8_v4' },
+      { id: 'n10', parent: 'n8_v4', edge: 'direct', kind: 'p', title: '1·6 新增段二', body: 'Depth 4.\n\n第四层。', from: 37, to: 40 },
+      { id: 'n11', parent: 'n10', edge: 'direct', kind: 'p', title: '1·7 新增段三', body: 'Depth 5.\n\n第五层。', from: 41, to: 44 },
+    ]
+    fs.writeFileSync(path.join(workV4, 'plan.json'), JSON.stringify(planV4))
+    const runV4 = runScript('sync.mjs', [key, '--work', workV3, '--to', workV4], box.env)
+    assert.equal(runV4.status, 0, runV4.stderr + runV4.stdout)
+    const outV4 = JSON.parse(runV4.stdout.trim())
+    assert.equal(outV4.wrongPlaces, 0)
+    assert.deepEqual(outV4.faults, [])
+
+    // Re-sync v4 with an extra moved chain of 6+ existing direct nodes under a newly created root-level card
+    const workV5 = path.join(box.digestRoot, key, 'subtree-original-v5')
+    fs.mkdirSync(workV5, { recursive: true })
+    const planV5 = [
+      { id: 'n0', parent: 'ROOT', edge: 'direct', kind: 'chapter', title: '第 0 章 导言', body: '**Ch 0**\n\n**第 0 章**', from: 0, to: 0 },
+      { ...planV4[0], id: 'n1_v5', parent: 'n0' },
+      { ...planV4[1], id: 'n2_v5', parent: 'n1_v5' },
+      { ...planV4[2], parent: 'n2_v5' },
+      { ...planV4[3], parent: 'n2_v5' },
+      { ...planV4[4], id: 'n5_v5', parent: 'n2_v5' },
+      { ...planV4[5], id: 'n_ins_v5', parent: 'n5_v5' },
+      { ...planV4[6], id: 'n7_v5', parent: 'n_ins_v5' },
+      { ...planV4[7], id: 'n8_v5', parent: 'n7_v5' },
+      { ...planV4[8], parent: 'n8_v5' },
+      { ...planV4[9], id: 'n10_v5', parent: 'n8_v5' },
+      { ...planV4[10], id: 'n11_v5', parent: 'n10_v5' },
+    ]
+    fs.writeFileSync(path.join(workV5, 'plan.json'), JSON.stringify(planV5))
+    const runV5 = runScript('sync.mjs', [key, '--work', workV4, '--to', workV5], box.env)
+    assert.equal(runV5.status, 0, runV5.stderr + runV5.stdout)
+    const outV5 = JSON.parse(runV5.stdout.trim())
+    assert.equal(outV5.wrongPlaces, 0)
+    assert.deepEqual(outV5.faults, [])
+
     // Verify SQLite integrity
     const db = new DatabaseSync(box.archiveDb, { readOnly: true })
     assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')

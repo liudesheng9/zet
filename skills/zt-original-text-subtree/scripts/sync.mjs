@@ -168,7 +168,14 @@ const faults = []
 const runTag = crypto.createHash('sha1').update(JSON.stringify(oldN) + '\0' + JSON.stringify(newN)).digest('hex').slice(0, 12)
 const safeKey = key.replace(/[^A-Za-z0-9_.-]/g, '_') || 'book'
 const safeId = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, '_') || 'item'
-const opKey = (step, id) => `origsync-${runTag}/${safeKey}/1/${step}/${safeId(id)}`
+const opKey = (step, id, rev = 1) => `origsync-${runTag}/${safeKey}/${rev}/${step}/${safeId(id)}`
+const hasAppliedOps = !!d.prepare("select 1 from sqlite_master where type='table' and name='applied_ops'").get()
+const seenOp = hasAppliedOps ? d.prepare('select 1 from applied_ops where op_key = ?') : null
+const freshOpKey = (step, id) => {
+  let rev = 1
+  while (seenOp?.get(opKey(step, id, rev))) rev++
+  return opKey(step, id, rev)
+}
 
 /** Run a tool that answers with a plan first, then confirm it. */
 async function planned(tool, a) {
@@ -322,9 +329,10 @@ const live = d.prepare('select parent_coord_id parent, edge, slot from coordinat
 let moved = 0, reordered = 0
 const want = wantOf
 if (canBatchConn) {
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 32; pass++) {
     let changed = 0
     let chunk = []
+    const movingInPass = new Set()
     const flushMoveChunk = async () => {
       if (!chunk.length) return
       const res = await runStructuralBatched(chunk.map((e) => e.item), async (item) => {
@@ -341,9 +349,11 @@ if (canBatchConn) {
     for (const n of newN) {
       const st = state[n.id]; if (!st) continue
       const w = want(n), l = live.get(st.pid)
-      if (!l || (l.parent === w.parent && l.edge === w.edge)) continue
+      const parentDetachesMe = n.edge === 'direct' && movingInPass.has(n.parent)
+      if (!l || (!parentDetachesMe && l.parent === w.parent && l.edge === w.edge)) continue
+      movingInPass.add(n.id)
       const item = {
-        op_key: opKey('move', `${n.id}-p${pass}`),
+        op_key: freshOpKey('move', `${n.id}-p${pass}`),
         client_ref: `m_${pass}_${chunk.length}`,
         tool: 'move_placement',
         arguments: { placement_id: st.pid, destination: { parent_placement_id: w.parent, edge: w.edge } },
@@ -355,7 +365,7 @@ if (canBatchConn) {
     if (!changed) break
   }
 } else {
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 32; pass++) {
     let changed = 0
     for (const n of newN) {
       const st = state[n.id]; if (!st) continue
@@ -379,7 +389,7 @@ if (canBatchConn) {
     if (now.join() === order.join()) continue
     const extra = now.filter((c) => !order.includes(c)) // Cards still to be deleted keep their place at the end
     reorderItems.push({
-      op_key: opKey('reorder', p),
+      op_key: freshOpKey('reorder', p),
       client_ref: `r_${rIdx++}`,
       tool: 'reorder_coordinates',
       arguments: { tree: sub.tree, parent_coord_id: p, order: [...order, ...extra] },
