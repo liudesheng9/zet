@@ -318,7 +318,7 @@ impl MathIndex {
             if card.form != Some(MathForm::Theory) || crate::coord::is_handle(at) {
                 continue;
             }
-            let body = parsed.get(at).map_or("", |card| card.body.as_str());
+            let body = parsed.get(at).map_or("", |card| card.body.as_ref());
             let listed = theory_members(body);
             let has_structure = listed.is_some();
             let canonical_targets = |targets: Vec<String>| {
@@ -378,7 +378,7 @@ impl View<'_> {
     fn body(&self, at: &str) -> &str {
         self.parsed
             .get(at)
-            .map_or("", |parsed| parsed.body.as_str())
+            .map_or("", |parsed| parsed.body.as_ref())
     }
 
     fn reads(&self, at: &str) -> Vec<IndexedLink> {
@@ -1217,7 +1217,7 @@ mod tests {
                 is_topic: false,
                 is_lit: false,
                 bibtex: None,
-                text: format!("# {address}\n\n{body}"),
+                text: format!("# {address}\n\n{body}").into(),
                 workspace: crate::Workspace::Agent,
                 card_type: CardType::Model,
                 facet: facet.map(|facet| Facet::parse(facet).unwrap()),

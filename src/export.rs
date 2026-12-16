@@ -330,7 +330,7 @@ fn card_value(
     value.insert("bibtex".to_string(), json!(card.bibtex));
     let text = remap_bookmarks(authored_text(&card.text), local, local_by_path);
     value.insert("text".to_string(), json!(text));
-    let body = snapshot.parsed[&card.address].body.as_str();
+    let body = snapshot.parsed[&card.address].body.as_ref();
     let rendered_body = remap_bookmarks(body, local, local_by_path);
     if rendered_body.as_ref() != body {
         value.insert("excerpt".to_string(), json!(ops::excerpt(&rendered_body)));

@@ -467,7 +467,7 @@ impl Candidate {
             address: card.address.clone(),
             kind: Kind::of(card),
             workspace: card.workspace,
-            text: card.text.clone(),
+            text: card.text.to_string(),
             card_type: card.card_type,
             facet: card.facet.clone(),
             emphasis: card.emphasis,
@@ -817,7 +817,7 @@ pub(crate) fn check_proposed_with_before(
     validate_level_and_form(candidate.level, candidate.form)?;
     let old_text = snapshot
         .and_then(|before| before.remapped_text.as_deref())
-        .or_else(|| candidate.before.as_ref().map(|card| card.text.as_str()));
+        .or_else(|| candidate.before.as_ref().map(|card| card.text.as_ref()));
     let parsed = crate::validate_card_text(conn, &candidate.address, &candidate.text, old_text)?;
     let policies = policies_for(conn, &candidate.address)?;
     let stage = match current_stage(conn) {
@@ -901,7 +901,7 @@ fn entry(candidate: &Candidate, parsed: &crate::ParsedCard, facts: &Facts) -> Va
     let mut value = json!({
         "address": candidate.address,
         "title": parsed.title,
-        "body": parsed.body,
+        "body": parsed.body.as_ref(),
         "type": candidate.card_type.id(),
         "facet": candidate.facet.as_ref().map(Facet::id),
         "category": facts.category,
@@ -1256,7 +1256,7 @@ fn term_table(
         Ok(Some((crate::parse_card_text(&card.text)?, card.facet)))
     };
     let body_at = |address: &str| -> Result<Option<String>> {
-        Ok(card_at(address)?.map(|(parsed, _)| parsed.body))
+        Ok(card_at(address)?.map(|(parsed, _)| parsed.body.to_string()))
     };
     if let Some(head) = head {
         if is_formal_model {
@@ -1269,7 +1269,7 @@ fn term_table(
                     || parsed_card.title.trim_start().starts_with("符号")
                     || parsed_card.body.contains("统一用语")
                     || parsed_card.body.contains("术语表");
-                Ok(is_not.then_some(parsed_card.body))
+                Ok(is_not.then(|| parsed_card.body.to_string()))
             };
             if let Some(nb) = is_notation_at(&notation)? {
                 if !zt_check::text::term_table(&nb).is_empty() {
@@ -1309,7 +1309,7 @@ fn term_table(
         let address = address?;
         if address == candidate.address {
             if parsed.title.trim_start().starts_with("术语表") {
-                return Ok(Some(parsed.body.clone()));
+                return Ok(Some(parsed.body.to_string()));
             }
             continue;
         }
@@ -1318,7 +1318,7 @@ fn term_table(
         };
         let card_parsed = crate::parse_card_text(&card.text)?;
         if card_parsed.title.trim_start().starts_with("术语表") {
-            return Ok(Some(card_parsed.body));
+            return Ok(Some(card_parsed.body.to_string()));
         }
     }
     Ok(None)
@@ -1362,7 +1362,7 @@ fn category(
         "facet": candidate.facet.as_ref().map(Facet::id),
         "tree": facts.tree,
         "title": parsed.title,
-        "body": parsed.body,
+        "body": parsed.body.as_ref(),
         "excerpt": crate::ops::excerpt(&parsed.body),
         "parent": facts.parent,
         "edge": edge(candidate),
@@ -1662,7 +1662,7 @@ mod write_gate_tests {
     }
 
     fn card_text(conn: &Connection, at: &str) -> String {
-        crate::load_card(conn, at).expect("card").text
+        crate::load_card(conn, at).expect("card").text.to_string()
     }
 
     /// A stored Card written outside the gate, as an archive's older content.
@@ -1787,7 +1787,7 @@ mod write_gate_tests {
             Candidate::edit(&card, &text, CardType::Idea, None, None, None, None, None);
         let refusal = refusal(check_proposed(&conn, &proposed).expect_err("the new copy blocks"));
         assert!(has_rule(&refusal, "R3"), "{refusal:?}");
-        assert_eq!(card_text(&conn, "0/1"), card.text, "the stored Card did not change");
+        assert_eq!(card_text(&conn, "0/1"), card.text.as_ref(), "the stored Card did not change");
     }
 
     /// S04-AC03: a retype is checked with the proposed metadata, so an Event body must meet the
@@ -2109,7 +2109,7 @@ mod write_gate_tests {
         let parsed = crate::parse_card_text(&revised).unwrap();
         assert_eq!(
             term_table(&conn, &proposed, &parsed, Some("0/2"), true, None).unwrap().as_deref(),
-            Some(parsed.body.as_str()),
+            Some(parsed.body.as_ref()),
         );
     }
 

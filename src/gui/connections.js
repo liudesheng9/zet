@@ -392,7 +392,7 @@
   // Both endpoint buckets use the full projection's order.
   const projectionOrder = new WeakMap();
   const compareExitTrees = (a, b) => a.tree.localeCompare(b.tree, undefined, { numeric: true });
-  const exitStationId = (station) => station.placement_id ?? station.coord_id;
+  const exitStationId = (station) => station.coord_id ?? station.placement_id;
 
   function addToBucket(map, key, value) {
     if (!map.has(key)) map.set(key, []);
@@ -408,7 +408,7 @@
       let projected = false;
       for (const station of cross?.stations || []) {
         stationsById.set(coordinateId(station), { ...station, tree, tree_id: cross.tree_id });
-        if (!Array.isArray(station.target_coord_ids)) continue;
+        if (!counts || !Array.isArray(station.target_coord_ids)) continue;
         projected = true;
         const id = exitStationId(station);
         const n = counts?.[id] ?? 0;
@@ -445,11 +445,14 @@
     const byEnd = new Map();
     const byTreeId = new Map();
     for (const [order, line] of all.entries()) {
+      line.order = order;
       const pair = [line.from || line.fromId, line.to || line.toId].sort().join('\u0001');
       line.lane = lanes.get(pair) || 0;
       lanes.set(pair, line.lane + 1);
       projectionOrder.set(line, order);
       addToBucket(byTreeId, line.treeId, line);
+      // The Map resolves plane occurrences from the target IDs or from the paths in `from` and `to`.
+      // `from_coord` and `to_coord` label stations in the crossing tree for the tooltip.
       const ends = new Set([line.from, line.to, line.from_coord_id, line.to_coord_id, line.fromId, line.toId,
         ...line.fromTargets, ...line.toTargets, ...(line.target_coord_ids || [])]);
       for (const end of ends) {
@@ -457,6 +460,33 @@
       }
     }
     return { all, byEnd, byTreeId, ...indexCrossingStations(crossings) };
+  }
+
+  /** Union of lines incident to a drawn Coordinate ID or path, in full projection order. */
+  function crossingCandidates(crossings, drawnIds, pathOf, sourceTreeId) {
+    const index = crossings && crossings.byEnd ? crossings : crossingIndex(crossings);
+    const source = sourceTreeId ? index.byTreeId.get(sourceTreeId) || [] : null;
+    if (source?.length === 0) return [];
+    const seen = new Set();
+    const out = [];
+    const collect = (key) => {
+      if (!key) return;
+      const bucket = index.byEnd.get(key);
+      if (!bucket) return;
+      for (const line of bucket) {
+        if (sourceTreeId && line.treeId !== sourceTreeId) continue;
+        if (seen.has(line)) continue;
+        seen.add(line);
+        out.push(line);
+      }
+    };
+    for (const id of drawnIds || []) {
+      collect(id);
+      const path = typeof pathOf === 'function' ? pathOf(id) : null;
+      if (path && path !== id) collect(path);
+    }
+    out.sort((a, b) => (a.order ?? projectionOrder.get(a) ?? 0) - (b.order ?? projectionOrder.get(b) ?? 0));
+    return out;
   }
 
   /**
@@ -510,7 +540,7 @@
     const out = [];
     for (const [tree, cross] of Object.entries(crossings || {})) {
       const projected = (cross?.stations || []).filter((s) => Array.isArray(s.target_coord_ids));
-      if (projected.length) {
+      if (cross?.exits_by_coord && projected.length) {
         const stations = projected.filter((s) => s.target_coord_ids.includes(addressOrCoordId))
           .map(exitStationId)
           .filter((id) => (cross.exits_by_coord?.[id] ?? 0) > 0);
@@ -543,7 +573,7 @@
 
   return {
     GLOSS_LIMIT, LABEL_LIMIT, NOTE_LIMIT, KINDS, DIRECTIONAL,
-    projectionLines, crossingIndex, visibleCrossings, crossingText, exitsAt, treeLabel, mountTargets,
+    projectionLines, crossingIndex, crossingCandidates, visibleCrossings, crossingText, exitsAt, treeLabel, mountTargets,
     outline, counts, focusEdges, panel, provenance, sentence, labelSuggestions,
     checkConnection, checkGloss, citation, bookmark, stationHash, treeHash, parseHash,
     portalLabel, glossReview, markByBytes,

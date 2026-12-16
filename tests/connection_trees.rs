@@ -100,6 +100,186 @@ fn a_connection_tree_starts_with_a_title_and_its_root_is_citable() {
     assert_eq!(report["ok"], true, "{report}");
 }
 
+#[test]
+fn m2_list_connection_trees_grouped_sql_preserves_counts_locks_filters_and_order() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    books(&mut mcp);
+    let gui = Gui::connect(scratch.cmd());
+    let untitled = mcp.ok("create_connection_tree", json!({}));
+    let rich = gui.conn(
+        "create_connection_tree",
+        json!({"title": "Über Besitz", "purpose": "ÉTUDES"}),
+    );
+    let locked = tree(&mut mcp, "Locked tree");
+    assert_eq!(untitled["tree"], "~1");
+    assert_eq!(rich["tree"], "~2");
+    assert_eq!(locked["tree"], "~3");
+
+    let first = gui.conn(
+        "add_coordinate",
+        json!({"tree": "~2", "parent_coord_id": rich["root_coord_id"], "target_at": "Grossman1986/1"}),
+    );
+    let repeat = gui.conn(
+        "add_coordinate",
+        json!({"tree": "~2", "parent_coord_id": first["coord_id"], "target_at": "Grossman1986/1"}),
+    );
+    assert_ne!(first["coord_id"], repeat["coord_id"]);
+    assert_eq!(first["card_id"], repeat["card_id"]);
+    let native = gui.conn(
+        "create_connection_card",
+        json!({"tree": "~2", "parent_coord_id": repeat["coord_id"], "title": "Native thought", "body": "This Card is filed in the Connection tree."}),
+    );
+    let missing = gui.conn(
+        "add_coordinate",
+        json!({"tree": "~2", "parent_coord_id": native["coord_id"], "target_at": "Hart1995/2"}),
+    );
+    for (from, to) in [
+        (&rich["root_coord_id"], &first["coord_id"]),
+        (&native["coord_id"], &missing["coord_id"]),
+    ] {
+        gui.conn(
+            "connect_placements",
+            json!({"tree": "~2", "from_placement_id": from, "to_placement_id": to}),
+        );
+    }
+    confirmed(
+        &mut mcp,
+        "delete_card",
+        json!({"card_id": missing["card_id"]}),
+    );
+
+    let attached: Vec<_> = (1..=10)
+        .map(|n| {
+            mcp.ok(
+                "create_connection_tree",
+                json!({"title": format!("Subtree {n}"), "attached_to": "Hart1995"}),
+            )
+        })
+        .collect();
+    mcp.ok("create_connection_tree", json!({"attached_to": "Grossman1986"}));
+
+    // Make timestamp ties deterministic and exercise the title fallback on the untitled root.
+    {
+        let db = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE trees SET created_at = CASE WHEN public_key = '~2' THEN '2026-01-02T00:00:00Z'
+                                                 ELSE '2026-01-01T00:00:00Z' END
+             WHERE role = 'connection'",
+            [],
+        )
+        .unwrap();
+        db.execute("UPDATE cards SET card_title = NULL WHERE location = '~1'", [])
+            .unwrap();
+    }
+    let ended_lock = gui.lock("~1");
+    gui.unlock(ended_lock["lock_id"].as_i64().unwrap());
+    gui.lock("~3");
+
+    let handles = |listing: &Value| -> Vec<String> {
+        listing["trees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["tree"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let number = mcp.ok(
+        "list_connection_trees",
+        json!({"sort": "number", "workspace": "all"}),
+    );
+    let attached_handles: Vec<_> = (1..=10).map(|n| format!("Hart1995~{n}")).collect();
+    let mut lexical_handles = attached_handles.clone();
+    lexical_handles.sort();
+    let mut number_handles = ["~1", "~2", "~3", "Grossman1986~1"].map(str::to_owned).to_vec();
+    number_handles.extend(lexical_handles);
+    assert_eq!(handles(&number), number_handles);
+    assert_eq!(number, mcp.ok("list_connection_trees", json!({})));
+    assert_eq!(
+        number["archive_revision"],
+        get_tree(&mut mcp, "~2")["archive_revision"]
+    );
+    assert_eq!(number["trees"][0], json!({
+        "tree": "~1", "tree_id": untitled["tree_id"], "title": "", "untitled": true,
+        "role": "connection", "workspace": "agent", "purpose": null,
+        "attached_tree_id": null, "attached_to": null, "subtree_num": null,
+        "root_card_id": untitled["card_id"], "mounted": 0, "native": 0, "missing": 0,
+        "connections": 0, "distinct_cards": 1, "total_coordinates": 1, "locked": false,
+        "can_edit_tree": true, "created_at": "2026-01-01T00:00:00Z",
+        "counts": "0 mounted · 0 native · 0 connections",
+    }));
+    assert_eq!(number["trees"][1], json!({
+        "tree": "~2", "tree_id": rich["tree_id"], "title": "Über Besitz", "untitled": false,
+        "role": "connection", "workspace": "human", "purpose": "ÉTUDES",
+        "attached_tree_id": null, "attached_to": null, "subtree_num": null,
+        "root_card_id": rich["card_id"], "mounted": 3, "native": 1, "missing": 1,
+        "connections": 2, "distinct_cards": 4, "total_coordinates": 5, "locked": false,
+        "can_edit_tree": false, "created_at": "2026-01-02T00:00:00Z",
+        "counts": "3 mounted · 1 native · 2 connections",
+    }));
+    assert_eq!(number["trees"][2]["locked"], true);
+    assert_eq!(number["trees"][2]["can_edit_tree"], false);
+
+    let recent = mcp.ok("list_connection_trees", json!({"sort": "recent"}));
+    let mut expected_recent = number["trees"].as_array().unwrap().clone();
+    expected_recent.sort_by(|a, b| {
+        b["created_at"].as_str().cmp(&a["created_at"].as_str())
+            .then_with(|| b["tree_id"].as_str().cmp(&a["tree_id"].as_str()))
+    });
+    assert_eq!(recent["trees"], json!(expected_recent));
+    assert_eq!(recent["trees"][0]["tree"], "~2");
+
+    let subtrees = mcp.ok(
+        "list_connection_trees",
+        json!({"attached_to": "Hart1995", "sort": "number"}),
+    );
+    assert_eq!(handles(&subtrees), attached_handles);
+    for (row, created) in subtrees["trees"].as_array().unwrap().iter().zip(&attached) {
+        assert_eq!(row["attached_to"], "Hart1995");
+        assert_eq!(row["attached_tree_id"], created["attached_tree_id"]);
+        assert_eq!(row["subtree_num"], created["subtree_num"]);
+        assert_eq!(row["total_coordinates"], 1);
+        assert_eq!(row["counts"], "0 mounted · 0 native · 0 connections");
+    }
+    assert_eq!(
+        subtrees,
+        mcp.ok("list_connection_trees", json!({
+            "attached_to": attached[0]["attached_tree_id"], "sort": "recent",
+        }))
+    );
+    let unknown = mcp.refused("list_connection_trees", json!({"attached_to": "UnknownBook"}));
+    assert!(
+        unknown.to_string().contains("attached_to must name an existing Literature tree: `UnknownBook`"),
+        "{unknown}"
+    );
+
+    for (args, expected) in [
+        (json!({"workspace": "human"}), vec!["~2"]),
+        (json!({"purpose": "ÉTUDES"}), vec!["~2"]),
+        (json!({"purpose": "études"}), vec![]),
+        (json!({"query": "üBER"}), vec!["~2"]),
+        (json!({"query": "études"}), vec!["~2"]),
+        (json!({"query": "~1", "purpose": "ÉTUDES"}), vec![]),
+        (
+            json!({"query": "~1", "workspace": "agent"}),
+            vec!["~1", "Grossman1986~1", "Hart1995~1", "Hart1995~10"],
+        ),
+        (json!({"query": "~1 ~1"}), vec![]),
+    ] {
+        assert_eq!(
+            handles(&mcp.ok("list_connection_trees", args.clone())),
+            expected,
+            "{args}"
+        );
+    }
+    let owner = gui.conn("list_connection_trees", json!({"workspace": "human"}));
+    assert_eq!(owner["trees"][0]["can_edit_tree"], true);
+    let mut scoped = scratch.mcp(&["--scope", "literature"]);
+    let scoped_listing = scoped.ok("list_connection_trees", json!({}));
+    assert_eq!(scoped_listing["trees"][0]["tree"], "~1");
+    assert_eq!(scoped_listing["trees"][0]["can_edit_tree"], false);
+}
+
 /// §3.4.2/§3.4.3, Scenario A: two Locked books are mounted as single portal stations; mounting
 /// writes neither book; a Card stands at most once in a tree.
 #[test]

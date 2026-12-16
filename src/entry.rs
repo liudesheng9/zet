@@ -431,7 +431,7 @@ impl View {
             let part_body = bodies
                 .get(&address)
                 .map(String::as_str)
-                .or_else(|| snapshot.parsed.get(&address).map(|parsed| parsed.body.as_str()))
+                .or_else(|| snapshot.parsed.get(&address).map(|parsed| parsed.body.as_ref()))
                 .unwrap_or("");
             if register_rows(part_body).is_empty() {
                 continue;
@@ -1569,7 +1569,7 @@ fn row(snapshot: &Snapshot, args: &SearchArgs, query: &Query, plan: &Planned) ->
     let body = snapshot
         .parsed
         .get(address)
-        .map_or("", |parsed| parsed.body.as_str());
+        .map_or("", |parsed| parsed.body.as_ref());
     let body_term = if address == candidate.address {
         candidate.body_term.clone()
     } else {
@@ -2397,7 +2397,7 @@ fn statement_noun(snapshot: &Snapshot, address: &str) -> String {
     let body = snapshot
         .parsed
         .get(address)
-        .map_or("", |parsed| parsed.body.as_str());
+        .map_or("", |parsed| parsed.body.as_ref());
     let links = restatement_links(body);
     if links.len() != 1 {
         return address.to_string();
@@ -2563,12 +2563,12 @@ fn read_view(snapshot: &Snapshot, register: &str, sections: &BTreeMap<String, Ve
     let mut bodies = BTreeMap::new();
     for address in inputs.body_addresses() {
         if let Some(parsed) = snapshot.parsed.get(&address) {
-            bodies.insert(address, parsed.body.clone());
+            bodies.insert(address, parsed.body.to_string());
         }
     }
     for address in inputs.part_target_addresses(&bodies) {
         if let Some(parsed) = snapshot.parsed.get(&address) {
-            bodies.insert(address, parsed.body.clone());
+            bodies.insert(address, parsed.body.to_string());
         }
     }
     // A register reports the entries of its own Workspace: an entry that names a Card of the other
@@ -3331,7 +3331,7 @@ fn role_of(snapshot: &Snapshot, navigation: &BTreeSet<String>, address: &str) ->
     let body = snapshot
         .parsed
         .get(address)
-        .map_or("", |parsed| parsed.body.as_str());
+        .map_or("", |parsed| parsed.body.as_ref());
     if is_structure_card(body) {
         return Some(Role::Structure);
     }
@@ -3412,7 +3412,7 @@ fn term_hits(snapshot: &Snapshot, index: &TermIndex, address: &str) -> usize {
     let body = snapshot
         .parsed
         .get(address)
-        .map_or("", |parsed| parsed.body.as_str());
+        .map_or("", |parsed| parsed.body.as_ref());
     index.occurrences(&snapshot.title(address), body).len()
         + usize::from(card.card_type == CardType::Model)
 }
@@ -3730,7 +3730,7 @@ pub(crate) fn gather(snapshot: &Snapshot, args: &AskArgs, revision: u64, identit
                     let body = snapshot
                         .parsed
                         .get(target)
-                        .map_or("", |parsed| parsed.body.as_str());
+                        .map_or("", |parsed| parsed.body.as_ref());
                     for line in crate::hub::parse_body(body).lines {
                         let member = snapshot.canonical(&line.target);
                         if role_of(snapshot, &navigation, member) != Some(Role::Substantive) {

@@ -3609,6 +3609,11 @@ button.station-note { display: block; width: 100%; text-align: left; border: 0; 
   border-radius: 0 2px 2px 0; background: var(--zt-edge); pointer-events: none; z-index: 1;
 }
 .node.station.missing .zt-edge-bar { display: none; }
+.zt-origin-stripe {
+  position: absolute; inset: 0 0 auto; height: 3px; border-radius: inherit;
+  background: var(--zt-origin-color); pointer-events: none;
+}
+.node.station:not(:is(.focus, .type-hub, .in, .out)) > .zt-origin-stripe { display: none; }
 .zt-style-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 14px; height: 14px; color: var(--ink-soft); }
 .node.slip .zt-style-icon { width: 10px; height: 10px; }
 .zt-style-icon > svg { display: block; width: 100%; height: 100%; }

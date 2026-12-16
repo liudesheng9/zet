@@ -12,6 +12,9 @@ fn app_at(root: &Path) -> App {
         charts: Charts::default(),
         snapshots: Snapshots::new(root),
         projections: Projections::installed(),
+        conn_list_cache: Mutex::default(),
+        tree_cache: TreeCache::default(),
+        sky_cache: SkyCache::default(),
     }
 }
 
@@ -117,6 +120,396 @@ fn edit_elsewhere(root: &Path, title: &str) {
         None,
     )
     .unwrap();
+}
+
+#[test]
+fn m1_appearance_and_spread_isolation_reuses_snapshot_core() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let overview0 = get(&app, "/api/overview", &[]);
+    let snap0 = app.snapshot().unwrap();
+    assert_eq!(app.snapshots.core_rebuilds(), 1);
+    assert_eq!(app.snapshots.style_reloads(), 0);
+
+    let card = get(&app, "/api/card", &[("at", "bk/2"), ("places", "1")]);
+    let card_id = card["card_id"].as_str().unwrap();
+    assert_eq!(card["content_revision"], overview0["content_revision"]);
+    let tree = get(&app, "/api/tree", &[("id", "bk")]);
+    let tree_id = tree["tree_id"].as_str().unwrap();
+    assert_eq!(tree["content_revision"], overview0["content_revision"]);
+
+    let write = |path, body: Value| {
+        app.answer_write(&Method::Post, path, &BTreeMap::new(), &body)
+            .unwrap_or_else(|error| panic!("{path}: {}", error.message))
+    };
+    let mut style_reloads = 0;
+    let mut after_style = |card_styles: Value, tree_styles: Value| {
+        style_reloads += 1;
+        let overview = get(&app, "/api/overview", &[]);
+        let snapshot = app.snapshot().unwrap();
+        assert!(snapshot.same_core(&snap0));
+        assert_eq!(app.snapshots.core_rebuilds(), 1);
+        assert_eq!(app.snapshots.style_reloads(), style_reloads);
+        assert_eq!(overview["content_revision"], overview0["content_revision"]);
+        assert_eq!(overview["appearance_writes"], json!(
+            overview0["appearance_writes"].as_u64().unwrap() + style_reloads as u64
+        ));
+        assert_eq!(overview["spread_writes"], overview0["spread_writes"]);
+        assert_eq!(overview["reset_gen"], overview0["reset_gen"]);
+        let bindings = get(&app, "/api/styles", &[("bindings", "1")]);
+        assert_eq!(bindings["archive_revision"], overview["revision"]);
+        assert_eq!(bindings["content_revision"], overview["content_revision"]);
+        assert_eq!(bindings["appearance_writes"], overview["appearance_writes"]);
+        assert_eq!(bindings["card_styles"], card_styles);
+        assert_eq!(bindings["tree_styles"], tree_styles);
+        bindings
+    };
+
+    let seal_svg = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>"#;
+    let seal = write("/api/styles/create", json!({
+        "workspace": "agent", "name": "Seal",
+        "svg": seal_svg,
+    }));
+    let seal_id = seal["style"]["style_id"].as_str().unwrap();
+    let bindings = after_style(json!({}), json!({}));
+    assert_eq!(bindings["styles"][seal_id], seal["style"]);
+
+    let surface = write("/api/styles/create", json!({
+        "workspace": "agent", "name": "Surface", "fill": "#dbeafe",
+    }));
+    let surface_id = surface["style"]["style_id"].as_str().unwrap();
+    let bindings = after_style(json!({}), json!({}));
+    assert_eq!(bindings["styles"][surface_id], surface["style"]);
+
+    write("/api/card/styles/add", json!({"at": "bk/2", "style_id": seal_id}));
+    after_style(json!({(card_id): [seal_id]}), json!({}));
+    write("/api/card/surface", json!({"at": "bk/2", "style_id": surface_id}));
+    let mut both = [seal_id, surface_id];
+    both.sort_unstable();
+    after_style(json!({(card_id): both}), json!({}));
+
+    write("/api/card/styles/remove", json!({"at": "bk/2", "style_id": seal_id}));
+    after_style(json!({(card_id): [surface_id]}), json!({}));
+    write("/api/card/surface", json!({"at": "bk/2", "style_id": null}));
+    after_style(json!({}), json!({}));
+
+    write("/api/tree/style", json!({"tree": "bk", "style_id": seal_id}));
+    let bindings = after_style(json!({}), json!({(tree_id): seal_id}));
+    let tree = get(&app, "/api/tree", &[("id", "bk")]);
+    assert_eq!(tree["appearance_writes"], bindings["appearance_writes"]);
+    assert!(tree.get("tree_style_id").is_none());
+    assert_eq!(tree["homes"][tree_id]["key"], "bk");
+    assert_eq!(bindings["tree_styles"][tree_id], seal_id);
+    write("/api/tree/style", json!({"tree": "bk", "style_id": null}));
+    after_style(json!({}), json!({}));
+
+    let updated = write("/api/styles/update", json!({
+        "style_id": seal_id, "name": "Renamed Seal", "svg": seal_svg,
+    }));
+    let bindings = after_style(json!({}), json!({}));
+    assert_eq!(bindings["styles"][seal_id], updated["style"]);
+    assert_eq!(bindings["styles"][seal_id]["name"], "Renamed Seal");
+    write("/api/styles/delete", json!({"style_id": surface_id}));
+    let bindings = after_style(json!({}), json!({}));
+    assert!(bindings["styles"].get(surface_id).is_none());
+
+    let before_spread = get(&app, "/api/overview", &[]);
+    let snap_before_spread = app.snapshot().unwrap();
+    let base = get(&app, "/api/spreads", &[]);
+    let mut spread_doc = json!({
+        "current": "desk",
+        "spreads": [{"id": "desk", "name": "Desk", "cards": [{"at": "bk/2", "x": 10.0, "y": 20.0}]}],
+    });
+    let saved = write("/api/spreads", json!({"base": base, "doc": spread_doc}));
+    assert_eq!(saved, spread_doc);
+    let cached = app.snapshots.overview(|_, _| panic!("Spread save rebuilt the cached overview")).unwrap();
+    let after_spread = get(&app, "/api/overview", &[]);
+    let snap_after_spread = app.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&snap_after_spread, &snap_before_spread));
+    assert_eq!(app.snapshots.core_rebuilds(), 1);
+    assert_eq!(app.snapshots.style_reloads(), style_reloads);
+    for field in ["revision", "content_revision", "appearance_writes", "reset_gen", "fingerprint"] {
+        assert_eq!(after_spread[field], before_spread[field], "{field}");
+    }
+    let spread_writes = before_spread["spread_writes"].as_u64().unwrap();
+    assert_eq!(after_spread["spread_writes"], json!(spread_writes + 1));
+    assert_eq!(cached["spread_writes"], after_spread["spread_writes"]);
+
+    ops::add_card_style(temp.path(), ACCESS, "bk/2", seal_id).unwrap();
+    spread_doc["spreads"][0]["cards"][0]["x"] = json!(30.0);
+    let mut conn = crate::open_existing_db(temp.path()).unwrap();
+    let outcome = crate::spread::compare_and_save(&mut conn, crate::spread::SaveSpreads {
+        base: saved,
+        doc: spread_doc.clone(),
+    }).unwrap();
+    assert!(matches!(outcome, crate::spread::SaveOutcome::Saved(doc) if doc == spread_doc));
+
+    let mixed = get(&app, "/api/overview", &[]);
+    assert!(app.snapshot().unwrap().same_core(&snap0));
+    assert_eq!(app.snapshots.core_rebuilds(), 1);
+    assert_eq!(app.snapshots.style_reloads(), style_reloads + 1);
+    assert_eq!(mixed["content_revision"], before_spread["content_revision"]);
+    assert_eq!(mixed["appearance_writes"], json!(after_spread["appearance_writes"].as_u64().unwrap() + 1));
+    assert_eq!(mixed["spread_writes"], json!(spread_writes + 2));
+    assert_eq!(mixed["reset_gen"], overview0["reset_gen"]);
+    let bindings = get(&app, "/api/styles", &[("bindings", "1")]);
+    assert_eq!(bindings["card_styles"], json!({(card_id): [seal_id]}));
+
+    edit_elsewhere(temp.path(), "Content changed");
+    let edited = get(&app, "/api/overview", &[]);
+    assert!(!app.snapshot().unwrap().same_core(&snap0));
+    assert_eq!(app.snapshots.core_rebuilds(), 2);
+    assert_eq!(app.snapshots.style_reloads(), style_reloads + 1);
+    assert_eq!(edited["content_revision"], json!(mixed["content_revision"].as_u64().unwrap() + 1));
+    assert_eq!(edited["reset_gen"], mixed["reset_gen"]);
+}
+
+#[test]
+fn m1_warm_raw_sql_edit_triggers_conservative_rebuild_and_bumps_reset_gen() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let warm = get(&app, "/api/overview", &[]);
+    let before = app.snapshot().unwrap();
+    assert_eq!(warm["reset_gen"], json!(0));
+    assert_eq!(app.snapshots.reset_gen(), 0);
+    assert_eq!(app.snapshots.core_rebuilds(), 1);
+
+    let text = "# Raw SQL edit\n\nThe revised Card text.\n";
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    assert_eq!(conn.execute("UPDATE cards SET text = ?1 WHERE location = 'bk/2'", [text]).unwrap(), 1);
+
+    let overview = get(&app, "/api/overview", &[]);
+    assert_eq!(overview["reset_gen"], json!(1));
+    assert_eq!(app.snapshots.reset_gen(), 1);
+    assert_eq!(app.snapshots.core_rebuilds(), 2);
+    assert_eq!(app.snapshots.style_reloads(), 0);
+    assert!(!app.snapshot().unwrap().same_core(&before));
+    for field in ["revision", "content_revision", "appearance_writes", "spread_writes"] {
+        assert_eq!(overview[field], warm[field], "{field}");
+    }
+    let card = get(&app, "/api/card", &[("at", "bk/2"), ("text", "1")]);
+    assert_eq!(card["text"], text);
+}
+
+fn wait_for_snapshot_builder(app: &App) {
+    let start = Instant::now();
+    while !app.snapshots.building() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the builder never sampled the probe");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn audit_p0_01_concurrent_supported_write_during_probe_window_does_not_bump_reset_gen() {
+    let temp = small_archive();
+    let app = Arc::new(app_at(temp.path()));
+    let warm = get(&app, "/api/overview", &[]);
+    let base = get(&app, "/api/spreads", &[]);
+
+    let gate = app.snapshots.build_gate.lock().unwrap();
+    post(&app, "/api/styles/create", &json!({
+        "workspace": "agent", "name": "Surface", "fill": "#dbeafe",
+    }));
+    let reader = {
+        let app = Arc::clone(&app);
+        thread::spawn(move || app.snapshots.fresh().unwrap())
+    };
+    wait_for_snapshot_builder(&app);
+    let mut conn = crate::open_existing_db(temp.path()).unwrap();
+    let doc = json!({"current": "desk", "spreads": [{"id": "desk", "name": "Desk", "cards": []}]});
+    let saved = crate::spread::compare_and_save(&mut conn, crate::spread::SaveSpreads {
+        base, doc: doc.clone(),
+    }).unwrap();
+    assert!(matches!(saved, crate::spread::SaveOutcome::Saved(saved) if saved == doc));
+    drop(gate);
+    let built = reader.join().unwrap();
+
+    let after = get(&app, "/api/overview", &[]);
+    assert_eq!(after["appearance_writes"].as_u64(), Some(warm["appearance_writes"].as_u64().unwrap() + 1));
+    assert_eq!(after["spread_writes"].as_u64(), Some(warm["spread_writes"].as_u64().unwrap() + 1));
+    assert!(Arc::ptr_eq(&built, &app.snapshot().unwrap()));
+    assert_eq!(app.snapshots.reset_gen(), 0);
+    assert_eq!(app.snapshots.core_rebuilds(), 1);
+    assert_eq!(app.snapshots.style_reloads(), 1);
+}
+
+#[test]
+fn audit_p0_01_probe_retry_exhaustion_returns_without_installing() {
+    let temp = small_archive();
+    let snapshots = Snapshots::new(temp.path());
+    let warm = snapshots.fresh().unwrap();
+    let root = temp.path().to_path_buf();
+    let write_style = move |n| {
+        ops::create_card_style(&root, ACCESS, Workspace::Agent, StyleFields {
+            name: format!("Surface {n}"), fill: Some("#dbeafe".into()), edge: None, svg: None,
+        }).unwrap();
+    };
+    write_style(1);
+    let mut writes = 1;
+    *snapshots.before_probe_recheck.lock().unwrap() = Some(Box::new(move || {
+        if writes < 10 {
+            writes += 1;
+            write_style(writes);
+        }
+    }));
+
+    let ephemeral = snapshots.read_cached(true, |cached, current| {
+        assert!(current);
+        assert_eq!(cached.reset_gen, 0);
+        assert_eq!(cached.stamp.revision, cached.snapshot.revision());
+        assert_eq!(cached.stamp.appearance_writes, warm.appearance_writes() + 9);
+        Arc::clone(&cached.snapshot)
+    }).unwrap();
+    *snapshots.before_probe_recheck.lock().unwrap() = None;
+    assert!(ephemeral.same_core(&warm));
+    assert_eq!(ephemeral.styles_dictionary().as_object().unwrap().len(),
+        warm.styles_dictionary().as_object().unwrap().len() + 9);
+    assert!(Arc::ptr_eq(&snapshots.lock().current.as_ref().unwrap().snapshot, &warm));
+    assert_eq!(snapshots.reset_gen(), 0);
+
+    let latest = snapshots.fresh().unwrap();
+    assert_eq!(latest.appearance_writes(), warm.appearance_writes() + 10);
+    assert!(latest.same_core(&warm));
+    assert_eq!(snapshots.reset_gen(), 0);
+    assert!(Arc::ptr_eq(&latest, &snapshots.fresh().unwrap()));
+}
+
+#[test]
+fn audit_p0_r3_01_spread_retry_exhaustion_preserves_newer_spread_stamp_in_overview() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let first = get(&app, "/api/overview", &[]);
+    assert_eq!(first["spread_writes"], json!(0));
+    let warm = Arc::clone(&app.snapshots.lock().current.as_ref().unwrap().snapshot);
+
+    let root = temp.path().to_path_buf();
+    let write_spread = move |n: usize| {
+        let mut conn = crate::open_existing_db(&root).unwrap();
+        let base = crate::spread::load(&conn).unwrap();
+        let doc = json!({
+            "current": format!("s{n}"),
+            "spreads": [{"id": format!("s{n}"), "name": format!("Spread {n}"), "cards": []}],
+        });
+        let saved = crate::spread::compare_and_save(&mut conn, crate::spread::SaveSpreads {
+            base,
+            doc: doc.clone(),
+        }).unwrap();
+        assert!(matches!(saved, crate::spread::SaveOutcome::Saved(saved) if saved == doc));
+    };
+    write_spread(1);
+    let mut writes = 1;
+    *app.snapshots.before_probe_recheck.lock().unwrap() = Some(Box::new(move || {
+        if writes < 10 {
+            writes += 1;
+            write_spread(writes);
+        }
+    }));
+
+    let overview = get(&app, "/api/overview", &[]);
+    *app.snapshots.before_probe_recheck.lock().unwrap() = None;
+    assert_eq!(overview["spread_writes"], json!(9));
+    assert_eq!(overview["reset_gen"], json!(0));
+    assert!(Arc::ptr_eq(&app.snapshots.lock().current.as_ref().unwrap().snapshot, &warm));
+
+    let settled = get(&app, "/api/overview", &[]);
+    assert_eq!(settled["spread_writes"], json!(10));
+    assert_eq!(settled["reset_gen"], json!(0));
+}
+
+#[test]
+fn audit_p0_r3_02_raw_sql_retry_exhaustion_bumps_reset_gen_and_invalidates_projections() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let first = get(&app, "/api/overview", &[]);
+    assert_eq!(first["reset_gen"], json!(0));
+    let tree_before = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
+    assert!(!tree_before.contains("Raw Title"));
+
+    let root = temp.path().to_path_buf();
+    let raw_edit = move |n: usize| {
+        let conn = crate::open_db(&root).unwrap();
+        conn.execute(
+            "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
+            [format!("# Raw Title {n}\n\nBody.")],
+        ).unwrap();
+    };
+    raw_edit(1);
+    let mut writes = 1;
+    *app.snapshots.before_probe_recheck.lock().unwrap() = Some(Box::new(move || {
+        if writes < 10 {
+            writes += 1;
+            raw_edit(writes);
+        }
+    }));
+
+    // Even across consecutive retry exhaustions, each unversioned raw SQL rebuild gets a unique
+    // generation and advances past it so neither ephemeral nor settled reads share TreeCache keys.
+    let tree_during_1 = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
+    assert!(tree_during_1.contains("Raw Title 9"), "{tree_during_1}");
+    assert_eq!(app.snapshots.reset_gen(), 2);
+    assert!(app.snapshots.lock().current.is_none());
+
+    let root_2 = temp.path().to_path_buf();
+    let raw_edit_2 = move |n: usize| {
+        let conn = crate::open_db(&root_2).unwrap();
+        conn.execute(
+            "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
+            [format!("# Raw Title {n}\n\nBody.")],
+        ).unwrap();
+    };
+    let mut writes_2 = 10;
+    *app.snapshots.before_probe_recheck.lock().unwrap() = Some(Box::new(move || {
+        if writes_2 < 20 {
+            writes_2 += 1;
+            raw_edit_2(writes_2);
+        }
+    }));
+
+    let tree_during_2 = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
+    *app.snapshots.before_probe_recheck.lock().unwrap() = None;
+    assert!(tree_during_2.contains("Raw Title 18"), "{tree_during_2}");
+    assert_eq!(app.snapshots.reset_gen(), 3);
+    assert!(app.snapshots.lock().current.is_none());
+
+    let settled = get(&app, "/api/overview", &[]);
+    assert_eq!(settled["reset_gen"], json!(3));
+    let tree_after = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
+    assert!(tree_after.contains("Raw Title 19") || tree_after.contains("Raw Title 20"), "{tree_after}");
+}
+
+#[test]
+fn audit_p0_02_probe_replacement_during_cold_build_does_not_install_stale_snapshot() {
+    let temp = small_archive();
+    let app = Arc::new(app_at(temp.path()));
+    let gate = app.snapshots.build_gate.lock().unwrap();
+    let builder = {
+        let app = Arc::clone(&app);
+        thread::spawn(move || app.snapshots.fresh().unwrap())
+    };
+    wait_for_snapshot_builder(&app);
+    let old_version = {
+        let mut state = app.snapshots.lock();
+        assert!(state.current.is_none());
+        let old_version = app.snapshots.version(&mut state).unwrap();
+        let old_generation = state.probe_gen;
+        state.probe = None;
+        app.snapshots.version(&mut state).unwrap();
+        assert_eq!(state.probe_gen, old_generation + 1);
+        old_version
+    };
+    edit_elsewhere(temp.path(), "Written after replacing the probe");
+    let new_version = app.snapshots.version(&mut app.snapshots.lock()).unwrap();
+    assert_ne!(new_version, old_version, "the two probes must yield different versions");
+    drop(gate);
+    let returned = builder.join().unwrap();
+
+    assert_eq!(returned.title("bk/2"), "Written after replacing the probe");
+    let state = app.snapshots.lock();
+    let installed = state.current.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&returned, &installed.snapshot));
+    assert_eq!(installed.version, new_version);
+    assert_eq!(state.core_rebuilds, 1);
+    assert_eq!(state.reset_gen, 0);
 }
 
 /// Run `read` on its own thread and answer what it returned within `patience`, or `None`.
@@ -420,6 +813,320 @@ fn overview_counts_broken_occurrences_and_keeps_summaries_lazy() {
     assert_eq!(overview["trees"][0]["fingerprint"], snapshot.tree_prints()["bk"]);
 }
 
+#[test]
+fn m2_cold_overview_and_tree_parse_links_once_and_cache_hub_index() {
+    let temp = small_archive();
+    let conn = crate::open_db(temp.path()).unwrap();
+    conn.execute(
+        "UPDATE cards SET card_type = 'hub', hub_level = 'line', text = ?1 WHERE location = 'bk/2'",
+        ["# Hub\n\n## Reading\n- [[bk]]: The book.\n- [[bk/1]]: Its glossary.\n- [[bk/1|a]]: A definition.\n\nUses [[术语2@bk/1|b]] and mentions [[Gone]].\n"],
+    ).unwrap();
+
+    let app = app_at(temp.path());
+    let before = crate::link::link_body_parse_calls();
+    let overview = get(&app, "/api/overview", &[]);
+    let tree = get(&app, "/api/tree", &[("id", "bk")]);
+    let snapshot = app.snapshot().unwrap();
+    let parses = crate::link::link_body_parse_calls() - before;
+    assert!(parses <= snapshot.cards.len(), "{parses} Link parses for {} Cards", snapshot.cards.len());
+    assert_eq!(tree["archive_revision"], overview["revision"]);
+    let broken = snapshot.lifecycle.broken_links().unwrap().len();
+    assert_eq!(broken, 1);
+    assert_eq!(overview["broken"], json!(broken));
+
+    let before = crate::hub::hub_index_builds();
+    for at in ["bk", "bk/1", "bk/1|a"] {
+        let card = get(&app, "/api/card", &[("at", at)]);
+        assert_eq!(card["hubs"][0]["address"], "bk/2");
+    }
+    assert!(crate::hub::hub_index_builds() - before <= 1);
+}
+
+#[test]
+fn m2_active_lock_overview_avoids_stored_cards_full_text_scan_and_stays_coherent() {
+    let temp = tempfile::tempdir().unwrap();
+    crate::initialize_database(temp.path()).unwrap();
+    let (root, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nBody.\n").unwrap();
+    let writer = app_at(temp.path());
+    let plan = post(&writer, "/api/lock", &json!({"root": root}));
+    let locked = post(&writer, "/api/lock", &json!({
+        "root": root, "confirm": plan["confirm"], "plan_hash": plan["plan"]["plan_hash"],
+    }));
+    assert_eq!(locked["applied"], true);
+
+    let app = app_at(temp.path());
+    let before = crate::tree_lock::stored_cards_full_text_reads();
+    let overview = get(&app, "/api/overview", &[]);
+    assert_eq!(crate::tree_lock::stored_cards_full_text_reads(), before);
+    assert_eq!(overview["active_locks"][0]["lock_id"], locked["lock"]["lock_id"]);
+    assert_eq!(overview["active_locks"][0]["seal_intact"], true);
+    assert_eq!(overview["lock_integrity"]["ok"], true);
+
+    let conn = crate::open_db(temp.path()).unwrap();
+    let trigger: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name = 'lock_no_change'", [], |row| row.get(0),
+    ).unwrap();
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON").unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute_batch("DROP TRIGGER lock_no_change").unwrap();
+    tx.execute("UPDATE cards SET workspace = 'elsewhere' WHERE location = ?1", [&root]).unwrap();
+    // Restore the trigger so the fault must come from the stored metadata.
+    tx.execute_batch(&trigger).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(crate::load_card(&conn, &root).unwrap().workspace, Workspace::Human);
+
+    let faulted = get(&app, "/api/overview", &[]);
+    assert_eq!(faulted["revision"], overview["revision"]);
+    assert_eq!(faulted["lock_integrity"]["ok"], false);
+    assert!(faulted["lock_integrity"]["fault_count"].as_u64().unwrap() >= 1);
+    assert_eq!(faulted["active_locks"][0]["seal_intact"], false);
+    assert_eq!(crate::tree_lock::stored_cards_full_text_reads(), before);
+}
+
+#[test]
+fn audit_p0_03_active_lock_overview_and_appearance_writes_do_zero_extra_link_parses() {
+    let temp = tempfile::tempdir().unwrap();
+    crate::initialize_database(temp.path()).unwrap();
+    let (outside, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Outside\n\nBody.\n").unwrap();
+    let (root, _) = ops::create_topic(
+        temp.path(), ACCESS, Workspace::Human, &format!("# Locked\n\nSee [[{outside}]].\n"),
+    ).unwrap();
+    ops::edit(
+        temp.path(), ACCESS, &outside, Some(&format!("# Outside\n\nSee [[{root}]].\n")),
+        TypeChange::default(), None,
+    ).unwrap();
+    let writer = app_at(temp.path());
+    let plan = post(&writer, "/api/lock", &json!({"root": root}));
+    let locked = post(&writer, "/api/lock", &json!({
+        "root": root, "confirm": plan["confirm"], "plan_hash": plan["plan"]["plan_hash"],
+    }));
+    assert_eq!(locked["applied"], true);
+
+    let tree_app = app_at(temp.path());
+    get(&tree_app, "/api/tree", &[("id", crate::tree_id(&root))]);
+    assert!(!tree_app.snapshots.has_cached_overview());
+    assert_eq!(tree_app.snapshot().unwrap().lock_summary.active_locks[0]["seal_intact"], true);
+
+    let app = app_at(temp.path());
+    let before = crate::link::link_body_parse_calls();
+    let full_text_reads = crate::tree_lock::stored_cards_full_text_reads();
+    let overview = get(&app, "/api/overview", &[]);
+    let snapshot = app.snapshot().unwrap();
+    let locks = &snapshot.lock_summary;
+    let after_cold = crate::link::link_body_parse_calls();
+    assert!(after_cold - before <= snapshot.cards.len());
+    assert_eq!(crate::tree_lock::stored_cards_full_text_reads(), full_text_reads);
+    assert_eq!(overview["active_locks"][0]["lock_id"], locked["lock"]["lock_id"]);
+    assert_eq!(overview["active_locks"][0]["seal_intact"], true);
+    assert_eq!(overview["lock_integrity"]["ok"], true);
+
+    let write = |path, body: Value| {
+        let written = post(&app, path, &body);
+        let updated = get(&app, "/api/overview", &[]);
+        assert_eq!(updated["revision"], written["archive_revision"], "{path}");
+        assert_eq!(updated["active_locks"], overview["active_locks"], "{path}");
+        assert!(Arc::ptr_eq(&app.snapshot().unwrap().lock_summary, locks), "{path}");
+        assert_eq!(crate::link::link_body_parse_calls(), after_cold, "{path}");
+        written
+    };
+    let svg = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>"#;
+    let seal = write("/api/styles/create", json!({"workspace": "human", "name": "Seal", "svg": svg}));
+    let seal_id = seal["style"]["style_id"].as_str().unwrap();
+    let surface = write("/api/styles/create", json!({"workspace": "human", "name": "Surface", "fill": "#dbeafe"}));
+    let surface_id = surface["style"]["style_id"].as_str().unwrap();
+    write("/api/card/styles/add", json!({"at": outside, "style_id": seal_id}));
+    write("/api/card/surface", json!({"at": outside, "style_id": surface_id}));
+    write("/api/card/styles/remove", json!({"at": outside, "style_id": seal_id}));
+    write("/api/card/surface", json!({"at": outside, "style_id": null}));
+    write("/api/tree/style", json!({"tree": crate::tree_id(&outside), "style_id": seal_id}));
+    write("/api/tree/style", json!({"tree": crate::tree_id(&outside), "style_id": null}));
+    write("/api/styles/update", json!({"style_id": seal_id, "name": "Renamed Seal", "svg": svg}));
+    write("/api/styles/delete", json!({"style_id": surface_id}));
+    assert_eq!(app.snapshots.core_rebuilds(), 1);
+    assert_eq!(app.snapshots.style_reloads(), 10);
+    assert_eq!(crate::tree_lock::stored_cards_full_text_reads(), full_text_reads);
+}
+
+#[test]
+fn audit_p0_03_lock_detects_one_missing_occurrence_of_a_duplicate_link() {
+    let temp = tempfile::tempdir().unwrap();
+    crate::initialize_database(temp.path()).unwrap();
+    let (target, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Target\n\nBody.\n").unwrap();
+    let (root, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Locked\n\nBody.\n").unwrap();
+    let (source, _) = ops::create_successor(
+        temp.path(), ACCESS, ops::Successor::Direct, &root, CardType::Idea, None,
+        &format!("# Source\n\n[[{target}]] [[{target}]]\n"),
+    ).unwrap();
+    let app = app_at(temp.path());
+    let plan = post(&app, "/api/lock", &json!({"root": root}));
+    let locked = post(&app, "/api/lock", &json!({
+        "root": root, "confirm": plan["confirm"], "plan_hash": plan["plan"]["plan_hash"],
+    }));
+    assert_eq!(locked["applied"], true);
+    let read_overview = || app.overview().unwrap_or_else(|error| panic!("{}", error.message));
+    assert_eq!(read_overview()["active_locks"][0]["seal_intact"], true);
+
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    assert_eq!(conn.execute(
+        "DELETE FROM links WHERE rowid = (SELECT rowid FROM links WHERE source = ?1 LIMIT 1)",
+        [&source],
+    ).unwrap(), 1);
+    let remaining: String = conn.query_row("SELECT target FROM links WHERE source = ?1", [&source], |row| row.get(0)).unwrap();
+    assert_eq!(remaining, target);
+
+    let tx = conn.unchecked_transaction().unwrap();
+    let snapshot = Snapshot::load(&tx).unwrap();
+    let parses = crate::link::link_body_parse_calls();
+    let full_text_reads = crate::tree_lock::stored_cards_full_text_reads();
+    let summary = crate::tree_lock::active_summary_with_snapshot(&tx, &snapshot).unwrap();
+    assert_eq!(crate::link::link_body_parse_calls(), parses);
+    assert_eq!(summary.active_locks[0]["seal_intact"], false);
+    assert_eq!(summary.integrity, json!({"ok": false, "fault_count": 1, "latched_count": 0}));
+
+    let overview = read_overview();
+    assert_eq!(overview["active_locks"], json!(summary.active_locks));
+    assert_eq!(overview["lock_integrity"], summary.integrity);
+    assert_eq!(crate::tree_lock::stored_cards_full_text_reads(), full_text_reads);
+    // The compact summary exposes the count. Verify the kind in the detailed integrity scan.
+    let integrity = crate::tree_lock::check(&tx).unwrap();
+    assert_eq!(integrity.faults.len(), 1);
+    assert_eq!(integrity.faults[0].kind, "index-changed");
+    assert_eq!(integrity.faults[0].subject, source);
+}
+
+#[test]
+fn m2_gui_list_connection_trees_caches_across_style_and_spread_writes() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let write = |path, body: Value| {
+        app.answer_write(&Method::Post, path, &BTreeMap::new(), &body)
+            .unwrap_or_else(|error| panic!("{path}: {}", error.message))
+    };
+    let create = |title| write("/api/connection", json!({
+        "tool": "create_connection_tree", "args": {"title": title, "workspace": "human"},
+    }));
+    let first = create("First map");
+    let seal = write("/api/styles/create", json!({
+        "workspace": "agent", "name": "Seal",
+        "svg": r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>"#,
+    }));
+    get(&app, "/api/overview", &[]);
+    let list = || post(&app, "/api/connection", &json!({"tool": "list_connection_trees"}));
+    let initial = list();
+    assert_eq!(initial["trees"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["trees"][0]["tree"], first["tree"]);
+    let before = app.conn_list_cache_hits();
+    let (hit, statements) = with_request_sql_trace(list);
+    assert_eq!(hit, initial);
+    assert!(statements.is_empty(), "the warm list opened a query connection: {statements:?}");
+    assert_eq!(app.conn_list_cache_hits(), before + 1);
+
+    let styled = write("/api/card/styles/add", json!({"at": "bk/2", "style_id": seal["style"]["style_id"]}));
+    let base = get(&app, "/api/spreads", &[]);
+    let doc = json!({"current": "desk", "spreads": [{"id": "desk", "name": "Desk", "cards": []}]});
+    assert_eq!(write("/api/spreads", json!({"base": base, "doc": doc})), doc);
+    let after = list();
+    assert_eq!(app.conn_list_cache_hits(), before + 2);
+    assert_eq!(after["trees"], initial["trees"]);
+    assert_eq!(after["archive_revision"], styled["archive_revision"]);
+    assert_eq!(after["content_revision"], initial["content_revision"]);
+    assert!(after["content_revision"].is_u64());
+    assert!(after["archive_revision"].as_u64().unwrap() > initial["archive_revision"].as_u64().unwrap());
+
+    let second = create("Second map");
+    let after_create = list();
+    assert_eq!(app.conn_list_cache_hits(), before + 2);
+    let trees = after_create["trees"].as_array().unwrap();
+    assert_eq!(trees.len(), 2);
+    assert!(trees.iter().any(|tree| tree["tree"] == first["tree"]));
+    assert!(trees.iter().any(|tree| tree["tree"] == second["tree"]));
+
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    let handle = first["tree"].as_str().unwrap();
+    let title = "Raw SQL replacement title";
+    let text = format!("# {title}\n\nBody.\n");
+    assert_eq!(conn.execute("UPDATE cards SET text = ?1 WHERE location = ?2", [text.as_str(), handle]).unwrap(), 1);
+    let recovered = list();
+    let tree = recovered["trees"].as_array().unwrap().iter()
+        .find(|tree| tree["tree"] == handle).unwrap();
+    assert_eq!(tree["title"], title);
+    assert_eq!(recovered["archive_revision"], after_create["archive_revision"]);
+    assert_eq!(recovered["content_revision"], after_create["content_revision"]);
+    assert_eq!(list(), recovered);
+}
+
+#[test]
+fn audit_p1_04_connection_list_result_crossing_a_reset_is_not_cached() {
+    let temp = small_archive();
+    let app = Arc::new(app_at(temp.path()));
+    let created = post(&app, "/api/connection", &json!({
+        "tool": "create_connection_tree", "args": {"title": "Before reset", "workspace": "human"},
+    }));
+    let snapshot = app.snapshots.fresh().unwrap();
+    let (queried, query_ready) = std::sync::mpsc::channel();
+    let (resume, continue_list) = std::sync::mpsc::channel();
+    app.conn_list_cache.lock().unwrap().after_query = Some(Box::new(move || {
+        queried.send(()).unwrap();
+        continue_list.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+
+    let list_body = json!({"tool": "list_connection_trees"});
+    let reader = {
+        let app = Arc::clone(&app);
+        let body = list_body.clone();
+        thread::spawn(move || post(&app, "/api/connection", &body))
+    };
+    query_ready.recv_timeout(Duration::from_secs(5)).expect("the Connection list finished its query");
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    let tree = created["tree"].as_str().unwrap();
+    assert_eq!(conn.execute(
+        "UPDATE cards SET text = '# After reset\n\nBody.\n' WHERE location = ?1",
+        [tree],
+    ).unwrap(), 1);
+    assert_eq!(crate::link_index::revision(&conn).unwrap(), snapshot.revision());
+    app.snapshots.fresh().unwrap();
+    assert_eq!(app.snapshots.reset_gen(), 1);
+    resume.send(()).unwrap();
+
+    let older = reader.join().unwrap();
+    assert_eq!(older["trees"][0]["title"], "Before reset");
+    assert_eq!(older["archive_revision"], snapshot.revision());
+    {
+        let cache = app.conn_list_cache.lock().unwrap();
+        assert_eq!(cache.stamp, Some((snapshot.content_revision(), 1)));
+        assert!(cache.entries.is_empty());
+    }
+    let current = post(&app, "/api/connection", &list_body);
+    assert_eq!(current["trees"][0]["title"], "After reset");
+    assert_eq!(current["archive_revision"], older["archive_revision"]);
+    assert_eq!(post(&app, "/api/connection", &list_body), current);
+    assert_eq!(app.conn_list_cache_hits(), 1);
+}
+
+#[test]
+fn m2_gui_start_warms_snapshot_and_overview_in_background() {
+    let temp = small_archive();
+    let app = Arc::new(app_at(temp.path()));
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
+    assert!(!app.snapshots.has_cached_overview());
+
+    let interrupt = Arc::new(Mutex::new(None));
+    let warmup = spawn_warmup(Arc::clone(&app), Arc::new(AtomicBool::new(false)), Arc::clone(&interrupt)).unwrap();
+    let start = Instant::now();
+    while !app.snapshots.has_cached_overview() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the overview did not warm up");
+        thread::sleep(Duration::from_millis(5));
+    }
+    warmup.join().unwrap();
+    assert_eq!(app.snapshots.core_rebuilds(), 1);
+    assert!(interrupt.lock().unwrap().is_none());
+
+    let stopping_app = Arc::new(app_at(temp.path()));
+    spawn_warmup(Arc::clone(&stopping_app), Arc::new(AtomicBool::new(true)), interrupt)
+        .unwrap().join().unwrap();
+    assert_eq!(stopping_app.snapshots.core_rebuilds(), 0);
+}
+
 /// #255: the overview follows Lock changes and only needs the active Lock badges.
 #[test]
 fn the_locks_fingerprint_moves_with_the_locks_only() {
@@ -620,7 +1327,16 @@ fn card_places_include_repeated_stations_without_loading_a_tree_shape() {
     assert_eq!(tree["coordinate_cards"]["bk/2"]["title"], card["title"]);
     assert!(tree["coordinates"].as_array().unwrap().iter().all(|row| row.get("title").is_none()));
     assert_eq!(tree["coordinates"][1]["home_address"], "bk/2");
-    let (elsewhere, crossings) = crate::connection::tree_coordinates(&conn, host).unwrap();
+    let (mut elsewhere, crossings) = crate::connection::tree_coordinates(&conn, host).unwrap();
+    for rows in elsewhere.as_object_mut().unwrap().values_mut() {
+        for row in rows.as_array_mut().unwrap() {
+            let fields = row.as_object_mut().unwrap();
+            fields.remove("placement_id");
+            if fields["gloss"].is_null() {
+                fields.remove("gloss");
+            }
+        }
+    }
     assert_eq!(tree["elsewhere"], elsewhere);
     assert_eq!(tree["crossings"], crossings);
     let tree_id = crate::coord::resolve_any_tree(&conn, host).unwrap().tree_id;
@@ -674,9 +1390,10 @@ fn resolve_accepts_addresses_handles_and_batches_and_finds_ancestors() {
     }));
 
     let plain = get(&app, "/api/resolve", &[("at", "bk/2")]);
+    let revision = app.snapshot().unwrap().content_revision();
     assert_eq!(plain, json!({
         "exists": true, "address": "bk/2", "workspace": "agent", "title": "一张卡",
-        "kind": "regular", "tree": "bk", "summary": null,
+        "kind": "regular", "tree": "bk", "summary": null, "content_revision": revision,
     }));
     let found = get(&app, "/api/resolve", &[("at", &alias), ("summary", "1")]);
     assert_eq!(found["exists"], true);
@@ -684,7 +1401,9 @@ fn resolve_accepts_addresses_handles_and_batches_and_finds_ancestors() {
     assert_eq!(found["title"], "Promoted");
     assert_eq!(found["summary"]["address"], to);
     let missing = get(&app, "/api/resolve", &[("at", "bk/4|a|1")]);
-    assert_eq!(missing, json!({"exists": false, "address": "bk/4|a|1", "ancestor": "bk/2"}));
+    assert_eq!(missing, json!({
+        "exists": false, "address": "bk/4|a|1", "ancestor": "bk/2", "content_revision": revision,
+    }));
     let batch = get(&app, "/api/resolve", &[("ats", &format!("bk/2,{alias},bk/4|a|1"))]);
     assert_eq!(batch["resolved"]["bk/2"]["address"], "bk/2");
     assert_eq!(batch["resolved"][alias.as_str()], found["summary"]);
@@ -696,13 +1415,35 @@ fn resolve_accepts_addresses_handles_and_batches_and_finds_ancestors() {
 }
 
 #[test]
+fn audit_p0_10_batch_resolve_content_revision_tracks_card_edits() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let resolve = || get(&app, "/api/resolve", &[("ats", "bk/2,bk/99")]);
+    let before = resolve();
+    let revision = before["content_revision"].as_u64().unwrap();
+    assert_eq!(before["resolved"]["bk/2"]["address"], "bk/2");
+
+    post(&app, "/api/styles/create", &json!({
+        "workspace": "agent", "name": "Surface", "fill": "#dbeafe",
+    }));
+    let styled = resolve();
+    assert_eq!(styled["content_revision"].as_u64(), Some(revision));
+    assert!(styled["archive_revision"].as_u64().unwrap() > before["archive_revision"].as_u64().unwrap());
+
+    edit_elsewhere(temp.path(), "Edited Card");
+    let edited = resolve();
+    assert_eq!(edited["content_revision"].as_u64(), Some(revision + 1));
+    assert_eq!(edited["resolved"]["bk/2"]["title"], "Edited Card");
+}
+
+#[test]
 fn sky_uses_compact_snapshot_order_and_preserves_mixed_edges() {
     let temp = small_archive();
     let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nBody.\n").unwrap();
     let conn = crate::open_db(temp.path()).unwrap();
     conn.execute(
         "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
-        [format!("# Source\n\n[[one@bk/1|a]] [[{topic}]] [[bk/1|a]] [[two@bk/1|b]] [[Gone]] [[again@bk/1|a]].\n")],
+        [format!("# Source\n\n[[one@bk/1|a]] [[{topic}]] [[bk/1|a]] [[two@bk/1|b]] [[Gone]] [[again@bk/1|a]] [[stale@bk/1]].\n")],
     ).unwrap();
     let app = app_at(temp.path());
     let sky = get(&app, "/api/sky", &[]);
@@ -729,7 +1470,111 @@ fn sky_uses_compact_snapshot_order_and_preserves_mixed_edges() {
     let b = index("bk/1|b");
     let list = index("bk/1");
     assert_eq!(nodes[a], json!([1, "bk/1|a", list, "side", 1, "术语1", [], []]));
-    assert_eq!(nodes[index("bk/2")], json!([1, "bk/2", list, "direct", 0, "Source", [a, index(&topic)], [a, b]]));
+    // The Term list is a live NotHead target and still appears among the Term edges.
+    assert_eq!(nodes[index("bk/2")], json!([1, "bk/2", list, "direct", 0, "Source", [a, index(&topic)], [a, b, list]]));
+}
+
+#[test]
+fn m4_sky_uses_zero_link_parses_caches_by_content_revision_and_parents_native_connection_cards() {
+    let temp = small_archive();
+    {
+        let conn = crate::open_db(temp.path()).unwrap();
+        crate::regenerate_reverse_links_tx(&conn).unwrap();
+        crate::link_index::rebuild(&conn).unwrap();
+    }
+    let connection = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let tree = connection("create_connection_tree", json!({
+        "title": "Book map", "workspace": "human", "attached_to": "bk",
+    }));
+    assert_eq!(tree["tree"], "bk~1");
+    let mount1 = connection("add_coordinate", json!({
+        "tree": "bk~1", "parent_coord_id": tree["root_coord_id"], "edge": "direct", "target_at": "bk/1",
+    }));
+    let native1 = connection("create_connection_card", json!({
+        "tree": "bk~1", "parent_coord_id": mount1["coord_id"], "edge": "direct",
+        "title": "First native", "body": "Under a mount.",
+    }));
+    assert_eq!(native1["address"], "bk~1#1");
+    let mount2 = connection("add_coordinate", json!({
+        "tree": "bk~1", "parent_coord_id": native1["coord_id"], "edge": "direct", "target_at": "bk/2",
+    }));
+    let native2 = connection("create_connection_card", json!({
+        "tree": "bk~1", "parent_coord_id": mount2["coord_id"], "edge": "side",
+        "title": "Second native", "body": "Under a mount beneath a native Card.",
+    }));
+    assert_eq!(native2["address"], "bk~1#2");
+
+    let app = app_at(temp.path());
+    let seal = post(&app, "/api/styles/create", &json!({
+        "workspace": "agent", "name": "Seal",
+        "svg": r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>"#,
+    }));
+    let initial = get(&app, "/api/overview", &[]);
+    let before_parses = crate::link::link_body_parse_calls();
+    let raw = app.raw_get("/api/sky", &BTreeMap::new()).expect("raw sky route")
+        .unwrap_or_else(|error| panic!("/api/sky: {}", error.message));
+    let sky: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(crate::link::link_body_parse_calls(), before_parses);
+    assert_eq!(app.sky_cache_hits(), 0);
+    let index = |sky: &Value, address: &str| {
+        sky["nodes"].as_array().unwrap().iter().position(|node| node[1] == address).unwrap()
+    };
+    let root = index(&sky, "bk~1");
+    let first = index(&sky, "bk~1#1");
+    let second = index(&sky, "bk~1#2");
+    assert_eq!(sky["nodes"][root][2], -1);
+    assert_eq!(sky["nodes"][root][3], "root");
+    assert_eq!(sky["nodes"][first][2], root);
+    assert_eq!(sky["nodes"][first][3], "direct");
+    assert_eq!(sky["nodes"][second][2], first);
+    assert_eq!(sky["nodes"][second][3], "side");
+    assert_eq!(get(&app, "/api/sky", &[]), sky);
+    assert_eq!(app.sky_cache_hits(), 1);
+
+    post(&app, "/api/card/styles/add", &json!({"at": "bk/2", "style_id": seal["style"]["style_id"]}));
+    let base = get(&app, "/api/spreads", &[]);
+    let doc = json!({"current": "desk", "spreads": [{"id": "desk", "name": "Desk", "cards": []}]});
+    assert_eq!(post(&app, "/api/spreads", &json!({"base": base, "doc": doc})), doc);
+    let after_appearance = get(&app, "/api/sky", &[]);
+    assert_eq!(app.sky_cache_hits(), 2);
+    assert_eq!(after_appearance["archive_revision"], initial["revision"].as_u64().unwrap() + 1);
+    assert_eq!(after_appearance["appearance_writes"], initial["appearance_writes"].as_u64().unwrap() + 1);
+    assert_eq!(after_appearance["content_revision"], sky["content_revision"]);
+    assert_eq!(after_appearance["trees"], sky["trees"]);
+    assert_eq!(after_appearance["nodes"], sky["nodes"]);
+
+    edit_elsewhere(temp.path(), "Edited title");
+    let edited = get(&app, "/api/sky", &[]);
+    assert_eq!(app.sky_cache_hits(), 2);
+    assert_eq!(edited["content_revision"], sky["content_revision"].as_u64().unwrap() + 1);
+    assert_eq!(edited["nodes"][index(&edited, "bk/2")][5], "Edited title");
+
+    let reset_gen = app.snapshots.reset_gen();
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    assert_eq!(conn.execute(
+        "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
+        ["# Raw SQL title\n\nAn unversioned edit.\n"],
+    ).unwrap(), 1);
+    let raw_edited = get(&app, "/api/sky", &[]);
+    assert_eq!(app.sky_cache_hits(), 2);
+    assert_eq!(app.snapshots.reset_gen(), reset_gen + 1);
+    assert_eq!(raw_edited["archive_revision"], edited["archive_revision"]);
+    assert_eq!(raw_edited["content_revision"], edited["content_revision"]);
+    assert_eq!(raw_edited["nodes"][index(&raw_edited, "bk/2")][5], "Raw SQL title");
+
+    // A Connection root has one Direct child. Inserting a native child at the root moves the
+    // old Direct mount beneath it, so check the root child and the updated mount ancestry here.
+    let native3 = connection("create_connection_card", json!({
+        "tree": "bk~1", "parent_coord_id": tree["root_coord_id"], "edge": "direct",
+        "title": "Third native", "body": "Directly under the root.",
+    }));
+    assert_eq!(native3["address"], "bk~1#3");
+    let final_sky = get(&app, "/api/sky", &[]);
+    let third = index(&final_sky, "bk~1#3");
+    assert_eq!(final_sky["nodes"][third][2], index(&final_sky, "bk~1"));
+    assert_eq!(final_sky["nodes"][third][3], "direct");
+    assert_eq!(final_sky["nodes"][index(&final_sky, "bk~1#1")][2], third);
+    assert_eq!(final_sky["nodes"][index(&final_sky, "bk~1#2")][2], index(&final_sky, "bk~1#1"));
 }
 
 /// #255: the page reads the Locks only when the overview's fingerprint moved, draws the Map's
@@ -741,7 +1586,8 @@ fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
     let start = APP_JS.find("  function refresh(").expect("refresh");
     let refresh = &APP_JS[start..start + APP_JS[start..].find("\n  }\n").unwrap()];
     assert!(!refresh.contains("api('locks')"), "refresh never reads /api/locks on boot or poll");
-    assert!(APP_JS.contains("|| overview.locks !== state.locksPrint) await refresh(overview);"));
+    assert!(APP_JS.contains("const locksMoved = overview.locks !== state.overview?.locks")
+        && APP_JS.contains("else if (!state.overview || locksMoved) {\n        await refresh(overview);"));
     assert!(!refresh.contains("api('overview'), api('spreads'), api('locks')"), "no Locks read on every refresh");
     assert!(APP_JS.contains("card.inbound_near"), "the Map's arcs come from inbound_near");
     for needle in [
@@ -1121,6 +1967,7 @@ fn resolve_place_returns_host_metadata_status_and_revision() {
     let bookmark = format!("place:{}", mount["coord_id"].as_str().unwrap());
     let resolve = |at: &str| get(&app, "/api/resolve", &[("at", at)]);
     let live_revision = crate::link_index::revision(&conn).unwrap();
+    let live_content = app.snapshot().unwrap().content_revision();
     let live = resolve(&bookmark);
 
     let plan = post(&app, "/api/delete", &json!({"at": "bk/2"}));
@@ -1129,30 +1976,32 @@ fn resolve_place_returns_host_metadata_status_and_revision() {
     }));
     let missing_revision = crate::link_index::revision(&conn).unwrap();
     assert!(missing_revision > live_revision);
+    let missing_content = app.snapshot().unwrap().content_revision();
     let missing = resolve(&bookmark);
 
     assert_eq!(resolve("bk~1#1"), json!({
         "exists": true, "address": "bk~1#1", "workspace": "human", "title": "Native Card",
-        "kind": "regular", "tree": "bk~1", "summary": null,
+        "kind": "regular", "tree": "bk~1", "summary": null, "content_revision": missing_content,
     }));
     assert_eq!(resolve("bk/1"), json!({
         "exists": true, "address": "bk/1", "workspace": "agent", "title": "术语表",
-        "kind": "regular", "tree": "bk", "summary": null,
+        "kind": "regular", "tree": "bk", "summary": null, "content_revision": missing_content,
     }));
-    for (answer, status, address, revision) in [
-        (live, "live", Some("bk/2"), live_revision),
-        (missing, "missing", None, missing_revision),
+    for (answer, status, address, revision, content_revision) in [
+        (live, "live", Some("bk/2"), live_revision, live_content),
+        (missing, "missing", None, missing_revision, missing_content),
     ] {
         assert_eq!(answer, json!({
             "exists": true, "coord_id": mount["coord_id"], "card_id": mount["card_id"],
             "host_tree": "bk~1", "host_tree_id": tree["tree_id"], "host_role": "connection",
-            "status": status, "address": address, "archive_revision": revision,
+            "status": status, "address": address, "archive_revision": revision, "content_revision": content_revision,
         }));
     }
 
     let unknown = format!("place:{}", crate::coord::new_uuid().unwrap());
     assert_eq!(resolve(&unknown), json!({
         "exists": false, "address": unknown, "ancestor": null, "archive_revision": missing_revision,
+        "content_revision": missing_content,
     }));
 }
 
@@ -1164,6 +2013,263 @@ fn raw_tree_json(app: &App, query: &BTreeMap<String, String>) -> String {
     app.raw_get("/api/tree", query)
         .expect("raw tree route")
         .unwrap_or_else(|error| panic!("raw tree response: {}", error.message))
+}
+
+#[test]
+fn audit_p1_04_concurrent_same_key_tree_cache_shares_single_flight() {
+    let temp = small_archive();
+    let app = Arc::new(app_at(temp.path()));
+    app.snapshots.fresh().unwrap();
+    let gate = app.tree_cache.build_gate.lock().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let readers = [send.clone(), send].map(|send| {
+        let app = Arc::clone(&app);
+        thread::spawn(move || {
+            let query = BTreeMap::from([("id".into(), "bk".into())]);
+            send.send(raw_tree_json(&app, &query)).unwrap();
+        })
+    });
+    let start = Instant::now();
+    loop {
+        {
+            let cache = app.tree_cache.lock();
+            if cache.waiters == 1 {
+                assert_eq!(cache.in_flight.len(), 1);
+                assert!(cache.entries.is_empty());
+                break;
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "the second request never waited for the build");
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(gate);
+    let first = receive.recv_timeout(Duration::from_secs(5)).expect("the first tree response");
+    let second = receive.recv_timeout(Duration::from_secs(5)).expect("the second tree response");
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert_eq!(first, second);
+    let cache = app.tree_cache.lock();
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.hits, 1);
+    assert_eq!(cache.waiters, 0);
+    assert!(cache.in_flight.is_empty());
+}
+
+#[test]
+fn audit_p1_04_older_tree_builder_cannot_replace_a_newer_entry() {
+    let cache = TreeCache::default();
+    let old_key = TreeCacheKey {
+        archive_id: "archive".into(), content_revision: 1, reset_gen: 0,
+        tree_key: "bk".into(), stations: false,
+    };
+    let new_key = TreeCacheKey { content_revision: 2, ..old_key.clone() };
+    let older = cache.get_or_build(old_key).err().expect("older builder");
+    let newer = cache.get_or_build(new_key.clone()).err().expect("newer builder");
+    assert_eq!(cache.lock().in_flight.len(), 2);
+
+    let expected = newer.finish("newer tree".into());
+    let returned = older.finish("older tree".into());
+    assert_eq!(returned.as_str(), "older tree");
+    let hit = cache.get_or_build(new_key).ok().expect("the newer entry is cached");
+    assert!(Arc::ptr_eq(&hit, &expected));
+    let state = cache.lock();
+    assert_eq!(state.entries.len(), 1);
+    assert!(state.in_flight.is_empty());
+}
+
+#[test]
+fn m3_tree_cache_serves_hits_across_style_and_spread_writes_with_fresh_envelope() {
+    let (temp, host, mount) = archive_with_book_subtree_mount();
+    let app = app_at(temp.path());
+    let write = |path, body| {
+        app.answer_write(&Method::Post, path, &BTreeMap::new(), &body)
+            .unwrap_or_else(|error| panic!("{path}: {}", error.message))
+    };
+    let seal = write("/api/styles/create", json!({
+        "workspace": "agent", "name": "Seal",
+        "svg": r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg>"#,
+    }));
+    let book = |id: &str| get(&app, "/api/tree", &[("id", id)]);
+    let stations = |id: &str| get(&app, "/api/tree", &[("id", id), ("view", "stations")]);
+    let original_book = book("bk");
+    let original_stations = stations("bk~1");
+    assert_eq!(app.tree_cache_hits(), 0);
+    assert_eq!(book(original_book["tree_id"].as_str().unwrap()), original_book);
+    assert_eq!(stations(host["tree_id"].as_str().unwrap()), original_stations);
+    assert_eq!(app.tree_cache_hits(), 2);
+
+    let added = write("/api/card/styles/add", json!({"at": "bk/2", "style_id": seal["style"]["style_id"]}));
+    let styled_book = book("bk");
+    let styled_stations = stations("bk~1");
+    assert_eq!(app.tree_cache_hits(), 4);
+    let without_envelope = |mut value: Value| {
+        let fields = value.as_object_mut().unwrap();
+        for key in ["archive_revision", "content_revision", "appearance_writes"] {
+            fields.remove(key);
+        }
+        value
+    };
+    for (after, before) in [(&styled_book, original_book), (&styled_stations, original_stations)] {
+        assert_eq!(after["archive_revision"], added["archive_revision"]);
+        assert_eq!(after["archive_revision"].as_u64(), Some(before["archive_revision"].as_u64().unwrap() + 1));
+        assert_eq!(after["appearance_writes"].as_u64(), Some(before["appearance_writes"].as_u64().unwrap() + 1));
+        assert_eq!(after["content_revision"], before["content_revision"]);
+        assert_eq!(without_envelope(after.clone()), without_envelope(before));
+    }
+
+    let base = get(&app, "/api/spreads", &[]);
+    let doc = json!({"current": "desk", "spreads": [{"id": "desk", "name": "Desk", "cards": []}]});
+    assert_eq!(write("/api/spreads", json!({"base": base, "doc": doc})), doc);
+    assert_eq!(book("bk"), styled_book);
+    assert_eq!(stations("bk~1"), styled_stations);
+    assert_eq!(app.tree_cache_hits(), 6);
+
+    let title_of_book_card = |tree: &Value| {
+        tree["cards"].as_array().unwrap().iter().find(|card| card["address"] == "bk/2").unwrap()["title"].clone()
+    };
+    let reset_gen = app.snapshots.reset_gen();
+    edit_elsewhere(temp.path(), "M3 content edit");
+    let edited_book = book("bk");
+    let edited_stations = stations("bk~1");
+    assert_eq!(app.tree_cache_hits(), 6);
+    assert_eq!(app.snapshots.reset_gen(), reset_gen);
+    assert_eq!(edited_book["content_revision"].as_u64(), Some(styled_book["content_revision"].as_u64().unwrap() + 1));
+    assert_eq!(title_of_book_card(&edited_book), "M3 content edit");
+    assert_eq!(station_by_id(&edited_stations, &mount["coord_id"])["title"], "M3 content edit");
+
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    let text = "# M3 raw edit\n\nFresh text after an unstamped write.\n";
+    assert_eq!(conn.execute("UPDATE cards SET text = ?1 WHERE location = 'bk/2'", [text]).unwrap(), 1);
+    let raw_book = book("bk");
+    let raw_stations = stations("bk~1");
+    assert_eq!(app.tree_cache_hits(), 6);
+    assert_eq!(app.snapshots.reset_gen(), reset_gen + 1);
+    assert_eq!(raw_book["archive_revision"], edited_book["archive_revision"]);
+    assert_eq!(raw_book["content_revision"], edited_book["content_revision"]);
+    assert_eq!(title_of_book_card(&raw_book), "M3 raw edit");
+    let raw_station = station_by_id(&raw_stations, &mount["coord_id"]);
+    assert_eq!(raw_station["title"], "M3 raw edit");
+    assert_eq!(raw_station["excerpt"], "Fresh text after an unstamped write.");
+}
+
+#[test]
+fn m3_slim_tree_hoists_homes_omits_aliases_and_uses_zero_link_parses() {
+    let (temp, host, mount) = archive_with_book_subtree_mount();
+    let connection = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nBody.\n").unwrap();
+    let (other_topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Other topic\n\nBody.\n").unwrap();
+    let topic_mount = connection("add_coordinate", json!({
+        "tree": "bk~1", "parent_coord_id": mount["coord_id"], "edge": "side",
+        "target_at": topic,
+    }));
+    let repeated = connection("add_coordinate", json!({
+        "tree": "bk~1", "parent_coord_id": mount["coord_id"], "edge": "direct", "target_at": "bk/2",
+    }));
+    let secondary = connection("add_coordinate", json!({
+        "tree": crate::tree_id(&other_topic), "parent": other_topic, "edge": "direct",
+        "target_at": "bk/2", "gloss": "Read in the Topic",
+    }));
+    let edge = connection("connect_placements", json!({
+        "tree": "bk~1", "from_coord_id": mount["coord_id"], "to_coord_id": repeated["coord_id"],
+        "direction": "directed", "note": "Same Card, different Coordinates.",
+    }));
+
+    let conn = crate::open_db(temp.path()).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute("UPDATE cards SET card_type = 'model', model_facet = '设定' WHERE location = 'bk/2'", []).unwrap();
+    tx.execute(
+        "INSERT INTO cards(location, is_topic, is_lit, text, workspace, card_type)
+         VALUES ('bk/3', 0, 0, ?1, 'agent', 'model')",
+        ["# Model\n\n依赖 [[bk/2]]。\n"],
+    ).unwrap();
+    crate::coord::sync_raw_seeded_cards_for_test(&tx).unwrap();
+    tx.commit().unwrap();
+
+    let app = app_at(temp.path());
+    let snapshot = app.snapshot().unwrap();
+    assert_eq!(snapshot.model_index_builds(), 0);
+    let before = crate::link::link_body_parse_calls();
+    let (map, sql) = with_request_sql_trace(|| get(&app, "/api/tree", &[("id", "bk~1")]));
+    let book = get(&app, "/api/tree", &[("id", "bk")]);
+    let stations = get(&app, "/api/tree", &[("id", "bk~1"), ("view", "stations")]);
+    assert_eq!(crate::link::link_body_parse_calls(), before);
+    assert_eq!(map["coordinate_cards"]["bk/2"]["head"], "bk/3");
+    assert_eq!(map["coordinate_cards"]["bk/2"]["head"], snapshot.summary(&snapshot.by_address["bk/2"])["head"]);
+    let root = book["cards"].as_array().unwrap().iter().find(|row| row["address"] == "bk").unwrap();
+    for field in ["facet", "form", "level", "emphasis", "head", "term", "term_role", "term_list",
+        "restatement", "links", "term_use_targets", "ordinary_and_term", "kinds", "lock", "pinned_by",
+        "style_ids", "tree_style_id", "home_tree_key", "home_role", "home_hue", "can_style_tree"]
+    {
+        assert!(root.get(field).is_none(), "{field}: {root}");
+    }
+
+    let host_id = host["tree_id"].as_str().unwrap();
+    let book_id = book["tree_id"].as_str().unwrap();
+    let topic_id = station_by_id(&stations, &topic_mount["coord_id"])["home_tree_id"].as_str().unwrap();
+    for answer in [&map, &stations] {
+        assert_eq!(answer["can_edit_coordinate"], true);
+        for (id, key, role) in [(host_id, "bk~1", "connection"), (book_id, "bk", "literature"),
+            (topic_id, crate::tree_id(&topic), "topic")]
+        {
+            assert_eq!(answer["homes"][id], json!({
+                "key": key, "role": role, "hue": answer["homes"][id]["hue"], "can_style_tree": true,
+            }));
+            assert!(answer["homes"][id]["hue"].as_u64().is_some_and(|hue| u16::try_from(hue).is_ok()));
+        }
+        assert!(answer.get("styles").is_none());
+        assert!(answer.get("tree_style_id").is_none());
+        for row in answer["coordinates"].as_array().unwrap() {
+            for field in ["placement_id", "can_edit_coordinate", "can_edit_placement", "style_ids",
+                "tree_style_id", "home_tree_key", "home_role", "home_hue", "can_style_tree"]
+            {
+                assert!(row.get(field).is_none(), "{field}: {row}");
+            }
+        }
+        assert_eq!(answer["connections"][0], json!({
+            "connection_id": edge["connection_id"], "from_coord_id": mount["coord_id"],
+            "to_coord_id": repeated["coord_id"], "direction": edge["direction"],
+            "relation_label": edge["relation_label"], "relation_kind": edge["relation_kind"],
+            "note": "Same Card, different Coordinates.",
+        }));
+    }
+    let book_elsewhere = map["elsewhere"]["bk/2"].as_array().unwrap();
+    let filing = book_elsewhere.iter().find(|row| row["is_filing"] == true).unwrap();
+    assert_eq!(filing["coord"], "bk/2");
+    assert_eq!(filing["tree_id"], book_id);
+    assert!(filing.get("gloss").is_none());
+    let secondary_place = book_elsewhere.iter().find(|row| row["coord_id"] == secondary["coord_id"]).unwrap();
+    assert_eq!(secondary_place["coord"], secondary["coord"]);
+    assert_eq!(secondary_place["gloss"], "Read in the Topic");
+    let topic_place = &map["elsewhere"][topic.as_str()][0];
+    assert_eq!(topic_place["coord"], topic);
+    assert_eq!(topic_place["tree_id"], topic_id);
+    let other_topic_id = secondary_place["tree_id"].as_str().unwrap();
+    for id in [book_id, topic_id, other_topic_id] {
+        let shape_query = format!("FROM coordinates WHERE tree_id = '{id}' ORDER BY coord_id");
+        assert!(sql.iter().all(|sql| !sql.contains(&shape_query)), "loaded foreign shape {id}");
+    }
+    for row in map["elsewhere"].as_object().unwrap().values().flat_map(|rows| rows.as_array().unwrap()) {
+        assert!(row.get("placement_id").is_none(), "{row}");
+    }
+    let cross = &book["crossings"]["bk~1"];
+    assert!(cross.get("exits").is_none());
+    assert!(cross["exits_by_coord"].is_object());
+    assert_eq!(cross["stations"].as_array().unwrap().len(), 2);
+    for station in cross["stations"].as_array().unwrap() {
+        assert!(station.get("placement_id").is_none());
+        assert_eq!(station["home_address"], "bk/2");
+        assert_eq!(station["target_coord_ids"], json!([filing["coord_id"]]));
+    }
+    let lines = cross["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    for line in lines {
+        assert!(line.get("from_placement_id").is_none() && line.get("to_placement_id").is_none());
+        assert_eq!(line["from_coord_id"], mount["coord_id"]);
+        assert_eq!(line["to_coord_id"], repeated["coord_id"]);
+    }
+    assert_eq!(lines.iter().find(|line| line["kind"] == "connection").unwrap()["note"],
+        "Same Card, different Coordinates.");
 }
 
 #[test]
@@ -1195,7 +2301,7 @@ fn station_view_returns_identical_flat_json_from_raw_get_and_route() {
     assert!(legacy.get("placements").is_none());
     assert_eq!(legacy["cards"].as_array().unwrap().len(), 2);
     assert_eq!(legacy["coordinate_cards"]["bk/2"]["address"], "bk/2");
-    assert_eq!(legacy["connections"][0]["from"]["coord_id"], edge["from_coord_id"]);
+    assert_eq!(legacy["connections"][0]["from_coord_id"], edge["from_coord_id"]);
 
     let mcp = connection("get_connection_tree", json!({"tree": "bk~1"}));
     assert_eq!(mcp["coordinates"].as_array().unwrap().len(), 3);
@@ -1216,14 +2322,14 @@ fn station_view_returns_identical_flat_json_from_raw_get_and_route() {
     for key in [
         "tree", "tree_id", "role", "workspace", "title", "untitled", "purpose", "attached_tree_id",
         "attached_to", "subtree_num", "root_coord_id", "archive_revision", "total_coordinates",
-        "locked", "can_edit_tree", "tree_style_id", "hue", "can_style_tree", "styles", "coordinates",
-        "connections",
+        "locked", "can_edit_tree", "can_edit_coordinate", "hue", "can_style_tree", "homes",
+        "coordinates", "connections",
     ] {
         assert!(raw.get(key).is_some(), "station view lacks {key}");
     }
     for key in [
         "cards", "coordinate_cards", "placements", "elsewhere", "crossings", "root_placement_id",
-        "total_placements", "counts", "next_cursor",
+        "total_placements", "counts", "next_cursor", "styles", "tree_style_id",
     ] {
         assert!(raw.get(key).is_none(), "station view includes {key}");
     }
@@ -1239,6 +2345,7 @@ fn station_view_returns_identical_flat_json_from_raw_get_and_route() {
         for key in [
             "placement_id", "parent_id", "ordinal", "can_edit_placement", "host", "tree", "tree_id",
             "tree_role", "host_workspace", "bookmark", "citation", "repeat_count",
+            "can_edit_coordinate", "style_ids", "tree_style_id", "home_tree_key", "home_hue",
         ] {
             assert!(row.get(key).is_none(), "station includes {key}: {row}");
         }
@@ -1401,6 +2508,7 @@ fn station_view_projects_all_card_states_without_reparsing_or_card_text_sql() {
     assert_eq!(untitled["untitled"], true);
     assert_eq!(untitled["title"], "");
     assert_eq!(untitled["locked"], false);
+    assert_eq!(untitled["can_edit_coordinate"], true);
     assert_eq!(station_by_id(&untitled, &tree["root_coord_id"])["title"], "bk~1");
 
     let kept_row = station_by_id(&untitled, &kept["coord_id"]);
@@ -1421,7 +2529,7 @@ fn station_view_projects_all_card_states_without_reparsing_or_card_text_sql() {
         assert_eq!(row["places"], 3);
         assert!(row.get("repeat_count").is_none());
         assert_eq!(row["can_edit_card"], false);
-        assert_eq!(row["can_edit_coordinate"], true);
+        assert!(row.get("can_edit_coordinate").is_none());
     }
     assert_eq!(station_by_id(&untitled, &portal["coord_id"])["portal"], json!({
         "tree": "0", "role": "topic", "cards": 3,
@@ -1432,9 +2540,10 @@ fn station_view_projects_all_card_states_without_reparsing_or_card_text_sql() {
     assert_eq!(missing_row["title"], "Deleted note");
     assert_eq!(missing_row["excerpt"], "");
     assert_eq!(missing_row.get("type"), Some(&Value::Null));
-    assert_eq!(missing_row["style_ids"], json!([]));
+    assert!(missing_row.get("style_ids").is_none());
+    assert_eq!(missing_row["home_role"], "literature");
     assert_eq!(missing_row["can_edit_card"], false);
-    assert_eq!(missing_row["can_edit_coordinate"], true);
+    assert!(missing_row.get("can_edit_coordinate").is_none());
 
     let connections = untitled["connections"].as_array().unwrap();
     assert_eq!(connections.len(), 2);
@@ -1466,7 +2575,8 @@ fn station_view_projects_all_card_states_without_reparsing_or_card_text_sql() {
     assert_eq!(station_by_id(&titled, &tree["root_coord_id"])["title"], "Book map");
     let pinned = station_by_id(&titled, &portal["coord_id"]);
     assert_eq!(pinned["can_edit_card"], true);
-    assert_eq!(pinned["can_edit_coordinate"], false);
+    assert_eq!(titled["can_edit_coordinate"], false);
+    assert!(pinned.get("can_edit_coordinate").is_none());
     let drift = &pinned["drift"];
     assert_eq!(drift["lock_id"], host_lock);
     assert_eq!(drift["observed_fp"], observed);

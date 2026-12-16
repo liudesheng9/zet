@@ -3,10 +3,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
-use crate::{Workspace, coord::TreeRole};
+use crate::Workspace;
+use crate::coord::{EdgeKind, TreeRole};
 
 pub(crate) const TABLES: [&str; 3] = ["card_styles", "card_style_assignments", "tree_style_assignments"];
 
@@ -521,6 +522,20 @@ pub(crate) struct ArchiveStyles {
 }
 
 impl ArchiveStyles {
+    pub(crate) fn card_styles_value(&self) -> Value {
+        Value::Object(
+            self.card_styles
+                .iter()
+                .filter(|(_, style_ids)| !style_ids.is_empty())
+                .map(|(card_id, style_ids)| (card_id.clone(), json!(style_ids)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn tree_styles_value(&self) -> Value {
+        json!(self.tree_styles)
+    }
+
     pub(crate) fn card_style_ids(&self, card_id: &str) -> &[String] {
         self.card_styles.get(card_id).map_or(&[], Vec::as_slice)
     }
@@ -594,6 +609,9 @@ pub(crate) struct CardFiling {
     pub(crate) tree_key: String,
     pub(crate) role: TreeRole,
     pub(crate) workspace: Workspace,
+    pub(crate) filing_coord_id: String,
+    pub(crate) parent_coord_id: Option<String>,
+    pub(crate) filing_edge: EdgeKind,
 }
 
 pub(crate) fn read_filings(
@@ -603,7 +621,8 @@ pub(crate) fn read_filings(
     if !crate::coord::installed(conn) || rows.is_some_and(|rows| rows.is_empty()) {
         return Ok(BTreeMap::new());
     }
-    let sql = "SELECT i.card_row, i.card_id, t.tree_id, t.public_key, t.role, t.workspace
+    let sql = "SELECT i.card_row, i.card_id, t.tree_id, t.public_key, t.role, t.workspace,
+                      f.coord_id, f.parent_coord_id, f.edge
                FROM card_identity i JOIN coordinates f ON f.coord_id = i.filing_coord_id
                JOIN trees t ON t.tree_id = f.tree_id WHERE i.status = 'live'";
     let project = |row: &Row<'_>| -> rusqlite::Result<(i64, CardFiling)> {
@@ -615,6 +634,9 @@ pub(crate) fn read_filings(
                 tree_key: row.get(3)?,
                 role: TreeRole::from_stored(&row.get::<_, String>(4)?),
                 workspace: Workspace::from_stored(&row.get::<_, String>(5)?),
+                filing_coord_id: row.get(6)?,
+                parent_coord_id: row.get(7)?,
+                filing_edge: EdgeKind::from_stored(&row.get::<_, String>(8)?),
             },
         ))
     };
@@ -628,6 +650,29 @@ pub(crate) fn read_filings(
             .collect::<rusqlite::Result<_>>()?
     };
     Ok(filings)
+}
+
+/// For Connection trees, maps `coord_id -> (parent_coord_id, tree_id, filing_card_row)`.
+pub(crate) fn read_connection_coord_parents(
+    conn: &Connection,
+) -> Result<HashMap<String, (Option<String>, String, Option<i64>)>> {
+    if !crate::coord::installed(conn) {
+        return Ok(HashMap::new());
+    }
+    let mut query = conn.prepare_cached(
+        "SELECT c.coord_id, c.parent_coord_id, c.tree_id,
+                CASE WHEN i.status = 'live' AND i.filing_coord_id = c.coord_id THEN i.card_row ELSE NULL END
+         FROM coordinates AS c
+         JOIN trees AS t ON t.tree_id = c.tree_id
+         LEFT JOIN card_identity AS i ON i.card_id = c.card_id
+         WHERE t.role = 'connection'",
+    )?;
+    let parents = query
+        .query_map([], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?)))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(parents)
 }
 
 /// Resolve a style target to its live identity, including a station bookmark or Card UUID.

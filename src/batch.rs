@@ -411,7 +411,7 @@ fn fingerprint(conn: &rusqlite::Connection, address: &str) -> Result<String> {
 
 fn fingerprint_card(card: &crate::Card) -> Result<String> {
     let parsed = crate::parse_card_text(&card.text)?;
-    let mut authored = json!({"title":parsed.title,"body":parsed.body,"bibtex":card.bibtex,"type":card.card_type.id(),"facet":card.facet.as_ref().map(crate::model::Facet::id),"emphasis":card.emphasis.map(crate::model::Emphasis::id),"level":card.level.map(crate::model::Level::id),"hub_level":card.hub_level.map(crate::hub::HubLevel::id),"form":card.form.map(crate::math::MathForm::id)});
+    let mut authored = json!({"title":parsed.title,"body":parsed.body.as_ref(),"bibtex":card.bibtex,"type":card.card_type.id(),"facet":card.facet.as_ref().map(crate::model::Facet::id),"emphasis":card.emphasis.map(crate::model::Emphasis::id),"level":card.level.map(crate::model::Level::id),"hub_level":card.hub_level.map(crate::hub::HubLevel::id),"form":card.form.map(crate::math::MathForm::id)});
     // A nonempty term name is part of the receipt identity, in the same field convention the digest
     // guard uses. A Card without one keeps exactly its old projection, so retained receipts stay
     // comparable (S07-AC06, R0245).
@@ -479,7 +479,7 @@ fn guard_edit(
         return Err(Conflict {
             address: address.to_string(),
             reason: reason.into(),
-            observed_body: crate::parse_card_text(&card.text)?.body,
+            observed_body: crate::parse_card_text(&card.text)?.body.to_string(),
             observed_fingerprint: current.to_string(),
         }
         .into());
@@ -527,7 +527,7 @@ fn guard_auto_term_heads(conn: &rusqlite::Connection, heads: &Value) -> Result<(
         return Err(Conflict {
             address: head.address.clone(),
             reason: format!("auto_term_heads: {reason}"),
-            observed_body: body,
+            observed_body: body.to_string(),
             observed_fingerprint: fingerprint_card(&head)?,
         }
         .into());
@@ -707,7 +707,7 @@ fn owned_paragraph(
     let changed = body != original_body;
     let mut accepted = crate::gate::Accepted::none();
     if changed {
-        let mut written = card.text.clone();
+        let mut written = card.text.to_string();
         let inserted = if range.is_empty() {
             let prefix = &card.text[..range.start];
             let separator = if !prefix.ends_with('\n') {
@@ -1787,7 +1787,7 @@ fn simulate(
                 return Err(Conflict {
                     address,
                     reason: "current output differs from the final draft receipt".to_string(),
-                    observed_body: crate::parse_card_text(&card.text)?.body,
+                    observed_body: crate::parse_card_text(&card.text)?.body.to_string(),
                     observed_fingerprint: observed,
                 }
                 .into());
@@ -1933,7 +1933,7 @@ fn apply_item(
                     return Err(Conflict {
                         address: card.address,
                         reason: "edit target card_id mismatch".to_string(),
-                        observed_body: crate::parse_card_text(&card.text)?.body,
+                        observed_body: crate::parse_card_text(&card.text)?.body.to_string(),
                         observed_fingerprint: before,
                     }
                     .into());
@@ -2415,7 +2415,7 @@ mod tests {
         let item = tree_item(0, "edit_card", json!({
             "at": "0/2", "base_fingerprint": base, "card_id": source_id,
             "auto_term_heads": [{"at": "1/1", "card_id": head_id, "term": "Equilibrium"}],
-            "owned_paragraph": {"text": paragraph, "adopt_legacy": true},
+            "owned_paragraph": {"text": paragraph.as_ref(), "adopt_legacy": true},
         }));
         let error = apply(root, &json!({"items": [item.clone()]}), &mut Default::default())
             .unwrap_err();
@@ -2576,7 +2576,7 @@ mod tests {
         let archive = crate::open_db(root).expect("open archive");
         let card = crate::load_card(&archive, "0/3").expect("source");
         assert_eq!(
-            crate::parse_card_text(&card.text).unwrap().body,
+            crate::parse_card_text(&card.text).unwrap().body.as_ref(),
             "See [[0/1|b]]."
         );
         let base = fingerprint_card(&card).expect("base");

@@ -62,6 +62,7 @@ pub(crate) fn compare_and_save(conn: &mut Connection, save: SaveSpreads) -> Resu
     }
 
     store(&tx, &doc)?;
+    crate::link_index::bump_spread_writes(&tx)?;
     tx.commit()?;
     Ok(SaveOutcome::Saved(doc))
 }

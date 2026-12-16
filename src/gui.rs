@@ -7,14 +7,16 @@
 //! Session.
 
 use anyhow::{Context, Result, bail};
+use rusqlite::InterruptHandle;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -22,6 +24,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::card_style::{self, StyleFields};
 use crate::connection::optional_plan_hash;
 use crate::link::{BrokenReason, ClassifiedLink, LinkBody, LinkForm, LinkStatus};
+use crate::link_index::ArchiveStamp;
 use crate::model::{Emphasis, Facet};
 use crate::ops::{self, Snapshot, TypeChange};
 use crate::{Access, CardType, Workspace};
@@ -176,6 +179,9 @@ const INBOUND_HEAD: usize = 50;
 pub(crate) struct Running {
     pool: Pool,
     root: PathBuf,
+    stopping: Arc<AtomicBool>,
+    warmup_interrupt: Arc<Mutex<Option<InterruptHandle>>>,
+    warmup: Option<JoinHandle<()>>,
 }
 
 /// How many requests the GUI reads at once (#244): a Card read never waits behind a large tree,
@@ -309,22 +315,49 @@ pub(crate) fn start(root: &Path) -> Result<Running> {
         charts: Charts::default(),
         snapshots: Snapshots::new(root),
         projections: Projections::installed(),
+        conn_list_cache: Mutex::default(),
+        tree_cache: TreeCache::default(),
+        sky_cache: SkyCache::default(),
     };
     fs::write(record_path(root), format!("{url}\n"))
         .with_context(|| format!("failed to write {}", record_path(root).display()))?;
-    let pool = serve(&server, Arc::new(app))?;
+    let app = Arc::new(app);
+    let pool = serve(&server, Arc::clone(&app))?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let warmup_interrupt = Arc::new(Mutex::new(None));
+    let warmup = spawn_warmup(app, Arc::clone(&stopping), Arc::clone(&warmup_interrupt));
     crate::log_event(root, &format!("gui started on {url}")).ok();
     Ok(Running {
         pool,
         root: root.to_path_buf(),
+        stopping,
+        warmup_interrupt,
+        warmup,
     })
+}
+
+fn spawn_warmup(
+    app: Arc<App>,
+    stopping: Arc<AtomicBool>,
+    warmup_interrupt: Arc<Mutex<Option<InterruptHandle>>>,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new().name("zt-gui-warmup".into()).spawn(move || {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| app.warm_overview(&stopping, &warmup_interrupt)));
+    }).ok()
 }
 
 impl Running {
     /// Stop taking requests, let the ones in hand finish, and forget the URL.
     pub(crate) fn stop(self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.warmup_interrupt.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            handle.interrupt();
+        }
         clear_record(&self.root);
         self.pool.stop();
+        if let Some(handle) = self.warmup {
+            let _ = handle.join();
+        }
         crate::log_event(&self.root, "gui stopped").ok();
     }
 }
@@ -415,16 +448,285 @@ struct App {
     snapshots: Snapshots,
     /// The optional Bridge report projection behind `/api/distant` (§10.3, S20).
     projections: Projections,
+    conn_list_cache: Mutex<ConnListCache>,
+    tree_cache: TreeCache,
+    sky_cache: SkyCache,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct TreeCacheKey {
+    archive_id: String,
+    content_revision: u64,
+    reset_gen: u64,
+    tree_key: String,
+    stations: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct TreeCache {
+    state: Mutex<TreeCacheState>,
+    built: Condvar,
+    #[cfg(test)]
+    build_gate: Mutex<()>,
+}
+
+#[derive(Default)]
+struct TreeCacheState {
+    generation: Option<(u64, u64, String)>,
+    entries: VecDeque<(TreeCacheKey, Arc<String>)>,
+    in_flight: HashSet<TreeCacheKey>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+impl TreeCacheKey {
+    fn generation(&self) -> (u64, u64, &str) {
+        (self.reset_gen, self.content_revision, &self.archive_id)
+    }
+}
+
+impl TreeCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TreeCacheState> {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn get_or_build(&self, key: TreeCacheKey) -> std::result::Result<Arc<String>, TreeCacheBuild<'_>> {
+        let mut state = self.lock();
+        // A request holding an older Snapshot must not replace a newer generation.
+        if state.generation.as_ref().is_none_or(|(reset, content, archive)| {
+            (key.reset_gen, key.content_revision) >= (*reset, *content)
+                && key.generation() != (*reset, *content, archive.as_str())
+        }) {
+            state.entries.clear();
+            state.generation = Some((key.reset_gen, key.content_revision, key.archive_id.clone()));
+        }
+        loop {
+            if let Some(index) = state.entries.iter().position(|(entry, _)| *entry == key) {
+                let entry = state.entries.remove(index).expect("cached tree index");
+                let tail = Arc::clone(&entry.1);
+                state.entries.push_back(entry);
+                #[cfg(test)]
+                {
+                    state.hits += 1;
+                }
+                return Ok(tail);
+            }
+            if state.in_flight.insert(key.clone()) {
+                return Err(TreeCacheBuild { cache: self, key });
+            }
+            #[cfg(test)]
+            {
+                state.waiters += 1;
+            }
+            state = self.built.wait(state).unwrap_or_else(|poison| poison.into_inner());
+            #[cfg(test)]
+            {
+                state.waiters -= 1;
+            }
+        }
+    }
+}
+
+struct TreeCacheBuild<'a> {
+    cache: &'a TreeCache,
+    key: TreeCacheKey,
+}
+
+impl TreeCacheBuild<'_> {
+    fn finish(self, tail: String) -> Arc<String> {
+        const CAPACITY: usize = 6;
+        let tail = Arc::new(tail);
+        let mut state = self.cache.lock();
+        if state.generation.as_ref().is_some_and(|(reset, content, archive)| {
+            self.key.generation() == (*reset, *content, archive.as_str())
+        }) {
+            if state.entries.len() == CAPACITY {
+                state.entries.pop_front();
+            }
+            state.entries.push_back((self.key.clone(), Arc::clone(&tail)));
+        }
+        tail
+    }
+}
+
+impl Drop for TreeCacheBuild<'_> {
+    fn drop(&mut self) {
+        self.cache.lock().in_flight.remove(&self.key);
+        self.cache.built.notify_all();
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct SkyCacheKey {
+    archive_id: String,
+    content_revision: u64,
+    reset_gen: u64,
+}
+
+impl SkyCacheKey {
+    fn generation(&self) -> (u64, u64) {
+        (self.reset_gen, self.content_revision)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SkyCache {
+    state: Mutex<SkyCacheState>,
+    built: Condvar,
+}
+
+#[derive(Default)]
+struct SkyCacheState {
+    entry: Option<(SkyCacheKey, Arc<String>)>,
+    building: bool,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl SkyCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SkyCacheState> {
+        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn get_or_build(
+        &self,
+        key: SkyCacheKey,
+        build: impl FnOnce() -> Result<String>,
+    ) -> Result<Arc<String>> {
+        let mut state = self.lock();
+        loop {
+            if let Some((cached_key, tail)) = &state.entry
+                && *cached_key == key
+            {
+                let tail = Arc::clone(tail);
+                #[cfg(test)]
+                {
+                    state.hits += 1;
+                }
+                return Ok(tail);
+            }
+            if !state.building {
+                state.building = true;
+                break;
+            }
+            state = self.built.wait(state).unwrap_or_else(|poison| poison.into_inner());
+        }
+        drop(state);
+        let _building = SkyCacheBuild(self);
+        let tail = Arc::new(build()?);
+        let mut state = self.lock();
+        // Older Snapshots can finish after a newer entry was cached.
+        if state.entry.as_ref().is_none_or(|(cached_key, _)| {
+            key.generation() >= cached_key.generation()
+        }) {
+            state.entry = Some((key, Arc::clone(&tail)));
+        }
+        Ok(tail)
+    }
+}
+
+struct SkyCacheBuild<'a>(&'a SkyCache);
+
+impl Drop for SkyCacheBuild<'_> {
+    fn drop(&mut self) {
+        self.0.lock().building = false;
+        self.0.built.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct ConnListCache {
+    stamp: Option<(u64, u64)>,
+    entries: BTreeMap<ConnListKey, Value>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    after_query: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ConnListCache {
+    fn use_snapshot(&mut self, cached: &Cached) {
+        let stamp = (cached.snapshot.content_revision(), cached.reset_gen);
+        if self.stamp != Some(stamp) {
+            self.entries.clear();
+            self.stamp = Some(stamp);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ConnListKey {
+    workspace: String,
+    purpose: String,
+    query: String,
+    attached_to: String,
+    sort: String,
+}
+
+impl ConnListKey {
+    fn from_args(args: &Value) -> Option<Self> {
+        if args.as_object()?.keys().any(|key| !matches!(
+            key.as_str(), "workspace" | "purpose" | "query" | "attached_to" | "sort"
+        )) {
+            return None;
+        }
+        let opt = |name| crate::connection::opt_str(args, name).ok();
+        let workspace = match opt("workspace")? {
+            None | Some("all") => "all",
+            Some(workspace) => Workspace::parse(workspace).ok()?.id(),
+        };
+        let sort = match opt("sort")? {
+            None | Some("number") => "number",
+            Some("recent") => "recent",
+            Some(_) => return None,
+        };
+        Some(Self {
+            workspace: workspace.to_owned(),
+            purpose: opt("purpose")?.unwrap_or_default().to_owned(),
+            query: opt("query")?.unwrap_or_default().to_lowercase(),
+            attached_to: opt("attached_to")?.unwrap_or_default().to_owned(),
+            sort: sort.to_owned(),
+        })
+    }
 }
 
 struct MapCoordinates {
     tree: Option<crate::coord::TreeRecord>,
     attached_to: Option<String>,
+    homes: TreeHomes,
+    can_edit_coordinate: bool,
     coordinates: Value,
     coordinate_cards: Value,
     connections: Value,
     elsewhere: Value,
     crossings: Value,
+}
+
+type TreeHomes = serde_json::Map<String, Value>;
+
+struct GuiCoordinateRows {
+    coordinates: Vec<Value>,
+    coordinate_cards: serde_json::Map<String, Value>,
+    homes: TreeHomes,
+}
+
+fn record_tree_home(
+    homes: &mut TreeHomes,
+    snapshot: &Snapshot,
+    id: &str,
+    key: &str,
+    role: crate::coord::TreeRole,
+    workspace: Workspace,
+) {
+    if homes.contains_key(id) {
+        return;
+    }
+    homes.insert(id.to_string(), json!({
+        "key": key, "role": role.id(), "hue": snapshot.tree_hue(id, role),
+        "can_style_tree": ACCESS.can_write(workspace),
+    }));
 }
 
 /// The optional Bridge-report projection behind `/api/distant` (§10.3, D257-D261; S20).
@@ -760,11 +1062,9 @@ fn run_helper(program: &Path, args: &[String], lifetime: Duration) -> HelperRun 
 /// next request just as the GUI's own do.
 ///
 /// The lock is a read lock (#251): it is held only to compare the version and to take or install
-/// a Snapshot, never while one is read. The first reader that finds the Cards changed builds the
-/// new Snapshot outside the lock; readers that arrive meanwhile are answered from the previous
-/// Snapshot, which is still one consistent state of the box, instead of queueing behind the
-/// build. A read with no Snapshot yet, or one that needs the change ([`Snapshots::fresh`]),
-/// waits for the build.
+/// a Snapshot, never while one is read. The first reader that detects a commit classifies it and
+/// updates the Snapshot outside the lock. Readers can use the previous Snapshot while the update
+/// runs. A read with no Snapshot yet, or one that needs the change ([`Snapshots::fresh`]), waits.
 struct Snapshots {
     root: PathBuf,
     state: Mutex<CacheState>,
@@ -773,37 +1073,45 @@ struct Snapshots {
     /// Taken by every build before it reads, so a test can hold a build open.
     #[cfg(test)]
     build_gate: Mutex<()>,
+    #[cfg(test)]
+    before_probe_recheck: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 #[derive(Default)]
 struct CacheState {
     /// The connection whose `data_version` tells whether another connection committed.
     probe: Option<rusqlite::Connection>,
+    probe_gen: u64,
     current: Option<Cached>,
     /// A reader is building a new Snapshot outside the lock.
     building: bool,
     /// The probe's version after the GUI's last write: no read is answered from an older
     /// Snapshot, so the page always reads its own change (#251/#252).
     wanted: i64,
+    /// Advances whenever a warm Snapshot must be reset, even across probe replacements.
+    reset_gen: u64,
+    #[cfg(test)]
+    core_rebuilds: usize,
+    #[cfg(test)]
+    style_reloads: usize,
 }
 
 struct Cached {
     version: i64,
+    /// Spread commits advance this stamp while retaining the same Snapshot.
+    stamp: ArchiveStamp,
+    reset_gen: u64,
     snapshot: Arc<GuiSnapshot>,
-    /// The overview of this Snapshot, which the page asks for every few seconds to notice
-    /// changes; made on the first ask.
-    overview: Option<Value>,
 }
 
 struct GuiSnapshot {
     snapshot: Snapshot,
+    lock_summary: Arc<crate::tree_lock::ActiveLockSummary>,
+    /// Serializes overview builds for this Snapshot without blocking other Snapshot readers.
+    overview: Mutex<Option<Value>>,
 }
 
 impl GuiSnapshot {
-    fn read(root: &Path) -> Result<Self> {
-        Ok(Self { snapshot: Snapshot::read(root)? })
-    }
-
     fn card_id(&self, row: i64) -> Result<&str> {
         self.snapshot.card_id(row)
             .with_context(|| format!("Card row {row} has no live identity"))
@@ -828,6 +1136,21 @@ impl Drop for Building<'_> {
     }
 }
 
+struct WarmupInterrupt<'a>(&'a Mutex<Option<InterruptHandle>>);
+
+impl Drop for WarmupInterrupt<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+fn check_snapshot_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(anyhow::Error::new(ops::LoadCancelled));
+    }
+    Ok(())
+}
+
 impl Snapshots {
     fn new(root: &Path) -> Self {
         Self {
@@ -836,6 +1159,8 @@ impl Snapshots {
             built: std::sync::Condvar::new(),
             #[cfg(test)]
             build_gate: Mutex::new(()),
+            #[cfg(test)]
+            before_probe_recheck: Mutex::default(),
         }
     }
 
@@ -854,47 +1179,219 @@ impl Snapshots {
         self.lock().building
     }
 
+    #[cfg(test)]
+    fn core_rebuilds(&self) -> usize {
+        self.lock().core_rebuilds
+    }
+
+    #[cfg(test)]
+    fn style_reloads(&self) -> usize {
+        self.lock().style_reloads
+    }
+
+    #[cfg(test)]
+    fn reset_gen(&self) -> u64 {
+        self.lock().reset_gen
+    }
+
+    #[cfg(test)]
+    fn has_cached_overview(&self) -> bool {
+        let snapshot = self.lock().current.as_ref().map(|cached| Arc::clone(&cached.snapshot));
+        snapshot.is_some_and(|snapshot| {
+            snapshot.overview.try_lock().is_ok_and(|overview| overview.is_some())
+        })
+    }
+
     /// A Snapshot and whether it is the current one (`false`: the previous one, answered while
     /// another reader builds the current one).
     fn read(&self, fresh: bool) -> Result<(Arc<GuiSnapshot>, bool)> {
+        self.read_cached(fresh, |cached, current| (Arc::clone(&cached.snapshot), current))
+    }
+
+    fn read_cached<T>(&self, fresh: bool, take: impl FnOnce(&Cached, bool) -> T) -> Result<T> {
+        self.read_cached_cancellable(fresh, take, None, None)
+    }
+
+    fn read_cached_cancellable<T>(
+        &self,
+        fresh: bool,
+        take: impl FnOnce(&Cached, bool) -> T,
+        cancel: Option<&AtomicBool>,
+        interrupt_slot: Option<&Mutex<Option<InterruptHandle>>>,
+    ) -> Result<T> {
+        enum Update<'a> {
+            Rebuild { reset: bool },
+            ReloadStyles(&'a GuiSnapshot),
+            Reuse(&'a Arc<GuiSnapshot>),
+        }
+
         let mut state = self.lock();
-        loop {
-            let version = self.version(&mut state)?;
+        'read: loop {
+            check_snapshot_cancel(cancel)?;
+            let mut version = self.version(&mut state)?;
             if let Some(cached) = &state.current
                 && cached.version == version
             {
-                return Ok((Arc::clone(&cached.snapshot), true));
+                return Ok(take(cached, true));
             }
             if state.building {
                 if !fresh
                     && let Some(cached) = &state.current
                     && cached.version >= state.wanted
                 {
-                    return Ok((Arc::clone(&cached.snapshot), false));
+                    return Ok(take(cached, false));
                 }
-                state = self
-                    .built
-                    .wait(state)
-                    .unwrap_or_else(|poison| poison.into_inner());
+                state = if cancel.is_some() {
+                    self.built.wait_timeout(state, Duration::from_millis(25))
+                        .unwrap_or_else(|p| p.into_inner()).0
+                } else {
+                    self.built.wait(state).unwrap_or_else(|p| p.into_inner())
+                };
                 continue;
             }
+            let prev = state.current.as_ref().map(|cached| {
+                (cached.stamp.clone(), Arc::clone(&cached.snapshot))
+            });
+            let build_probe_gen = state.probe_gen;
             state.building = true;
             drop(state);
             let building = Building(self);
             #[cfg(test)]
             drop(self.build_gate.lock().unwrap_or_else(|poison| poison.into_inner()));
-            // The version was asked before the read: a commit in between makes the next request
-            // read again rather than keep a stale Snapshot.
-            let snapshot = Arc::new(GuiSnapshot::read(&self.root)?);
-            let mut state = self.lock();
-            state.current = Some(Cached {
-                version,
-                snapshot: Arc::clone(&snapshot),
-                overview: None,
+            let conn = crate::open_existing_db(&self.root)?;
+            let _interrupt = interrupt_slot.map(|slot| {
+                *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(conn.get_interrupt_handle());
+                WarmupInterrupt(slot)
             });
-            drop(state);
-            drop(building);
-            return Ok((snapshot, true));
+            check_snapshot_cancel(cancel)?;
+            let mut retries = 0;
+            let (tx, stamp, coherent_version) = loop {
+                let tx = conn.unchecked_transaction()?;
+                let stamp = crate::link_index::read_stamp(&tx)?;
+                #[cfg(test)]
+                if let Some(hook) = self.before_probe_recheck.lock().unwrap().as_mut() {
+                    hook();
+                }
+                // Reading the stamp pins the transaction's read view. If the probe moved,
+                // reopen the view before assigning it a newer version.
+                let observed = self.probe_version_if_same(build_probe_gen);
+                if observed.is_none() {
+                    drop(tx);
+                    drop(building);
+                    state = self.lock();
+                    continue 'read;
+                }
+                if let Some(observed) = observed
+                    && observed != version
+                    && retries < 8
+                {
+                    drop(tx);
+                    version = observed;
+                    retries += 1;
+                    check_snapshot_cancel(cancel)?;
+                    continue;
+                }
+                let coherent_version = observed == Some(version);
+                break (tx, stamp, coherent_version);
+            };
+            let update = match &prev {
+                None => Update::Rebuild { reset: false },
+                Some((old, _))
+                    if stamp.archive_id != old.archive_id
+                        || stamp.revision < old.revision
+                        || stamp.appearance_writes < old.appearance_writes
+                        || stamp.spread_writes < old.spread_writes
+                        || stamp.content_revision().is_none()
+                        || old.content_revision().is_none() =>
+                {
+                    Update::Rebuild { reset: true }
+                }
+                Some((old, _)) if stamp.content_revision() != old.content_revision() => {
+                    Update::Rebuild { reset: false }
+                }
+                Some((old, snapshot)) if stamp.appearance_writes > old.appearance_writes => {
+                    Update::ReloadStyles(snapshot)
+                }
+                Some((old, snapshot)) if stamp.spread_writes > old.spread_writes => {
+                    Update::Reuse(snapshot)
+                }
+                Some(_) => Update::Rebuild { reset: true },
+            };
+            let snapshot = match &update {
+                Update::Rebuild { .. } => {
+                    let snapshot = Snapshot::load_cancellable(&tx, cancel)?;
+                    check_snapshot_cancel(cancel)?;
+                    let lock_summary = Arc::new(crate::tree_lock::active_summary_with_snapshot(&tx, &snapshot)?);
+                    Arc::new(GuiSnapshot {
+                        snapshot,
+                        lock_summary,
+                        overview: Mutex::default(),
+                    })
+                }
+                Update::ReloadStyles(old) => {
+                    let styles = card_style::read_archive_styles(&tx)?;
+                    Arc::new(GuiSnapshot {
+                        snapshot: old.snapshot.with_reloaded_styles(stamp.clone(), styles),
+                        lock_summary: Arc::clone(&old.lock_summary),
+                        overview: Mutex::default(),
+                    })
+                }
+                Update::Reuse(old) => Arc::clone(old),
+            };
+            tx.finish()?;
+            check_snapshot_cancel(cancel)?;
+            let mut installed = self.lock();
+            // Versions belong to one probe connection, including the version of a cold build.
+            if installed.probe_gen != build_probe_gen {
+                drop(installed);
+                drop(building);
+                state = self.lock();
+                continue;
+            }
+            if !coherent_version {
+                // An unversioned raw-SQL rebuild or cold build (`prev.is_none()`) cannot tell
+                // whether another unversioned write already happened under the same content
+                // revision, so give each ephemeral rebuild its own generation and advance past it.
+                let ephemeral_gen = if matches!(update, Update::Rebuild { reset: true }) {
+                    installed.reset_gen += 1;
+                    let reserved = installed.reset_gen;
+                    installed.reset_gen += 1;
+                    installed.current = None;
+                    reserved
+                } else if prev.is_none() {
+                    let reserved = installed.reset_gen;
+                    installed.reset_gen += 1;
+                    reserved
+                } else {
+                    installed.reset_gen
+                };
+                let ephemeral = Cached { version, stamp, reset_gen: ephemeral_gen, snapshot };
+                return Ok(take(&ephemeral, true));
+            }
+            if matches!(update, Update::Rebuild { reset: true }) {
+                installed.reset_gen += 1;
+            }
+            #[cfg(test)]
+            match update {
+                Update::Rebuild { .. } => installed.core_rebuilds += 1,
+                Update::ReloadStyles(_) => installed.style_reloads += 1,
+                Update::Reuse(..) => {}
+            }
+            if let Update::Reuse(_) = update
+                && let Some(current) = &mut installed.current
+            {
+                current.version = version;
+                current.stamp = stamp;
+                return Ok(take(current, true));
+            }
+            let reset_gen = installed.reset_gen;
+            let current = installed.current.insert(Cached {
+                version,
+                stamp,
+                reset_gen,
+                snapshot,
+            });
+            return Ok(take(current, true));
         }
     }
 
@@ -909,9 +1406,20 @@ impl Snapshots {
         let probe = crate::open_existing_db(&self.root)?;
         let version = data_version(&probe)?;
         state.probe = Some(probe);
-        state.current = None;
+        state.probe_gen += 1;
+        if state.current.take().is_some() {
+            state.reset_gen += 1;
+        }
         state.wanted = 0;
         Ok(version)
+    }
+
+    fn probe_version_if_same(&self, generation: u64) -> Option<i64> {
+        let state = self.lock();
+        if state.probe_gen != generation {
+            return None;
+        }
+        state.probe.as_ref().and_then(|probe| data_version(probe).ok())
     }
 
     /// Mark a write the GUI made: every later read is answered from a Snapshot that holds it.
@@ -922,31 +1430,56 @@ impl Snapshots {
         Ok(())
     }
 
-    /// The overview `build` makes of the Snapshot [`Snapshots::get`] answers, built once per
-    /// Snapshot.
-    fn overview(&self, build: impl FnOnce(&Snapshot) -> Result<Value>) -> Result<Value> {
-        let snapshot = self.get()?;
-        if let Some(overview) = self.kept_overview(&snapshot) {
-            return Ok(overview);
-        }
-        // Built outside the lock (#244): a Card read on another request thread must not wait for
-        // the overview to fingerprint the trees.
-        let overview = build(&snapshot)?;
-        let mut state = self.lock();
-        if let Some(current) = state.current.as_mut()
-            && Arc::ptr_eq(&current.snapshot, &snapshot)
-        {
-            current.overview = Some(overview.clone());
-        }
-        Ok(overview)
+    /// Build the overview once per Snapshot, using the Lock summary captured with it.
+    fn overview(
+        &self,
+        build: impl FnOnce(&GuiSnapshot, &crate::tree_lock::ActiveLockSummary) -> Result<Value>,
+    ) -> Result<Value> {
+        self.overview_cancellable(None, None, build)
     }
 
-    fn kept_overview(&self, snapshot: &Arc<GuiSnapshot>) -> Option<Value> {
+    fn overview_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+        interrupt_slot: Option<&Mutex<Option<InterruptHandle>>>,
+        build: impl FnOnce(&GuiSnapshot, &crate::tree_lock::ActiveLockSummary) -> Result<Value>,
+    ) -> Result<Value> {
+        fn stamp_overview(overview: &mut Value, stamp: &ArchiveStamp, reset_gen: u64) {
+            if let Some(map) = overview.as_object_mut() {
+                map.insert("content_revision".into(), json!(stamp.content_revision_saturating()));
+                map.insert("appearance_writes".into(), json!(stamp.appearance_writes));
+                map.insert("spread_writes".into(), json!(stamp.spread_writes));
+                map.insert("reset_gen".into(), json!(reset_gen));
+            }
+        }
+
+        let (snapshot, stamp, reset_gen) = self.read_cached_cancellable(false, |cached, _| {
+            (Arc::clone(&cached.snapshot), cached.stamp.clone(), cached.reset_gen)
+        }, cancel, interrupt_slot)?;
+        let mut overview = {
+            let mut kept = snapshot.overview.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(overview) = &*kept {
+                overview.clone()
+            } else {
+                check_snapshot_cancel(cancel)?;
+                let overview = build(&snapshot, snapshot.lock_summary.as_ref())?;
+                *kept = Some(overview.clone());
+                overview
+            }
+        };
         let state = self.lock();
-        let cached = state.current.as_ref()?;
-        Arc::ptr_eq(&cached.snapshot, snapshot)
-            .then(|| cached.overview.clone())
-            .flatten()
+        if let Some(current) = &state.current
+            && Arc::ptr_eq(&current.snapshot, &snapshot)
+            && current.stamp.revision >= stamp.revision
+            && current.stamp.appearance_writes >= stamp.appearance_writes
+            && current.stamp.spread_writes >= stamp.spread_writes
+        {
+            // A Spread can commit during the build and leave the Snapshot pointer unchanged.
+            stamp_overview(&mut overview, &current.stamp, current.reset_gen);
+        } else {
+            stamp_overview(&mut overview, &stamp, reset_gen);
+        }
+        Ok(overview)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
@@ -1390,6 +1923,17 @@ impl App {
             (Method::Get, "/api/tree") => serde_json::from_str(&self.tree_query_raw(query)?)
                 .map_err(|error| ApiError::new(error.to_string())),
             (Method::Get, "/api/styles") => {
+                if query.get("bindings").is_some_and(|value| value == "1") {
+                    let snapshot = self.snapshots.get()?;
+                    return Ok(json!({
+                        "styles": snapshot.styles_dictionary(),
+                        "card_styles": snapshot.archive_styles().card_styles_value(),
+                        "tree_styles": snapshot.archive_styles().tree_styles_value(),
+                        "archive_revision": snapshot.revision(),
+                        "content_revision": snapshot.content_revision(),
+                        "appearance_writes": snapshot.appearance_writes(),
+                    }));
+                }
                 let workspace = match query.get("workspace").map(String::as_str) {
                     None | Some("all") => None,
                     Some("human") => Some(Workspace::Human),
@@ -1530,50 +2074,55 @@ impl App {
     }
 
     fn overview(&self) -> ApiResult {
-        let mut overview = self.snapshots.overview(|snapshot| {
-            let conn = crate::open_existing_db(&self.root)?;
-            let locks = crate::tree_lock::active_summary(&conn)?;
-            let total = snapshot.cards.len();
-            let topics = snapshot.cards.iter().filter(|card| card.is_topic).count();
-            let literature = snapshot.cards.iter().filter(|card| card.is_lit).count();
-            let workspaces = Workspace::ALL
-                .into_iter()
-                .map(|workspace| {
-                    let counts = crate::workspace::counts(&snapshot.cards, workspace);
-                    json!({
-                        "id": workspace.id(),
-                        "label": workspace.label(),
-                        "topic_trees": counts.topic_trees,
-                        "literature_trees": counts.literature_trees,
-                        "cards": counts.cards,
-                        "agent_writable": Access::Agent.can_write(workspace),
-                    })
-                })
-                .collect::<Vec<_>>();
-            let broken = snapshot.lifecycle.broken_link_count()?;
-            Ok(json!({
-                "fingerprint": snapshot.fingerprint(),
-                "revision": snapshot.revision(),
-                "archive_root": self.root.display().to_string(),
-                "stats": {
-                    "total": total,
-                    "topics": topics,
-                    "regular": total - topics - literature,
-                    "literature": literature,
-                },
-                "broken": broken,
-                "workspaces": workspaces,
-                "trees": tree_prints(snapshot),
-                "styles": snapshot.styles_dictionary(),
-                "locks": locks.fingerprint,
-                "active_locks": locks.active_locks,
-                "lock_integrity": locks.integrity,
-            }))
-        })?;
+        let mut overview = self.snapshots.overview(|snapshot, locks| self.build_overview(snapshot, locks))?;
         // The switches are read per answer, not cached with the Snapshot, so turning one off or on
         // takes effect for the next request without a restart.
         overview["features"] = crate::features::Features::load().json();
         Ok(overview)
+    }
+
+    fn warm_overview(&self, stopping: &AtomicBool, interrupt_slot: &Mutex<Option<InterruptHandle>>) -> Result<Value> {
+        self.snapshots.overview_cancellable(Some(stopping), Some(interrupt_slot), |snapshot, locks| {
+            self.build_overview(snapshot, locks)
+        })
+    }
+
+    fn build_overview(&self, snapshot: &GuiSnapshot, locks: &crate::tree_lock::ActiveLockSummary) -> Result<Value> {
+        let total = snapshot.cards.len();
+        let topics = snapshot.cards.iter().filter(|card| card.is_topic).count();
+        let literature = snapshot.cards.iter().filter(|card| card.is_lit).count();
+        let workspaces = Workspace::ALL
+            .into_iter()
+            .map(|workspace| {
+                let counts = crate::workspace::counts(&snapshot.cards, workspace);
+                json!({
+                    "id": workspace.id(),
+                    "label": workspace.label(),
+                    "topic_trees": counts.topic_trees,
+                    "literature_trees": counts.literature_trees,
+                    "cards": counts.cards,
+                    "agent_writable": Access::Agent.can_write(workspace),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "fingerprint": snapshot.fingerprint(),
+            "revision": snapshot.revision(),
+            "archive_root": self.root.display().to_string(),
+            "stats": {
+                "total": total,
+                "topics": topics,
+                "regular": total - topics - literature,
+                "literature": literature,
+            },
+            "broken": snapshot.broken_link_count(),
+            "workspaces": workspaces,
+            "trees": tree_prints(snapshot),
+            "styles": snapshot.styles_dictionary(),
+            "locks": locks.fingerprint,
+            "active_locks": locks.active_locks,
+            "lock_integrity": locks.integrity,
+        }))
     }
 
     fn tree_query_raw(
@@ -1581,43 +2130,85 @@ impl App {
         query: &BTreeMap<String, String>,
     ) -> std::result::Result<String, ApiError> {
         let id = query.get("id").ok_or_else(|| ApiError::new("missing `id` parameter"))?;
-        match query.get("view").map(String::as_str) {
-            Some("stations") => self.station_tree_raw(id),
-            Some(view) => Err(ApiError::new(format!("unknown tree view `{view}`"))),
-            None => self.tree_raw(id),
+        let stations = match query.get("view").map(String::as_str) {
+            Some("stations") => true,
+            Some(view) => return Err(ApiError::new(format!("unknown tree view `{view}`"))),
+            None => false,
+        };
+        for _ in 0..3 {
+            let (snapshot, stamp, reset_gen) = self.snapshots.read_cached(true, |cached, _| {
+                (Arc::clone(&cached.snapshot), cached.stamp.clone(), cached.reset_gen)
+            })?;
+            let public_key = crate::coord::is_uuid(id)
+                .then(|| snapshot.tree_key_by_id(id))
+                .flatten()
+                .unwrap_or_else(|| crate::tree_id(id));
+            let root = crate::tree_root_address(public_key);
+            let tree_key = snapshot.by_address.get(&root)
+                .and_then(|card| snapshot.filing(card.row_id))
+                .map_or(public_key, |home| home.tree_id.as_str());
+            let key = TreeCacheKey {
+                archive_id: stamp.archive_id.clone(),
+                content_revision: snapshot.content_revision(),
+                reset_gen,
+                tree_key: tree_key.to_string(),
+                stations,
+            };
+            let tail = match self.tree_cache.get_or_build(key) {
+                Ok(tail) => tail,
+                Err(build) => {
+                    #[cfg(test)]
+                    drop(self.tree_cache.build_gate.lock().unwrap_or_else(|poison| poison.into_inner()));
+                    let conn = crate::open_existing_db(&self.root)?;
+                    let read = conn.unchecked_transaction()?;
+                    let observed = crate::link_index::read_stamp(&read)?;
+                    // Spread commits affect neither the projection nor its envelope.
+                    if observed.archive_id != stamp.archive_id
+                        || observed.revision != stamp.revision
+                        || observed.appearance_writes != stamp.appearance_writes
+                    {
+                        continue;
+                    }
+                    let tail = if stations {
+                        Self::station_tree_raw(&read, &snapshot, public_key)?
+                    } else {
+                        Self::tree_raw(&read, &snapshot, public_key)?
+                    };
+                    read.finish()?;
+                    build.finish(tail)
+                }
+            };
+            return Ok(format!(
+                "{{\"archive_revision\":{},\"content_revision\":{},\"appearance_writes\":{},{tail}",
+                snapshot.revision(), snapshot.content_revision(), snapshot.appearance_writes(),
+            ));
         }
+        let view = if stations { "stations were" } else { "tree was" };
+        Err(ApiError::new(format!("the archive kept changing while the {view} read; read it again")))
     }
 
-    fn station_tree_raw(&self, id: &str) -> std::result::Result<String, ApiError> {
-        use crate::coord::{self, EdgeKind, TreeRole};
+    #[cfg(test)]
+    pub(crate) fn tree_cache_hits(&self) -> usize {
+        self.tree_cache.lock().hits
+    }
 
-        let mut snapshot = self.snapshot()?;
-        let conn = crate::open_existing_db(&self.root)?;
-        let mut retries = 2;
-        let read = loop {
-            let read = conn.unchecked_transaction()?;
-            if crate::link_index::revision(&read)? == snapshot.revision() {
-                break read;
-            }
-            drop(read);
-            if retries == 0 {
-                return Err(ApiError::new(
-                    "the archive kept changing while the stations were read; read them again",
-                ));
-            }
-            retries -= 1;
-            snapshot = self.snapshots.fresh()?;
-        };
-        if !coord::installed(&read) {
+    fn station_tree_raw(
+        read: &rusqlite::Connection,
+        snapshot: &Snapshot,
+        id: &str,
+    ) -> std::result::Result<String, ApiError> {
+        use crate::coord::{self, TreeRole};
+
+        if !coord::installed(read) {
             return Err(ApiError::new("Coordinates are not installed"));
         }
-        let tree = coord::resolve_any_tree(&read, id)?;
+        let tree = coord::resolve_any_tree(read, id)?;
         if tree.role != TreeRole::Connection {
             return Err(ApiError::new(format!("tree `{id}` is not a Connection tree")));
         }
-        let shape = coord::load_tree_shape(&read, &tree)?;
+        let shape = coord::load_tree_shape(read, &tree)?;
         let attached_to = tree.attached_tree_id.as_deref()
-            .map(|id| coord::tree_by_id(&read, id))
+            .map(|id| coord::tree_by_id(read, id))
             .transpose()?
             .flatten()
             .map(|parent| parent.public_key);
@@ -1625,9 +2216,37 @@ impl App {
             .context("Connection tree's root Card is missing from the Snapshot")?;
         let root_title = snapshot.parsed[&root_card.address].title.as_str();
         let untitled = root_title == tree.public_key.as_str();
-        let locked = crate::coord_lock::host_locked(&read, &tree.tree_id)?;
+        let locked = crate::coord_lock::host_locked(read, &tree.tree_id)?;
         let can_write_host = ACCESS.can_write(tree.workspace);
         let can_edit_tree = can_write_host && !locked;
+        let GuiCoordinateRows { coordinates, homes, .. } =
+            Self::coordinate_rows_for_gui(read, snapshot, &shape, locked, true)?;
+        let connections = Self::edges_for_gui(read, &tree.tree_id)?;
+        let value = json!({
+            "tree": tree.public_key, "tree_id": tree.tree_id, "role": tree.role.id(),
+            "workspace": tree.workspace.id(), "title": if untitled { "" } else { root_title },
+            "untitled": untitled, "purpose": tree.purpose, "attached_tree_id": tree.attached_tree_id,
+            "attached_to": attached_to, "subtree_num": tree.subtree_num, "root_coord_id": shape.root,
+            "total_coordinates": coordinates.len(), "locked": locked, "can_edit_tree": can_edit_tree,
+            "can_edit_coordinate": can_edit_tree, "can_style_tree": can_write_host,
+            "hue": snapshot.tree_hue(&tree.tree_id, tree.role), "homes": homes,
+            "coordinates": coordinates, "connections": connections,
+        });
+        let mut tail = value.to_string();
+        tail.remove(0);
+        Ok(tail)
+    }
+
+    fn coordinate_rows_for_gui(
+        read: &rusqlite::Connection,
+        snapshot: &Snapshot,
+        shape: &crate::coord::TreeShape,
+        locked: bool,
+        stations: bool,
+    ) -> Result<GuiCoordinateRows> {
+        use crate::coord::{EdgeKind, TreeRole};
+
+        let tree = &shape.tree;
         let locked_roots = {
             let mut stmt = read.prepare_cached("SELECT root_address FROM locks WHERE unlocked_at IS NULL")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -1644,7 +2263,7 @@ impl App {
             handle: Option<String>,
             filing_is_root: bool,
         }
-        // Live text, Home tree metadata, and styles are already in this Snapshot.
+        // Live text and Home metadata are already in this Snapshot.
         let identities = {
             let mut stmt = read.prepare_cached(
                 "SELECT i.card_id, i.owner_workspace, i.filing_coord_id, i.last_address, i.last_title,
@@ -1674,7 +2293,7 @@ impl App {
         };
 
         let mut drift = BTreeMap::new();
-        if locked && crate::coord_lock::installed(&read) {
+        if locked && crate::coord_lock::installed(read) {
             let mut fingerprints = BTreeMap::new();
             let mut stmt = read.prepare_cached(
                 "SELECT p.placement_id, p.lock_id, p.card_id, p.observed_authored_fp,
@@ -1717,12 +2336,9 @@ impl App {
             }
         }
 
-        let tree_style = snapshot.tree_style(&tree.tree_id);
-        let mut styles = serde_json::Map::new();
-        if let Some(style) = tree_style {
-            styles.insert(style.style_id.clone(), style.value());
-        }
-        let mut excerpts = BTreeMap::new();
+        let mut homes = TreeHomes::new();
+        record_tree_home(&mut homes, snapshot, &tree.tree_id, &tree.public_key, tree.role, tree.workspace);
+        let mut coordinate_cards = serde_json::Map::new();
         let mut coordinates = Vec::with_capacity(shape.order.len());
         for id in &shape.order {
             let row = &shape.by_id[id];
@@ -1731,11 +2347,14 @@ impl App {
             let mut station = json!({
                 "coord_id": id, "coord": shape.coord[id], "card_id": row.card_id,
                 "edge": row.edge.id(), "parent_coord_id": row.parent_coord_id, "slot": row.slot,
-                "gloss": row.gloss, "is_filing": is_filing,
+                "is_filing": is_filing,
                 "origin": if is_filing { "native" } else { "mount" },
                 "places": identity.places, "home_address": identity.last_address,
-                "home_workspace": identity.owner_workspace, "can_edit_coordinate": can_edit_tree,
+                "home_workspace": identity.owner_workspace,
             });
+            if let Some(gloss) = &row.gloss {
+                station["gloss"] = json!(gloss);
+            }
             if let Some(handle) = identity.handle.as_deref()
                 && handle != identity.last_address.as_str()
             {
@@ -1744,19 +2363,27 @@ impl App {
             if identity.live {
                 let card = snapshot.card_by_id(&row.card_id).context("Live Card is missing from the Snapshot")?;
                 let home = snapshot.filing(card.row_id).context("Live Card's filing is missing from the Snapshot")?;
-                let parsed = &snapshot.parsed[&card.address];
-                let excerpt = excerpts.entry(row.card_id.as_str()).or_insert_with(|| ops::excerpt(&parsed.body));
-                snapshot.decorate_station(&mut station, card.row_id);
+                record_tree_home(&mut homes, snapshot, &home.tree_id, &home.tree_key, home.role, home.workspace);
                 station["status"] = json!("live");
-                station["title"] = json!(parsed.title);
-                station["excerpt"] = json!(excerpt.as_str());
-                station["type"] = json!(card.card_type.id());
-                station["facet"] = json!(card.facet.as_ref().map(Facet::id));
-                station["emphasis"] = json!(card.emphasis.map(Emphasis::id));
-                station["level"] = json!(card.level_id());
-                station["form"] = json!(card.form.map(crate::math::MathForm::id));
+                station["home_tree_id"] = json!(home.tree_id);
+                if stations {
+                    station["title"] = json!(snapshot.parsed[&card.address].title);
+                    station["excerpt"] = json!(snapshot.gui_excerpt(card));
+                    station["type"] = json!(card.card_type.id());
+                    for (field, text) in [
+                        ("facet", card.facet.as_ref().map(Facet::id)),
+                        ("emphasis", card.emphasis.map(Emphasis::id)),
+                        ("level", card.level_id()),
+                        ("form", card.form.map(crate::math::MathForm::id)),
+                    ] {
+                        if let Some(text) = text {
+                            station[field] = json!(text);
+                        }
+                    }
+                } else if home.tree_id != tree.tree_id && !coordinate_cards.contains_key(&card.address) {
+                    coordinate_cards.insert(card.address.clone(), snapshot.summary_for_gui_tree(card));
+                }
                 station["can_style_card"] = json!(ACCESS.can_write(card.workspace));
-                station["can_style_tree"] = json!(ACCESS.can_write(home.workspace));
                 station["can_edit_card"] = json!(ACCESS.can_write(card.workspace)
                     && !snapshot.locked(card.row_id)
                     && !locked_roots.contains(&crate::tree_root_address(&home.tree_key)));
@@ -1766,102 +2393,61 @@ impl App {
                         "cards": snapshot.cards_by_tree(&home.tree_key).len(),
                     });
                 }
-                snapshot.collect_styles(&mut styles, &station);
             } else {
                 station["status"] = json!("missing");
                 station["title"] = json!(identity.last_title);
-                station["excerpt"] = json!("");
-                station["type"] = Value::Null;
-                station["style_ids"] = json!([]);
-                for key in ["tree_style_id", "home_tree_id", "home_tree_key", "home_hue"] {
-                    station[key] = Value::Null;
+                if stations {
+                    station["excerpt"] = json!("");
+                    station["type"] = Value::Null;
                 }
+                station["home_tree_id"] = Value::Null;
                 station["home_role"] = json!(TreeRole::of_address(&identity.last_address).id());
                 station["can_edit_card"] = json!(false);
                 station["can_style_card"] = json!(false);
-                station["can_style_tree"] = json!(false);
             }
             if let Some(state) = drift.remove(id) {
                 station["drift"] = state;
             }
             coordinates.push(station);
         }
-        let connections = crate::connection::edges_of_tree(&read, &tree.tree_id)?
+        Ok(GuiCoordinateRows { coordinates, coordinate_cards, homes })
+    }
+
+    fn edges_for_gui(conn: &rusqlite::Connection, tree_id: &str) -> Result<Vec<Value>> {
+        Ok(crate::connection::edges_of_tree(conn, tree_id)?
             .into_iter()
             .map(|edge| json!({
                 "connection_id": edge.connection_id, "from_coord_id": edge.from, "to_coord_id": edge.to,
                 "direction": if edge.directed { "directed" } else { "neutral" },
                 "relation_label": edge.label, "relation_kind": edge.kind, "note": edge.note,
             }))
-            .collect::<Vec<_>>();
-        let value = json!({
-            "tree": tree.public_key, "tree_id": tree.tree_id, "role": tree.role.id(),
-            "workspace": tree.workspace.id(), "title": if untitled { "" } else { root_title },
-            "untitled": untitled, "purpose": tree.purpose, "attached_tree_id": tree.attached_tree_id,
-            "attached_to": attached_to, "subtree_num": tree.subtree_num, "root_coord_id": shape.root,
-            "archive_revision": snapshot.revision(), "total_coordinates": coordinates.len(),
-            "locked": locked, "can_edit_tree": can_edit_tree, "can_style_tree": can_write_host,
-            "tree_style_id": tree_style.map(|style| &style.style_id),
-            "hue": snapshot.tree_hue(&tree.tree_id, tree.role), "styles": styles,
-            "coordinates": coordinates, "connections": connections,
-        });
-        read.finish()?;
-        Ok(value.to_string())
+            .collect())
     }
 
-    /// One tree's answer as JSON text, with the summaries of its filing members (#243).
-    fn tree_raw(&self, tree: &str) -> std::result::Result<String, ApiError> {
-        let mut snapshot = self.snapshot()?;
-        // The coordinates (the stamps and the projection) are read at the request, in one read
-        // transaction at the Snapshot's own revision: a Map never mixes Cards of one revision with
-        // stations of another (docs/connection-trees-free-proposal.md D4). A write between the two
-        // reads makes the answer use the fresh Snapshot.
-        let mut coordinates = None;
-        for attempt in 0..3 {
-            let conn = crate::open_existing_db(&self.root)?;
-            let read = conn.unchecked_transaction()?;
-            if crate::link_index::revision(&read)? == snapshot.revision() {
-                let id = crate::tree_id(&crate::tree_root_address(tree)).to_string();
-                let map = Self::map_coordinates(&read, &snapshot, &id)?;
-                read.finish()?;
-                coordinates = Some(map);
-                break;
-            }
-            drop(read);
-            if attempt < 2 {
-                snapshot = self.snapshots.fresh()?;
-            }
-        }
-        let MapCoordinates {
-            tree: record, attached_to, coordinates, coordinate_cards, connections, elsewhere, crossings,
-        } = coordinates.ok_or_else(|| {
-            ApiError::new("the archive kept changing while the tree was read; read it again")
-        })?;
+    /// Serialize the map's content tail at the Snapshot's own revision.
+    fn tree_raw(
+        read: &rusqlite::Connection,
+        snapshot: &Snapshot,
+        tree: &str,
+    ) -> std::result::Result<String, ApiError> {
         let root = crate::tree_root_address(tree);
         let Some(root_card) = snapshot.by_address.get(&root) else {
             return Err(ApiError::new(format!("tree `{tree}` does not exist")));
         };
+        let MapCoordinates {
+            tree: record, attached_to, mut homes, can_edit_coordinate, coordinates,
+            coordinate_cards, connections, elsewhere, crossings,
+        } = Self::map_coordinates(read, snapshot, tree)?;
         let filing_tree = snapshot.filing_tree(root_card);
         let cards = snapshot
-            .tree_cards_raw(filing_tree)
+            .tree_cards_gui_raw(filing_tree)
             .unwrap_or_else(|| "[]".to_string());
         let role = record.as_ref().map(|tree| tree.role.id())
             .unwrap_or(if root_card.is_lit { "literature" } else { "topic" });
         let home = snapshot.filing(root_card.row_id);
-        let tree_style = home.and_then(|home| snapshot.tree_style(&home.tree_id));
-        let mut styles = serde_json::Map::new();
-        if let Some(style) = tree_style {
-            styles.insert(style.style_id.clone(), style.value());
-        }
-        for coordinate in coordinates.as_array().into_iter().flatten() {
-            snapshot.collect_styles(&mut styles, coordinate);
-        }
         for &index in snapshot.cards_by_tree(filing_tree) {
-            let card = &snapshot.cards[index];
-            if let Some(home) = snapshot.filing(card.row_id) {
-                for style in snapshot.card_styles(&home.card_id) {
-                    styles.entry(&style.style_id).or_insert_with(|| style.value());
-                }
+            if let Some(home) = snapshot.filing(snapshot.cards[index].row_id) {
+                record_tree_home(&mut homes, snapshot, &home.tree_id, &home.tree_key, home.role, home.workspace);
             }
         }
         let mut head = json!({
@@ -1871,12 +2457,11 @@ impl App {
             "kind": role,
             "role": role,
             "tree_id": home.map(|home| &home.tree_id),
-            "tree_style_id": tree_style.map(|style| &style.style_id),
             "hue": home.map(|home| snapshot.tree_hue(&home.tree_id, home.role)),
             "can_style_tree": home.is_some_and(|home| ACCESS.can_write(home.workspace)),
-            "styles": styles,
+            "homes": homes,
+            "can_edit_coordinate": can_edit_coordinate,
             "title": snapshot.title(&root),
-            "archive_revision": snapshot.revision(),
         });
         if let Some(tree) = record.filter(|tree| tree.role == crate::coord::TreeRole::Connection) {
             head["attached_tree_id"] = json!(tree.attached_tree_id);
@@ -1886,10 +2471,10 @@ impl App {
         let head = head.to_string();
         // Where the tree's Cards also stand (`elsewhere`) and the Connection trees that cross it
         // (`crossings`), read above at this Snapshot's revision.
-        // The head object without its closing brace, then the coordinates and the cards.
+        // The cache adds the opening brace and revision envelope.
         Ok(format!(
             "{},\"elsewhere\":{elsewhere},\"crossings\":{crossings},\"cards\":{cards},\"coordinates\":{coordinates},\"coordinate_cards\":{coordinate_cards},\"connections\":{connections}}}",
-            &head[..head.len() - 1]
+            &head[1..head.len() - 1]
         ))
     }
 
@@ -1904,6 +2489,8 @@ impl App {
             return Ok(MapCoordinates {
                 tree: None,
                 attached_to: None,
+                homes: TreeHomes::new(),
+                can_edit_coordinate: false,
                 coordinates: json!([]),
                 coordinate_cards: json!({}),
                 connections: json!([]),
@@ -1918,82 +2505,19 @@ impl App {
             .flatten()
             .map(|parent| parent.public_key);
         let shape = crate::coord::load_tree_shape(conn, &tree)?;
-        let editable = crate::connection::can_edit_host(
-            conn,
-            ACCESS,
-            &crate::connection::Host(tree.clone()),
-        )?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT i.card_id, i.filing_coord_id, i.last_address, i.last_title, i.status,
-                    (SELECT COUNT(*) FROM coordinates AS all_places WHERE all_places.card_id = i.card_id)
-             FROM card_identity AS i
-             WHERE i.card_id IN (SELECT card_id FROM coordinates WHERE tree_id = ?1)",
-        )?;
-        let identities = stmt
-            .query_map([&tree.tree_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    (
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                    ),
-                ))
-            })?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        let mut cards = serde_json::Map::new();
-        let coordinates = shape
-            .order
-            .iter()
-            .map(|id| {
-                let row = &shape.by_id[id];
-                let (filing, address, title, status, places) = &identities[&row.card_id];
-                let card = snapshot.by_address.get(address).filter(|card| {
-                    status == "live" && snapshot.card_id(card.row_id) == Some(row.card_id.as_str())
-                });
-                if let Some(card) = card
-                    && !cards.contains_key(address)
-                    && snapshot.filing_tree(card) != tree.public_key.as_str()
-                {
-                    cards.insert(address.clone(), snapshot.summary(card));
-                }
-                let mut coordinate = json!({
-                    "coord_id": id, "coord": shape.coord[id], "card_id": row.card_id,
-                    "parent_coord_id": row.parent_coord_id, "edge": row.edge.id(), "slot": row.slot,
-                    "is_filing": filing.as_ref() == Some(id), "places": places, "gloss": row.gloss,
-                    "home_address": address,
-                    "status": if status == "live" { "live" } else { "missing" },
-                    "can_edit_coordinate": editable,
-                });
-                if let Some(card) = card {
-                    snapshot.decorate_station(&mut coordinate, card.row_id);
-                    coordinate["can_style_card"] = json!(ACCESS.can_write(card.workspace));
-                    coordinate["can_style_tree"] = json!(snapshot.filing(card.row_id)
-                        .is_some_and(|home| ACCESS.can_write(home.workspace)));
-                } else {
-                    coordinate["title"] = json!(title);
-                    coordinate["style_ids"] = json!([]);
-                    for field in ["tree_style_id", "home_tree_id", "home_tree_key", "home_role", "home_hue"] {
-                        coordinate[field] = Value::Null;
-                    }
-                    coordinate["can_style_card"] = json!(false);
-                    coordinate["can_style_tree"] = json!(false);
-                }
-                coordinate
-            })
-            .collect::<Vec<_>>();
-        let connections = crate::connection::edges_of_tree(conn, &tree.tree_id)?
-            .iter()
-            .map(|edge| crate::connection::edge_value(conn, &shape, edge))
-            .collect::<Result<Vec<_>>>()?;
-        let (elsewhere, crossings) = crate::connection::tree_coordinates_with_shape(conn, &shape)?;
+        let locked = crate::coord_lock::host_locked(conn, &tree.tree_id)?;
+        let can_edit_coordinate = ACCESS.can_write(tree.workspace) && !locked;
+        let GuiCoordinateRows { coordinates, coordinate_cards, homes } =
+            Self::coordinate_rows_for_gui(conn, snapshot, &shape, locked, false)?;
+        let connections = Self::edges_for_gui(conn, &tree.tree_id)?;
+        let (elsewhere, crossings) = crate::connection::tree_coordinates_for_gui(conn, &shape)?;
         Ok(MapCoordinates {
             tree: Some(tree),
             attached_to,
+            homes,
+            can_edit_coordinate,
             coordinates: json!(coordinates),
-            coordinate_cards: Value::Object(cards),
+            coordinate_cards: Value::Object(coordinate_cards),
             connections: json!(connections),
             elsewhere,
             crossings,
@@ -2026,7 +2550,7 @@ impl App {
             let conn = crate::open_existing_db(&self.root)?;
             let read = conn.unchecked_transaction()?;
             if crate::link_index::revision(&read)? == snapshot.revision() {
-                let styles = card_style::read_archive_styles(&read)?;
+                let styles = snapshot.archive_styles();
                 let mut places = serde_json::Map::new();
                 let mut dictionary = serde_json::Map::new();
                 for at in &targets {
@@ -2035,7 +2559,7 @@ impl App {
                             &read,
                             ACCESS,
                             snapshot.card_id(card.row_id)?,
-                            &styles,
+                            styles,
                         )?,
                         None => Vec::new(),
                     };
@@ -2088,6 +2612,7 @@ impl App {
             }
             return Ok(json!({
                 "resolved": resolved, "styles": styles, "archive_revision": snapshot.revision(),
+                "content_revision": snapshot.content_revision(),
             }));
         }
 
@@ -2128,10 +2653,12 @@ impl App {
                         "exists": true, "coord_id": row.coord_id, "card_id": row.card_id,
                         "host_tree": host.handle(), "host_tree_id": host.tree_id, "host_role": host.role.id(),
                         "status": status, "address": address, "archive_revision": revision,
+                        "content_revision": snapshot.content_revision(),
                     })
                 } else {
                     json!({
                         "exists": false, "address": target, "ancestor": null, "archive_revision": revision,
+                        "content_revision": snapshot.content_revision(),
                     })
                 };
                 read.finish()?;
@@ -2153,6 +2680,7 @@ impl App {
             "kind": ops::kind(card),
             "tree": snapshot.filing_tree(card),
             "summary": with_summary.then(|| snapshot.summary(card)),
+            "content_revision": snapshot.content_revision(),
         });
         if let Some(card) = snapshot.by_address.get(snapshot.canonical(target)) {
             return Ok(resolved(card));
@@ -2167,7 +2695,9 @@ impl App {
             let mut value = identity.filter(|identity| identity.live)
                 .and_then(|identity| snapshot.by_address.get(&identity.last_address))
                 .filter(|card| snapshot.snapshot.card_id(card.row_id) == Some(row.card_id.as_str()))
-                .map_or_else(|| json!({"exists": true, "address": target}), resolved);
+                .map_or_else(|| json!({
+                    "exists": true, "address": target, "content_revision": snapshot.content_revision(),
+                }), resolved);
             value["coord_id"] = json!(row.coord_id);
             return Ok(value);
         }
@@ -2179,20 +2709,89 @@ impl App {
             }
             ancestor = crate::parent_location(at);
         }
-        Ok(json!({"exists": false, "address": target, "ancestor": ancestor}))
+        Ok(json!({
+            "exists": false, "address": target, "ancestor": ancestor,
+            "content_revision": snapshot.content_revision(),
+        }))
     }
 
     fn sky(&self) -> ApiResult {
-        let snapshot = self.snapshot()?;
+        serde_json::from_str(&self.sky_raw()?).map_err(|error| ApiError::new(error.to_string()))
+    }
+
+    fn sky_raw(&self) -> std::result::Result<String, ApiError> {
+        let (mut snapshot, mut stamp, mut reset_gen) = self.snapshots.read_cached(false, |cached, _| {
+            (Arc::clone(&cached.snapshot), cached.stamp.clone(), cached.reset_gen)
+        })?;
+        for attempt in 0..3 {
+            let content_revision = stamp.content_revision_saturating();
+            let key = SkyCacheKey {
+                archive_id: stamp.archive_id.clone(),
+                content_revision,
+                reset_gen,
+            };
+            let mut moved = false;
+            let result = self.sky_cache.get_or_build(key, || {
+                let has_connection_native = snapshot.cards.iter().any(|card| {
+                    !crate::is_tree_root(card)
+                        && snapshot.filing(card.row_id).is_some_and(|f| f.role == crate::coord::TreeRole::Connection)
+                });
+                let parents = if has_connection_native {
+                    let conn = crate::open_existing_db(&self.root)?;
+                    let read = conn.unchecked_transaction()?;
+                    if crate::link_index::read_stamp(&read)?.content_revision_saturating() != content_revision {
+                        moved = true;
+                        bail!("sky content revision moved during coordinate read");
+                    }
+                    let parents = card_style::read_connection_coord_parents(&read)?;
+                    read.finish()?;
+                    parents
+                } else {
+                    HashMap::new()
+                };
+                Self::sky_content_tail(&snapshot, &parents)
+            });
+            match result {
+                Ok(tail) => {
+                    return Ok(format!(
+                        "{{\"archive_revision\":{},\"content_revision\":{},\"appearance_writes\":{},{tail}",
+                        snapshot.revision(), snapshot.content_revision(), snapshot.appearance_writes(),
+                    ));
+                }
+                Err(_) if moved && attempt < 2 => {
+                    let fresh = self.snapshots.read_cached(true, |cached, _| {
+                        (Arc::clone(&cached.snapshot), cached.stamp.clone(), cached.reset_gen)
+                    })?;
+                    snapshot = fresh.0;
+                    stamp = fresh.1;
+                    reset_gen = fresh.2;
+                }
+                Err(error) => return Err(ApiError::from(error)),
+            }
+        }
+        Err(ApiError::new("the archive kept changing while Constellation was read; read it again"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sky_cache_hits(&self) -> usize {
+        self.sky_cache.lock().hits
+    }
+
+    fn sky_content_tail(
+        snapshot: &Snapshot,
+        connection_parents: &HashMap<String, (Option<String>, String, Option<i64>)>,
+    ) -> Result<String> {
         let mut counts = BTreeMap::new();
         for card in &snapshot.cards {
             *counts.entry(snapshot.filing_tree(card)).or_insert(0usize) += 1;
         }
         let mut tree_indices = BTreeMap::new();
+        let mut tree_root_indices = BTreeMap::new();
         let mut trees = Vec::with_capacity(counts.len());
-        for root in snapshot.cards.iter().filter(|card| crate::is_tree_root(card)) {
+        for (index, root) in snapshot.cards.iter().enumerate().filter(|(_, card)| crate::is_tree_root(card)) {
             let tree = snapshot.filing_tree(root);
             tree_indices.insert(tree, trees.len());
+            tree_root_indices.insert(tree, index);
             trees.push(json!({
                 "tree": tree,
                 "root": root.address,
@@ -2202,55 +2801,63 @@ impl App {
                 "count": counts[tree],
             }));
         }
-        let indices: BTreeMap<_, _> = snapshot.cards.iter().enumerate()
+        let indices: HashMap<_, _> = snapshot.cards.iter().enumerate()
             .map(|(index, card)| (card.address.as_str(), index))
             .collect();
-        let mut nodes = Vec::with_capacity(snapshot.cards.len());
-        for card in &snapshot.cards {
+        let row_indices: HashMap<_, _> = snapshot.cards.iter().enumerate()
+            .map(|(index, card)| (card.row_id, index))
+            .collect();
+        let mut tail = b"\"trees\":".to_vec();
+        serde_json::to_writer(&mut tail, &trees)?;
+        tail.extend_from_slice(b",\"nodes\":[");
+        for (index, card) in snapshot.cards.iter().enumerate() {
             let tree = snapshot.filing_tree(card);
             let tree_index = tree_indices.get(tree)
                 .with_context(|| format!("filing tree `{tree}` has no root"))?;
-            let parent = crate::parent_location(&card.address)
-                .and_then(|parent| indices.get(parent.as_str()))
-                .map_or(-1, |&index| index as i64);
+            let (parent, edge) = if crate::is_tree_root(card) {
+                (-1, "root")
+            } else if let Some(filing) = snapshot.filing(card.row_id)
+                && filing.role == crate::coord::TreeRole::Connection
+            {
+                let parent = snapshot.connection_filing_parent_row_with(connection_parents, card)
+                    .and_then(|row| row_indices.get(&row))
+                    .or_else(|| tree_root_indices.get(tree))
+                    .map_or(-1, |&index| index as i64);
+                (parent, filing.filing_edge.id())
+            } else {
+                let parent = crate::parent_location(&card.address)
+                    .and_then(|parent| indices.get(parent.as_str()))
+                    .map_or(-1, |&index| index as i64);
+                (parent, ops::edge(card))
+            };
             let inbound = snapshot.inbound.get(&card.address).map_or(0, BTreeSet::len);
             let parsed = &snapshot.parsed[&card.address];
-            let body = LinkBody::parse(&parsed.body)?;
-            let mut positions = BTreeMap::<usize, usize>::new();
-            let mut targets: Vec<(usize, bool, bool)> = Vec::new();
-            let mut terms = Vec::new();
-            for occurrence in body.occurrences() {
-                let Some(&index) = indices.get(snapshot.canonical(occurrence.target)) else {
-                    continue;
-                };
-                let position = *positions.entry(index).or_insert_with(|| {
-                    targets.push((index, false, false));
-                    targets.len() - 1
-                });
-                let (_, ordinary, term) = &mut targets[position];
-                match occurrence.form {
-                    LinkForm::Ordinary => *ordinary = true,
-                    LinkForm::Term if !*term => {
-                        *term = true;
-                        terms.push(index);
-                    }
-                    LinkForm::Term => {}
-                }
+            let card_links = snapshot.card_links(&card.address).expect("sky Card is in the Snapshot");
+            let target_index = |target: &String| indices.get(target.as_str()).copied();
+            let terms: Vec<_> = card_links.term_use_targets.iter().filter_map(target_index).collect();
+            let links: Vec<_> = if card_links.term_use_targets.is_empty() {
+                card_links.links.iter().filter_map(target_index).collect()
+            } else {
+                let term_set: HashSet<_> = card_links.term_use_targets.iter().map(String::as_str).collect();
+                let both_set: HashSet<_> = card_links.ordinary_and_term.iter().map(String::as_str).collect();
+                // Keep first-occurrence order when the first use of a mixed target was a Term.
+                card_links.links.iter()
+                    .filter(|target| !term_set.contains(target.as_str()) || both_set.contains(target.as_str()))
+                    .filter_map(target_index)
+                    .collect()
+            };
+            if index > 0 {
+                tail.push(b',');
             }
-            // Match the summary's first-occurrence order, including a mixed target first used as a Term.
-            let links: Vec<_> = targets.into_iter()
-                .filter_map(|(index, ordinary, _)| ordinary.then_some(index))
-                .collect();
-            nodes.push(json!([
-                tree_index, card.address, parent, ops::edge(card), inbound, parsed.title, links, terms,
-            ]));
+            serde_json::to_writer(&mut tail, &(
+                tree_index, &card.address, parent, edge, inbound, &parsed.title, links, terms,
+            ))?;
         }
-        Ok(json!({"archive_revision": snapshot.revision(), "trees": trees, "nodes": nodes}))
+        tail.extend_from_slice(b"]}");
+        Ok(String::from_utf8(tail)?)
     }
 
-    /// The routes whose answers the server sends as cached JSON text (#243), so the archive's graph
-    /// and a large tree are neither rebuilt nor serialized again for each request; `None` for every
-    /// other route.
+    /// The routes whose answers the server sends as cached JSON text, with `None` for other routes.
     fn raw_get(
         &self,
         path: &str,
@@ -2263,6 +2870,7 @@ impl App {
                     .map_err(ApiError::from),
             ),
             "/api/tree" => Some(self.tree_query_raw(query)),
+            "/api/sky" => Some(self.sky_raw()),
             _ => None,
         }
     }
@@ -2402,7 +3010,9 @@ impl App {
                         Ok(crate::coord::identity(&read, target)?.is_some())
                     })?;
                     let card_id = snapshot.card_id(card.row_id)?;
-                    let places = crate::connection::card_places_lightweight(&read, ACCESS, card_id)?;
+                    let places = crate::connection::card_places_lightweight_with_styles(
+                        &read, ACCESS, card_id, snapshot.archive_styles(),
+                    )?;
                     read.finish()?;
                     break (card, Some(places));
                 }
@@ -2441,6 +3051,7 @@ impl App {
             "address": card.address,
             "card_id": card_id,
             "archive_revision": snapshot.revision(),
+            "content_revision": snapshot.content_revision(),
             "tree": tree,
             "workspace": card.workspace.id(),
             "can_style_card": ACCESS.can_write(card.workspace),
@@ -2458,7 +3069,7 @@ impl App {
             "hubs": crate::hub::hubs_of(&snapshot, &card.address),
             "context": context,
             "title": parsed.title,
-            "body": parsed.body,
+            "body": &*parsed.body,
             // The authored identity a Reply captures and re-checks before it saves (S18, #99).
             "authored_fingerprint": crate::card::authored_fingerprint(card)?,
             // The derived navigation role of an accepted restatement entry and the exact statement
@@ -2495,7 +3106,7 @@ impl App {
         // The stored text is the writing desk's and the Stored Markdown fold's, asked for when
         // they open (#255): a root's generated Reverse links section alone can be 366 KB.
         if parts.text {
-            value["text"] = json!(card.text);
+            value["text"] = json!(&*card.text);
         }
         if let Some(places) = places {
             for place in &places {
@@ -3126,7 +3737,62 @@ impl App {
             return Err(ApiError::new(format!("unknown Connection tree tool `{tool}`")));
         }
         let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+        if tool == "list_connection_trees"
+            && let Some(key) = ConnListKey::from_args(&args)
+        {
+            return self.list_connection_trees(&args, key);
+        }
         Ok(crate::connection::run(&self.root, ACCESS, &tool, &args)?)
+    }
+
+    fn list_connection_trees(&self, args: &Value, key: ConnListKey) -> ApiResult {
+        let (hit, reset_gen) = self.snapshots.read_cached(false, |cached, _| {
+            let mut cache = self.conn_list_cache.lock().unwrap_or_else(|poison| poison.into_inner());
+            cache.use_snapshot(cached);
+            let hit = cache.entries.get(&key).cloned().map(|mut value| {
+                #[cfg(test)]
+                {
+                    cache.hits += 1;
+                }
+                value["archive_revision"] = json!(cached.stamp.revision);
+                value["content_revision"] = json!(cached.stamp.content_revision_saturating());
+                value
+            });
+            (hit, cached.reset_gen)
+        })?;
+        if let Some(hit) = hit {
+            return Ok(hit);
+        }
+
+        let value = crate::connection::run(&self.root, ACCESS, "list_connection_trees", args)?;
+        #[cfg(test)]
+        {
+            let after_query = self.conn_list_cache.lock().unwrap().after_query.take();
+            if let Some(hook) = after_query {
+                hook();
+            }
+        }
+        // The query has its own read transaction. Only keep its result if that transaction's
+        // revision matches the refreshed Snapshot in the same cache generation.
+        let _ = self.snapshots.read_cached(true, |cached, _| {
+            let mut cache = self.conn_list_cache.lock().unwrap_or_else(|poison| poison.into_inner());
+            cache.use_snapshot(cached);
+            if cached.reset_gen == reset_gen
+                && value["archive_revision"].as_u64() == Some(cached.stamp.revision)
+            {
+                const MAX_VARIANTS: usize = 16;
+                if cache.entries.len() == MAX_VARIANTS && !cache.entries.contains_key(&key) {
+                    cache.entries.pop_first();
+                }
+                cache.entries.insert(key, value.clone());
+            }
+        });
+        Ok(value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn_list_cache_hits(&self) -> usize {
+        self.conn_list_cache.lock().unwrap_or_else(|poison| poison.into_inner()).hits
     }
 
     /// One batch plan as the owner (S7, #235): the `apply_batch` arguments. A plan with a tree
@@ -6367,7 +7033,8 @@ return module.exports; }})();"#,
         assert!(take.contains("state.activeLocks = overview.active_locks || [];"));
         assert!(take.contains("paintLocks();"));
         let watch = app_function("watchForChanges");
-        assert!(watch.contains("if (overview.fingerprint !== state.fingerprint || overview.revision !== state.revision\n        || overview.locks !== state.locksPrint) await refresh(overview);"));
+        assert!(watch.contains("overview.locks !== state.overview?.locks")
+            && watch.contains("else if (!state.overview || locksMoved) {\n        await refresh(overview);"));
         assert!(!watch.contains("api('locks')"), "the 4 s poll itself reads only the overview");
         assert_eq!(APP_JS.matches("setInterval(").count(), 2, "no new polling loop");
         assert!(APP_JS.contains("setInterval(watchForChanges, 4000);"));
@@ -6721,7 +7388,7 @@ return module.exports; }})();"#,
         // before the fingerprint check, so a switch shows although no Card changed.
         let watch = app_function("watchForChanges");
         let applied = watch.find("applyFeatures(overview);").expect("the poll applies the switches");
-        let compared = watch.find("overview.fingerprint !== state.fingerprint").expect("fingerprint check");
+        let compared = watch.find("overviewContentMoved(overview)").expect("content/fingerprint check");
         assert!(applied < compared, "{watch}");
         assert!(APP_JS.contains("setInterval(watchForChanges, 4000);"));
         assert!(app_function("refresh").contains("takeOverview(overview, prints);"));
@@ -9275,8 +9942,8 @@ return module.exports; }})();"#,
         // The Map draws Term arcs only from the switch's lists, and its lens does not follow the switch.
         assert!(APP_JS.contains("ZtLayout.focusEdges(summaryOf, focus, outbound, inbound, state.termEdges);"));
         assert!(APP_JS.contains("links: arcs.lens, expandAll: state.expandAll,"));
-        assert!(APP_JS.contains("put('t' + address, ZtLayout.linkArc(focus, b, 18), 'e-term out');"));
-        assert!(APP_JS.contains("put('u' + address, ZtLayout.linkArc(b, focus, 18), 'e-term in');"));
+        assert!(APP_JS.contains("put('t' + address, view.focus, address, 'e-term out', { lane: 18 });"));
+        assert!(APP_JS.contains("put('u' + address, address, view.focus, 'e-term in', { lane: 18 });"));
         assert!(APP_JS.contains("ZtLayout.edgeSplit(state.outline.card.get(hovered), state.termEdges);"));
         assert_eq!(APP_JS.matches("'e-term").count(), 3, "three Term arc kinds and no other");
         // The Table: threads from the same split, a Term thread named `term` with a dot for a tip.
@@ -10173,6 +10840,9 @@ mod render_tests {
             charts: Charts::default(),
             snapshots: Snapshots::new(root),
             projections: Projections::installed(),
+            conn_list_cache: Mutex::default(),
+            tree_cache: TreeCache::default(),
+            sky_cache: SkyCache::default(),
         }
     }
 
@@ -10615,13 +11285,13 @@ mod render_tests {
         assert!(Arc::ptr_eq(&first, &snapshots.get().unwrap()));
         let fingerprint = |snapshots: &Snapshots| {
             snapshots
-                .overview(|snapshot| Ok(json!(snapshot.fingerprint())))
+                .overview(|snapshot, _| Ok(json!(snapshot.fingerprint())))
                 .unwrap()
         };
         let before = fingerprint(&snapshots);
         assert_eq!(
             snapshots
-                .overview(|_| bail!("a kept overview is not built again"))
+                .overview(|_, _| bail!("a kept overview is not built again"))
                 .unwrap(),
             before
         );
@@ -11031,6 +11701,9 @@ mod batch_route_tests {
             charts: Charts::default(),
             snapshots: Snapshots::new(root),
             projections: Projections::installed(),
+            conn_list_cache: Mutex::default(),
+            tree_cache: TreeCache::default(),
+            sky_cache: SkyCache::default(),
         };
         let items = serde_json::json!([{"op_key": "gui/tidy/1/step/i0", "client_ref": "r0", "tool": "reorder",
             "arguments": {"parent": "0/1", "side": ["0/1|b", "0/1|a"]}}]);

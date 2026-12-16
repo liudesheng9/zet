@@ -1109,26 +1109,43 @@ fn connection_tree_and_map_payloads_deduplicate_styles_by_id() {
 
     let gui = Gui::connect(scratch.cmd());
     let gui_tree = gui.get("/api/tree?id=~1");
-    let raw_gui = serde_json::to_string(&gui_tree).unwrap();
-    assert_eq!(gui_tree["styles"], tree_payload["styles"]);
-    for svg in svg_values {
-        assert_eq!(raw_gui.matches(svg.as_str()).count(), 1, "{svg}");
+    let bindings = gui.get("/api/styles?bindings=1");
+    let home_id = single["home_tree_id"].as_str().unwrap();
+    let styled_card_id = single["card_id"].as_str().unwrap();
+    assert!(gui_tree.get("styles").is_none());
+    assert!(gui_tree.get("tree_style_id").is_none());
+    for id in [&s_card, &s_icon, &s_tree] {
+        assert_eq!(bindings["styles"][id], tree_payload["styles"][id]);
     }
+    let raw_bindings = serde_json::to_string(&bindings).unwrap();
+    for svg in svg_values {
+        assert_eq!(raw_bindings.matches(svg.as_str()).count(), 1, "{svg}");
+    }
+    assert_eq!(bindings["card_styles"][styled_card_id], expected);
+    assert_eq!(bindings["tree_styles"][home_id], s_tree);
+    let home = json!({
+        "key": "Book2024", "role": "literature", "hue": single["home_hue"], "can_style_tree": true,
+    });
+    assert_eq!(gui_tree["homes"][home_id], home);
     for station in gui_tree["coordinates"].as_array().unwrap() {
         assert!(station.get("style").is_none());
         assert!(station.get("tree_style").is_none());
+        assert!(station.get("style_ids").is_none());
+        assert!(station.get("tree_style_id").is_none());
         if station["home_address"] == "Book2024/1" {
-            assert_eq!(station["style_ids"], expected);
-            assert_eq!(station["tree_style_id"], s_tree);
+            assert_eq!(station["card_id"], styled_card_id);
+            assert_eq!(station["home_tree_id"], home_id);
         }
     }
     let filing_tree = gui.get("/api/tree?id=Book2024");
     let filed_card = filing_tree["cards"].as_array().unwrap()
         .iter().find(|card| card["address"] == "Book2024/1").unwrap();
-    assert_eq!(filed_card["style_ids"], expected);
-    assert!(single["card_id"].is_string());
-    assert_eq!(filed_card["card_id"], single["card_id"]);
-    assert_eq!(filing_tree["styles"], tree_payload["styles"]);
+    assert!(filed_card.get("style_ids").is_none());
+    assert!(filed_card.get("tree_style_id").is_none());
+    assert_eq!(filed_card["card_id"], styled_card_id);
+    assert_eq!(filed_card["home_tree_id"], home_id);
+    assert_eq!(filing_tree["homes"][home_id], home);
+    assert!(filing_tree.get("styles").is_none());
 
     let resolved = gui.get("/api/resolve?ats=Book2024/1,Absent/1");
     assert!(resolved["archive_revision"].is_u64());
@@ -1256,4 +1273,94 @@ fn gui_card_read_and_style_add_prefer_uuid_over_a_matching_citation_key() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"], format!("`{card_id}` does not name a live Card"));
     assert_eq!(gui.get(&format!("/api/card?at={root_id}"))["style_ids"], json!([root_style_id]));
+}
+
+#[test]
+fn m1_style_and_spread_writes_report_stamps_and_expose_bindings_snapshot() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    mcp.ok("create_topic", json!({"title": "Topic", "body": "Root."}));
+    mcp.ok("create_successor", json!({"at": "0/0", "title": "First", "body": "Claim."}));
+
+    let gui = Gui::connect(scratch.cmd());
+    let ov0 = gui.get("/api/overview");
+    let rev0 = ov0["revision"].as_u64().expect("overview revision");
+    let content0 = ov0["content_revision"].as_u64().expect("overview content_revision");
+    let app0 = ov0["appearance_writes"].as_u64().expect("overview appearance_writes");
+    let spread0 = ov0["spread_writes"].as_u64().expect("overview spread_writes");
+    let reset0 = ov0["reset_gen"].as_u64().expect("overview reset_gen");
+    assert_eq!(content0, rev0 - app0);
+    assert_eq!(app0, 0);
+    assert_eq!(spread0, 0);
+    assert_eq!(reset0, 0);
+
+    let created = gui.post(
+        "/api/styles/create",
+        &json!({
+            "workspace": "agent",
+            "name": "Star",
+            "svg": ICON_SVG
+        }),
+    );
+    let star_id = style_id(&created).to_string();
+    assert_eq!(created["archive_revision"].as_u64(), Some(rev0 + 1));
+    assert_eq!(created["content_revision"].as_u64(), Some(content0));
+    assert_eq!(created["appearance_writes"].as_u64(), Some(1));
+
+    let added = gui.post("/api/card/styles/add", &json!({"at": "0/1", "style_id": star_id}));
+    let card_id = added["card_id"].as_str().expect("card_id").to_string();
+    assert_eq!(added["changed"], true);
+    assert_eq!(added["archive_revision"].as_u64(), Some(rev0 + 2));
+    assert_eq!(added["content_revision"].as_u64(), Some(content0));
+    assert_eq!(added["appearance_writes"].as_u64(), Some(2));
+
+    // No-op add keeps all counters unchanged.
+    let dup = gui.post("/api/card/styles/add", &json!({"at": "0/1", "style_id": star_id}));
+    assert_eq!(dup["changed"], false);
+    assert_eq!(dup["archive_revision"].as_u64(), Some(rev0 + 2));
+    assert_eq!(dup["content_revision"].as_u64(), Some(content0));
+    assert_eq!(dup["appearance_writes"].as_u64(), Some(2));
+
+    let tree_styled = gui.post("/api/tree/style", &json!({"tree": "0", "style_id": star_id}));
+    let tree_id = tree_styled["tree_id"].as_str().expect("tree_id").to_string();
+    assert_eq!(tree_styled["changed"], true);
+    assert_eq!(tree_styled["archive_revision"].as_u64(), Some(rev0 + 3));
+    assert_eq!(tree_styled["content_revision"].as_u64(), Some(content0));
+    assert_eq!(tree_styled["appearance_writes"].as_u64(), Some(3));
+
+    // Compact sparse bindings snapshot via GET /api/styles?bindings=1.
+    let bindings = gui.get("/api/styles?bindings=1");
+    assert_eq!(bindings["archive_revision"].as_u64(), Some(rev0 + 3));
+    assert_eq!(bindings["content_revision"].as_u64(), Some(content0));
+    assert_eq!(bindings["appearance_writes"].as_u64(), Some(3));
+    assert_eq!(bindings["styles"][&star_id]["name"], "Star");
+    assert_eq!(bindings["card_styles"][&card_id], json!([star_id]));
+    assert_eq!(bindings["tree_styles"][&tree_id], json!(star_id));
+
+    // /api/card and /api/tree carry content_revision.
+    let card = gui.get("/api/card?at=0/1&places=1");
+    assert_eq!(card["content_revision"].as_u64(), Some(content0));
+    let tree = gui.get("/api/tree?id=0");
+    assert_eq!(tree["content_revision"].as_u64(), Some(content0));
+
+    // Saving a Spread advances spread_writes only (revision, content_revision, appearance_writes stay fixed).
+    let base = gui.get("/api/spreads");
+    let doc = json!({
+        "current": "s1",
+        "spreads": [{"id": "s1", "name": "Desk", "cards": [{"at": "0/1", "x": 10, "y": 20}]}]
+    });
+    let saved = gui.post("/api/spreads", &json!({"base": base, "doc": doc}));
+    assert_eq!(saved["current"], "s1");
+
+    let ov1 = gui.get("/api/overview");
+    assert_eq!(ov1["revision"].as_u64(), Some(rev0 + 3));
+    assert_eq!(ov1["content_revision"].as_u64(), Some(content0));
+    assert_eq!(ov1["appearance_writes"].as_u64(), Some(3));
+    assert_eq!(ov1["spread_writes"].as_u64(), Some(1));
+    assert_eq!(ov1["reset_gen"].as_u64(), Some(0));
+
+    // Identical Spread retry does not advance spread_writes.
+    let _retry = gui.post("/api/spreads", &json!({"base": base, "doc": doc}));
+    let ov2 = gui.get("/api/overview");
+    assert_eq!(ov2["spread_writes"].as_u64(), Some(1));
 }

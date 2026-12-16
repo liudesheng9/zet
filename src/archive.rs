@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1001,7 +1002,7 @@ pub(crate) struct Card {
     pub(crate) is_topic: bool,
     pub(crate) is_lit: bool,
     pub(crate) bibtex: Option<String>,
-    pub(crate) text: String,
+    pub(crate) text: Arc<str>,
     pub(crate) workspace: Workspace,
     pub(crate) card_type: CardType,
     /// Set only on a Model part: which facet of its model it presents.
@@ -1045,13 +1046,13 @@ pub(crate) fn link_lifecycle_from_parsed(
 ) -> Result<link::LinkLifecycle> {
     link_lifecycle_with(cards, |card| {
         let parsed = &parsed[&card.address];
-        Ok((parsed.title.clone(), parsed.body.clone()))
+        Ok((parsed.title.clone(), Arc::clone(&parsed.body)))
     })
 }
 
 fn link_lifecycle_with(
     cards: &[Card],
-    card_text: impl Fn(&Card) -> Result<(String, String)>,
+    card_text: impl Fn(&Card) -> Result<(String, Arc<str>)>,
 ) -> Result<link::LinkLifecycle> {
     // A Term use to an existing row that is no valid head is a semantic fault, so the lifecycle
     // carries the same computed head set `term::is_head` answers (S11, #153).
@@ -1092,7 +1093,7 @@ pub(crate) fn validate_card_text(
     gate::validate_authored_links(
         conn,
         &parsed.body,
-        old.as_ref().map(|card| card.body.as_str()),
+        old.as_ref().map(|card| card.body.as_ref()),
     )?;
     Ok(parsed)
 }
@@ -1258,7 +1259,7 @@ pub(crate) fn card_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Card> {
         is_topic: row.get::<_, i64>(3)? == 1,
         is_lit: row.get::<_, i64>(4)? == 1,
         bibtex: row.get(5)?,
-        text: row.get(6)?,
+        text: row.get::<_, String>(6)?.into(),
         workspace: Workspace::from_stored(&row.get::<_, String>(7)?),
         card_type: CardType::from_stored(&row.get::<_, String>(8)?),
         facet: model::Facet::from_stored(row.get::<_, Option<String>>(9)?.as_deref()),
@@ -3192,7 +3193,7 @@ pub(crate) fn apply_delete_plan_into(
                 continue;
             }
             let text = replace_link_locations(&card.text, &repoint)?;
-            if text != card.text {
+            if text.as_str() != card.text.as_ref() {
                 tx.execute(
                     "UPDATE cards SET text = ?1 WHERE row_id = ?2",
                     params![text, card.row_id],
@@ -3377,7 +3378,7 @@ pub(crate) fn apply_location_mapping_with_insert_tx(
     changes.renamed(conn, &authored)?;
     for card in cards {
         let text = replace_link_locations(&card.text, &authored)?;
-        if text != card.text {
+        if text.as_str() != card.text.as_ref() {
             conn.execute(
                 "UPDATE cards SET text = ?1 WHERE row_id = ?2",
                 params![text, card.row_id],

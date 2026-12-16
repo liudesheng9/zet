@@ -16,7 +16,7 @@ mod writer;
 
 use gui_client::Gui;
 use mcp_client::{Mcp, ScratchBox};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// One book `key` with a root and `n` notes in one Direct chain: `key/1` … `key/n`.
 fn book(mcp: &mut Mcp, key: &str, n: usize) {
@@ -320,7 +320,7 @@ fn a_literature_tree_shows_the_part_of_each_connection_tree_that_crosses_it() {
         .unwrap_or_else(|| panic!("no connection line: {cross}"));
     assert_eq!(said["relation_label"], "依赖");
     assert!(
-        said["from_placement_id"].is_string() && said["to_placement_id"].is_string(),
+        said["from_coord_id"].is_string() && said["to_coord_id"].is_string(),
         "{said}"
     );
     assert_eq!(
@@ -330,16 +330,21 @@ fn a_literature_tree_shows_the_part_of_each_connection_tree_that_crosses_it() {
     );
     // Exits: Pl2020/1 → Ot2020/1 (its Direct successor, outside); Pl2020/3 ← Ot2020/1 (its parent);
     // Pl2020/2 — Ot2020/1 (a connection). The connection to the root counts nowhere.
-    assert_eq!(cross["exits"]["Pl2020/1"], 1, "{cross}");
-    assert_eq!(cross["exits"]["Pl2020/3"], 1, "{cross}");
-    assert_eq!(cross["exits"]["Pl2020/2"], 1, "{cross}");
+    let exits_at = |cross: &Value, address: &str| {
+        let station = cross["stations"].as_array().unwrap().iter()
+            .find(|station| station["home_address"] == address).unwrap();
+        cross["exits_by_coord"][station["coord_id"].as_str().unwrap()].as_u64()
+    };
+    assert_eq!(exits_at(cross, "Pl2020/1"), Some(1), "{cross}");
+    assert_eq!(exits_at(cross, "Pl2020/3"), Some(1), "{cross}");
+    assert_eq!(exits_at(cross, "Pl2020/2"), Some(1), "{cross}");
     // The other book sees its own part: one station, no line, its exits.
     let other = gui.get("/api/tree?id=Ot2020");
     let theirs = &other["crossings"]["~1"];
     assert_eq!(theirs["stations"].as_array().unwrap().len(), 1, "{other}");
     assert!(theirs["lines"].as_array().unwrap().is_empty(), "{other}");
     assert_eq!(
-        theirs["exits"]["Ot2020/1"], 3,
+        exits_at(theirs, "Ot2020/1"), Some(3),
         "parent, Direct successor and one connection: {other}"
     );
     // A tree no Connection tree crosses answers an empty projection.
@@ -363,7 +368,7 @@ fn a_literature_tree_shows_the_part_of_each_connection_tree_that_crosses_it() {
         .find(|l| l["from"] == "Pl2020/1" && l["to"] == "Pl2020/3")
         .expect("line through the Missing mount");
     assert_eq!(through["hops"], 1, "{cross}");
-    assert_eq!(cross["exits"]["Pl2020/1"], 1, "{cross}");
+    assert_eq!(exits_at(cross, "Pl2020/1"), Some(1), "{cross}");
 }
 
 /// D5 blocker (Astra round 1): a delete confirmation is bound to the plan it showed. A Card added to

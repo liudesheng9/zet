@@ -15,10 +15,12 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::Workspace;
+use crate::ops::Snapshot;
 
 /// The current Tree Lock schema generation this binary installs and understands.
 pub(crate) const SCHEMA_VERSION: &str = "2";
@@ -2773,7 +2775,7 @@ struct StoredCard {
     is_topic: i64,
     is_lit: i64,
     bibtex: Option<String>,
-    text: String,
+    text: Arc<str>,
     workspace: String,
     card_type: String,
     facet: Option<String>,
@@ -2817,34 +2819,96 @@ fn has_term_column(conn: &Connection) -> Result<bool> {
     )?)
 }
 
+#[cfg(test)]
+thread_local! {
+    static STORED_CARDS_FULL_TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn stored_cards_full_text_reads() -> usize {
+    STORED_CARDS_FULL_TEXT_READS.with(std::cell::Cell::get)
+}
+
 fn stored_cards(conn: &Connection) -> Result<Vec<StoredCard>> {
+    #[cfg(test)]
+    STORED_CARDS_FULL_TEXT_READS.with(|reads| reads.set(reads.get() + 1));
+    read_stored_cards(conn, None, false)
+}
+
+fn stored_cards_with_texts(
+    conn: &Connection,
+    cards_by_row: &HashMap<i64, &crate::Card>,
+    active_locks_only: bool,
+) -> Result<Vec<StoredCard>> {
+    read_stored_cards(conn, Some(cards_by_row), active_locks_only)
+}
+
+fn read_stored_cards(
+    conn: &Connection,
+    cards_by_row: Option<&HashMap<i64, &crate::Card>>,
+    active_locks_only: bool,
+) -> Result<Vec<StoredCard>> {
     let term = if has_term_column(conn)? {
         "term_name"
     } else {
         "NULL"
     };
+    let text_column = if cards_by_row.is_none() { ", text" } else { "" };
+    let filter = if active_locks_only {
+        " WHERE row_id IN (
+             SELECT root_row FROM locks WHERE unlocked_at IS NULL
+             UNION
+             SELECT m.row_id FROM lock_members m JOIN locks l ON l.lock_id = m.lock_id WHERE l.unlocked_at IS NULL
+             UNION
+             SELECT p.target_row FROM lock_pins p JOIN locks l ON l.lock_id = p.lock_id WHERE l.unlocked_at IS NULL
+           )
+           OR location IN (
+             SELECT root_address FROM locks WHERE unlocked_at IS NULL
+             UNION
+             SELECT m.address FROM lock_members m JOIN locks l ON l.lock_id = m.lock_id WHERE l.unlocked_at IS NULL
+           )
+           OR citation_key IN (
+             SELECT root_address FROM locks WHERE unlocked_at IS NULL
+             UNION
+             SELECT m.address FROM lock_members m JOIN locks l ON l.lock_id = m.lock_id WHERE l.unlocked_at IS NULL
+           )"
+    } else {
+        ""
+    };
     let mut stmt = conn.prepare(&format!(
-        "SELECT row_id, COALESCE(location, citation_key), is_topic, is_lit, bibtex, text,
-                workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, {term}
-           FROM cards"
+        "SELECT row_id, COALESCE(location, citation_key), is_topic, is_lit, bibtex,
+                workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, {term}{text_column}
+           FROM cards{filter}"
     ))?;
     let cards = stmt
         .query_map([], |row| {
+            let row_id = row.get(0)?;
+            let text = match cards_by_row {
+                None => row.get::<_, String>(13)?.into(),
+                Some(by_row) => match by_row.get(&row_id) {
+                    Some(card) => Arc::clone(&card.text),
+                    None => conn.query_row(
+                        "SELECT text FROM cards WHERE row_id = ?1",
+                        [row_id],
+                        |row| row.get::<_, String>(0),
+                    )?.into(),
+                },
+            };
             Ok(StoredCard {
-                row_id: row.get(0)?,
+                row_id,
                 address: row.get(1)?,
                 is_topic: row.get(2)?,
                 is_lit: row.get(3)?,
                 bibtex: row.get(4)?,
-                text: row.get(5)?,
-                workspace: row.get(6)?,
-                card_type: row.get(7)?,
-                facet: row.get(8)?,
-                emphasis: row.get(9)?,
-                level: row.get(10)?,
-                hub_level: row.get(11)?,
-                form: row.get(12)?,
-                term_name: row.get(13)?,
+                text,
+                workspace: row.get(5)?,
+                card_type: row.get(6)?,
+                facet: row.get(7)?,
+                emphasis: row.get(8)?,
+                level: row.get(9)?,
+                hub_level: row.get(10)?,
+                form: row.get(11)?,
+                term_name: row.get(12)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3111,9 +3175,12 @@ fn compare_lock(
     conn: &Connection,
     lock: &StoredLock,
     cards: &[StoredCard],
-    by_address: &BTreeMap<&str, &StoredCard>,
-    by_row: &BTreeMap<i64, &StoredCard>,
+    by_address: &HashMap<&str, &StoredCard>,
+    by_row: &HashMap<i64, &StoredCard>,
+    aliases: &BTreeMap<String, String>,
     integrity: &mut Integrity,
+    snapshot: Option<&Snapshot>,
+    snap_by_row: Option<&HashMap<i64, &crate::Card>>,
 ) -> Result<()> {
     let id = lock.lock_id;
     // R279: the root row exists at the saved root address, keeps the saved Workspace and is the
@@ -3283,19 +3350,37 @@ fn compare_lock(
         );
     }
     // R283: the current exact tree membership equals the snapshot, extras included.
-    let snapshot = baseline.keys().cloned().collect::<BTreeSet<_>>();
+    let saved_members = baseline.keys().cloned().collect::<BTreeSet<_>>();
     let filing_rows = filing_member_rows(conn, &lock.tree)?;
-    let current = cards
-        .iter()
-        .filter(|card| {
-            filing_rows.as_ref().map_or_else(
-                || crate::is_tree_member(&card.address, &lock.tree),
-                |rows| rows.contains(&card.row_id),
-            )
-        })
-        .map(|card| card.address.clone())
-        .collect::<BTreeSet<_>>();
-    for address in current.difference(&snapshot) {
+    let current = match &filing_rows {
+        Some(rows) => rows
+            .iter()
+            .filter_map(|row_id| {
+                by_row
+                    .get(row_id)
+                    .map(|card| card.address.clone())
+                    .or_else(|| {
+                        snap_by_row
+                            .and_then(|by_row| by_row.get(row_id))
+                            .map(|card| card.address.clone())
+                    })
+            })
+            .collect::<BTreeSet<_>>(),
+        None => match snapshot {
+            Some(snap) => snap
+                .cards
+                .iter()
+                .filter(|card| crate::is_tree_member(&card.address, &lock.tree))
+                .map(|card| card.address.clone())
+                .collect::<BTreeSet<_>>(),
+            None => cards
+                .iter()
+                .filter(|card| crate::is_tree_member(&card.address, &lock.tree))
+                .map(|card| card.address.clone())
+                .collect::<BTreeSet<_>>(),
+        },
+    };
+    for address in current.difference(&saved_members) {
         integrity.faults.push(Fault::lock(
             id,
             "member-extra",
@@ -3303,9 +3388,11 @@ fn compare_lock(
             "a Card is inside the locked tree but not in its snapshot",
         ));
     }
-    for address in snapshot.difference(&current) {
+    for address in saved_members.difference(&current) {
         // A missing Card is reported once, by its snapshot row, above.
-        if by_address.contains_key(address.as_str()) {
+        if by_address.contains_key(address.as_str())
+            || snapshot.is_some_and(|snap| snap.by_address.contains_key(address.as_str()))
+        {
             integrity.faults.push(Fault::lock(
                 id,
                 "member-moved",
@@ -3370,14 +3457,17 @@ fn compare_lock(
         &pins,
         by_address,
         by_row,
+        aliases,
         &current,
+        snapshot,
+        snap_by_row,
     )?);
     Ok(())
 }
 
 /// The Broken Links the owner saw when one Lock was accepted, from its retained `lock` event.
-fn captured_warnings(conn: &Connection, lock_id: i64) -> Result<BTreeSet<(String, String)>> {
-    let mut broken = BTreeSet::new();
+fn captured_warnings(conn: &Connection, lock_id: i64) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut broken = BTreeMap::<String, BTreeSet<String>>::new();
     if let Some(detail) = conn
         .query_row(
             "SELECT detail FROM lock_events WHERE lock_id = ?1 AND action = 'lock'
@@ -3392,7 +3482,7 @@ fn captured_warnings(conn: &Connection, lock_id: i64) -> Result<BTreeSet<(String
             if let (Some(source), Some(target)) =
                 (warning["source"].as_str(), warning["target"].as_str())
             {
-                broken.insert((source.to_string(), target.to_string()));
+                broken.entry(source.to_string()).or_default().insert(target.to_string());
             }
         }
     }
@@ -3406,59 +3496,107 @@ fn link_pin_faults(
     lock: &StoredLock,
     members: &[(i64, String, String)],
     pins: &[(i64, i64, String)],
-    by_address: &BTreeMap<&str, &StoredCard>,
-    by_row: &BTreeMap<i64, &StoredCard>,
+    by_address: &HashMap<&str, &StoredCard>,
+    by_row: &HashMap<i64, &StoredCard>,
+    aliases: &BTreeMap<String, String>,
     current_members: &BTreeSet<String>,
+    snapshot: Option<&Snapshot>,
+    snap_by_row: Option<&HashMap<i64, &crate::Card>>,
 ) -> Result<Vec<Fault>> {
     let mut faults = Vec::new();
     let broken = captured_warnings(conn, lock.lock_id)?;
-    let indexed = crate::link_index::ready(conn);
-    let aliases = crate::coord::aliases(conn)?;
+    let mut indexed = crate::link_index::ready(conn)
+        .then(|| conn.prepare_cached("SELECT target FROM links WHERE source = ?1 ORDER BY ord"))
+        .transpose()?;
+    let mut pins_by_source: HashMap<i64, Vec<(i64, &str)>> = HashMap::new();
+    for (source_row, target_row, target) in pins {
+        pins_by_source.entry(*source_row).or_default().push((*target_row, target.as_str()));
+    }
     for (row_id, address, _) in members {
         let Some(card) = by_address.get(address.as_str()) else {
             continue;
         };
-        let Ok(parsed) = crate::parse_card_text(&card.text) else {
-            // An unreadable body is already reported once, by the member's fingerprint check.
-            continue;
-        };
-        let Ok(body) = crate::link::LinkBody::parse(&parsed.body) else {
-            continue;
-        };
-        let occurrences = body.occurrences();
-        let mut expected = BTreeSet::new();
-        let mut authored = Vec::new();
-        for occurrence in occurrences {
-            let target = occurrence.target;
-            authored.push(target.to_string());
-            let Some(target_card) = by_address
-                .get(target)
-                .or_else(|| aliases.get(target).and_then(|address| by_address.get(address.as_str())))
-            else {
+        let warnings = broken.get(address);
+        let snapshot_links = snapshot.and_then(|snap| {
+            let source = snap.by_address.get(&card.address)?;
+            if source.row_id == card.row_id
+                && (Arc::ptr_eq(&source.text, &card.text) || source.text.as_ref() == card.text.as_ref())
+            {
+                Some((snap, snap.card_links(&card.address)?))
+            } else {
+                None
+            }
+        });
+        let indexed_targets = indexed.as_mut().map(|stmt| {
+            stmt.query_map([address.as_str()], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        }).transpose()?;
+        let fallback;
+        let authored = if let Some((snap, card_links)) = snapshot_links
+            && let Some(parsed) = snap.parsed.get(&card.address)
+        {
+            card_links
+                .authored_target_spans
+                .iter()
+                .map(|&(start, end)| &parsed.body[start as usize..end as usize])
+                .collect::<Vec<_>>()
+        } else {
+            let Ok(parsed) = crate::parse_card_text(&card.text) else {
+                // An unreadable body is already reported by the member's fingerprint check.
                 continue;
             };
-            if current_members.contains(&target_card.address) {
+            fallback = parsed;
+            let Ok(body) = crate::link::LinkBody::parse(&fallback.body) else {
                 continue;
-            }
-            if broken.contains(&(address.clone(), target.to_string())) {
-                continue;
-            }
-            expected.insert(target_card.row_id);
-        }
-        let stored = pins
+            };
+            body.occurrences().iter().map(|link| link.target).collect::<Vec<_>>()
+        };
+        let resolve_target = |target: &str| -> Option<(i64, &str)> {
+            by_address
+                .get(target)
+                .map(|card| (card.row_id, card.address.as_str()))
+                .or_else(|| {
+                    snapshot
+                        .and_then(|snap| snap.by_address.get(target))
+                        .map(|card| (card.row_id, card.address.as_str()))
+                })
+        };
+        let expected = authored.iter().copied()
+            .filter(|target| !warnings.is_some_and(|warnings| warnings.contains(*target)))
+            .filter_map(|target| {
+                resolve_target(target)
+                    .or_else(|| aliases.get(target).and_then(|address| resolve_target(address.as_str())))
+            })
+            .filter(|(_, target_address)| !current_members.contains(*target_address))
+            .map(|(target_row, _)| target_row)
+            .collect::<BTreeSet<_>>();
+        let index_mismatch = indexed_targets.as_ref().and_then(|rows| {
+            rows.iter().map(String::as_str).ne(authored.iter().copied())
+                .then(|| (authored.join(", "), rows.join(", ")))
+        });
+        let row_pins = pins_by_source.get(row_id).map(Vec::as_slice).unwrap_or(&[]);
+        let stored = row_pins
             .iter()
-            .filter(|(source_row, _, _)| source_row == row_id)
-            .map(|(_, target_row, _)| *target_row)
+            .map(|(target_row, _)| *target_row)
             .collect::<BTreeSet<_>>();
         if expected != stored {
             let expected_addresses = expected
                 .iter()
-                .map(|row| by_row.get(row).map_or_else(|| row.to_string(), |card| card.address.clone()))
+                .map(|row| {
+                    by_row
+                        .get(row)
+                        .map(|card| card.address.clone())
+                        .or_else(|| {
+                            snap_by_row
+                                .and_then(|by_row| by_row.get(row))
+                                .map(|card| card.address.clone())
+                        })
+                        .unwrap_or_else(|| row.to_string())
+                })
                 .collect::<Vec<_>>();
-            let stored_addresses = pins
+            let stored_addresses = row_pins
                 .iter()
-                .filter(|(source_row, _, _)| source_row == row_id)
-                .map(|(_, _, target)| target.clone())
+                .map(|(_, target)| (*target).to_string())
                 .collect::<Vec<_>>();
             faults.push(
                 Fault::lock(
@@ -3473,23 +3611,17 @@ fn link_pin_faults(
                 .actual(stored_addresses.join(", ")),
             );
         }
-        if indexed {
-            let mut stmt = conn.prepare("SELECT target FROM links WHERE source = ?1 ORDER BY ord")?;
-            let rows = stmt
-                .query_map([address.as_str()], |row| row.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            if rows != authored {
-                faults.push(
-                    Fault::lock(
-                        lock.lock_id,
-                        "index-changed",
-                        address,
-                        "the derived Link index disagrees with the authored body; run `zt reindex`",
-                    )
-                    .expected(authored.join(", "))
-                    .actual(rows.join(", ")),
-                );
-            }
+        if let Some((authored, indexed)) = index_mismatch {
+            faults.push(
+                Fault::lock(
+                    lock.lock_id,
+                    "index-changed",
+                    address,
+                    "the derived Link index disagrees with the authored body; run `zt reindex`",
+                )
+                .expected(authored)
+                .actual(indexed),
+            );
         }
     }
     Ok(faults)
@@ -3498,6 +3630,14 @@ fn link_pin_faults(
 /// Compare every active Lock's promise with the stored archive in one consistent read view. This is
 /// the pure scan (R027, R278): it records nothing, so it is also usable read-only.
 fn scan(conn: &Connection) -> Result<Integrity> {
+    scan_with_snapshot(conn, None, None)
+}
+
+fn scan_with_snapshot(
+    conn: &Connection,
+    cards: Option<&[crate::Card]>,
+    snapshot: Option<&Snapshot>,
+) -> Result<Integrity> {
     let mut integrity = Integrity::default();
     if !schema_faults(conn, &mut integrity)? {
         integrity.faults.sort();
@@ -3510,17 +3650,44 @@ fn scan(conn: &Connection) -> Result<Integrity> {
         integrity.faults.dedup();
         return Ok(integrity);
     }
-    let cards = stored_cards(conn)?;
+    let cards_by_row = cards.map(|cards| {
+        cards
+            .iter()
+            .map(|card| (card.row_id, card))
+            .collect::<HashMap<_, _>>()
+    });
+    let cards = match &cards_by_row {
+        Some(by_row) => stored_cards_with_texts(conn, by_row, snapshot.is_some())?,
+        None => stored_cards(conn)?,
+    };
     let by_address = cards
         .iter()
         .map(|card| (card.address.as_str(), card))
-        .collect::<BTreeMap<_, _>>();
+        .collect::<HashMap<_, _>>();
     let by_row = cards
         .iter()
         .map(|card| (card.row_id, card))
-        .collect::<BTreeMap<_, _>>();
+        .collect::<HashMap<_, _>>();
+    let owned_aliases;
+    let aliases = match snapshot {
+        Some(snap) => &snap.aliases,
+        None => {
+            owned_aliases = crate::coord::aliases(conn)?;
+            &owned_aliases
+        }
+    };
     for lock in &locks {
-        compare_lock(conn, lock, &cards, &by_address, &by_row, &mut integrity)?;
+        compare_lock(
+            conn,
+            lock,
+            &cards,
+            &by_address,
+            &by_row,
+            aliases,
+            &mut integrity,
+            snapshot,
+            cards_by_row.as_ref(),
+        )?;
     }
     // Coordinate verification follows each Lock's evidence version (proposal §8.3).
     for (lock_id, kind, subject, detail) in crate::coord_lock::faults(conn)? {
@@ -3539,13 +3706,21 @@ fn scan(conn: &Connection) -> Result<Integrity> {
 /// The full integrity comparison. It runs in one consistent read view: in its own read transaction
 /// when the caller has none, or inside the caller's transaction (R278).
 pub(crate) fn check(conn: &Connection) -> Result<Integrity> {
+    check_with_snapshot(conn, None, None)
+}
+
+fn check_with_snapshot(
+    conn: &Connection,
+    cards: Option<&[crate::Card]>,
+    snapshot: Option<&Snapshot>,
+) -> Result<Integrity> {
     if conn.is_autocommit() {
         let view = conn.unchecked_transaction()?;
-        let integrity = scan(&view)?;
+        let integrity = scan_with_snapshot(&view, cards, snapshot)?;
         let _ = view.rollback();
         Ok(integrity)
     } else {
-        scan(conn)
+        scan_with_snapshot(conn, cards, snapshot)
     }
 }
 
@@ -3654,14 +3829,33 @@ pub(crate) struct ActiveLockSummary {
 
 /// The Lock badges and their change fingerprint, without loading the panel's retained history.
 pub(crate) fn active_summary(conn: &Connection) -> Result<ActiveLockSummary> {
+    active_summary_in_view(conn, None, None)
+}
+
+/// The Lock badges for Cards loaded in the caller's read transaction.
+#[allow(dead_code)]
+pub(crate) fn active_summary_with_cards(conn: &Connection, cards: &[crate::Card]) -> Result<ActiveLockSummary> {
+    active_summary_in_view(conn, Some(cards), None)
+}
+
+/// The Lock badges and precomputed Links for a Snapshot from the caller's read view.
+pub(crate) fn active_summary_with_snapshot(conn: &Connection, snapshot: &Snapshot) -> Result<ActiveLockSummary> {
+    active_summary_in_view(conn, Some(&snapshot.cards), Some(snapshot))
+}
+
+fn active_summary_in_view(
+    conn: &Connection,
+    cards: Option<&[crate::Card]>,
+    snapshot: Option<&Snapshot>,
+) -> Result<ActiveLockSummary> {
     if conn.is_autocommit() {
         let read = conn.unchecked_transaction()?;
-        let summary = active_summary(&read)?;
+        let summary = active_summary_in_view(&read, cards, snapshot)?;
         read.finish()?;
         return Ok(summary);
     }
 
-    let integrity = check(conn)?;
+    let integrity = check_with_snapshot(conn, cards, snapshot)?;
     let mut hasher = Sha256::new();
     hasher.update(SCHEMA_VERSION.as_bytes());
     let mut active_locks = Vec::new();
@@ -4173,7 +4367,7 @@ mod tests {
         use crate::Card;
         let conn = Connection::open_in_memory().expect("memory database");
         register_sql_functions(&conn).expect("register functions");
-        let text = card_text("Title", "body with a [[1/2]] link");
+        let text: std::sync::Arc<str> = card_text("Title", "body with a [[1/2]] link").into();
         let cases: Vec<Card> = vec![
             Card {
                 row_id: 1,

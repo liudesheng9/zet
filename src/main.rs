@@ -1761,6 +1761,8 @@ fn stop_service(root: &Path) -> Result<bool> {
                 bail!("cannot stop service while {count} session(s) are open");
             }
             mark_stopping(root, run_id)?;
+            drop(sessions);
+            drop(lifecycle);
             return Ok(true);
         }
         // A whole-archive delete may hold registration while waiting for confirmation.
@@ -1773,6 +1775,35 @@ fn stop_service(root: &Path) -> Result<bool> {
     }
 }
 
+/// Wait until no daemon holds the archive's lifetime lock. Returns `true` if a stopping daemon
+/// was still holding the lock (or lifecycle guard) when the wait began.
+fn wait_for_service_stop(root: &Path) -> Result<bool> {
+    let path = root.join("zt.daemon.lifecycle.lock");
+    if !path.exists() && !daemon_lock_path(root).exists() {
+        return Ok(false);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut waited = false;
+    loop {
+        let lifecycle = open_service_lock(&path)?;
+        match lifecycle.try_lock() {
+            Ok(()) if lifetime_held(root)? != Some(true) => return Ok(waited),
+            Ok(()) | Err(fs::TryLockError::WouldBlock) => {
+                waited = true;
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("lock {}", path.display()));
+            }
+        }
+        drop(lifecycle);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out waiting for the service to stop and release its archive handles");
+        }
+        thread::sleep(Duration::from_millis(25).min(remaining));
+    }
+}
+
 fn cmd_down() -> Result<()> {
     let root = match Config::load()?.archive_root {
         Some(root) => root,
@@ -1781,12 +1812,15 @@ fn cmd_down() -> Result<()> {
             return Ok(());
         }
     };
-    if !stop_service(&root)? {
+    if stop_service(&root)? {
+        wait_for_service_stop(&root)?;
+        log_event(&root, "service stop requested").ok();
+        println!("service stopped");
+    } else if root.is_dir() && wait_for_service_stop(&root)? {
+        println!("service stopped");
+    } else {
         println!("service already stopped");
-        return Ok(());
     }
-    log_event(&root, "service stop requested").ok();
-    println!("service stopped");
     Ok(())
 }
 
@@ -2048,12 +2082,12 @@ fn dump_view(
                     card.workspace,
                     card.bibtex
                         .context("Literature Card is missing its BibTeX metadata")?,
-                    card.text,
+                    card.text.to_string(),
                 )
                 .with_literature_type(literature::stored_type(&view, card.row_id)?))
             } else {
                 Ok(
-                    dump::DumpCard::new(card.address, card.workspace, card.card_type, card.text)
+                    dump::DumpCard::new(card.address, card.workspace, card.card_type, card.text.to_string())
                         .with_term_name(card.term_name)
                         .with_part(card.facet, card.emphasis)
                         .with_level(card.level)
@@ -2962,6 +2996,26 @@ mod tests {
             assert!(elect_daemon(root, "cancelled", pid).unwrap().is_none());
             assert!(elect_daemon(root, "replacement", pid).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn repeated_down_waits_for_already_stopping_daemon_to_release_lifetime() {
+        let temp = tempfile::tempdir().expect("archive");
+        let root = temp.path();
+        let pid = std::process::id();
+        reserve_daemon(root, "stopping-run", pid);
+        let lifetime = elect_daemon(root, "stopping-run", pid).unwrap().unwrap();
+        assert!(stop_service(root).unwrap());
+        // A second `stop_service` sees `DaemonState::Stopping` and returns `false`,
+        // but `wait_for_service_stop` still blocks until the daemon releases `lifetime`.
+        assert!(!stop_service(root).unwrap());
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            drop(lifetime);
+        });
+        assert!(wait_for_service_stop(root).unwrap());
+        releaser.join().unwrap();
+        assert!(!wait_for_service_stop(root).unwrap());
     }
 
     #[test]

@@ -816,16 +816,44 @@ fn link_kind(
     if occurrence.form == LinkForm::Term {
         return RelationKind::Term;
     }
-    let range = &occurrence.macro_range;
-    let start = sentence_start(body, range.start);
+    ordinary_link_kind(body, occurrence.macro_range.start, occurrence.macro_range.end, previous)
+}
+
+pub(crate) fn ordinary_link_kind(
+    body: &str,
+    range_start: usize,
+    range_end: usize,
+    previous: &mut Option<(usize, RelationKind)>,
+) -> RelationKind {
+    let start = sentence_start(body, range_start);
     // After a Link earlier in the same sentence, only the words since it count.
     let shared = previous.filter(|&(end, _)| end > start);
     let from = shared.map_or(start, |(end, _)| end);
-    let kind = RelationKind::announced_in(&body[from..range.start])
+    let kind = RelationKind::announced_in(&body[from..range_start])
         .or(shared.map(|(_, kind)| kind))
         .unwrap_or(RelationKind::Refers);
-    *previous = Some((range.end, kind));
+    *previous = Some((range_end, kind));
     kind
+}
+
+pub(crate) fn announced_kinds_from_spans(
+    body: &str,
+    spans: &[(u32, u32, Option<u32>)],
+    targets: &[String],
+) -> Vec<(String, &'static str)> {
+    let mut previous = None;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for &(start, end, target_idx) in spans {
+        let kind = ordinary_link_kind(body, start as usize, end as usize, &mut previous);
+        if let Some(idx) = target_idx
+            && kind.names_a_relation()
+            && seen.insert(idx)
+        {
+            out.push((targets[idx as usize].clone(), kind.id()));
+        }
+    }
+    out
 }
 
 /// Every model a Card belongs to, by Model Card address. A Model Card is its
@@ -1226,7 +1254,7 @@ impl ModelIndex {
         resolve: &impl Fn(&str) -> String,
     ) -> Self {
         let filing = Filing::of(by_address);
-        let body_of = |at: &str| parsed.get(at).map_or("", |parsed| parsed.body.as_str());
+        let body_of = |at: &str| parsed.get(at).map_or("", |parsed| parsed.body.as_ref());
         let mut parts_by_head = BTreeMap::new();
         let mut heads_by_part: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut imports_by_head = BTreeMap::new();
@@ -1352,7 +1380,7 @@ pub(crate) fn structure_in_indexed<'a>(
     let body_of = |at: &str| {
         parsed
             .get(at)
-            .map(|parsed| parsed.body.as_str())
+            .map(|parsed| parsed.body.as_ref())
             .unwrap_or_default()
     };
     let reference = |at: &str| json!({ "address": at, "title": title(at) });
@@ -2184,7 +2212,7 @@ fn build_report(
         .chain(parts.iter().map(|part| part.address.clone()))
         .collect::<BTreeSet<_>>();
     let rests_on = |at: &str| -> Vec<LinkRead> {
-        let body = parsed.get(at).map_or("", |parsed| parsed.body.as_str());
+        let body = parsed.get(at).map_or("", |parsed| parsed.body.as_ref());
         read_links_with(body, name, resolve)
             .into_iter()
             .filter(|read| read.kind == RelationKind::RestsOn)
@@ -2642,7 +2670,7 @@ fn build_report(
         .collect::<Vec<_>>();
     // The transition (#205, owner decision 2): a Link from the Model Card to another model's part
     // outside `结构` and `**引入**` still makes a member, but it shares by accident.
-    let head_body = parsed.get(head).map_or("", |parsed| parsed.body.as_str());
+    let head_body = parsed.get(head).map_or("", |parsed| parsed.body.as_ref());
     let named = structure_targets(head_body)
         .iter()
         .map(|at| resolve(at))
@@ -2719,7 +2747,7 @@ fn build_report(
     }).collect::<Vec<_>>();
     for import in expanded_imports(imports) {
         for from in import.block.iter().chain(&import.closure) {
-            let body = parsed.get(from.as_str()).map_or("", |parsed| parsed.body.as_str());
+            let body = parsed.get(from.as_str()).map_or("", |parsed| parsed.body.as_ref());
             for to in rests_on_targets(from, body, resolve) {
                 if to == head || in_range.contains(&to) {
                     import_cycle.push(json!({
@@ -2778,7 +2806,7 @@ fn build_report(
     // The empirical role rules (proposal §5.5), read from the facet prefixes.
     let roles = (level == Some(Level::Empirical)).then(|| {
         let facet = |at: &str| by_address.get(at).and_then(|card| card.facet.as_ref().map(|f| f.id().to_string()));
-        let body = |at: &str| parsed.get(at).map(|parsed| parsed.body.clone()).unwrap_or_default();
+        let body = |at: &str| parsed.get(at).map(|parsed| parsed.body.to_string()).unwrap_or_default();
         let rests = |at: &str| rests_on(at).into_iter().map(|read| read.target).collect::<Vec<_>>();
         let titled = |at: &str| title(at);
         empirical::faults(
@@ -2791,12 +2819,12 @@ fn build_report(
     });
     // The Level 2 formal role rules (docs/formal-models-proposal.md §5.5): applied to every
     // Level 2 formal economic model (excluding mathematical units which carry `form`).
-    let head_body = parsed.get(head).map_or("", |p| p.body.as_str());
+    let head_body = parsed.get(head).map_or("", |p| p.body.as_ref());
     let is_math_unit = by_address.get(head).and_then(|c| c.form).is_some();
     let is_formal_model = !is_math_unit && level == Some(Level::Formal);
     let formal_roles = is_formal_model.then(|| {
         let facet = |at: &str| by_address.get(at).and_then(|card| card.facet.as_ref().map(|f| f.id().to_string()));
-        let body = |at: &str| parsed.get(at).map(|parsed| parsed.body.clone()).unwrap_or_default();
+        let body = |at: &str| parsed.get(at).map(|parsed| parsed.body.to_string()).unwrap_or_default();
         let rests = |at: &str| rests_on(at).into_iter().map(|read| read.target).collect::<Vec<_>>();
         let titled = |at: &str| title(at);
         formal::faults(
@@ -3189,7 +3217,7 @@ mod tests {
                 is_topic: false,
                 is_lit: false,
                 bibtex: None,
-                text: crate::card::compose_card_text("模型测试", body, ""),
+                text: crate::card::compose_card_text("模型测试", body, "").into(),
                 workspace: crate::Workspace::Agent,
                 card_type: CardType::Model,
                 facet: facet.map(|facet| Facet::parse(facet).unwrap()),
@@ -3261,7 +3289,7 @@ mod tests {
             ("3/2", None, ""),
             ("3/2|a", Some("设定"), ""),
         ]);
-        let body_of = |at: &str| parsed.get(at).map_or("", |card| card.body.as_str());
+        let body_of = |at: &str| parsed.get(at).map_or("", |card| card.body.as_ref());
         let resolve = |at: &str| (if at == "~7#4" { "3/2|a" } else { at }).to_string();
         let lines = import_lines(body);
         let expanded = expand_imports_with("3/1", &lines, &cards, &body_of, &resolve);

@@ -3443,7 +3443,7 @@ pub(crate) fn write_filing_mapping(
     let root = conn.path().and_then(|path| Path::new(path).parent());
     for card in affected {
         let text = crate::replace_link_locations(&card.text, &rewrite)?;
-        if text != card.text {
+        if text.as_str() != card.text.as_ref() {
             if let Some(root) = root {
                 crate::artifact::require_present(root, &text)?;
             }
@@ -4039,29 +4039,140 @@ fn list_trees(conn: &Connection, access: Access, args: &Value, scope: &WriteScop
         Some("recent") => true,
         Some(other) => bail!("unknown sort `{other}`; expected number or recent"),
     };
+    let stamp = crate::link_index::read_stamp(conn)?;
+    let (has_trees, attachment_columns, has_locks): (bool, usize, bool) = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trees'),
+                    (SELECT COUNT(*) FROM pragma_table_info('trees')
+                     WHERE name IN ('attached_tree_id', 'subtree_num', 'next_subtree_seq')),
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'locks')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    if !has_trees {
+        return Ok(json!({
+            "trees": [],
+            "archive_revision": stamp.revision,
+            "content_revision": stamp.content_revision_saturating(),
+        }));
+    }
+    let (attached_tree_id, subtree_num) = match attachment_columns {
+        0 => ("NULL", "NULL"),
+        3 => ("t.attached_tree_id", "t.subtree_num"),
+        _ => bail!("coordinate storage integrity error: incomplete tree attachment columns"),
+    };
+    let (lock_cte, lock_join, locked) = if has_locks {
+        (
+            ", active_locks AS (SELECT DISTINCT root_address FROM locks WHERE unlocked_at IS NULL)",
+            "LEFT JOIN active_locks AS al ON al.root_address = t.public_key",
+            "al.root_address IS NOT NULL",
+        )
+    } else {
+        ("", "", "0")
+    };
+    let order = if parent.is_some() {
+        "t.subtree_num ASC, t.tree_id ASC"
+    } else if recent {
+        "t.created_at DESC, t.tree_id DESC"
+    } else {
+        "(t.display_num IS NULL) ASC, t.display_num ASC, t.public_key ASC"
+    };
+
+    // Reduce coordinates and edges independently to one row per matching tree before joining.
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH matching_trees AS (
+             SELECT t.tree_id, t.public_key, t.display_num, t.workspace, t.purpose,
+                    t.root_card_id, t.created_at,
+                    {attached_tree_id} AS attached_tree_id, {subtree_num} AS subtree_num
+             FROM trees AS t
+             WHERE t.role = 'connection'
+               AND (?1 IS NULL OR t.workspace = ?1)
+               AND (?2 IS NULL OR t.purpose = ?2)
+               AND (?3 IS NULL OR {attached_tree_id} = ?3)
+         ), coord_counts AS (
+             SELECT c.tree_id, COUNT(*) AS total, COUNT(DISTINCT c.card_id) AS distinct_cards,
+                    COUNT(CASE WHEN c.edge <> 'root' AND i.filing_coord_id = c.coord_id THEN 1 END) AS native,
+                    COUNT(CASE WHEN c.edge <> 'root' AND i.filing_coord_id IS NOT c.coord_id THEN 1 END) AS mounted,
+                    COUNT(CASE WHEN i.status = 'retired' THEN 1 END) AS missing
+             FROM coordinates AS c
+             JOIN card_identity AS i ON i.card_id = c.card_id
+             WHERE c.tree_id IN (SELECT tree_id FROM matching_trees)
+             GROUP BY c.tree_id
+         ), edge_counts AS (
+             SELECT tree_id, COUNT(*) AS connections
+             FROM coordinate_edges
+             WHERE tree_id IN (SELECT tree_id FROM matching_trees)
+             GROUP BY tree_id
+         ){lock_cte}
+         SELECT t.tree_id, t.public_key, t.workspace, t.purpose, t.attached_tree_id,
+                p.public_key AS attached_to, t.subtree_num, t.root_card_id, t.created_at,
+                COALESCE(cc.total, 0) AS total, COALESCE(cc.distinct_cards, 0) AS distinct_cards,
+                COALESCE(cc.native, 0) AS native, COALESCE(cc.mounted, 0) AS mounted,
+                COALESCE(cc.missing, 0) AS missing, COALESCE(ec.connections, 0) AS connections,
+                {locked} AS locked, rc.row_id AS root_row_id, rc.text AS root_text
+         FROM matching_trees AS t
+         LEFT JOIN coord_counts AS cc ON cc.tree_id = t.tree_id
+         LEFT JOIN edge_counts AS ec ON ec.tree_id = t.tree_id
+         LEFT JOIN trees AS p ON p.tree_id = t.attached_tree_id
+         LEFT JOIN card_identity AS ri ON ri.card_id = t.root_card_id AND ri.status = 'live'
+         LEFT JOIN cards AS rc ON rc.row_id = ri.card_row
+         {lock_join}
+         ORDER BY {order}"
+    ))?;
+    let mut rows = stmt.query(params![
+        workspace.map(Workspace::id),
+        purpose,
+        parent.as_ref().map(|tree| tree.tree_id.as_str()),
+    ])?;
+    let role = TreeRole::Connection;
     let mut out = Vec::new();
-    for tree in coord::trees(conn, parent.as_ref().map(|tree| tree.tree_id.as_str()), recent)? {
-        if workspace.is_some_and(|w| w != tree.workspace)
-            || purpose.is_some_and(|p| tree.purpose.as_deref() != Some(p))
-        {
-            continue;
-        }
+    while let Some(row) = rows.next()? {
+        let handle: String = row.get("public_key")?;
+        ensure!(
+            row.get::<_, Option<i64>>("root_row_id")?.is_some(),
+            "the root Card of {handle} is missing"
+        );
+        let root_text: String = row.get("root_text")?;
+        let title = crate::parse_card_text(&root_text)?.title;
+        let (title, untitled) = if title == handle {
+            (String::new(), true)
+        } else {
+            (title, false)
+        };
+        let purpose: Option<String> = row.get("purpose")?;
         if let Some(q) = &filter {
-            let (title, _) = root_title(conn, &tree)?;
-            let haystack = format!(
-                "{} {} {}",
-                tree.handle(),
-                title,
-                tree.purpose.as_deref().unwrap_or_default()
-            )
-            .to_lowercase();
+            let haystack = format!("{handle} {title} {}", purpose.as_deref().unwrap_or_default())
+                .to_lowercase();
             if !haystack.contains(q.as_str()) {
                 continue;
             }
         }
-        out.push(tree_summary_scoped(conn, access, &tree, Some(scope))?);
+        let workspace = Workspace::from_stored(&row.get::<_, String>("workspace")?);
+        let locked: bool = row.get("locked")?;
+        let mounted: i64 = row.get("mounted")?;
+        let native: i64 = row.get("native")?;
+        let connections: i64 = row.get("connections")?;
+        out.push(json!({
+            "tree": handle, "tree_id": row.get::<_, String>("tree_id")?,
+            "title": title, "untitled": untitled, "role": role.id(),
+            "workspace": workspace.id(), "purpose": purpose,
+            "attached_tree_id": row.get::<_, Option<String>>("attached_tree_id")?,
+            "attached_to": row.get::<_, Option<String>>("attached_to")?,
+            "subtree_num": row.get::<_, Option<i64>>("subtree_num")?,
+            "root_card_id": row.get::<_, String>("root_card_id")?,
+            "mounted": mounted, "native": native, "missing": row.get::<_, i64>("missing")?,
+            "connections": connections, "distinct_cards": row.get::<_, i64>("distinct_cards")?,
+            "total_coordinates": row.get::<_, i64>("total")?, "locked": locked,
+            "can_edit_tree": access.can_write(workspace) && !locked && scope_allows_tree(Some(scope), role),
+            "created_at": row.get::<_, String>("created_at")?,
+            "counts": format!("{mounted} mounted · {native} native · {connections} connections"),
+        }));
     }
-    Ok(json!({"trees": out, "archive_revision": crate::link_index::revision(conn)?}))
+    Ok(json!({
+        "trees": out,
+        "archive_revision": stamp.revision,
+        "content_revision": stamp.content_revision_saturating(),
+    }))
 }
 
 fn get_tree(conn: &Connection, access: Access, args: &Value, scope: &WriteScope) -> Result<Value> {
@@ -4283,7 +4394,8 @@ impl StationRead {
                     CASE WHEN f.edge = 'root' THEN
                         (SELECT COUNT(*) FROM coordinates p JOIN card_identity pi ON pi.filing_coord_id = p.coord_id
                          WHERE p.tree_id = f.tree_id)
-                    END
+                    END,
+                    f.coord_id, f.parent_coord_id, f.edge
              FROM card_identity i
              LEFT JOIN card_handles h ON h.card_id = i.card_id
              LEFT JOIN coordinates f ON f.coord_id = i.filing_coord_id
@@ -4298,6 +4410,9 @@ impl StationRead {
                     tree_key: row.get(11)?,
                     role: TreeRole::from_stored(&row.get::<_, String>(12)?),
                     workspace: Workspace::from_stored(&row.get::<_, String>(13)?),
+                    filing_coord_id: row.get(15)?,
+                    parent_coord_id: row.get(16)?,
+                    filing_edge: EdgeKind::from_stored(&row.get::<_, String>(17)?),
                 })
             } else {
                 None
@@ -4581,6 +4696,10 @@ pub(crate) fn tree_coordinates_with_shape(conn: &Connection, plane: &TreeShape) 
     projections(conn, plane)
 }
 
+pub(crate) fn tree_coordinates_for_gui(conn: &Connection, plane: &TreeShape) -> Result<(Value, Value)> {
+    projections_for_gui(conn, plane)
+}
+
 /// The reader's place stamps. Each path walks just its own Coordinate ancestors.
 pub(crate) fn card_places_lightweight(
     conn: &Connection,
@@ -4713,11 +4832,98 @@ fn elsewhere_of(
     json!(elsewhere)
 }
 
+fn projections_for_gui(conn: &Connection, plane: &TreeShape) -> Result<(Value, Value)> {
+    let mut stmt = conn.prepare_cached(
+        "WITH plane_cards AS (SELECT DISTINCT card_id FROM coordinates WHERE tree_id = ?1)
+         SELECT c.coord_id, c.tree_id, c.card_id, i.last_address, i.filing_coord_id = c.coord_id
+         FROM plane_cards AS p JOIN card_identity AS i ON i.card_id = p.card_id AND i.status = 'live'
+         JOIN coordinates AS c ON c.card_id = p.card_id",
+    )?;
+    let occurrences = stmt.query_map([&plane.tree.tree_id], |row| {
+        Ok(PlaneOccurrence {
+            coord_id: row.get(0)?,
+            tree_id: row.get(1)?,
+            card_id: row.get(2)?,
+            address: row.get(3)?,
+            is_filing: row.get(4)?,
+        })
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let visible_cards: BTreeSet<_> = occurrences.iter().map(|row| row.card_id.as_str()).collect();
+    let mut targets: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for id in &plane.order {
+        let card_id = plane.by_id[id].card_id.as_str();
+        if visible_cards.contains(card_id) {
+            targets.entry(card_id).or_default().push(id);
+        }
+    }
+
+    let mut foreign_counts = BTreeMap::new();
+    for row in &occurrences {
+        if row.tree_id != plane.tree.tree_id {
+            *foreign_counts.entry(row.tree_id.as_str()).or_insert(0usize) += 1;
+        }
+    }
+    let mut shapes = BTreeMap::new();
+    let mut single_hosts = BTreeMap::new();
+    for (id, count) in foreign_counts {
+        let tree = coord::tree_by_id(conn, id)?.context("Coordinate host is missing")?;
+        if tree.role == TreeRole::Connection || count > 1 {
+            shapes.insert(id.to_string(), shape_of(conn, &tree)?);
+        } else {
+            single_hosts.insert(id, tree);
+        }
+    }
+
+    let mut elsewhere: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    for row in &occurrences {
+        let id = &row.coord_id;
+        let (tree, path, gloss) = if row.tree_id == plane.tree.tree_id {
+            if row.is_filing || targets[row.card_id.as_str()].len() == 1 {
+                continue;
+            }
+            (&plane.tree, plane.coord[id].clone(), plane.by_id[id].gloss.clone())
+        } else if let Some(shape) = shapes.get(&row.tree_id) {
+            (&shape.tree, shape.coord[id].clone(), shape.by_id[id].gloss.clone())
+        } else {
+            let coordinate = coord::coordinate(conn, id)?.context("Coordinate is missing")?;
+            let path = if row.is_filing {
+                row.address.clone()
+            } else {
+                coord::coordinate_path(conn, &coordinate)?
+            };
+            (&single_hosts[row.tree_id.as_str()], path, coordinate.gloss)
+        };
+        let mut place = json!({
+            "coord_id": id, "coord": path, "host": tree.root_address(), "tree": tree.handle(),
+            "tree_id": tree.tree_id, "tree_role": tree.role.id(), "is_filing": row.is_filing,
+        });
+        if let Some(gloss) = gloss {
+            place["gloss"] = json!(gloss);
+        }
+        elsewhere.entry(&row.address).or_default().push(place);
+    }
+    for rows in elsewhere.values_mut() {
+        rows.sort_by(|a, b| a["coord"].as_str().cmp(&b["coord"].as_str()));
+    }
+    let crossings = crossing_projection(conn, &occurrences, &targets, &shapes, true)?;
+    Ok((json!(elsewhere), crossings))
+}
+
 fn crossings_of(
     conn: &Connection,
     occurrences: &[PlaneOccurrence],
     targets: &BTreeMap<&str, Vec<&str>>,
     shapes: &BTreeMap<String, TreeShape>,
+) -> Result<Value> {
+    crossing_projection(conn, occurrences, targets, shapes, false)
+}
+
+fn crossing_projection(
+    conn: &Connection,
+    occurrences: &[PlaneOccurrence],
+    targets: &BTreeMap<&str, Vec<&str>>,
+    shapes: &BTreeMap<String, TreeShape>,
+    gui: bool,
 ) -> Result<Value> {
     let mut hosts: BTreeMap<&str, BTreeMap<&str, &PlaneOccurrence>> = BTreeMap::new();
     for row in occurrences {
@@ -4758,15 +4964,21 @@ fn crossings_of(
             let Some(station) = in_plane.get(id) else {
                 continue;
             };
-            stations.push(json!({
-                "coord_id": id, "placement_id": id, "coord": shape.coord[id],
+            let mut projected = json!({
+                "coord_id": id, "coord": shape.coord[id],
                 "card_id": station.card_id, "address": station.address,
                 "target_coord_ids": targets[station.card_id.as_str()],
-            }));
+            });
+            if gui {
+                projected["home_address"] = json!(station.address);
+            } else {
+                projected["placement_id"] = json!(id);
+            }
+            stations.push(projected);
             if let Some(&(from, edge, hops)) = ancestors.get(id) {
                 lines.push(json!({
                     "kind": "structure", "from": in_plane[from].address, "to": station.address,
-                    "from_coord_id": from, "to_coord_id": id, "from_placement_id": from, "to_placement_id": id,
+                    "from_coord_id": from, "to_coord_id": id,
                     "from_coord": shape.coord[from], "to_coord": shape.coord[id], "edge": edge.id(), "hops": hops,
                 }));
             }
@@ -4781,30 +4993,44 @@ fn crossings_of(
             let from = edge.from.as_str();
             let to = edge.to.as_str();
             match (in_plane.get(from), in_plane.get(to)) {
-                (Some(a), Some(b)) => lines.push(json!({
-                    "kind": "connection", "from": a.address, "to": b.address,
-                    "from_coord_id": from, "to_coord_id": to, "from_placement_id": from, "to_placement_id": to,
-                    "from_coord": shape.coord[from], "to_coord": shape.coord[to],
-                    "direction": if edge.directed { "directed" } else { "neutral" },
-                    "relation_label": edge.label, "relation_kind": edge.kind, "connection_id": edge.connection_id,
-                })),
+                (Some(a), Some(b)) => {
+                    let mut line = json!({
+                        "kind": "connection", "from": a.address, "to": b.address,
+                        "from_coord_id": from, "to_coord_id": to,
+                        "from_coord": shape.coord[from], "to_coord": shape.coord[to],
+                        "direction": if edge.directed { "directed" } else { "neutral" },
+                        "relation_label": edge.label, "relation_kind": edge.kind, "connection_id": edge.connection_id,
+                    });
+                    if gui {
+                        line["note"] = json!(edge.note);
+                    }
+                    lines.push(line);
+                }
                 (Some(a), None) if outside(to) => *exits_by_coord.entry(a.coord_id.as_str()).or_default() += 1,
                 (None, Some(b)) if outside(from) => *exits_by_coord.entry(b.coord_id.as_str()).or_default() += 1,
                 _ => {}
             }
         }
-        let mut exits: BTreeMap<&str, usize> = BTreeMap::new();
-        for (&id, &count) in &exits_by_coord {
-            if count > 0 {
-                *exits.entry(in_plane[id].address.as_str()).or_default() += count;
+        let (title, untitled) = root_title(conn, &shape.tree)?;
+        let mut projected = json!({
+            "tree": shape.tree.handle(), "tree_id": tree_id, "title": title, "untitled": untitled,
+            "workspace": shape.tree.workspace.id(), "stations": stations, "exits_by_coord": exits_by_coord,
+        });
+        if !gui {
+            let mut exits: BTreeMap<&str, usize> = BTreeMap::new();
+            for (&id, &count) in &exits_by_coord {
+                if count > 0 {
+                    *exits.entry(in_plane[id].address.as_str()).or_default() += count;
+                }
+            }
+            projected["exits"] = json!(exits);
+            for line in &mut lines {
+                line["from_placement_id"] = line["from_coord_id"].clone();
+                line["to_placement_id"] = line["to_coord_id"].clone();
             }
         }
-        let (title, untitled) = root_title(conn, &shape.tree)?;
-        crossings.insert(shape.tree.handle(), json!({
-            "tree": shape.tree.handle(), "tree_id": tree_id, "title": title, "untitled": untitled,
-            "workspace": shape.tree.workspace.id(), "stations": stations, "lines": lines,
-            "exits": exits, "exits_by_coord": exits_by_coord,
-        }));
+        projected["lines"] = json!(lines);
+        crossings.insert(shape.tree.handle(), projected);
     }
     Ok(Value::Object(crossings))
 }

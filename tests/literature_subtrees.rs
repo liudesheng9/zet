@@ -1007,7 +1007,7 @@ fn slice6_gui_api_crossings_and_portable_v4_export() {
                 .as_array()
                 .is_some_and(|ids| ids.iter().any(|id| id == occ_coord_id.as_str()))
         })
-        .filter_map(|s| s["placement_id"].as_str())
+        .filter_map(|s| s["coord_id"].as_str())
         .collect();
     assert_eq!(
         matching_stations.len(),

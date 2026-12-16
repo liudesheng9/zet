@@ -216,11 +216,15 @@
       const row = byCoordId.get(id);
       const missing = row.status === 'missing';
       const summary = missing ? undefined : summaries?.get(row.home_address);
+      const {
+        facet = row.facet ?? null, emphasis = row.emphasis ?? null,
+        level = row.level ?? null, form = row.form ?? null,
+      } = summary || {};
       const repeats = repeatCount.get(row.card_id) ?? 1;
       const node = {
-        type: row.type || 'idea', facet: row.facet ?? null, emphasis: row.emphasis ?? null,
-        level: row.level ?? null, form: row.form ?? null, excerpt: row.excerpt || '',
+        type: row.type || 'idea', excerpt: row.excerpt || '',
         ...summary,
+        facet, emphasis, level, form,
         title: summary?.title ?? (row.title || row.home_address || ''),
         address: row.coord, homeAddress: row.home_address, parent: coordinateParent(row),
         edge: row.edge, slot: coordinateSlot(row),
@@ -747,6 +751,177 @@
     }
     const listed = (map) => [...map].map(([key, count]) => { const [a, b] = key.split('\u0000'); return { a, b, count }; });
     return { trees, pos, R, bundles: listed(bundles), termBundles: listed(termBundles) };
+  }
+
+  /** Lay out packed sky rows directly. Coordinates, depths and outline edges use row indices. */
+  function constellationPacked(rows, treeInfo) {
+    const n = rows.length;
+    const byTreeIdx = Array.from({ length: treeInfo.length }, () => []);
+    const nodeTreeIdx = new Array(n);
+    const byAddress = new Map();
+    const treeOrder = [];
+    for (let idx = 0; idx < n; idx += 1) {
+      const [treeIdx, address] = rows[idx];
+      const nodeIndices = byTreeIdx[treeIdx];
+      if (nodeIndices.length === 0) treeOrder.push(treeIdx);
+      nodeIndices.push(idx);
+      nodeTreeIdx[idx] = treeIdx;
+      byAddress.set(address, idx);
+    }
+    treeOrder.sort((aIdx, bIdx) => {
+      const left = treeInfo[aIdx];
+      const right = treeInfo[bIdx];
+      const wa = left.workspace === 'agent' ? 1 : 0;
+      const wb = right.workspace === 'agent' ? 1 : 0;
+      if (wa !== wb) return wa - wb;
+      const ka = left.kind === 'literature' ? 1 : 0;
+      const kb = right.kind === 'literature' ? 1 : 0;
+      if (ka !== kb) return ka - kb;
+      const a = left.tree;
+      const b = right.tree;
+      const na = Number(a);
+      const nb = Number(b);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+
+    const trees = [];
+    const depth = new Array(n);
+    const outlineUp = new Array(n);
+    const leaves = new Array(n);
+    const localX = new Array(n);
+    const localY = new Array(n);
+    for (const treeIdx of treeOrder) {
+      const info = treeInfo[treeIdx];
+      const nodeIndices = byTreeIdx[treeIdx];
+      const inTree = new Set(nodeIndices);
+      const namedRoot = byAddress.get(info.root);
+      const rootIdx = inTree.has(namedRoot) ? namedRoot
+        : (nodeIndices.find((idx) => rows[idx][3] === 'root') ?? nodeIndices[0]);
+      const direct = new Map();
+      const sides = new Map();
+      for (const idx of nodeIndices) {
+        const parentIdx = rows[idx][2];
+        if (parentIdx == null || parentIdx < 0 || !inTree.has(parentIdx) || parentIdx === idx) continue;
+        if (rows[idx][3] !== 'side' && !direct.has(parentIdx)) {
+          direct.set(parentIdx, idx);
+          continue;
+        }
+        // Collapsed Connection Card parentage can leave several Direct successors.
+        if (!sides.has(parentIdx)) sides.set(parentIdx, []);
+        sides.get(parentIdx).push(idx);
+      }
+      for (const list of sides.values()) {
+        list.sort((a, b) => sideRank(rows[a][1]) - sideRank(rows[b][1]) || a - b);
+      }
+      const run = (start) => {
+        const list = [];
+        const seen = new Set();
+        for (let idx = start; idx != null && !seen.has(idx); idx = direct.get(idx)) {
+          list.push(idx);
+          seen.add(idx);
+        }
+        return list;
+      };
+      const order = [];
+      const kids = new Map();
+      const visit = (idx, d, parentOutlineIdx) => {
+        depth[idx] = d;
+        outlineUp[idx] = parentOutlineIdx;
+        order.push(idx);
+        const successors = idx === rootIdx || rows[idx][3] === 'root'
+          ? run(direct.get(idx))
+          : (sides.get(idx) || []).flatMap(run);
+        const children = [];
+        kids.set(idx, children);
+        for (const child of successors) {
+          if (depth[child] !== undefined) continue;
+          children.push(child);
+          visit(child, d + 1, idx);
+        }
+      };
+      visit(rootIdx, 0, -1);
+      for (const idx of nodeIndices) {
+        if (depth[idx] !== undefined) continue;
+        kids.get(rootIdx).push(idx);
+        visit(idx, 1, rootIdx);
+      }
+
+      let maxDepth = 0;
+      for (let i = order.length - 1; i >= 0; i -= 1) {
+        const idx = order[i];
+        const children = kids.get(idx);
+        leaves[idx] = children.length ? children.reduce((sum, child) => sum + leaves[child], 0) : 1;
+        maxDepth = Math.max(maxDepth, depth[idx]);
+      }
+      const ring = Math.max(16, Math.min(46, 7 * Math.sqrt(nodeIndices.length) / Math.max(1, maxDepth) * 1.6));
+      const spread = (idx, a0, a1) => {
+        const d = depth[idx];
+        const angle = (a0 + a1) / 2;
+        localX[idx] = Math.cos(angle) * d * ring;
+        localY[idx] = Math.sin(angle) * d * ring;
+        let start = a0;
+        const total = leaves[idx];
+        for (const child of kids.get(idx)) {
+          const span = (a1 - a0) * leaves[child] / total;
+          spread(child, start, start + span);
+          start += span;
+        }
+      };
+      spread(rootIdx, -Math.PI / 2, Math.PI * 1.5);
+      const edges = [];
+      for (const idx of order) {
+        if (outlineUp[idx] >= 0) edges.push(outlineUp[idx], idx);
+      }
+      const r = Math.max(26, maxDepth * ring + 18);
+      trees.push({
+        id: info.tree, root: rows[rootIdx][1], x: 0, y: 0, r, angle: 0,
+        count: info.count ?? nodeIndices.length, workspace: info.workspace, kind: info.kind,
+        title: info.title, treeIdx, nodeIndices, edges,
+      });
+    }
+
+    const x = new Array(n);
+    const y = new Array(n);
+    const gap = 46;
+    const circumference = trees.reduce((sum, t) => sum + t.r * 2 + gap, 0);
+    const R = trees.length > 1 ? Math.max(circumference / (2 * Math.PI), trees[0].r + 40) : 0;
+    let along = 0;
+    for (const t of trees) {
+      const angle = -Math.PI / 2 + ((along + t.r + gap / 2) / circumference) * Math.PI * 2;
+      along += t.r * 2 + gap;
+      t.x = Math.cos(angle) * R;
+      t.y = Math.sin(angle) * R;
+      t.angle = angle;
+      for (const idx of t.nodeIndices) {
+        x[idx] = t.x + localX[idx];
+        y[idx] = t.y + localY[idx];
+      }
+    }
+
+    const bundles = new Map();
+    const termBundles = new Map();
+    const bundle = (into, fromTreeIdx, fromId, targetIndices) => {
+      for (const targetIdx of targetIndices) {
+        const toTreeIdx = nodeTreeIdx[targetIdx];
+        if (toTreeIdx == null || toTreeIdx === fromTreeIdx) continue;
+        const toId = treeInfo[toTreeIdx].tree;
+        const key = fromId < toId ? fromId + '\u0000' + toId : toId + '\u0000' + fromId;
+        into.set(key, (into.get(key) || 0) + 1);
+      }
+    };
+    for (let idx = 0; idx < n; idx += 1) {
+      const fromTreeIdx = nodeTreeIdx[idx];
+      const fromId = treeInfo[fromTreeIdx].tree;
+      bundle(bundles, fromTreeIdx, fromId, rows[idx][6] || []);
+      bundle(termBundles, fromTreeIdx, fromId, rows[idx][7] || []);
+    }
+    const listed = (map) => [...map].map(([key, count]) => {
+      const [a, b] = key.split('\u0000');
+      return { a, b, count };
+    });
+    return { packed: true, rows, trees, x, y, depth, nodeTreeIdx, byAddress, R,
+      bundles: listed(bundles), termBundles: listed(termBundles) };
   }
 
   // ------------------------------------------------------------ the Table
@@ -1528,7 +1703,7 @@
     worldRect, visible, glidePlan, foldRows, changedTrees, latestOnly, pendingStage, SHELVES, shelves,
     blockLayout, bridgeLayout, blockTree, treeLayout, foldedTreeLayout, demotionOrder, trunks, threadPath, roundedPath, tilt,
     sideRank, outline, coordinateOutline, pathTo, focusLens, edgePath, elbow, edgeSplit, isTermEdge,
-    focusEdges, linkArc, constellation, LOD, GUTTER,
+    focusEdges, linkArc, constellation, constellationPacked, LOD, GUTTER,
     TABLE, addressOrder, freeSpot, readingOrder, lineUp, gather, byTree, thread,
     theoryRows, labelsIn, studyStations, theoryRun,
   };

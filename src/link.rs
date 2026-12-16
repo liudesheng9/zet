@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// The shared lexical scan of `tools/zt-check/src/text.rs` (design 10.1, S10 / #151): macro shape,
 /// the Term label grammar, code-span/fence exclusions, and the math-literal rule for a Term-like
@@ -21,8 +22,20 @@ pub(crate) struct LinkRewrite {
     pub(crate) count: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    static LINK_BODY_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn link_body_parse_calls() -> usize {
+    LINK_BODY_PARSE_CALLS.with(std::cell::Cell::get)
+}
+
 impl<'a> LinkBody<'a> {
     pub(crate) fn parse(text: &'a str) -> Result<Self> {
+        #[cfg(test)]
+        LINK_BODY_PARSE_CALLS.with(|calls| calls.set(calls.get() + 1));
         let occurrences = zt_check::text::parse_links(text)?;
         // The root's grammar: an ordinary Link names a Location or a Citation key, while a Term
         // link names a Regular Location only (R0252).
@@ -297,7 +310,7 @@ pub(crate) fn validate(
 pub(crate) struct CardSnapshot {
     pub(crate) address: String,
     pub(crate) title: String,
-    pub(crate) body: String,
+    pub(crate) body: Arc<str>,
     /// Whether this Card is a currently valid Term head: the only role a new Term use may name
     /// (S11, #153). It is computed by the caller from the same stored identities `term::is_head`
     /// reads, so a Term use to another role is a semantic fault even though the row exists.
@@ -310,7 +323,7 @@ impl CardSnapshot {
     pub(crate) fn card(
         address: impl Into<String>,
         title: impl Into<String>,
-        body: impl Into<String>,
+        body: impl Into<Arc<str>>,
     ) -> Self {
         Self {
             address: address.into(),
@@ -325,7 +338,7 @@ impl CardSnapshot {
     pub(crate) fn term_head(
         address: impl Into<String>,
         title: impl Into<String>,
-        body: impl Into<String>,
+        body: impl Into<Arc<str>>,
     ) -> Self {
         Self {
             term_head: true,
@@ -433,6 +446,10 @@ impl LinkLifecycle {
         self
     }
 
+    pub(crate) fn is_term_head(&self, address: &str) -> bool {
+        self.term_heads.contains(address)
+    }
+
     /// The stored address an authored target names: itself, or the Card a handle aliases.
     fn resolve<'s>(&'s self, target: &'s str) -> Option<&'s str> {
         if self.addresses.contains(target) {
@@ -478,7 +495,7 @@ impl LinkLifecycle {
 
     /// Why one occurrence is unusable, for both the Broken-link report and the reader (S11, #153;
     /// S13, #156). One rule keeps the two surfaces from disagreeing about what is broken.
-    fn broken_reason(&self, occurrence: &LinkOccurrence) -> Option<BrokenReason> {
+    pub(crate) fn broken_reason(&self, occurrence: &LinkOccurrence) -> Option<BrokenReason> {
         if self.reaches_valid_target(occurrence) {
             return None;
         }

@@ -8,11 +8,12 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::card_style::{self, ArchiveStyles, CardFiling, CardStyle, StyleFields};
 use crate::link::{LinkBody, LinkForm, LinkLifecycle};
@@ -410,8 +411,12 @@ fn style_transaction(
     let (mut result, changed) = apply(&tx)?;
     if changed {
         crate::link_index::bump_revision(&tx)?;
+        crate::link_index::bump_appearance_writes(&tx)?;
     }
-    result["archive_revision"] = json!(crate::link_index::revision(&tx)?);
+    let stamp = crate::link_index::read_stamp(&tx)?;
+    result["archive_revision"] = json!(stamp.revision);
+    result["content_revision"] = json!(stamp.content_revision_saturating());
+    result["appearance_writes"] = json!(stamp.appearance_writes);
     tx.commit()?;
     Ok(result)
 }
@@ -423,9 +428,14 @@ pub(crate) fn list_card_styles(root: &Path, workspace: Option<Workspace>) -> Res
         .iter()
         .map(card_style::StyleSummary::value)
         .collect();
-    let revision = crate::link_index::revision(&tx)?;
+    let stamp = crate::link_index::read_stamp(&tx)?;
     tx.commit()?;
-    Ok(json!({ "styles": styles, "archive_revision": revision }))
+    Ok(json!({
+        "styles": styles,
+        "archive_revision": stamp.revision,
+        "content_revision": stamp.content_revision_saturating(),
+        "appearance_writes": stamp.appearance_writes,
+    }))
 }
 
 pub(crate) fn create_card_style(
@@ -800,7 +810,7 @@ pub(crate) fn edit_tx(
             parsed.title = old.title.clone();
         }
         if parsed.title != old.title || parsed.body != old.body {
-            final_text = crate::compose_card_text(&parsed.title, &parsed.body, &old.reverse);
+            final_text = crate::compose_card_text(&parsed.title, &parsed.body, &old.reverse).into();
             changed = true;
         }
     }
@@ -836,7 +846,7 @@ pub(crate) fn edit_tx(
             model_facet=?5, model_emphasis=?6, model_level=?7, hub_level=?8,
             math_form=?9, term_name=?10 WHERE row_id=?11",
         rusqlite::params![
-            final_text,
+            final_text.as_ref(),
             card_title,
             is_restatement,
             card_type.id(),
@@ -1585,7 +1595,7 @@ pub(crate) fn write_card_as_into(
                     parsed.title
                 };
                 let body = if args.get("body").is_some() {
-                    optional_string(args, "body")?
+                    optional_string(args, "body")?.into()
                 } else {
                     parsed.body
                 };
@@ -2060,21 +2070,85 @@ pub(crate) fn optional_emphasis(args: &Value) -> Result<Option<Option<Emphasis>>
 fn unchanged_card(conn: &Connection, at: &str, base: Option<&str>) -> Result<Card> {
     let card = crate::load_card(conn, at)?;
     if let Some(base) = base
-        && base != card.text
+        && base != card.text.as_ref()
     {
         bail!("card `{at}` changed since it was opened; reload it and try again");
     }
     Ok(card)
 }
 
-/// Every Card with its parsed text and Link graph, read once per request.
-pub(crate) struct Snapshot {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CardLinks {
+    /// Live canonical target addresses in first-authored order (ordinary + Term), deduplicated.
+    pub(crate) links: Vec<String>,
+    /// Live canonical targets cited by a Term use in first-authored order, deduplicated.
+    pub(crate) term_use_targets: Vec<String>,
+    /// Live canonical targets cited by both forms, in `links` order.
+    pub(crate) ordinary_and_term: Vec<String>,
+    /// Target byte ranges of all Link occurrences in authored order.
+    pub(crate) authored_target_spans: Vec<(u32, u32)>,
+    /// Byte ranges of ordinary Links in authored order plus optional index into `links`, so
+    /// announced RelationKind cue scanning runs lazily only for cards whose summary is serialized.
+    ordinary_spans: Vec<(u32, u32, Option<u32>)>,
+}
+
+#[derive(Default)]
+struct GuiModelLinks {
+    imports: Vec<(String, crate::model::ImportMode)>,
+    rests_on: Vec<String>,
+}
+
+fn gui_model_imports(
+    body: &str,
+    links: &[crate::link::LinkOccurrence<'_>],
+) -> Vec<(String, crate::model::ImportMode)> {
+    use crate::model::{ImportMode, named_section_lines};
+
+    let mut seen = BTreeSet::new();
+    let mut imports = Vec::new();
+    for line in named_section_lines(body, &["引入"]).into_iter().flatten() {
+        let text = line.trim();
+        let text = text.strip_prefix(['-', '*', '+'])
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .map_or(text, str::trim_start);
+        if text.is_empty() {
+            continue;
+        }
+        let start = text.as_ptr() as usize - body.as_ptr() as usize;
+        let end = start + text.len();
+        let first = links.partition_point(|link| link.macro_range.start < start);
+        let target = links[first..].iter()
+            .take_while(|link| link.macro_range.end <= end)
+            .find(|link| link.form == LinkForm::Ordinary)
+            .map(|link| link.target);
+        if let Some(target) = target
+            && seen.insert(target)
+        {
+            let mode = if text.starts_with("单卡") { ImportMode::Card } else { ImportMode::Block };
+            imports.push((target.to_string(), mode));
+        }
+    }
+    imports
+}
+
+/// The Card content, structure and indexes shared across appearance revisions.
+pub(crate) struct SnapshotCore {
     /// Permanent handles of promoted native Cards: `{handle → current address}`.
     pub(crate) aliases: BTreeMap<String, String>,
     pub(crate) cards: Vec<Card>,
+    address_index: HashMap<String, usize>,
+    card_links: Vec<CardLinks>,
+    gui_model_links: HashMap<usize, GuiModelLinks>,
+    gui_excerpts: OnceLock<Vec<OnceLock<String>>>,
+    gui_model_heads: OnceLock<BTreeMap<String, String>>,
+    broken_link_count: usize,
+    card_digests: OnceLock<Vec<[u8; 32]>>,
+    hub_index: OnceLock<crate::hub::HubIndex>,
     pub(crate) by_address: BTreeMap<String, Card>,
     /// Stable Card and Home tree identities, by the Card row of this read.
     filings: BTreeMap<i64, CardFiling>,
+    connection_coord_parents: HashMap<String, (Option<String>, String, Option<i64>)>,
+    tree_keys_by_id: OnceLock<BTreeMap<String, String>>,
     /// Positions in `cards`, indexed on first use by filing tree or live Card UUID.
     cards_by_tree: OnceLock<BTreeMap<String, Vec<usize>>>,
     card_by_id: OnceLock<HashMap<String, usize>>,
@@ -2090,16 +2164,9 @@ pub(crate) struct Snapshot {
     /// The active Lock facts of the same read: which Cards an active Lock promises and which it
     /// pins. It arrives with the Cards and the revision, so a projection never mixes revisions.
     lock: crate::tree_lock::LockView,
-    styles: ArchiveStyles,
-    /// The archive revision this Snapshot was read at. The GUI fingerprint carries it, so a Lock,
-    /// note or fault that changes no Card text still reaches an open browser (R210, S03-AC06).
-    revision: u64,
     /// Each Card's address, title, and body in lower case, in `cards` order, made on the
     /// first search; a Snapshot kept across requests then folds case only once.
     folded: OnceLock<Vec<Folded>>,
-    /// The content fingerprint, made on the first ask: the GUI's heartbeat and the entry
-    /// search's revision key both read it, and a Snapshot kept across requests hashes once.
-    fingerprint: OnceLock<String>,
     /// The short meaning each current Term head publishes in its list's table, keyed by the head's
     /// address, made on the first ask (S13, #156; design 15.2). A quiet Term link in the reader
     /// offers this row's meaning, so the answer comes from the same read as the Cards.
@@ -2114,11 +2181,36 @@ pub(crate) struct Snapshot {
     math_index_builds: AtomicUsize,
     #[cfg(test)]
     citers_builds: AtomicUsize,
+    /// The declared Literature types of the same read, by Card row.
+    literature_types: BTreeMap<i64, LiteratureType>,
+}
+
+/// Every Card with its parsed text, Link graph and appearance at a given archive stamp.
+pub(crate) struct Snapshot {
+    core: Arc<SnapshotCore>,
+    styles: Arc<ArchiveStyles>,
+    stamp: crate::link_index::ArchiveStamp,
+    /// The fingerprint, made on the first ask and kept for the GUI heartbeat and entry search.
+    fingerprint: OnceLock<String>,
     /// Every Card's serialized summary, built lazily for the graph (#243). Tree answers reuse it
     /// when available.
     summaries: OnceLock<Summaries>,
-    /// The declared Literature types of the same read, by Card row.
-    literature_types: BTreeMap<i64, LiteratureType>,
+}
+
+impl std::ops::Deref for Snapshot {
+    type Target = SnapshotCore;
+
+    fn deref(&self) -> &SnapshotCore {
+        &self.core
+    }
+}
+
+// Existing fixtures edit fields directly on freshly built Snapshots.
+#[cfg(test)]
+impl std::ops::DerefMut for Snapshot {
+    fn deref_mut(&mut self) -> &mut SnapshotCore {
+        Arc::get_mut(&mut self.core).expect("test fixture has a unique Snapshot core")
+    }
 }
 
 /// The serialized Card summaries of one Snapshot (#243).
@@ -2151,7 +2243,7 @@ struct Folded {
     body: String,
 }
 
-/// One Card the plain lexical search matches: its position in [`Snapshot::cards`], its score,
+/// One Card the plain lexical search matches: its position in [`SnapshotCore::cards`], its score,
 /// and where it matched. [`Snapshot::find`] renders these rows; the entry-first search in
 /// `src/entry.rs` reuses the same match set and score, so one lexical computation feeds both
 /// the GUI's plain presentation and the ranked entry results (D015, D048, D206).
@@ -2163,48 +2255,106 @@ pub(crate) struct Lexical {
     pub(crate) body_term: Option<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct LoadCancelled;
+
+impl std::fmt::Display for LoadCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot load cancelled")
+    }
+}
+
+impl std::error::Error for LoadCancelled {}
+
 impl Snapshot {
     pub(crate) fn read(root: &Path) -> Result<Self> {
         let conn = crate::open_existing_db(root)?;
         Self::load(&conn)
     }
 
-    /// Read Cards, Locks, styles and the archive revision in one SQLite read transaction.
+    /// Read Cards, Locks, styles and the archive stamp in one SQLite read transaction.
     pub(crate) fn load(conn: &Connection) -> Result<Self> {
+        Self::load_cancellable(conn, None)
+    }
+
+    pub(crate) fn load_cancellable(conn: &Connection, cancel: Option<&AtomicBool>) -> Result<Self> {
         if !conn.is_autocommit() {
-            return Self::from_connection(conn);
+            return Self::from_connection(conn, cancel);
         }
         let read = conn.unchecked_transaction()?;
-        let snapshot = Self::from_connection(&read)?;
+        let snapshot = Self::from_connection(&read, cancel)?;
         read.commit()?;
         Ok(snapshot)
     }
 
-    fn from_connection(conn: &Connection) -> Result<Self> {
+    fn from_connection(conn: &Connection, cancel: Option<&AtomicBool>) -> Result<Self> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(anyhow::Error::new(LoadCancelled));
+        }
         let cards = crate::load_cards(conn)?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(anyhow::Error::new(LoadCancelled));
+        }
         let lock = crate::tree_lock::LockView::read(conn, None)?;
-        let revision = crate::link_index::revision(conn)?;
-        Self::from_cards_aliased(cards, lock, revision, crate::coord::aliases(conn)?)?
-            .with_literature_types(crate::literature::stored_types(conn)?)
-            .with_filings(conn, None)?
-            .with_card_styles(conn)
+        let stamp = crate::link_index::read_stamp(conn)?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(anyhow::Error::new(LoadCancelled));
+        }
+        let aliases = crate::coord::aliases(conn)?;
+        let snapshot =
+            Self::from_cards_aliased_cancellable(cards, lock, stamp.revision, aliases, cancel)?
+                .with_literature_types(crate::literature::stored_types(conn)?);
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(anyhow::Error::new(LoadCancelled));
+        }
+        let snapshot = snapshot.with_filings(conn, None)?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(anyhow::Error::new(LoadCancelled));
+        }
+        let mut snapshot = snapshot.with_card_styles(conn)?;
+        snapshot.stamp = stamp;
+        Ok(snapshot)
     }
 
     pub(crate) fn with_filings(mut self, conn: &Connection, rows: Option<&[i64]>) -> Result<Self> {
-        self.set_filings(card_style::read_filings(conn, rows)?);
+        let filings = card_style::read_filings(conn, rows)?;
+        self.set_filings(filings, HashMap::new());
         Ok(self)
     }
 
-    fn set_filings(&mut self, filings: BTreeMap<i64, CardFiling>) {
-        self.filings = filings;
-        self.cards_by_tree = OnceLock::new();
-        self.card_by_id = OnceLock::new();
+    fn set_filings(
+        &mut self,
+        filings: BTreeMap<i64, CardFiling>,
+        connection_coord_parents: HashMap<String, (Option<String>, String, Option<i64>)>,
+    ) {
+        let core = Arc::get_mut(&mut self.core)
+            .expect("filings are set before sharing the Snapshot core");
+        core.filings = filings;
+        core.connection_coord_parents = connection_coord_parents;
+        core.tree_keys_by_id = OnceLock::new();
+        core.cards_by_tree = OnceLock::new();
+        core.card_by_id = OnceLock::new();
         self.summaries = OnceLock::new();
     }
 
     pub(crate) fn with_card_styles(mut self, conn: &Connection) -> Result<Self> {
-        self.styles = card_style::read_archive_styles(conn)?;
+        self.styles = Arc::new(card_style::read_archive_styles(conn)?);
         Ok(self)
+    }
+
+    pub(crate) fn with_reloaded_styles(&self, stamp: crate::link_index::ArchiveStamp, styles: ArchiveStyles) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            styles: Arc::new(styles),
+            stamp,
+            fingerprint: OnceLock::new(),
+            summaries: OnceLock::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_core(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.core, &other.core)
     }
 
     #[cfg(test)]
@@ -2221,16 +2371,50 @@ impl Snapshot {
                             tree_key,
                             role,
                             workspace: Workspace::Human,
+                            filing_coord_id: String::new(),
+                            parent_coord_id: None,
+                            filing_edge: crate::coord::EdgeKind::Direct,
                         },
                     )
                 })
                 .collect(),
+            HashMap::new(),
         );
         self
     }
 
     pub(crate) fn filing(&self, row_id: i64) -> Option<&CardFiling> {
         self.filings.get(&row_id)
+    }
+
+    /// Find the nearest same-tree Filing ancestor through any intervening mounts.
+    pub(crate) fn connection_filing_parent_row_with(
+        &self,
+        parents: &HashMap<String, (Option<String>, String, Option<i64>)>,
+        card: &Card,
+    ) -> Option<i64> {
+        use crate::coord::{EdgeKind, TreeRole};
+
+        let filing = self.filing(card.row_id)?;
+        if filing.role != TreeRole::Connection || filing.filing_edge == EdgeKind::Root {
+            return None;
+        }
+        let mut visited = HashSet::from([filing.filing_coord_id.as_str()]);
+        let mut cur = filing.parent_coord_id.as_deref();
+        while let Some(coord_id) = cur {
+            if !visited.insert(coord_id) {
+                break;
+            }
+            let (next_parent, coord_tree_id, filing_row) = parents.get(coord_id)?;
+            if coord_tree_id != &filing.tree_id {
+                break;
+            }
+            if let Some(row) = *filing_row {
+                return Some(row);
+            }
+            cur = next_parent.as_deref();
+        }
+        None
     }
 
     pub(crate) fn card_id(&self, row_id: i64) -> Option<&str> {
@@ -2241,6 +2425,21 @@ impl Snapshot {
         self.filing(card.row_id)
             .map(|home| home.tree_key.as_str())
             .unwrap_or_else(|| crate::tree_id(&card.address))
+    }
+
+    pub(crate) fn tree_key_by_id(&self, id: &str) -> Option<&str> {
+        self.tree_keys_by_id
+            .get_or_init(|| {
+                let mut keys = BTreeMap::new();
+                for home in self.filings.values() {
+                    if !keys.contains_key(&home.tree_id) {
+                        keys.insert(home.tree_id.clone(), home.tree_key.clone());
+                    }
+                }
+                keys
+            })
+            .get(id)
+            .map(String::as_str)
     }
 
     fn index_cards_by_tree(&self) -> BTreeMap<String, Vec<usize>> {
@@ -2279,7 +2478,9 @@ impl Snapshot {
     }
 
     pub(crate) fn with_literature_types(mut self, types: BTreeMap<i64, LiteratureType>) -> Self {
-        self.literature_types = types;
+        let core = Arc::get_mut(&mut self.core)
+            .expect("Literature types are set before sharing the Snapshot core");
+        core.literature_types = types;
         self
     }
 
@@ -2302,78 +2503,237 @@ impl Snapshot {
         revision: u64,
         aliases: BTreeMap<String, String>,
     ) -> Result<Self> {
+        Self::from_cards_aliased_cancellable(cards, lock, revision, aliases, None)
+    }
+
+    fn from_cards_aliased_cancellable(
+        cards: Vec<Card>,
+        lock: crate::tree_lock::LockView,
+        revision: u64,
+        aliases: BTreeMap<String, String>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
         let mut parsed = BTreeMap::new();
-        for card in &cards {
-            parsed.insert(card.address.clone(), crate::parse_card_text(&card.text)?);
+        let mut bodies: Vec<Arc<str>> = Vec::with_capacity(cards.len());
+        let mut address_index = HashMap::with_capacity(cards.len());
+        for (index, card) in cards.iter().enumerate() {
+            if index & 255 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(anyhow::Error::new(LoadCancelled));
+            }
+            let entry = crate::parse_card_text(&card.text)?;
+            bodies.push(Arc::clone(&entry.body));
+            parsed.insert(card.address.clone(), entry);
+            address_index.insert(card.address.clone(), index);
         }
         let lifecycle =
             crate::link_lifecycle_from_parsed(&cards, &parsed)?.with_aliases(aliases.clone());
+        let is_term_head: Vec<bool> = cards
+            .iter()
+            .map(|card| lifecycle.is_term_head(&card.address))
+            .collect();
         let by_address: BTreeMap<String, Card> = cards
             .iter()
             .map(|card| (card.address.clone(), card.clone()))
             .collect();
-        let mut inbound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut reverse_inbound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut term_inbound: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        for card in &cards {
-            for occurrence in LinkBody::parse(&parsed[&card.address].body)?.occurrences() {
-                let target = if by_address.contains_key(occurrence.target) {
-                    occurrence.target
-                } else {
-                    match aliases.get(occurrence.target) {
-                        Some(address) if by_address.contains_key(address) => address.as_str(),
-                        _ => continue,
-                    }
+        let mut all_in: Vec<Vec<u32>> = vec![Vec::new(); cards.len()];
+        let mut rev_in: Vec<Vec<u32>> = vec![Vec::new(); cards.len()];
+        let mut term_in: Vec<Vec<(u32, String)>> = vec![Vec::new(); cards.len()];
+        let mut broken_link_count = 0;
+        let mut card_links = vec![CardLinks::default(); cards.len()];
+        let mut gui_model_links = HashMap::new();
+        let mut forms = HashMap::<usize, (bool, bool, u32)>::new();
+        let mut link_target_indices = Vec::<usize>::new();
+        for (index, ((card, body), links)) in cards.iter().zip(&bodies).zip(&mut card_links).enumerate() {
+            if index & 255 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(anyhow::Error::new(LoadCancelled));
+            }
+            if !body.contains("[[") && !body.contains("]]") {
+                continue;
+            }
+            let link_body = LinkBody::parse(body)?;
+            let occurrences = link_body.occurrences();
+            if occurrences.is_empty() {
+                continue;
+            }
+            links.authored_target_spans.reserve(occurrences.len());
+            forms.clear();
+            link_target_indices.clear();
+            let mut model_links = GuiModelLinks::default();
+            if card.card_type == CardType::Model && card.facet.is_none() && body.contains("引入") {
+                model_links.imports = gui_model_imports(body, occurrences);
+            }
+            let track_rests_on = card.card_type == CardType::Model && card.facet.is_some();
+            let mut previous_kind = None;
+            for occurrence in occurrences {
+                links.authored_target_spans.push((
+                    occurrence.target_range.start as u32,
+                    occurrence.target_range.end as u32,
+                ));
+                let target_idx = address_index.get(occurrence.target).copied().or_else(|| {
+                    aliases
+                        .get(occurrence.target)
+                        .and_then(|address| address_index.get(address).copied())
+                });
+                let broken = match target_idx {
+                    None => true,
+                    Some(idx) => occurrence.form == LinkForm::Term && !is_term_head[idx],
                 };
-                inbound
-                    .entry(target.to_string())
-                    .or_default()
-                    .insert(card.address.clone());
-                match occurrence.form {
-                    crate::link::LinkForm::Ordinary => {
-                        reverse_inbound
-                            .entry(target.to_string())
-                            .or_default()
-                            .insert(card.address.clone());
+                if broken {
+                    broken_link_count += 1;
+                }
+                if occurrence.form == LinkForm::Ordinary {
+                    let kind_for_model = if track_rests_on {
+                        Some(crate::model::ordinary_link_kind(
+                            body,
+                            occurrence.macro_range.start,
+                            occurrence.macro_range.end,
+                            &mut previous_kind,
+                        ))
+                    } else {
+                        None
+                    };
+                    let Some(target_idx) = target_idx else {
+                        links.ordinary_spans.push((
+                            occurrence.macro_range.start as u32,
+                            occurrence.macro_range.end as u32,
+                            None,
+                        ));
+                        continue;
+                    };
+                    let target = cards[target_idx].address.as_str();
+                    let (ordinary, term, link_pos) = forms.entry(target_idx).or_insert_with(|| {
+                        let idx = links.links.len() as u32;
+                        links.links.push(target.to_string());
+                        link_target_indices.push(target_idx);
+                        (false, false, idx)
+                    });
+                    let link_pos = *link_pos;
+                    if !*ordinary {
+                        if !*term {
+                            all_in[target_idx].push(index as u32);
+                        }
+                        rev_in[target_idx].push(index as u32);
+                        *ordinary = true;
                     }
-                    crate::link::LinkForm::Term => {
-                        term_inbound
-                            .entry(target.to_string())
-                            .or_default()
-                            .entry(card.address.clone())
-                            .or_insert_with(|| occurrence.label.unwrap_or_default().to_string());
+                    links.ordinary_spans.push((
+                        occurrence.macro_range.start as u32,
+                        occurrence.macro_range.end as u32,
+                        Some(link_pos),
+                    ));
+                    if kind_for_model == Some(crate::model::RelationKind::RestsOn) {
+                        model_links.rests_on.push(target.to_string());
+                    }
+                } else {
+                    let Some(target_idx) = target_idx else {
+                        continue;
+                    };
+                    let target = cards[target_idx].address.as_str();
+                    let (ordinary, term, _) = forms.entry(target_idx).or_insert_with(|| {
+                        let idx = links.links.len() as u32;
+                        links.links.push(target.to_string());
+                        link_target_indices.push(target_idx);
+                        (false, false, idx)
+                    });
+                    if !*term {
+                        if !*ordinary {
+                            all_in[target_idx].push(index as u32);
+                        }
+                        term_in[target_idx].push((
+                            index as u32,
+                            occurrence.label.unwrap_or_default().to_string(),
+                        ));
+                        links.term_use_targets.push(target.to_string());
+                        *term = true;
                     }
                 }
             }
+            links.ordinary_and_term.extend(
+                links.links.iter().zip(&link_target_indices)
+                    .filter(|(_, target_idx)| {
+                        let (ordinary, term, _) = forms[target_idx];
+                        ordinary && term
+                    })
+                    .map(|(target, _)| target.clone()),
+            );
+            if !model_links.imports.is_empty() || !model_links.rests_on.is_empty() {
+                gui_model_links.insert(index, model_links);
+            }
+        }
+        let mut inbound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut reverse_inbound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut term_inbound: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (target_idx, target_card) in cards.iter().enumerate() {
+            if !all_in[target_idx].is_empty() {
+                inbound.insert(
+                    target_card.address.clone(),
+                    all_in[target_idx]
+                        .iter()
+                        .map(|&src| cards[src as usize].address.clone())
+                        .collect(),
+                );
+            }
+            if !rev_in[target_idx].is_empty() {
+                reverse_inbound.insert(
+                    target_card.address.clone(),
+                    rev_in[target_idx]
+                        .iter()
+                        .map(|&src| cards[src as usize].address.clone())
+                        .collect(),
+                );
+            }
+            if !term_in[target_idx].is_empty() {
+                term_inbound.insert(
+                    target_card.address.clone(),
+                    term_in[target_idx]
+                        .drain(..)
+                        .map(|(src, label)| (cards[src as usize].address.clone(), label))
+                        .collect(),
+                );
+            }
         }
         Ok(Self {
-            aliases,
-            cards,
-            by_address,
-            filings: BTreeMap::new(),
-            cards_by_tree: OnceLock::new(),
-            card_by_id: OnceLock::new(),
-            parsed,
-            lifecycle,
-            inbound,
-            reverse_inbound,
-            term_inbound,
-            lock,
-            styles: ArchiveStyles::default(),
-            revision,
-            folded: OnceLock::new(),
+            core: Arc::new(SnapshotCore {
+                aliases,
+                cards,
+                address_index,
+                card_links,
+                gui_model_links,
+                gui_excerpts: OnceLock::new(),
+                gui_model_heads: OnceLock::new(),
+                broken_link_count,
+                card_digests: OnceLock::new(),
+                hub_index: OnceLock::new(),
+                by_address,
+                filings: BTreeMap::new(),
+                connection_coord_parents: HashMap::new(),
+                tree_keys_by_id: OnceLock::new(),
+                cards_by_tree: OnceLock::new(),
+                card_by_id: OnceLock::new(),
+                parsed,
+                lifecycle,
+                inbound,
+                reverse_inbound,
+                term_inbound,
+                lock,
+                folded: OnceLock::new(),
+                term_meanings: OnceLock::new(),
+                model_index: OnceLock::new(),
+                math_index: OnceLock::new(),
+                #[cfg(test)]
+                model_index_builds: AtomicUsize::new(0),
+                #[cfg(test)]
+                math_index_builds: AtomicUsize::new(0),
+                #[cfg(test)]
+                citers_builds: AtomicUsize::new(0),
+                literature_types: BTreeMap::new(),
+            }),
+            styles: Arc::new(ArchiveStyles::default()),
+            stamp: crate::link_index::ArchiveStamp {
+                revision,
+                ..Default::default()
+            },
             fingerprint: OnceLock::new(),
-            term_meanings: OnceLock::new(),
-            model_index: OnceLock::new(),
-            math_index: OnceLock::new(),
-            #[cfg(test)]
-            model_index_builds: AtomicUsize::new(0),
-            #[cfg(test)]
-            math_index_builds: AtomicUsize::new(0),
-            #[cfg(test)]
-            citers_builds: AtomicUsize::new(0),
             summaries: OnceLock::new(),
-            literature_types: BTreeMap::new(),
         })
     }
 
@@ -2386,9 +2746,47 @@ impl Snapshot {
         self.aliases.get(at).map(String::as_str).unwrap_or(at)
     }
 
+    pub(crate) fn broken_link_count(&self) -> usize {
+        self.broken_link_count
+    }
+
+    pub(crate) fn card_links(&self, address: &str) -> Option<&CardLinks> {
+        self.address_index
+            .get(self.canonical(address))
+            .map(|&index| &self.card_links[index])
+    }
+
+    pub(crate) fn hubs_of(&self, address: &str) -> Vec<Value> {
+        self.hub_index
+            .get_or_init(|| crate::hub::hub_index(self))
+            .get(self.canonical(address))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn stamp(&self) -> &crate::link_index::ArchiveStamp {
+        &self.stamp
+    }
+
     /// The archive revision of the read that made this Snapshot.
     pub(crate) fn revision(&self) -> u64 {
-        self.revision
+        self.stamp.revision
+    }
+
+    pub(crate) fn content_revision(&self) -> u64 {
+        self.stamp.content_revision_saturating()
+    }
+
+    pub(crate) fn appearance_writes(&self) -> u64 {
+        self.stamp.appearance_writes
+    }
+
+    pub(crate) fn spread_writes(&self) -> u64 {
+        self.stamp.spread_writes
+    }
+
+    pub(crate) fn archive_styles(&self) -> &ArchiveStyles {
+        &self.styles
     }
 
     /// The active Lock facts of the read that made this Snapshot.
@@ -2444,15 +2842,49 @@ impl Snapshot {
         )
     }
 
+    fn hash_field(hasher: &mut Sha256, field: Option<&str>) {
+        let len = field.map_or(u64::MAX, |text| text.len() as u64);
+        hasher.update(len.to_le_bytes());
+        if let Some(text) = field {
+            hasher.update(text.as_bytes());
+        }
+    }
+
+    fn card_digests(&self) -> &[[u8; 32]] {
+        self.card_digests.get_or_init(|| {
+            self.cards
+                .iter()
+                .map(|card| {
+                    let mut hasher = Sha256::new();
+                    for field in [
+                        Some(card.address.as_str()),
+                        Some(card.text.as_ref()),
+                        card.bibtex.as_deref(),
+                        Some(card.workspace.id()),
+                        Some(card.card_type.id()),
+                        card.facet.as_ref().map(Facet::id),
+                        card.emphasis.map(Emphasis::id),
+                        card.level_id(),
+                        card.form.map(crate::math::MathForm::id),
+                        card.term_name.as_deref(),
+                        self.literature_type(card),
+                    ] {
+                        Self::hash_field(&mut hasher, field);
+                    }
+                    hasher.finalize().into()
+                })
+                .collect()
+        })
+    }
+
     /// Changes whenever a Card or style changes, or a Lock, note, reseal or recorded fault advances the
     /// archive revision, so open windows can follow edits and metadata-only changes made from the
     /// shell, a Session, the MCP server or another browser. Made once per Snapshot and kept.
     pub(crate) fn fingerprint(&self) -> String {
         self.fingerprint
             .get_or_init(|| {
-                use sha2::{Digest, Sha256};
                 let mut hasher = Sha256::new();
-                hasher.update(self.revision.to_le_bytes());
+                hasher.update(self.revision().to_le_bytes());
                 hasher.update([0]);
                 let appearance = json!({
                     "styles": self.styles_dictionary(),
@@ -2461,27 +2893,8 @@ impl Snapshot {
                 });
                 hasher.update(appearance.to_string().as_bytes());
                 hasher.update([0]);
-                for card in &self.cards {
-                    hasher.update(card.address.as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.text.as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.bibtex.as_deref().unwrap_or_default().as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.workspace.id().as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.card_type.id().as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.facet.as_ref().map_or("", Facet::id).as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.emphasis.map_or("", Emphasis::id).as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.level_id().unwrap_or_default().as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.form.map_or("", crate::math::MathForm::id).as_bytes());
-                    hasher.update([0]);
-                    hasher.update(card.term_name.as_deref().unwrap_or_default().as_bytes());
-                    hasher.update([0]);
+                for digest in self.card_digests() {
+                    hasher.update(digest);
                 }
                 hasher
                     .finalize()
@@ -2560,45 +2973,24 @@ impl Snapshot {
 
     /// A fingerprint per filing tree, made directly from Card content and navigation facts.
     pub(crate) fn tree_prints(&self) -> BTreeMap<String, String> {
-        fn hash_field(hasher: &mut Sha256, field: Option<&str>) {
-            let len = field.map_or(u64::MAX, |text| text.len() as u64);
-            hasher.update(len.to_le_bytes());
-            if let Some(text) = field {
-                hasher.update(text.as_bytes());
-            }
-        }
-
         let mut trees: BTreeMap<&str, Sha256> = BTreeMap::new();
-        for card in &self.cards {
+        let digests = self.card_digests();
+        for (index, card) in self.cards.iter().enumerate() {
             let hasher = trees.entry(self.filing_tree(card)).or_default();
-            for field in [
-                Some(card.address.as_str()),
-                Some(card.text.as_str()),
-                card.bibtex.as_deref(),
-                Some(card.workspace.id()),
-                Some(card.card_type.id()),
-                card.facet.as_ref().map(Facet::id),
-                card.emphasis.map(Emphasis::id),
-                card.level_id(),
-                card.form.map(crate::math::MathForm::id),
-                card.term_name.as_deref(),
-                self.literature_type(card),
-            ] {
-                hash_field(hasher, field);
-            }
+            hasher.update(digests[index]);
             let inbound = self.inbound.get(&card.address).map_or(0, BTreeSet::len);
             hasher.update((inbound as u64).to_le_bytes());
             let lock = self.lock().lock_of(card.row_id);
             hasher.update([u8::from(lock.is_some())]);
             if let Some(lock) = lock {
                 hasher.update(lock.lock_id.to_le_bytes());
-                hash_field(hasher, Some(&lock.tree));
-                hash_field(hasher, Some(&lock.since));
+                Self::hash_field(hasher, Some(&lock.tree));
+                Self::hash_field(hasher, Some(&lock.since));
             }
             let pins = self.lock().pinned_by(card.row_id);
             hasher.update((pins.len() as u64).to_le_bytes());
             for tree in pins {
-                hash_field(hasher, Some(tree));
+                Self::hash_field(hasher, Some(tree));
             }
         }
         trees
@@ -2650,47 +3042,196 @@ impl Snapshot {
         (!parts.is_empty()).then(|| format!("[{}]", parts.join(",")))
     }
 
+    pub(crate) fn tree_cards_gui_raw(&self, tree: &str) -> Option<String> {
+        let members = self.cards_by_tree(tree);
+        if members.is_empty() {
+            return None;
+        }
+        let mut raw = String::from("[");
+        for (position, &index) in members.iter().enumerate() {
+            if position != 0 {
+                raw.push(',');
+            }
+            raw.push_str(&self.summary_for_gui_tree(&self.cards[index]).to_string());
+        }
+        raw.push(']');
+        Some(raw)
+    }
+
+    pub(crate) fn gui_excerpt(&self, card: &Card) -> &str {
+        let excerpts = self.gui_excerpts
+            .get_or_init(|| (0..self.cards.len()).map(|_| OnceLock::new()).collect());
+        excerpts[self.address_index[&card.address]]
+            .get_or_init(|| excerpt(&self.parsed[&card.address].body))
+    }
+
+    pub(crate) fn summary_for_gui_tree(&self, card: &Card) -> Value {
+        let body = &self.parsed[&card.address].body;
+        let links = self.card_links(&card.address).expect("summary Card is in the Snapshot");
+        let filing = self.filing(card.row_id);
+        let mut value = json!({
+            "address": card.address,
+            "tree": self.filing_tree(card),
+            "workspace": card.workspace.id(),
+            "title": self.title(&card.address),
+            "kind": kind(card),
+            "type": card.card_type.id(),
+            "edge": edge(card),
+            "parent": crate::parent_location(&card.address),
+            "excerpt": self.gui_excerpt(card),
+            "inbound": self.inbound.get(&card.address).map_or(0, BTreeSet::len),
+            "card_id": filing.map(|home| &home.card_id),
+            "home_tree_id": filing.map(|home| &home.tree_id),
+            "can_style_card": Access::Owner.can_write(card.workspace),
+        });
+        for (field, text) in [
+            ("facet", card.facet.as_ref().map(Facet::id)),
+            ("emphasis", card.emphasis.map(Emphasis::id)),
+            ("level", card.level_id()),
+            ("form", card.form.map(crate::math::MathForm::id)),
+        ] {
+            if let Some(text) = text {
+                value[field] = json!(text);
+            }
+        }
+        if card.facet.is_some()
+            && let Some(head) = self.gui_model_heads.get_or_init(|| self.index_gui_model_heads()).get(&card.address)
+        {
+            value["head"] = json!(head);
+        }
+        if let Some(literature_type) = self.literature_type(card) {
+            value["literature_type"] = json!(literature_type);
+        }
+        if crate::entry::is_restatement_entry(body) {
+            value["restatement"] = json!(true);
+        }
+        for (field, targets) in [
+            ("links", &links.links),
+            ("term_use_targets", &links.term_use_targets),
+            ("ordinary_and_term", &links.ordinary_and_term),
+        ] {
+            if !targets.is_empty() {
+                value[field] = json!(targets);
+            }
+        }
+        if !links.ordinary_spans.is_empty() {
+            let kinds = crate::model::announced_kinds_from_spans(body, &links.ordinary_spans, &links.links);
+            if !kinds.is_empty() {
+                value["kinds"] = Value::Object(kinds.into_iter()
+                    .map(|(target, kind)| (target, json!(kind)))
+                    .collect());
+            }
+        }
+        if card.card_type == CardType::Term {
+            if let Some(name) = card.term_name.as_deref() {
+                value["term"] = json!(name);
+                match crate::term::place(&card.address, name, &|at| {
+                    Ok(self.by_address.get(at).map(|card| (card.card_type, card.term_name.clone())))
+                }) {
+                    Ok(Some(placed)) => {
+                        value["term_role"] = json!(placed.role.id());
+                        value["term_list"] = json!(placed.list);
+                    }
+                    Ok(None) => value["term_role"] = json!(crate::term::Role::Unfiled.id()),
+                    Err(_) => {}
+                }
+            } else {
+                value["term_role"] = json!(crate::term::Role::List.id());
+                value["term_list"] = json!(card.address);
+            }
+        }
+        if let Some(lock) = self.lock.lock_of(card.row_id) {
+            value["lock"] = json!({"lock_id": lock.lock_id, "tree": lock.tree, "since": lock.since});
+        }
+        let pins = self.lock.pinned_by(card.row_id);
+        if !pins.is_empty() {
+            value["pinned_by"] = json!(pins);
+        }
+        value
+    }
+
+    /// Select the same first head as ModelIndex: the filed head, then linked or importing
+    /// heads in Folgezettel order. The GUI only needs this first head.
+    fn index_gui_model_heads(&self) -> BTreeMap<String, String> {
+        use crate::model::{ImportMode, address_order, find_head, in_block};
+
+        let mut filed = BTreeMap::new();
+        let mut parts = BTreeMap::<&str, Vec<&str>>::new();
+        for card in self.cards.iter().filter(|card| card.card_type == CardType::Model
+            && card.facet.is_some() && !crate::coord::is_handle(&card.address))
+        {
+            if let Some(head) = find_head(crate::parent_location(&card.address), |at| {
+                self.by_address.get(at).map(|card| (card.card_type, card.facet.is_some()))
+            }) {
+                let head = self.by_address[&head].address.as_str();
+                filed.insert(card.address.as_str(), head);
+                parts.entry(head).or_default().push(&card.address);
+            }
+        }
+        let mut first = filed.clone();
+        let mut heads: Vec<_> = self.cards.iter().filter(|card| card.card_type == CardType::Model
+            && card.facet.is_none() && !crate::coord::is_handle(&card.address)).collect();
+        heads.sort_by(|a, b| address_order(&a.address, &b.address));
+        for head in heads {
+            let head = head.address.as_str();
+            let index = self.address_index[head];
+            let imports = self.gui_model_links.get(&index).map_or(&[][..], |links| links.imports.as_slice());
+            let declared: BTreeSet<_> = imports.iter()
+                .map(|(target, _)| self.canonical(target)).collect();
+            for target in self.card_links[index].links.iter().map(String::as_str) {
+                let card = &self.by_address[target];
+                if card.card_type == CardType::Model && card.facet.is_some()
+                    && !crate::coord::is_handle(target) && !declared.contains(target)
+                    && self.reverse_inbound.get(target).is_some_and(|sources| sources.contains(head))
+                {
+                    first.entry(target).or_insert(head);
+                }
+            }
+            for (target, mode) in imports {
+                let target = self.canonical(target);
+                let mut block: Vec<&str> = match filed.get(target).copied() {
+                    Some(home) if home != head && *mode == ImportMode::Block => {
+                        parts[home].iter().copied().filter(|part| in_block(part, target)).collect()
+                    }
+                    Some(home) if home != head => vec![target],
+                    None if target != head && *mode == ImportMode::Block => {
+                        parts.get(target).cloned().unwrap_or_default()
+                    }
+                    _ => continue,
+                };
+                if let Some(home) = filed.get(target).copied()
+                    && *mode == ImportMode::Block
+                {
+                    let mut seen: BTreeSet<_> = block.iter().copied().collect();
+                    let mut next = 0;
+                    while let Some(&part) = block.get(next) {
+                        next += 1;
+                        let dependencies = self.gui_model_links.get(&self.address_index[part])
+                            .map_or(&[][..], |links| links.rests_on.as_slice());
+                        for dependency in dependencies {
+                            let dependency = dependency.as_str();
+                            if filed.get(dependency) == Some(&home) && seen.insert(dependency) {
+                                block.push(dependency);
+                            }
+                        }
+                    }
+                }
+                for part in block {
+                    first.entry(part).or_insert(head);
+                }
+            }
+        }
+        first.into_iter().map(|(part, head)| (part.to_string(), head.to_string())).collect()
+    }
+
     pub(crate) fn summary(&self, card: &Card) -> Value {
         let parent = crate::parent_location(&card.address);
         let body = &self.parsed[&card.address].body;
-        let link_body = LinkBody::parse(body).ok();
-        let outbound = link_body
-            .as_ref()
-            .map_or_else(Vec::new, |links| self.outbound_from_parsed(links));
-        let live_links = outbound.iter().filter(|link| link["broken"] == false);
-        let ordinary_and_term = live_links.clone()
-            .filter(|link| link["ordinary_and_term"] == true)
-            .filter_map(|link| link["address"].as_str())
-            .collect::<Vec<_>>();
-        let links = live_links
-            .filter_map(|link| link["address"].as_str())
-            .collect::<Vec<_>>();
-        let live_targets: BTreeSet<&str> = links.iter().copied().collect();
-        // What each Link says, where its words announce a relation; a plain reference is left out.
-        // A Term use is no reasoning kind either (S16, #158; design 10.2): it is reported apart, so
-        // a graph reader can still tell the edge and hide it by default.
-        let mut kinds = serde_json::Map::new();
-        let mut term_use_targets = Vec::new();
-        let mut seen_term = BTreeSet::new();
-        let link_kinds = link_body
-            .iter()
-            .flat_map(|links| crate::model::read_link_kinds_from_parsed(body, links));
-        for (target, kind, form) in link_kinds {
-            // A Link may name its target by a handle; the summary speaks in today's addresses.
-            let target = self.canonical(target);
-            if !live_targets.contains(target) {
-                continue;
-            }
-            if form == LinkForm::Term {
-                if seen_term.insert(target) {
-                    term_use_targets.push(target);
-                }
-            } else if kind.names_a_relation() {
-                kinds
-                    .entry(target.to_string())
-                    .or_insert_with(|| Value::String(kind.id().to_string()));
-            }
-        }
+        let links = self.card_links(&card.address).expect("summary Card is in the Snapshot");
+        let kinds = crate::model::announced_kinds_from_spans(body, &links.ordinary_spans, &links.links)
+            .into_iter()
+            .map(|(target, kind)| (target, Value::String(kind.to_string())))
+            .collect::<serde_json::Map<_, _>>();
         let mut value = json!({
             "address": card.address,
             "tree": self.filing_tree(card),
@@ -2707,9 +3248,9 @@ impl Snapshot {
             "parent": parent,
             "excerpt": excerpt(body),
             "restatement": crate::entry::is_restatement_entry(body),
-            "links": links,
+            "links": links.links,
             "kinds": kinds,
-            "term_use_targets": term_use_targets,
+            "term_use_targets": links.term_use_targets,
             "inbound": self.inbound.get(&card.address).map_or(0, BTreeSet::len),
         });
         let filing = self.filing(card.row_id);
@@ -2726,8 +3267,8 @@ impl Snapshot {
         if let Some(literature_type) = self.literature_type(card) {
             value["literature_type"] = json!(literature_type);
         }
-        if !ordinary_and_term.is_empty() {
-            value["ordinary_and_term"] = json!(ordinary_and_term);
+        if !links.ordinary_and_term.is_empty() {
+            value["ordinary_and_term"] = json!(links.ordinary_and_term);
         }
         // Only a Term Card carries its exact name and a computed Term role and list, so every
         // other Card keeps its existing summary shape (S14, #161; design 15.1).
@@ -3219,7 +3760,7 @@ impl Snapshot {
         let body = self
             .parsed
             .get(address)
-            .map_or("", |parsed| parsed.body.as_str());
+            .map_or("", |parsed| parsed.body.as_ref());
         body_term
             .and_then(|term| context_snippet(body, term))
             .unwrap_or_else(|| excerpt(body))
@@ -3769,7 +4310,7 @@ The model"
 
     fn text_of(root: &Path, at: &str) -> String {
         let conn = crate::open_db(root).expect("open database");
-        crate::load_card(&conn, at).expect("card").text
+        crate::load_card(&conn, at).expect("card").text.to_string()
     }
 
     fn facet_of(root: &Path, at: &str) -> Option<String> {

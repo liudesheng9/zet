@@ -107,6 +107,60 @@ pub(crate) fn bump_revision(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveStamp {
+    pub(crate) archive_id: String,
+    pub(crate) revision: u64,
+    pub(crate) appearance_writes: u64,
+    pub(crate) spread_writes: u64,
+}
+
+impl ArchiveStamp {
+    pub(crate) fn content_revision(&self) -> Option<u64> {
+        self.revision.checked_sub(self.appearance_writes)
+    }
+
+    pub(crate) fn content_revision_saturating(&self) -> u64 {
+        self.revision.saturating_sub(self.appearance_writes)
+    }
+}
+
+pub(crate) fn read_stamp(conn: &Connection) -> Result<ArchiveStamp> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT key, value FROM metadata WHERE key IN ('archive_id', 'archive_revision', 'appearance_writes', 'spread_writes')",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut stamp = ArchiveStamp::default();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let value: String = row.get(1)?;
+        match key.as_str() {
+            "archive_id" => stamp.archive_id = value,
+            "archive_revision" => {
+                stamp.revision = value.parse().context("invalid archive revision")?;
+            }
+            "appearance_writes" => {
+                stamp.appearance_writes = value.parse().context("invalid appearance_writes")?;
+            }
+            "spread_writes" => {
+                stamp.spread_writes = value.parse().context("invalid spread_writes")?;
+            }
+            _ => {}
+        }
+    }
+    Ok(stamp)
+}
+
+pub(crate) fn bump_appearance_writes(conn: &Connection) -> Result<()> {
+    conn.execute("INSERT INTO metadata(key,value) VALUES('appearance_writes','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)", [])?;
+    Ok(())
+}
+
+pub(crate) fn bump_spread_writes(conn: &Connection) -> Result<()> {
+    conn.execute("INSERT INTO metadata(key,value) VALUES('spread_writes','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)", [])?;
+    Ok(())
+}
+
 fn indexed_kind(kind: RelationKind, form: LinkForm) -> Option<&'static str> {
     // A Term use is its own kind, so readers can build the Term-uses section from these rows.
     match form {
@@ -387,7 +441,7 @@ impl Changes {
                 // The caller stores this rewrite next. Index it here so subsequent operations
                 // in the same transaction can already find the chart's new targets.
                 if rewritten.contains(at) {
-                    card.text = crate::replace_link_locations(&card.text, mapping)?;
+                    card.text = crate::replace_link_locations(&card.text, mapping)?.into();
                 }
                 sync_chart_source(conn, &card)?;
             }
@@ -556,7 +610,7 @@ fn refresh_reverse(conn: &Connection, affected: &BTreeSet<String>) -> Result<usi
             term_uses.iter().map(|(a, t)| (a.as_str(), t.as_str())),
         );
         let text = crate::card::with_reverse_section(&card.text, &reverse)?;
-        if text != card.text {
+        if text.as_str() != card.text.as_ref() {
             changed += conn.execute(
                 "UPDATE cards SET text=?1 WHERE row_id=?2",
                 params![text, card.row_id],
@@ -764,7 +818,7 @@ mod tests {
         let mut cards = crate::load_cards(&conn)
             .unwrap()
             .into_iter()
-            .map(|c| (c.address, c.text, c.card_type.id().to_string()))
+            .map(|c| (c.address, c.text.to_string(), c.card_type.id().to_string()))
             .collect::<Vec<_>>();
         cards.sort();
         cards

@@ -615,7 +615,7 @@ fn ensure_rewrite_source_writable(access: Access, card: &Card) -> Result<()> {
 struct RewriteSource {
     card: Card,
     card_id: String,
-    old_body: String,
+    old_body: std::sync::Arc<str>,
 }
 
 impl RewriteSource {

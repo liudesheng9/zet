@@ -48,7 +48,8 @@ fn run_page_js(
 
 fn check_frontend(expression: &str) {
     let sources = json!({"app": APP_JS, "css": APP_CSS, "layout": LAYOUT_JS, "features": FEATURES_JS,
-        "chart": CHART_JS, "connections": CONNECTIONS_JS, "portableRules": PORTABLE_RULES_JS});
+        "chart": CHART_JS, "connections": CONNECTIONS_JS, "portableRules": PORTABLE_RULES_JS,
+        "lensBenchmark": concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/gui-bench/lens-bench.mjs")});
     let Some(checks) = run_page_js(
         "frontend.cjs",
         &format!("module.exports = {sources};"),
@@ -78,7 +79,7 @@ function loadApp(bindings, { window: windowGlobals, ...globals }, setup = '', ap
   return context;
 }
 
-function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globals: overrides = {} } = {}) {
+function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globals: overrides = {}, observeSky = false } = {}) {
   const layoutReads = [];
   const queries = [];
   const synced = [];
@@ -87,6 +88,8 @@ function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globa
     constructor(tag) {
       this.tag = tag;
       this.className = '';
+      this.title = '';
+      this.value = '';
       this.hidden = false;
       this.children = [];
       this.dataset = {};
@@ -112,10 +115,16 @@ function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globa
       if (key.startsWith('data-')) this.dataset[dataKey(key)] = String(value);
     }
     getAttribute(key) { return this.attrs.get(key) ?? null; }
+    hasAttribute(key) { return this.attrs.has(key); }
     removeAttribute(key) { this.attrs.delete(key); }
     addEventListener(type, callback) { this.events.set(type, callback); }
     removeEventListener(type) { this.events.delete(type); }
-    emit(type) { this.events.get(type)?.({ currentTarget: this, target: this, stopPropagation() {} }); }
+    emit(type) { return this.events.get(type)?.({ currentTarget: this, target: this, stopPropagation() {}, preventDefault() {} }); }
+    focus() { globals.document.activeElement = this; }
+    contains(node) { return node === this || this.children.some((child) => child instanceof Element && child.contains(node)); }
+    get childNodes() { return this.children; }
+    get parentElement() { return this.parent ?? null; }
+    get isConnected() { return this.parent ? this.parent.isConnected : elements.get(this.selector) === this; }
     append(...nodes) {
       for (const node of nodes) {
         if (node instanceof Element) { node.remove(); node.parent = this; }
@@ -123,7 +132,19 @@ function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globa
         if (this === elements.get('#nodes')) added.push(node);
       }
     }
-    prepend(node) { this.append(node); this.children.unshift(this.children.pop()); }
+    prepend(...nodes) {
+      this.append(...nodes);
+      this.children.unshift(...this.children.splice(this.children.length - nodes.length));
+    }
+    before(...nodes) {
+      const parent = this.parent;
+      if (!parent) return;
+      for (const node of nodes) {
+        if (node instanceof Element) { node.remove(); node.parent = parent; }
+        parent.children.splice(parent.children.indexOf(this), 0, node);
+      }
+    }
+    replaceWith(...nodes) { this.before(...nodes); this.remove(); }
     remove() {
       if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
       this.parent = null;
@@ -132,6 +153,14 @@ function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globa
       for (const child of this.children) if (child instanceof Element) child.parent = null;
       this.children = [];
       this.append(...nodes);
+    }
+    cloneNode(deep) {
+      const clone = new Element(this.tag);
+      for (const [key, value] of this.attrs) clone.setAttribute(key, value);
+      clone.className = this.className;
+      clone.textContent = this.textContent;
+      if (deep) clone.append(...this.children.map((child) => child instanceof Element ? child.cloneNode(true) : child));
+      return clone;
     }
     get firstChild() { return this.children[0]; }
     get options() { return this.children.filter((child) => child.tag === 'option'); }
@@ -148,6 +177,11 @@ function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globa
       });
     }
     querySelectorAll(selector) {
+      if (selector.startsWith(':scope > :is(')) {
+        const row = this.children.find((child) => child instanceof Element && child.matches('.top, .card-meta, .pullout-head, .sd-head, .addrs, .stamps'));
+        if (!row) return [];
+        return row.matches('.addrs, .stamps') ? [row] : row.querySelectorAll(':scope > .addrs, .stamps');
+      }
       const direct = selector.startsWith(':scope > ');
       const part = direct ? selector.slice(9) : selector;
       const children = this.children.filter((child) => child instanceof Element);
@@ -209,6 +243,7 @@ function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globa
     Node: Element, TextEncoder, ResizeObserver, location: { hash: '' }, CSS: { escape: String },
     ZtLock: { activeLock: () => null }, matchMedia: () => ({ matches: false }),
     document: {
+      documentElement: { dataset: {} },
       querySelector: (selector) => query(selector)[0] ?? (/^#[\w-]+$|^\.stage-bar$|^\.zoom$|^meta\[/.test(selector) ? element(selector) : null),
       querySelectorAll: query,
       createElement: (tag) => new Element(tag), createElementNS: (_ns, tag) => new Element(tag),
@@ -227,21 +262,33 @@ function mapPage({ width = 1400, height = 1000, bindings = '', setup = '', globa
   const mapStart = sources.app.indexOf('  const map = (() => {');
   const end = sources.app.indexOf('\n    return {\n      render,', mapStart);
   assert.ok(mapStart >= 0 && end > mapStart, 'Map closure');
-  const app = sources.app.slice(0, end) + `
+  let app = sources.app.slice(0, end) + `
     const syncForTest = sync;
     sync = (want, ...args) => { recordSync(want); return syncForTest(want, ...args); };
     globalThis.mapProbe = {
       snapshot: () => ({ view, drawn, hovered, gliding }), els, cull, content, structural,
+      edges: () => edgePlan,
       stageTop: () => stageTop(), cameraTarget, inView,
     };
   ` + sources.app.slice(end);
+  if (observeSky) {
+    const skyStart = app.indexOf('  const sky = (() => {');
+    const skyEnd = app.indexOf('\n    return self;', skyStart);
+    assert.ok(skyStart >= 0 && skyEnd > skyStart, 'Constellation closure');
+    app = app.slice(0, skyEnd) + `
+    const pickForTest = pick;
+    let picks = 0;
+    pick = (event) => { picks++; return pickForTest(event); };
+    globalThis.skyProbe = { pick, picks: () => picks, layout: () => layout, loading: () => loading };
+    ` + app.slice(skyEnd);
+  }
   const page = loadApp('state, map, camera, applyCamera, boot, setMode, renderStage, renderCrossingSource, '
     + 'showPending, pointerLoads, markSpan, paintSpan, spanState: () => spanMark, CONN' + bindings, globals, `
     installTheme = installSteadyHand = installPanZoom = installCommandBar = installKeys = () => {};
     nav.install = () => {};
     hydrateSpreads = renderAskBar = renderTableCount = () => {};
     tableView.render = () => 0;
-    sky.show = () => {};
+    ${observeSky ? '' : 'sky.show = () => {};'}
     ${setup}
   `, app);
   return {
@@ -390,17 +437,108 @@ function connectionStation(id, coord, parent, edge, fields = {}) {
 function asLegacyConnection(tree) {
   return { ...tree, root: tree.tree + '/0', placements: tree.coordinates };
 }
+
+function constellationFixture(extraCards = 0) {
+  const trees = [
+    { tree: 'Book~1', root: 'Book~1', workspace: 'agent', kind: 'connection', title: 'Connections', count: 3 },
+    { tree: '1', root: '1/0', workspace: 'human', kind: 'topic', title: 'Topic', count: 2 },
+    { tree: 'Book', root: 'Book', workspace: 'agent', kind: 'literature', title: 'Book title', count: 2 + extraCards },
+  ];
+  const nodes = [
+    [0, 'Book~1', -1, 'root', 0, 'Connection root', [], []],
+    [1, '1/0', -1, 'root', 0, 'Topic root', [], []],
+    [2, 'Book', -1, 'root', 0, 'Book root', [], []],
+    [0, 'Book~1#1', 0, 'direct', 2, 'First connection', [1, 4], [1, 2]],
+    [2, 'Book/1', 2, 'direct', 12, 'Chapter', [], []],
+    [0, 'Book~1#2', 3, 'side', 0, 'Second connection', [2], [4]],
+    [1, '1/1', 1, 'direct', 0, 'Topic card', [], []],
+  ];
+  let parent = 4;
+  for (let i = 0; i < extraCards; i++) {
+    const idx = nodes.length;
+    nodes.push([2, 'Book/' + (i + 2), parent, 'direct', 0, 'Chapter ' + (i + 2), [], []]);
+    parent = idx;
+  }
+  return { trees, nodes };
+}
+
+function legacyConstellation({ trees, nodes }) {
+  return nodes.map(([treeIdx, address, parent, edge, inbound, title, ordinary, terms]) => {
+    const at = (idx) => nodes[idx][1];
+    return { tree: trees[treeIdx].tree, kind: trees[treeIdx].kind, address, parent: nodes[parent]?.[1] ?? null,
+      edge, inbound, title, links: [...new Set([...ordinary, ...terms])].map(at),
+      term_use_targets: terms.map(at), ordinary_and_term: ordinary.filter((idx) => terms.includes(idx)).map(at) };
+  });
+}
+
+function constellationPage(data, { portable = false } = {}) {
+  const requests = [];
+  const dom = mapPage({ observeSky: true, bindings: ', sky, api, takeOverview, treePrints',
+    setup: 'paintLocks = applyFeatures = () => {};',
+    globals: {
+      window: portable ? { ZtPortable: {} } : {},
+      getComputedStyle: () => ({ getPropertyValue: (name) => name }),
+      async fetch(path) { requests.push(path); return { ok: true, json: async () => data }; },
+    },
+  });
+  const { page, element } = dom;
+  page.state.mode = 'constellation';
+  const canvas = element('#sky');
+  const label = element('#sky-label');
+  label.hidden = true;
+  Object.assign(canvas, { w: 800, height: 600, getBoundingClientRect: () => ({ left: 7, top: 11, width: 800, height: 600 }) });
+  const loading = page.document.createElement('span');
+  loading.className = 'vl-text';
+  element('#sky-loading').append(loading);
+  let path = [], dash = [];
+  const paints = { fills: [], strokes: [], draws: 0 };
+  const ctx = {
+    setTransform() {}, clearRect() { paints.draws++; paints.fills.length = paints.strokes.length = 0; },
+    beginPath() { path = []; },
+    moveTo(...args) { path.push(['move', ...args]); },
+    lineTo(...args) { path.push(['line', ...args]); },
+    quadraticCurveTo(...args) { path.push(['curve', ...args]); },
+    arc(x, y, r) {
+      assert.ok([x, y, r].every(Number.isFinite), 'finite Canvas coordinates and radius');
+      path.push(['arc', x, y, r]);
+    },
+    fill() { paints.fills.push({ path, color: this.fillStyle, alpha: this.globalAlpha }); },
+    stroke() { paints.strokes.push({ path, dash, color: this.strokeStyle }); },
+    setLineDash(value) { dash = Array.from(value); },
+    measureText: (text) => ({ width: text.length * 6 }),
+    fillText() {},
+  };
+  canvas.getContext = () => ctx;
+  const { sky, skyProbe } = page;
+  const cam = page.camera.constellation;
+  return { ...dom, sky, skyProbe, cam, label, canvas, paints, requests,
+    event(x, y) { return { clientX: 407 + cam.x + x * cam.k, clientY: 311 + cam.y + y * cam.k }; },
+    async open() {
+      sky.show();
+      await skyProbe.loading();
+      return skyProbe.layout();
+    },
+  };
+}
 "#,
-        expression,
+        &format!(
+            "Object.fromEntries(Object.entries(({expression})).map(([name, result]) => [name, result ?? null]))"
+        ),
     ) else {
         eprintln!("node is not installed; the frontend checks were not run");
         return;
     };
+    assert_checks(&checks);
+}
+
+fn assert_checks(checks: &Value) {
+    let checks = checks.as_object().expect("named frontend checks");
+    assert!(!checks.is_empty(), "frontend returned no named checks");
     let failed: Vec<_> = checks
-        .as_object()
-        .expect("named frontend checks")
         .iter()
-        .filter_map(|(name, passed)| (passed.as_bool() != Some(true)).then_some(name.as_str()))
+        .filter_map(|(name, passed)| {
+            (passed.as_bool() != Some(true)).then(|| format!("{name} (expected true, got {passed})"))
+        })
         .collect();
     assert!(failed.is_empty(), "frontend checks failed:\n{}", failed.join("\n"));
 }
@@ -805,6 +943,217 @@ fn the_portable_map_reads_resolution_sky_and_places() {
         "tree_role": "literature", "is_filing": true, "can_edit_coordinate": false, "status": "live"}]));
 }
 
+#[test]
+fn m4_packed_constellation_preserves_native_connection_parentage_titles_and_bundles() {
+    check_frontend(r#"await (async () => {
+  const data = constellationFixture();
+  const dom = constellationPage(data);
+  const packed = await dom.open();
+  const legacy = dom.page.ZtLayout.constellation(legacyConstellation(data), data.trees);
+  const positions = (layout) => Array.from(layout.trees, (tree) =>
+    [tree.id, tree.root, tree.x, tree.y, tree.r, tree.angle, tree.title]);
+  const bundles = (edges) => Array.from(edges, ({ a, b, count }) => [a, b, count]);
+  assert.equal(packed.R, legacy.R);
+  assert.deepEqual(positions(packed), positions(legacy));
+  assert.deepEqual(bundles(packed.bundles), bundles(legacy.bundles));
+  assert.deepEqual(bundles(packed.termBundles), bundles(legacy.termBundles));
+  assert.deepEqual(Array.from(packed.byTree.get('Book~1').edges), [0, 3, 3, 5]);
+  assert.equal(packed.depth[5], 2);
+  assert.equal(packed.byAddress.get('Book~1'), 0);
+  assert.equal(packed.rows, data.nodes);
+  for (const [idx, row] of data.nodes.entries()) {
+    const node = legacy.pos.get(row[1]);
+    assert.deepEqual([packed.x[idx], packed.y[idx], packed.depth[idx]], [node.x, node.y, node.depth]);
+  }
+  const { dot } = dom.skyProbe.pick(dom.event(packed.x[5], packed.y[5]));
+  return { 'native Connection Card title and address survive picking': dot?.index === 5
+    && dot.address === 'Book~1#2' && dot.tree === 'Book~1' && dot.title === 'Second connection' };
+})()"#);
+}
+
+#[test]
+fn m4_tree_disc_pick_matches_the_global_row_order_scan() {
+    check_frontend(r#"await (async () => {
+  const dom = constellationPage(constellationFixture());
+  const { skyProbe, cam } = dom;
+  const layout = await dom.open();
+  const [topic, connection, book] = layout.trees;
+  Object.assign(topic, { x: 30, y: 0, r: 25 });
+  Object.assign(connection, { x: 0, y: 0, r: 25 });
+  Object.assign(book, { x: 300, y: 0, r: 25 });
+  layout.x = [0, 30, 300, 25, 325, 15, 17];
+  layout.y.fill(0);
+  Object.assign(cam, { x: 13, y: -21 });
+  const brute = (x, y) => {
+    let best = (11 / cam.k) ** 2;
+    let dot = -1;
+    for (let i = 0; i < layout.rows.length; i++) {
+      const d = (layout.x[i] - x) ** 2 + (layout.y[i] - y) ** 2;
+      if (d < Math.max(best, layout.dotR[i] ** 2)) { best = d; dot = i; }
+    }
+    const tree = layout.trees.find((t) => (t.x - x) ** 2 + (t.y - y) ** 2 <= (t.r + 6) ** 2);
+    return [dot, tree?.id ?? null];
+  };
+  const pickAt = (x, y) => {
+    const { dot, tree } = skyProbe.pick(dom.event(x, y));
+    return [dot?.index ?? -1, tree?.id ?? null];
+  };
+  for (const [name, k, x, y, want] of [
+    ['equal distances in overlapping discs favor the earlier row', 1, 21, 0, [3, '1']],
+    ['a later radius hit replaces the closer earlier row', 1, 15.25, 0, [6, '1']],
+    ['the rim padding accepts a dot beyond the disc at high zoom', 6, 330.5, 0, [4, 'Book']],
+    ['zoomed-out hit radius reaches beyond every hovered disc', 0.2, 80, 0, [1, null]],
+    ['empty sky has no hit', 1, 1000, 1000, [-1, null]],
+  ]) {
+    cam.k = k;
+    assert.deepEqual(brute(x, y), want, name);
+    assert.deepEqual(pickAt(x, y), want, name);
+  }
+  book.nodeIndices = { *[Symbol.iterator]() { throw new Error('scanned a disjoint tree'); } };
+  return { 'disjoint tree dots are skipped': pickAt(21, 0)[0] === 3 };
+})()"#);
+}
+
+#[test]
+fn m4_portable_constellation_fills_and_rings_every_root() {
+    check_frontend(r#"await (async () => {
+  const rules = vm.runInNewContext(sources.portableRules + '\nZtPortableRules;', { URL, TextEncoder });
+  const exported = rules.open({
+    format: 'zt-portable-export', version: 4, exported: { archive_revision: 1 },
+    tree: { id: 'Book', root: 'Book', kind: 'literature', workspace: 'human', title: 'Book' },
+    cards: [
+      { address: 'Book', kind: 'literature', edge: 'root', title: 'Book' },
+      { address: 'Book/1', parent: 'Book', kind: 'regular', edge: 'direct', title: 'Chapter' },
+      { address: 'Foreign', kind: 'literature', edge: 'root', title: 'Mounted foreign root' },
+    ],
+    coordinates: [
+      { coord_id: 'root', coord: 'Book', address: 'Book', state: 'in-package', edge: 'root', is_filing: true },
+      { coord_id: 'c1', coord: 'Book/1', address: 'Book/1', state: 'in-package', edge: 'direct', is_filing: true, parent_coord_id: 'root' },
+      { coord_id: 'mount', coord: 'Book/1|a', address: 'Foreign', state: 'in-package', edge: 'side', is_filing: false, parent_coord_id: 'c1' },
+    ],
+  });
+  const { status, body } = rules.respond(exported, 'GET', '/api/sky');
+  assert.equal(status, 200);
+  const dom = constellationPage(body, { portable: true });
+  const layout = await dom.open();
+  const roots = body.nodes.flatMap((row, index) => row[3] === 'root' ? [index] : []);
+  assert.equal(roots.length, 2);
+  assert.equal(layout.trees.length, 1);
+  const rootArc = (index) => ['arc', layout.x[index], layout.y[index], layout.dotR[index]].join();
+  return {
+    'every root in the portable disc is filled, ringed, and selectable': roots.every((index) =>
+      dom.paints.fills.some(({ path }) => path.length === 1 && path[0].join() === rootArc(index))
+      && dom.paints.strokes.some(({ color, path }) => color === '--paper' && path.length === 1 && path[0].join() === rootArc(index))
+      && dom.skyProbe.pick(dom.event(layout.x[index], layout.y[index])).dot?.index === index),
+  };
+})()"#);
+}
+
+#[test]
+fn m4_constellation_hover_coalesces_and_cancels_animation_frames() {
+    check_frontend(r#"await (async () => {
+  const dom = constellationPage(constellationFixture());
+  const { sky, skyProbe, label, canvas, paints } = dom;
+  const { x, y } = await dom.open();
+  const at = (idx) => dom.event(x[idx], y[idx]);
+  const initialDraws = paints.draws;
+  const initialRequests = dom.frameRequests();
+  sky.hover(at(0));
+  sky.hover(at(1));
+  const latest = at(5);
+  sky.hover(latest);
+  Object.assign(latest, at(1));
+  assert.equal(dom.frameRequests(), initialRequests + 1);
+  assert.equal(skyProbe.picks(), 0);
+  assert.equal(paints.draws, initialDraws);
+  dom.nextFrame();
+  assert.equal(skyProbe.picks(), 1);
+  assert.equal(paints.draws, initialDraws + 1);
+  assert.equal(label.children[1], 'Second connection');
+  assert.equal(canvas.style.cursor, 'pointer');
+
+  sky.hover(at(5));
+  dom.nextFrame();
+  assert.equal(skyProbe.picks(), 2);
+  assert.equal(paints.draws, initialDraws + 1);
+
+  sky.hover(at(1));
+  sky.leave();
+  const afterLeave = paints.draws;
+  assert.equal(dom.frames.size, 0);
+  dom.nextFrame();
+  assert.equal(paints.draws, afterLeave);
+  assert.equal(skyProbe.picks(), 2);
+  assert.equal(label.hidden, true);
+  assert.equal(canvas.style.cursor, '');
+
+  sky.hover(at(1));
+  sky.invalidate();
+  assert.equal(dom.frames.size, 0);
+  dom.nextFrame();
+  return { 'invalidating cancels the queued pick and draw': skyProbe.picks() === 2 && paints.draws === afterLeave };
+})()"#);
+}
+
+#[test]
+fn m4_constellation_batches_dots_and_draws_legacy_nodes_and_link_sprays() {
+    check_frontend(r#"await (async () => {
+  const data = constellationFixture(80);
+  const dom = constellationPage(data);
+  const overview = { trees: data.trees, revision: 7, content_revision: 7, appearance_writes: 0, spread_writes: 0 };
+  dom.page.takeOverview(overview, dom.page.treePrints(overview));
+  const layout = await dom.open();
+  const { fills, strokes } = dom.paints;
+  const filledCircles = (paints) => paints.fills.flatMap((fill) => fill.path.filter(([cmd]) => cmd === 'arc'));
+  assert.equal(fills.length, 3 * data.trees.length);
+  assert.equal(filledCircles(dom.paints).length, data.trees.length + data.nodes.length);
+  const batch = fills.find(({ path }) => path.length > 100);
+  assert.equal(batch.path.length, 81 * 2);
+  for (let i = 0; i < batch.path.length; i += 2) {
+    const [, x, y, r] = batch.path[i + 1];
+    assert.deepEqual(batch.path[i], ['move', x + r, y]);
+  }
+  assert.equal(strokes.flatMap((stroke) => stroke.path).filter(([cmd]) => cmd === 'line').length,
+    data.nodes.length - data.trees.length);
+
+  const { state } = dom.page;
+  state.pointer = 'Book~1';
+  dom.sky.draw();
+  assert.ok(strokes.some((stroke) => stroke.color === '--pointer'
+    && stroke.path.some(([cmd, x, y]) => cmd === 'arc' && x === layout.x[0] && y === layout.y[0])));
+  state.pointer = 'Book~1#1';
+  const sprayEnds = (color) => strokes.filter((stroke) => stroke.color === color)
+    .flatMap((stroke) => stroke.path.filter(([cmd]) => cmd === 'curve').map((entry) => entry.slice(-2)));
+  state.termEdges = false;
+  dom.sky.draw();
+  assert.deepEqual(sprayEnds('--ink-soft'), []);
+  state.termEdges = true;
+  dom.sky.draw();
+  assert.deepEqual(sprayEnds('--link').slice(-2), [1, 4].map((idx) => [layout.x[idx], layout.y[idx]]));
+  assert.deepEqual(sprayEnds('--ink-soft'), [1, 2].map((idx) => [layout.x[idx], layout.y[idx]]));
+  assert.ok(strokes.some(({ color, dash }) => color === '--ink-soft' && dash.length === 2));
+
+  await dom.page.api('tree/style', { tree: 'Book' });
+  await dom.page.api('spreads', { doc: { current: null, spreads: [] } });
+  const sameContent = { ...overview, revision: 8, appearance_writes: 1, spread_writes: 1 };
+  dom.page.takeOverview(sameContent, dom.page.treePrints(sameContent));
+  assert.equal(await dom.open(), layout);
+  assert.equal(dom.requests.filter((path) => path === '/api/sky').length, 1);
+
+  const legacy = constellationPage({
+    trees: data.trees.map(({ tree, ...info }) => ({ ...info, id: tree })), nodes: legacyConstellation(data),
+  }, { portable: true });
+  const legacyLayout = await legacy.open();
+  assert.equal(legacy.paints.fills.length, data.nodes.length + data.trees.length);
+  assert.equal(filledCircles(legacy.paints).length, filledCircles(dom.paints).length);
+  const dot = legacyLayout.byAddress.get('Book~1#2');
+  assert.equal(legacy.skyProbe.pick(legacy.event(dot.x, dot.y)).dot?.title, 'Second connection');
+  const empty = constellationPage({ trees: [], nodes: [] });
+  assert.equal((await empty.open()).packed, true);
+  return { 'empty packed archives draw no circles': filledCircles(empty.paints).length === 0 };
+})()"#);
+}
+
 /// S3 (#241): the Map draws a Card only when it meets the camera's view plus a margin; a Card
 /// straddling the edge is drawn, an empty view draws nothing. The view is the camera's world
 /// rectangle (the plane scales from its top-left corner).
@@ -931,6 +1280,9 @@ fn app_at(root: &Path) -> App {
         charts: Charts::default(),
         snapshots: Snapshots::new(root),
         projections: Projections::installed(),
+        conn_list_cache: Mutex::default(),
+        tree_cache: TreeCache::default(),
+        sky_cache: SkyCache::default(),
     }
 }
 
@@ -1066,6 +1418,9 @@ fn card_read_cache_prevents_rejection_race_and_reuses_places_superset() {
     async fetch(path) {
       const { pathname, searchParams: query } = new URL(path, 'http://test');
       const archive_revision = serverRevision ?? page.state.revision;
+      if (pathname === '/api/overview') {
+        return { ok: true, json: async () => ({ revision: archive_revision, fingerprint: `ov-${archive_revision}`, trees: [{ tree: 'bk', fingerprint: 'tree' }] }) };
+      }
       if (pathname === '/api/connection') return { ok: true, json: async () => ({ trees: [], archive_revision }) };
       if (pathname === '/api/spreads') return { ok: true, json: async () => null };
       if (pathname === '/api/tree') {
@@ -1448,8 +1803,8 @@ fn prints(app: &App) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// S5 (#243): the graph and each tree are the same summaries the Snapshot builds, read from its
-/// cache; the raw answers the server sends are those summaries byte for byte.
+/// S5 (#243) and M3: the graph keeps the Snapshot summaries, and the slim tree hydrates to
+/// the same Card and Coordinate data used by the Map.
 #[test]
 fn cached_graph_and_tree_answers_equal_the_summaries() {
     let temp = archive_with_two_trees();
@@ -1459,7 +1814,35 @@ fn cached_graph_and_tree_answers_equal_the_summaries() {
     assert_eq!(get(&app, "/api/graph", &[])["nodes"], json!(summaries));
     let tree = get(&app, "/api/tree", &[("id", "0")]);
     let members: Vec<Value> = summaries.iter().filter(|s| s["tree"] == "0").cloned().collect();
-    assert_eq!(tree["cards"], json!(members));
+    check_frontend(&format!("({})({tree}, {})", r#"(slim, full) => {
+  const { page } = mapPage({ bindings: ', prepareTree' });
+  const host = slim.homes[slim.tree_id];
+  for (const card of full) card.can_style_card = host.can_style_tree;
+  const legacy = { ...slim, homes: undefined, can_edit_coordinate: undefined, cards: full,
+    coordinates: slim.coordinates.map((row) => {
+      const home = slim.homes[row.home_tree_id];
+      return { ...row, placement_id: row.coord_id, can_edit_placement: slim.can_edit_coordinate,
+        home_tree_key: home.key, home_role: home.role, home_hue: home.hue, can_style_tree: home.can_style_tree };
+    }),
+  };
+  const slimEntry = page.prepareTree(slim);
+  const legacyEntry = page.prepareTree(legacy);
+  const summary = (card) => {
+    const { style_ids, tree_style_id, home_hue, can_style_tree, ...rest } = card;
+    return { ...rest, facet: card.facet ?? null, emphasis: card.emphasis ?? null, level: card.level ?? null,
+      form: card.form ?? null, head: card.head ?? null, term: card.term ?? null,
+      lock: card.lock ?? null, restatement: Boolean(card.restatement) };
+  };
+  const compare = (a, b) => assert.deepEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));
+  compare(slim.cards.map(summary), full.map(summary));
+  compare([...slimEntry.byCoordId.values()], [...legacyEntry.byCoordId.values()]);
+  return {
+    'slim summaries restore Home colors and permissions': slim.cards.every((card) => card.home_hue === host.hue
+      && card.can_style_tree === host.can_style_tree),
+    'the host keeps its appearance metadata': slimEntry.preparedTree.hue === host.hue
+      && slimEntry.preparedTree.can_style_tree === host.can_style_tree,
+  };
+}"#, json!(members)));
     assert_eq!(tree["root"], "0/0");
     assert_eq!(tree["title"], "甲书");
     // The raw path sends exactly these values.
@@ -2074,6 +2457,11 @@ fn crossings_controls_hide_when_empty_and_ignore_hidden_source_filter() {
   const calls = [];
   const visibleCrossings = CONN.visibleCrossings;
   CONN.visibleCrossings = (...args) => { calls.push(args); return visibleCrossings(...args); };
+  const crossingCandidates = CONN.crossingCandidates;
+  CONN.crossingCandidates = (index, drawn, pathOf, sourceId) => {
+    calls.push([index, null, null, true, sourceId]);
+    return crossingCandidates(index, drawn, pathOf, sourceId);
+  };
   tree.crossings = {
     'B~2': {
       tree: 'B~2', tree_id: 'tid-s2', title: 'Crossing subtree',
@@ -2255,23 +2643,28 @@ fn pending_span_hover_and_origin_stripe_stay_consistent() {
   const foreign = stationProbe.els.get('b');
   const layoutNode = stationProbe.snapshot().view.index.get('b');
   const card = connState.outline.card.get('b');
-  const stripeCount = () => foreign.querySelectorAll('.zt-origin-stripe').length;
+  const stripe = foreign.querySelector('.zt-origin-stripe');
+  const face = [...foreign.children];
+  const sameFace = () => foreign.children.length === face.length
+    && face.every((child, i) => foreign.children[i] === child)
+    && foreign.querySelector('.zt-origin-stripe') === stripe;
   const redraw = (extra = {}) => {
     const sig = foreign.dataset.sig;
     stationProbe.content(foreign, card, { ...layoutNode, ...extra }, connState.outline);
     return foreign.dataset.sig !== sig;
   };
-  const flat = stripeCount() === 0;
+  const flat = !!stripe && foreign.style['--zt-origin-color'] === 'var(--tree-ink)'
+    && sources.css.includes('.node.station:not(:is(.focus, .type-hub, .in, .out)) > .zt-origin-stripe { display: none; }');
   connState.linkedIn.add('b');
-  const entering = redraw() && foreign.classList.contains('in') && stripeCount() === 1;
+  const entering = !redraw() && foreign.classList.contains('in') && sameFace();
   connState.linkedIn.delete('b');
   connState.linkedOut.add('b');
-  const outgoing = redraw() && !foreign.classList.contains('in') && foreign.classList.contains('out') && stripeCount() === 1;
+  const outgoing = !redraw() && !foreign.classList.contains('in') && foreign.classList.contains('out') && sameFace();
   connState.linkedOut.delete('b');
-  const unlinked = redraw() && !foreign.classList.contains('out') && stripeCount() === 0;
-  const focused = redraw({ lod: 'focus', role: 'focus' }) && foreign.classList.contains('focus') && stripeCount() === 1;
-  const unfocused = redraw() && !foreign.classList.contains('focus') && stripeCount() === 0;
-  checks['foreign station signatures and stripes follow incoming, outgoing and focus classes'] = flat
+  const unlinked = !redraw() && !foreign.classList.contains('out') && sameFace();
+  const focused = redraw({ lod: 'focus', role: 'focus' }) && foreign.classList.contains('focus') && !!foreign.querySelector('.zt-origin-stripe');
+  const unfocused = redraw() && !foreign.classList.contains('focus') && !!foreign.querySelector('.zt-origin-stripe');
+  checks['CSS follows the highlight classes while the station face and stripe stay attached at the same LOD'] = flat
     && entering && outgoing && unlinked && focused && unfocused;
 
   const indexed = [];
@@ -2305,6 +2698,268 @@ fn pending_span_hover_and_origin_stripe_stay_consistent() {
   checks['culling the hovered element clears the hover and its arcs'] = !stationProbe.els.has('b')
     && stationProbe.snapshot().hovered == null && arcs().length === 0;
   return checks;
+})()"#);
+}
+
+#[test]
+fn m3_neighbor_clicks_keep_unchanged_faces_and_remove_prior_leaving_nodes() {
+    check_frontend(r#"await (async () => {
+  const rows = mapBookRows().filter((row) => row.coord_id !== 'c3');
+  rows.push(mapCoordinate('c3', 'B/3', 'c2', 'direct'), mapCoordinate('c4', 'B/4', 'c3', 'direct'),
+    mapCoordinate('c5', 'B/5', 'c4', 'direct'), mapCoordinate('side', 'B/1|a', 'c1', 'side', { slot: 1 }));
+  const book = integrationTree('B', 7, rows, { content_revision: 7, crossings: {} });
+  book.cards.find((card) => card.address === 'B/4').links = ['B/1'];
+  book.cards.find((card) => card.address === 'B/2').links = ['B/4', 'B/5'];
+  const facePaints = new Map();
+  const dom = integrationPage(({ endpoint, query }) => {
+    if (endpoint === 'tree') return frontendResponse(book);
+    if (endpoint === 'card') {
+      const at = query.get('at');
+      const summary = book.cards.find((card) => card.address === at);
+      return frontendResponse(integrationCard(at, 'B', 7, {
+        content_revision: 7, card_id: summary.card_id,
+        outbound: summary.links.map((address) => ({ address })),
+        inbound_near: at === 'B/1' ? ['B/4'] : [],
+      }));
+    }
+    throw new Error('Unexpected Map request: ' + endpoint);
+  }, {
+    globals: { recordFacePaint: (el) => facePaints.set(el, (facePaints.get(el) ?? 0) + 1) },
+    setup: `
+      renderStage = () => map.render();
+      const paint = applyCardAppearance;
+      applyCardAppearance = (el, ...args) => { recordFacePaint(el); return paint(el, ...args); };
+    `,
+  });
+  const { page } = dom;
+  const { state, mapProbe: probe, ZtLayout: L, CONN } = page;
+  let outlines = 0, indexes = 0, candidates = 0;
+  const coordinateOutline = L.coordinateOutline;
+  const crossingIndex = CONN.crossingIndex, crossingCandidates = CONN.crossingCandidates;
+  L.coordinateOutline = (...args) => { outlines++; return coordinateOutline(...args); };
+  CONN.crossingIndex = (...args) => { indexes++; return crossingIndex(...args); };
+  CONN.crossingCandidates = (...args) => { candidates++; return crossingCandidates(...args); };
+  state.crossEdges = true;
+  dom.catalog({ ...integrationOverview(7, book), content_revision: 7 });
+  await dom.go('#/card/B%2F1');
+  const prepared = state.prepared;
+  const side = probe.els.get('side');
+  const incoming = probe.els.get('c4'), context = probe.els.get('c5');
+  assert.ok(side && incoming && context && outlines === 1 && indexes === 1);
+  assert.ok(incoming.classList.contains('in') && context.classList.contains('role-context'));
+  const watched = [...probe.els].map(([id, el]) => {
+    const { lod, folded } = probe.snapshot().view.index.get(id);
+    const children = [...el.children];
+    const replace = el.replaceChildren.bind(el);
+    const entry = { id, el, lod, folded, children, rebuilds: 0, paints: facePaints.get(el) };
+    el.replaceChildren = (...args) => { entry.rebuilds++; return replace(...args); };
+    return entry;
+  });
+  probe.els.get('c2').emit('click');
+  assert.equal(dom.location.hash, '#/card/B%2F2');
+  await page.route();
+  assert.equal(probe.snapshot().view.focus, 'c2');
+  const stable = watched.filter(({ id, el, lod, folded }) => {
+    const n = probe.snapshot().view.index.get(id);
+    return probe.els.get(id) === el && n?.lod === lod && n.folded === folded;
+  });
+  const facePreserved = stable.some(({ el }) => el === incoming) && stable.some(({ el }) => el === context)
+    && stable.every(({ el, children, rebuilds, paints }) => rebuilds === 0 && facePaints.get(el) === paints
+      && children.length === el.children.length
+      && children.every((child, i) => child === el.children[i]));
+  const classesChanged = !incoming.classList.contains('in') && incoming.classList.contains('out')
+    && context.classList.contains('out') && context.classList.contains('role-linked');
+  const leaving = side.classList.contains('leaving') && side.isConnected;
+  const beforeFrame = candidates;
+  assert.ok(probe.snapshot().gliding);
+  dom.nextFrame(16);
+  const geometryOnly = candidates === beforeFrame;
+
+  probe.els.get('c1').emit('click');
+  assert.equal(dom.location.hash, '#/card/B%2F1');
+  await page.route();
+  const cleared = !side.isConnected && probe.els.get('side')?.isConnected;
+  const beforeCull = candidates;
+  dom.nextFrame(370);
+  return {
+    'neighbor clicks apply Link and role classes without rebuilding unchanged faces': facePreserved && classesChanged,
+    'both clicks reuse the prepared Literature outline and crossing index': outlines === 1 && indexes === 1
+      && state.prepared.outline === prepared.outline && state.prepared.crossIndex === prepared.crossIndex,
+    'the next click removes the previous leaving face before its timer': leaving && !!cleared,
+    'the glide selects crossings only at preparation and on the final cull': geometryOnly && candidates === beforeCull + 1,
+  };
+})()"#);
+}
+
+#[test]
+fn m3_crossing_candidates_keep_full_projection_order_lanes_and_endpoints() {
+    check_frontend(r#"(() => {
+  const dom = mapPage({ bindings: ', prepareTree, setMapTree' });
+  const { page } = dom;
+  const { state, map, mapProbe: probe, CONN, ZtLayout: L } = page;
+  const rows = [...mapBookRows().map((row) => row.coord_id === 'c3' ? { ...row, coord: 'B/2|a', parent_coord_id: 'c2' } : row),
+    mapCoordinate('c4', 'B/3', 'c2', 'direct'), mapCoordinate('c5', 'B/4', 'c4', 'direct')];
+  const station = (coord_id, ...target_coord_ids) => ({ coord_id, target_coord_ids });
+  const line = (connection_id, from_coord_id, to_coord_id, from, to) => ({
+    kind: 'connection', connection_id, from_coord_id, to_coord_id, from, to, direction: 'directed',
+    from_coord: `B~1/${from_coord_id}`, to_coord: `B~1/${to_coord_id}`,
+  });
+  const crossings = {
+    'B~1': { tree_id: 'tid-s1', stations: [station('s1', 'c1', 'c3'), station('s2', 'c2'),
+      station('s3', 'c3'), station('s4', 'c3'), station('s5', 'c4'), station('s6', 'c5')], exits_by_coord: { s1: 2 },
+      lines: [line('pair', 's1', 's2', 'B/1', 'B/2'), line('parallel', 's2', 's1', 'B/2', 'B/1'),
+        line('loop', 's3', 's4', 'B/2|a', 'B/2|a'), line('offscreen', 's5', 's6', 'B/3', 'B/4')] },
+    'B~2': { tree_id: 'tid-s2', stations: [station('t1', 'c1', 'c3'), station('t2', 'c2')],
+      lines: [line('third lane', 't1', 't2', 'B/1', 'B/2'), line('legacy paths', 't3', 't4', 'B/2|a', 'B/3')] },
+  };
+  const entry = page.prepareTree(integrationTree('B', 7, rows, { crossings }));
+  page.setMapTree(entry);
+  mapFocus(state, 'c2');
+  state.crossEdges = true;
+  map.render();
+  assert.ok(['c1', 'c2', 'c3', 'c4', 'c5'].every((id) => probe.els.has(id)));
+  assert.equal(CONN.exitsAt(entry.crossIndex, 'c3')[0].stations.join(), 's1');
+  assert.equal(CONN.exitsAt(entry.crossIndex, 'c3')[0].n, 2);
+
+  const fullScan = CONN.visibleCrossings;
+  let scanCalls = 0;
+  CONN.visibleCrossings = (...args) => { scanCalls++; return fullScan(...args); };
+  const snapshot = () => Array.from(probe.edges().filter((edge) => edge.key.startsWith('x')),
+    ({ key, from, to, lane, path }) => [key, from, to, lane, path.getAttribute('d')]);
+  const oracle = (source) => {
+    const { view, drawn, hovered } = probe.snapshot();
+    const resolve = (ids, path, id) => ids.length ? ids : [entry.byCoord.get(path) ?? path, id];
+    const choose = (ids, skip) => [view.focus, hovered, ...ids]
+      .find((id) => id !== skip && ids.includes(id) && drawn.has(id));
+    return Array.from(fullScan(entry.crossIndex, view.focus, hovered, true, source)).flatMap((line) => {
+      const starts = resolve(line.fromTargets, line.from, line.fromId);
+      const ends = resolve(line.toTargets, line.to, line.toId);
+      let from = choose(starts);
+      const to = choose(ends, from) || choose(ends);
+      if (from === to) from = choose(starts, to) || from;
+      if (!(drawn.has(from) && drawn.has(to) && (probe.els.has(from) || probe.els.has(to)))) return [];
+      const a = drawn.get(from), b = drawn.get(to), loop = from === to;
+      const lane = 40 + 14 * line.lane;
+      return [[line.key, from, to, lane, L.linkArc(loop ? { ...a, y: a.y - 5 } : a, loop ? { ...b, y: b.y + 5 } : b, lane)]];
+    });
+  };
+  probe.els.get('c3').emit('pointerenter');
+  dom.nextFrame();
+  // Keep two endpoints in the lens geometry but outside the drawn set.
+  for (const id of ['c4', 'c5']) probe.els.delete(id);
+  for (const source of [null, 'tid-s1', 'tid-s2', 'missing']) {
+    state.crossSourceTreeId = source;
+    map.repaintCrossings();
+    assert.deepEqual(snapshot(), oracle(source));
+    if (source === null) {
+      const edges = snapshot();
+      assert.equal(edges.length, 5);
+      assert.ok(edges.some(([key, from, to]) => key.includes('pair') && from === 'c3' && to === 'c2'));
+      assert.ok(edges.some(([key, from, to]) => key.includes('loop') && from === 'c3' && to === 'c3'));
+      assert.ok(edges.some(([key, , , lane]) => key.includes('third lane') && lane === 68));
+    }
+  }
+  return { 'the drawn-endpoint overlay matches the full scan without calling it': scanCalls === 0 };
+})()"#);
+}
+
+#[test]
+fn m3_slim_tree_bindings_render_safe_seal_clones_and_invalidate_svg_updates() {
+    check_frontend(r#"await (async () => {
+  let parses = 0;
+  const parsed = (tagName, attrs, children = []) => ({
+    tagName, namespaceURI: null, nodeType: 1, children, childNodes: children,
+    attributes: Object.entries(attrs).map(([name, value]) => ({ name, value, namespaceURI: null })),
+    getAttribute: (name) => attrs[name] ?? null, hasAttribute: (name) => Object.hasOwn(attrs, name),
+  });
+  class DOMParser {
+    parseFromString(markup, type) {
+      assert.equal(type, 'image/svg+xml');
+      parses++;
+      const circle = parsed('circle', { cx: '12', cy: '12', r: markup.match(/r="(\d+)"/)[1] });
+      return { documentElement: parsed('svg', { viewBox: '0 0 24 24' }, [circle]) };
+    }
+  }
+  const icon = (r) => `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="${r}"/></svg>`;
+  const star = { style_id: 'star', name: 'Star', svg: icon(6) };
+  const book = integrationTree('B', 7, mapBookRows(), { content_revision: 6,
+    homes: { 'tid-B': { key: 'B', role: 'literature', hue: 165, can_style_tree: true } } });
+  const overview = { ...integrationOverview(7, { ...book }), content_revision: 6,
+    appearance_writes: 1, styles: { star } };
+  const dom = integrationPage(({ endpoint, query }) => {
+    switch (endpoint) {
+      case 'tree': return frontendResponse(book);
+      case 'card': return frontendResponse(integrationCard('B/1', 'B', 7, { content_revision: 6, card_id: 'c1' }));
+      case 'connection': return frontendResponse({ archive_revision: 7, content_revision: 6, trees: [] });
+      case 'spreads': return frontendResponse(null);
+      case 'styles':
+        assert.equal(query.get('bindings'), '1');
+        return frontendResponse({ styles: { star }, card_styles: { c1: ['star'], c2: ['star'] }, tree_styles: {},
+          archive_revision: 7, content_revision: 6, appearance_writes: 1 });
+      default: throw new Error('Unexpected seal request: ' + endpoint);
+    }
+  }, { globals: { DOMParser }, bindings: ', commitAppearance, sealTemplates', setup: 'renderStage = () => map.render();' });
+  const { page } = dom;
+  await page.refresh(overview);
+  await dom.go('#/card/B%2F1');
+  const cards = ['c1', 'c2'].map((id) => page.mapProbe.els.get(id));
+  assert.ok(cards.every(Boolean));
+  const seals = () => cards.map((face) => face.querySelector('.zt-card-seal')?.firstChild);
+  const [first, second] = seals();
+  const template = page.sealTemplates.get('star')?.node;
+  const cloned = parses === 1 && first !== second && [first, second].every((svg) => svg && svg !== template
+    && svg.firstChild.getAttribute('r') === '6');
+  await page.commitAppearance('style', { style: { ...star, svg: icon(9) }, archive_revision: 8,
+    content_revision: 6, appearance_writes: 2 });
+  const updated = parses === 2 && page.sealTemplates.get('star')?.node !== template
+    && seals().every((svg) => svg?.firstChild.getAttribute('r') === '9');
+  await page.commitAppearance('delete', { style_id: 'star', archive_revision: 9, content_revision: 6, appearance_writes: 3 });
+  return {
+    'a live slim tree hydrates its sparse bindings during refresh': dom.requests.filter((req) => req.path === '/api/styles?bindings=1').length === 1,
+    'the same safe icon is parsed once and cloned for each face': cloned,
+    'changing the definition reparses once and updates both faces': updated,
+    'deleting the definition releases its SVG template': !page.sealTemplates.has('star') && seals().every((svg) => !svg),
+  };
+})()"#);
+}
+
+#[test]
+fn m3_repeated_foreign_mount_uses_the_host_inbound_index_past_reader_cap() {
+    check_frontend(r#"(() => {
+  const dom = mapPage({ bindings: ', prepareTree, setMapTree' });
+  const { page, element } = dom;
+  const { state, map, mapProbe: probe } = page;
+  const home = 'Other/1';
+  const mount = { card_id: 'shared', home_address: home, home_tree_id: 'tid-other',
+    is_filing: false, origin: 'mount', places: 3 };
+  const rows = mapBookRows().map((row) => ['c1', 'c3'].includes(row.coord_id) ? { ...row, ...mount } : row);
+  rows.push(mapCoordinate('local', 'B/3', 'c2', 'direct', { home_tree_id: 'tid-B' }));
+  const book = integrationTree('B', 7, rows, { can_edit_coordinate: true,
+    homes: { 'tid-B': { key: 'B', role: 'literature', hue: 165, can_style_tree: true },
+      'tid-other': { key: 'Other', role: 'literature', hue: 225, can_style_tree: false } },
+    coordinate_cards: { [home]: { address: home, card_id: 'shared', home_tree_id: 'tid-other', title: 'Repeated mount' } },
+  });
+  Object.assign(book.cards.find((card) => card.address === 'B/3'), {
+    links: [home], term_use_targets: [home], ordinary_and_term: [home],
+  });
+  const entry = page.prepareTree(book);
+  page.setMapTree(entry);
+  const reverse = [...Array.from({ length: 50 }, (_, i) => ({ address: `Elsewhere/${i + 1}` })), { address: 'B/3' }];
+  state.card = integrationCard(home, 'Other', 7, { card_id: 'shared', inbound: reverse.slice(0, 50), inbound_near: null });
+  state.activeCoordId = 'c3';
+  state.termEdges = true;
+  map.render();
+  const local = probe.els.get('local');
+  return {
+    'slim foreign summaries and occurrences take their own Home metadata':
+      book.coordinate_cards[home].home_tree_key === 'Other' && book.coordinate_cards[home].links.length === 0
+      && entry.byCoordId.get('c3').home_hue === 225 && entry.byCoordId.get('c3').can_style_tree === false
+      && entry.byCoordId.get('c3').can_edit_coordinate === true,
+    'the Map discovers the 51st reverse link and retargets its ordinary and Term arcs to the repeated mount':
+      !!local?.classList.contains('in') && entry.byHome.get(home) === 'c1' && [...entry.localInbound.get(home)].join() === 'local'
+      && probe.edges().filter(({ from, to }) => from === 'local' && to === 'c3').length === 2
+      && element('#edges').querySelectorAll('.e-link.in, .e-term.in').length === 2,
+  };
 })()"#);
 }
 
@@ -2795,6 +3450,9 @@ fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
     { home_address: 'B~1#9', card_id: 'B~1#9', origin: 'native' });
   const newRow = { ...native, coord: 'B~1/1', parent_coord_id: 's-root' };
   const legacy = integrationPage(({ endpoint, body, query }) => {
+    if (endpoint === 'overview') return frontendResponse(integrationOverview(legacyRevision, book(legacyRevision), host(legacyRevision)));
+    if (endpoint === 'spreads') return frontendResponse({ current: null, spreads: [] });
+    if (body?.tool === 'list_connection_trees') return frontendResponse({ trees: [host(legacyRevision)], archive_revision: legacyRevision });
     if (endpoint === 'tree' && query.get('view') === 'stations') {
       return frontendResponse({ tree: 'B~1', kind: 'connection', cards: host(legacyRevision).cards });
     }
@@ -2831,9 +3489,10 @@ fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
     legacy.requests[0]?.path === '/api/resolve?at=place%3As-nat'
     && legacy.requests[1]?.body?.tool === 'list_coordinates' && legacy.requests[1].body.args.at === 'place:s-nat'
     && legacy.requests.some((req) => req.path === '/api/tree?id=B~1&view=stations')
-    && firstPages.join() === '1,2' && legacy.page.state.conn?.stationId === 's-nat';
+    && firstPages[0] === 1 && firstPages.slice(1).includes(2) && legacy.page.state.conn?.stationId === 's-nat';
+  const cursors = legacy.requests.flatMap((req) => req.body?.args.cursor ? [req.body.args.cursor] : []);
   checks['a stale legacy cursor discards the partial tree and publishes only the coherent retry'] =
-    legacy.requests.filter((req) => req.body?.args.cursor).map((req) => req.body.args.cursor).join() === '1:5000,2:5000'
+    cursors[0] === '1:5000' && cursors.slice(1).includes('2:5000')
     && published.length > 0 && published.every((rev) => rev === 2) && retried?.archive_revision === 2
     && retried.byCoordId?.size === 2 && retried.byCoordId.has('s-root') && retried.byCoordId.has('s-nat')
     && !retried.byCoordId.has('s-old') && legacy.page.state.conn?.tree.archive_revision === 2
@@ -3030,7 +3689,7 @@ fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
     appearances.length === 0 && dom.requests.length === beforeWarm;
 
   const switcher = dom.element('#subtree-switcher');
-  const drawers = dom.element('#connection-drawers');
+  const drawers = dom.element('#literature-drawers');
   const tabs = () => switcher.querySelectorAll('button.subtree-tab');
   const active = () => tabs().find((button) => button.getAttribute('aria-current') === 'location')?.dataset.tree;
   await dom.go('#/card/B');
@@ -3043,12 +3702,12 @@ fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
   const sameTabs = () => tabs().length === tabNodes.length && tabs().every((tab, i) => tab === tabNodes[i]);
   const sameDrawers = () => drawers.children.length === drawerNodes.length
     && drawers.children.every((drawer, i) => drawer === drawerNodes[i]);
-  const humanDrawer = drawers.querySelector('[data-tree="B~1"]');
+  const humanDrawer = drawers.querySelector('[data-subtree="B~1"]');
   await dom.go('#/conn/B~1');
   checks['book to same-workspace subtree toggles the active tab in place and keeps the strip scrolled'] =
     sameTabs() && switcher.querySelector('.subtree-tabs') === originalStrip && originalStrip.scrollLeft === 40
     && active() === 'B~1' && tabNodes[0].getAttribute('aria-current') == null;
-  const onSubtree = sameDrawers() && humanDrawer?.classList.contains('on');
+  const onSubtree = sameDrawers() && !!humanDrawer?.classList.contains('on');
   await dom.go('#/card/B');
   checks['the Cabinet toggles the active drawer in place within the same workspace'] =
     onSubtree && sameDrawers() && !humanDrawer.classList.contains('on');
@@ -3079,12 +3738,11 @@ fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
     workspace: 'agent', places: [siblingHost.byCoordId.get('s2-root')],
   })));
   await openingSibling;
-  const agentDrawer = drawers.querySelector('[data-tree="B~2"]');
   checks['the agent subtree stays in the book switcher and selects the agent Cabinet'] =
     sameTabs() && active() === 'B~2' && state.workspace === 'agent'
     && state.conn?.stationId === 's2-root' && !siblingTab.classList.contains('pending-target')
     && dom.element('#workspace-switch').querySelector('button.agent[aria-selected="true"]') != null
-    && agentDrawer?.classList.contains('on') && !drawers.querySelector('[data-tree="B~1"]');
+    && !drawers.querySelector('[data-subtree="B~2"]') && !drawers.querySelector('[data-subtree="B~1"]');
   const add = switcher.querySelector('button.add');
   const currentHost = state.conn?.tree;
   if (currentHost && add) {
@@ -3127,6 +3785,707 @@ fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
   checks['deleting the active subtree returns to its renamed parent by immutable tree ID'] =
     deletingActive && parentHash === '#/card/Renamed' && state.card?.address === 'Renamed' && state.tree?.tree_id === 'tid-B';
   return checks;
+})()"#);
+}
+
+#[test]
+fn integration_appearance_clicks_patch_mounted_cards_and_keep_warm_books() {
+    check_frontend(r#"await (async () => {
+  const checks = {};
+  const star = { style_id: 'star', name: 'Star', workspace: 'human', svg: '<svg/>', edge: '#125678' };
+  const surface = { style_id: 'paper', name: 'Paper', workspace: 'human', svg: null, fill: '#ddffee' };
+  const definitions = { star, paper: surface };
+  let revision = 1, appearanceWrites = 0, markdown = 0, mapFacePaints = 0;
+  let ids = [], treeStyle = null;
+  const stamp = () => ({ archive_revision: revision, content_revision: 1, appearance_writes: appearanceWrites });
+  const mounted = { card_id: 'shared', home_address: 'B~1#1', home_tree_key: 'B~1', home_tree_id: 'tid-B~1',
+    home_role: 'connection', is_filing: false, can_style_card: true, places: 3 };
+  const rows = mapBookRows().map((row) => ['c1', 'c3'].includes(row.coord_id) ? { ...row, ...mounted } : row);
+  const otherRows = mapBookRows('Other').slice(0, 1).map((row) => ({ ...row, coord_id: 'other-root', card_id: 'other-card' }));
+  const book = () => ({ ...integrationTree('B', revision, rows), ...stamp(), styles: definitions });
+  const other = () => ({ ...integrationTree('Other', revision, otherRows), ...stamp() });
+  const home = () => ({ ...integrationTree('B~1', revision), ...stamp(), subtree_num: 1,
+    attached_tree_id: 'tid-B', attached_to: 'B', tree_style_id: treeStyle, can_style_tree: true, native: 1, mounted: 0 });
+  const overview = () => ({ ...integrationOverview(revision, book(), other()), content_revision: 1,
+    appearance_writes: appearanceWrites, spread_writes: 0, reset_gen: 0, styles: definitions });
+  const dom = integrationPage(({ endpoint, body, query }) => {
+    switch (endpoint) {
+      case 'tree': return frontendResponse(query.get('id') === 'B' ? book() : other());
+      case 'card': {
+        const at = query.get('at');
+        const shared = at === 'B~1#1';
+        return frontendResponse(integrationCard(at, shared ? 'B~1' : at, revision, {
+          ...stamp(), card_id: shared ? 'shared' : at === 'B' ? 'r0' : 'other-card',
+          style_ids: shared ? ids : [], can_style_card: true, kind: 'regular', context: 'regular',
+          authored_fingerprint: at, body: 'Body of ' + at, html: '<p>Body</p>',
+        }));
+      }
+      case 'connection':
+        assert.equal(body.tool, 'list_connection_trees');
+        return frontendResponse({ ...stamp(), trees: [home()] });
+      case 'spreads': return frontendResponse({ current: null, spreads: [] });
+      case 'styles':
+        return frontendResponse(query.has('bindings')
+          ? { ...stamp(), styles: definitions, card_styles: { shared: ids },
+              tree_styles: treeStyle ? { 'tid-B~1': treeStyle } : {} }
+          : { ...stamp(), styles: Object.values(definitions) });
+      case 'styles/create':
+        definitions.core = { ...body, style_id: 'core' };
+        revision++; appearanceWrites++;
+        return frontendResponse({ ...stamp(), style: definitions.core, changed: true });
+      case 'styles/update':
+        if (body.name === 'Conflict') {
+          return frontendResponse({ error: 'Definition conflicts', code: 'surface_style_conflict', count: 1 }, 409);
+        }
+        definitions[body.style_id] = { ...definitions[body.style_id], ...body };
+        revision++; appearanceWrites++;
+        return frontendResponse({ ...stamp(), style: definitions[body.style_id], changed: true });
+      case 'styles/delete':
+        delete definitions[body.style_id];
+        ids = ids.filter((id) => id !== body.style_id);
+        revision++; appearanceWrites++;
+        return frontendResponse({ ...stamp(), style_id: body.style_id, changed: true });
+      case 'card/styles/add':
+      case 'card/styles/remove':
+      case 'card/surface':
+        assert.equal(body.at, 'shared');
+        if (body.style_id === 'core') {
+          definitions.peer = { ...surface, style_id: 'peer', name: 'Peer surface', fill: '#eeeecc' };
+          ids = ['peer'];
+          revision += 2; appearanceWrites += 2;
+          return frontendResponse({ error: 'Attachment refused', code: 'surface_style_conflict' }, 409);
+        }
+        if (endpoint === 'card/styles/add') ids = [...ids, body.style_id];
+        else if (endpoint === 'card/styles/remove') ids = ids.filter((id) => id !== body.style_id);
+        else ids = [...ids.filter((id) => definitions[id]?.svg != null), ...(body.style_id ? [body.style_id] : [])];
+        revision++; appearanceWrites++;
+        return frontendResponse({ ...stamp(), card_id: 'shared', style_ids: ids, changed: true });
+      case 'tree/style':
+        assert.equal(body.tree, 'tid-B~1');
+        treeStyle = body.style_id;
+        revision++; appearanceWrites++;
+        return frontendResponse({ ...stamp(), tree_id: body.tree, style_id: treeStyle, changed: true });
+      default: throw new Error('Unexpected appearance request: ' + endpoint);
+    }
+  }, {
+    cabinet: true,
+    bindings: ', openCardStyle, openTreeAppearance, appearance, spreads, renderedCards, writeAppearance',
+    globals: {
+      recordMarkdown: () => { markdown++; },
+      recordMapFacePaint: () => { mapFacePaints++; },
+      ZtLock: { activeLock: () => null, refusalText: () => null, writeGate: () => ({ allowed: true }), cardState: () => null },
+    },
+    setup: `
+      paintReader = renderReader;
+      renderStage = () => { if (state.mode === 'map') map.render(); renderSubtreeSwitcher(literatureContext()); };
+      buildSafeSvg = (markup) => markup ? svg('svg', {}) : null;
+      const paintFace = applyCardAppearance;
+      applyCardAppearance = (el, ...args) => {
+        if (el.matches('.node')) recordMapFacePaint();
+        return paintFace(el, ...args);
+      };
+      bodyNodes = () => { recordMarkdown(); return h('p', { text: 'Markdown' }); };
+      wireMarkdown = wireUnitReader = paintDistant = requestDistant = () => {};
+    `,
+  });
+  const { state, map, mapProbe, preparedTrees, renderedCards, readTree, refresh, spreads, appearance,
+    openCardStyle, openTreeAppearance, writeAppearance, setMode } = dom.page;
+  dom.catalog(overview());
+  await refresh(overview());
+  await dom.go('#/card/Other');
+  const warmBook = preparedTrees.get('Other');
+  await readTree('B', 1);
+  await dom.go('#/place/c1');
+  dom.nextFrame();
+  assert.equal(state.card?.card_id, 'shared');
+  const reader = dom.element('#reader'), overlay = dom.element('#overlay');
+  const instances = ['c1', 'c3'].map((id) => mapProbe.els.get(id));
+  assert.ok(instances.every(Boolean), 'both mounts must already be drawn');
+  const head = reader.querySelector('.card-head');
+  const md = reader.querySelector('.md');
+  const drawer = dom.element('#literature-drawers').querySelector('[data-subtree="B~1"]');
+  const switcher = dom.element('#subtree-switcher');
+  const tab = switcher.querySelector('[data-tree-id="tid-B~1"]');
+  assert.ok(head && md && drawer && tab);
+  const renders = markdown, cache = [...renderedCards];
+  spreads.flush = () => { throw new Error('Style writes must skip the Spread flush'); };
+  const sameBody = () => markdown === renders && reader.querySelector('.md') === md && reader.querySelector('.card-head') === head
+    && cache.every(([key, value]) => renderedCards.get(key) === value);
+  const click = async (button, routes) => {
+    assert.ok(button, routes);
+    const from = dom.requests.length;
+    button.emit('click');
+    await new Promise(setImmediate);
+    assert.equal(dom.requests.slice(from).map((request) => request.body ? request.endpoint : request.path).join(), routes);
+    assert.ok(sameBody());
+  };
+  const faces = [...instances, head];
+  const choice = (label) => overlay.querySelector(`.zt-style-option[aria-label="${label}"]`);
+  await openCardStyle(state.card);
+  await click(choice('Star'), 'card/styles/add');
+  checks['one seal POST styles both mounts and the Reader head'] =
+    faces.every((el) => el.querySelector('.zt-card-seal')?.getAttribute('aria-label') === 'Star');
+  let rebuiltMounts = 0;
+  for (const el of instances) {
+    const replace = el.replaceChildren.bind(el);
+    el.replaceChildren = (...children) => { rebuiltMounts++; return replace(...children); };
+  }
+  const paintsAfterPatch = mapFacePaints;
+  map.render();
+  checks['the first Map render after a seal patch preserves both mount faces and skips appearance work'] =
+    rebuiltMounts === 0 && mapFacePaints === paintsAfterPatch;
+  await click(choice('Paper'), 'card/surface');
+  checks['one surface POST tints every mounted face in place'] =
+    faces.every((el) => el.style['--zt-fill'] === surface.fill) && ['c1', 'c3'].every((id, i) => mapProbe.els.get(id) === instances[i]);
+  await openTreeAppearance(home());
+  await click(overlay.querySelector('.zt-tree-appearance').querySelector('.zt-style-option[aria-label="Star"]'), 'tree/style');
+  checks['the Home seal is deduplicated and the existing drawer and tab take its ink'] =
+    faces.every((el) => el.querySelector('.zt-home-seal') && !el.querySelector('.zt-card-seal'))
+    && drawer.style['--tree-ink'] === star.edge && tab.style['--tree-ink'] === star.edge;
+  await openTreeAppearance(home());
+  await click(choice('Automatic palette'), 'tree/style');
+  checks['clearing a Tree style removes its inline ink and restores the Card seals'] =
+    faces.every((el) => el.querySelector('.zt-card-seal') && !el.querySelector('.zt-home-seal'))
+    && drawer.style['--tree-ink'] === undefined && tab.style['--tree-ink'] === undefined
+    && drawer === dom.element('#literature-drawers').querySelector('[data-subtree="B~1"]')
+    && tab === dom.element('#subtree-switcher').querySelector('[data-tree-id="tid-B~1"]');
+  const unrelated = mapProbe.els.get('c2');
+  assert.ok(unrelated && unrelated.dataset.appliedStyles === '');
+  let unrelatedMutations = 0;
+  for (const [target, methods] of [[unrelated, ['replaceChildren', 'append', 'removeAttribute']],
+    [unrelated.style, ['setProperty', 'removeProperty']]]) {
+    for (const method of methods) {
+      const mutate = target[method].bind(target);
+      target[method] = (...args) => { unrelatedMutations++; return mutate(...args); };
+    }
+  }
+  const fill = '#ffeecc';
+  await writeAppearance('update', 'styles/update', { style_id: 'paper', fill });
+  const definitionUpdated = faces.every((el) => el.style['--zt-fill'] === fill);
+  await writeAppearance('delete', 'styles/delete', { style_id: 'paper' });
+  checks['updating and deleting a definition patches only matching faces and keeps Reader Markdown'] =
+    definitionUpdated && faces.every((el) => el.style['--zt-fill'] === undefined)
+    && unrelatedMutations === 0 && rebuiltMounts === 0 && sameBody();
+
+  await openTreeAppearance(home());
+  await click(overlay.querySelector('.zt-tree-appearance').querySelector('.zt-style-option[aria-label="Star"]'), 'tree/style');
+  const hiddenTab = switcher.querySelector('[data-tree-id="tid-B~1"]');
+  hiddenTab.closest = (selector) => selector === '[hidden]' && switcher.hidden ? switcher : null;
+  setMode('table');
+  assert.ok(switcher.hidden);
+  const newInk = '#654321';
+  await writeAppearance('update', 'styles/update', { style_id: 'star', edge: newInk, name: 'Renamed Star' });
+  const hiddenInkUpdated = hiddenTab.style['--tree-ink'] === newInk;
+  setMode('map');
+  const shownTab = switcher.querySelector('[data-tree-id="tid-B~1"]');
+  checks['a definition change reaches hidden subtree tabs and keeps their ink and seals on return to Map'] =
+    hiddenInkUpdated && !switcher.hidden && shownTab.style['--tree-ink'] === newInk
+    && shownTab.querySelector('.zt-home-seal')?.getAttribute('aria-label') === 'Renamed Star';
+  await openTreeAppearance(home());
+  await click(choice('Automatic palette'), 'tree/style');
+  await click(choice('Star'), 'card/styles/remove');
+  checks['removing the seal clears every visible occurrence'] = faces.every((el) => !el.querySelector('.zt-seals'));
+  await click(overlay.querySelector('[aria-label="Create and apply Core"]'), 'styles/create,card/surface,/api/styles?bindings=1');
+  checks['a picker conflict reconciles the list and mounted faces while preserving a successful starter creation'] =
+    appearance.definitions.has('core') && !appearance.cardBindings.get('shared').includes('core')
+    && overlay.querySelector('.zt-style-picker').querySelector('.msg').textContent === 'Attachment refused'
+    && choice('Peer surface')?.getAttribute('aria-checked') === 'true'
+    && faces.every((el) => el.style['--zt-fill'] === '#eeeecc');
+  overlay.querySelector('[aria-label="Edit Peer surface"]').emit('click');
+  const editor = overlay.querySelector('.zt-style-editor');
+  editor.querySelector('input[type="text"]').value = 'Conflict';
+  const beforeEditor = dom.requests.length;
+  editor.querySelector('form').emit('submit');
+  await new Promise(setImmediate);
+  checks['a style editor conflict keeps the draft open and requests authoritative bindings'] =
+    editor.isConnected && editor.querySelector('.msg').textContent.includes('Definition conflicts')
+    && dom.requests.slice(beforeEditor).map(({ path }) => path).join() === '/api/styles/update,/api/styles?bindings=1'
+    && choice('Peer surface')?.getAttribute('aria-checked') === 'true';
+  editor.querySelectorAll('button.btn').find((button) => button.textContent === 'Cancel').emit('click');
+  await click(choice('Plain (no surface)'), 'card/surface');
+  checks['clearing the surface restores the existing faces'] = faces.every((el) => el.style['--zt-fill'] === undefined);
+  overlay.querySelector('.zt-style-picker').querySelector('.btn').emit('click');
+  const from = dom.requests.length;
+  await dom.go('#/card/Other');
+  checks['navigating back to a warm book after style writes keeps its Tree and Markdown DOM'] =
+    state.card?.card_id === 'other-card' && state.routeHash === '#/card/Other' && !state.navigation.pending
+    && preparedTrees.get('Other') === warmBook && !dom.requests.slice(from).some((request) => request.endpoint === 'tree')
+    && markdown === renders;
+  return checks;
+})()"#);
+}
+
+#[test]
+fn integration_appearance_rejects_stale_responses_and_uses_permanent_identities() {
+    check_frontend(r#"await (async () => {
+  const star = { style_id: 'star', name: 'Star', svg: '<svg/>' };
+  const paper = { style_id: 'paper', name: 'Paper', fill: '#ddffee' };
+  const old = deferredResponse(), order = [];
+  const dom = integrationPage(({ endpoint }) => {
+    order.push(endpoint);
+    assert.equal(endpoint, 'card/styles/add');
+    return old.promise;
+  }, {
+    bindings: ', appearance, registerStyles, effectiveStyleIds, effectiveTreeStyleId, commitAppearance, writeAppearance, enqueueAppearance',
+  });
+  const { state, appearance, registerStyles, effectiveStyleIds, effectiveTreeStyleId, commitAppearance,
+    writeAppearance, enqueueAppearance } = dom.page;
+  dom.catalog({ ...integrationOverview(10), content_revision: 9, appearance_writes: 1, reset_gen: 0, styles: { star, paper } });
+  const card = { card_id: 'original', address: 'B/2', style_ids: ['star', 'paper'] };
+  const reused = { card_id: 'replacement', address: 'B/2', style_ids: ['paper'] };
+  const stamp = (writes) => ({ archive_revision: 9 + writes, content_revision: 9, appearance_writes: writes });
+  const held = enqueueAppearance(() => writeAppearance('card', 'card/styles/add', { at: card.card_id, style_id: 'star' }));
+  const afterHeld = enqueueAppearance(() => order.push('second dialog'));
+  await new Promise(setImmediate);
+  assert.equal(order.join(), 'card/styles/add', 'the second dialog must wait for the first');
+  await commitAppearance('card', { ...stamp(2), card_id: card.card_id, style_ids: [] });
+  await commitAppearance('tree', { ...stamp(3), tree_id: 'tid-B', style_id: null });
+  await commitAppearance('delete', { ...stamp(4), style_id: 'star' });
+  old.resolve(frontendResponse({ ...stamp(1), card_id: card.card_id, style_ids: ['star'], changed: false }));
+  await Promise.all([held, afterHeld]);
+  registerStyles({ star }, 11);
+  await commitAppearance('update', { ...stamp(1), style: star });
+  state.card = reused;
+  return {
+    'overlapping dialogs serialize and an older answer cannot overwrite a newer binding':
+      order.join() === 'card/styles/add,second dialog' && appearance.revision === 13
+      && appearance.cardBindings.get(card.card_id)?.length === 0,
+    'the tombstone blocks stale definitions and embedded bindings':
+      appearance.deleted.has('star') && !appearance.definitions.has('star')
+      && effectiveStyleIds({ card_id: 'untouched', style_ids: ['star'] }).length === 0,
+    'an explicit empty Card binding overrides embedded styles after moving':
+      effectiveStyleIds({ ...card, address: 'C/3' }, { card_id: card.card_id, style_ids: ['paper'] }).length === 0,
+    'reusing an address for a different identity cannot inherit that binding':
+      effectiveStyleIds(reused).join() === 'paper',
+    'a null Tree binding overrides its embedded style by permanent ID':
+      appearance.treeBindings.has('tid-B') && effectiveTreeStyleId('tid-B', 'paper') === null
+      && effectiveTreeStyleId('replacement-tree', 'paper') === 'paper',
+  };
+})()"#);
+}
+
+#[test]
+fn integration_poll_uses_lightweight_appearance_and_spread_reads_until_reset() {
+    check_frontend(r#"await (async () => {
+  const checks = {};
+  let revision = 1, appearanceWrites = 0, spreadWrites = 0, resetGen = 0;
+  let activeBindings = { original: ['star'] };
+  let markdown = 0, featurePaints = 0;
+  const star = { style_id: 'star', name: 'Star', svg: '<svg/>' };
+  const styles = () => appearanceWrites && !resetGen ? { star } : {};
+  const book = () => ({ ...integrationTree('B', revision, mapBookRows()), content_revision: 1 });
+  const overview = () => ({ ...integrationOverview(revision, book()), content_revision: 1,
+    appearance_writes: appearanceWrites, spread_writes: spreadWrites, reset_gen: resetGen, locks: 'unchanged', styles: styles(),
+    features: { search: !appearanceWrites, ask: true, reply: true } });
+  const dom = integrationPage(({ endpoint, body, query }) => {
+    switch (endpoint) {
+      case 'overview': return frontendResponse(overview());
+      case 'tree': return frontendResponse(book());
+      case 'styles':
+        assert.equal(query.get('bindings'), '1');
+        return frontendResponse({ styles: styles(), card_styles: activeBindings, tree_styles: {},
+          archive_revision: revision, content_revision: 1, appearance_writes: appearanceWrites });
+      case 'spreads': return frontendResponse({ current: 'open', spreads: [{ id: 'open', name: 'Spread ' + spreadWrites, cards: [] }] });
+      case 'connection':
+        assert.equal(body.tool, 'list_connection_trees');
+        return frontendResponse({ trees: [], archive_revision: revision, content_revision: 1 });
+      default: throw new Error('Unexpected poll request: ' + endpoint);
+    }
+  }, {
+    bindings: ', appearance, effectiveStyleIds, watchForChanges, renderedBody, renderedCards, spreads',
+    globals: { recordMarkdown: () => { markdown++; }, featurePainted: () => { featurePaints++; } },
+    setup: `
+      bodyNodes = () => { recordMarkdown(); return h('p', { text: 'Markdown' }); };
+      wireMarkdown = wireUnitReader = () => {};
+      paintFeatures = featurePainted;
+    `,
+  });
+  const { state, appearance, effectiveStyleIds, watchForChanges, refresh, readTree, preparedTrees,
+    renderedBody, renderedCards, spreads } = dom.page;
+  dom.catalog(overview());
+  state.navigation = { pending: false };
+  await refresh(overview());
+  featurePaints = 0;
+  await readTree('B', 1);
+  const warm = preparedTrees.get('B');
+  const card = integrationCard('B/1', 'B', 1, {
+    content_revision: 1, card_id: 'original', style_ids: ['star'], workspace: 'human',
+    body: 'Body', html: '<p>Body</p>', authored_fingerprint: 'authored',
+  });
+  const md = renderedBody(card);
+  const poll = async (paths) => {
+    const from = dom.requests.length;
+    await watchForChanges();
+    assert.equal(dom.requests.slice(from).map((request) => request.path).join(), paths);
+  };
+  revision++; appearanceWrites++;
+  await poll('/api/overview,/api/styles?bindings=1');
+  checks['external styles sync the bindings and feature flags while keeping Tree and Markdown caches'] =
+    appearance.appearanceWrites === 1 && state.appearanceWrites === 1 && appearance.cardBindings.get('original')?.join() === 'star'
+    && preparedTrees.get('B') === warm && renderedBody({ ...card, archive_revision: revision }) === md
+    && markdown === 1 && featurePaints === 1 && state.overview.features.search === false;
+  spreadWrites++;
+  await poll('/api/overview,/api/spreads');
+  checks['external Spread saves only read the Spread and keep the prepared Tree'] =
+    preparedTrees.get('B') === warm && spreads.now()?.name === 'Spread 1' && state.spreadWrites === 1;
+  revision++; appearanceWrites++; spreadWrites++;
+  activeBindings = {};
+  await poll('/api/overview,/api/styles?bindings=1,/api/spreads');
+  checks['one poll can sync both counters and a sparse bindings snapshot clears stale embedded styles'] =
+    state.appearanceWrites === 2 && state.spreadWrites === 2 && preparedTrees.get('B') === warm
+    && renderedCards.size === 1 && spreads.now()?.name === 'Spread 2' && effectiveStyleIds(card).length === 0;
+  appearance.deleted.add('obsolete');
+  resetGen++;
+  // Raw SQL recovery can bump reset_gen with all other stamps unchanged.
+  await poll('/api/overview,/api/connection,/api/spreads,/api/styles?bindings=1');
+  checks['a reset clears appearance, prepared Trees, and rendered Markdown even at the same revision'] =
+    state.resetGen === 1 && appearance.revision === revision && appearance.appearanceWrites === appearanceWrites
+    && appearance.definitions.size === 0 && appearance.cardBindings.size === 0 && appearance.treeBindings.size === 0
+    && appearance.deleted.size === 0 && preparedTrees.size === 0 && renderedCards.size === 0;
+  return checks;
+})()"#);
+}
+
+#[test]
+fn integration_delayed_appearance_post_cannot_overwrite_newer_poll() {
+    check_frontend(r#"await (async () => {
+  const paper = { style_id: 'paper', name: 'Paper', fill: '#aabbcc' };
+  const star = { style_id: 'star', name: 'Star', svg: '<svg/>' };
+  const styles = { paper, star };
+  const stamp = (revision, writes) => ({ archive_revision: revision, content_revision: 9, appearance_writes: writes });
+  const overview = (revision, writes) => ({
+    ...integrationOverview(revision), content_revision: 9, appearance_writes: writes, reset_gen: 0, styles,
+  });
+  const bindings = (revision, writes, ids) => ({
+    ...stamp(revision, writes), styles, card_styles: { original: ids }, tree_styles: {},
+  });
+  const failed = deferredResponse();
+  let bindingReads = 0;
+  const dom = integrationPage(({ path }) => {
+    if (path === '/api/overview') return frontendResponse(overview(12, 3));
+    assert.equal(path, '/api/styles?bindings=1');
+    if (++bindingReads === 1) return frontendResponse(bindings(10, 1, ['paper']));
+    if (bindingReads === 2) return failed.promise;
+    return frontendResponse(bindings(12, 3, []));
+  }, { bindings: ', appearance, commitAppearance, syncAppearanceBindings, watchForChanges' });
+  const { state, appearance, commitAppearance, syncAppearanceBindings, watchForChanges } = dom.page;
+  dom.catalog(overview(10, 1));
+  assert.equal(await syncAppearanceBindings(), true);
+  state.card = { card_id: 'original', style_ids: ['paper'] };
+  state.navigation = { pending: false };
+  state.spreadsNeedsSync = false;
+
+  const poll = watchForChanges();
+  await new Promise(setImmediate);
+  assert.equal(bindingReads, 2);
+  assert.equal(state.revision, 12);
+  assert.equal(appearance.appearanceWrites, 1);
+  assert.equal(state.overview.appearance_writes, 3);
+  const cardReply = await commitAppearance('card', { ...stamp(11, 2), card_id: 'original', style_ids: ['star'] });
+  failed.resolve(frontendResponse({ error: 'Unavailable' }, 503));
+  await poll;
+  const createReply = await commitAppearance('create', { ...stamp(11, 2), style: { ...star, style_id: 'delayed' } });
+  const from = dom.requests.length;
+  const pollSurvived = cardReply === false && createReply === false
+    && appearance.cardBindings.get('original')?.join() === 'paper' && state.card.style_ids.join() === 'paper'
+    && !appearance.definitions.has('delayed') && state.overview.appearance_writes === 3;
+  await watchForChanges();
+  return {
+    'delayed card and create replies leave the newer poll and current binding intact': pollSurvived,
+    'the next poll retries the failed snapshot and applies the newer bindings':
+      dom.requests.slice(from).map(({ path }) => path).join() === '/api/overview,/api/styles?bindings=1'
+      && appearance.revision === 12 && appearance.appearanceWrites === 3 && state.appearanceWrites === 3
+      && state.overview.appearance_writes === 3 && appearance.cardBindings.get('original')?.length === 0
+      && state.card.style_ids.length === 0,
+  };
+})()"#);
+}
+
+#[test]
+fn integration_lens_benchmark_matches_literature_link_neighborhoods() {
+    check_frontend(r#"(() => {
+  const { execFileSync } = require('node:child_process');
+  const { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const { join } = require('node:path');
+  const coordinates = [mapCoordinate('root', 'B', null, 'root'), mapCoordinate('stem', 'B/1', 'root', 'direct')];
+  for (const [index, side] of ['a', 'b', 'c'].entries()) {
+    for (let i = 1; i <= 6; i++) {
+      const address = 'B/1' + ('|' + side).repeat(i);
+      const parent = i === 1 ? 'stem' : side + (i - 1);
+      coordinates.push(mapCoordinate(side + i, address, parent, 'side', { slot: index + 1 }));
+    }
+  }
+  const repeated = 'Other/1', foreign = 'Other/2', local = coordinates.find((row) => row.coord_id === 'b6').home_address;
+  const firstSource = 'Other/3', secondSource = 'Other/4';
+  const mountHomes = { a2: repeated, a4: repeated, a6: foreign, c5: firstSource, c6: secondSource };
+  for (const row of coordinates) {
+    const home = mountHomes[row.coord_id];
+    if (!home) continue;
+    Object.assign(row, { home_address: home, home_tree_id: 'tid-Other', home_tree_key: 'Other',
+      card_id: home, is_filing: false, origin: 'mount' });
+  }
+  const answer = integrationTree('B', 1, coordinates, {
+    content_revision: 1,
+    coordinate_cards: {
+      [repeated]: { address: repeated, card_id: repeated, links: [], title: 'Repeated mount' },
+      [foreign]: { address: foreign, card_id: foreign, links: [local], title: 'Foreign source' },
+      [firstSource]: { address: firstSource, card_id: firstSource, links: [local], title: 'First one-way mount' },
+      [secondSource]: { address: secondSource, card_id: secondSource, links: [local], title: 'Second one-way mount' },
+    },
+  });
+  answer.cards.find((card) => card.address === local).links = [foreign];
+  const dir = mkdtempSync(join(tmpdir(), 'zt-lens-'));
+  const file = join(dir, 'literature.json');
+  writeFileSync(file, JSON.stringify(answer));
+  let benchmark;
+  try {
+    benchmark = JSON.parse(execFileSync(process.execPath, [sources.lensBenchmark, file], { encoding: 'utf8' }));
+  } finally {
+    unlinkSync(file);
+    rmdirSync(dir);
+  }
+
+  const { page } = mapPage({ bindings: ', prepareTree, setMapTree' });
+  const { state, map, mapProbe, ZtLayout: layout } = page;
+  const entry = page.prepareTree(answer);
+  page.setMapTree(entry);
+  Object.assign(state, { contentRevision: 1, revision: 1 });
+  const { outline } = entry;
+  const summaries = [...answer.cards, ...Object.values(answer.coordinate_cards)];
+  let worst = { at: null, lens: 0 }, structuralMax = 0;
+  let linkedNeighborhood = false;
+  for (const id of outline.order) {
+    const { home_address: home, card_id: cardId } = entry.byCoordId.get(id);
+    const summary = summaries.find((card) => card.address === home);
+    const inbound = answer.cards.filter((card) => card.links.includes(home)).map((card) => card.address);
+    state.activeCoordId = id;
+    state.card = integrationCard(home, home.startsWith('Other/') ? 'Other' : 'B', 1, {
+      card_id: cardId, content_revision: 1, outbound: summary.links.map((address) => ({ address })),
+      inbound_near: inbound.length <= 16 ? inbound : null,
+    });
+    map.render();
+    const view = mapProbe.snapshot().view;
+    assert.equal(view.focus, id);
+    if (id === 'a6') linkedNeighborhood = view.index.get('b6')?.role === 'linked' && state.linkedOut.has('b6');
+    if (view.nodes.length > worst.lens) worst = { at: id, lens: view.nodes.length };
+    structuralMax = Math.max(structuralMax, layout.focusLens(outline, id).nodes.length);
+  }
+  const [measured] = benchmark.trees;
+  assert.equal(benchmark.trees.length, 1);
+  assert.equal(worst.lens, 15);
+  return {
+    'the real Literature benchmark measures the browser lens with linked coordinate-only Cards and repeated mounts':
+      benchmark.ok && measured.tree === 'B' && measured.measured === outline.order.length
+      && measured.cards === coordinates.length && measured.whole === coordinates.length
+      && measured.at === worst.at && measured.lens === worst.lens && measured.lens > structuralMax
+      && linkedNeighborhood && entry.coordinatesByCard.get(repeated)?.length === 2,
+  };
+})()"#);
+}
+
+#[test]
+fn integration_late_bindings_cannot_undo_a_newer_style_library() {
+    check_frontend(r#"await (async () => {
+  const star = { style_id: 'star', name: 'Star', svg: '<svg/>' };
+  const paper = { style_id: 'paper', name: 'Paper', fill: '#aabbcc' };
+  const late = deferredResponse(), afterReset = deferredResponse();
+  const dom = integrationPage(({ path }) => {
+    assert.equal(path, '/api/styles?bindings=1');
+    return dom.requests.length === 1 ? late.promise : afterReset.promise;
+  }, { bindings: ', appearance, replaceStyles, commitAppearance, syncAppearanceBindings, resetArchiveView' });
+  const { appearance, replaceStyles, commitAppearance, syncAppearanceBindings, resetArchiveView } = dom.page;
+  dom.catalog({ ...integrationOverview(10), content_revision: 9, appearance_writes: 1, reset_gen: 0, styles: { star, paper } });
+  const stamp = (revision) => ({
+    archive_revision: revision, content_revision: 9, appearance_writes: revision - 9,
+  });
+  await commitAppearance('card', { ...stamp(10), card_id: 'original', style_ids: ['paper'], changed: false });
+  const pending = syncAppearanceBindings();
+  assert.equal(replaceStyles(new Map([['paper', paper]]), 12), true);
+  late.resolve(frontendResponse({ ...stamp(11), styles: { star, paper }, card_styles: { original: ['star'] }, tree_styles: {} }));
+  const rejectedBindings = await pending === false;
+  const rejectedMutation = await commitAppearance('update', { ...stamp(11), style: { ...paper, name: 'Stale' } }) === false;
+  const delayedCreate = await commitAppearance('create', { ...stamp(11), style: star });
+  const deletionSurvived = rejectedBindings && rejectedMutation && delayedCreate === false
+    && appearance.revision === 10 && appearance.definitionBaseline === 12 && appearance.deleted.has('star')
+    && !appearance.definitions.has('star') && appearance.definitions.get('paper').name === 'Paper'
+    && appearance.cardBindings.get('original').join() === 'paper';
+  const fromOldArchive = syncAppearanceBindings();
+  resetArchiveView(1);
+  dom.catalog({ ...integrationOverview(9), content_revision: 9, appearance_writes: 0, reset_gen: 1, styles: {} });
+  afterReset.resolve(frontendResponse({ ...stamp(13), styles: { star }, card_styles: {}, tree_styles: {} }));
+  return {
+    'an R11 binding, update, or create cannot undo an R12 library deletion or lower the baseline': deletionSurvived,
+    'bindings from the previous archive cannot cross a reset at the same content revision':
+      await fromOldArchive === false && appearance.definitions.size === 0 && appearance.definitionBaseline === 9,
+  };
+})()"#);
+}
+
+#[test]
+fn integration_spreads_retry_failed_loads_and_drop_previous_archive_edits() {
+    check_frontend(r#"await (async () => {
+  let resetGen = 0, spreadWrites = 4, failRead = true;
+  const oldSave = deferredResponse();
+  const documentAt = () => ({
+    current: 'remote', spreads: [{ id: 'remote', name: 'Archive ' + resetGen, cards: [] }],
+  });
+  const overview = () => ({
+    ...integrationOverview(1), content_revision: 1, appearance_writes: 0, spread_writes: spreadWrites,
+    reset_gen: resetGen, styles: {},
+  });
+  const dom = integrationPage(({ endpoint, body }) => {
+    switch (endpoint) {
+      case 'overview': return frontendResponse(overview());
+      case 'connection': return frontendResponse({ trees: [], archive_revision: 1, content_revision: 1 });
+      case 'spreads':
+        if (body) return oldSave.promise;
+        return failRead ? frontendResponse({ error: 'Disconnected' }, 503) : frontendResponse(documentAt());
+      default: throw new Error('Unexpected Spread request: ' + endpoint);
+    }
+  }, { bindings: ', spreads, watchForChanges', setup: 'requestDistant = () => {};' });
+  const { state, refresh, spreads, watchForChanges } = dom.page;
+  await refresh(overview());
+  const firstFailed = state.spreadWrites == null && state.spreadsNeedsSync && !spreads.now();
+  failRead = false;
+  const beforeRetry = dom.requests.length;
+  await watchForChanges();
+  const firstRetried = firstFailed && !state.spreadsNeedsSync && state.spreadWrites === 4
+    && spreads.now()?.name === 'Archive 0'
+    && dom.requests.slice(beforeRetry).map(({ path }) => path).join() === '/api/overview,/api/spreads';
+  spreadWrites++;
+  failRead = true;
+  await watchForChanges();
+  const pollFailed = state.spreadsNeedsSync && state.spreadWrites === 4;
+  failRead = false;
+  await watchForChanges();
+  const pollRetried = pollFailed && !state.spreadsNeedsSync && state.spreadWrites === 5;
+
+  const posts = () => dom.requests.filter(({ endpoint, body }) => endpoint === 'spreads' && body);
+  spreads.create('Old debounce');
+  resetGen++; spreadWrites = 0;
+  await refresh();
+  dom.advance(500);
+  await new Promise(setImmediate);
+  const debouncedEditDropped = posts().length === 0 && spreads.now()?.name === 'Archive 1'
+    && spreads.doc.spreads.length === 1 && state.spreadWrites === 0 && !state.spreadsNeedsSync;
+
+  spreads.create('Old in-flight save');
+  const saving = spreads.flush();
+  assert.equal(posts().length, 1);
+  assert.equal(posts()[0].body.doc.spreads.at(-1).name, 'Old in-flight save');
+  spreads.create('Old queued edit');
+  resetGen++;
+  await watchForChanges();
+  oldSave.resolve(frontendResponse({ saved: posts()[0].body.doc }));
+  await saving;
+  dom.advance(500);
+  await new Promise(setImmediate);
+  return {
+    'failed initial and polling reads retry without another Spread counter change': firstRetried && pollRetried,
+    'an archive reset detected by refresh cancels dirty debounced edits': debouncedEditDropped,
+    'an old save reply cannot replace the new archive Spread or post queued edits':
+      posts().length === 1 && spreads.now()?.name === 'Archive 2' && spreads.doc.spreads.length === 1,
+  };
+})()"#);
+}
+
+#[test]
+fn integration_tree_and_resolve_reads_follow_content_revision() {
+    check_frontend(r#"await (async () => {
+  const laterCatalog = deferredResponse(), resolveBatch = deferredResponse(), obsoleteBatch = deferredResponse();
+  const tree = (revision) => integrationTree('B', revision, mapBookRows(), { content_revision: revision });
+  const overview = (revision) => ({
+    ...integrationOverview(revision, tree(revision)), content_revision: revision, appearance_writes: 0,
+    spread_writes: 0, reset_gen: 0, styles: {},
+  });
+  const dom = integrationPage(({ endpoint, query }) => {
+    switch (endpoint) {
+      case 'overview': return laterCatalog.promise;
+      case 'tree': return frontendResponse(tree(2));
+      case 'connection': return frontendResponse({ trees: [], archive_revision: 2, content_revision: 2 });
+      case 'spreads': return frontendResponse({ current: null, spreads: [] });
+      case 'resolve': return query.get('ats') === 'Other/1' ? resolveBatch.promise : obsoleteBatch.promise;
+      default: throw new Error('Unexpected content request: ' + endpoint);
+    }
+  }, { bindings: ', appearance, commitAppearance, hydrateNodes, lookupNode, localNodes, prepareTree' });
+  const { state, preparedTrees, readTree, lookupNode, localNodes, prepareTree, hydrateNodes, commitAppearance } = dom.page;
+  dom.catalog(overview(1));
+  state.navigation = { pending: true };
+  state.prepared = prepareTree(tree(2));
+  const activeHidden = !lookupNode('B/2') && !Array.from(localNodes()).some((card) => card.address === 'B/2');
+  state.prepared = null;
+  const fromNewerTree = assert.rejects(readTree('B', 1), { code: 'archive_moved' });
+  await new Promise(setImmediate);
+  const waitingForCatalog = state.contentRevision === 1 && !preparedTrees.has('B')
+    && dom.requests.some(({ endpoint }) => endpoint === 'overview');
+  laterCatalog.resolve(frontendResponse(overview(2)));
+  await fromNewerTree;
+  await readTree('B', 2);
+  const warm = preparedTrees.get('B');
+
+  const reads = hydrateNodes(['Other/1']);
+  await commitAppearance('card', {
+    archive_revision: 3, content_revision: 2, appearance_writes: 1, card_id: 'unrelated', style_ids: [],
+  });
+  const row = (address) => ({ exists: true, address, title: 'Resolved', links: [] });
+  resolveBatch.resolve(frontendResponse({
+    archive_revision: 2, content_revision: 2, resolved: { 'Other/1': row('Other/1') },
+  }));
+  const accepted = await reads && lookupNode('Other/1')?.title === 'Resolved';
+  const obsolete = hydrateNodes(['Other/2']);
+  obsoleteBatch.resolve(frontendResponse({
+    archive_revision: 1, content_revision: 1, resolved: { 'Other/2': row('Other/2') },
+  }));
+  return {
+    'active lookups and the tree cache await the matching catalog': activeHidden && waitingForCatalog
+      && warm?.content_revision === 2 && state.contentRevision === 2,
+    'a style-only write preserves a pending resolve batch and the prepared tree':
+      accepted && state.revision === 3 && preparedTrees.get('B') === warm,
+    'resolve still rejects a response from a different content revision': !await obsolete && !lookupNode('Other/2'),
+  };
+})()"#);
+}
+
+#[test]
+fn integration_crossing_source_uses_the_listing_content_revision() {
+    check_frontend(r#"await (async () => {
+  const book = integrationTree('B', 6, mapBookRows(), { content_revision: 6 });
+  const overview = (revision) => ({
+    ...integrationOverview(revision, book), content_revision: 6, appearance_writes: revision - 6,
+    spread_writes: 0, reset_gen: 0, styles: {},
+  });
+  let listingContent = 5;
+  const dom = integrationPage(({ endpoint }) => {
+    if (endpoint === 'connection') return frontendResponse({
+      trees: [], archive_revision: 7, content_revision: listingContent,
+    });
+    if (endpoint === 'spreads') return frontendResponse({ current: null, spreads: [] });
+    if (endpoint === 'styles') return frontendResponse({
+      archive_revision: 7, content_revision: 6, appearance_writes: 1, styles: {}, card_styles: {}, tree_styles: {},
+    });
+    throw new Error('Unexpected crossing request: ' + endpoint);
+  }, {
+    bindings: ', prepareTree, setMapTree, commitAppearance, takeConnectionListing',
+    setup: 'renderStage = renderCrossingSource;',
+  });
+  const { state, prepareTree, setMapTree, commitAppearance, refresh, renderCrossingSource } = dom.page;
+  dom.catalog(overview(6));
+  setMapTree(prepareTree(book));
+  state.crossSourceTreeId = 'deleted';
+  await commitAppearance('card', {
+    archive_revision: 7, content_revision: 6, appearance_writes: 1, card_id: 'r0', style_ids: [],
+  });
+  dom.page.takeConnectionListing({ trees: [], archive_revision: 5, content_revision: listingContent });
+  renderCrossingSource();
+  const unconfirmed = state.crossSourceTreeId === 'deleted';
+  listingContent = 6;
+  await refresh(overview(7));
+  return {
+    'a confirmed C6 listing clears a deleted source from the R6 host after an R7 appearance write':
+      unconfirmed && state.connTreesRevision === 7 && state.connTreesContentRevision === 6
+      && state.tree.archive_revision === 6 && state.crossSourceTreeId === null,
+  };
 })()"#);
 }
 

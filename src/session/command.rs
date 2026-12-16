@@ -2362,7 +2362,7 @@ mod tests {
         assert_eq!(state.pointer(), &Pointer::Card("0/0".to_string()));
         let conn = crate::open_db(temp.path()).expect("open database");
         assert_eq!(
-            crate::load_card(&conn, "0/0").expect("created Topic").text,
+            crate::load_card(&conn, "0/0").expect("created Topic").text.as_ref(),
             "# My Topic\n\nbody\n\n<!-- zt:reverse-links -->\n"
         );
     }
@@ -2391,7 +2391,7 @@ mod tests {
         assert_eq!(
             crate::load_card(&conn, "0/1")
                 .expect("created Direct successor")
-                .text,
+                .text.as_ref(),
             "# Direct\n\nbody\n\n<!-- zt:reverse-links -->\n"
         );
     }
@@ -2420,7 +2420,7 @@ mod tests {
         assert_eq!(
             crate::load_card(&conn, "0/1|a")
                 .expect("created Side successor")
-                .text,
+                .text.as_ref(),
             "# Side\n\nbody\n\n<!-- zt:reverse-links -->\n"
         );
     }
@@ -2448,7 +2448,7 @@ mod tests {
         let conn = crate::open_db(temp.path()).expect("open database");
         let card = crate::load_card(&conn, "LitA").expect("created Literature Card");
         assert_eq!(card.citation_key.as_deref(), Some("LitA"));
-        assert_eq!(card.text, "# Work\n\nbody\n\n<!-- zt:reverse-links -->\n");
+        assert_eq!(card.text.as_ref(), "# Work\n\nbody\n\n<!-- zt:reverse-links -->\n");
     }
 
     #[test]
@@ -2532,7 +2532,7 @@ mod tests {
         assert_eq!(state.pointer(), &Pointer::Card("0/0".to_string()));
         let conn = crate::open_db(temp.path()).expect("open database");
         assert_eq!(
-            crate::load_card(&conn, "0/0").expect("edited Card").text,
+            crate::load_card(&conn, "0/0").expect("edited Card").text.as_ref(),
             "# Topic\n\nnew body\n\n<!-- zt:reverse-links -->\n"
         );
     }
@@ -2561,7 +2561,7 @@ mod tests {
         assert_eq!(
             crate::load_card(&conn, "LitA")
                 .expect("edited Literature Card")
-                .text,
+                .text.as_ref(),
             "# Work\n\nnew body\n\n<!-- zt:reverse-links -->\n"
         );
     }

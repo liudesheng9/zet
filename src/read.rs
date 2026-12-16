@@ -840,7 +840,7 @@ fn log_large_context(
 
 fn model_with_bodies(snapshot: &Snapshot, at: &str) -> Option<Value> {
     let mut model = snapshot.model(at)?;
-    let body = |address: &str| snapshot.parsed.get(address).map_or("", |p| p.body.as_str());
+    let body = |address: &str| snapshot.parsed.get(address).map_or("", |p| p.body.as_ref());
     if let Some(head) = model["head"]["address"].as_str() {
         model["head"]["body"] = json!(body(head));
     }
@@ -932,7 +932,7 @@ fn model_members_many(scope: &mut Scope<'_>, heads: &BTreeSet<String>) -> Result
             .collect::<Result<BTreeMap<_, _>>>()?;
         let resolve = |at: &str| scope.canonical_link(at);
         for import in crate::model::expand_imports_with(
-            head, &lines, &cards, &|at| bodies.get(at).map_or("", String::as_str), &resolve,
+            head, &lines, &cards, &|at| bodies.get(at).map_or("", |body| body.as_ref()), &resolve,
         ) {
             members.extend(import.block.into_iter().chain(import.closure));
         }

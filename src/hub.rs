@@ -486,7 +486,7 @@ impl<'a> RegisterInputs<'a> {
         let body = snapshot
             .parsed
             .get(register)
-            .map_or("", |parsed| parsed.body.as_str());
+            .map_or("", |parsed| parsed.body.as_ref());
         Self {
             snapshot,
             register,
@@ -589,7 +589,7 @@ pub(crate) fn load_bodies_batch(
             let (address, text) = row?;
             let parsed = crate::parse_card_text(&text)
                 .with_context(|| format!("read authored body of `{address}`"))?;
-            bodies.insert(address, parsed.body);
+            bodies.insert(address, parsed.body.to_string());
         }
     }
     Ok(bodies)
@@ -706,14 +706,25 @@ fn reason_chars(reason: &str) -> usize {
 /// The hubs that list a Card directly, highest level last. Register memberships carry the term and
 /// its zero-based `target_index` in the first served row's distinct destinations (D051, D189).
 pub(crate) fn hubs_of(snapshot: &Snapshot, address: &str) -> Vec<Value> {
-    let address = snapshot.canonical(address);
-    hub_memberships(snapshot, Some(address)).remove(address).unwrap_or_default()
+    snapshot.hubs_of(address)
 }
 
 pub(crate) type HubIndex = BTreeMap<String, Vec<Value>>;
 
+#[cfg(test)]
+thread_local! {
+    static HUB_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn hub_index_builds() -> usize {
+    HUB_INDEX_BUILDS.with(std::cell::Cell::get)
+}
+
 /// Index direct memberships once for callers projecting many Cards from the same Snapshot.
 pub(crate) fn hub_index(snapshot: &Snapshot) -> HubIndex {
+    #[cfg(test)]
+    HUB_INDEX_BUILDS.with(|builds| builds.set(builds.get() + 1));
     hub_memberships(snapshot, None)
 }
 
@@ -809,16 +820,16 @@ fn hub_memberships(snapshot: &Snapshot, address: Option<&str>) -> HubIndex {
 /// This is the one derivation: `Graph` reads it through the bodies one hub report loaded, and the
 /// distant selection (`src/entry.rs`) reads it through the Snapshot (S19, #108).
 pub(crate) fn source_evidence(snapshot: &Snapshot, address: &str) -> (Vec<String>, Option<String>) {
-    let body = |at: &str| snapshot.parsed.get(at).map(|parsed| parsed.body.clone());
+    let body = |at: &str| snapshot.parsed.get(at).map(|parsed| parsed.body.as_ref());
     source_evidence_with(snapshot, address, &body)
 }
 
 /// [`source_evidence`] over a supplied body reader: the indexed hub read holds only the bodies its
 /// report needs, so it does not read every ordinary body from the Snapshot again.
-fn source_evidence_with(
+fn source_evidence_with<'a>(
     snapshot: &Snapshot,
     address: &str,
-    body: &dyn Fn(&str) -> Option<String>,
+    body: &dyn Fn(&str) -> Option<&'a str>,
 ) -> (Vec<String>, Option<String>) {
     let mut sources: Vec<String> = Vec::new();
     let push = |sources: &mut Vec<String>, source: String| {
@@ -1277,7 +1288,7 @@ pub(crate) fn draft(snapshot: &Snapshot, args: &Value) -> Result<Value> {
             if *edit {
                 // The rewrite is guarded by the hub's own text: a body that changed elsewhere is a
                 // conflict to show, never to overwrite.
-                value["base"] = json!(card.text);
+                value["base"] = json!(card.text.as_ref());
             }
             Some(value)
         }
@@ -1515,7 +1526,7 @@ impl<'a> Graph<'a> {
                 .snapshot
                 .parsed
                 .get(address)
-                .map(|parsed| parsed.body.as_str());
+                .map(|parsed| parsed.body.as_ref());
         }
         None
     }
@@ -1894,7 +1905,7 @@ impl<'a> Graph<'a> {
             .snapshot
             .parsed
             .get(address)
-            .map(|parsed| parsed.body.as_str())
+            .map(|parsed| parsed.body.as_ref())
             .unwrap_or_default();
         let title = self.snapshot.title(address);
         let anchors = self.anchors(address, level);
@@ -2190,7 +2201,7 @@ impl<'a> Graph<'a> {
     /// The source evidence of one Card, from the bodies this read holds (see the free
     /// [`source_evidence`]: the indexed hub read loads only the bodies its report needs).
     fn source_evidence(&self, address: &str) -> (Vec<String>, Option<String>) {
-        let body = |at: &str| self.authored(at).map(str::to_string);
+        let body = |at: &str| self.authored(at);
         source_evidence_with(self.snapshot, address, &body)
     }
 
@@ -2709,7 +2720,7 @@ mod tests {
         assert!(matches!(inputs.part_card(&numbered), Err(RegisterPartFault::WrongPlace)));
         assert!(matches!(inputs.part_card(&nested), Err(RegisterPartFault::WrongPlace)));
         assert!(matches!(inputs.part_card(&event), Err(RegisterPartFault::WrongType(CardType::Event))));
-        let first_batch = BTreeMap::from([(side.clone(), snapshot.parsed[&side].body.clone())]);
+        let first_batch = BTreeMap::from([(side.clone(), snapshot.parsed[&side].body.to_string())]);
         assert_eq!(
             inputs.part_target_addresses(&first_batch),
             BTreeSet::from([archive.topic_card.clone()]),
@@ -2751,7 +2762,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(reported, [("Match", 1), ("Match", 1), ("Repeated", 1)]);
 
-        let bodies = BTreeMap::from([(part.clone(), snapshot.parsed[&part].body.clone())]);
+        let bodies = BTreeMap::from([(part.clone(), snapshot.parsed[&part].body.to_string())]);
         let view = crate::entry::View::read(&snapshot, register, &bodies, &BTreeMap::new());
         assert_eq!(view.duplicates.len(), 1);
         let served = view
@@ -3115,7 +3126,7 @@ mod tests {
         );
         // The hub exists and its body is unchanged by any precheck.
         assert_eq!(
-            snapshot.parsed[&hub].body,
+            snapshot.parsed[&hub].body.as_ref(),
             "## 个体学习\n- [[bookA]]：学习会改变个体的信念。",
             "a precheck writes nothing"
         );

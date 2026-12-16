@@ -17,6 +17,7 @@
 
 use anyhow::Result;
 use sha2::Digest;
+use std::sync::Arc;
 use zt_check::text::{TitleMode, split_card_text};
 
 pub(crate) use zt_check::text::REVERSE_MARKER;
@@ -28,7 +29,7 @@ const LEGACY_DELIM: &str = "<--->";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ParsedCard {
     pub(crate) title: String,
-    pub(crate) body: String,
+    pub(crate) body: Arc<str>,
     pub(crate) reverse: String,
 }
 
@@ -72,7 +73,7 @@ fn parse(text: &str, mode: TitleMode) -> Result<ParsedCard> {
     let envelope = split_card_text(text, mode)?;
     Ok(ParsedCard {
         title: envelope.title,
-        body: envelope.body,
+        body: envelope.body.into(),
         reverse: envelope.reverse,
     })
 }
@@ -417,7 +418,7 @@ mod tests {
         );
         let parsed = parse_card_text(&text).unwrap();
         assert_eq!(parsed.title, "Title");
-        assert_eq!(parsed.body, "first\n\n- item");
+        assert_eq!(parsed.body.as_ref(), "first\n\n- item");
         assert_eq!(parsed.reverse, "## Reverse links\n\n- [[0/1]] A");
     }
 
@@ -428,7 +429,7 @@ mod tests {
             "# T\n\n<!-- zt:reverse-links -->\n"
         );
         let parsed = parse_card_text("# T\n\n<!-- zt:reverse-links -->\n").unwrap();
-        assert_eq!((parsed.title.as_str(), parsed.body.as_str()), ("T", ""));
+        assert_eq!((parsed.title.as_str(), parsed.body.as_ref()), ("T", ""));
     }
 
     #[test]
@@ -444,7 +445,7 @@ mod tests {
     #[test]
     fn marker_is_optional_but_unique() {
         let parsed = parse_card_text("# T\nbody line\n").unwrap();
-        assert_eq!(parsed.body, "body line");
+        assert_eq!(parsed.body.as_ref(), "body line");
         assert_eq!(parsed.reverse, "");
         let error =
             parse_card_text(&format!("# T\n{REVERSE_MARKER}\n{REVERSE_MARKER}\n")).unwrap_err();
@@ -480,11 +481,11 @@ mod tests {
     fn literature_edit_text_may_omit_the_heading() {
         let parsed = parse_literature_edit_text("just notes\n").unwrap();
         assert_eq!(
-            (parsed.title.as_str(), parsed.body.as_str()),
+            (parsed.title.as_str(), parsed.body.as_ref()),
             ("", "just notes")
         );
         let parsed = parse_literature_edit_text("# Anything\nnotes").unwrap();
-        assert_eq!(parsed.body, "notes");
+        assert_eq!(parsed.body.as_ref(), "notes");
     }
 
     /// S11-AC02/R0264: the generated tail holds ordinary Reverse links and Term uses as two
