@@ -839,6 +839,8 @@ Gaps: no unit test of `--model`, `--addresses`, or `--cards` (they need a live `
 
 ## Change history
 
+- `2026-12-19` — **zt-check 0.27.0**: the chart lint (`src/post_digest/charts.rs`) gains `axis-form`, mirroring the skill lint (`lint.mjs`): a plot whose axes are two bare lines that meet at a corner, or one L-shaped path without an arrowhead, is a fault, because every x/y axis is drawn with d3-axis by the chart kit (`plot()`, `bars()`, or `drawAxis`), with ticks, gridlines and titles. `axis-label` reads the kit's `data-axis-scale` groups. Standard: `docs/chart-kit.md`, "Formal axes".
+
 - `2026-12-19` — **zt-check 0.26.0**: P2-D8 scopes I6 classification reads and cache entries. P2-D9 adds combined post-digest triage.
 
 - `2026-12-09` — **zt-check 0.25.0**, rule version unchanged: the chart lint (`src/post_digest/charts.rs`) gains `svg-only`, mirroring the skill lint (`lint.mjs`): a chart outside its svg blocks may hold only the frame the chart kit writes: `<style>`, `<script>`, part sections (`<section data-part>`), the caption `<p class="zk-cap">`, the controls `<div class="zk-ctl">`, and the layout wrappers `zk-row` / `zk-col` / `zk-cell`. Any other HTML element, and any HTML text outside the caption, is a fault. The rule landed once the box held no other HTML chart (owner decision 2026-12-09, `docs/chart-kit.md`). Test: `lint_chart_svg_only_allows_the_kit_frame_and_refuses_other_html`. In the same release a math theory card (`form: theory`) is no longer asked for the Model Card figure's three parts: its figure is the chapter dependency map, one figure (`audit_charts_offline_form`, `head_form` read from the card; test `a_theory_cards_chapter_map_needs_no_three_parts`).

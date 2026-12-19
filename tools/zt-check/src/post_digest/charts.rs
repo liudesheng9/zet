@@ -64,6 +64,11 @@ static START_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)/?>"#).expect("start tag regex"));
 static LINE_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<line\b(?:[^>"']|"[^"]*"|'[^']*')*>"#).expect("svg line regex"));
+static PATH_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<path\b(?:[^>"']|"[^"]*"|'[^']*')*>"#).expect("svg path regex"));
+static L_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\sd=["']M\s*([-\d.]+)[ ,]+([-\d.]+)\s*V\s*([-\d.]+)\s*H\s*([-\d.]+)\s*["']"#).expect("L path regex")
+});
 static ARIA_LABEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\saria-label\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("aria-label regex"));
 static VIEWBOX_W_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -423,6 +428,8 @@ pub fn lint_chart(src: &str, setting: bool, model: bool) -> Vec<ChartFault> {
 
     // axis-label (strip XML comments and parse exact start-tag attributes so quoted text like
     // `aria-label="grid x1='145'"` and commented-out labels cannot spoof axis verdicts, M10).
+    // axis-form (owner 2026-12-19; mirrors lint.mjs): axes of two bare lines are a fault; the chart kit draws
+    // d3 axes as `<g data-axis-scale="x|y">` groups, which axis-label counts as plots too.
     for block in outer_svgs(src) {
         let s_clean = XML_COMMENT_RE.replace_all(block, "");
         let s = s_clean.as_ref();
@@ -445,35 +452,56 @@ pub fn lint_chart(src: &str, setting: bool, model: bool) -> Vec<ChartFault> {
                 hor.push((x1.min(x2), y1));
             }
         }
-        let plots = vert
+        // the same pair drawn as one path, `M x,top V bottom H right`, without an arrowhead (a graph edge has one)
+        for pm in PATH_TAG_RE.find_iter(s) {
+            let tag = pm.as_str();
+            if tag.contains("marker-") || tag.contains("zk-edge") {
+                continue;
+            }
+            let Some(cap) = L_PATH_RE.captures(tag) else { continue };
+            let num = |i: usize| cap[i].parse::<f64>().unwrap_or(f64::NAN);
+            let (x, top, bottom, right) = (num(1), num(2), num(3), num(4));
+            if bottom - top > 20.0 && right - x > 20.0 {
+                vert.push((x, bottom));
+                hor.push((x, bottom));
+            }
+        }
+        let bare = vert
             .iter()
             .filter(|&&(vx, vy)| hor.iter().any(|&(hx, hy)| (vx - hx).abs() < 1.0 && (vy - hy).abs() < 1.0))
             .count();
-        if plots == 0 {
-            continue;
-        }
         let mut nx = 0usize;
         let mut ny = 0usize;
+        let mut scales = [0usize; 2];
         for cap in START_TAG_RE.captures_iter(s) {
             for (k, v) in parse_tag_attrs(cap.get(0).map_or("", |g| g.as_str())) {
-                if k == "data-axis" {
-                    if v == "x" {
-                        nx += 1;
-                    } else if v == "y" {
-                        ny += 1;
-                    }
+                match (k.as_str(), v.as_str()) {
+                    ("data-axis", "x") => nx += 1,
+                    ("data-axis", "y") => ny += 1,
+                    ("data-axis-scale", "x") => scales[0] += 1,
+                    ("data-axis-scale", "y") => scales[1] += 1,
+                    _ => {}
                 }
             }
         }
+        let plots = bare + scales[0].max(scales[1]);
+        let label = ARIA_LABEL_RE
+            .captures(s)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).map(|g| g.as_str()))
+            .unwrap_or("svg");
+        if bare > 0 {
+            add(
+                "axis-form",
+                format!(
+                    "{bare} plot(s) with axes of two bare lines: draw the axes with the kit's plot() or bars() (d3 axes: ticks, gridlines, titles) ({label})"
+                ),
+            );
+        }
         if nx < plots || ny < plots {
-            let label = ARIA_LABEL_RE
-                .captures(s)
-                .and_then(|c| c.get(1).or_else(|| c.get(2)).map(|g| g.as_str()))
-                .unwrap_or("svg");
             add(
                 "axis-label",
                 format!(
-                    "a plot with {plots} axis corner(s) names {nx} x axis and {ny} y axis: label what each axis measures, with axes() or t(…, {{axis: 'x'|'y'}}) from draw.mjs ({label})"
+                    "a plot with {plots} axis corner(s) names {nx} x axis and {ny} y axis: label what each axis measures, with the kit's plot() (x.label, y.label) ({label})"
                 ),
             );
         }
@@ -1079,6 +1107,7 @@ mod tests {
             "html-math",
             "assumption-name",
             "axis-label",
+            "axis-form",
             "width",
             "dup-id",
             "parts",
@@ -1283,7 +1312,23 @@ mod tests {
 
         let labeled_spaced = "<svg viewBox='0 0 400 200'><line x1 = '40' y1 = '20' x2 = '40' y2 = '180'/><line x1 = '40' y1 = '180' x2 = '360' y2 = '180'/><text data-axis = 'x'>q</text><text data-axis = 'y'>p</text></svg>";
         let labeled_faults = lint_chart(labeled_spaced, false, false);
-        assert!(labeled_faults.is_empty(), "spaced data-axis = 'x'/'y' must satisfy axis-label: {labeled_faults:?}");
+        assert!(
+            labeled_faults.iter().all(|f| f.rule == "axis-form"),
+            "spaced data-axis = 'x'/'y' must satisfy axis-label: {labeled_faults:?}"
+        );
+        assert_eq!(labeled_faults.len(), 1, "two bare lines are no axes, labelled or not: {labeled_faults:?}");
+
+        // axis-form (owner 2026-12-19): the kit's d3 axes pass; a kit axis without its title does not.
+        let d3 = "<svg viewBox='0 0 400 200'><g data-axis-scale='x'><path class='domain' d='M40,180H360'/><g data-axis='x'></g></g><g data-axis-scale='y'><path class='domain' d='M40,180V20'/><g data-axis='y'></g></g></svg>";
+        assert!(lint_chart(d3, false, false).is_empty(), "{:?}", lint_chart(d3, false, false));
+        let untitled = lint_chart(&d3.replace("<g data-axis='y'></g>", ""), false, false);
+        assert_eq!(untitled.iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), ["axis-label"]);
+
+        // The same two bare axes as one L-shaped path; a graph edge of that shape ends in an arrowhead.
+        let l_path = "<svg viewBox='0 0 400 200'><path d='M50,20V180H360' style='fill:none'/><text data-axis='x'>q</text><text data-axis='y'>p</text></svg>";
+        assert_eq!(lint_chart(l_path, false, false).iter().map(|f| f.rule.as_str()).collect::<Vec<_>>(), ["axis-form"]);
+        let edge = "<svg viewBox='0 0 400 200'><path d='M50,20V180H360' marker-end='url(#a)' style='fill:none'/></svg>";
+        assert!(lint_chart(edge, false, false).is_empty(), "{:?}", lint_chart(edge, false, false));
 
         // M10: hyphen-prefixed attributes (`data-x1='145'`, `data-data-axis='x'`) must never shadow
         // real `x1` or satisfy `data-axis`.

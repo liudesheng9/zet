@@ -13,6 +13,7 @@ The earlier helper (`draw.mjs`) placed every box, label and arrow by hand coordi
 - **ELK Layered** (elkjs) lays out boxes and arrows: layers, crossing minimisation, orthogonal routing, edge labels, ranks and groups.
 - **MathJax 4** turns TeX in svg text into paths at build time. The chart frame typesets only HTML text with KaTeX, and it cannot typeset inside an svg.
 - **d3-scale, d3-shape, d3-hierarchy** give ticks, curves, bar bands and tidy game trees.
+- **d3-axis** (with d3-selection, on an `@xmldom` document) draws every x and y axis (`axis.mjs`, see "Formal axes").
 - **Chromium** (Playwright's build, driven by puppeteer-core) measures every string in the frame's own font stack, and renders each finished chart for a geometry check.
 
 ## How it fits the chart frame
@@ -49,6 +50,14 @@ The conversion to SVG only added these blocks and options, each from a piece sev
 - `row()`: a cell holding a plot with sliders is as wide as the plot, so the sliders wrap under it and a side column stays beside it.
 - Line breaking: closing punctuation after a formula moves to the next line with the formula.
 
+## Formal axes
+
+Since 2026-12-19 (owner's decision) every chart with an x axis and a y axis is drawn on formal d3 axes; before that, `plot()` and `bars()` drew two bare lines. `scripts/kit/axis.mjs` builds each axis with d3-axis: the domain line with its outer ticks, labelled major ticks, unlabelled minor ticks, and light gridlines. The x title is centred under its axis and the y title runs along its axis. MathJax typesets every tick label and title.
+
+The scale says what the source gives. A numeric axis shows numbers. An axis of named values shows those values. An axis that is 示意 (`ticks: []`) is graduated without numbers and ends in an arrowhead, so the chart never prints a number the source does not give. `bars()` refuses a chart that does not say whether its heights are the source's values or 示意.
+
+Two checks hold the standard: `axis-label` (each axis is named) and `axis-form` (two bare lines meeting at a corner are a fault, labelled or not, and so is the same pair drawn as one L-shaped path without an arrowhead). Both are in the skill lint and in `zt-check --charts` (0.27.0). `scripts/rerender.mjs` renders every module against the current kit without a write, for use after a kit change. `scripts/write-axes.mjs` then writes the changed axis charts to the box. It replaces only a chart whose click targets and caption stay the same.
+
 ## Graph options added during the rollout
 
 The rollout to all formal models (2026-12-08/09) met layouts that ELK alone did not draw well. The kit's `graph()` gained these options, each recorded in `KIT.md`, "Notes from the rollout":
@@ -71,3 +80,5 @@ SVG-only conversion, 2026-12-09: 33 agent jobs (`CONVERT.md`, `rollout/svg-jobs.
 The chapter maps were 4,600 px wide at most and drawn at card width, with text at about 5 px. They are redrawn with the new kit block `layers()` (one band per level, units wrapped in rows, the cites kept for the hover trace) by `scripts/chapter-map.mjs`, and the math digest's own map (`zt-digest` 0.67.1, `math/text.rs`) now writes the same banded form in svg only, so a new math book needs no conversion. Of the other 22, 14 kept their hand-drawn svg, with the HTML around it redrawn as kit blocks (heading, notes, table, caption). The slider chart `guzman2020state/2|a|a|1` was rebuilt with `plot()`, and the 8 charts whose svgs had geometry faults (lines through labels, clipped labels, unlabelled axes) were redrawn with the kit by four agents. `zt-check` 0.25.0 adds `svg-only` and no longer asks a theory card's map for the Model Card figure's three parts. The box now holds no chart that fails `svg-only`. Backup before these writes: `D:\zt\backups\zt-before-svg-nonformal.sqlite3`.
 
 The same day the last 8 charts with a geometry fault (a line through a label: `ebrill2001modern/11|c|a|a|2|a`, `hart1995firms/1|b|a|1|a`, `atkinson2015lectures/21|d|b|a|a|1|a|a` and five Rudin unit charts in chapters 7 and 8) were redrawn with the kit, again by four agents. The box-wide geometry check (`qa-box.mjs`) now finds 0 faulty charts of 1,276, and every chart passes `svg-only`.
+
+Formal axes on the whole box, 2026-12-19: every chart that plots an x axis against a y axis is redrawn on the d3 axes. The first scan found 513 Cards with axes of two bare lines; it now finds 0. A second pass by eye found planes whose axes cross in the middle, signed bars, and hand-written charts that no corner rule can see. These 24 charts were redrawn too. The box holds 1,444 charts, 644 of them with formal axes. Edgeworth boxes, number lines, tables, vector drawings and the oblique three-axis view of `mascolell1995microeconomic/6|f|f|a|b|a|b` are not x/y plots and keep their form. Charts of Cards outside a formal model now have modules: `loose-axis-charts.mjs`, `loose-plane-charts.mjs` and `loose-box-charts.mjs` (no `head`). The eight chapter maps of `stein2011functional` still fail `svg-math` and `svg-tex`, as before this work.

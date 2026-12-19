@@ -30,7 +30,7 @@ Do not reorder the two stages, skip an applicable stage without its gate, or run
 | # | Stage | Skill | Applies to | Gate before continuing / finishing |
 |---|---|---|---|---|
 | 1 | Literature organize | `zt-literature-organize` (`E:\zet\skills\zt-literature-organize\SKILL.md`) | the whole Literature tree of `<key>` | `zt-check --tree <key> [--snapshot <file>]` (or `scripts/check.mjs`) clean: top line follows the source's top divisions; `术语表`, then `参考文献`, at the tail; no crosser left; `list_broken_links` empty |
-| 2 | Illustrate | `zt-model-illustrate` (`C:\Users\chenx\.claude\skills\zt-model-illustrate\SKILL.md`) | **formal** Model Cards only *(skip Stage 2 if the book has no formal models)* | `zt-check --model <head> --charts` clean + `node scripts/verify.mjs --model <head>` clean in light and dark (renders verified, lint 0, every owned setting/assumption has figure + **直觉**, every owned 定义 has **直觉**) |
+| 2 | Illustrate | `zt-model-illustrate` (`C:\Users\chenx\.claude\skills\zt-model-illustrate\SKILL.md`) | **formal** Model Cards only *(skip Stage 2 if the book has no formal models)* | `zt-check --model <head> --charts` clean + `node scripts/verify.mjs --model <head>` clean in light and dark (renders verified, lint 0, every owned setting/assumption has figure + **直觉**, every owned 定义 has **直觉**; every x/y chart on formal d3 axes, lint `axis-label` and `axis-form`) |
 
 **Order inside Stage 2.** Illustrate formal models one by one in the order of the book.
 
