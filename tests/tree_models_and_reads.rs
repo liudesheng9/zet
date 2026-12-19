@@ -164,7 +164,12 @@ fn bulk_models_match_the_gui_full_snapshot_across_the_tree_boundary() {
             assert!(card["body"].is_string(), "missing GUI body for {at}");
             part["body"] = card["body"].clone();
         }
-        assert_eq!(report, &expected, "full Snapshot model for {head}");
+        let mut actual = report.clone();
+        assert_eq!(actual.as_object_mut().unwrap().remove("archive_revision"), Some(bulk["archive_revision"].clone()), "archive_revision for {head}");
+        assert_eq!(actual.as_object_mut().unwrap().remove("archive_identity"), Some(bulk["archive_identity"].clone()), "archive_identity for {head}");
+        let card_id = actual["head"].as_object_mut().unwrap().remove("card_id");
+        assert!(card_id.as_ref().and_then(Value::as_str).is_some_and(|id| !id.is_empty()), "head.card_id for {head}");
+        assert_eq!(&actual, &expected, "full Snapshot model for {head}");
     }
 }
 

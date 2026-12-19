@@ -11,9 +11,10 @@ use crate::model;
 use crate::ps::{self, CiMap, NL, join_path};
 use crate::util;
 use crate::zt::Zt;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static NULL: Value = Value::Null;
@@ -481,10 +482,9 @@ impl Ctx {
         Ok(self.zt.as_mut().unwrap())
     }
 
-    /// `Invoke-Zt` with get_card on each address: the answers that are objects, in order.
+    /// Required Card text in request order, including the stored text used by edit guards.
     pub fn get_cards(&mut self, addresses: &[String]) -> Result<Vec<Value>> {
-        let calls: Vec<(&str, Value)> = addresses.iter().map(|a| ("get_card", json!({ "at": a }))).collect();
-        model::read_calls(self.zt()?, &calls)
+        Ok(self.zt()?.cards(addresses, "text")?.cards)
     }
 
     /// `@($manifest.groups)` as the pipeline sees it.
@@ -597,6 +597,54 @@ impl Ctx {
     }
 }
 
+fn owned_metadata(rows: &[Value]) -> HashMap<String, Value> {
+    let mut cards = HashMap::new();
+    for card in rows {
+        if let Some(at) = card["address"].as_str() {
+            cards.insert(ps::key(at), json!({"type": card["type"], "title": card["title"]}));
+        }
+    }
+    cards
+}
+
+fn fence_owned_read(tree: &Value, revision: u64, identity: Option<&Value>) -> Result<()> {
+    if tree["archive_revision"].as_u64() != Some(revision)
+        || tree["archive_identity"].is_null() || identity != Some(&tree["archive_identity"])
+    {
+        bail!("changing read view while reading event/finding Cards");
+    }
+    Ok(())
+}
+
+fn owned_tree_rows<'a>(tree: &'a Value, key: &str) -> Result<&'a [Value]> {
+    let rows = tree["cards"].as_array().context("incomplete event/finding tree read")?;
+    if tree["complete"].as_bool() != Some(true) || tree["archive_identity"].is_null()
+        || tree["root"] != key || tree["archive_revision"].as_u64().is_none()
+        || rows.iter().any(|card| card["address"].as_str().is_none_or(str::is_empty))
+        || !rows.iter().any(|card| card["address"] == key)
+    {
+        bail!("incomplete event/finding tree read for `{key}`");
+    }
+    Ok(rows)
+}
+
+fn read_owned_metadata(zt: &mut Zt, key: &str, addresses: &[String]) -> Result<HashMap<String, Value>> {
+    util::retry_changing_view(true, &[0, 0], |_| {}, || {
+        let tree = zt.call("get_tree", json!({"tree": key}))?;
+        let mut cards = owned_metadata(owned_tree_rows(&tree, key)?);
+        // A legacy receipt can name an alias or a Card filed outside this tree.
+        let unresolved: Vec<_> = addresses.iter().filter(|at| !cards.contains_key(&ps::key(at))).cloned().collect();
+        if !unresolved.is_empty() {
+            let (read, identity) = zt.cards_with_identity(&unresolved, "text")?;
+            fence_owned_read(&tree, read.archive_revision, identity.as_ref())?;
+            for (at, card) in unresolved.iter().zip(read.cards) {
+                cards.insert(ps::key(at), card);
+            }
+        }
+        Ok(cards)
+    })
+}
+
 /// `<step> plan`.
 pub(crate) fn plan(layer: &dyn Layer, ctx: &mut Ctx, per_job: i64) -> Result<()> {
     let spec = layer.spec();
@@ -611,13 +659,12 @@ pub(crate) fn plan(layer: &dyn Layer, ctx: &mut Ctx, per_job: i64) -> Result<()>
         all.extend(list.iter().cloned());
         owned.push(list);
     }
-    let mut cards: CiMap<Value> = CiMap::new();
-    if !all.is_empty() {
-        let got = ctx.get_cards(&all)?;
-        for (a, c) in all.iter().zip(got) {
-            cards.insert(a, c);
-        }
-    }
+    let cards = if all.is_empty() {
+        HashMap::new()
+    } else {
+        let key = ctx.key.clone();
+        read_owned_metadata(ctx.zt()?, &key, &all)?
+    };
     let doc_copy = join_path(&ctx.work, spec.doc);
     let doc = util::read_text(join_path(&scripts_dir(), spec.doc))?;
     util::write_text(&doc_copy, &doc.replace("{{KEY}}", &ctx.key).replace("{{STAGING}}", &ctx.staging).replace("{{HELPER}}", "zt-digest call"))?;
@@ -650,7 +697,7 @@ pub(crate) fn plan(layer: &dyn Layer, ctx: &mut Ctx, per_job: i64) -> Result<()>
             let headings: Vec<String> = ps::pipe(prop(&g, "headings")).into_iter().map(ps::s).collect();
             let mut listed = Vec::new();
             for a in &owned[k] {
-                let c = cards.get(a);
+                let c = cards.get(&ps::key(a));
                 if let Some(c) = c
                     && ps::truthy(c)
                     && ps::is_in(&ps::s(prop(c, "type")), spec.skip_types)
@@ -1095,6 +1142,47 @@ fn refused_by_advice(entry: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_metadata_requires_a_complete_revision_and_identity() {
+        let tree = json!({"root": "K", "cards": [{"address": "K"}], "archive_revision": 7,
+            "archive_identity": {"id": "archive"}, "complete": true});
+        assert!(owned_tree_rows(&tree, "K").is_ok());
+        for field in ["archive_revision", "archive_identity", "complete"] {
+            let mut missing = tree.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(owned_tree_rows(&missing, "K").is_err(), "{field}");
+        }
+        let mut incomplete = tree;
+        incomplete["complete"] = json!(false);
+        assert!(owned_tree_rows(&incomplete, "K").is_err());
+    }
+
+    #[test]
+    fn fallback_card_read_must_match_the_tree_revision_and_identity() {
+        let identity = json!({"id": "archive"});
+        let other = json!({"id": "another archive"});
+        let tree = json!({"archive_revision": 7, "archive_identity": identity});
+        assert!(fence_owned_read(&tree, 7, Some(&identity)).is_ok());
+        for (revision, id) in [(8, Some(&identity)), (7, Some(&other)), (7, None)] {
+            assert!(util::is_changing_view(&fence_owned_read(&tree, revision, id).unwrap_err()));
+        }
+        let missing_identity = json!({"archive_revision": 7});
+        assert!(util::is_changing_view(&fence_owned_read(&missing_identity, 7, Some(&identity)).unwrap_err()));
+    }
+
+    #[test]
+    fn tree_metadata_matches_per_card_fields_in_receipt_order() {
+        let settings = json!({"address":"K/1|a","title":"A","type":"model","body":"setting"});
+        let idea = json!({"address":"K/1|b","title":"B","type":"idea","body":"idea"});
+        let cards = owned_metadata(&[settings.clone(), idea.clone()]);
+        for old in [&idea, &settings, &idea] {
+            let got = cards.get(&ps::key(old["address"].as_str().unwrap())).unwrap();
+            assert_eq!(got["title"], old["title"]);
+            assert_eq!(got["type"], old["type"]);
+        }
+        assert!(!cards.contains_key(&ps::key("K/1|missing")));
+    }
 
     #[test]
     fn int_keys_enumerate_as_a_dotnet_hashtable() {

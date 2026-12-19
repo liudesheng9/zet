@@ -438,6 +438,34 @@ fn labels_by_target(body: &str) -> BTreeMap<String, Vec<String>> {
     labels
 }
 
+const TERM_SUBTREE_SQL: &str = "
+    SELECT COALESCE(location, citation_key), card_type, term_name, text FROM cards
+    WHERE (location >= ?1 AND location < ?2) OR location = ?3 OR citation_key = ?3
+    ORDER BY COALESCE(location, citation_key)";
+
+const LOCAL_TERM_OCCURRENCES_SQL: &str = "
+    SELECT source, target, COUNT(*) FROM links
+    WHERE kind = 'term' AND (source = ?1 OR (source >= ?2 AND source < ?3)
+        OR (source >= ?4 AND source < ?5))
+    GROUP BY source, target ORDER BY source, MIN(ord)";
+
+fn local_term_occurrences(conn: &Connection, tree: &str) -> Result<Vec<(String, String, usize)>> {
+    // Location and Coordinate paths start with `tree/`. Connection Handles also use `tree#`.
+    let connection = crate::coord::Handle::parse(tree).is_some_and(|handle| handle.local.is_none());
+    let mut statement = conn.prepare_cached(LOCAL_TERM_OCCURRENCES_SQL)?;
+    let rows = statement.query_map(
+        params![
+            crate::tree_root_address(tree),
+            format!("{tree}/"),
+            format!("{tree}0"),
+            connection.then(|| format!("{tree}#")),
+            connection.then(|| format!("{tree}$")),
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The computed structure of one Term list (S08, #150; design 9.2-9.3): the rows of its table,
 /// its heads, parts and unfiled Cards, its Term uses, its coverage and its seven faults, read
 /// inside the caller's transaction and bound to that revision by the caller.
@@ -452,11 +480,7 @@ pub(crate) fn structure(conn: &Connection, at: &str) -> Result<Value> {
     // one prefix range names exactly the subtree.
     let lower = format!("{}|", list.address);
     let upper = format!("{}}}", list.address);
-    let mut statement = conn.prepare_cached(
-        "SELECT COALESCE(location, citation_key), card_type, term_name, text FROM cards
-         WHERE (location >= ?1 AND location < ?2) OR COALESCE(location, citation_key) = ?3
-         ORDER BY COALESCE(location, citation_key)",
-    )?;
+    let mut statement = conn.prepare_cached(TERM_SUBTREE_SQL)?;
     let subtree = statement
         .query_map(params![lower, upper, list.address], |row| {
             Ok((
@@ -711,21 +735,7 @@ pub(crate) fn structure(conn: &Connection, at: &str) -> Result<Value> {
     }
     // The Term-link faults of this list's own tree: a Term use whose target is missing or is not a
     // head. A foreign book's bad target is that book's debt, not this list's.
-    let mut statement = conn.prepare(
-        "SELECT source, target, COUNT(*) FROM links WHERE kind = 'term'
-         GROUP BY source, target ORDER BY source, MIN(ord)",
-    )?;
-    let occurrences = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, usize>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
-    for (source, target, count) in occurrences {
+    for (source, target, count) in local_term_occurrences(conn, tree)? {
         if !crate::is_tree_member(&source, tree) {
             continue;
         }
@@ -922,6 +932,84 @@ fn uses_of(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn term_subtree_uses_address_indexes_without_changing_the_selected_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::initialize_database(dir.path()).unwrap();
+        let conn = crate::open_db(dir.path()).unwrap();
+        for key in ["foo", "foo2", "foo-bar"] {
+            conn.execute(
+                "INSERT INTO cards(citation_key, is_topic, is_lit, bibtex, text)
+                 VALUES(?1, 0, 1, '', '# Literature')", [key],
+            ).unwrap();
+        }
+        for at in ["foo/1", "foo/1|a", "foo/1|a|b", "foo/10|a", "foo2/1|a", "foo-bar/1|a"] {
+            conn.execute(
+                "INSERT INTO cards(location, is_topic, is_lit, text) VALUES(?1, 0, 0, '# Card')", [at],
+            ).unwrap();
+        }
+        let legacy = TERM_SUBTREE_SQL.replace(
+            "OR location = ?3 OR citation_key = ?3", "OR COALESCE(location, citation_key) = ?3",
+        );
+        let query = |sql: &str, at: &str, column: usize| {
+            conn.prepare(sql).unwrap().query_map(
+                params![format!("{at}|"), format!("{at}}}"), at],
+                |row| row.get::<_, String>(column),
+            ).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let plan = query(&format!("EXPLAIN QUERY PLAN {TERM_SUBTREE_SQL}"), "foo/1", 3);
+        assert!(!plan.iter().any(|step| step.contains("SCAN cards")), "{plan:?}");
+        for index_key in ["location>? AND location<?", "location=?", "citation_key=?"] {
+            assert!(plan.iter().any(|step| step.contains("SEARCH cards") && step.contains(index_key)), "{plan:?}");
+        }
+        assert_eq!(query(TERM_SUBTREE_SQL, "foo/1", 0), ["foo/1", "foo/1|a", "foo/1|a|b"]);
+        assert_eq!(query(TERM_SUBTREE_SQL, "foo", 0), ["foo"]);
+        for at in ["foo", "foo/1", "foo2/1", "foo-bar/1", "missing"] {
+            assert_eq!(query(TERM_SUBTREE_SQL, at, 0), query(&legacy, at, 0), "{at}");
+        }
+    }
+
+    #[test]
+    fn local_term_links_use_source_ranges_and_keep_tree_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::initialize_database(dir.path()).unwrap();
+        let conn = crate::open_db(dir.path()).unwrap();
+        for source in ["foo", "foo/1", "foo/1|a", "foo2", "foo2/1", "foo-bar", "foo-bar/1",
+                       "Foo/1", "foo0", "0/0", "0/1", "~1", "~1#1", "~1#bad", "~1/2", "~10#1"] {
+            conn.execute(
+                "INSERT INTO links(source, ord, target, kind) VALUES
+                 (?1, 0, 'foo/100', 'term'), (?1, 1, 'foo/100', 'term'), (?1, 2, 'foo/101', NULL)",
+                [source],
+            ).unwrap();
+        }
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {LOCAL_TERM_OCCURRENCES_SQL}")).unwrap();
+        let details = plan.query_map(params!["foo", "foo/", "foo0", None::<String>, None::<String>],
+            |r| r.get::<_, String>(3),
+        ).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(!details.iter().any(|step| step.contains("SCAN links")), "{details:?}");
+        for index_key in ["source=?", "source>? AND source<?"] {
+            assert!(details.iter().any(|step| step.contains("SEARCH links") && step.contains(index_key)), "{details:?}");
+        }
+
+        let mut original = conn.prepare(
+            "SELECT source, target, COUNT(*) FROM links WHERE kind = 'term'
+             GROUP BY source, target ORDER BY source, MIN(ord)",
+        ).unwrap();
+        let original = original.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, usize>(2)?)))
+            .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        for tree in ["foo", "foo2", "foo-bar", "Foo", "0", "~1", "~10"] {
+            let actual = local_term_occurrences(&conn, tree).unwrap().into_iter()
+                .filter(|row| crate::is_tree_member(&row.0, tree)).collect::<Vec<_>>();
+            let expected = original.iter().filter(|row| crate::is_tree_member(&row.0, tree))
+                .cloned().collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{tree}");
+        }
+        let foo = local_term_occurrences(&conn, "foo").unwrap();
+        let sources = foo.iter().map(|row| row.0.as_str()).collect::<Vec<_>>();
+        assert_eq!(sources, ["foo", "foo/1", "foo/1|a"]);
+        assert!(foo.iter().all(|row| row.2 == 2));
+    }
 
     #[test]
     fn structure_checks_every_authored_label_and_displays_the_first() -> Result<()> {

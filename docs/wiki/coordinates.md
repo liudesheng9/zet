@@ -13,7 +13,7 @@ paths:
   - "tests/literature_subtrees.rs"
   - "tests/multi_coord_*.rs"
 synced: cbd3c82ebe3b
-updated: 2026-12-15
+updated: 2026-12-19
 ---
 
 # First-class multi-coordinate Cards and Connection trees
@@ -75,6 +75,8 @@ Call tools by name through MCP or send `{tool, args}` to GUI `POST /api/connecti
 ## Behaviour
 
 ### Read and write transactions
+
+`src/coord.rs` stores `card_identity.is_handle_aliased` as a 0/1 flag for a live Card with a Handle different from its current address. Migration backfills it, and triggers maintain it in the same transaction as address changes, Handle registration and retirement. `coord::aliases()` reads through the `live_handle_aliases` partial index and joins the matching Handle rows. `coord::check()` recomputes the flag from the stored Handles and reports any mismatch (P2-D1).
 
 1. `connection::run_scoped` uses a read transaction for an outline or list, so emitted paths and permissions come from one archive revision.
 2. A write takes the edit lock and uses an immediate transaction. It checks write scope, host access, Locks, and the effects of the proposed outline. An unapplied plan or preview rolls back.
@@ -146,6 +148,8 @@ cargo test --bin zt gui::tests::the_connection
 - Resolve Locks and filing admission from the current Home Tree record. A Handle can keep the issuing tree's number after a refile.
 
 ## Change history
+
+- `2026-12-19` — **zt 0.82.0**: P2-D1 adds the transactional Handle-alias flag, indexed lookup and parity check.
 
 - `2026-12-10` — Added appearance to station reads and dump v3. The dump reconstruction fixture restores both kinds of binding and unused styles.
 

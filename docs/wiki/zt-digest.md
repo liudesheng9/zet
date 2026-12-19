@@ -5,7 +5,7 @@ paths:
   - "tools/zt-digest/**"
   - "scripts/install-zt-digest.ps1"
 synced: cbd3c82ebe3b
-updated: 2026-12-13
+updated: 2026-12-19
 ---
 
 # zt-digest
@@ -64,7 +64,7 @@ Owner: Xingtong Chen
 | | `tools/zt-digest/src/canon.rs` — shared SHA-256, canonical JSON, repeated-key refusal, bounds/order/time helpers; the unchanged Bridge helpers also serve identified compiler plans and receipt verification |
 | | `tools/zt-digest/src/math.rs` and `src/math/text.rs` — `math`: the 13 steps of math-compiler.ps1; P1a source identity, offline (`math/source.rs`: leaves, chapters, label scan, answer schema 2, two-pass join, projection hash; see "P1a source identity" below); the statement finder (`math/index.rs`: job text, answer check, index build; `retained_index`, `check_value`), the notation table (`notation_table`), the group extension marker, `Set-Section`, the dependency map |
 | | `tools/zt-digest/src/event.rs`, `src/finding.rs`, `src/event/layer.rs` — `event` and `finding`; `layer.rs` is the cycle both share (plan, precheck, apply, report, state.json, the accepted `plan.json` candidate/job manifest, zt-check on the drafts, the `ZT_RACE_*` test seam) |
-| | `tools/zt-digest/src/terms.rs`, `src/skeleton.rs` — `terms` (book-terms.ps1), `skeleton` (book-skeleton.ps1, the audit in-process with revision/sidecar-validated `-Audit` reuse, rendered-prose `line_r2_faults` validation, and `-Apply` refusal on any problem) |
+| | `tools/zt-digest/src/terms.rs`, `src/skeleton.rs` — `terms` (book-terms.ps1), `skeleton` (book-skeleton.ps1, a standalone revision-fenced book read, rendered-prose `line_r2_faults` validation, and `-Apply` refusal on any problem) |
 | | `tools/zt-digest/src/term_cards.rs` and `src/term_cards/publish.rs` — `term-cards` (#159, S18; #162, S19; #164, S20; #165, S21): the per-book Term-card plan and its bounded writer jobs — the Term list read by role or its legacy `术语表` adapter, the frozen list/source/notation evidence and math/concept classification, the row-number job ids, `plan.json`/`jobs/`/`state.json`, and the registered `termcards/tNNN@<plan revision>` ledger units — then the exact draft check against zt-check's schema, renderer and T rules with per-term hashes, the hash-bound independent review jobs, the one finite fix back through `continue`/`fallback`, and `check/readiness.json`; every printed writer/review/fix job carries the managed contract (`model` = `deepseek-official/deepseek-flash`, `effort` = `high`, its `skills` and `delete_after_collect`), so a dispatcher never copies skill text or picks a model; then publication — every ready row as the list's immediate Side children with their continuation parts, the legacy list's metadata-only retype, the publication read by identity with its conflicts, the append of a repaired row and the one reorder that files the list in table order, the bounded identified calls, the readback by identity, and `report.json`/`report.md` coverage (`publish.rs`) |
 | | `tools/zt-digest/src/term_link.rs` and `src/term_link/` — `term-link` (#160, S22; #163, S23; `-Step relink` `0.65.0`): one book's deterministic, text-preserving Term-link plan and its guarded apply — the role-scoped agent Literature read, full `run_contract.archive_identity` `{id, path}` verification, the link-word/blocker vocabulary and leftmost-longest scan (`matches.rs`), the protected spans (`spans.rs`), one Card's byte substitutions and the preservation equation (`card.rs`), `plan.json`/`preview.md` and the plan content hash; then the revalidated, explicitly replanned, bounded identified-chunk apply with its typed Lock/check/stale-base stops and `apply.json`/`apply.md` evidence (`apply.rs`); and `-Step relink -CitationKey <key> [-Staging <dir>] [-Occurrences first\|all] [-Cards ...] [-PlanOnly]`, which converges `plan`/`apply` up to 3 rounds in one `zt mcp` session and preserves `apply`'s typed refusal as the final line (`stopped_by_apply`) |
 | | `tools/zt-digest/src/organize.rs` and `src/organize/` — `organize-survey` (`survey.rs`, the audit in-process; with `-Topics` the Topic survey of named agent Topics, `topic_survey`; the book survey lists only the card cycles' own merge proposals, never the audit's Idea-card size/title advice — S28, #186), `organize-apply` (`apply.rs`, one move per call with `-Moves`), `common.rs` (shared by terms, skeleton, and Organize) |
@@ -488,6 +488,8 @@ Repeating the same accepted start validates its retained files/bindings and rene
 
 ### The bounded earlier-Card context pack (#98, S05)
 
+`tools/zt-digest/src/earlier.rs` caches `CompactRelatedness` indexes by exclusion set within the revision-bound catalogue. `tools/zt-digest/src/prepare.rs` accepts `prepare-link -Stagings` or `-StagingsFile` to share archive reads and relatedness preparation across staged books (P2-D7).
+
 `group-start` publishes `<claim>/earlier-context.json` and `earlier-context.md` before it freezes the job: the earlier Cards this group should read before it writes. `src/earlier.rs` builds it from the startup snapshot's own `export_titles` result (the Literature trees only) and one bounded `get_cards(view: text)` batch, so the pack reuses the snapshot read instead of scanning titles again and starts no retrieval framework (D088, D096).
 
 Two stages keep the read bounded. The title catalogue ranks every Literature-tree Card of both Workspaces by character-bigram TF-IDF (`build` drops every Topic-tree row, and a register term's target in a Topic tree is skipped): `Relatedness::rank_text` scores the group's query against the corpus without adding it as a document, so the query never changes a document's weights. A corpus too uniform for that ranking — a shared term used by every document carries no weight and is dropped — answers by raw shared-term count through `Relatedness::overlap` instead, and `catalog.ranking` says which answered. The first `POOL` (sixty) addresses, plus the target Cards of accepted register terms this group's text names (up to forty more), are read in one text batch and ranked again on title plus bounded body; a read Card the body stage cannot separate keeps its title-stage place. The group's own anchor and every group of this book that has not completed are excluded, so a placeholder is never offered as earlier thought (D094); Literature roots are excluded too (a source is not earlier thought), and so is every Topic-tree Card (a Topic tree is zt-idea-grow's), while the Cards of earlier books' Literature trees, standalone Cards and Model heads and parts are all candidates (D091).
@@ -551,6 +553,8 @@ Public coverage is `cards-finish.tests.ps1` on a real `prepare`/`group-start`/`g
 Preparation also recognizes `#`/`##` range headings without surrounding blank lines. It separates headings outside backtick/tilde fences before choosing the source range; code examples containing an end-heading line remain source text. The regression checks the actual selected units and excluded trailing prose. Existing initialized preparations keep their immutable source/range hashes; this parser fix applies to new preparations.
 
 ### Events/Findings layer completion (R220, R221)
+
+`tools/zt-digest/src/event/layer.rs` reads supporting Cards in bulk. `block_catalogue` in `tools/zt-digest/src/model/context.rs` groups title rows in one $O(N)$ pass before selecting catalogue entries. Batch `findings:finish` reuses the checker and read caches in `tools/zt-digest/src/ledger/finish_batch.rs` (P2-D5).
 
 A digest group registers `events/gNNN@1` and `findings/gNNN@1` when those layers are enabled. `zt-digest events-finish -Out <out> -Group <n> -Token <n> [-CheckOnly]` (and `findings-finish`) completes one layer's group from the compiler's own accepted plan and state. It checks the current unexpired claim, takes that unit's OS guard, re-hashes the frozen inputs (group, producer, plan hash and the published owned/source/self-check records) and requires the `digest/gNNN@1` producer to be a done completion with the same plan hash and prepared group contract.
 
@@ -887,6 +891,8 @@ zt-digest hub -Step survey|plan|apply|stage|check|report|precheck -Work <folder>
 zt-digest register -Step plan|apply|check -Work <folder> [-Review <concept-review.json>[;<another.json>…]] [-Readings <file>]
 zt-digest publish -Step plan|apply|check -Work <folder> [-Register <register-plan.json>] [-Hub <hub-plan.json>] [-File <selection.json>]
 zt-digest bridge -Step plan|precheck|report|apply -Staging <folder> -CitationKey <key> [-Work <folder>] [-Profile book|math] [-MaxSources 60] [-Candidates 5] [-Books a,b] [-Job br-NNN] [-ReportId r-…] [-Accept ids|all] [-AcceptEarlier ids|all] [-Apply]
+zt-digest bridge -Step plan -SourceBooks <key1,key2> -Staging <path-with-{key}> [-Work <path-with-{key}>]
+zt-digest bridge -Step plan -BatchFile <books.json>
 zt-digest bridge -Step project -Report <proposals.json> -At <address>
 zt-digest math -Step <step> -Staging <folder> [-Out <folder>] [-UnitsPerJob 4] [-Supply examples] [-MainResults 7] [-CoreBudget 3] [-MaxSymbols 80] [-Apply]
 zt-digest ledger init|status|gate|next|renew|done|fail|rerun-list|resume|publish|notes|relocate|math|reclaim|job|resource -Out <folder> [-Layer <layer>] [-Key <key>] [-Scope <file>] [-Suggestions <file>] [-Moves <file> [-OpId <id>]] [-Take 1..64 -Owner <id> [-Wait 0..600] [-Lease 1..7200]] [-Unit <id> -Token <n> -Outputs <file>] [-Class retryable|content|operator -Fault <file>] [-Register <file>| -Observe <file>| -Cancel <id>| -List] [-Recover <file>]
@@ -912,7 +918,7 @@ zt-digest finding -Step plan|precheck|apply|report -Staging <folder> [-Work <fol
 zt-digest terms -Step plan|apply -Staging <folder> [-MaxTerms 0] [-MaxCandidates 160] [-Apply] [-OperationPrefix <run/unit/plan-revision/step>]
 zt-digest terms -Step plan|merge|apply -Staging <folder> -Token <n> [-MaxTerms 0] [-MaxCandidates 160] [-ExploreChars 30000] [-Apply]
 zt-digest prepare -Out <folder> -Sections -NewList [-Brief]
-zt-digest skeleton -Step plan|apply -Staging <folder> -Work <folder> [-Audit <audit.json>] [-Thesis <text>] [-Decisions <file>] [-Apply]
+zt-digest skeleton -Step plan|apply -Staging <folder> -Work <folder> [-Thesis <text>] [-Decisions <file>] [-Apply]
 zt-digest organize-survey (-Staging <folder> | -Topics <n,m,…>) -Work <folder> [-Notes <file>] [-Similar 0.5] [-CrossLinks 4] [-Small 3]
 zt-digest organize-apply -Work <folder> [-DryRun] [-Open]
 zt-digest figures -CitationKey <key> [-FileId 0] [-Staging <folder>] [-Source <md>] [-MinFigureBytes 3000] [-Report <file>] [-Batch 40] [-FiguresFile <json>] [-NoDocuments] [-Apply]
@@ -924,7 +930,7 @@ zt-digest cited -Step plan|precheck|apply -Staging <folder> [-Heading <h1,h2>] [
 zt-digest cited-cards -Step plan|jobs|precheck|check|apply -Staging <folder> [-PerJob 12] [-Tokens <job:token,...>] [-Draft <file>] [-Token <n>] [-Apply]
 zt-digest term-sync -Step status|start|review|apply [-Work <folder>] [-Book <key>] [-Type history] [-Job <id>] [-Model <m>]
 zt-digest evidence-link -CitationKey <key> [-Out <dir>] [-DryRun]
-zt-digest prepare-link -Staging <folder> [-TitleChars 40]
+zt-digest prepare-link (-Staging <folder> | -Stagings <folder1,folder2> | -StagingsFile <paths.json>) [-TitleChars 40]
 zt-digest snapshot-topics -Out <file> [-TitleChars 40]
 zt-digest version
 ```
@@ -957,7 +963,9 @@ Input: a UTF-8 JSON file, or `-` for stdin, holding one call or an array of call
 
 ### `audit`
 
-The port of `digest-audit.ps1`; [Digest scripts](digest-scripts.md) describes what it reports. It makes only read calls: one fresh title export, bounded lean Card batches, `get_model` for required scoped models unless `-SkipModels`, `list_hubs` and `list_broken_links`. Its archive-wide category, attribution, Bridge and orphan report requires the complete graph; the attribution (`audit/book_of.rs`) gives a Card to a book only when it is in that book's Literature tree, so a Topic-tree Card belongs to no book however it links one (the audit still counts the box's Topic trees and hubs as information, never as a digest fault); the indexed lean facts supply outgoing relations and complete inbound counts. Bodies are reused from that read, without a second per-Card pass. Model contexts are read only for the selected report scope.
+The single-book path in `tools/zt-digest/src/audit.rs` reads the book and uses `book_audit_edges` for indexed incident Links and external endpoint metadata. It scopes `audit-sources.json` to the audit, atomically replaces each sidecar and publishes `audit.json` last (P2-D4).
+
+The port of `digest-audit.ps1`; [Digest scripts](digest-scripts.md) describes what it reports. It reads a fresh title export and bounded Card batches. The archive-wide audit reads the full graph. Both modes reuse the Card bodies already read and load Model contexts within the selected report scope, subject to `-SkipModels`. `audit/book_of.rs` attributes each Literature-tree Card to that book. The report counts Topic trees and hubs as archive information.
 
 Missing required input or a revision change is an explicit error, so it cannot produce a successful zero-fault report. A completed report records `complete: true` and `archive_revision`, after checking that the graph, model and relationship inputs share the revision. `-Throttle` and `-Chunk` remain accepted integer compatibility options; server limits control adaptive batches and the command always uses one client. It runs zt-check `--json` in-process, once per model and once per book. Those `--json` calls carry a bundle whose `context` is the same complete title projection the audit already read, so I6 compares each checked Idea title with its own Workspace without a second read, and every entry names its `workspace`, `tree`, `relations` (I7), and `book`. Each book's style block splits the standalone R20/R21 advice from blocking language faults (`advisory`, `advice_by_rule`), and its layer block splits every published `(advisory)` line — I1, I6, E5, L3, and I7's unknown-source line — from blocking layer faults, so `layer.faults` holds only lines that are hard by rule and by text. A `-CitationKey` that is not an agent Literature tree fails with ``no agent Literature tree `<key>` ``.
 
@@ -969,7 +977,7 @@ Missing required input or a revision change is an explicit error, so it cannot p
 | `audit-faults.txt` | every Card language and Card layer fault line, sorted by address |
 | `audit-cards.json` | every Card checked outside a model, with body, Links, kinds, their `relations`, inbound Links, category, tree, book, parent, and the computed Term facts (`type`, `term`, `term_role`, `term_list`, `auto_link`) a finalization round compares |
 | `audit-addresses.txt` | every agent Card address |
-| `audit-sources.json` | every Card's explicit source evidence: the `direct` books, the `derived` ones and their `derived_from` heads, `unknown`, `multiple`, beside the inferred attribution, which is the Card's Literature tree or none (D068–D074, #94 S01) |
+| `audit-sources.json` | explicit source evidence for the audit's Card scope: the `direct` books, the `derived` ones and their `derived_from` heads, `unknown`, `multiple`, beside the inferred attribution, which is the Card's Literature tree or none (D068–D074, #94 S01) |
 
 #### `terms`: the Term coverage and quality (S26, #169, R0441/R0442)
 
@@ -1029,6 +1037,8 @@ row (degraded, T8) and an authored auto-link opt-out (the head's choice and the 
 `audit.md` renders all of it under `## Baseline measures (#94 S01)`, including `No measure below is reported as a zero` when every input was read.
 
 ### `finalize`
+
+In `tools/zt-digest/src/finalize.rs`, `retain_audit` checks the report’s sidecar hashes before retaining the audit. Step 6 reuses the scheduling audit only when there are zero changed Cards, the archive identity and exact revision match, and the input tuple agrees, including book scope, gate, limits and coverage inputs. It verifies the retained report and required sidecars before reuse and binds the selected artifact with `audit_path` and `audit_sha256` (P2-D4).
 
 The finite finalization branch of a prepared run (#86, R299/R300; S26, #169). It works from the run's own ledger and its published audit revision; it writes no Card prose and never regenerates the book. Five steps, one immutable plan:
 
@@ -1380,6 +1390,8 @@ Public coverage is `register-compiler.tests.ps1` (a scratch archive; a book term
 
 ### `card`
 
+`tools/zt-digest/src/card.rs` compares live Card data with the plan using case-sensitive title and body comparisons after normalizing line endings and trailing whitespace. It also checks the Card ID when the plan carries one. It submits the edits in identified `apply_batch` chunks with stable operation keys and checks per-item acknowledgments (P2-D8).
+
 `tools/zt-digest/src/card.rs` includes primary Event and Finding Cards in book-scoped quality reads so `audit.faults` can report `E4` and `F4`. The writable categories are Idea and Anchor.
 
 The port of `card-compiler.ps1`; [Digest scripts](digest-scripts.md) describes the cycle, the job files, and the JSON formats. One `Zt` serves the scoped quality reads and the writes. `invoke_audit` selects the group/book scope and calls `invoke_scoped_audit`; the former `audit::Params::for_card`/global-report path is removed. The scoped read's catalogue is the Literature trees only (`snapshot::read_literature_trees`), so a Topic-tree Card is never reviewed, rewritten or linked by the cycle; the link check and the book cycle read no owned log of a group that a settled adoption closed (`closed_groups`: `"closed": true` in `manifest.json`'s groups); `attach_book_links` attaches each catalogue Card's outgoing Links and kinds from the box's `list_links`, skips a Link from or to a Topic-tree Card, and still refuses any other Card missing from the catalogue as an incomplete read (`incomplete book relationship source catalogue`, `… target catalogue`). Writes go through `calls::run` in one batch; after a failed call, the rest go again from the next call.
@@ -1465,7 +1477,7 @@ Each keeps its script's parameters, defaults, mandatory parameters, steps, stdou
 | `math` | the 13 steps; writes with `-Log owned-gNN.txt -SrcLog src-gNN.txt` in `skeleton` | none (the script wrote no SELF-CHECK line) |
 | `event`, `finding` | one shared cycle (`event/layer.rs`); zt-check on the drafts in-process, so precheck starts no `zt mcp` unless an event names an `existing` Card; `plan` also writes the accepted `plan.json` (candidate ids/spans, job-to-group mapping) and `apply` keeps each applied job's answer, entry and refused facts; `events-finish`/`findings-finish` complete the registered layer unit | `SELF-CHECK: zt-digest event\|finding -Step precheck -Staging "…" -Work "…" -Job <id>` |
 | `terms` | plan and apply; `get_tree` and one write with `-Apply`. A new book's list is created as a `term` Card with no name (S21, #165; design 12.5, R0336), so the Term-card compiler reads it by role from the start; a book whose `术语表` table predates the Term type keeps its Idea Card until the Term-card compiler's first publication retypes it metadata-only | none |
-| `skeleton` | the audit in-process (`audit::run`) into `<Work>\audit`, on the same `zt mcp`. It writes the Literature Card index and the structure Card only, no Topic body: `plan` lists no Topics (its last line has no `topics`), an answer that still carries `topics` is the problem `topics: a digest writes no Topic body; Topic trees are zt-idea-grow's`, and key Cards and an event's supports skip Topic addresses | `SELF-CHECK: \`zt-digest skeleton -Step apply -Staging "…" -Work "…"\`（不要加 -Apply）` |
+| `skeleton` | standalone book read in `tools/zt-digest/src/skeleton.rs`. The tree, anchors, cited targets and raw edit base share an archive identity and revision. Edits to the Literature index or structure use guarded `base` text. A draft carrying `topics` is refused and Topic addresses are excluded from key Cards and Event supports. `-Audit` is accepted for compatibility (P2-D3) | `SELF-CHECK: \`zt-digest skeleton -Step apply -Staging "…" -Work "…"\`（不要加 -Apply）` |
 | `organize-survey` | the audit in-process into `<Work>\audit` | none |
 | `organize-apply` | each merge and move one `calls::run` call with `-Moves <Work>\moves.jsonl`; later addresses follow every `moved` map. It runs in the Literature scope unless given `-Open`, so a digest's Organize merges no Topic and moves no Topic Card; a Topic merge run by hand (or by a later idea-grow round) passes `-Open` | none |
 | `figures` | edits only the Cards in the book's own Literature tree (a Card elsewhere that cites the book, a Topic Card or another book's, is not its to edit); Card reads and writes on one `zt mcp`; `zt scholar keep-figures`, `sql`, `file` still start `zt` once each (no MCP tool keeps all of a document's figures in one call) | none |
@@ -1492,6 +1504,10 @@ zt-digest coverage -Out <staging> [-Group N] [-Draft <file>] [-Step]
 - **Cards and `-Draft`.** The numbers of C3 are checked on the run's Card snapshot: `<staging>/audit-cards.json` when the audit ran, else `cards/after/audit-cards.json`, else `cards/before/audit-cards.json`; the snapshot's file is named in `coverage.json`'s `card_source`. With no snapshot the spans and skips are still measured and no C3 line is made. `-Draft <file>` adds the Cards a draft proposes and the skips it proposes: a group draft's `calls` (`create_*` with `body`/`title`/`src`) and a review-and-fix draft's `adds` (`span`, `title`, `body`) and `skips` (the skip shape above). A `span` on a draft's `cards` entry replaces that Card's logged span. With `-Group`, a draft's adds and skips outside the group's sections are left out, because a card job of several groups has one draft; `coverage::draft_faults` gives the blocking lines of one draft over each of the job's groups, which `card -Step precheck` reports; a `fix` or `unfaithful` verdict is not an add, so a Card's number check still reads the snapshot's body.
 - **Output.** Without `-Step` it prints one fault per line — `s01.md:120-128 C1 uncovered "…"`, `s01.md C2 file-only <address>`, `<address> C3 number "63" (advisory)`, `s01.md:20-22 C4 skip reason "背景" is not allowed` — then `faults: N`, the counted faults; `-Group N` limits the sections, spans, skips and Cards to group `N`. With `-Step` it writes `<staging>/coverage.json` (per section the units, covered, skipped and uncovered counts and every unit's line range, covering addresses and skip; per Card its spans, numbers and C3 lines; the four counts) and prints one compact line of at most 400 characters for a real staging path: `{"ok":true,"units":200,"covered":159,"skipped":0,"uncovered":41,"pct":80,"detail":"…\\coverage.json"}`. `pct` counts a skip as resolved: `(covered+skipped)/units` in whole percent.
 - **Test and baseline.** `tests/coverage.rs` runs the command on a staged fixture (units, line ranges, a file-only span, skips, a draft's add and skip, the step line, the refusals); `coverage::tests` covers the unit rules, the span forms, overlapping spans, every skip reason and the number check. On a copy of the Nobel staging (`D:\zt-digest\acemoglu2025nobel-coverage-baseline`, 2026-10-27) the command reports **200 units**, 159 covered (159+0 → `pct` 80), **141 C2 file-only spans** (the PRD's 141), 41 C1 and 3 advisory C3.
+
+### Bridge planning, publication and apply
+
+`bridge -Step plan -SourceBooks` and `-BatchFile` share the D7 `CompactRelatedness` planning inputs across books. `tools/zt-digest/src/bridge.rs` uses `get_tree_models` to read model endpoints. `tools/zt-digest/src/bridge/report.rs` keeps immutable generations under `reports/<id>/` and `plans/<id>/`, with `current.json` selecting the active generation. An incomplete judge run resumes its saved plan. Renewal re-plans only stale proposals and revalidates historical Links against the live archive before carrying them forward. Publication reports the five counts `selected`, `verified_new`, `verified_prior`, `already_linked` and `unresolved`. `tools/zt-digest/src/bridge/apply.rs` takes `base_fingerprint` from the same observed Card used to build the edit, so a concurrent change causes the write to refuse (P2-D6).
 
 ### `bridge -Step project`: one selected report's read-only projection
 
@@ -1707,6 +1723,8 @@ A DeepSeek run or a script calls the helper as `zt-digest call - -Log <file>` wi
 - **Error texts are not PowerShell's.** A PowerShell runtime error (a null hashtable index, a failed `[int]` cast) had a localized message; the tool writes an English one. Errors on stderr are `zt-digest model: <error>`, not a PowerShell error record.
 
 ## Change history
+
+- `2026-12-19` — **zt-digest 0.69.0**: P2-D3–P2-D8 accelerate Skeleton, Audit and Finalize, Event and Finding reads, Bridge, Link planning and Card edits.
 
 - `2026-12-14` — **0.68.2–0.68.3**, met on the same hand build. `ids` skips the year letters the list already uses, so an unlettered work beside lettered ones of the same base takes a free letter (cribiore2001gymnastics: `Bowman and Thomas 1994` had been given `bowman1994a` beside `Bowman and Woolf 1994a`; test `an_unlettered_work_skips_the_letters_the_list_already_uses`). `line_headings` names a location's heading through `bare_heading`, so a Cited Card says 导论, not `\* 导论 \*`. The book's 271 Cited Cards were written by Claude subagents against `cited-cards precheck`, checked by hand and published with `cited-cards apply`; 1,204 pass.
 

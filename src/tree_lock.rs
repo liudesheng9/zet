@@ -373,6 +373,9 @@ pub(crate) fn final_tree_root(address: &str) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 
 fn schema_version(conn: &Connection) -> Result<Option<String>> {
+    if !crate::coord::table_exists(conn, "metadata")? {
+        return Ok(None);
+    }
     Ok(conn
         .query_row(
             "SELECT value FROM metadata WHERE key = ?1",
@@ -1323,7 +1326,7 @@ impl LockView {
     /// archive whose Tree Lock schema is not installed is legitimately lock-free. The caller reads
     /// its Cards, these facts and the archive revision in one SQLite read transaction.
     pub(crate) fn read(conn: &Connection, rows: Option<&[i64]>) -> Result<Self> {
-        if stored_generation(conn).ok().flatten().is_none() {
+        if stored_generation(conn)?.is_none() {
             return Ok(Self::empty());
         }
         let mut view = Self::default();
@@ -4264,6 +4267,32 @@ mod tests {
     use super::*;
     use super::plan as resolve_plan;
     use crate::CardType;
+
+    #[test]
+    fn lock_view_treats_a_pre_lock_archive_as_empty() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(stored_generation(&conn).unwrap().is_none());
+        for rows in [None, Some(&[1_i64][..])] {
+            let view = LockView::read(&conn, rows).unwrap();
+            assert!(view.lock_of(1).is_none());
+            assert!(view.pinned_by(1).is_empty());
+        }
+        conn.execute_batch("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        assert!(LockView::read(&conn, None).unwrap().lock_of(1).is_none());
+    }
+
+    #[test]
+    fn lock_view_propagates_invalid_generations_and_query_failures() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
+        conn.execute("INSERT INTO metadata VALUES(?1, 'corrupt')", [SCHEMA_KEY]).unwrap();
+        let error = LockView::read(&conn, None).unwrap_err();
+        assert!(error.to_string().contains("unsupported Tree Lock schema version `corrupt`"));
+
+        conn.execute_batch("ALTER TABLE metadata RENAME COLUMN value TO wrong_column").unwrap();
+        let error = LockView::read(&conn, Some(&[1])).unwrap_err();
+        assert!(error.downcast_ref::<rusqlite::Error>().is_some(), "{error:#}");
+    }
 
     fn archive() -> (tempfile::TempDir, Connection) {
         let temp = tempfile::tempdir().expect("tempdir");

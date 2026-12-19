@@ -6,7 +6,7 @@ paths:
   - "tests/term_cards.rs"
   - "scripts/install-zt-check.ps1"
 synced: cbd3c82ebe3b
-updated: 2026-12-13
+updated: 2026-12-19
 ---
 
 # zt-check
@@ -285,6 +285,10 @@ Flags:
 Errors (exit code 1, `zt-check: <message>` on stderr, no `faults:` line): no mode or two modes (`name one input: --json, --model, --addresses, or --cards/--log`); `--cards` with `--setting`, `--level`, `--require-explain`, or `--skip-shared`; `--book` or `--rules` outside `--cards`; `--skip-shared` outside `--model`; a flag without its value; a limit that is not a whole number; an unknown option; a file that cannot be read or is not JSON; `zt mcp` that does not start or closes; a tool error (`zt: <message>`, for example `the ZT service is not available; run zt up`); `get_model` of a Card in no model (`` `<at>` belongs to no model``).
 
 `tools/zt-check/src/check.rs` gives explicit `--setting` precedence when choosing the term-table body. Without an override, `select_formal_notation` takes the first table from the local notation Card (`<head>|a|a`), its direct notation lenders, or notation Cards named directly in the head's `引入` section, in authored order. It then falls back to the model's setting. Offline drafts look for the explicit setting among the bundle Cards at both concept and formal levels. `--cards` deduplicates addresses case-insensitively and preserves the first spelling and input order.
+
+### Combined post-digest triage
+
+`zt-check --post-triage-all --tree <key> [--skip-concept] [--heads <h1,h2,...>]` checks the selected book models. `zt-check --post-triage-all --model <head>` checks one model. `tools/zt-check/src/post_digest/triage.rs` shares revision-fenced reads across settings, network, premises, restructure and skip-shared checks. The command emits a single JSON report keyed by model head and exits 0 for a complete report even when a head has faults (P2-D9).
 
 ### Output
 
@@ -578,6 +582,8 @@ R19 reports every authored level-one heading that repeats the Card title, with i
 
 ### A `--cards` run (self-check, as the audit sees it)
 
+`tools/zt-check/src/check.rs` classifies register parts and the requested trees before deciding whether any Card can reach Rule I6. A Literature-only batch that cannot reach I6 skips the full title export. `ArchiveCheckCache` keeps scoped `register_parts` and `scoped_trees` separately from the full title catalogue. Scoped replies must pass revision, archive identity and array validation before their data enter the cache (P2-D8).
+
 1. The addresses of `--cards` and of the `--log` file (one per line, BOM stripped) are de-duplicated (case counts, ignorable characters do not). An empty list prints `no Cards to check`.
 2. `check_cards` makes one bounded text `get_cards` read of those Cards, one complete `export_titles` catalogue for classification, one `get_model` read per distinct model it must check, and one `get_terms` read per distinct Term list the checked Term Cards belong to (S09, #152). The `get_terms` answer supplies the list's exact rows and, for each part, its head; the heads and the Term-link targets outside the checked set are read in one more `get_cards` batch. A Term Card entry then carries `type`, `term`, `term_role`, `term_list`, `term_rows`, `term_head`, `term_head_category`, `term_targets` and `term_invalid_targets`, so T1–T7 and T9 read the same facts the gate materializes. Each lean row carries its indexed `links` and `kinds`, so no per-Card or per-tree read remains.
 3. Each Card gets a category: `root` (the tree entry's kind is `topic` or `literature`), `hub`, `event`, `finding`, `part` (type `model` with a facet), `model`, `term` (type `term` with a name; the T rules replace the Idea rules) or `terms` (a Term list), then `register-part` when both Workspaces' `get_register` reports declare its address under `词条分册` (`declared_register_parts`, one `entry_limit: 1` read per Workspace), then `restatement-entry` when its authored body holds a `## 同述入口` section (or its `export_titles` row says `restatement`), then in an agent Literature tree `anchor` (`<key>/<n>`), `terms` (title starts with `术语表`), `structure` (body starts with `本卡是《…》的结构卡`), else `idea`. A `register-part` is navigation, like `hub` or `root`: it takes no claim-title or Idea-size rule and no topic-hub requirement of its own, and its term rows are checked by the register's own entry projection (`get_register` faults) rather than as prose. A `restatement-entry` is navigation with its own checks: it keeps the source-line rule (I3) and the repeat rule (L3), while the `## 同述入口` section's own Link is navigation and takes no relation-kind (L1) or Link-reason (L2) rule — a Link outside that section is checked as usual; it takes no I1, I2, I4 or I7 rule, and neither it nor its title is a duplicate-title candidate (I6). The audit derives the same categories from the same declarations and derivations.
@@ -832,6 +838,8 @@ Gaps: no unit test of `--model`, `--addresses`, or `--cards` (they need a live `
 - **R16 does not report an empty 思路 or 解读**, although [docs/derivation-explanations-proposal.md](../derivation-explanations-proposal.md) lists "an empty section" as an R16 fault; only too many sentences are reported.
 
 ## Change history
+
+- `2026-12-19` — **zt-check 0.26.0**: P2-D8 scopes I6 classification reads and cache entries. P2-D9 adds combined post-digest triage.
 
 - `2026-12-09` — **zt-check 0.25.0**, rule version unchanged: the chart lint (`src/post_digest/charts.rs`) gains `svg-only`, mirroring the skill lint (`lint.mjs`): a chart outside its svg blocks may hold only the frame the chart kit writes: `<style>`, `<script>`, part sections (`<section data-part>`), the caption `<p class="zk-cap">`, the controls `<div class="zk-ctl">`, and the layout wrappers `zk-row` / `zk-col` / `zk-cell`. Any other HTML element, and any HTML text outside the caption, is a fault. The rule landed once the box held no other HTML chart (owner decision 2026-12-09, `docs/chart-kit.md`). Test: `lint_chart_svg_only_allows_the_kit_frame_and_refuses_other_html`. In the same release a math theory card (`form: theory`) is no longer asked for the Model Card figure's three parts: its figure is the chapter dependency map, one figure (`audit_charts_offline_form`, `head_form` read from the card; test `a_theory_cards_chapter_map_needs_no_three_parts`).
 - `2026-12-11` — zt-check 0.25.1. **Literature-Attached Connection Subtrees** (`docs/literature-connection-subtrees-proposal.en.md`): `tools/zt-check/src/text.rs`, `scope.rs`, and `post_digest/tree.rs` treat attached Connection addresses (`<key>~<n>`, `<key>~<n>#<m>`, `<key>~<n>/<k>`) identically to standalone `~n` Connection trees (never classifying them as `BOOK_CARD` / `BOOK_ANCHOR` / `literature_tree`, counting links into them as outside Literature, and parsing them cleanly in post-digest tree checks), verified by `tests/literature_subtrees_check.rs`.

@@ -1626,6 +1626,15 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
         "2/1",
         "0/1|b",
     ];
+    let read_model = |mcp: &mut Mcp, at: &str| {
+        let mut model = mcp.ok("get_model", json!({"at":at}));
+        let fields = model.as_object_mut().unwrap();
+        assert!(fields.remove("archive_revision").unwrap().is_u64(), "{at}");
+        assert!(fields.remove("archive_identity").unwrap().is_object(), "{at}");
+        let card_id = model["head"].as_object_mut().unwrap().remove("card_id").unwrap();
+        assert!(card_id.as_str().is_some_and(|id| !id.is_empty()), "{at}");
+        model
+    };
     let mut models = std::collections::BTreeMap::new();
     let mut full_cards = Vec::new();
     for at in addresses {
@@ -1635,6 +1644,7 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
             match field.as_str() {
                 "writable" | "styles" => {}
                 "archive_revision" => assert!(value.is_u64()),
+                "archive_identity" => assert!(value.is_object()),
                 "requested" => assert_eq!(value, &serde_json::json!(at)),
                 _ => assert_eq!(
                     value, &oracle[field],
@@ -1651,7 +1661,7 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
                 part["body"] = home.gui_card(part["address"].as_str().unwrap())["body"].clone();
             }
             assert_eq!(
-                mcp.ok("get_model", json!({"at":at})),
+                read_model(&mut mcp, at),
                 model,
                 "full Snapshot model for {at}"
             );
@@ -1665,6 +1675,7 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
         let obj = card.as_object_mut().unwrap();
         assert_eq!(obj.remove("styles").as_ref(), Some(&bulk["styles"]));
         assert_eq!(obj.remove("archive_revision").as_ref(), Some(&bulk["archive_revision"]));
+        assert_eq!(obj.remove("archive_identity").as_ref(), Some(&bulk["archive_identity"]));
     }
     assert_eq!(
         bulk["cards"],
@@ -1679,7 +1690,7 @@ fn indexed_model_context_matches_the_gui_full_snapshot_for_shared_math_and_human
         )
         .unwrap();
     for (at, expected) in models {
-        assert_eq!(mcp.ok("get_model", json!({"at":at})), expected);
+        assert_eq!(read_model(&mut mcp, &at), expected);
     }
 }
 
@@ -1701,6 +1712,7 @@ fn full_card_reads_use_local_context_and_default_bulk_matches_single_card() {
         let mut card = reply["cards"][0].clone();
         card["styles"] = reply["styles"].clone();
         card["archive_revision"] = reply["archive_revision"].clone();
+        card["archive_identity"] = reply["archive_identity"].clone();
         card
     };
     assert_eq!(

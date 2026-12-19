@@ -397,7 +397,7 @@ impl Server {
                 Ok(match call_tool(name, arguments, &mut self.scope) {
                     Ok(value) => {
                         let result = tool_result(version, value, false);
-                        if matches!(name, "get_cards" | "get_tree" | "get_tree_models" | "export_titles" | "get_terms") || (name == "apply_batch" && arguments["preview"] == true) {
+                        if matches!(name, "get_cards" | "get_tree" | "get_tree_models" | "export_titles" | "get_terms" | "book_audit_edges") || (name == "apply_batch" && arguments["preview"] == true) {
                             let size = serde_json::to_vec(&result)
                                 .map_err(|e| {
                                     RpcError::invalid_params(&format!(
@@ -583,6 +583,25 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                 .map(|v| v.as_str().context("argument `tree` must be a string"))
                 .transpose()?;
             crate::read::titles(&root, ops::optional_workspace(args)?, optional_zone(args)?, tree)
+        }
+        "book_audit_edges" => {
+            let tree = ops::string_arg(args, "tree")?;
+            if tree.trim().is_empty() {
+                bail!("argument `tree` must be non-empty");
+            }
+            let extra_addresses = args.get("extra_addresses")
+                .map(|v| {
+                    v.as_array().context("argument `extra_addresses` must be an array")?.iter()
+                        .map(|v| v.as_str().map(str::to_string).context("each extra address must be a string"))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let mut conn = crate::open_existing_db(&root)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            let result = crate::read::book_audit_edges(&tx, &tree, &extra_addresses)?;
+            tx.commit()?;
+            Ok(result)
         }
         "get_card" | "get_cards" => card_read(&root, name, args, scope),
         "get_model" => {
@@ -1125,6 +1144,15 @@ fn tool_definitions() -> Vec<Value> {
             "Read titles in one selected-text pass, filtered by Tree, Workspace and Zone. Each row carries the live `card_id` when available, `restatement` when the Card holds the derived navigation role of an accepted restatement entry (a `## 同述入口` section), and its active Lock facts (`lock`, `pinned_by`). Includes count and archive revision; no bodies.",
             json!({"tree":{"type":"string","description":"Select the root and Cards filed in this tree."},"workspace":workspace_filter,"zone":{"type":"string","enum":["topic","literature","connection","all"]}}),
             &[],
+            true,
+            false,
+        ),
+        tool(
+            "book_audit_edges",
+            "Read book audit edges",
+            "Read live Links incident to a tree or extra addresses, with canonical endpoints and the first non-Term relation kind. Returns external endpoint metadata, Literature structure candidates, and inbound sources for agent Cards outside Literature trees at one archive revision and identity. Includes no Card bodies.",
+            json!({"tree":{"type":"string","minLength":1},"extra_addresses":{"type":"array","items":{"type":"string"}}}),
+            &["tree"],
             true,
             false,
         ),

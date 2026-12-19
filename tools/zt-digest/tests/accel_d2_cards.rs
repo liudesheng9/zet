@@ -359,9 +359,10 @@ fn d2_finish_batch_drain_layer_matches_uncached_faults_and_caches_archive_reads(
         assert_eq!(actual, expected_faults[g - 1], "group {g} faults must match uncached zt-check");
     }
 
-    // RPC count assertions: 1 export_titles, 2 get_register (agent + human once, not 3x!)
+    // The three Literature checks share one tree projection and one register read per Workspace.
     let trace = read_trace(&trace_path);
-    assert_eq!(count_tool(&trace, "export_titles"), 1, "export_titles called once across 3 cards units: {trace:?}");
+    assert_eq!(count_tool(&trace, "export_titles"), 0, "Literature checks need no global titles: {trace:?}");
+    assert_eq!(count_tool(&trace, "get_tree"), 1, "get_tree called once across 3 cards units: {trace:?}");
     assert_eq!(count_tool(&trace, "get_register"), 2, "get_register called once per workspace across 3 cards units: {trace:?}");
 }
 
@@ -373,7 +374,7 @@ fn d2_finish_batch_detects_mid_check_revision_bump_and_never_uses_stale_cache() 
     let zt = Zt::new(program.clone());
     let (out, _) = setup_three_groups(&zt);
 
-    // Custom proxy: bumps archive_revision (edits an unrelated Literature card) right after the FIRST export_titles reply!
+    // Edit an unrelated Literature Card after the first scoped tree read, before forwarding its reply.
     let mut mcp = zt.mcp();
     mcp.call("create_literature", json!({"workspace":"agent","bibtex":"@book{ExtraLit, title={Extra}, author={E}, year={2026}}","title":"外部并发修改测试","body":"初始正文。"}));
     drop(mcp);
@@ -405,7 +406,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
   const tool = msg.method === 'tools/call' ? msg.params?.name : null;
   if (tool) fs.appendFileSync({:?}, JSON.stringify({{ tool }}) + '\n');
   const reply = await ask(msg);
-  if (tool === 'export_titles' && !fs.existsSync({:?})) {{
+  if (tool === 'get_tree' && !fs.existsSync({:?})) {{
     fs.writeFileSync({:?}, '1');
     const editRes = await ask({{ jsonrpc: '2.0', id: own++, method: 'tools/call', params: {{ name: 'edit_card', arguments: {{ at: 'ExtraLit', body: '并发写入的新正文。' }} }} }});
     if (editRes.error || editRes.result?.isError) throw new Error('edit failed: ' + JSON.stringify(editRes));
@@ -422,7 +423,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
     std::fs::write(&proxy_cmd, format!("@node \"{}\" %*\r\n", proxy_js.display())).unwrap();
 
     // Claim cards/g001@1 and run `finish-batch -Units`: mid-check bump invalidates the read view,
-    // Check::run re-reads export_titles cleanly, and cards_result detects read_view_changed (`retry: 1`).
+    // Check::run re-reads the tree and cards_result detects read_view_changed (`retry: 1`).
     let claimed = zt.digest_json(&[
         "ledger", "next", "-Out", out.to_str().unwrap(),
         "-Layer", "cards", "-Take", "1", "-Owner", "cards-bump",
@@ -438,7 +439,8 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
     assert_eq!(fb_json["retry"], 1, "cards_result outer fence must detect mid-check bump: {fb_json}");
     assert!(flag_file.is_file(), "mid-check bump must have fired");
     let trace = read_trace(&trace_file);
-    assert!(count_tool(&trace, "export_titles") >= 2, "must re-read export_titles after mid-check bump, not serve stale cache: {trace:?}");
+    assert_eq!(count_tool(&trace, "export_titles"), 0, "Literature checks need no global titles: {trace:?}");
+    assert!(count_tool(&trace, "get_tree") >= 2, "must re-read the tree after the mid-check bump: {trace:?}");
 }
 
 #[test]
@@ -482,11 +484,11 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
   const args = msg.params?.arguments || {{}};
   const st = JSON.parse(fs.readFileSync({:?}, 'utf8'));
   const reply = await ask(msg);
-  if (tool === 'export_titles') {{
-    st.seen_export = true;
+  if (tool === 'get_tree') {{
+    st.seen_tree = true;
     fs.writeFileSync({:?}, JSON.stringify(st));
   }}
-  if (tool === 'get_cards' && Array.isArray(args.addresses) && args.addresses.length === 0 && st.seen_export && reply.result?.content?.[0]?.text) {{
+  if (tool === 'get_cards' && Array.isArray(args.addresses) && args.addresses.length === 0 && st.seen_tree && reply.result?.content?.[0]?.text) {{
     const body = JSON.parse(reply.result.content[0].text);
     if (st.mode === 'swap_identity') {{
       body.archive_identity = {{ ...body.archive_identity, id: 'swapped-other-box', archive_id: 'swapped-other-box' }};
@@ -518,7 +520,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
         .expect("build zt-check");
     assert!(build_chk.success());
     let zt_check_exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../zt-check/target/debug/zt-check.exe");
-    std::fs::write(&mode_file, json!({"mode": "swap_identity", "seen_export": false}).to_string()).unwrap();
+    std::fs::write(&mode_file, json!({"mode": "swap_identity", "seen_tree": false}).to_string()).unwrap();
     let swap_report = zt._dir.path().join("swap_report.json");
     let res_swap = Command::new(&zt_check_exe)
         .args(["--cards", &owned_per_group[0].join(","), "--report", swap_report.to_str().unwrap()])
@@ -540,7 +542,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
     assert!(!out.join("cards-check-g001.json").exists(), "failed check must not persist check output");
 
     // 2. Incomplete closing get_cards([], "text") fence on group 2 must fail closed via cards_with_identity
-    std::fs::write(&mode_file, json!({"mode": "incomplete_fence", "seen_export": false}).to_string()).unwrap();
+    std::fs::write(&mode_file, json!({"mode": "incomplete_fence", "seen_tree": false}).to_string()).unwrap();
     let res_inc = zt.digest_with_env(
         &["finish-batch", "-Out", out.to_str().unwrap(), "-Units", &target1],
         &[("ZT_CHECK_ZT", proxy_cmd.to_str().unwrap())],

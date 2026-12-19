@@ -88,6 +88,7 @@ impl Relatedness {
 
     /// Build `Relatedness` from pre-tokenized documents matching `include(&doc.id)`, returning
     /// `(model, included_document_count)` with bit-for-bit identical DF/TF-IDF weights to `new`.
+    #[allow(dead_code)]
     pub fn from_pretokenized(
         documents: &[TokenizedDoc],
         keep: usize,
@@ -280,6 +281,16 @@ pub struct CompactRelatedness {
     doc_weights: Vec<f64>,
     post_offsets: Vec<u32>,
     postings: Vec<CompactPosting>,
+    text_queries: Option<TextQueries>,
+}
+
+struct TextQueries {
+    term_to_id: HashMap<String, u32>,
+    df: Vec<usize>,
+    count: f64,
+    keep: usize,
+    raw_ranges: Vec<std::ops::Range<u32>>,
+    raw_terms: Vec<u32>,
 }
 
 /// Collects document frequencies and flat term counts without keeping the input text.
@@ -297,9 +308,13 @@ pub struct CompactRelatednessBuilder {
 
 impl CompactRelatednessBuilder {
     pub fn push_doc(&mut self, address: String, text: &str) {
+        self.push_terms(address, terms(text).into_iter());
+    }
+
+    fn push_terms(&mut self, address: String, terms: impl Iterator<Item = (String, u32)>) {
         self.total += 1;
         let start = u32::try_from(self.raw_terms.len()).expect("compact term offset exceeds u32");
-        for (term, tf) in terms(text) {
+        for (term, tf) in terms {
             let tid = *self.term_to_id.entry(term).or_insert_with(|| {
                 let id = u32::try_from(self.df.len()).expect("compact term ID exceeds u32");
                 self.df.push(0);
@@ -322,8 +337,12 @@ impl CompactRelatednessBuilder {
     }
 
     pub fn finish(self, keep: usize) -> CompactRelatedness {
+        self.finish_inner(keep, false)
+    }
+
+    fn finish_inner(self, keep: usize, keep_text_queries: bool) -> CompactRelatedness {
         let Self { addresses, addr_to_doc, term_to_id, df, total, raw_ranges, raw_terms, raw_counts } = self;
-        drop(term_to_id);
+        let term_to_id = keep_text_queries.then_some(term_to_id);
         let count = total.max(1) as f64;
         let capacity: usize = raw_ranges.iter().map(|range| ((range.end - range.start) as usize).min(keep)).sum();
         let mut doc_offsets = Vec::with_capacity(addresses.len() + 1);
@@ -331,7 +350,7 @@ impl CompactRelatednessBuilder {
         let mut doc_weights = Vec::with_capacity(capacity);
         let mut weights = Vec::new();
         doc_offsets.push(0);
-        for range in raw_ranges {
+        for range in &raw_ranges {
             for i in range.start as usize..range.end as usize {
                 let tid = raw_terms[i];
                 let d = df[tid as usize] as f64;
@@ -354,12 +373,11 @@ impl CompactRelatednessBuilder {
             // The weighted entries are a subset of the raw entries, whose offsets fit in u32.
             doc_offsets.push(doc_terms.len() as u32);
         }
-        drop(raw_terms);
         drop(raw_counts);
         drop(weights);
 
         let term_count = df.len();
-        drop(df);
+        let text_queries = term_to_id.map(|term_to_id| TextQueries { term_to_id, df, count, keep, raw_ranges, raw_terms });
         let mut post_offsets = vec![0u32; term_count + 1];
         for &tid in &doc_terms {
             post_offsets[tid as usize + 1] += 1;
@@ -378,7 +396,7 @@ impl CompactRelatednessBuilder {
                 *position += 1;
             }
         }
-        CompactRelatedness { addresses, addr_to_doc, doc_offsets, doc_terms, doc_weights, post_offsets, postings }
+        CompactRelatedness { addresses, addr_to_doc, doc_offsets, doc_terms, doc_weights, post_offsets, postings, text_queries }
     }
 }
 
@@ -400,6 +418,55 @@ impl CompactRelatedness {
             builder.push_doc(id.clone(), text);
         }
         builder.finish(keep)
+    }
+
+    pub fn from_pretokenized(
+        documents: &[TokenizedDoc],
+        keep: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> (Self, usize) {
+        let mut builder = CompactRelatednessBuilder::default();
+        for doc in documents.iter().filter(|doc| include(&doc.id)) {
+            builder.push_terms(doc.id.clone(), doc.terms.iter().cloned());
+        }
+        let count = builder.total;
+        (builder.finish_inner(keep, true), count)
+    }
+
+    pub fn rank_text_scored(
+        &self,
+        text: &str,
+        top: usize,
+        scratch: &mut CompactScratch,
+    ) -> Vec<(String, f64)> {
+        let query = self.text_queries.as_ref().expect("text-query index");
+        let mut weights = Vec::new();
+        for (term, tf) in terms(text) {
+            let Some(&tid) = query.term_to_id.get(&term) else { continue };
+            let d = query.df[tid as usize] as f64;
+            if d < query.count {
+                weights.push((tid, (1.0 + (tf as f64).ln()) * (query.count / d).ln()));
+            }
+        }
+        ps_sort(&mut weights, |a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        weights.truncate(query.keep);
+        let norm = weights.iter().map(|(_, w)| w * w).sum::<f64>().sqrt();
+        let norm = if norm == 0.0 { 1.0 } else { norm };
+        self.score(weights.into_iter().map(|(term, weight)| (term, weight / norm)), top, |_| false, scratch)
+            .iter().map(|&(doc, score, _)| (self.addresses[doc as usize].clone(), score)).collect()
+    }
+
+    pub fn overlap(&self, text: &str, top: usize) -> Vec<String> {
+        let query = self.text_queries.as_ref().expect("text-query index");
+        let wanted: std::collections::HashSet<_> = terms(text).into_iter()
+            .filter_map(|(term, _)| query.term_to_id.get(&term).copied()).collect();
+        let mut matches: Vec<_> = query.raw_ranges.iter().enumerate().filter_map(|(doc, range)| {
+            let shared = query.raw_terms[range.start as usize..range.end as usize].iter()
+                .filter(|term| wanted.contains(*term)).count();
+            (shared > 0).then_some((doc, shared))
+        }).collect();
+        matches.sort_by(|a, b| b.1.cmp(&a.1));
+        matches.into_iter().take(top).map(|(doc, _)| self.addresses[doc].clone()).collect()
     }
 
     #[allow(dead_code)]
@@ -432,6 +499,19 @@ impl CompactRelatedness {
         scratch: &'a mut CompactScratch,
     ) -> &'a [(u32, f64, usize)] {
         let Some(&doc) = self.addr_to_doc.get(id) else { return &[] };
+        let start = self.doc_offsets[doc as usize] as usize;
+        let end = self.doc_offsets[doc as usize + 1] as usize;
+        let weights = (start..end).map(|i| (self.doc_terms[i], self.doc_weights[i]));
+        self.score(weights, top.max(1), |other| other == id || exclude(other), scratch)
+    }
+
+    fn score<'a>(
+        &self,
+        weights: impl Iterator<Item = (u32, f64)>,
+        top: usize,
+        exclude: impl Fn(&str) -> bool,
+        scratch: &'a mut CompactScratch,
+    ) -> &'a [(u32, f64, usize)] {
         scratch.scores.resize(self.addresses.len(), 0.0);
         scratch.seen_mark.resize(self.addresses.len(), 0);
         scratch.touched.clear();
@@ -445,14 +525,12 @@ impl CompactRelatedness {
         let generation = scratch.generation;
         let excluded_mark = generation - 1;
 
-        let start = self.doc_offsets[doc as usize] as usize;
-        let end = self.doc_offsets[doc as usize + 1] as usize;
-        for i in start..end {
-            let term = self.doc_terms[i] as usize;
+        for (term, weight) in weights {
+            let term = term as usize;
             let start = self.post_offsets[term] as usize;
             let end = self.post_offsets[term + 1] as usize;
             for posting in &self.postings[start..end] {
-                let add = self.doc_weights[i] * posting.weight;
+                let add = weight * posting.weight;
                 if add == 0.0 {
                     continue;
                 }
@@ -461,7 +539,7 @@ impl CompactRelatedness {
                     if scratch.seen_mark[other] == excluded_mark {
                         continue;
                     }
-                    if posting.doc == doc || exclude(&self.addresses[other]) {
+                    if exclude(&self.addresses[other]) {
                         scratch.seen_mark[other] = excluded_mark;
                         continue;
                     }
@@ -481,7 +559,6 @@ impl CompactRelatedness {
             b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.2.cmp(&b.2))
         };
-        let top = top.max(1);
         if top < scratch.order.len() {
             scratch.order.select_nth_unstable_by(top, compare);
             scratch.order.truncate(top);

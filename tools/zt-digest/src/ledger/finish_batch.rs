@@ -173,8 +173,8 @@ fn finish_one(
 ) -> Result<Value> {
     match unit.split('/').next().unwrap_or_default() {
         "cards" => cards_finish_with_cache(p, zt, group_of(unit)?, token, false, cache),
-        "events" => empirical_finish(p, zt, &EVENTS, group_of(unit)?, token, false),
-        "findings" => empirical_finish(p, zt, &FINDINGS, group_of(unit)?, token, false),
+        "events" => empirical_finish(p, zt, &EVENTS, group_of(unit)?, token, false, cache),
+        "findings" => empirical_finish(p, zt, &FINDINGS, group_of(unit)?, token, false, cache),
         "models" => model_finish_with_cache(p, zt, unit, token, false, false, models),
         "explain" => explain_finish_with_cache(p, zt, unit, token, false, models),
         other => bail!("no checked finish for layer {other}"),

@@ -297,6 +297,7 @@ CREATE TABLE card_identity (
     last_address TEXT NOT NULL,
     last_title TEXT NOT NULL,
     retired_at_rev INTEGER,
+    is_handle_aliased INTEGER NOT NULL DEFAULT 0 CHECK(is_handle_aliased IN (0, 1)),
     CHECK((status = 'live' AND owner_workspace IS NOT NULL AND owner_workspace IN ('human', 'agent')
            AND card_row IS NOT NULL AND filing_coord_id IS NOT NULL AND retired_at_rev IS NULL)
        OR (status = 'retired' AND card_row IS NULL AND filing_coord_id IS NULL AND retired_at_rev IS NOT NULL)),
@@ -379,6 +380,8 @@ CREATE INDEX IF NOT EXISTS trees_by_attached
     ON trees(attached_tree_id) WHERE attached_tree_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS card_identity_live_address
     ON card_identity(last_address) WHERE status = 'live';
+CREATE INDEX IF NOT EXISTS live_handle_aliases
+    ON card_identity(card_id, last_address) WHERE status = 'live' AND is_handle_aliased = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS coordinates_one_root
     ON coordinates(tree_id) WHERE edge = 'root';
 CREATE UNIQUE INDEX IF NOT EXISTS coordinates_one_direct
@@ -400,18 +403,34 @@ WHEN coalesce(NEW.location, NEW.citation_key) IS NOT coalesce(OLD.location, OLD.
   OR zt_card_title(NEW.text) IS NOT zt_card_title(OLD.text)
 BEGIN
     UPDATE card_identity
-       SET last_address = coalesce(NEW.location, NEW.citation_key), last_title = zt_card_title(NEW.text)
+       SET last_address = coalesce(NEW.location, NEW.citation_key), last_title = zt_card_title(NEW.text),
+           is_handle_aliased = EXISTS (
+               SELECT 1 FROM card_handles h WHERE h.card_id = card_identity.card_id
+                 AND h.handle IS NOT coalesce(NEW.location, NEW.citation_key))
      WHERE card_row = OLD.row_id AND status = 'live';
 END;
 CREATE TRIGGER IF NOT EXISTS identity_before_delete BEFORE DELETE ON cards
 BEGIN
     UPDATE card_identity
        SET status = 'retired', card_row = NULL, filing_coord_id = NULL,
+           is_handle_aliased = 0,
            last_address = coalesce(OLD.location, OLD.citation_key),
            last_title = zt_card_title(OLD.text),
            retired_at_rev = 1 + coalesce(
              (SELECT CAST(value AS INTEGER) FROM metadata WHERE key = 'archive_revision'), 0)
      WHERE card_row = OLD.row_id AND status = 'live';
+END;
+CREATE TRIGGER IF NOT EXISTS identity_after_handle_insert AFTER INSERT ON card_handles
+BEGIN
+    UPDATE card_identity SET is_handle_aliased = 1
+     WHERE card_id = NEW.card_id AND status = 'live' AND NEW.handle IS NOT last_address;
+END;
+-- The deferred handle foreign key also permits inserting the handle first.
+CREATE TRIGGER IF NOT EXISTS identity_after_insert AFTER INSERT ON card_identity
+WHEN NEW.status = 'live' AND EXISTS (
+    SELECT 1 FROM card_handles h WHERE h.card_id = NEW.card_id AND h.handle IS NOT NEW.last_address)
+BEGIN
+    UPDATE card_identity SET is_handle_aliased = 1 WHERE card_id = NEW.card_id;
 END;
 CREATE TRIGGER IF NOT EXISTS cards_row_id_immutable BEFORE UPDATE OF row_id ON cards
 WHEN NEW.row_id IS NOT OLD.row_id
@@ -917,10 +936,46 @@ fn migrate_card_style_bindings(conn: &Connection) -> Result<()> {
 }
 
 fn install_current_schema(conn: &Connection) -> Result<()> {
+    let added_column = !has_handle_aliased_column(conn)?;
+    if added_column {
+        // Generation 5 can already be fenced. Startup has registered its writer epoch;
+        // the older generation migrations reach here after removing their old fences.
+        conn.execute_batch(
+            "ALTER TABLE card_identity ADD COLUMN is_handle_aliased INTEGER NOT NULL DEFAULT 0
+                 CHECK(is_handle_aliased IN (0, 1));",
+        )?;
+    }
+    // A restored archive can have the current tables but lack the derived-state triggers.
+    let alias_triggers: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (
+             'identity_after_update', 'identity_before_delete',
+             'identity_after_handle_insert', 'identity_after_insert')",
+        [],
+        |r| r.get(0),
+    )?;
+    if added_column || alias_triggers != 4 {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS identity_after_update;
+             DROP TRIGGER IF EXISTS identity_before_delete;
+             UPDATE card_identity SET is_handle_aliased = CASE
+                 WHEN status = 'live' AND EXISTS (
+                     SELECT 1 FROM card_handles h WHERE h.card_id = card_identity.card_id
+                       AND h.handle IS NOT card_identity.last_address
+                 ) THEN 1 ELSE 0 END;",
+        )?;
+    }
     conn.execute_batch(INDEXES_SQL)?;
     conn.execute_batch(POST_BACKFILL_INDEXES_SQL)?;
     crate::card_style::ensure_schema(conn)?;
     install_protection(conn)
+}
+
+fn has_handle_aliased_column(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('card_identity') WHERE name = 'is_handle_aliased')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 struct FilingCard {
@@ -1090,6 +1145,19 @@ pub(crate) fn check(conn: &Connection) -> Result<Value> {
         let count: i64 = conn.query_row(sql, [], |r| r.get(0))?;
         if count > 0 {
             faults.push(json!({"kind": kind, "count": count}));
+        }
+    }
+    if has_handle_aliased_column(conn)? {
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM card_identity i LEFT JOIN cards c ON c.row_id = i.card_row
+             WHERE i.is_handle_aliased IS NOT (i.status = 'live' AND EXISTS (
+                 SELECT 1 FROM card_handles h WHERE h.card_id = i.card_id
+                   AND h.handle IS NOT coalesce(c.location, c.citation_key)))",
+            [],
+            |r| r.get(0),
+        )?;
+        if count > 0 {
+            faults.push(json!({"kind": "handle_alias_flag_mismatch", "count": count}));
         }
     }
     let mut fk = conn.prepare("PRAGMA foreign_key_check")?;
@@ -1288,18 +1356,29 @@ pub(crate) fn handle_target(conn: &Connection, handle: &str) -> Result<Option<St
         .optional()?)
 }
 
+const ALIASES_SQL: &str = "
+    SELECT h.handle, coalesce(c.location, c.citation_key)
+      FROM card_identity i INDEXED BY live_handle_aliases
+      JOIN card_handles h ON h.card_id = i.card_id
+      JOIN cards c ON c.row_id = i.card_row
+     WHERE i.status = 'live' AND i.is_handle_aliased = 1";
+
+const LEGACY_ALIASES_SQL: &str = "
+    SELECT h.handle, coalesce(c.location, c.citation_key) FROM card_handles h
+      JOIN card_identity i ON i.card_id = h.card_id AND i.status = 'live'
+      JOIN cards c ON c.row_id = i.card_row
+     WHERE h.handle IS NOT coalesce(c.location, c.citation_key)";
+
 /// Every issued handle whose Card now lives at a different address: `{handle → current address}`.
 /// Only promoted native Cards are aliased this way.
 pub(crate) fn aliases(conn: &Connection) -> Result<BTreeMap<String, String>> {
     if !installed(conn) {
         return Ok(BTreeMap::new());
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT h.handle, coalesce(c.location, c.citation_key) FROM card_handles h
-           JOIN card_identity i ON i.card_id = h.card_id AND i.status = 'live'
-           JOIN cards c ON c.row_id = i.card_row
-         WHERE h.handle IS NOT coalesce(c.location, c.citation_key)",
-    )?;
+    let mut stmt = match conn.prepare_cached(ALIASES_SQL) {
+        Err(_) if !has_handle_aliased_column(conn)? => conn.prepare_cached(LEGACY_ALIASES_SQL)?,
+        result => result?,
+    };
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
@@ -3288,7 +3367,9 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
         "archive_revision": crate::link_index::revision(conn)?,
         "next_connection_id": metadata("next_connection_id")?,
         "next_topic_id": metadata("next_topic_id")?,
-        "card_identity": table_rows(conn, "SELECT * FROM card_identity ORDER BY card_id")?,
+        "card_identity": table_rows(conn,
+            "SELECT card_id, card_row, owner_workspace, status, filing_coord_id,
+                    last_address, last_title, retired_at_rev FROM card_identity ORDER BY card_id")?,
         "card_handles": table_rows(conn, "SELECT * FROM card_handles ORDER BY handle")?,
         "trees": table_rows(conn, "SELECT * FROM trees ORDER BY role <> 'literature', role, public_key")?,
         "coordinates": table_rows(conn, "SELECT * FROM coordinates ORDER BY tree_id, coord_id")?,
@@ -3310,6 +3391,69 @@ mod tests {
     use crate::{Access, Workspace, connection, tree_lock};
     use rusqlite::params;
     use serde_json::json;
+
+    #[test]
+    fn aliases_use_the_partial_index_and_match_the_handle_join() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::initialize_database(dir.path()).unwrap();
+        let mut conn = crate::open_db(dir.path()).unwrap();
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", super::ALIASES_SQL)).unwrap();
+        let details = plan.query_map([], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(details.iter().any(|line| line.contains("live_handle_aliases")), "{details:?}");
+        assert!(!details.iter().any(|line| line.contains("card_identity_live_address")), "{details:?}");
+        drop(plan);
+
+        let check = |db: &rusqlite::Connection, expected: Option<&str>| {
+            let mut legacy = db.prepare(super::LEGACY_ALIASES_SQL).unwrap();
+            let original = legacy.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+                .collect::<rusqlite::Result<std::collections::BTreeMap<String, String>>>().unwrap();
+            let aliases = super::aliases(db).unwrap();
+            assert_eq!(aliases, original);
+            assert_eq!(aliases.get("~7#4").map(String::as_str), expected);
+        };
+
+        conn.execute(
+            "INSERT INTO cards(location, is_topic, is_lit, text) VALUES('9/0', 1, 0, '# Root'),
+                       ('9/1', 0, 0, '# Target')", [],
+        ).unwrap();
+        super::sync_raw_seeded_cards_for_test(&conn).unwrap();
+        let card_id = super::card_id_of(&conn, "9/1").unwrap();
+        conn.execute("UPDATE cards SET location = '~7#4' WHERE location = '9/1'", []).unwrap();
+        conn.execute(
+            "INSERT INTO card_handles(handle, card_id, origin_tree_id, local_seq)
+             VALUES('~7#4', ?1, '~7', 4)", [&card_id],
+        ).unwrap();
+        check(&conn, None);
+        let tx = conn.transaction().unwrap();
+        tx.execute("UPDATE cards SET location = '9/1' WHERE location = '~7#4'", []).unwrap();
+        check(&tx, Some("9/1"));
+        tx.rollback().unwrap();
+        check(&conn, None);
+        conn.execute("UPDATE cards SET location = '9/1' WHERE location = '~7#4'", []).unwrap();
+        check(&conn, Some("9/1"));
+        conn.execute("UPDATE cards SET location = '9/1|a' WHERE location = '9/1'", []).unwrap();
+        check(&conn, Some("9/1|a"));
+        conn.execute("DELETE FROM cards WHERE location = '9/1|a'", []).unwrap();
+        check(&conn, None);
+    }
+
+    #[test]
+    fn an_archive_without_the_alias_column_can_still_be_read() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cards (row_id INTEGER PRIMARY KEY, location TEXT, citation_key TEXT);
+             CREATE TABLE card_identity (card_id TEXT, card_row INTEGER, status TEXT);
+             CREATE TABLE card_handles (handle TEXT, card_id TEXT);
+             INSERT INTO cards VALUES (1, '0/1', NULL), (2, '~7#5', NULL);
+             INSERT INTO card_identity VALUES ('promoted', 1, 'live'), ('native', 2, 'live'),
+                                             ('retired', NULL, 'retired');
+             INSERT INTO card_handles VALUES ('~7#4', 'promoted'), ('~7#5', 'native'), ('~7#6', 'retired');
+             PRAGMA query_only = ON;",
+        ).unwrap();
+        assert_eq!(super::aliases(&conn).unwrap(),
+            std::collections::BTreeMap::from([("~7#4".to_owned(), "0/1".to_owned())]));
+    }
 
     #[test]
     fn attached_connection_addresses_keep_navigation_out_of_citations() {

@@ -2,7 +2,7 @@
 //! accepted selection) against a frozen plan or published report.
 
 use super::{ceq, ceqv, cin, field_of, get, zt_check_json};
-use crate::ps::{self, ps_array, ps_count, ps_items, s, truthy};
+use crate::ps::{ps_array, ps_count, ps_items, s, truthy};
 use anyhow::Result;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -86,8 +86,9 @@ pub fn sentence_faults(work: &str, bridge: &mut Map<String, Value>, plan: &Value
         entries.push(json!({ "address": at, "title": get(card, "title"), "body": get(card, "body"), "category": "terms" }));
     }
     bridge.insert("term_check".into(), json!(if setting.is_empty() { "unavailable" } else { "passed" }));
-    let draft = ps::join_path(work, &format!("tmp\\precheck-draft-{}.json", std::process::id()));
-    std::fs::create_dir_all(ps::parent(&draft))?;
+    let dir = std::path::Path::new(work).join("tmp");
+    std::fs::create_dir_all(&dir)?;
+    let draft = dir.join(format!("precheck-draft-{}.json", std::process::id())).display().to_string();
     super::canon::save_json(&draft, &Value::Array(entries))?;
     let lines = zt_check_json(&draft, &setting)?;
     Ok(lines.into_iter().filter(|l| DRAFT_FAULT.is_match(l)).collect())
@@ -198,8 +199,19 @@ pub fn test_answer(work: &str, answer: &Value, plan: &Value, assignment: &Value)
                 faults.push(format!("BR3 {source} endpoint is not outside the selected source book"));
             }
             let other = if new { target } else { carrier };
-            if truthy(get(other, "book")) && ps_count(&plan["options"]["books"]) > 0 && !books.iter().any(|b| ceqv(get(other, "book"), b)) {
+            if ps_count(&plan["options"]["books"]) > 0
+                && (!truthy(get(other, "book")) || !books.iter().any(|b| ceqv(get(other, "book"), b)))
+            {
                 faults.push(format!("BR3 {source} endpoint is outside the target-book filter"));
+            }
+            let renewal = &plan["renewal"];
+            if !renewal.is_null()
+                && !ps_items(&renewal["judge_sources"]).iter().any(|p| ceq(get(p, "address"), &source))
+                && !ps_items(&renewal["proposals"]).iter().any(|p| {
+                    ceq(get(p, "source"), &source) && ceq(get(p, "carrier"), &carrier_at) && ceq(get(p, "target"), &target_at)
+                })
+            {
+                faults.push(format!("BR2 {source} pair or direction was not selected for renewal"));
             }
             bridge.insert("section".into(), json!(if new { "new" } else { "earlier" }));
             let kind = kind_of(&word);

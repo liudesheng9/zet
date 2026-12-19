@@ -2,14 +2,10 @@
 //! publishes, and explicitly applies report-first cross-book Bridges. Every step prints compact
 //! JSON last. Plan, precheck, report, and preview never edit Cards.
 //!
-//!   plan      reads the archive (list_trees, get_tree, get_tree_models for math heads,
-//!             get_cards for term tables, get_card for endpoints),
-//!             picks up to -MaxSources source Cards of -CitationKey, finds up to -Candidates
-//!             similar Cards in other books (plus at most two term matches), freezes them in
-//!             <Work>\plan.json, and writes one judge job per twelve sources
+//!   plan      shares one fenced tree corpus and D7 index across batch entries, then freezes
+//!             each book's candidates in plans/<plan_id>/plan.json and writes one job per twelve sources.
 //!   precheck  checks one judge answer (<Work>\out\<Job>.json) against the frozen plan (BR1-BR9)
-//!   report    checks every answer, numbers the proposals, and publishes <Work>\proposals.json
-//!             (immutable) and report.md
+//!   report    publishes reports/<report_id>/proposals.json and selects it through current.json.
 //!   apply     with -ReportId and -Accept / -AcceptEarlier: previews the accepted proposals;
 //!             with -Apply also writes them (guarded edits, journal in state.json) and verifies
 //!
@@ -24,10 +20,12 @@ mod apply;
 pub(crate) use apply::{keep_bridge_lines, without_bridge_lines};
 use crate::canon;
 mod report;
+use report::write_immutable_json;
+pub(crate) use report::{publication_counts, read_publication_journal};
 
 use crate::args::Args;
 use crate::audit::{self, book_of::{self, BookIndex}};
-use crate::card::relatedness::Relatedness;
+use crate::card::relatedness::{CompactRelatedness, CompactRelatednessBuilder, CompactScratch};
 use crate::check::Check;
 use crate::ps::{self, ps_array, ps_count, ps_items, s, truthy};
 use crate::util;
@@ -41,8 +39,8 @@ use std::path::Path;
 use std::sync::LazyLock;
 use zt_check::mcp::{reply_error, reply_text};
 
-const PARAMS: [&str; 14] = ["Step", "Staging", "CitationKey", "Work", "Profile", "MaxSources", "Candidates", "Books", "Job", "ReportId", "Accept", "AcceptEarlier", "Report", "At"];
-const READ_TOOLS: [&str; 3] = ["list_trees", "get_tree", "get_card"];
+const PARAMS: [&str; 16] = ["Step", "Staging", "CitationKey", "Work", "Profile", "MaxSources", "Candidates", "Books", "Job", "ReportId", "Accept", "AcceptEarlier", "Report", "At", "BatchFile", "SourceBooks"];
+const READ_TOOLS: [&str; 4] = ["list_trees", "get_tree", "get_cards", "get_card"];
 const JOB_PROMPT: &str = "按任务文件完成桥接判断，运行 SELF-CHECK，只回复一行 JSON。";
 const CHUNK: usize = 40;
 const WORKERS: usize = 6;
@@ -140,10 +138,21 @@ pub(super) fn endpoint(card: &Value, index: &BookIndex) -> Value {
     record.insert("body".into(), json!(body_text(get(card, "body"))));
     let values: Vec<Value> = ["workspace", "tree", "kind", "type", "facet", "emphasis", "level", "form", "title", "body"].iter().map(|k| record[*k].clone()).collect();
     record.insert("fingerprint".into(), json!(format!("sha256:{}", canon::hash_value(&Value::Array(values)))));
-    let links: Vec<Value> = ps_array(get(card, "outbound")).iter().filter(|o| !truthy(get(o, "broken"))).map(|o| get(o, "address").clone()).collect();
+    let links = endpoint_links(card);
     record.insert("links".into(), Value::Array(links));
+    if let Some(id) = card.get("card_id").filter(|id| id.is_string()) {
+        record.insert("card_id".into(), id.clone());
+    }
     record.insert("model".into(), get(card, "model").clone());
     Value::Object(record)
+}
+
+fn endpoint_links(card: &Value) -> Vec<Value> {
+    if let Some(outbound) = card.get("outbound") {
+        ps_array(outbound).iter().filter(|o| !truthy(get(o, "broken"))).map(|o| get(o, "address").clone()).collect()
+    } else {
+        ps_array(get(card, "links"))
+    }
 }
 
 /// Why a projected endpoint is no longer the one the report froze: a compared field (workspace,
@@ -158,6 +167,11 @@ fn changed_endpoint(card: &Value, snapshot: Option<&Value>, index: &BookIndex) -
         return Some(format!("missing endpoint {address} in the report"));
     };
     let now = endpoint(card, index);
+    if !ceq(get(snapshot, "address"), &address)
+        || snapshot.get("card_id").is_some_and(|id| id != &now["card_id"])
+    {
+        return Some(format!("changed endpoint {address} identity"));
+    }
     for name in ["workspace", "tree", "kind", "type", "facet", "emphasis", "level", "form", "title"] {
         if !ceqv(get(&now, name), get(snapshot, name)) {
             return Some(format!("changed endpoint {address} {name}"));
@@ -233,10 +247,12 @@ fn read_batch(zt: &mut Zt, calls: &[Value]) -> Result<std::result::Result<Vec<Va
         if let Some(message) = reply_error(&reply) {
             return Ok(Err(format!("zt-mcp failed: {i} error {}", WS_NEWLINE.replace_all(&message, " "))));
         }
-        if text.trim_start().starts_with('{') {
-            match serde_json::from_str(&text) {
-                Ok(value) => values.push(value),
-                Err(e) => return Ok(Err(format!("Conversion from JSON failed with error: {e}"))),
+        if let Some(value) = reply["result"]["structuredContent"].as_object() {
+            values.push(Value::Object(value.clone()));
+        } else {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(value) if value.is_object() => values.push(value),
+                _ => return Ok(Err(format!("zt-mcp {i}: Bridge read answer is not a JSON object"))),
             }
         }
     }
@@ -265,18 +281,9 @@ fn read_retry(zt: &mut Option<Zt>, calls: &[Value]) -> std::result::Result<Vec<V
     Err("zt mcp closed".into())
 }
 
-fn read_math_priorities(
-    tree: &str,
-    heads: &[&str],
-    allow_legacy: bool,
-    mut request: impl FnMut(&str, Value) -> Result<Value>,
-) -> Result<HashMap<String, i64>> {
-    let reports = match audit::read_tree_models(tree, heads, heads.len(), None, allow_legacy, &mut request)? {
-        Some(reports) => reports,
-        None => audit::read_models_individually(heads, &mut request)?,
-    };
+fn math_priorities(reports: &[Value]) -> HashMap<String, i64> {
     let mut priority = HashMap::new();
-    for report in &reports {
+    for report in reports {
         if ceq(get(report, "form"), "theory") {
             let mut ats = ps_array(&report["math"]["main_results"]);
             ats.extend(ps_array(&report["math"]["objects"]));
@@ -287,7 +294,7 @@ fn read_math_priorities(
             }
         }
     }
-    for report in &reports {
+    for report in reports {
         let at = s(&report["head"]["address"]);
         if priority.contains_key(&at) {
             continue;
@@ -299,9 +306,262 @@ fn read_math_priorities(
             priority.insert(at, 2);
         }
     }
-    Ok(priority)
+    priority
 }
 
+#[derive(Debug)]
+struct RevisionDrift;
+
+impl std::fmt::Display for RevisionDrift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Bridge archive changing view: revision differs between reads")
+    }
+}
+
+impl std::error::Error for RevisionDrift {}
+
+fn retry_view<T>(mut read: impl FnMut(&mut Option<String>) -> Result<T>) -> Result<T> {
+    let mut archive_id = None;
+    for attempt in 1..=3 {
+        match read(&mut archive_id) {
+            Err(error) if error.is::<RevisionDrift>() && attempt < 3 => {}
+            result => return result,
+        }
+    }
+    unreachable!("the third read returns its result")
+}
+
+/// Every read must describe the same archive and revision, including reads on worker clients.
+struct ReadFence {
+    identity: Value,
+    revision: u64,
+}
+
+impl ReadFence {
+    fn from_view(view: &Value) -> Result<Self> {
+        let identity = get(view, "archive_identity");
+        if identity["id"].as_str().is_none_or(str::is_empty) {
+            bail!("incomplete Bridge view: missing archive identity");
+        }
+        let revision = view["archive_revision"].as_u64().context("incomplete Bridge view: missing archive revision")?;
+        Ok(Self { identity: identity.clone(), revision })
+    }
+
+    fn pin(&self, archive_id: &mut Option<String>) -> Result<()> {
+        let id = self.identity["id"].as_str().expect("fenced archive id");
+        if archive_id.get_or_insert_with(|| id.to_string()).as_str() != id {
+            bail!("Bridge archive identity changed between read attempts");
+        }
+        Ok(())
+    }
+
+    fn check(&self, view: &Value) -> Result<()> {
+        let observed = Self::from_view(view)?;
+        if observed.identity["id"] != self.identity["id"] {
+            bail!("Bridge archive identity differs between reads");
+        }
+        if observed.revision != self.revision {
+            return Err(RevisionDrift.into());
+        }
+        Ok(())
+    }
+}
+
+fn decode_endpoints(mut view: Value, addresses: &[String], required: bool) -> Result<Vec<Value>> {
+    let missing = view["missing"].as_array().context("get_cards omitted missing addresses")?;
+    let mut accounted = HashSet::new();
+    let requested: HashSet<&str> = addresses.iter().map(String::as_str).collect();
+    for at in missing {
+        let at = at.as_str().context("get_cards returned a malformed missing address")?;
+        if !requested.contains(at) || !accounted.insert(at.to_string()) {
+            bail!("get_cards returned an unexpected or duplicate missing address {at}");
+        }
+        if required {
+            bail!("missing Bridge endpoint {at}");
+        }
+    }
+    if view["complete"] != json!(missing.is_empty()) {
+        bail!("incomplete get_cards reply: inconsistent complete flag");
+    }
+    let cards = view["cards"].as_array_mut().context("get_cards omitted its cards")?;
+    for card in cards.iter() {
+        let at = card["requested"].as_str().context("get_cards omitted the requested address")?;
+        if !requested.contains(at) || !accounted.insert(at.to_string()) {
+            bail!("get_cards returned an unexpected or duplicate endpoint {at}");
+        }
+    }
+    if accounted.len() != requested.len() {
+        bail!("get_cards omitted requested Bridge endpoints");
+    }
+    Ok(std::mem::take(cards))
+}
+
+struct Corpus {
+    fence: ReadFence,
+    tree_count: usize,
+    summaries: Vec<Value>,
+    index: BookIndex,
+    by_address: HashMap<String, usize>,
+    eligible: HashSet<String>,
+    facets: HashSet<String>,
+    adjacent: HashMap<String, HashSet<String>>,
+    texts: Vec<String>,
+    terms_by_book: HashMap<String, Vec<String>>,
+    term_tables: Map<String, Value>,
+    term_cards: Map<String, Value>,
+    relatedness: CompactRelatedness,
+}
+
+impl Corpus {
+    fn new(fence: ReadFence, tree_count: usize, index: BookIndex, summaries: Vec<Value>, term_reads: &[Value]) -> Result<Self> {
+        let mut by_address = HashMap::new();
+        let mut eligible = HashSet::new();
+        let mut facets = HashSet::new();
+        let mut adjacent: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut texts = Vec::with_capacity(summaries.len());
+        let mut relatedness = CompactRelatednessBuilder::default();
+        for (i, card) in summaries.iter().enumerate() {
+            let address = field_of(card, "address");
+            if by_address.insert(address.clone(), i).is_some() {
+                return Err(refuse(format!("Duplicate Bridge summary address {address}")));
+            }
+            if substantive(card, &index) {
+                eligible.insert(address.clone());
+            }
+            if truthy(get(card, "facet")) {
+                facets.insert(address.clone());
+            }
+            let folded_address = address.to_lowercase();
+            for link in ps_items(get(card, "links")) {
+                let target = s(&link).to_lowercase();
+                adjacent.entry(folded_address.clone()).or_default().insert(target.clone());
+                adjacent.entry(target).or_default().insert(folded_address.clone());
+            }
+            let title = field_of(card, "title");
+            let excerpt = field_of(card, "excerpt");
+            texts.push(fold_search(&format!("{title} {excerpt}")));
+            relatedness.push_doc(address, &format!("{title} {title} {excerpt}"));
+        }
+        let mut term_tables = Map::new();
+        let mut term_cards = Map::new();
+        let mut terms_by_book: HashMap<String, Vec<String>> = HashMap::new();
+        let mut seen_terms = HashMap::<String, HashSet<String>>::new();
+        for card in term_reads {
+            let at = field_of(card, "address");
+            term_cards.insert(at.clone(), endpoint(card, &index));
+            let Some(book) = index.book_of.get(&at) else { continue };
+            term_tables.insert(book.clone(), json!(at));
+            for line in field_of(card, "body").lines() {
+                if let Some(c) = TERM_ROW.captures(line) {
+                    let term = c[1].trim();
+                    if ps::len16(term) >= 2 && !TERM_RULE.is_match(term) && !TERM_HEAD.is_match(term)
+                        && seen_terms.entry(book.clone()).or_default().insert(term.to_string())
+                    {
+                        terms_by_book.entry(book.clone()).or_default().push(term.to_string());
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            fence, tree_count, summaries, index, by_address, eligible, facets, adjacent,
+            texts, terms_by_book, term_tables, term_cards, relatedness: relatedness.finish(80),
+        })
+    }
+
+    fn summary(&self, address: &str) -> &Value {
+        &self.summaries[self.by_address[address]]
+    }
+
+    fn summary_opt(&self, address: &str) -> Option<&Value> {
+        self.by_address.get(address).map(|&index| &self.summaries[index])
+    }
+
+    fn candidates(
+        &self, source: &Value, key: &str, books: &HashSet<&str>, limit: usize,
+        term_hits: &mut HashMap<String, Vec<usize>>, scratch: &mut CompactScratch,
+    ) -> Vec<Value> {
+        let at = field_of(source, "address");
+        let model = source["type"] == "model";
+        let neighbors = self.adjacent.get(&at.to_lowercase());
+        let allowed = |target: &str| {
+            let book = self.index.book_of.get(target).map(String::as_str);
+            target != at && book != Some(key) && self.eligible.contains(target)
+                && !zt_check::mcp::scope::is_topic_address(target)
+                && (!model || !self.facets.contains(target))
+                && (books.is_empty() || book.is_some_and(|b| !b.is_empty() && books.contains(b)))
+                && !neighbors.is_some_and(|links| links.contains(&target.to_lowercase()))
+        };
+        let related = self.relatedness.find_with_scratch(&at, limit, |id| !allowed(id), scratch);
+        let related_set: HashSet<_> = related.iter().map(String::as_str).collect();
+        let text = &self.texts[self.by_address[&at]];
+        let mut own = HashSet::new();
+        for term in self.terms_by_book.get(key).into_iter().flatten() {
+            let folded = fold_search(term);
+            if text.contains(&folded) {
+                own.insert(term.as_str());
+            }
+        }
+        let title = field_of(source, "title");
+        if model {
+            let name = NAME_END.splitn(&title, 2).next().unwrap_or_default().trim();
+            if ps::len16(name) >= 2 {
+                own.insert(name);
+            }
+        }
+        let mut counts = HashMap::<&str, i64>::new();
+        for term in own {
+            let folded = fold_search(term);
+            let hits = term_hits.entry(folded).or_insert_with_key(|term| {
+                self.texts.iter().enumerate().filter(|(_, text)| text.contains(term.as_str())).map(|(i, _)| i).collect()
+            });
+            for &i in hits.iter() {
+                let target = self.summaries[i]["address"].as_str().expect("summary address");
+                if allowed(target) {
+                    *counts.entry(target).or_default() += 1;
+                }
+            }
+        }
+        let mut candidates: Vec<Value> = related.iter().map(|target| {
+            let via = if counts.contains_key(target.as_str()) { vec!["relatedness", "term"] } else { vec!["relatedness"] };
+            json!({"address": target, "via": via})
+        }).collect();
+        let mut term_only: Vec<_> = counts.into_iter().filter(|(target, _)| !related_set.contains(target)).collect();
+        term_only.sort_by(|(a, ac), (b, bc)| bc.cmp(ac).then_with(|| ordinal_cmp(a, b)));
+        candidates.extend(term_only.into_iter().take(2).map(|(address, _)| json!({"address": address, "via": ["term"]})));
+        candidates
+    }
+}
+
+fn renewal_candidates(renewal: &Value, source: &str, corpus: &Corpus, books: &HashSet<&str>) -> Vec<Value> {
+    let mut candidates = Vec::new();
+    for proposal in ps_items(get(renewal, "proposals")).into_iter().filter(|p| ceq(get(p, "source"), source)) {
+        let other = if ceq(get(&proposal, "carrier"), source) { "target" } else { "carrier" };
+        candidates.push(json!({"address": proposal[other], "via": ["renewal"]}));
+    }
+    let mut seen = HashSet::new();
+    candidates.retain(|candidate| {
+        let at = field_of(candidate, "address");
+        let book = corpus.index.book_of.get(&at);
+        corpus.eligible.contains(&at)
+            && (books.is_empty() || book.is_some_and(|b| books.contains(b.as_str())))
+            && !corpus.adjacent.get(&source.to_lowercase()).is_some_and(|links| links.contains(&at.to_lowercase()))
+            && seen.insert(at)
+    });
+    candidates
+}
+
+// Simple upper-case folding matches the original ordinal term search.
+fn fold_search(text: &str) -> String {
+    text.chars().map(|c| {
+        let mut upper = c.to_uppercase();
+        match (upper.next(), upper.next()) {
+            (Some(u), None) if u.len_utf16() == c.len_utf16() => u,
+            _ => c,
+        }
+    }).collect()
+}
+
+#[derive(Default)]
 pub(super) struct Bridge {
     step: String,
     staging: String,
@@ -322,7 +582,9 @@ pub(super) struct Bridge {
     plan_file: String,
     proposal_file: String,
     zt: Option<Zt>,
-    tree_index: Option<Vec<Value>>,
+    renew: bool,
+    current: Value,
+    job_work: String,
 }
 
 impl Bridge {
@@ -391,7 +653,137 @@ impl Bridge {
         Ok(values)
     }
 
-    /// `Load-Plan`: plan.json, its schema, Citation key, and fingerprint.
+    fn read_one(&mut self, tool: &str, arguments: Value) -> Result<Value> {
+        self.read_zt(&[json!({"tool": tool, "arguments": arguments})])?
+            .pop().context("missing Bridge archive reply")
+    }
+
+    fn read_fence(&mut self) -> Result<ReadFence> {
+        let view = self.read_one("get_cards", json!({"addresses": [], "view": "text"}))?;
+        ReadFence::from_view(&view)
+    }
+
+    fn close_fence(&mut self, fence: &ReadFence) -> Result<()> {
+        fence.check(&self.read_one("get_cards", json!({"addresses": [], "view": "text"}))?)
+    }
+
+    fn list_trees(&mut self, fence: &ReadFence) -> Result<Vec<Value>> {
+        let view = self.read_one("list_trees", json!({}))?;
+        fence.check(&view)?;
+        let trees = view["trees"].as_array().context("list_trees omitted its trees")?;
+        Ok(trees.iter().filter(|t| t["kind"] != "connection").cloned().collect())
+    }
+
+    fn read_trees(&mut self, trees: &[&str], fence: &ReadFence) -> Result<Vec<Value>> {
+        let calls: Vec<Value> = trees.iter().map(|tree| json!({"tool": "get_tree", "arguments": {"tree": tree}})).collect();
+        let views = self.read_zt(&calls)?;
+        let mut drifted = false;
+        for view in &views {
+            match fence.check(view) {
+                Err(error) if error.is::<RevisionDrift>() => drifted = true,
+                result => result?,
+            }
+        }
+        if drifted {
+            return Err(RevisionDrift.into());
+        }
+        let mut summaries = Vec::new();
+        for (tree, mut detail) in trees.iter().zip(views) {
+            if detail["tree"] != *tree || detail["complete"] != true {
+                bail!("incomplete Bridge tree read for {tree}");
+            }
+            let cards = detail["cards"].as_array_mut().context("get_tree omitted its cards")?;
+            summaries.append(cards);
+        }
+        Ok(summaries)
+    }
+
+    /// The text projection retains the exact authored body and links. Fetch the model
+    /// projection only for model endpoints, on the same fenced view.
+    fn read_endpoints(
+        &mut self, addresses: &[String], fence: &ReadFence, required: bool, models: bool,
+    ) -> Result<Vec<Value>> {
+        let mut cards = Vec::new();
+        for chunk in addresses.chunks(CHUNK) {
+            let view = self.read_one("get_cards", json!({"addresses": chunk, "view": "text"}))
+                .context("Bridge endpoint read failed")?;
+            fence.check(&view)?;
+            cards.extend(decode_endpoints(view, chunk, required)?);
+        }
+        if models {
+            let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+            for card in &cards {
+                if card["type"] == "model" && !truthy(&card["facet"])
+                    && let (Some(tree), Some(at)) = (card["tree"].as_str(), card["address"].as_str())
+                {
+                    groups.entry(tree).or_default().push(at);
+                }
+            }
+            let mut models_by_address = HashMap::new();
+            for (tree, heads) in groups {
+                let reports = self.read_model_heads(tree, &heads, fence)?;
+                models_by_address.extend(reports.into_iter().map(|model| (field_of(&model["head"], "address"), model)));
+            }
+            for card in cards.iter_mut().filter(|card| card["type"] == "model") {
+                let at = field_of(card, "address");
+                if let Some(model) = models_by_address.get(&at) {
+                    card["model"] = model.clone();
+                    continue;
+                }
+                let full = self.read_one("get_card", json!({"at": at})).context("Bridge model endpoint read failed")?;
+                fence.check(&full)?;
+                if full["card_id"] != card["card_id"] || full["address"] != card["address"] {
+                    bail!("Bridge archive changing view: model endpoint identity changed at {at}");
+                }
+                card["model"] = full["model"].clone();
+            }
+        }
+        Ok(cards)
+    }
+
+    fn read_model_heads(&mut self, tree: &str, heads: &[&str], fence: &ReadFence) -> Result<Vec<Value>> {
+        let Some(zt) = self.zt.as_mut() else { bail!("Bridge archive client is missing") };
+        let mut models = Vec::new();
+        // Some endpoint projections cannot be served by the bulk tool. Keep its normal
+        // size backoff and fall back only for explicitly missing or oversized endpoints.
+        for chunk in heads.chunks(CHUNK) {
+            let mut pending = chunk.to_vec();
+            while !pending.is_empty() {
+                let mut unavailable = Vec::new();
+                let result = audit::read_tree_models(tree, &pending, CHUNK, Some(fence.revision), true, &mut |tool, args| {
+                    let singleton = args["heads"].as_array().filter(|heads| heads.len() == 1).map(|heads| s(&heads[0]));
+                    let reply = zt.request(tool, args)?;
+                    let view = reply["result"]["structuredContent"].as_object().map(|v| Value::Object(v.clone()))
+                        .or_else(|| serde_json::from_str(&reply_text(&reply)).ok());
+                    if reply_error(&reply).is_none() {
+                        let view = view.as_ref().context("Bridge model read omitted its view")?;
+                        fence.check(view)?;
+                        unavailable.extend(ps_items(&view["missing"]).iter().map(s));
+                    } else if view.is_some_and(|v| v["code"] == "read_limit") {
+                        unavailable.extend(singleton);
+                    }
+                    Ok(reply)
+                });
+                match result {
+                    Ok(Some(reports)) => {
+                        models.extend(reports);
+                        break;
+                    }
+                    Ok(None) => return Ok(models),
+                    Err(error) => {
+                        let before = pending.len();
+                        pending.retain(|at| !unavailable.iter().any(|missing| missing.as_str() == *at));
+                        if pending.len() == before {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(models)
+    }
+
+    /// Load the frozen plan, its Citation key, and its content fingerprint.
     fn load_plan(&self) -> Result<Value> {
         let value = canon::read_json(&self.plan_file)?;
         if ne_one(get(&value, "schema")) || !ceq(get(&value, "citation_key"), &self.key) {
@@ -406,7 +798,8 @@ impl Bridge {
     /// `Ensure-PlanFiles`: the folders, the instructions, the empty allow-list, and every job file
     /// that is missing (a process can stop after saving plan.json but before rendering its inputs).
     fn ensure_plan_files(&self, plan: &Value) -> Result<()> {
-        for dir in [self.work.clone(), ps::join_path(&self.work, "jobs"), ps::join_path(&self.work, "out"), ps::join_path(&self.work, "tmp")] {
+        let job_work = self.job_directory();
+        for dir in [self.work.clone(), ps::join_path(job_work, "jobs"), ps::join_path(job_work, "out"), ps::join_path(&self.work, "tmp")] {
             std::fs::create_dir_all(&dir)?;
         }
         let instructions = ps::join_path(&self.work, "dsh-bridge-instructions.zh.md");
@@ -423,7 +816,7 @@ impl Bridge {
         }
         for entry in ps_items(get(plan, "jobs")) {
             let id = field_of(&entry, "id");
-            let path = ps::join_path(&self.work, &format!("jobs\\{id}.md"));
+            let path = self.job_path("jobs", &id, "md");
             if ps::exists(&path) {
                 continue;
             }
@@ -437,11 +830,11 @@ impl Bridge {
         let id = field_of(entry, "id");
         let cards = get(plan, "cards");
         let mut text = format!(
-            "# Bridge job {id}\n\nPlan: {}\nProfile: {}\nSnapshot: {}\nOutput: {}\n",
+            "# Bridge job {id}\n\nPlan: {}\nProfile: {}\nSnapshot: {}\nOutput: {}\nOwner: Xingtong Chen\n",
             field_of(plan, "plan_id"),
             field_of(plan, "profile"),
             ps_literal(&self.plan_file),
-            ps_literal(&ps::join_path(&self.work, &format!("out\\{id}.json")))
+            ps_literal(&self.job_path("out", &id, "json"))
         );
         let mut targets: Vec<String> = Vec::new();
         for address in ps_items(get(entry, "sources")) {
@@ -492,11 +885,17 @@ impl Bridge {
     /// `Plan-Result`: the plan step's last line; the jobs whose answer does not pass yet.
     fn plan_result(&self, plan: &Value) -> Result<Value> {
         let mut jobs: Vec<Value> = Vec::new();
-        if !ps::exists(&self.proposal_file) {
+        let resume_judges = if ps::exists(&self.proposal_file) {
+            let report = self.load_published()?;
+            report::judge_incomplete(&report) && !report::has_apply_journal(&self.get_state(&report)?)
+        } else {
+            true
+        };
+        if resume_judges {
             self.ensure_plan_files(plan)?;
             for entry in ps_items(get(plan, "jobs")) {
                 let id = field_of(&entry, "id");
-                let answer = ps::join_path(&self.work, &format!("out\\{id}.json"));
+                let answer = self.job_path("out", &id, "json");
                 if ps::exists(&answer)
                     && let Ok(check) = canon::read_json(&answer).and_then(|a| answer::test_answer(&self.work, &a, plan, &entry))
                     && check.faults.is_empty()
@@ -505,12 +904,14 @@ impl Bridge {
                 }
                 jobs.push(json!({
                     "id": get(&entry, "id"),
-                    "files": [ps::join_path(&self.work, "dsh-bridge-instructions.zh.md"), ps::join_path(&self.work, &format!("jobs\\{id}.md"))],
+                    "files": [ps::join_path(&self.work, "dsh-bridge-instructions.zh.md"), self.job_path("jobs", &id, "md")],
                     "prompt": JOB_PROMPT
                 }));
             }
         }
-        Ok(json!({ "ok": true, "step": "plan", "status": "done", "plan_id": get(plan, "plan_id"), "selected": plan["counts"]["selected"],
+        Ok(json!({ "ok": true, "step": "plan", "status": "done", "plan_id": get(plan, "plan_id"),
+                   "key": self.key, "work": self.work, "plan_path": self.plan_file, "renewed": !plan["renewal"].is_null(),
+                   "selected": plan["counts"]["selected"],
                    "no_candidates": ps_count(get(plan, "no_candidates")), "jobs": jobs }))
     }
 
@@ -519,286 +920,301 @@ impl Bridge {
         json!({ "max_sources": self.max_sources, "candidates": self.candidates, "books": self.books })
     }
 
-    /// A new plan: read the archive, pick and rank the sources, find their candidates, freeze them.
-    fn plan(&mut self) -> Result<Value> {
-        let listed = self.read_zt(&[json!({ "tool": "list_trees", "arguments": {} })])?;
-        let trees = ps_array(&listed.first().cloned().unwrap_or(Value::Null)["trees"]);
-        let calls: Vec<Value> = trees.iter().map(|t| json!({ "tool": "get_tree", "arguments": { "tree": get(t, "tree") } })).collect();
-        let details = self.read_zt(&calls)?;
-        let summaries: Vec<Value> = details.iter().flat_map(|d| ps_items(get(d, "cards"))).collect();
+    fn read_corpus(&mut self, archive_id: &mut Option<String>) -> Result<Corpus> {
+        let fence = self.read_fence()?;
+        fence.pin(archive_id)?;
+        let trees = self.list_trees(&fence)?;
+        let names = trees.iter().map(|t| t["tree"].as_str().context("list_trees omitted a tree name"))
+            .collect::<Result<Vec<_>>>()?;
+        let summaries = self.read_trees(&names, &fence)?;
         let index = book_of::book_index(&trees, &summaries);
-        if !index.book_set.contains(&self.key) {
+        let term_cards: Vec<String> = summaries.iter()
+            .filter(|c| c["workspace"] == "agent" && index.category.get(&field_of(c, "address")).is_some_and(|k| k == "terms"))
+            .map(|c| field_of(c, "address")).collect();
+        let term_reads = self.read_endpoints(&term_cards, &fence, true, false)?;
+        self.close_fence(&fence)?;
+        Corpus::new(fence, trees.len(), index, summaries, &term_reads)
+    }
+
+    fn build_plan(
+        &mut self, corpus: &Corpus, renewal: &Value,
+        term_hits: &mut HashMap<String, Vec<usize>>, scratch: &mut CompactScratch,
+    ) -> Result<Value> {
+        if !corpus.index.book_set.contains(&self.key) {
             return Err(refuse("Citation key is not an existing agent Literature tree"));
         }
         for book in &self.books {
-            if !index.book_set.contains(book) {
+            if !corpus.index.book_set.contains(book) {
                 return Err(refuse(format!("unknown target book {book}")));
             }
         }
-        let mut by_address: HashMap<String, Value> = HashMap::new();
-        for summary in &summaries {
-            let address = field_of(summary, "address");
-            if by_address.contains_key(&address) {
-                return Err(refuse(format!("An item with the same key has already been added. Key: {address}")));
-            }
-            by_address.insert(address, summary.clone());
-        }
-        let book_of_card = |card: &Value| index.book_of.get(&field_of(card, "address")).cloned();
+        let renewal_sources: HashSet<_> = ps_items(get(renewal, "proposals")).iter()
+            .map(|p| field_of(p, "source")).collect();
         let math = self.profile == "math";
-        let allow_legacy = crate::zt::service_program().is_none();
-        let priority = if math {
-            let heads = summaries
-                .iter()
-                .filter(|c| {
-                    ceq(get(c, "workspace"), "agent")
-                        && book_of_card(c).as_deref() == Some(self.key.as_str())
-                        && ceq(get(c, "type"), "model")
-                        && !truthy(get(c, "facet"))
-                        && truthy(get(c, "form"))
-                })
-                .map(|c| get(c, "address").as_str().context("Bridge model head is missing its address"))
-                .collect::<Result<Vec<_>>>()?;
-            let zt = self.zt.as_mut().context("Bridge archive client is missing")?;
-            read_math_priorities(&self.key, &heads, allow_legacy, |tool, args| zt.request(tool, args))?
+        let priority = if math && renewal.is_null() {
+            let heads: Vec<_> = corpus.summaries.iter().filter(|c| {
+                let at = c["address"].as_str().unwrap_or_default();
+                c["workspace"] == "agent" && corpus.index.book_of.get(at) == Some(&self.key)
+                    && c["type"] == "model" && !truthy(&c["facet"]) && truthy(&c["form"])
+            }).filter_map(|c| c["address"].as_str()).collect();
+            let tree = self.key.clone();
+            let mut models = self.read_model_heads(&tree, &heads, &corpus.fence)?;
+            let served: HashSet<_> = models.iter().map(|model| field_of(&model["head"], "address")).collect();
+            for at in heads.into_iter().filter(|at| !served.contains(*at)) {
+                let full = self.read_one("get_card", json!({"at": at}))?;
+                corpus.fence.check(&full)?;
+                if full["address"] != at || full["model"]["head"]["address"] != at {
+                    bail!("incomplete Bridge model head {at}");
+                }
+                models.push(full["model"].clone());
+            }
+            math_priorities(&models)
         } else {
             HashMap::new()
         };
-        let mut ordered: Vec<(String, Value)> = Vec::new();
-        let mut keys: HashSet<String> = HashSet::new();
-        for card in &summaries {
-            let address = field_of(card, "address");
-            if !ceq(get(card, "workspace"), "agent")
-                || book_of_card(card).as_deref() != Some(self.key.as_str())
-                || !substantive(card, &index)
-                || truthy(get(card, "facet"))
+
+        let mut ordered = Vec::new();
+        for card in &corpus.summaries {
+            let at = card["address"].as_str().unwrap_or_default();
+            if card["workspace"] != "agent" || corpus.index.book_of.get(at) != Some(&self.key)
+                || !corpus.eligible.contains(at) || corpus.facets.contains(at)
+                || (!renewal.is_null() && !renewal_sources.contains(at))
             {
                 continue;
             }
-            let key = if math {
-                let Some(p) = priority.get(&address).filter(|_| answer::unit_head(card)) else { continue };
-                format!("{p:02}|{address}")
+            let order = if math && renewal.is_null() {
+                let Some(rank) = priority.get(at).filter(|_| answer::unit_head(card)) else { continue };
+                format!("{rank:02}|{at}")
             } else {
-                // docs/literature-only-digest-design.md: a digest files its Idea Cards in the book's
-                // Literature tree, so they are Bridge sources there (no longer skipped as notes).
-                let inbound = if ceq(get(card, "type"), "idea") { i32::MAX as i64 - ps::int(get(card, "inbound"))? } else { 0 };
-                format!("{:02}|{inbound:010}|{address}", source_rank(card))
+                let inbound = if card["type"] == "idea" { i32::MAX as i64 - ps::int(get(card, "inbound"))? } else { 0 };
+                format!("{:02}|{inbound:010}|{at}", source_rank(card))
             };
-            if !keys.insert(key.clone()) {
-                return Err(refuse(format!("An item with the same key has already been added. Key: {key}")));
-            }
-            ordered.push((key, card.clone()));
+            ordered.push((order, card));
         }
         ordered.sort_by(|a, b| ordinal_cmp(&a.0, &b.0));
-        let cut = (self.max_sources as usize).min(ordered.len());
-        let sources: Vec<Value> = ordered[..cut].iter().map(|(_, c)| c.clone()).collect();
-        let term_cards: Vec<String> = summaries
-            .iter()
-            .filter(|c| ceq(get(c, "workspace"), "agent") && index.category.get(&field_of(c, "address")).is_some_and(|k| k == "terms"))
-            .map(|c| field_of(c, "address"))
-            .collect();
-        let term_reads = if term_cards.is_empty() {
-            Vec::new()
-        } else {
-            let zt = self.zt.as_mut().context("Bridge archive client is missing")?;
-            match zt.cards_with_identity(&term_cards, "text") {
-                Ok((read, _)) => read.cards,
-                Err(error) if allow_legacy && audit::unknown_tool(&error.to_string(), "get_cards") => {
-                    let calls: Vec<Value> = term_cards.iter()
-                        .map(|at| json!({ "tool": "get_card", "arguments": { "at": at } }))
-                        .collect();
-                    self.read_zt(&calls)?
-                }
-                Err(error) => return Err(error).context("incomplete Bridge term table read"),
-            }
-        };
-        let mut term_tables = Map::new();
-        let mut terms: Vec<String> = Vec::new();
-        for card in &term_reads {
-            let Some(book) = index.book_of.get(&field_of(card, "address")) else { continue };
-            term_tables.insert(book.clone(), json!(field_of(card, "address")));
-            if *book != self.key {
-                continue;
-            }
-            for line in field_of(card, "body").split('\n') {
-                if let Some(c) = TERM_ROW.captures(line) {
-                    let term = c[1].trim().to_string();
-                    if !TERM_RULE.is_match(&term) && !TERM_HEAD.is_match(&term) && !terms.contains(&term) {
-                        terms.push(term);
-                    }
-                }
-            }
-        }
-        let mut term_hits: HashMap<String, Vec<String>> = HashMap::new();
-        let documents: Vec<(String, String)> =
-            summaries.iter().map(|c| (field_of(c, "address"), format!("{} {} {}", field_of(c, "title"), field_of(c, "title"), field_of(c, "excerpt")))).collect();
-        let relatedness = Relatedness::new(&documents, 80);
-        let mut selected: Vec<Value> = Vec::new();
-        let mut none: Vec<Value> = Vec::new();
-        let mut wanted: Vec<String> = Vec::new();
-        let add = |wanted: &mut Vec<String>, at: String| {
-            if !wanted.contains(&at) {
-                wanted.push(at);
-            }
-        };
-        for source in &sources {
-            let source_at = field_of(source, "address");
-            let source_links = ps_array(get(source, "links"));
-            let mut allowed: HashSet<String> = HashSet::new();
-            for target in &summaries {
-                let target_at = field_of(target, "address");
-                let target_book = book_of_card(target);
-                if target_at == source_at || target_book.as_deref() == Some(self.key.as_str()) || !substantive(target, &index) {
-                    continue;
-                }
-                // docs/literature-only-digest-design.md: the Bridge links Literature trees only.
-                if zt_check::mcp::scope::is_topic_address(&target_at) {
-                    continue;
-                }
-                if ceq(get(source, "type"), "model") && truthy(get(target, "facet")) {
-                    continue;
-                }
-                if let Some(book) = target_book.as_deref().filter(|b| !b.is_empty())
-                    && !self.books.is_empty()
-                    && !self.books.iter().any(|f| f == book)
-                {
-                    continue;
-                }
-                if source_links.iter().any(|l| ceq(l, &target_at)) || ps_array(get(target, "links")).iter().any(|l| ceq(l, &source_at)) {
-                    continue;
-                }
-                allowed.insert(target_at);
-            }
-            let found = relatedness.find(&source_at, self.candidates as usize, |id| !allowed.contains(id));
-            let mut candidates: Vec<(String, Vec<String>)> = found.iter().map(|t| (t.clone(), vec!["relatedness".to_string()])).collect();
-            // Book terms the source uses, and the model's or unit's name: its title up to the first colon.
-            let text = format!("{} {}", field_of(source, "title"), field_of(source, "excerpt"));
-            let mut own: Vec<String> = Vec::new();
-            for term in &terms {
-                if ps::len16(term) >= 2 && canon::contains_ignore_case(&text, term) && !own.contains(term) {
-                    own.push(term.clone());
-                }
-            }
-            if ceq(get(source, "type"), "model") {
-                let title = field_of(source, "title");
-                let name = NAME_END.splitn(&title, 2).next().unwrap_or_default().trim().to_string();
-                if ps::len16(&name) >= 2 && !own.contains(&name) {
-                    own.push(name);
-                }
-            }
-            let mut counts: Vec<(String, i64)> = Vec::new();
-            for term in &own {
-                let hits = term_hits.entry(term.clone()).or_insert_with(|| {
-                    let mut hits: Vec<String> = Vec::new();
-                    for card in &summaries {
-                        let at = field_of(card, "address");
-                        if canon::contains_ignore_case(&format!("{} {}", field_of(card, "title"), field_of(card, "excerpt")), term) && !hits.contains(&at) {
-                            hits.push(at);
-                        }
-                    }
-                    hits
-                });
-                for at in hits.iter() {
-                    if allowed.contains(at) {
-                        match counts.iter_mut().find(|(k, _)| k == at) {
-                            Some((_, n)) => *n += 1,
-                            None => counts.push((at.clone(), 1)),
-                        }
-                    }
-                }
-            }
-            let mut matches: Vec<(String, String)> = Vec::new();
-            for (at, count) in counts {
-                if found.contains(&at) {
-                    for candidate in candidates.iter_mut().filter(|(a, _)| *a == at) {
-                        candidate.1.push("term".into());
-                    }
-                } else {
-                    matches.push((format!("{:010}|{at}", i32::MAX as i64 - count), at));
-                }
-            }
-            matches.sort_by(|a, b| ordinal_cmp(&a.0, &b.0));
-            for (_, at) in matches.into_iter().take(2) {
-                candidates.push((at, vec!["term".to_string()]));
-            }
-            add(&mut wanted, source_at.clone());
-            for (at, _) in &candidates {
-                add(&mut wanted, at.clone());
-            }
+        let cut = if renewal.is_null() { (self.max_sources as usize).min(ordered.len()) } else { ordered.len() };
+        let books: HashSet<&str> = self.books.iter().map(String::as_str).collect();
+        let mut selected = Vec::new();
+        let mut none = Vec::new();
+        let mut wanted = Vec::new();
+        let mut seen = HashSet::new();
+        for (_, source) in &ordered[..cut] {
+            let at = field_of(source, "address");
+            let candidates = if renewal.is_null() {
+                corpus.candidates(source, &self.key, &books, self.candidates as usize, term_hits, scratch)
+            } else {
+                renewal_candidates(renewal, &at, corpus, &books)
+            };
             if candidates.is_empty() {
-                none.push(json!(source_at));
+                none.push(json!(at));
             }
-            let list: Vec<Value> = candidates.into_iter().map(|(at, via)| json!({ "address": at, "via": via })).collect();
-            selected.push(json!({ "address": source_at, "candidates": list }));
+            for endpoint in std::iter::once(at.clone()).chain(candidates.iter().map(|c| field_of(c, "address"))) {
+                if seen.insert(endpoint.clone()) {
+                    wanted.push(endpoint);
+                }
+            }
+            selected.push(json!({"address": at, "candidates": candidates}));
         }
+
         let mut cards = Map::new();
-        let calls: Vec<Value> = wanted.iter().map(|a| json!({ "tool": "get_card", "arguments": { "at": a } })).collect();
-        for card in self.read_zt(&calls)? {
-            let address = field_of(&card, "address");
-            let summary = by_address.get(&address).cloned().unwrap_or(Value::Null);
-            for name in ["workspace", "tree", "kind", "type", "facet", "emphasis", "level", "form", "title"] {
-                if !ceqv(get(&card, name), get(&summary, name)) {
+        for card in self.read_endpoints(&wanted, &corpus.fence, true, true)? {
+            let address = field_of(&card, "requested");
+            let summary = corpus.summary(&address);
+            for name in ["address", "workspace", "tree", "kind", "type", "facet", "emphasis", "level", "form", "title"] {
+                if !ceqv(get(&card, name), get(summary, name)) {
                     bail!("selected Card changed during planning: {address} {name}");
                 }
             }
-            let mut record = endpoint(&card, &index);
-            record["kinds"] = get(&summary, "kinds").clone();
+            let mut record = endpoint(&card, &corpus.index);
+            record["kinds"] = get(summary, "kinds").clone();
             cards.insert(address, record);
         }
-        let mut settings: Vec<String> = Vec::new();
-        for card in cards.values() {
-            let setting = &card["model"]["build"]["setting"];
-            if truthy(setting) && !cards.contains_key(&s(setting)) && !settings.contains(&s(setting)) {
-                settings.push(s(setting));
-            }
+        let settings = canon::sort_unique_cs(cards.values()
+            .filter_map(|card| card["model"]["build"]["setting"].as_str())
+            .filter(|at| !at.is_empty() && !cards.contains_key(*at) && !corpus.term_cards.contains_key(*at))
+            .map(str::to_string));
+        for card in self.read_endpoints(&settings, &corpus.fence, true, false)? {
+            cards.insert(field_of(&card, "address"), endpoint(&card, &corpus.index));
         }
-        let calls: Vec<Value> = settings.iter().map(|a| json!({ "tool": "get_card", "arguments": { "at": a } })).collect();
-        for card in self.read_zt(&calls)? {
-            cards.insert(field_of(&card, "address"), endpoint(&card, &index));
-        }
-        for card in &term_reads {
-            cards.insert(field_of(card, "address"), endpoint(card, &index));
-        }
+        self.close_fence(&corpus.fence)?;
+        cards.extend(corpus.term_cards.clone());
         let with: Vec<&Value> = selected.iter().filter(|s| ps_count(get(s, "candidates")) > 0).collect();
-        let jobs: Vec<Value> = with
-            .chunks(12)
-            .enumerate()
-            .map(|(k, part)| json!({ "id": format!("br-{:03}", k + 1), "sources": part.iter().map(|s| get(s, "address").clone()).collect::<Vec<_>>() }))
-            .collect();
-        // book_of in the order the index assigned it: the summaries' order.
-        let mut book_of = Map::new();
-        for card in &summaries {
+        let jobs: Vec<Value> = with.chunks(12).enumerate().map(|(k, part)| {
+            json!({"id": format!("br-{:03}", k + 1), "sources": part.iter().map(|s| get(s, "address")).collect::<Vec<_>>()})
+        }).collect();
+        let book_of: Map<_, _> = corpus.summaries.iter().filter_map(|card| {
             let address = field_of(card, "address");
-            if let Some(book) = index.book_of.get(&address)
-                && !book_of.contains_key(&address)
-            {
-                book_of.insert(address, json!(book));
-            }
-        }
-        let omitted: Vec<Value> = ordered[cut..].iter().map(|(_, c)| json!({ "address": get(c, "address"), "title": get(c, "title") })).collect();
-        let book_title = summaries.iter().find(|c| field_of(c, "address") == self.key).map(|c| field_of(c, "title")).unwrap_or_default();
-        let empty_reason = if !sources.is_empty() {
-            ""
-        } else if math {
-            "No qualifying mathematical unit head: theory main results/objects, definitions, or units with load at least two."
-        } else {
-            "No eligible substantive source Card for this book."
-        };
+            corpus.index.book_of.get(&address).map(|book| (address, json!(book)))
+        }).collect();
+        let omitted: Vec<Value> = ordered[cut..].iter().map(|(_, c)| json!({"address": get(c, "address"), "title": get(c, "title")})).collect();
+        let book_title = corpus.by_address.get(&self.key).map(|&i| field_of(&corpus.summaries[i], "title")).unwrap_or_default();
+        let empty_reason = if cut > 0 { "" }
+        else if !renewal.is_null() { "No unresolved source remains eligible." }
+        else if math { "No qualifying mathematical unit head: theory main results/objects, definitions, or units with load at least two." }
+        else { "No eligible substantive source Card for this book." };
         let mut plan = json!({
             "schema": 1, "citation_key": self.key, "profile": self.profile, "options": self.options(),
-            "counts": { "eligible": ordered.len(), "selected": sources.len(), "omitted": ordered.len() - sources.len() },
-            "cards": cards, "book_of": book_of, "term_tables": term_tables, "sources": selected, "jobs": jobs, "no_candidates": none,
-            "omitted_sources": omitted, "book_title": book_title,
-            "read_coverage": { "trees": trees.len(), "summaries": summaries.len(), "endpoints": wanted.len(), "term_tables": term_reads.len(),
-                               "model_settings": settings.len(), "complete": true },
+            "counts": {"eligible": ordered.len(), "selected": cut, "omitted": ordered.len() - cut},
+            "cards": cards, "book_of": book_of, "term_tables": corpus.term_tables, "sources": selected,
+            "jobs": jobs, "no_candidates": none, "omitted_sources": omitted, "book_title": book_title,
+            "read_coverage": {"archive_identity": corpus.fence.identity, "archive_revision": corpus.fence.revision,
+                              "trees": corpus.tree_count, "summaries": corpus.summaries.len(), "endpoints": wanted.len(),
+                              "term_tables": corpus.term_cards.len(), "model_settings": settings.len(), "complete": true},
             "empty_reason": empty_reason
         });
+        if !renewal.is_null() {
+            plan["renewal"] = renewal.clone();
+        }
         plan["plan_id"] = json!(format!("p-{}", canon::hash_value(&plan)));
         plan["created_at"] = json!(canon::utc_now_o());
-        for dir in [self.work.clone(), ps::join_path(&self.work, "jobs"), ps::join_path(&self.work, "out"), ps::join_path(&self.work, "tmp")] {
-            std::fs::create_dir_all(&dir)?;
+        Ok(plan)
+    }
+
+    fn setup_work(&mut self) -> Result<()> {
+        self.staging = full_path(&self.staging);
+        if self.work.is_empty() {
+            self.work = ps::join_path(&self.staging, "bridge");
         }
-        canon::save_json(&self.plan_file, &plan)?;
-        self.plan_result(&plan)
+        self.work = full_path(&self.work);
+        let manifest = ps::join_path(&self.staging, "manifest.json");
+        if ps::exists(&manifest) && !ceq(get(&canon::read_json(&manifest)?, "citation_key"), &self.key) {
+            return Err(refuse("manifest Citation key disagrees with request"));
+        }
+        Ok(())
+    }
+
+    fn work_lock(&self) -> Result<std::fs::File> {
+        std::fs::create_dir_all(&self.work)?;
+        apply::open_lock(&ps::join_path(&self.work, "apply.lock"))
+            .map_err(|_| refuse("another apply or plan owns this report lock"))
+    }
+
+    fn init_paths(&mut self) -> Result<()> {
+        let pointer = ps::join_path(&self.work, "current.json");
+        self.current = if ps::exists(&pointer) { canon::read_json(&pointer)? } else { Value::Null };
+        if self.current.is_null() {
+            self.plan_file = ps::join_path(&self.work, "plan.json");
+            self.proposal_file = ps::join_path(&self.work, "proposals.json");
+        } else {
+            self.plan_file = field_of(&self.current, "plan_path");
+            self.proposal_file = field_of(&self.current, "report_path");
+            if self.plan_file.is_empty() || !ps::exists(&self.plan_file)
+                || (!self.proposal_file.is_empty() && !ps::exists(&self.proposal_file))
+            {
+                return Err(refuse("Bridge current.json refers to an incomplete generation"));
+            }
+        }
+        self.job_work = if self.has_history() {
+            Path::new(&self.plan_file).parent().context("missing Bridge plan directory")?.display().to_string()
+        } else {
+            self.work.clone()
+        };
+        Ok(())
+    }
+
+    fn has_history(&self) -> bool {
+        self.current["history"].as_array().is_some_and(|history| !history.is_empty())
+    }
+
+    fn job_directory(&self) -> &str {
+        if self.job_work.is_empty() { &self.work } else { &self.job_work }
+    }
+
+    fn job_path(&self, folder: &str, id: &str, extension: &str) -> String {
+        Path::new(self.job_directory()).join(folder).join(format!("{id}.{extension}")).display().to_string()
+    }
+
+    fn save_pointer(&self) -> Result<()> {
+        canon::save_json(&ps::join_path(&self.work, "current.json"), &self.current)
+    }
+
+    fn persist_plan(&mut self, plan: &Value, renewal: &Value) -> Result<Value> {
+        let plan_id = field_of(plan, "plan_id");
+        let dir = Path::new(&self.work).join("plans").join(&plan_id);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("plan.json").display().to_string();
+        write_immutable_json(&path, plan, "plan_id")?;
+        let mut history = ps_items(get(&self.current, "history"));
+        if !renewal.is_null() {
+            history.push(self.report_history_entry()?);
+        }
+        self.current = json!({
+            "plan_id": plan_id, "plan_path": path, "report_id": null, "report_path": null,
+            "state_path": null, "history": history,
+        });
+        self.plan_file = path;
+        self.proposal_file.clear();
+        self.job_work = if renewal.is_null() { self.work.clone() } else { dir.display().to_string() };
+        if !self.has_history() {
+            write_immutable_json(&ps::join_path(&self.work, "plan.json"), plan, "plan_id")?;
+        }
+        self.save_pointer()?;
+        self.plan_result(plan)
+    }
+
+    fn plan_batch(books: &mut [Self]) -> Result<Vec<Value>> {
+        for book in books.iter_mut() {
+            book.setup_work()?;
+        }
+        let mut works = HashSet::new();
+        for book in books.iter() {
+            if !works.insert(book.work.to_lowercase()) {
+                return Err(refuse("duplicate Bridge batch work folder"));
+            }
+        }
+        let _locks = books.iter().map(Self::work_lock).collect::<Result<Vec<_>>>()?;
+        let mut pending = Vec::new();
+        let mut results = vec![Value::Null; books.len()];
+        for (i, book) in books.iter_mut().enumerate() {
+            book.init_paths()?;
+            let renewal = book.renewal_input()?;
+            if renewal.is_null() && ps::exists(&book.plan_file) {
+                let plan = book.load_plan()?;
+                if !ceq(get(&plan, "profile"), &book.profile)
+                    || canon::canonical_json(get(&plan, "options")) != canon::canonical_json(&book.options())
+                {
+                    return Err(refuse(format!("frozen plan inputs differ for {}; use a fresh output folder", book.key)));
+                }
+                results[i] = book.plan_result(&plan)?;
+            } else {
+                pending.push((i, renewal));
+            }
+        }
+        if let Some((first, _)) = pending.first() {
+            let plans = retry_view(|archive_id| {
+                let corpus = books[*first].read_corpus(archive_id)?;
+                let mut client = books[*first].zt.take();
+                let mut scratch = CompactScratch::default();
+                let mut term_hits = HashMap::new();
+                let mut plans = Vec::new();
+                for (i, renewal) in &pending {
+                    let mut renewal = renewal.clone();
+                    if !renewal.is_null() {
+                        if let Some(id) = renewal["archive_identity"]["id"].as_str()
+                            && !ceq(&corpus.fence.identity["id"], id)
+                        {
+                            bail!("Bridge report belongs to a different archive");
+                        }
+                        let pairs = ps_items(&renewal["verified_prior"]);
+                        renewal["verified_prior"] = json!(report::distinct_pairs(pairs.into_iter().filter(|pair| {
+                            corpus.summary_opt(&field_of(pair, "carrier"))
+                                .is_some_and(|card| apply::directed_relation(card, pair))
+                        })));
+                    }
+                    let book = &mut books[*i];
+                    book.zt = client.take();
+                    let plan = book.build_plan(&corpus, &renewal, &mut term_hits, &mut scratch);
+                    client = book.zt.take();
+                    plans.push((*i, plan?, renewal));
+                }
+                Ok(plans)
+            })?;
+            // Fail closed before publishing any new plan if any read changed views.
+            for (i, plan, renewal) in plans {
+                results[i] = books[i].persist_plan(&plan, &renewal)?;
+            }
+        }
+        Ok(results)
     }
 
     /// The steps after the parameters are bound (the script's `try` block). Returns the lines
@@ -809,17 +1225,18 @@ impl Bridge {
             lines.push(ps::json_compact(&projected));
             return Ok(0);
         }
-        self.staging = full_path(&self.staging);
-        if self.work.is_empty() {
-            self.work = ps::join_path(&self.staging, "bridge");
+        if self.step == "plan" {
+            let result = Self::plan_batch(std::slice::from_mut(self))?;
+            lines.push(ps::json_compact(&result[0]));
+            return Ok(0);
         }
-        self.work = full_path(&self.work);
-        self.plan_file = ps::join_path(&self.work, "plan.json");
-        self.proposal_file = ps::join_path(&self.work, "proposals.json");
-        let manifest = ps::join_path(&self.staging, "manifest.json");
-        if ps::exists(&manifest) && !ceq(get(&canon::read_json(&manifest)?, "citation_key"), &self.key) {
-            return Err(refuse("manifest Citation key disagrees with request"));
-        }
+        self.setup_work()?;
+        let _lock = if self.step == "report" || (self.step == "apply" && self.apply) {
+            Some(self.work_lock()?)
+        } else {
+            None
+        };
+        self.init_paths()?;
         if self.step == "precheck" {
             let plan = self.load_plan()?;
             if !JOB_ID.is_match(&self.job) {
@@ -829,7 +1246,7 @@ impl Bridge {
             if assignment.len() != 1 {
                 return Err(refuse("job is not in the frozen plan"));
             }
-            let answer = canon::read_json(&ps::join_path(&self.work, &format!("out\\{}.json", self.job)))?;
+            let answer = canon::read_json(&self.job_path("out", &self.job, "json"))?;
             let check = answer::test_answer(&self.work, &answer, &plan, &assignment[0])?;
             let n = check.faults.len();
             lines.extend(check.faults);
@@ -838,30 +1255,51 @@ impl Bridge {
             return Ok(if n > 0 { 1 } else { 0 });
         }
         if self.step == "report" {
-            let published = if ps::exists(&self.proposal_file) { self.load_published()? } else { self.publish_report(&self.load_plan()?)? };
+            let published = if ps::exists(&self.proposal_file) {
+                let report = self.load_published()?;
+                if report::judge_incomplete(&report) && !report::has_apply_journal(&self.get_state(&report)?) {
+                    self.publish_report(&self.load_plan()?)?
+                } else {
+                    report
+                }
+            } else {
+                self.publish_report(&self.load_plan()?)?
+            };
+            let path = self.immutable_report_path(&published)?;
             let state = self.get_state(&published)?;
             self.render_report(&published, &state)?;
-            lines.push(ps::json_compact(&self.report_summary(&published, &state, "report")));
+            let mut summary = self.report_summary(&published, &state, "report");
+            summary["report_path"] = json!(path);
+            lines.push(ps::json_compact(&summary));
             return Ok(0);
         }
         if self.step == "apply" {
             let published = self.load_published()?;
+            if self.apply && published["status"] != "done" && !report::has_apply_journal(&self.get_state(&published)?) {
+                return Err(refuse("Bridge judging must complete before apply"));
+            }
             let chosen = self.select_proposals(&published)?;
-            let state = self.get_state(&published)?;
             if self.apply {
                 // The script also read the preview's context here and did not use it with -Apply:
                 // apply reads its own context under the lock, so the tool reads the trees once less.
                 let state = self.apply_selected(&chosen, &published)?;
                 let mut summary = self.report_summary(&published, &state, "apply");
-                // A prepared run records the accepted proposals in a new Bridge revision.
-                if ps::exists(&ps::join_path(&self.staging, "ledger.sqlite3")) {
-                    let report = ps::join_path(&self.work, "proposals.json");
-                    let published = crate::finalize::publish_bridge_stage(&self.staging, &report)?;
-                    summary["publication"] = json!({"unit": published["unit"], "revision": published["revision"], "coverage": published["coverage"]});
+                let report_path = self.immutable_report_path(&published)?;
+                summary["report_path"] = json!(report_path);
+                // A prepared run binds the verified outcomes to the report's immutable path.
+                summary["complete"] = json!(summary["status"] == "done");
+                if summary["complete"] == true && ps::exists(&ps::join_path(&self.staging, "ledger.sqlite3")) {
+                    let published = crate::finalize::publish_bridge_stage(&self.staging, &report_path)?;
+                    if published["complete"].is_boolean() {
+                        summary["complete"] = published["complete"].clone();
+                    }
+                    summary["publication"] = json!({"unit": published["unit"], "revision": published["revision"],
+                        "coverage": published["coverage"], "bridge_counts": published["bridge_counts"]});
                 }
                 lines.push(ps::json_compact(&summary));
                 return Ok(0);
             }
+            let state = self.get_state(&published)?;
             let mut wanted: Vec<String> = Vec::new();
             for bridge in &chosen {
                 for at in [field_of(bridge, "carrier"), field_of(bridge, "target")] {
@@ -871,9 +1309,11 @@ impl Bridge {
                 }
             }
             let ctx = self.current_context(&wanted)?;
+            ctx.check_archive(&published)?;
             let outcomes = self.selection_states(&chosen, &published, &state, &ctx);
             let mut summary = self.report_summary(&published, &state, "apply");
             summary["preview"] = json!(true);
+            summary["counts"]["selected"] = json!(chosen.len());
             let blocked = outcomes.iter().any(|o| cin(get(o, "status"), &["stale", "conflict", "written_unverified"]));
             summary["outcomes"] = Value::Array(outcomes);
             if blocked {
@@ -883,20 +1323,7 @@ impl Bridge {
             lines.push(ps::json_compact(&summary));
             return Ok(0);
         }
-        if ps::exists(&self.plan_file) {
-            let plan = self.load_plan()?;
-            if !ceq(get(&plan, "citation_key"), &self.key)
-                || !ceq(get(&plan, "profile"), &self.profile)
-                || canon::canonical_json(get(&plan, "options")) != canon::canonical_json(&self.options())
-            {
-                return Err(refuse("frozen plan inputs differ; use a fresh output folder"));
-            }
-            lines.push(ps::json_compact(&self.plan_result(&plan)?));
-            return Ok(0);
-        }
-        let result = self.plan()?;
-        lines.push(ps::json_compact(&result));
-        Ok(0)
+        unreachable!("validated Bridge step")
     }
 
     /// `Project-Context`: the endpoint Cards of one projection and the book index it compares
@@ -905,38 +1332,14 @@ impl Bridge {
     /// big book tree can exceed the MCP reply bound, and a projection needs only each endpoint's
     /// own attributed book and its own fields.
     fn projection_context(&mut self, addresses: &[String]) -> Result<(HashMap<String, Value>, BookIndex)> {
-        let trees = match self.tree_index.clone() {
-            Some(trees) => trees,
-            None => {
-                let read = self.read_zt(&[json!({ "tool": "list_trees", "arguments": {} })])?;
-                let trees = ps_array(&read.first().cloned().unwrap_or(Value::Null)["trees"]);
-                self.tree_index = Some(trees.clone());
-                trees
-            }
-        };
-        let calls: Vec<Value> = addresses.iter().map(|at| json!({ "tool": "get_card", "arguments": { "at": at } })).collect();
-        let mut cards: HashMap<String, Value> = HashMap::new();
-        match self.read_zt(&calls) {
-            Ok(reads) if reads.len() == calls.len() => {
-                for (at, card) in addresses.iter().zip(reads) {
-                    cards.insert(at.clone(), card);
-                }
-            }
-            _ => {
-                // One endpoint may be gone: read each Card alone, so a missing one stays a missing
-                // endpoint instead of failing the whole projection.
-                for call in &calls {
-                    if let Ok(mut read) = self.read_zt(std::slice::from_ref(call))
-                        && let Some(card) = read.pop()
-                    {
-                        cards.insert(field_of(&card, "address"), card);
-                    }
-                }
-            }
-        }
+        let fence = self.read_fence()?;
+        let trees = self.list_trees(&fence)?;
+        let cards: HashMap<_, _> = self.read_endpoints(addresses, &fence, false, false)?
+            .into_iter().map(|card| (field_of(&card, "requested"), card)).collect();
+        self.close_fence(&fence)?;
         let mut summaries: Vec<Value> = Vec::new();
         for (at, card) in &cards {
-            let links: Vec<Value> = ps_array(get(card, "outbound")).iter().filter(|out| !truthy(get(out, "broken"))).map(|out| get(out, "address").clone()).collect();
+            let links = endpoint_links(card);
             summaries.push(json!({
                 "address": at,
                 "tree": get(card, "tree"),
@@ -1049,9 +1452,12 @@ impl Bridge {
     }
 }
 
-/// `zt-digest bridge`.
+/// `zt-digest bridge`. For a source batch, use `-SourceBooks key1,key2` with
+/// `-Staging <path-with-{key}>` and optionally `-Work <path-with-{key}>`.
+/// Work defaults to the bridge directory under each resolved staging folder.
+/// `-Books` filters candidate target books for each source.
 pub fn cli(argv: &[String]) -> Result<i32> {
-    let a = Args::parse(&util::bind_positional(argv, &PARAMS)?, &PARAMS, &["Apply"])?;
+    let a = Args::parse(&util::bind_positional(argv, &PARAMS)?, &PARAMS, &["Apply", "Renew"])?;
     // `project` is the read-only projection of one selected report: it takes that report and the
     // Card to answer for instead of a staging folder and a Citation key (§10.3, D258).
     let project = a.str("Step") == "project";
@@ -1071,12 +1477,20 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         apply: a.flag("Apply"),
         report: a.str("Report"),
         at: a.str("At"),
-        plan_file: String::new(),
-        proposal_file: String::new(),
-        zt: None,
-        tree_index: None,
+        renew: a.flag("Renew"),
+        ..Bridge::default()
     };
-    let required: &[&str] = if project { &["Step", "Report", "At"] } else { &["Step", "Staging", "CitationKey"] };
+    let batch_file = a.str("BatchFile");
+    let source_books = a.str("SourceBooks");
+    let required: &[&str] = if project {
+        &["Step", "Report", "At"]
+    } else if !batch_file.is_empty() {
+        &["Step"]
+    } else if a.has("SourceBooks") {
+        &["Step", "Staging", "SourceBooks"]
+    } else {
+        &["Step", "Staging", "CitationKey"]
+    };
     let mut lines: Vec<String> = Vec::new();
     let options = (|| -> Result<()> {
         for name in required {
@@ -1086,6 +1500,15 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         }
         if !["plan", "precheck", "report", "apply", "project"].contains(&bridge.step.as_str()) {
             return Err(refuse("unknown Bridge step"));
+        }
+        if !batch_file.is_empty() && (bridge.step != "plan" || a.has("Staging") || a.has("CitationKey") || a.has("Work") || bridge.renew) {
+            return Err(refuse("-BatchFile is for plan only and supplies each book's key, staging, work, and renew"));
+        }
+        if a.has("SourceBooks") && (bridge.step != "plan" || a.has("BatchFile") || a.has("CitationKey")) {
+            return Err(refuse("-SourceBooks is for plan only and replaces -CitationKey or -BatchFile"));
+        }
+        if bridge.renew && bridge.step != "plan" {
+            return Err(refuse("-Renew is for the Bridge plan step"));
         }
         if project {
             return Ok(());
@@ -1100,7 +1523,58 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         bridge.books = books;
         Ok(())
     })();
-    let result = options.and_then(|()| bridge.run(&mut lines));
+    let result = options.and_then(|()| {
+        if batch_file.is_empty() && source_books.is_empty() {
+            return bridge.run(&mut lines);
+        }
+        let input = if source_books.is_empty() {
+            canon::read_json(&batch_file)?
+        } else {
+            let keys: Vec<_> = source_books.split(',').map(str::trim).collect();
+            if keys.len() > 1 && (!bridge.staging.contains("{key}") || (a.has("Work") && !bridge.work.contains("{key}"))) {
+                return Err(refuse("multiple -SourceBooks require -Staging and any -Work to contain {key}; -Books filters targets"));
+            }
+            let mut seen = HashSet::new();
+            let mut rows = Vec::new();
+            for key in keys {
+                let mut components = Path::new(key).components();
+                if !matches!(components.next(), Some(std::path::Component::Normal(name)) if name == std::ffi::OsStr::new(key))
+                    || components.next().is_some() || key.contains(['/', '\\', ':'])
+                    || !seen.insert(key.to_lowercase())
+                {
+                    return Err(refuse("-SourceBooks requires distinct, nonempty comma-separated Citation keys"));
+                }
+                rows.push(json!({
+                    "key": key, "staging": bridge.staging.replace("{key}", key),
+                    "work": bridge.work.replace("{key}", key), "renew": bridge.renew,
+                }));
+            }
+            json!(rows)
+        };
+        let rows = input.as_array().context("-BatchFile must contain an array")?;
+        let mut books = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key = row["key"].as_str().filter(|v| !v.trim().is_empty()).context("Bridge batch entry needs key")?;
+            let staging = row["staging"].as_str().filter(|v| !v.trim().is_empty()).context("Bridge batch entry needs staging")?;
+            let work = row.get("work").map(|v| v.as_str().context("Bridge batch work must be a path")).transpose()?.unwrap_or_default();
+            let renew = row.get("renew").map(|v| v.as_bool().context("Bridge batch renew must be a boolean")).transpose()?.unwrap_or(false);
+            books.push(Bridge {
+                step: "plan".into(), staging: staging.into(), key: key.into(), work: work.into(), renew,
+                profile: bridge.profile.clone(), max_sources: bridge.max_sources, candidates: bridge.candidates,
+                books: bridge.books.clone(), ..Bridge::default()
+            });
+        }
+        let path_args: Vec<_> = books.iter().flat_map(|book| {
+            let work = if book.work.is_empty() { &book.staging } else { &book.work };
+            ["-Staging".to_string(), book.staging.clone(), "-Work".to_string(), work.to_string()]
+        }).collect();
+        // The ordinary CLI discovers the box pin from its paths before opening MCP.
+        // The batch manifest supplies those paths and must agree on a single box.
+        zt_check::mcp::boxpin::apply(&path_args)?;
+        let plans = Bridge::plan_batch(&mut books)?;
+        lines.push(ps::json_compact(&json!({"ok": true, "step": "plan", "status": "done", "books": plans})));
+        Ok(0)
+    });
     let code = match result {
         Ok(code) => code,
         Err(error) => {
@@ -1128,7 +1602,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn math_bridge_bulk_reports_keep_the_per_head_priorities() {
+    fn compact_candidates_match_reference_ranking_and_strict_book_filter() {
+        use crate::card::relatedness::Relatedness;
+
+        let fixture = [
+            ("New/1|a", Some("New"), "model", false, "控制权 policy：机制", "控制权实行 POLICY", vec![]),
+            ("New/1|b", Some("New"), "idea", false, "控制权 policy", "政策", vec![]),
+            ("Old/1|a", Some("Old"), "idea", false, "控制权 policy", "机制", vec![]),
+            ("Old/1|b", Some("Old"), "idea", false, "控制权 POLICY", "政策", vec![]),
+            ("Old/1|c", Some("Old"), "idea", false, "控制权 policy", "机制", vec!["New/1|a"]),
+            ("Old/1|d", Some("Old"), "model", true, "控制权 policy", "政策", vec![]),
+            ("Other/1|a", Some("Other"), "idea", false, "policy rules", "实体", vec![]),
+            ("Human/1|a", None, "idea", false, "控制权 policy", "机制", vec![]),
+            ("Old/1|e", Some("Old"), "idea", false, "流动性和市场", "无共同政策", vec![]),
+        ];
+        let summaries: Vec<_> = fixture.iter().map(|(at, _, kind, facet, title, excerpt, links)| json!({
+            "address": at, "type": kind, "facet": if *facet { "推导" } else { "" },
+            "title": title, "excerpt": excerpt, "links": links, "kind": "regular",
+        })).collect();
+        let index = BookIndex {
+            category: fixture.iter().map(|(at, _, kind, facet, ..)| {
+                ((*at).to_string(), if *facet { "part".to_string() } else { (*kind).to_string() })
+            }).collect(),
+            book_of: fixture.iter().filter_map(|(at, book, ..)| book.map(|b| ((*at).to_string(), b.to_string())))
+                .chain([("New/terms".to_string(), "New".to_string())]).collect(),
+            book_set: HashSet::new(), books: Vec::new(),
+        };
+        let terms = [json!({"address":"New/terms","body":"| 术语 | 含义 |\n| --- | --- |\n| 控制权 | 甲 |\n| policy | 乙 |"})];
+        let corpus = Corpus::new(ReadFence { identity: json!({"id":"a"}), revision: 1 }, 4, index, summaries, &terms).unwrap();
+        let docs: Vec<_> = fixture.iter().map(|(at, _, _, _, title, excerpt, _)| {
+            ((*at).to_string(), format!("{title} {title} {excerpt}"))
+        }).collect();
+        let reference = Relatedness::new(&docs, 80);
+        let source = corpus.summary("New/1|a");
+        let mut scratch = CompactScratch::default();
+        let mut hits = HashMap::new();
+        for books in [HashSet::new(), HashSet::from(["Old"])] {
+            let allowed: HashSet<_> = fixture.iter().filter(|(_, book, _, facet, _, _, links)| {
+                *book != Some("New") && !*facet && !links.contains(&"New/1|a")
+                    && (books.is_empty() || book.is_some_and(|b| books.contains(b)))
+            }).map(|(at, ..)| *at).collect();
+            let ranked = reference.find("New/1|a", 1, |id| !allowed.contains(id));
+            let mut term_matches = Vec::new();
+            for (at, _, _, _, title, excerpt, _) in fixture.iter().filter(|(at, ..)| allowed.contains(at)) {
+                let doc = format!("{title} {excerpt}");
+                let count = ["控制权", "policy", "控制权 policy"].iter()
+                    .filter(|term| canon::contains_ignore_case(&doc, term)).count();
+                if count > 0 {
+                    term_matches.push((at.to_string(), count));
+                }
+            }
+            let mut expected: Vec<_> = ranked.iter().map(|at| {
+                let mut via = vec!["relatedness"];
+                if term_matches.iter().any(|(target, _)| target == at) { via.push("term"); }
+                json!({"address": at, "via": via})
+            }).collect();
+            term_matches.retain(|(at, _)| !ranked.contains(at));
+            term_matches.sort_by(|(a, ac), (b, bc)| bc.cmp(ac).then_with(|| ordinal_cmp(a, b)));
+            expected.extend(term_matches.into_iter().take(2).map(|(at, _)| json!({"address":at,"via":["term"]})));
+            let actual = corpus.candidates(source, "New", &books, 1, &mut hits, &mut scratch);
+            assert_eq!(actual, expected);
+            if !books.is_empty() {
+                assert!(actual.iter().all(|candidate| corpus.index.book_of.get(candidate["address"].as_str().unwrap()).is_some_and(|b| b == "Old")));
+            }
+        }
+    }
+
+    #[test]
+    fn fence_rejects_revision_and_archive_identity_drift() {
+        let start = json!({"archive_identity":{"id":"one","path":"box"},"archive_revision":9});
+        let fence = ReadFence::from_view(&start).unwrap();
+        assert!(fence.check(&start).is_ok());
+        assert!(fence.check(&json!({"archive_identity":{"id":"one","path":"other"},"archive_revision":9})).is_ok());
+        assert!(fence.check(&json!({"archive_revision":9})).is_err());
+        let drift = fence.check(&json!({"archive_identity":{"id":"one"},"archive_revision":10})).unwrap_err();
+        assert!(drift.is::<RevisionDrift>());
+        let mismatch = fence.check(&json!({"archive_identity":{"id":"two"},"archive_revision":10})).unwrap_err();
+        assert!(!mismatch.is::<RevisionDrift>());
+    }
+
+    #[test]
+    fn revision_retries_stop_after_three_reads_and_keep_the_first_archive_id() {
+        let mut reads = 0;
+        let result: Result<()> = retry_view(|archive_id| {
+            reads += 1;
+            let fence = ReadFence::from_view(&json!({"archive_identity":{"id":"one"},"archive_revision":reads}))?;
+            fence.pin(archive_id)?;
+            Err(RevisionDrift.into())
+        });
+        assert!(result.unwrap_err().is::<RevisionDrift>());
+        assert_eq!(reads, 3);
+
+        let mut reads = 0;
+        let result: Result<()> = retry_view(|archive_id| {
+            reads += 1;
+            let fence = ReadFence::from_view(&json!({"archive_identity":{"id":reads.to_string()},"archive_revision":reads}))?;
+            fence.pin(archive_id)?;
+            Err(RevisionDrift.into())
+        });
+        assert!(!result.unwrap_err().is::<RevisionDrift>());
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn omitted_bulk_rows_are_failures_even_when_missing_endpoints_are_allowed() {
+        let addresses = ["Old/1".to_string()];
+        assert!(decode_endpoints(json!({"cards":[],"missing":["Old/1"],"complete":false}), &addresses, false).unwrap().is_empty());
+        assert!(decode_endpoints(json!({"cards":[],"missing":[],"complete":true}), &addresses, false).is_err());
+    }
+
+    #[test]
+    fn math_bridge_reports_keep_the_per_head_priorities() {
         let heads = ["Book/1", "Book/2", "Book/3", "Book/4", "Book/5", "Book/6"];
         let report = |at, form, math| json!({
             "head": {"address": at}, "form": form, "math": math, "parts": [], "build": {},
@@ -1141,26 +1725,7 @@ mod tests {
             report(heads[4], "axiom", json!({"load": 1})),
             report(heads[5], "theory", json!({"main_results": [heads[0]], "objects": [heads[1]]})),
         ];
-        let reply = |value| json!({"result": {"structuredContent": value}});
-        let bulk = read_math_priorities("Book", &heads, false, |tool, args| {
-            assert_eq!(tool, "get_tree_models");
-            assert_eq!(args, json!({"tree": "Book", "heads": heads}));
-            Ok(reply(json!({"models": reports, "archive_revision": 7, "complete": true, "missing": []})))
-        }).unwrap();
-        let mut legacy_calls = 0;
-        let legacy = read_math_priorities("Book", &heads, true, |tool, args| {
-            if tool == "get_tree_models" {
-                return Ok(json!({"error": {"code": -32602, "message": "unknown tool `get_tree_models`"}}));
-            }
-            assert_eq!(tool, "get_model");
-            assert_eq!(args["at"], heads[legacy_calls]);
-            let model = reports[legacy_calls].clone();
-            legacy_calls += 1;
-            Ok(reply(model))
-        }).unwrap();
-        assert_eq!(legacy_calls, heads.len());
-        assert_eq!(bulk, legacy);
-        assert_eq!(bulk, HashMap::from([
+        assert_eq!(math_priorities(&reports), HashMap::from([
             (heads[0].to_owned(), 0), (heads[1].to_owned(), 0),
             (heads[2].to_owned(), 1), (heads[3].to_owned(), 2),
         ]));
@@ -1224,9 +1789,7 @@ mod tests {
             report: String::new(),
             at: String::new(),
             plan_file: "D:\\s\\bridge\\plan.json".into(),
-            proposal_file: String::new(),
-            zt: None,
-            tree_index: None,
+            ..Bridge::default()
         };
         let plan = json!({ "plan_id": "p-1", "profile": "book",
             "cards": { "0/1": { "address": "0/1", "title": "源", "type": "idea", "form": null, "body": "正文" },

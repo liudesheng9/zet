@@ -436,8 +436,7 @@ fn d3_group_finish_batch_reuses_archive_check_on_no_cards_and_fences_external_wr
     std::fs::create_dir_all(&backup).unwrap();
     std::fs::copy(out.join("ledger.sqlite3"), backup.join("ledger.sqlite3")).unwrap();
 
-    // First finish g2 & g3 together under trace -> no_cards leaves archive_revision steady,
-    // so ArchiveCheckCache in group_finish_batch must call export_titles only ONCE for both g2 & g3!
+    // Finish g2 & g3 under trace. Both no_cards checks share the same tree and archive revision.
     let trace_path = zt._dir.path().join("finish_nocards_trace.jsonl");
     let path_env = format!(
         "{};{}",
@@ -459,9 +458,10 @@ fn d3_group_finish_batch_reuses_archive_check_on_no_cards_and_fences_external_wr
     let trace = read_trace(&trace_path);
     assert_eq!(
         count_tool(&trace, "export_titles"),
-        1,
-        "export_titles must be cached across steady-revision g2 & g3: {trace:?}"
+        0,
+        "Literature checks need no global titles: {trace:?}"
     );
+    assert_eq!(count_tool(&trace, "get_tree"), 1, "g2 & g3 must share one tree read: {trace:?}");
 
     // Concurrent unrelated external write (R -> R+1) must invalidate cache cleanly if checked again
     mcp.call("edit_card", json!({
@@ -589,13 +589,12 @@ fn d3_group_finish_mid_batch_external_edit_between_groups_invalidates_cache() {
     });
     std::fs::write(start_results[1]["draft"].as_str().unwrap(), d2.to_string()).unwrap();
 
-    // Proxy: after g1 completes (exportCount >= 1) and right AFTER g2's apply_batch returns
+    // Proxy: after g1 reads its tree and right AFTER g2's apply_batch returns
     // (before g2's zt-check runs), externally rename ext_card's Term from "初始术语" -> "外部变更术语"!
     let proxy_js = zt._dir.path().join("mid_batch_ext_proxy.mjs");
     let proxy_cmd = zt._dir.path().join("mid_batch_ext_proxy.cmd");
     let flag_file = zt._dir.path().join("mid_batch_bumped.flag");
-    let export_log = zt._dir.path().join("mid_batch_exports.txt");
-    std::fs::write(&export_log, "").unwrap();
+    let trace_file = zt._dir.path().join("mid_batch_trace.jsonl");
     std::fs::write(
         &proxy_js,
         format!(
@@ -611,7 +610,7 @@ readline.createInterface({{ input: real.stdout }}).on('line', line => {{
 }});
 real.on('exit', () => process.exit(0));
 let own = 1000000;
-let exportCount = 0;
+let seenTree = false;
 const ask = m => new Promise(res => {{ waiting.set(m.id, res); real.stdin.write(JSON.stringify(m) + '\n'); }});
 readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
   if (!line.trim()) return;
@@ -619,11 +618,12 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
   if (msg.id === undefined) {{ real.stdin.write(line + '\n'); return; }}
   const tool = msg.method === 'tools/call' ? msg.params?.name : null;
   const reply = await ask(msg);
-  if (tool === 'export_titles') {{
-    exportCount += 1;
-    fs.appendFileSync({:?}, 'export_titles\n');
+  const isBookTree = tool === 'get_tree' && msg.params?.arguments?.tree === 'MidBook';
+  if (isBookTree || tool === 'export_titles') {{
+    fs.appendFileSync({:?}, JSON.stringify({{ tool }}) + '\n');
   }}
-  if (tool === 'apply_batch' && !msg.params?.arguments?.preview && exportCount >= 1 && !fs.existsSync({:?})) {{
+  if (isBookTree) seenTree = true;
+  if (tool === 'apply_batch' && !msg.params?.arguments?.preview && seenTree && !fs.existsSync({:?})) {{
     fs.writeFileSync({:?}, '1');
     await ask({{
       jsonrpc: '2.0', id: own++, method: 'tools/call',
@@ -639,7 +639,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
 }});
 "#,
             program.to_string_lossy(),
-            export_log.to_string_lossy(),
+            trace_file.to_string_lossy(),
             flag_file.to_string_lossy(),
             flag_file.to_string_lossy(),
             ext_list,
@@ -654,7 +654,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
         &["group-finish", "-Out", out.to_str().unwrap(), "-Units", &pairs.join(",")],
         &[("ZT_CHECK_ZT", proxy_cmd.to_str().unwrap())],
     );
-    // g1 & g2 both complete cleanly (I6 is advisory), AND g2's self-check-g002.json must capture the fresh I6 diagnostic against extra_in_book's updated title!
+    // Both groups complete and g2's report reflects the updated Term label.
     let out_json = last_json(&res);
     assert!(flag_file.is_file(), "external edit between g1 and g2 must have fired");
     assert_eq!(out_json["done"], 2, "g1 & g2 complete cleanly: {out_json}");
@@ -667,8 +667,9 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
         .chain(chk2["self_check"]["advisories"].as_array().into_iter().flatten())
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    let exports_seen = std::fs::read_to_string(&export_log).unwrap().lines().count();
-    assert_eq!(exports_seen, 2, "ArchiveCheckCache must invalidate between g1 and g2 on external write (expected 2 export_titles calls): chk2={chk2}");
+    let trace = read_trace(&trace_file);
+    assert_eq!(count_tool(&trace, "export_titles"), 0, "Literature checks need no global titles: {trace:?}");
+    assert!(count_tool(&trace, "get_tree") >= 2, "external write must invalidate the cached tree: {trace:?}");
     assert!(
         faults2.iter().any(|f| f.contains("T7") && f.contains("外部变更术语")),
         "self-check-g002 must see freshly changed Term label T7 diagnostic: chk2={chk2}"

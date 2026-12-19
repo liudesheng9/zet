@@ -155,6 +155,172 @@ impl AuditView {
 /// The result of one write: the address, or the error.
 type Written = std::result::Result<String, String>;
 
+const MAX_BATCH_ITEMS: usize = 64;
+const MAX_BATCH_BYTES: usize = 1024 * 1024;
+
+fn planned_card(card: &Value) -> Value {
+    json!({
+        "title": field(card, "title"), "body": field(card, "body"),
+        "category": field(card, "category"), "card_id": card["card_id"],
+    })
+}
+
+fn edit_already_applied(now: &Value, old: &Value, entry: &Value) -> std::result::Result<bool, &'static str> {
+    const CHANGED: &str = "the Card changed since the plan";
+    if !old["card_id"].is_null() && now["card_id"] != old["card_id"] {
+        return Err(CHANGED);
+    }
+    let same = |key: &str, other: &Value| {
+        let a = field(now, key);
+        let b = field(other, key);
+        a.trim_end().replace("\r\n", "\n") == b.trim_end().replace("\r\n", "\n")
+    };
+    if same("title", entry) && same("body", entry) {
+        Ok(true)
+    } else if same("title", old) && same("body", old) {
+        Ok(false)
+    } else {
+        Err(CHANGED)
+    }
+}
+
+fn guarded_card_edit(run: &str, job: &str, position: usize, at: &str, now: &Value, entry: &Value) -> Value {
+    // get_cards(text) supplies the raw authored fields needed by the service's fingerprint.
+    let mut arguments = json!({
+        "at": at,
+        "title": field(entry, "title").trim(),
+        "body": trim_end(&field(entry, "body")),
+        "base_fingerprint": calls::authored_fingerprint(now),
+    });
+    if let Some(card_id) = now["card_id"].as_str() {
+        arguments["card_id"] = json!(card_id);
+    }
+    let item = crate::canon::hash_value(&json!([position, arguments]));
+    json!({
+        "op_key": format!("card-{run}/{job}/1/apply/{item}"),
+        "client_ref": item,
+        "tool": "edit_card",
+        "arguments": arguments,
+    })
+}
+
+/// Produce a contiguous partition, with oversized edits isolated for guarded single-Card writes.
+fn card_edit_chunks(edits: &[Value]) -> Vec<std::result::Result<std::ops::Range<usize>, usize>> {
+    let mut chunks = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (index, edit) in edits.iter().enumerate() {
+        let size: usize = ["title", "body"].iter()
+            .filter_map(|field| edit["arguments"][*field].as_str()).map(str::len).sum();
+        if index - start == MAX_BATCH_ITEMS || bytes + size > MAX_BATCH_BYTES {
+            if start != index {
+                chunks.push(Ok(start..index));
+            }
+            start = index;
+            bytes = 0;
+        }
+        if size > MAX_BATCH_BYTES {
+            chunks.push(Err(index));
+            start = index + 1;
+        } else {
+            bytes += size;
+        }
+    }
+    if start < edits.len() {
+        chunks.push(Ok(start..edits.len()));
+    }
+    chunks
+}
+
+#[derive(Debug)]
+struct CardEditReceipt {
+    address: String,
+    replayed_fingerprint: Option<String>,
+}
+
+type CardEditResult = std::result::Result<CardEditReceipt, String>;
+
+fn send_card_edit_chunk(
+    items: &[Value],
+    send: &mut impl FnMut(&[Value]) -> Result<Value>,
+) -> Result<Option<Vec<CardEditResult>>> {
+    let raw = send(items)?;
+    if let Some(refused) = card_edit_refusal(&raw)? {
+        return Ok((items.len() == 1).then(|| vec![Err(refused)]));
+    }
+
+    let reply = calls::identified_batch_reply(raw, "card edit batch reply is not JSON")?;
+    let receipts = reply["results"].as_array().filter(|rows| rows.len() == items.len())
+        .context("incomplete Card edit batch receipt list")?;
+    let mut done = Vec::with_capacity(items.len());
+    for (item, receipt) in items.iter().zip(receipts) {
+        let result = &receipt["result"];
+        let after = result["after_fingerprint"].as_str().filter(|fingerprint| fingerprint.len() == 64)
+            .context("Card edit batch receipt has no authored fingerprint")?;
+        if receipt["op_key"] != item["op_key"]
+            || receipt["client_ref"] != item["client_ref"]
+            || !receipt["replayed"].is_boolean()
+            || result["before_fingerprint"] != item["arguments"]["base_fingerprint"]
+            || item["arguments"]["card_id"].as_str().is_some_and(|id| result["card_id"].as_str() != Some(id))
+        {
+            bail!("incomplete Card edit batch: mismatched receipt for {}", item["op_key"]);
+        }
+        let address = result["address"].as_str().filter(|at| !at.is_empty())
+            .context("Card edit batch receipt has no address")?;
+        done.push(Ok(CardEditReceipt {
+            address: address.to_owned(),
+            replayed_fingerprint: (receipt["replayed"] == true).then(|| after.to_owned()),
+        }));
+    }
+    Ok(Some(done))
+}
+
+fn card_edit_refusal(raw: &Value) -> Result<Option<String>> {
+    if let Some(message) = zt_check::mcp::reply_error(raw) {
+        let refusal = calls::refusal_of(raw).or_else(|| {
+            serde_json::from_str::<Value>(&zt_check::mcp::reply_text(raw)).ok()
+                .filter(|value| value["error"].is_string())
+        });
+        if let Some(refusal) = refusal.as_ref().filter(|value| crate::lockcheck::is_planning_stop(value)) {
+            return Err(crate::lockcheck::Stopped(refusal.clone()).into());
+        }
+        let message = refusal.as_ref().and_then(|value| {
+            let error = value["error"].as_str()?;
+            let detail = value["message"].as_str().filter(|text| !text.trim().is_empty());
+            Some(match detail {
+                Some(detail) => format!("{error}: {detail}"),
+                None => error.to_owned(),
+            })
+        }).unwrap_or(message);
+        let failure = calls::Failure { index: 0, message, resolved: Vec::new(), refusal };
+        let faults = failure.refusal_fault_lines();
+        let reason = if faults.is_empty() {
+            failure.lines()[0].trim_start_matches("0 error ").to_owned()
+        } else {
+            format!("card_check:\n{}", faults.join("\n"))
+        };
+        return Ok(Some(reason));
+    }
+    Ok(None)
+}
+
+fn apply_card_edit_chunk(
+    items: &[Value],
+    mut send: impl FnMut(&[Value]) -> Result<Value>,
+) -> Result<Vec<CardEditResult>> {
+    if let Some(done) = send_card_edit_chunk(items, &mut send)? {
+        return Ok(done);
+    }
+    // A tool refusal rolls back the whole chunk. Keep the same operation keys and base guards
+    // when isolating the refusal so each successful sibling still gets its own receipt.
+    let mut done = Vec::with_capacity(items.len());
+    for item in items {
+        let result = send_card_edit_chunk(std::slice::from_ref(item), &mut send)?
+            .context("single Card edit did not return a result")?;
+        done.extend(result);
+    }
+    Ok(done)
+}
+
 struct Compiler {
     p: Params,
     zt: Option<Zt>,
@@ -1151,6 +1317,60 @@ impl Compiler {
 
     // --- writes ----------------------------------------------------------------------------------
 
+    fn apply_guarded_edits(&mut self, edits: &[Value], current: &HashMap<String, Value>) -> Result<Vec<Written>> {
+        let mut done = Vec::with_capacity(edits.len());
+        for chunk in card_edit_chunks(edits) {
+            match chunk {
+                Ok(range) => {
+                    let items = &edits[range];
+                    let results = apply_card_edit_chunk(items, |items| {
+                        self.zt()?.request("apply_batch", json!({"items": items}))
+                    })?;
+                    let addresses: Vec<_> = results.iter().filter_map(|result| {
+                        let receipt = result.as_ref().ok()?;
+                        receipt.replayed_fingerprint.as_ref()?;
+                        Some(receipt.address.clone())
+                    }).collect();
+                    let replayed: HashMap<_, _> = if addresses.is_empty() {
+                        HashMap::new()
+                    } else {
+                        self.zt()?.cards_optional(&addresses, "text")?.resolved.into_iter().collect()
+                    };
+                    done.extend(items.iter().zip(results).map(|(item, result)| {
+                        result.and_then(|receipt| {
+                            // A retained receipt predates this read. Recheck its Card before
+                            // treating the parent as written and creating any splits.
+                            if let Some(expected) = &receipt.replayed_fingerprint
+                                && !replayed.get(&receipt.address).is_some_and(|card| {
+                                    card["card_id"] == item["arguments"]["card_id"]
+                                        && calls::authored_fingerprint(card).as_str() == expected.as_str()
+                                })
+                            {
+                                return Err("the replayed Card no longer matches its edit receipt".to_owned());
+                            }
+                            Ok(receipt.address)
+                        })
+                    }));
+                }
+                Err(index) => {
+                    // The batch has a stricter size limit than the single-Card API.
+                    let args = &edits[index]["arguments"];
+                    let base = &current[&ci(&field(args, "at"))]["text"];
+                    let raw = self.zt()?.request("edit_card", json!({
+                        "at": args["at"], "title": args["title"], "body": args["body"], "base": base,
+                    }))?;
+                    if let Some(refused) = card_edit_refusal(&raw)? {
+                        done.push(Err(refused));
+                    } else {
+                        let reply = calls::identified_batch_reply(raw, "Card edit reply is not JSON")?;
+                        done.push(Ok(reply["address"].as_str().context("Card edit reply has no address")?.to_owned()));
+                    }
+                }
+            }
+        }
+        Ok(done)
+    }
+
     /// `Invoke-Writes`: the calls through the helper; after a failed call, the rest again from
     /// the call after it. One entry per call: the address, or the error.
     fn invoke_writes(&mut self, calls: &[Value]) -> Result<Vec<Written>> {
@@ -1995,7 +2215,7 @@ impl Compiler {
         planned.extend(orphans.iter().cloned());
         for c in &planned {
             let a = field(c, "address");
-            self.state["plan"][&a] = json!({ "title": field(c, "title"), "body": field(c, "body"), "category": field(c, "category") });
+            self.state["plan"][&a] = planned_card(c);
             let rules: Vec<String> = self.hard_faults(&audit, &a).into_iter().map(|(r, _)| r).collect();
             self.state["before"][&a] = json!(rules);
         }
@@ -2206,6 +2426,16 @@ impl Compiler {
             .iter()
             .map(|k| (*k, 0))
             .collect();
+        // Persist the operation namespace before the first write, including on legacy plans.
+        if self.state["edit_operation_run"].as_str().is_none()
+            && to_apply.iter().any(|id| eq(&field(&self.state["jobs"][id.as_str()], "kind"), "fix"))
+        {
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("create Card edit run identity: {error}"))?;
+            self.state["edit_operation_run"] = json!(crate::canon::sha256_hex(&nonce));
+            util::write_atomic(&self.state_file, &ps::json_pretty(&self.state))?;
+        }
+        let edit_run = field(&self.state, "edit_operation_run");
         for id in &to_apply {
             let job = self.state["jobs"][id.as_str()].clone();
             let only: Option<HashSet<String>> =
@@ -2224,7 +2454,7 @@ impl Compiler {
                 let mut edits: Vec<Value> = Vec::new();
                 let mut entries: HashMap<String, Value> = HashMap::new();
                 let mut late_splits: Vec<(String, Value)> = Vec::new();
-                for mut entry in ps_array(&answer("cards")) {
+                for (position, mut entry) in ps_array(&answer("cards")).into_iter().enumerate() {
                     let a = field(&entry, "address");
                     if !is_in(&a, &job_cards) {
                         continue;
@@ -2268,12 +2498,19 @@ impl Compiler {
                         continue;
                     }
                     // The title and the body decide a change; the stored text also holds the Reverse links.
-                    let now = current.get(&ci(&a)).cloned();
+                    let Some(now) = current.get(&ci(&a)) else {
+                        refuse(&mut self.state, &mut counts, "the Card changed since the plan".into());
+                        continue;
+                    };
+                    let already_applied = match edit_already_applied(now, &old, &entry) {
+                        Ok(applied) => applied,
+                        Err(reason) => {
+                            refuse(&mut self.state, &mut counts, reason.into());
+                            continue;
+                        }
+                    };
                     // Already written (a run stopped part way): record it, and make a split Card that run did not make.
-                    if let Some(now) = &now
-                        && eq(&field(now, "title"), field(&entry, "title").trim())
-                        && eq(&trim_end(&field(now, "body")), &trim_end(&field(&entry, "body")))
-                    {
+                    if already_applied {
                         if eq(&verdict, "split") && !self.split_recorded(&a, id) {
                             // Recovery also needs side Cards, which the lean before-state read omits.
                             let full = self.zt()?.call("get_card", json!({ "at": a }))?;
@@ -2290,31 +2527,19 @@ impl Compiler {
                         self.state["applied"][&a] = json!({ "job": id, "verdict": verdict, "note": field(&entry, "note") });
                         continue;
                     }
-                    let Some(now) = &now else {
-                        refuse(&mut self.state, &mut counts, "the Card changed since the plan".into());
-                        continue;
-                    };
-                    if !eq(&field(now, "title"), &field(&old, "title"))
-                        || !eq(&trim_end(&field(now, "body")), &trim_end(&field(&old, "body")))
-                    {
-                        refuse(&mut self.state, &mut counts, "the Card changed since the plan".into());
-                        continue;
-                    }
-                    let Some(base) = now["text"].as_str() else {
+                    if !now["text"].is_string() {
                         refuse(&mut self.state, &mut counts, "the Card read has no stored text for a guarded edit".into());
                         continue;
-                    };
+                    }
                     if let Some(why) = self.test_rewrite(&old, &entry)? {
                         refuse(&mut self.state, &mut counts, why);
                         continue;
                     }
-                    edits.push(json!({ "tool": "edit_card", "arguments": {
-                        "at": a, "title": field(&entry, "title").trim(), "body": trim_end(&field(&entry, "body")), "base": base
-                    } }));
+                    edits.push(guarded_card_edit(&edit_run, id, position, &a, now, &entry));
                     entries.insert(ci(&a), entry);
                 }
                 // The edits first; a split Card only for an edit that is written, and only once.
-                let done = self.invoke_writes(&edits)?;
+                let done = self.apply_guarded_edits(&edits, &current)?;
                 let mut creates: Vec<Value> = Vec::new();
                 let mut from: Vec<String> = Vec::new();
                 for (edit, r) in edits.iter().zip(&done) {
@@ -2627,7 +2852,7 @@ impl Compiler {
             sb.push_str(&orphan_block);
             for (a, left, refused) in &open {
                 let Some(card) = audit.card(a) else { continue };
-                self.state["plan"][a.as_str()] = json!({ "title": field(card, "title"), "body": field(card, "body"), "category": field(card, "category") });
+                self.state["plan"][a.as_str()] = planned_card(card);
                 let mut faults = left.clone();
                 if truthy(refused) {
                     let reason = field(refused, "reason");
@@ -2696,7 +2921,7 @@ impl Compiler {
             self.add_self_check(&mut sb, &fid)?;
             for a in &open {
                 let card = audit.card(a).cloned().unwrap_or(Value::Null);
-                self.state["plan"][a.as_str()] = json!({ "title": field(&card, "title"), "body": field(&card, "body"), "category": field(&card, "category") });
+                self.state["plan"][a.as_str()] = planned_card(&card);
                 let faults = self.hard_faults(&audit, a);
                 if self.state["before"].get(a).is_none() {
                     self.state["before"][a.as_str()] = json!(faults.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
@@ -3321,6 +3546,133 @@ fn not_sampled(picked: &[Value], seed: i32) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intervening_case_only_edit_is_neither_applied_nor_safe_to_overwrite() {
+        let old = planned_card(&json!({"title": "Estimate", "body": "$x$\r\nFirst line.\r\n", "card_id": "original"}));
+        let draft = json!({"title": "Estimate", "body": "$x$\nFirst line."});
+        let rewrite = json!({"title": "Estimate", "body": "$x$\nRevised line."});
+        let mut now = json!({"title": "Estimate ", "body": "$x$\nFirst line.", "card_id": "original"});
+        assert_eq!(edit_already_applied(&now, &old, &draft), Ok(true));
+        assert_eq!(edit_already_applied(&now, &old, &rewrite), Ok(false));
+        now["body"] = json!("$X$\nFirst line.");
+        assert_eq!(edit_already_applied(&now, &old, &draft), Err("the Card changed since the plan"));
+        assert_eq!(edit_already_applied(&now, &old, &rewrite), Err("the Card changed since the plan"));
+        now["body"] = draft["body"].clone();
+        now["title"] = json!("estimate");
+        assert_eq!(edit_already_applied(&now, &old, &draft), Err("the Card changed since the plan"));
+        now["title"] = draft["title"].clone();
+        now["card_id"] = json!("replacement");
+        assert_eq!(edit_already_applied(&now, &old, &draft), Err("the Card changed since the plan"));
+    }
+
+    fn edit_fixture(position: usize, body: &str) -> Value {
+        let at = format!("K/{position}");
+        guarded_card_edit("run", "fix-01", position, &at,
+            &json!({"title":"Old","body":"Before.","type":"idea","card_id": at}),
+            &json!({"title":"Edited title","body":body}),
+        )
+    }
+
+    #[test]
+    fn card_edit_chunks_respect_item_and_authored_byte_limits() {
+        let mut edits: Vec<_> = (0..65).map(|i| edit_fixture(i, "Rewritten.")).collect();
+        let title_bytes = "Edited title".len();
+        edits.push(edit_fixture(65, &"a".repeat(MAX_BATCH_BYTES - title_bytes)));
+        edits.push(edit_fixture(66, &"a".repeat(MAX_BATCH_BYTES)));
+        edits.push(edit_fixture(67, "Another rewrite."));
+        let chunks = card_edit_chunks(&edits);
+        assert_eq!(chunks, vec![Ok(0..64), Ok(64..65), Ok(65..66), Err(66), Ok(67..68)]);
+        for range in chunks.into_iter().flatten() {
+            let bytes = edits[range.clone()].iter().map(|item| {
+                item["arguments"]["title"].as_str().unwrap().len()
+                    + item["arguments"]["body"].as_str().unwrap().len()
+            }).sum::<usize>();
+            assert!(range.len() <= MAX_BATCH_ITEMS && bytes <= MAX_BATCH_BYTES);
+        }
+    }
+
+    #[test]
+    fn card_edit_identity_is_stable_and_guarded_by_authored_facts() {
+        let now = json!({"title":"Old","body":"Before.","text":"generated text","type":"idea","card_id":"card-1"});
+        let entry = json!({"title":"New","body":"After."});
+        let make = |card: &Value| guarded_card_edit("run", "fix-01", 0, "K/1", card, &entry);
+        let first = make(&now);
+        assert_eq!(first, make(&now));
+        assert_eq!(first["arguments"]["base_fingerprint"], calls::authored_fingerprint(&now));
+        assert!(first["arguments"].get("base").is_none());
+        let mut changed = now;
+        changed["text"] = json!("other generated text");
+        assert_eq!(first, make(&changed));
+        changed["body"] = json!("Concurrent authored change.");
+        let second = make(&changed);
+        assert_ne!(first["op_key"], second["op_key"]);
+        assert_ne!(first["arguments"]["base_fingerprint"], second["arguments"]["base_fingerprint"]);
+    }
+
+    fn card_edit_success(item: &Value) -> Value {
+        json!({"result":{"structuredContent":{"results":[{
+            "op_key": item["op_key"], "client_ref": item["client_ref"], "replayed": false,
+            "result": {
+                "address": item["arguments"]["at"], "card_id": item["arguments"]["card_id"],
+                "before_fingerprint": item["arguments"]["base_fingerprint"], "after_fingerprint": "a".repeat(64),
+            },
+        }]}}})
+    }
+
+    #[test]
+    fn rejected_card_edit_is_isolated_and_siblings_keep_their_receipts() {
+        let edits: Vec<_> = (1..=3).map(|i| edit_fixture(i, "Rewritten.")).collect();
+        let mut sent = Vec::new();
+        let result = apply_card_edit_chunk(&edits, |items| {
+            sent.push(items.to_vec());
+            if items.iter().any(|item| item["arguments"]["at"] == "K/2") {
+                Ok(json!({"result":{"isError":true,"structuredContent":{
+                    "error":"card_check", "message":"blocking fault",
+                    "faults":["I3 missing source", "I2 (advisory)"],
+                }}}))
+            } else {
+                Ok(card_edit_success(&items[0]))
+            }
+        }).unwrap();
+        assert_eq!(sent, vec![edits.clone(), vec![edits[0].clone()], vec![edits[1].clone()], vec![edits[2].clone()]]);
+        let addresses: Vec<_> = result.into_iter().map(|r| r.map(|receipt| receipt.address)).collect();
+        assert_eq!(addresses, vec![Ok("K/1".into()), Err("card_check:\nI3 missing source".into()), Ok("K/3".into())]);
+    }
+
+    #[test]
+    fn card_edit_conflict_without_an_item_index_keeps_other_cards() {
+        let edits = vec![edit_fixture(1, "Rewritten."), edit_fixture(2, "Rewritten.")];
+        let results = apply_card_edit_chunk(&edits, |items| {
+            if items.iter().any(|item| item["arguments"]["at"] == "K/1") {
+                Ok(json!({"result":{"isError":true,"structuredContent":{
+                    "error":"stale authored base", "code":"write_conflict", "address":"K/1",
+                }}}))
+            } else {
+                Ok(card_edit_success(&items[0]))
+            }
+        }).unwrap();
+        assert_eq!(results[0].as_ref().unwrap_err(), "stale authored base");
+        assert_eq!(results[1].as_ref().unwrap().address, "K/2");
+    }
+
+    #[test]
+    fn card_edit_lock_or_lost_reply_stops_without_individual_resubmission() {
+        let edits = vec![edit_fixture(1, "Rewritten."), edit_fixture(2, "Rewritten.")];
+        let mut calls = 0;
+        let locked = apply_card_edit_chunk(&edits, |_| {
+            calls += 1;
+            Ok(json!({"result":{"isError":true,"structuredContent":{"error":"card_locked","tree":"K"}}}))
+        }).unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(crate::lockcheck::stopped_refusal(&locked).is_some());
+        let lost = apply_card_edit_chunk(&edits, |_| {
+            calls += 1;
+            bail!("transport closed")
+        });
+        assert!(lost.is_err());
+        assert_eq!(calls, 2);
+    }
 
     // ebrill2001modern-empirical (2026-11-09): the link check read the owned Cards of every group, and the 71
     // groups a settled adoption closed name Cards the reorganized tree moved; the check halted.

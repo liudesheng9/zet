@@ -3,6 +3,7 @@
 //! Mirrors `skills/zt-model-restructure/scripts/check-premises.mjs` and reuses
 //! `crate::formal::is_local_route_clause` directly instead of duplicating it.
 
+use super::triage::SnapshotReads;
 use crate::formal::{FormalRole, is_local_route_clause, role_of, section};
 use crate::mcp::Zt;
 use crate::text::{LinkForm, link_occurrences};
@@ -341,29 +342,43 @@ pub fn validate_relations(relations: &[Value], head: &str) -> Result<()> {
 }
 
 pub fn run_live(zt: &mut Zt, head: &str, json_out: bool) -> Result<(Vec<String>, u8, usize)> {
-    let rev_before = zt.cards(&[], "text")?.archive_revision;
-    let model = zt.call("get_model", json!({ "at": head }))?;
-    let got_head = model
-        .get("head")
-        .and_then(|h| h.get("address"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if got_head != head {
-        if got_head.is_empty() {
-            bail!("{head} is not a Model Card");
-        }
-        bail!("{head} is not a Model Card: it belongs to the model {got_head}; give that address");
-    }
+    let mut reads = SnapshotReads::open(zt)?;
+    let model = reads.model(head)?;
+    let hits = scan_snapshot(&mut reads, head, &model)?;
+    reads.finish()?;
+    let fault_count = hits.len();
+    let exit = if hits.is_empty() { 0 } else { 1 };
+    let lines = if json_out {
+        vec![serde_json::to_string_pretty(&report_json(head, &hits))?]
+    } else {
+        format_text(head, &hits)
+    };
+    Ok((lines, exit, fault_count))
+}
+
+pub(super) fn report_json(head: &str, hits: &[PremiseHit]) -> Value {
+    json!({
+        "head": head,
+        "ok": hits.is_empty(),
+        "hits": hits.iter().map(PremiseHit::to_json).collect::<Vec<_>>(),
+    })
+}
+
+pub(super) fn scan_snapshot(
+    reads: &mut SnapshotReads<'_>,
+    head: &str,
+    model: &Value,
+) -> Result<Vec<PremiseHit>> {
     let Some(order_arr) = model["build"]["order"].as_array() else {
         bail!("get_model answer for {head} lacks `build.order` array");
     };
     let Some(parts_arr) = model.get("parts").and_then(Value::as_array) else {
         bail!("get_model answer for {head} lacks `parts` array");
     };
-    let Some(relations) = model.get("relations").and_then(Value::as_array).cloned() else {
+    let Some(relations) = model.get("relations").and_then(Value::as_array) else {
         bail!("get_model answer for {head} lacks `relations` array");
     };
-    validate_relations(&relations, head)?;
+    validate_relations(relations, head)?;
     let mut order = Vec::with_capacity(order_arr.len());
     for (idx, o) in order_arr.iter().enumerate() {
         let Some(addr) = o.get("address").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
@@ -412,45 +427,23 @@ pub fn run_live(zt: &mut Zt, head: &str, json_out: bool) -> Result<(Vec<String>,
         .filter(|a| !cards.contains_key(a.as_str()))
         .cloned()
         .collect();
-    if !missing_bodies.is_empty() {
-        let fetched = zt.cards(&missing_bodies, "text")?;
-        if fetched.archive_revision != rev_before {
-            bail!("incomplete checker inputs: changing read view");
+    for (_, c) in reads.cards(&missing_bodies, true)? {
+        let addr = c.get("address").and_then(Value::as_str).unwrap_or("").to_string();
+        if addr.is_empty() {
+            continue;
         }
-        for c in fetched.cards {
-            let addr = c.get("address").and_then(Value::as_str).unwrap_or("").to_string();
-            if addr.is_empty() {
-                continue;
-            }
-            let deriv = order_derivation.contains(&addr);
-            cards.insert(
-                addr,
-                CardText {
-                    title: c.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
-                    body: c.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
-                    facet: c.get("facet").and_then(Value::as_str).unwrap_or("").to_string(),
-                    derivation: deriv,
-                },
-            );
-        }
+        let deriv = order_derivation.contains(&addr);
+        cards.insert(
+            addr,
+            CardText {
+                title: c.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+                body: c.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+                facet: c.get("facet").and_then(Value::as_str).unwrap_or("").to_string(),
+                derivation: deriv,
+            },
+        );
     }
-    let rev_after = zt.cards(&[], "text")?.archive_revision;
-    if rev_after != rev_before {
-        bail!("incomplete checker inputs: changing read view");
-    }
-    let hits = scan(&order, &cards, &relations, &foreign);
-    let fault_count = hits.len();
-    let exit = if hits.is_empty() { 0 } else { 1 };
-    let lines = if json_out {
-        vec![serde_json::to_string_pretty(&json!({
-            "head": head,
-            "ok": hits.is_empty(),
-            "hits": hits.iter().map(PremiseHit::to_json).collect::<Vec<_>>(),
-        }))?]
-    } else {
-        format_text(head, &hits)
-    };
-    Ok((lines, exit, fault_count))
+    Ok(scan(&order, &cards, relations, &foreign))
 }
 
 #[cfg(test)]

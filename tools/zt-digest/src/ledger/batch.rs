@@ -14,10 +14,32 @@ const START_RETRIES: usize = 3;
 /// Command-local Literature title export cache shared across fresh `group-start` units whose
 /// anchor reads agree on `(archive_identity, archive_revision)`.
 pub(super) struct TreeCache {
+    pub(super) identity: Value,
     pub(super) revision: u64,
     pub(super) trees: Vec<Value>,
     pub(super) own_snapshot: String,
     pub(super) earlier_cache: crate::earlier::CatalogCache,
+}
+
+impl TreeCache {
+    pub(super) fn matches(&self, identity: &Value, revision: u64) -> bool {
+        &self.identity == identity && self.revision == revision
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tree_cache_is_bound_to_archive_identity_and_revision() {
+    let cache = TreeCache {
+        identity: json!({"id":"box-a"}),
+        revision: 42,
+        trees: Vec::new(),
+        own_snapshot: String::new(),
+        earlier_cache: crate::earlier::CatalogCache::from_trees(&[]),
+    };
+    assert!(cache.matches(&json!({"id":"box-a"}), 42));
+    assert!(!cache.matches(&json!({"id":"box-b"}), 42));
+    assert!(!cache.matches(&json!({"id":"box-a"}), 43));
 }
 
 /// Command-local cache shared across `group-finish` units in one batch.

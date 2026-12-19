@@ -902,15 +902,33 @@ fn fetch_other_catalogue_trees(zt: &mut Zt, expected_revision: Option<u64>) -> R
 pub(crate) fn block_catalogue(rows: &[Value], key: &str, max: usize) -> Vec<String> {
     let own = format!("{key}/");
     let is_model = |r: &Value| ps::eq(&s(&r["type"]), "model");
-    let mut books: Vec<(String, Vec<Vec<String>>)> = Vec::new();
-    for head in rows.iter().filter(|r| is_model(r) && !truthy(&r["facet"]) && !s(&r["address"]).starts_with(&own)) {
+    let heads: Vec<_> = rows.iter()
+        .filter(|r| is_model(r) && !truthy(&r["facet"]))
+        .map(|r| (s(&r["address"]), r))
+        .filter(|(at, _)| !at.starts_with(&own))
+        .collect();
+    let mut parts_by_head: HashMap<&str, Vec<&Value>> =
+        heads.iter().map(|(at, _)| (at.as_str(), Vec::new())).collect();
+    // A nested part matched every ancestor head's prefix in the original scan.
+    for part in rows.iter().filter(|r| is_model(r) && truthy(&r["facet"])) {
+        let at = s(&part["address"]);
+        if at.starts_with(&own) {
+            continue;
+        }
+        for (end, _) in at.match_indices('|') {
+            if let Some(group) = parts_by_head.get_mut(&at[..end]) {
+                group.push(part);
+            }
+        }
+    }
+    let mut book_index = HashMap::<String, usize>::new();
+    let mut books: Vec<Vec<Vec<String>>> = Vec::new();
+    for (at, head) in &heads {
         let mut out = Vec::new();
-        let at = s(&head["address"]);
-        let under = format!("{at}|");
-        let parts = rows.iter().filter(|r| is_model(r) && truthy(&r["facet"]) && s(&r["address"]).starts_with(&under)).collect::<Vec<_>>();
+        let parts = &parts_by_head[at.as_str()];
         out.push(format!("- [[{at}]] {}", s(&head["title"])));
         let setting = parts.iter().find(|r| {
-            let rest = &s(&r["address"])[under.len()..];
+            let rest = &s(&r["address"])[at.len() + 1..];
             !rest.contains('|') && rest.chars().all(|c| c.is_ascii_lowercase()) && s(&r["facet"]).starts_with("设定")
         });
         if let Some(setting) = setting {
@@ -924,17 +942,20 @@ pub(crate) fn block_catalogue(rows: &[Value], key: &str, max: usize) -> Vec<Stri
             out.push(format!("  - 单卡 [[{}]] {}", s(&r["address"]), s(&r["title"])));
         }
         let book = at.split('/').next().unwrap_or_default().to_string();
-        match books.iter_mut().find(|(b, _)| *b == book) {
-            Some((_, models)) => models.push(out),
-            None => books.push((book, vec![out])),
-        }
+        let index = *book_index.entry(book).or_insert_with(|| {
+            books.push(Vec::new());
+            books.len() - 1
+        });
+        books[index].push(out);
     }
     let mut out = Vec::new();
-    let rounds = books.iter().map(|(_, models)| models.len()).max().unwrap_or(0);
-    for k in 0..rounds {
-        for (_, models) in &books {
-            if let Some(lines) = models.get(k) {
-                out.extend(lines.iter().cloned());
+    let mut queue: std::collections::VecDeque<_> = books.into_iter().map(Vec::into_iter).collect();
+    while out.len() < max {
+        let Some(mut models) = queue.pop_front() else { break };
+        if let Some(lines) = models.next() {
+            out.extend(lines);
+            if !models.as_slice().is_empty() {
+                queue.push_back(models);
             }
         }
     }
@@ -946,6 +967,69 @@ pub(crate) fn block_catalogue(rows: &[Value], key: &str, max: usize) -> Vec<Stri
 mod tests {
     use super::{BriefBatchCache, block_catalogue, scoped_same_book_others};
     use serde_json::{Value, json};
+    use crate::ps::{self, s, truthy};
+
+    fn reference_block_catalogue(rows: &[Value], key: &str, max: usize) -> Vec<String> {
+        let own = format!("{key}/");
+        let is_model = |r: &Value| ps::eq(&s(&r["type"]), "model");
+        let mut books: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+        for head in rows.iter().filter(|r| is_model(r) && !truthy(&r["facet"]) && !s(&r["address"]).starts_with(&own)) {
+            let mut out = Vec::new();
+            let at = s(&head["address"]);
+            let under = format!("{at}|");
+            let parts = rows.iter().filter(|r| is_model(r) && truthy(&r["facet"]) && s(&r["address"]).starts_with(&under)).collect::<Vec<_>>();
+            out.push(format!("- [[{at}]] {}", s(&head["title"])));
+            let setting = parts.iter().find(|r| {
+                let rest = &s(&r["address"])[under.len()..];
+                !rest.contains('|') && rest.chars().all(|c| c.is_ascii_lowercase()) && s(&r["facet"]).starts_with("设定")
+            });
+            if let Some(setting) = setting {
+                out.push(format!("  - 整块 [[{}]] {}", s(&setting["address"]), s(&setting["title"])));
+            }
+            let results = parts
+                .iter()
+                .filter(|r| ["结果", "命题", "定理", "引理", "推论"].iter().any(|p| s(&r["facet"]).starts_with(p)))
+                .take(3);
+            for r in results {
+                out.push(format!("  - 单卡 [[{}]] {}", s(&r["address"]), s(&r["title"])));
+            }
+            let book = at.split('/').next().unwrap_or_default().to_string();
+            match books.iter_mut().find(|(b, _)| *b == book) {
+                Some((_, models)) => models.push(out),
+                None => books.push((book, vec![out])),
+            }
+        }
+        let mut out = Vec::new();
+        let rounds = books.iter().map(|(_, models)| models.len()).max().unwrap_or(0);
+        for k in 0..rounds {
+            for (_, models) in &books {
+                if let Some(lines) = models.get(k) {
+                    out.extend(lines.iter().cloned());
+                }
+            }
+        }
+        out.truncate(max);
+        out
+    }
+
+    #[test]
+    fn block_catalogue_matches_the_nested_scan_at_every_cap() {
+        let rows: Vec<_> = [
+            ("A/1|a|x", "设定：嵌套"), ("A/1", ""), ("B/1", ""),
+            ("A/1|b", "设定：直接"), ("A/1|c", "设定：第二个"),
+            ("A/1|a", ""), ("A/1|a|x|a", "结果"),
+            ("B/1|a", "推论"), ("B/1|b", "引理"),
+            ("A/1|a|b", "定理"), ("A/1|d", "命题"), ("A/1|e", "引理"),
+            ("A/2", ""), ("B/2", ""), ("A/2|a", "推论"),
+            ("Own/1", ""), ("Own/1|a", "命题"), ("C/1", ""),
+        ].into_iter().map(|(at, facet)| json!({
+            "address": at, "title": at, "type": "model", "facet": facet,
+        })).chain([json!({"address":"A/1|f","type":"idea","facet":"定理"})]).collect();
+        for cap in 0..=rows.len() + 1 {
+            assert_eq!(block_catalogue(&rows, "Own", cap), reference_block_catalogue(&rows, "Own", cap));
+        }
+    }
+
 
     fn same_book_fixture(cites: &[&str]) -> (tempfile::TempDir, Value) {
         let dir = tempfile::tempdir().unwrap();

@@ -128,7 +128,7 @@ impl SourceSet {
 
 /// The source set of every Card: the checker's one direct derivation, plus D071's inheritance
 /// for a Model part that has no direct evidence of its own.
-fn source_sets(graph: &[Value], models: &[Value]) -> HashMap<String, SourceSet> {
+fn source_sets<'a>(graph: impl IntoIterator<Item = &'a Value>, models: &[Value]) -> HashMap<String, SourceSet> {
     let mut sets: HashMap<String, SourceSet> = HashMap::new();
     for card in graph {
         sets.insert(
@@ -198,7 +198,9 @@ pub struct Facts<'a> {
     pub scope: &'a str,
     pub books: &'a [String],
     pub cards: &'a [&'a Value],
+    /// The Workspace catalogue, with outbound facts only for Cards read in full.
     pub graph: &'a [Value],
+    pub full_cards: &'a [Value],
     pub trees: &'a [Value],
     pub index: &'a BookIndex,
     pub models: &'a [Value],
@@ -268,13 +270,22 @@ fn advisory_facts() -> Value {
 /// The `baseline` section of `audit.json`: evidence, source sets, measures, the task sheet and
 /// the comparison. Read-only and derived: the same read gives the same bytes apart from the
 /// report's own timestamp and seconds.
-pub fn build(f: &Facts) -> Result<Value> {
-    let sets = source_sets(f.graph, f.models);
+pub fn build(f: &Facts) -> Result<(Value, Value)> {
+    let evidence_cards: Vec<&Value> = if scope_kind(f) == "book" {
+        f.cards.to_vec()
+    } else {
+        f.full_cards.iter().collect()
+    };
+    // Borrowed parts can support a hub line without becoming sidecar rows.
+    // Prefer the full Card when both projections describe that address.
+    let model_cards = f.models.iter().filter(|_| scope_kind(f) == "book")
+        .flat_map(|model| std::iter::once(&model["head"]).chain(ps::list(&model["parts"])))
+        .filter(|card| card["address"].is_string());
+    let sets = source_sets(model_cards.chain(f.full_cards.iter()), f.models);
     // The complete evidence set beside the report: which book each Card is evidence for, and
     // where the existing inferred attribution differs. A reader can check every Card, not only
     // the sampled differences the report quotes.
-    let evidence_rows: Vec<Value> = f
-        .graph
+    let evidence_rows: Vec<Value> = evidence_cards
         .iter()
         .map(|card| {
             let at = field(card, "address");
@@ -285,15 +296,13 @@ pub fn build(f: &Facts) -> Result<Value> {
             })
         })
         .collect();
-    crate::util::write_text(
-        ps::join_path(&f.p.out, "audit-sources.json"),
-        &ps::json_pretty(&json!({
+    let source_sidecar = json!({
             "schema_version": SCHEMA_VERSION,
             "archive_revision": f.revision,
+            "scope": f.scope,
             "rule": "direct: the Citation keys the Card's 来源 lines name, else its own Literature tree (D069, D070); derived: a model head's evidence for a part with none (D071)",
             "cards": evidence_rows
-        })),
-    )?;
+    });
     let new = new_cards(f);
     let sample = sample_block(f);
     let sources = source_block(f, &sets);
@@ -410,7 +419,7 @@ pub fn build(f: &Facts) -> Result<Value> {
         "missing": missing.clone(),
         "complete": missing.is_empty()
     });
-    Ok(json!({
+    Ok((json!({
         "schema_version": SCHEMA_VERSION,
         "complete": missing.is_empty(),
         "evidence": evidence,
@@ -419,11 +428,11 @@ pub fn build(f: &Facts) -> Result<Value> {
         "comparison": comparison,
         "task_sheet": f.sheet.clone(),
         "proposal": proposal_baseline()
-    }))
+    }), source_sidecar))
 }
 
 fn scope_kind(f: &Facts) -> &'static str {
-    if ps::eq(f.scope, "agent") { "workspace" } else { "book" }
+    if f.scope == "agent" && f.p.citation_key.is_empty() { "workspace" } else { "book" }
 }
 
 /// The Cards this report can call new: inside its scope and absent from the baseline's address
@@ -479,10 +488,11 @@ fn in_topic_tree(f: &Facts, card: &Value) -> bool {
 }
 
 fn navigation(f: &Facts, card: &Value) -> bool {
-    matches!(
-        category(f, card).as_str(),
-        "hub" | "terms" | "structure" | "root" | "anchor" | "restatement-entry"
-    )
+    navigation_category(&category(f, card))
+}
+
+fn navigation_category(category: &str) -> bool {
+    matches!(category, "hub" | "terms" | "structure" | "root" | "anchor" | "restatement-entry")
 }
 
 /// The source sets of every Card in scope, with the places where they differ from the existing
@@ -547,17 +557,22 @@ fn source_block(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
             }));
         }
     }
-    let mut human_cards = 0usize;
-    let mut human_links = 0usize;
-    let graph_by: HashMap<String, &Value> = f.graph.iter().map(|card| (ps::key(&field(card, "address")), card)).collect();
-    for card in f.graph.iter().filter(|card| field(card, "workspace") == "human") {
-        human_cards += 1;
-        for target in ps_items(&card["links"]).iter().map(s) {
-            if graph_by.get(&ps::key(&target)).is_some_and(|found| field(found, "workspace") == "agent") {
-                human_links += 1;
+    let human = if scope_kind(f) == "book" {
+        Value::Null
+    } else {
+        let graph_by: HashMap<String, &Value> = f.graph.iter().map(|card| (ps::key(&field(card, "address")), card)).collect();
+        let mut human_cards = 0usize;
+        let mut human_links = 0usize;
+        for card in f.graph.iter().filter(|card| field(card, "workspace") == "human") {
+            human_cards += 1;
+            for target in ps_items(&card["links"]).iter().map(s) {
+                if graph_by.get(&ps::key(&target)).is_some_and(|found| field(found, "workspace") == "agent") {
+                    human_links += 1;
+                }
             }
         }
-    }
+        json!({"cards": human_cards, "to_agent_links": human_links})
+    };
     let difference_total = differences.len();
     let list: Vec<Value> = differences.into_iter().take(f.p.sample.max(0) as usize).collect();
     let books: Vec<Value> = by_book
@@ -571,7 +586,7 @@ fn source_block(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
         "differs": difference_total,
         "differences": list,
         "by_book": books,
-        "human": { "cards": human_cards, "to_agent_links": human_links }
+        "human": human
     })
 }
 
@@ -874,11 +889,17 @@ fn p7(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
     let mut unread = false;
     let mut unsupported_lines: Vec<Value> = Vec::new();
     let mut crossing: Vec<Value> = Vec::new();
+    let mut hubs = 0;
     for hub in f.hubs {
         let at = field(hub, "address");
         let anchor = field(hub, "anchor");
+        if scope_kind(f) == "book" && !f.index.book_of.get(&anchor).is_some_and(|book| book == f.scope) {
+            continue;
+        }
+        hubs += 1;
         let anchor_sources = sets.get(&ps::key(&anchor));
-        let anchor_known = anchor_sources.is_some_and(|set| !set.unknown());
+        let anchor_known = f.index.category.contains_key(&anchor)
+            && anchor_sources.is_some_and(|set| !set.unknown());
         let mut hub_lines = 0usize;
         let mut hub_cross = 0usize;
         let before_unsupported = unsupported;
@@ -892,7 +913,8 @@ fn p7(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
             hub_lines += 1;
             lines += 1;
             let target_sources = sets.get(&ps::key(&target));
-            let target_known = target_sources.is_some_and(|set| !set.unknown());
+            let target_known = f.index.category.contains_key(&target)
+                && target_sources.is_some_and(|set| !set.unknown());
             if !anchor_known || !target_known {
                 unsupported += 1;
                 if unsupported_lines.len() < f.p.sample.max(0) as usize {
@@ -933,7 +955,7 @@ fn p7(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
             "per_100": per_100(cross_lines as i64, lines as i64, known),
             "list": crossing
         },
-        "hubs": { "total": f.hubs.len(), "one_book": one_book, "mirror": mirror },
+        "hubs": { "total": hubs, "one_book": one_book, "mirror": mirror },
         "unsupported": { "value": unsupported, "sample": unsupported_lines },
         "note": "a line crosses books only on explicit source evidence; an unsupported Link is counted apart, so no ratio rewards one"
     })
@@ -973,8 +995,8 @@ fn p8(f: &Facts) -> Value {
     for part in ps_items(&register["parts"]) {
         navigable.insert(ps::key(&field(&part, "address")));
     }
-    for card in f.graph.iter().filter(|card| navigation(f, card)) {
-        navigable.insert(ps::key(&field(card, "address")));
+    for (address, _) in f.index.category.iter().filter(|(_, category)| navigation_category(category)) {
+        navigable.insert(ps::key(address));
     }
     for entry in &entries {
         if entry["complete"] != json!(true) {
@@ -1008,7 +1030,12 @@ fn p8(f: &Facts) -> Value {
         && !entries.is_empty() && incomplete == 0 && !missing_targets
         && all_targets.iter().all(|at| graph_by.contains_key(&ps::key(at)))
         && targets.iter().chain(&at_1).all(|at| {
-            graph_by.get(&ps::key(at)).is_some_and(|card| card["kinds"].is_object())
+            graph_by.get(&ps::key(at)).and_then(|card| card["kinds"].as_object()).is_some_and(|kinds| {
+                scope_kind(f) != "book" || kinds.iter().all(|(target, kind)| {
+                    ps::eq(&s(kind), "refers") || navigable.contains(&ps::key(target))
+                        || graph_by.contains_key(&ps::key(target))
+                })
+            })
         });
     json!({
         "known": known,
@@ -1274,7 +1301,9 @@ fn p14(f: &Facts) -> Value {
     let mut authored = 0usize;
     let mut semantic = 0usize;
     let mut known = !f.graph.is_empty();
-    for card in f.graph.iter().filter(|card| field(card, "workspace") == "human") {
+    let mut human_read = 0;
+    for card in f.full_cards.iter().filter(|card| field(card, "workspace") == "human") {
+        human_read += 1;
         known &= card["links"].is_array() && card["kinds"].is_object();
         let Some(kinds) = card["kinds"].as_object() else { continue };
         for target in ps_items(&card["links"]).iter().map(s) {
@@ -1288,6 +1317,7 @@ fn p14(f: &Facts) -> Value {
             }
         }
     }
+    known &= human_read == human_cards;
     let interval = f.baseline.filter(|baseline| known && verified_baseline(f, baseline)).and_then(|baseline| {
         let before = &baseline.sources.as_ref()?["human"];
         let before_cards = i64::try_from(before["cards"].as_u64()?).ok()?;
@@ -1305,9 +1335,9 @@ fn p14(f: &Facts) -> Value {
         "known": known,
         "reason": if known { "" } else { "the graph is empty or its human Link projection is incomplete" },
         "measure": "human Cards and human-to-agent authored Links, with the comparison interval when a baseline reports them",
-        "values": { "value": human_cards, "denominator": known.then_some(f.graph.len()) },
+        "values": { "value": human_cards, "denominator": (!f.graph.is_empty()).then_some(f.graph.len()) },
         "human_cards": human_cards,
-        "to_agent_links": { "authored": authored, "semantic": semantic },
+        "to_agent_links": { "authored": known.then_some(authored), "semantic": known.then_some(semantic) },
         "interval": interval.unwrap_or(Value::Null),
         "note": "an observation, not a production quota"
     })
@@ -1979,7 +2009,7 @@ mod tests {
         };
         let card = json!({"address": "A2020/1", "body": "Claim"});
         let facts = Facts {
-            p: &params, scope: "agent", books: &["A2020".into()], cards: &[&card], graph: &[], trees: &[],
+            p: &params, scope: "agent", books: &["A2020".into()], cards: &[&card], graph: &[], full_cards: &[], trees: &[],
             index: &lib_index(&["A2020"]), models: &[], hubs: &[], register: None, book_rows: &[],
             workspace_row: &Value::Null, revision: 1, identity: &Value::Null, faults: &[],
             baseline: None, concept: None, run_report: None, sheet: &Value::Null, zt_version: "",
@@ -2023,9 +2053,11 @@ mod tests {
             (ps::key("12/1"), set(&["book-a"])),
             (ps::key("13/1"), set(&["book-b"])),
         ]);
+        let graph = ["12/1", "13/1", "14/1"].map(|address| json!({"address": address}));
+        let index = book_of::book_index(&[], &graph);
         let facts = Facts {
-            p: &params, scope: "agent", books: &[], cards: &[], graph: &[], trees: &[],
-            index: &lib_index(&["book-a", "book-b"]), models: &[], hubs: &hubs, register: None,
+            p: &params, scope: "agent", books: &[], cards: &[], graph: &graph, full_cards: &[], trees: &[],
+            index: &index, models: &[], hubs: &hubs, register: None,
             book_rows: &[], workspace_row: &Value::Null, revision: 1, identity: &Value::Null,
             faults: &[], baseline: None, concept: None, run_report: None, sheet: &Value::Null,
             zt_version: "",
@@ -2068,7 +2100,7 @@ mod tests {
         let index = book_of::book_index(&trees, &graph);
         let facts = Facts {
             p: &params, scope: "A2020", books: &["A2020".into()], cards: &[&graph[0], &graph[1]],
-            graph: &graph, trees: &trees, index: &index, models: &[], hubs: &[], register: None,
+            graph: &graph, full_cards: &graph, trees: &trees, index: &index, models: &[], hubs: &[], register: None,
             book_rows: &[], workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
             baseline: Some(&baseline), concept: None, run_report: None, sheet: &Value::Null,
             zt_version: "",
@@ -2119,7 +2151,7 @@ mod tests {
             }),
         };
         let facts = Facts {
-            p: &params, scope: "agent", books: &["A2020".into()], cards: &[], graph: &[], trees: &[],
+            p: &params, scope: "agent", books: &["A2020".into()], cards: &[], graph: &[], full_cards: &[], trees: &[],
             index: &lib_index(&["A2020"]), models: &[], hubs: &[], register: None, book_rows: &[],
             workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
             baseline: Some(&baseline), concept: Some(&concept), run_report: None, sheet: &Value::Null,
@@ -2164,7 +2196,7 @@ mod tests {
             run_report: String::new(), task_sheet: String::new(),
         };
         let facts = Facts {
-            p: &params, scope: "agent", books: &[], cards: &cards, graph: &graph, trees: &[],
+            p: &params, scope: "agent", books: &[], cards: &cards, graph: &graph, full_cards: &graph, trees: &[],
             index: &index, models: &[], hubs: &[], register: None, book_rows: &[],
             workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
             baseline: None, concept: None, run_report: None, sheet: &Value::Null, zt_version: "",

@@ -126,7 +126,9 @@ fn run() -> Result<()> {
         [cmd, rest @ ..] if cmd == "gui" => gui::run(rest),
         [cmd, rest @ ..] if cmd == "autostart" => autostart::run(rest),
         [cmd] if cmd == "__boot" => cmd_boot(),
-        [cmd, root, run_id] if cmd == "__daemon" => cmd_daemon(PathBuf::from(root), run_id),
+        [cmd, root, run_id, parent_pid] if cmd == "__daemon" => {
+            cmd_daemon(PathBuf::from(root), run_id, parent_pid.parse()?)
+        }
         [cmd, sub] if cmd == "config" && sub == "show" => cmd_config_show(),
         [cmd, sub] if cmd == "config" && sub == "policy" => cmd_config_policy(),
         [cmd, sub, key, value] if cmd == "config" && sub == "set" && key == "archive_root" => {
@@ -978,12 +980,12 @@ fn start_service_at(root: &Path, explicit: bool) -> Result<Option<(ReadyService,
         return Ok(None);
     }
     let deadline = Instant::now() + START_TIMEOUT;
-    let (run_id, started, stale) = loop {
+    let (run_id, mut child, stale) = loop {
         let lifecycle = lock_lifecycle(root)?;
         let held = lifetime_held(root)?;
         let stale = match service_view(root, DaemonState::read(root)?, held) {
             ServiceView::Ready(ready) => return Ok(Some((ready, false))),
-            ServiceView::Starting(run_id) => break (run_id, false, None),
+            ServiceView::Starting(run_id) => break (run_id, None, None),
             ServiceView::Stale(pid) => Some(pid),
             ServiceView::Down if !explicit => return Ok(None),
             ServiceView::Down => None,
@@ -1003,20 +1005,27 @@ fn start_service_at(root: &Path, explicit: bool) -> Result<Option<(ReadyService,
         if let Some(pid) = stale {
             clear_stale_service(&root, pid)?;
         }
-        let pid = spawn_daemon(&root, &run_id)?;
+        let child = spawn_daemon(&root, &run_id)?;
         DaemonState::Starting {
             run_id: run_id.clone(),
-            pid,
+            pid: child.pid,
             requested: unix_seconds(),
         }
         .write(&root)?;
-        break (run_id, true, stale);
+        break (run_id, Some(child), stale);
     };
-    let ready = wait_for_start(root, &run_id)?;
+    let ready = wait_for_start(root, &run_id);
+    if ready.is_err()
+        && let Some(child) = &mut child
+        && let Some(code) = child.exit_code()
+    {
+        record_daemon_exit_code(root, &run_id, code);
+    }
+    let ready = ready?;
     if let Some(pid) = stale {
         log_event(root, &format!("service restarted: daemon {pid} ended without `zt down`")).ok();
     }
-    Ok(Some((ready, started)))
+    Ok(Some((ready, child.is_some())))
 }
 
 fn wait_for_start(root: &Path, expected: &str) -> Result<ReadyService> {
@@ -1158,9 +1167,44 @@ fn start_independent_service_command(program: &Path) -> Result<()> {
     result
 }
 
+// Keep the child handle through startup, while an exit code can still be observed directly.
+struct SpawnedDaemon {
+    pid: u32,
+    #[cfg(windows)]
+    process: std::os::windows::io::OwnedHandle,
+    #[cfg(not(windows))]
+    process: std::process::Child,
+}
+
+impl SpawnedDaemon {
+    #[cfg(windows)]
+    fn exit_code(&mut self) -> Option<i64> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+        };
+        let handle = self.process.as_raw_handle();
+        let mut code = 0;
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0
+            && unsafe { GetExitCodeProcess(handle, &mut code) } != 0
+        {
+            Some(i64::from(code))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn exit_code(&mut self) -> Option<i64> {
+        self.process.try_wait().ok().flatten()?.code().map(i64::from)
+    }
+}
+
 #[cfg(windows)]
-fn spawn_daemon(root: &Path, run_id: &str) -> Result<u32> {
+fn spawn_daemon(root: &Path, run_id: &str) -> Result<SpawnedDaemon> {
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
@@ -1183,7 +1227,9 @@ fn spawn_daemon(root: &Path, run_id: &str) -> Result<u32> {
     args.extend(path);
     args.extend(std::iter::repeat_n(b'\\' as u16, trailing));
     args.extend([b'"' as u16, b' ' as u16]);
-    args.extend(run_id.encode_utf16().chain(Some(0)));
+    args.extend(
+        format!("{run_id} {}", std::process::id()).encode_utf16().chain(Some(0)),
+    );
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -1212,11 +1258,11 @@ fn spawn_daemon(root: &Path, run_id: &str) -> Result<u32> {
     if started == 0 {
         return Err(io::Error::last_os_error()).context("failed to start daemon");
     }
-    unsafe {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
-    Ok(process.dwProcessId)
+    unsafe { CloseHandle(process.hThread) };
+    Ok(SpawnedDaemon {
+        pid: process.dwProcessId,
+        process: unsafe { OwnedHandle::from_raw_handle(process.hProcess) },
+    })
 }
 
 #[cfg(unix)]
@@ -1251,12 +1297,13 @@ fn start_independent_service_command(program: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn spawn_daemon(root: &Path, run_id: &str) -> Result<u32> {
+fn spawn_daemon(root: &Path, run_id: &str) -> Result<SpawnedDaemon> {
     let mut command = Command::new(env::current_exe()?);
     command
         .arg("__daemon")
         .arg(root)
         .arg(run_id)
+        .arg(std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1265,8 +1312,11 @@ fn spawn_daemon(root: &Path, run_id: &str) -> Result<u32> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let child = command.spawn().context("failed to start daemon")?;
-    Ok(child.id())
+    let process = command.spawn().context("failed to start daemon")?;
+    Ok(SpawnedDaemon {
+        pid: process.id(),
+        process,
+    })
 }
 
 fn is_starting(root: &Path, run_id: &str, pid: u32) -> Result<bool> {
@@ -1349,7 +1399,7 @@ fn daemon_gui_status(
     }
 }
 
-fn cmd_daemon(root: PathBuf, run_id: &str) -> Result<()> {
+fn cmd_daemon(root: PathBuf, run_id: &str, parent_pid: u32) -> Result<()> {
     let pid = std::process::id();
     let Some(_lifetime) = elect_daemon(&root, run_id, pid)? else {
         return Ok(());
@@ -1363,9 +1413,9 @@ fn cmd_daemon(root: PathBuf, run_id: &str) -> Result<()> {
     }
     // R318/R319: this run's record, and what the previous run left. A previous record without
     // a normal exit record is the abnormal disappearance, reported here with every preserved fact.
-    let run = begin_daemon_run(&root);
+    let run = begin_daemon_run(&root, run_id, parent_pid);
     log_event(&root, &daemon_start_line(&run)).ok();
-    install_daemon_panic_hook(&root);
+    install_daemon_panic_hook(&root, &run);
     STARTED_AT.store(unix_seconds(), std::sync::atomic::Ordering::Relaxed);
     let (gui, gui_status) = daemon_gui_status(&root, gui::start(&root));
     let publication = publish_ready(&root, run_id, pid, gui_status);
@@ -1475,12 +1525,13 @@ fn archive_facts(root: &Path) -> (String, String) {
 }
 
 /// Writes this run's record and reports a previous record that has no normal exit record. The
-/// report keeps every fact the previous run left and states plainly what the OS could not tell
-/// us: a force kill or a power cut leaves no exit code (R319).
-fn begin_daemon_run(root: &Path) -> serde_json::Value {
+/// report keeps every fact the previous run left. The startup launcher can record an observed
+/// code while it still owns the child handle (R319).
+fn begin_daemon_run(root: &Path, run_id: &str, parent_pid: u32) -> serde_json::Value {
     if let Some(previous) = read_record(&daemon_run_path(root)) {
+        let exit_info = if previous["exit_code"].is_i64() { "observed" } else { "none" };
         let line = format!(
-            "daemon abnormal exit: pid={} version={} archive={} revision={} started={} last_heartbeat={} panicked={} exit_info=none cause=unknown",
+            "daemon abnormal exit: pid={} version={} archive={} revision={} started={} last_heartbeat={} panicked={} exit_info={exit_info} cause=unknown {}",
             record_field(&previous, "pid"),
             record_field(&previous, "version"),
             record_field(&previous, "archive_id"),
@@ -1488,6 +1539,7 @@ fn begin_daemon_run(root: &Path) -> serde_json::Value {
             record_field(&previous, "started"),
             record_field(&previous, "last_heartbeat"),
             record_field(&previous, "panicked"),
+            daemon_exit_fields(&previous),
         );
         let _ = log_event(root, &line);
         write_record(&daemon_last_exit_path(root), &previous);
@@ -1495,7 +1547,12 @@ fn begin_daemon_run(root: &Path) -> serde_json::Value {
     let (archive_id, revision) = archive_facts(root);
     let record = serde_json::json!({
         "schema_version": 1,
+        "run_id": run_id,
         "pid": std::process::id(),
+        "parent_pid": parent_pid,
+        "zt_mcp_owned_job": env::var_os("ZT_MCP_OWNED_JOB")
+            .map_or_else(|| "unset".to_owned(), |value| value.to_string_lossy().into_owned()),
+        "exit_code": serde_json::Value::Null,
         "version": VERSION,
         "archive_id": archive_id,
         "revision": revision,
@@ -1505,6 +1562,33 @@ fn begin_daemon_run(root: &Path) -> serde_json::Value {
     });
     write_record(&daemon_run_path(root), &record);
     record
+}
+
+fn daemon_exit_fields(run: &serde_json::Value) -> String {
+    let owned_job = run["zt_mcp_owned_job"].as_str().unwrap_or("unset");
+    let exit_code = run["exit_code"].as_i64()
+        .map_or_else(|| "none".to_owned(), |code| code.to_string());
+    format!(
+        "parent_pid={} zt_mcp_owned_job={} exit_code={exit_code}",
+        record_field(run, "parent_pid"), owned_job.replace(['\r', '\n'], " "),
+    )
+}
+
+fn record_daemon_exit_code(root: &Path, run_id: &str, code: i64) {
+    // A new startup takes this lock before reserving its run. Only update the dead child's record.
+    let Ok(_lifecycle) = lock_lifecycle(root) else {
+        return;
+    };
+    if !DaemonState::read(root).is_ok_and(|state| state.is_some_and(|state| state.run_id() == run_id)) {
+        return;
+    }
+    let path = daemon_run_path(root);
+    if let Some(mut run) = read_record(&path)
+        && run["run_id"].as_str() == Some(run_id)
+    {
+        run["exit_code"] = serde_json::json!(code);
+        write_record(&path, &run);
+    }
 }
 
 fn daemon_start_line(run: &serde_json::Value) -> String {
@@ -1634,9 +1718,10 @@ fn stop_daemon_heartbeat(handle: thread::JoinHandle<()>) {
 
 /// R318: a panic is logged with the daemon's identity and where it happened, the run record is
 /// marked as panicked, and the default hook still runs so the message is not lost.
-fn install_daemon_panic_hook(root: &Path) {
+fn install_daemon_panic_hook(root: &Path, run: &serde_json::Value) {
     let previous = std::panic::take_hook();
     let root = root.to_path_buf();
+    let exit_fields = daemon_exit_fields(run);
     std::panic::set_hook(Box::new(move |info| {
         let (archive_id, revision) = archive_facts(&root);
         let message = info
@@ -1652,7 +1737,7 @@ fn install_daemon_panic_hook(root: &Path) {
         let _ = log_event(
             &root,
             &format!(
-                "daemon panic: pid={} version={} archive={archive_id} revision={revision} message={} location={location}",
+                "daemon panic: pid={} version={} archive={archive_id} revision={revision} message={} location={location} {exit_fields}",
                 std::process::id(),
                 VERSION,
                 message.replace(['\n', '\r'], " "),
@@ -2951,6 +3036,27 @@ mod tests {
         }
         .write(root)
         .expect("reserve a run");
+    }
+
+    #[test]
+    fn daemon_abnormal_exit_reports_an_observed_status_for_the_matching_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let run_id = "startup";
+        reserve_daemon(root, run_id, std::process::id());
+        let record = begin_daemon_run(root, run_id, 1234);
+        assert_eq!(record["parent_pid"], 1234);
+        assert!(record["zt_mcp_owned_job"].is_string());
+        record_daemon_exit_code(root, "other", 99);
+        assert!(read_record(&daemon_run_path(root)).unwrap()["exit_code"].is_null());
+        record_daemon_exit_code(root, run_id, 42);
+
+        begin_daemon_run(root, "restart", 5678);
+        let log = fs::read_to_string(log_path(root)).unwrap();
+        let abnormal = log.lines().find(|line| line.contains("daemon abnormal exit:")).unwrap();
+        assert!(abnormal.contains("parent_pid=1234"), "{abnormal}");
+        assert!(abnormal.contains("zt_mcp_owned_job="), "{abnormal}");
+        assert!(abnormal.contains("exit_info=observed") && abnormal.contains("exit_code=42"), "{abnormal}");
     }
 
     #[test]

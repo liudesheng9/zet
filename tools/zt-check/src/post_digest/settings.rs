@@ -3,10 +3,11 @@
 //!
 //! Mirrors `skills/zt-model-settings/scripts/check-settings.mjs`.
 
+use super::triage::SnapshotReads;
 use crate::formal::split_table_cells;
 use crate::mcp::Zt;
 use crate::post_digest::charts::find_assumption_citations;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1928,106 +1929,11 @@ pub fn run_live(
     show_symbols: bool,
     json_out: bool,
 ) -> Result<(Vec<String>, u8, usize)> {
-    let rev_before = zt.cards(&[], "text")?.archive_revision;
-    let model = zt.call("get_model", json!({ "at": head }))?;
-    let got_head = model["head"]["address"].as_str().unwrap_or("");
-    if got_head != head {
-        if got_head.is_empty() {
-            bail!("{head} is not a Model Card");
-        }
-        bail!("{head} is not a Model Card: it belongs to the model {got_head}; give that address");
-    }
-    let order_addrs = validate_settings_payload(&model, head)?;
-
-    let fetched = zt.cards(&order_addrs, "text")?;
-    if fetched.archive_revision != rev_before {
-        bail!("incomplete checker inputs: changing read view");
-    }
-    let mut cards: HashMap<String, SettingCard> = HashMap::new();
-    let mut extra_targets: Vec<String> = Vec::new();
-    let mut seen_extra: HashSet<String> = HashSet::new();
-
-    for c in fetched.cards {
-        let addr = c["address"].as_str().unwrap_or("").to_string();
-        if addr.is_empty() {
-            continue;
-        }
-        let body = c["body"].as_str().unwrap_or("").to_string();
-        for line in body.split('\n') {
-            for clause in line.split(['。', '；', ';']) {
-                if let Some(pos) = clause.find("沿用")
-                    && clause[pos..].contains("符号")
-                {
-                    for cap in LINK_PLAIN_RE.captures_iter(&clause[pos..]) {
-                        let t = cap.get(1).map_or("", |m| m.as_str().trim());
-                        if !t.is_empty()
-                            && !order_addrs.iter().any(|a| a == t)
-                            && seen_extra.insert(t.to_string())
-                        {
-                            extra_targets.push(t.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        cards.insert(
-            addr,
-            SettingCard {
-                facet: c["facet"].as_str().unwrap_or("").to_string(),
-                title: c["title"].as_str().unwrap_or("").to_string(),
-                body,
-            },
-        );
-    }
-    if !extra_targets.is_empty() {
-        let extra = zt.cards_optional(&extra_targets, "text")?;
-        if extra.archive_revision != rev_before {
-            bail!("incomplete checker inputs: changing read view");
-        }
-        for (req, c) in extra.resolved {
-            let addr = c["address"].as_str().unwrap_or("").to_string();
-            let card = SettingCard {
-                facet: c["facet"].as_str().unwrap_or("").to_string(),
-                title: c["title"].as_str().unwrap_or("").to_string(),
-                body: c["body"].as_str().unwrap_or("").to_string(),
-            };
-            if !addr.is_empty() {
-                cards.insert(addr, card.clone());
-            }
-            // Retain requested handle/alias lookup alongside canonical address (M6).
-            cards.entry(req).or_insert(card);
-        }
-    }
-
-    let is_empirical = model["level"].as_str() == Some("empirical");
-    let report = if is_empirical {
-        audit_empirical(&model, &cards)
-    } else {
-        let key = head.split('/').next().unwrap_or(head);
-        let tree_reply = zt.call("get_tree", json!({ "tree": key }))?;
-        let rev = tree_reply["archive_revision"]
-            .as_u64()
-            .context("get_tree answer lacks `archive_revision`")?;
-        if rev != rev_before {
-            bail!("incomplete checker inputs: changing read view");
-        }
-        let tree_cards = tree_reply["cards"]
-            .as_array()
-            .context("get_tree answer lacks `cards` array")?;
-        let mut parents: HashMap<String, String> = HashMap::new();
-        for (idx, c) in tree_cards.iter().enumerate() {
-            let Some(a) = c["address"].as_str().filter(|s| !s.is_empty()) else {
-                bail!("get_tree answer for `{key}` cards[{idx}] lacks non-empty string `address`");
-            };
-            if let Some(p) = c["parent"].as_str() {
-                parents.insert(a.to_string(), p.to_string());
-            }
-        }
-        audit_formal(&model, &cards, &parents)
-    };
-    if zt.cards(&[], "text")?.archive_revision != rev_before {
-        bail!("incomplete checker inputs: changing read view");
-    }
+    let mut reads = SnapshotReads::open(zt)?;
+    let model = reads.model(head)?;
+    let report = evaluate_snapshot(&mut reads, head, &model)?;
+    reads.finish()?;
+    let is_empirical = model["level"] == "empirical";
     let fault_count: usize = if is_empirical {
         [
             "place",
@@ -2066,14 +1972,79 @@ pub fn run_live(
         .map(|k| report[*k].as_array().map_or(0, Vec::len))
         .sum()
     };
-    let ok = report["ok"].as_bool() == Some(true);
-    let exit = if ok { 0 } else { 1 };
+    let exit = if report["ok"] == true { 0 } else { 1 };
     let lines = if json_out {
         vec![serde_json::to_string_pretty(&report)?]
     } else {
         format_text(head, &report, is_empirical, show_symbols)
     };
     Ok((lines, exit, fault_count))
+}
+
+pub(super) fn evaluate_snapshot(
+    reads: &mut SnapshotReads<'_>,
+    head: &str,
+    model: &Value,
+) -> Result<Value> {
+    let order_addrs = validate_settings_payload(model, head)?;
+    let mut cards: HashMap<String, SettingCard> = HashMap::new();
+    let mut extra_targets: Vec<String> = Vec::new();
+    let mut seen_extra: HashSet<String> = HashSet::new();
+
+    for (_, c) in reads.cards(&order_addrs, true)? {
+        let addr = c["address"].as_str().unwrap_or("").to_string();
+        if addr.is_empty() {
+            continue;
+        }
+        let body = c["body"].as_str().unwrap_or("").to_string();
+        for line in body.split('\n') {
+            for clause in line.split(['。', '；', ';']) {
+                if let Some(pos) = clause.find("沿用")
+                    && clause[pos..].contains("符号")
+                {
+                    for cap in LINK_PLAIN_RE.captures_iter(&clause[pos..]) {
+                        let t = cap.get(1).map_or("", |m| m.as_str().trim());
+                        if !t.is_empty()
+                            && !order_addrs.iter().any(|a| a == t)
+                            && seen_extra.insert(t.to_string())
+                        {
+                            extra_targets.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        cards.insert(
+            addr,
+            SettingCard {
+                facet: c["facet"].as_str().unwrap_or("").to_string(),
+                title: c["title"].as_str().unwrap_or("").to_string(),
+                body,
+            },
+        );
+    }
+    if !extra_targets.is_empty() {
+        for (req, c) in reads.cards(&extra_targets, false)? {
+            let addr = c["address"].as_str().unwrap_or("").to_string();
+            let card = SettingCard {
+                facet: c["facet"].as_str().unwrap_or("").to_string(),
+                title: c["title"].as_str().unwrap_or("").to_string(),
+                body: c["body"].as_str().unwrap_or("").to_string(),
+            };
+            if !addr.is_empty() {
+                cards.insert(addr, card.clone());
+            }
+            // Retain requested handle/alias lookup alongside canonical address (M6).
+            cards.entry(req).or_insert(card);
+        }
+    }
+
+    if model["level"] == "empirical" {
+        Ok(audit_empirical(model, &cards))
+    } else {
+        let key = head.split('/').next().unwrap_or(head);
+        Ok(audit_formal(model, &cards, reads.tree_parents(key)?))
+    }
 }
 
 #[cfg(test)]

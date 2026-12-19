@@ -6,10 +6,12 @@ use super::answer::{self, Checked};
 use super::canon::{self, ordinal_cmp, refuse, sort_unique_cs};
 use super::{Bridge, ceq, field_of, get, message, ne_one};
 use crate::ps::{self, ps_array, ps_count, ps_items, s, truthy};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
+use std::io::Write;
+use std::path::Path;
 use std::sync::LazyLock;
 
 static PROPOSAL_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^b[0-9]{3}$").unwrap());
@@ -26,7 +28,147 @@ pub(super) fn validate_published(value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `Markdown-Cell`.
+/// Write once, including when a process resumes after staging an artifact but before
+/// moving current.json. A rerun with the same content id preserves the original bytes.
+pub(super) fn write_immutable_json(path: &str, value: &Value, id_field: &str) -> Result<()> {
+    let parent = Path::new(path).parent().context("Bridge artifact has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    if !ps::exists(path) {
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(ps::json_pretty(value).as_bytes())?;
+        temporary.as_file().sync_all()?;
+        match temporary.persist_noclobber(path) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    let existing = canon::read_json(path)?;
+    if get(&existing, id_field) != get(value, id_field)
+        || canon::content_hash(&existing, &[id_field, "created_at"]) != canon::content_hash(value, &[id_field, "created_at"])
+    {
+        bail!("Bridge immutable artifact already exists with different content: {path}");
+    }
+    Ok(())
+}
+
+fn proposal_outcomes(report: &Value, state: &Value) -> Vec<Value> {
+    ps_items(get(report, "proposals")).into_iter().map(|bridge| {
+        let id = field_of(&bridge, "id");
+        let mut outcome = state["outcomes"].get(&id).cloned()
+            .unwrap_or_else(|| json!({"status": "open", "detail": "Not accepted or applied."}));
+        for name in ["id", "source", "carrier", "target", "section"] {
+            outcome[name] = bridge[name].clone();
+        }
+        outcome
+    }).collect()
+}
+
+pub(super) fn verified_proposals<'a>(report: &Value, state: &'a Value) -> impl Iterator<Item = Value> + 'a {
+    ps_items(get(report, "proposals")).into_iter().filter(move |proposal| {
+        state["outcomes"][field_of(proposal, "id")]["status"] == "verified"
+    })
+}
+
+fn verified_new(report: &Value, state: &Value) -> Vec<Value> {
+    verified_proposals(report, state).map(|proposal| {
+        json!({"report_id": report["report_id"], "id": proposal["id"], "source": proposal["source"],
+               "carrier": proposal["carrier"], "target": proposal["target"], "kind": proposal["kind"]})
+    }).collect()
+}
+
+pub(super) fn distinct_pairs(pairs: impl IntoIterator<Item = Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    pairs.into_iter().filter(|pair| {
+        let mut endpoints = [field_of(pair, "carrier").to_lowercase(), field_of(pair, "target").to_lowercase()];
+        endpoints.sort();
+        seen.insert(endpoints)
+    }).collect()
+}
+
+fn verified_prior(report: &Value, state: &Value) -> Vec<Value> {
+    distinct_pairs(ps_items(state.get("verified_prior").unwrap_or(&report["verified_prior"])))
+}
+
+fn accounting(report: &Value, state: &Value, outcomes: &[Value]) -> Value {
+    let mut counts = report["counts"].clone();
+    if !counts.is_object() {
+        counts = json!({});
+    }
+    counts["selected_sources"] = report["counts"].get("selected_sources").unwrap_or(&report["counts"]["selected"]).clone();
+    counts["selected"] = json!(["new", "earlier"].iter().map(|section| ps_items(&state["accepted"][*section]).len()).sum::<usize>());
+    let count = |status: &str| outcomes.iter().filter(|o| o["status"] == status).count();
+    let new = distinct_pairs(verified_new(report, state));
+    let all = distinct_pairs(new.iter().cloned().chain(verified_prior(report, state)));
+    counts["verified_new"] = json!(new.len());
+    counts["verified_prior"] = json!(all.len() - new.len());
+    counts["already_linked"] = json!(count("already_linked"));
+    counts["unresolved"] = json!(outcomes.len() - count("verified") - count("already_linked"));
+    counts
+}
+
+pub(crate) fn publication_counts(report: &Value, state: &Value) -> Value {
+    let state = if state["report_id"].is_string() && state["report_id"] == report["report_id"] { state } else { &Value::Null };
+    let counts = accounting(report, state, &proposal_outcomes(report, state));
+    json!({"selected": counts["selected"], "verified_new": counts["verified_new"],
+           "verified_prior": counts["verified_prior"], "already_linked": counts["already_linked"],
+           "unresolved": counts["unresolved"]})
+}
+
+pub(crate) fn read_publication_journal(report_path: &Path, report_id: &str) -> Result<Value> {
+    let id = Path::new(report_id);
+    if id.file_name().and_then(|name| name.to_str()) != Some(report_id) {
+        bail!("invalid Bridge report id `{report_id}`");
+    }
+    let report_dir = report_path.parent().context("Bridge report has no parent directory")?;
+    let work = report_dir.parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "reports"))
+        .and_then(Path::parent)
+        .unwrap_or(report_dir);
+    let canonical = work.join("reports").join(id).join("state.json");
+    let read = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => crate::util::read_json(path).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }.with_context(|| format!("the Bridge apply journal is not readable at {}", path.display()));
+    // A present but unreadable canonical journal must prevent publication.
+    if let Some(state) = read(&canonical)? {
+        return Ok(state);
+    }
+    Ok(read(&report_dir.join("state.json"))?.unwrap_or(Value::Null))
+}
+
+fn unresolved_selection(report: &Value, state: &Value) -> Vec<Value> {
+    let accepted: HashSet<_> = ["new", "earlier"].iter()
+        .flat_map(|section| ps_items(&state["accepted"][*section])).map(|v| s(&v)).collect();
+    proposal_outcomes(report, state).into_iter().filter(|p| {
+        accepted.contains(&field_of(p, "id")) && !super::cin(&p["status"], &["verified", "already_linked"])
+    }).collect()
+}
+
+fn initial_state(report: &Value) -> Value {
+    json!({"schema": 1, "report_id": report["report_id"], "accepted": {"new": [], "earlier": []},
+           "outcomes": {}, "attempts": [], "status": report["status"],
+           "verified_pairs": ps_items(&report["verified_prior"]), "stale_proposals": []})
+}
+
+pub(super) fn reconciliation_required(state: &Value) -> bool {
+    let blocked = |row: &Value| super::cin(&row["status"], &["written_unverified", "conflict", "prepared", "blocked"]);
+    ps_items(&state["attempts"]).iter().any(blocked)
+        || state["outcomes"].as_object().is_some_and(|rows| rows.values().any(blocked))
+}
+
+pub(super) fn judge_incomplete(report: &Value) -> bool {
+    ps_items(&report["refused"]).iter().any(|row| row["job"] != "report")
+}
+
+pub(super) fn has_apply_journal(state: &Value) -> bool {
+    !ps_items(&state["attempts"]).is_empty()
+        || state["outcomes"].as_object().is_some_and(|rows| !rows.is_empty())
+        || ["new", "earlier"].iter().any(|section| !ps_items(&state["accepted"][*section]).is_empty())
+}
+
+/// Markdown escaping for one table cell.
 pub fn cell(value: &Value) -> String {
     s(value).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('|', "\\|").replace('\r', " ").replace('\n', " ")
 }
@@ -58,7 +200,7 @@ impl Bridge {
         let mut completed = 0;
         for assignment in ps_items(get(plan, "jobs")) {
             let id = get(&assignment, "id").clone();
-            let path = ps::join_path(&self.work, &format!("out\\{}.json", s(&id)));
+            let path = self.job_path("out", &s(&id), "json");
             if !ps::exists(&path) {
                 refused.push(json!({ "job": id, "fault": "missing job output" }));
                 continue;
@@ -132,7 +274,12 @@ impl Bridge {
         let counts_in = get(plan, "counts");
         let mut counts = Map::new();
         counts.insert("eligible".into(), get(counts_in, "eligible").clone());
-        counts.insert("selected".into(), get(counts_in, "selected").clone());
+        counts.insert("selected_sources".into(), get(counts_in, "selected").clone());
+        counts.insert("selected".into(), json!(0));
+        counts.insert("verified_new".into(), json!(0));
+        counts.insert("verified_prior".into(), json!(ps_items(&plan["renewal"]["verified_prior"]).len()));
+        counts.insert("already_linked".into(), json!(0));
+        counts.insert("unresolved".into(), json!(published.len()));
         counts.insert("omitted".into(), get(counts_in, "omitted").clone());
         counts.insert("with_candidates".into(), json!(ps_count(get(plan, "sources")) as i64 - ps_count(get(plan, "no_candidates")) as i64));
         counts.insert("proposals".into(), json!(published.len()));
@@ -163,11 +310,42 @@ impl Bridge {
         payload.insert("refused".into(), Value::Array(refused));
         payload.insert("counts".into(), Value::Object(counts));
         payload.insert("status".into(), json!(status));
+        if !plan["renewal"].is_null() {
+            payload.insert("renewal".into(), plan["renewal"].clone());
+            payload.insert("verified_prior".into(), plan["renewal"]["verified_prior"].clone());
+        }
         let mut payload = Value::Object(payload);
         let id = format!("r-{}", canon::content_hash(&payload, &["report_id", "created_at"]));
         payload["report_id"] = json!(id);
         payload["created_at"] = json!(canon::utc_now_o());
-        canon::save_json(&self.proposal_file, &payload)?;
+        let report_path = self.report_artifact(&id, "proposals.json");
+        write_immutable_json(&report_path, &payload, "report_id")?;
+        let payload = canon::read_json(&report_path)?;
+        let plan_id = field_of(plan, "plan_id");
+        if self.current.is_null() {
+            let plan_path = Path::new(&self.work).join("plans").join(&plan_id).join("plan.json").display().to_string();
+            write_immutable_json(&plan_path, plan, "plan_id")?;
+            self.current = json!({"plan_id": plan_id, "plan_path": plan_path, "history": []});
+        }
+        self.current["report_id"] = json!(id);
+        self.current["report_path"] = json!(report_path);
+        self.current["state_path"] = json!(self.report_artifact(&id, "state.json"));
+        self.proposal_file = report_path;
+        let legacy = ps::join_path(&self.work, "proposals.json");
+        let legacy_state = ps::join_path(&self.work, "state.json");
+        let state = if ps::exists(&self.state_path(&payload))
+            || (ps::exists(&legacy_state) && canon::read_json(&legacy_state)?["report_id"] == payload["report_id"])
+        {
+            self.get_state(&payload)?
+        } else {
+            initial_state(&payload)
+        };
+        self.render_report(&payload, &state)?;
+        if !ps::exists(&legacy) && !self.has_history() {
+            write_immutable_json(&legacy, &payload, "report_id")?;
+        }
+        self.save_state(&payload, &state)?;
+        self.save_pointer()?;
         Ok(payload)
     }
 
@@ -181,18 +359,116 @@ impl Bridge {
         Ok(value)
     }
 
-    /// `Get-State`: the apply journal of the report (a new one when there is no state.json).
-    pub(super) fn get_state(&self, published: &Value) -> Result<Value> {
-        let file = ps::join_path(&self.work, "state.json");
-        if !ps::exists(&file) {
-            return Ok(json!({ "schema": 1, "report_id": get(published, "report_id"), "accepted": { "new": [], "earlier": [] },
-                              "outcomes": {}, "attempts": [], "status": "done" }));
+    fn report_artifact(&self, id: &str, name: &str) -> String {
+        Path::new(&self.work).join("reports").join(id).join(name).display().to_string()
+    }
+
+    pub(super) fn immutable_report_path(&self, published: &Value) -> Result<String> {
+        let id = field_of(published, "report_id");
+        let path = self.report_artifact(&id, "proposals.json");
+        if self.proposal_file != path {
+            // Keep the exact bytes of pre-pointer reports, including their historical root copy.
+            let parent = Path::new(&path).parent().context("missing Bridge report directory")?;
+            std::fs::create_dir_all(parent)?;
+            if !ps::exists(&path) {
+                let mut file = tempfile::NamedTempFile::new_in(parent)?;
+                file.write_all(&std::fs::read(&self.proposal_file)?)?;
+                file.as_file().sync_all()?;
+                file.persist_noclobber(&path).map_err(|e| e.error)?;
+            }
+            validate_published(&canon::read_json(&path)?)?;
+            if ps::exists(&ps::join_path(&self.work, "state.json")) {
+                let state = self.get_state(published)?;
+                self.save_state(published, &state)?;
+            }
         }
-        let state = canon::read_json(&file)?;
+        Ok(path)
+    }
+
+    fn state_path(&self, published: &Value) -> String {
+        self.report_artifact(&field_of(published, "report_id"), "state.json")
+    }
+
+    pub(super) fn get_state(&self, published: &Value) -> Result<Value> {
+        let canonical = self.state_path(published);
+        let legacy = ps::join_path(&self.work, "state.json");
+        if ps::exists(&canonical) {
+            return self.read_state(published, &canonical);
+        }
+        if ps::exists(&legacy) {
+            return self.read_state(published, &legacy);
+        }
+        Ok(initial_state(published))
+    }
+
+    fn read_state(&self, published: &Value, path: &str) -> Result<Value> {
+        let state = canon::read_json(path)?;
         if ne_one(get(&state, "schema")) || !super::ceqv(get(&state, "report_id"), get(published, "report_id")) {
             return Err(refuse("apply state belongs to a different report"));
         }
         Ok(state)
+    }
+
+    pub(super) fn save_state(&self, published: &Value, state: &Value) -> Result<()> {
+        let mut state = state.clone();
+        let outcomes = proposal_outcomes(published, &state);
+        state["counts"] = accounting(published, &state, &outcomes);
+        state["unresolved_proposals"] = json!(unresolved_selection(published, &state));
+        state["stale_proposals"] = json!(outcomes.iter().filter(|o| o["status"] == "stale").collect::<Vec<_>>());
+        state["verified_pairs"] = json!(distinct_pairs(
+            verified_new(published, &state).into_iter().chain(verified_prior(published, &state))
+        ));
+        let path = self.state_path(published);
+        std::fs::create_dir_all(Path::new(&path).parent().context("missing Bridge state directory")?)?;
+        canon::save_json(&path, &state)?;
+        canon::save_json(&ps::join_path(&self.work, "state.json"), &state)
+    }
+
+    pub(super) fn report_history_entry(&self) -> Result<Value> {
+        let published = self.load_published()?;
+        let path = self.immutable_report_path(&published)?;
+        let state = self.get_state(&published)?;
+        if !ps::exists(&self.state_path(&published)) {
+            self.save_state(&published, &state)?;
+        }
+        let plan_id = field_of(&published, "plan_id");
+        let plan_path = if ps::exists(&self.plan_file) {
+            let plan = self.load_plan()?;
+            if plan["plan_id"] != published["plan_id"] {
+                return Err(refuse("Bridge report history does not match its plan"));
+            }
+            let path = Path::new(&self.work).join("plans").join(&plan_id).join("plan.json").display().to_string();
+            write_immutable_json(&path, &plan, "plan_id")?;
+            json!(path)
+        } else {
+            Value::Null
+        };
+        Ok(json!({"plan_id": plan_id, "plan_path": plan_path, "report_id": published["report_id"],
+                  "report_path": path, "state_path": self.state_path(&published)}))
+    }
+
+    pub(super) fn renewal_input(&self) -> Result<Value> {
+        if !self.renew || !ps::exists(&self.proposal_file) {
+            return Ok(Value::Null);
+        }
+        let published = self.load_published()?;
+        let state = self.get_state(&published)?;
+        let unresolved = unresolved_selection(&published, &state);
+        if reconciliation_required(&state) || unresolved.iter().any(|row| row["status"] != "stale") {
+            return Err(refuse("Bridge renewal requires reconciling outstanding attempts with bridge -Step apply -Apply on this report"));
+        }
+        let proposals: Vec<_> = proposal_outcomes(&published, &state).into_iter()
+            .filter(|row| row["status"] == "stale").collect();
+        if published["status"] != "done" || proposals.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(json!({
+            "from_report_id": get(&published, "report_id"),
+            "proposals": proposals,
+            "verified_prior": verified_new(&published, &state).into_iter()
+                .chain(verified_prior(&published, &state)).collect::<Vec<_>>(),
+            "archive_identity": published["read_coverage"]["archive_identity"],
+        }))
     }
 
     /// `Render-Report`: report.md.
@@ -203,6 +479,7 @@ impl Bridge {
         let book = if truthy(title) { format!("{}（{}）", s(title), s(key)) } else { s(key) };
         let options = get(published, "options");
         lines.push(format!("# 跨书桥接报告：{book}"));
+        lines.push("Owner: Xingtong Chen".into());
         lines.push(String::new());
         lines.push(format!("Plan: {}", field_of(published, "plan_id")));
         lines.push(format!("Report: {}", field_of(published, "report_id")));
@@ -309,23 +586,22 @@ impl Bridge {
                 lines.push(row(&[json!(id), get(o, "carrier").clone(), get(o, "status").clone(), get(o, "detail").clone()]));
             }
         }
+        lines.push(format!("Apply counts: {}.", ps::json_compact(&accounting(published, state, &proposal_outcomes(published, state)))));
         let text = lines.join("\n") + "\n";
-        std::fs::write(ps::join_path(&self.work, "report.md"), text)?;
+        let path = self.report_artifact(&field_of(published, "report_id"), "report.md");
+        std::fs::create_dir_all(Path::new(&path).parent().context("missing Bridge report directory")?)?;
+        crate::util::write_atomic(&path, &text)?;
+        if !self.has_history() {
+            crate::util::write_atomic(ps::join_path(&self.work, "report.md"), &text)?;
+        }
         Ok(())
     }
 
     /// `Report-Summary`: the last line of report and apply.
     pub(super) fn report_summary(&self, published: &Value, state: &Value, what: &str) -> Value {
         let status = if ceq(get(published, "status"), "done") { get(state, "status").clone() } else { get(published, "status").clone() };
-        let state_outcomes = get(state, "outcomes");
-        let outcomes: Vec<Value> = ps_items(get(published, "proposals"))
-            .iter()
-            .map(|bridge| match state_outcomes.get(field_of(bridge, "id")) {
-                Some(o) => o.clone(),
-                None => json!({ "id": get(bridge, "id"), "carrier": get(bridge, "carrier"), "target": get(bridge, "target"),
-                                "status": "open", "detail": "Not accepted or applied." }),
-            })
-            .collect();
+        let outcomes = proposal_outcomes(published, state);
+        let counts = accounting(published, state, &outcomes);
         let mut by_status: Vec<(String, i64)> = Vec::new();
         for o in &outcomes {
             let k = field_of(o, "status");
@@ -346,15 +622,19 @@ impl Bridge {
         out.insert("ok".into(), json!(super::cin(&status, &["done", "skipped"])));
         out.insert("step".into(), json!(what));
         out.insert("status".into(), status);
+        out.insert("judge_status".into(), published["status"].clone());
         out.insert("citation_key".into(), json!(self.key));
         out.insert("plan_id".into(), get(published, "plan_id").clone());
         out.insert("report_id".into(), get(published, "report_id").clone());
-        out.insert("counts".into(), get(published, "counts").clone());
+        out.insert("counts".into(), counts);
         out.insert("outcome_counts".into(), Value::Object(by_status));
         out.insert("outcomes".into(), Value::Array(if few { outcomes } else { Vec::new() }));
-        out.insert("outcomes_in".into(), json!(if few { "" } else { "report.md and state.json" }));
+        out.insert("outcomes_in".into(), if few { json!("") } else { json!(self.state_path(published)) });
         out.insert("changed_carriers".into(), json!(changed));
-        out.insert("report".into(), json!(ps::join_path(&self.work, "report.md")));
+        let id = field_of(published, "report_id");
+        out.insert("report".into(), json!(self.report_artifact(&id, "report.md")));
+        out.insert("report_path".into(), json!(self.proposal_file));
+        out.insert("state_path".into(), json!(self.state_path(published)));
         Value::Object(out)
     }
 
@@ -388,7 +668,9 @@ impl Bridge {
                 chosen.push(found[0].clone());
             }
         }
-        if chosen.is_empty() && (self.apply || !self.report_id.is_empty()) {
+        let empty_new = self.apply && self.accept == "all" && self.accept_earlier.is_empty()
+            && published["counts"]["new"] == 0;
+        if chosen.is_empty() && (self.apply || !self.report_id.is_empty()) && !empty_new {
             return Err(refuse("a report id or write switch requires a nonempty accepted selection"));
         }
         if !chosen.is_empty() {
@@ -400,7 +682,7 @@ impl Bridge {
             let answer = json!({ "schema": 1, "plan_id": get(published, "plan_id"), "job": "apply", "sources": answer_sources });
             let view = json!({ "plan_id": get(published, "plan_id"), "citation_key": get(published, "citation_key"), "profile": get(published, "profile"),
                                "options": get(published, "options"), "cards": get(published, "cards"), "term_tables": get(published, "term_tables"),
-                               "sources": get(published, "plan_sources") });
+                               "sources": get(published, "plan_sources"), "renewal": get(published, "renewal") });
             let checked = answer::test_answer(&self.work, &answer, &view, &json!({ "id": "apply", "sources": sources }))?;
             if !checked.faults.is_empty() {
                 return Err(refuse(format!("accepted proposals fail validation: {}", checked.faults.join(" | "))));

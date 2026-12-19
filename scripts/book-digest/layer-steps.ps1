@@ -44,8 +44,6 @@ $Work = Join-Path (Join-Path $Out 'layer-steps') $Layer
 New-Item -ItemType Directory -Force $Work | Out-Null
 if (-not $Owner) { $Owner = "$Layer steps" }
 $LineName = $Step
-# One page of a claim: the claim commands hold at most eight units, and a start repeats them until none is ready.
-$Page = 8
 
 # One command: its last JSON line (or $null), its exit code and its last lines.
 function Run([string[]]$CommandArgs) {

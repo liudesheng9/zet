@@ -38,6 +38,8 @@ const USAGE: &str = "usage:
   zt-check --model <address> [--skip-shared] [--setting <address>] [--level concept|formal|empirical] [--require-explain] [limits]
   zt-check --model <address> --stage fold|settings|restructure|final [--format text|json]
   zt-check --model <address> --premises|--settings [--symbols]|--network|--charts [--format text|json]
+  zt-check --post-triage-all --tree <key> [--skip-concept] [--heads <h1,h2,...>] [--format json]
+  zt-check --post-triage-all --model <head> [--format json]
   zt-check --draft-diff <orig.json> <draft.json> [--chapters a,b,...] [--format text|json]
   zt-check --tree <key> [--snapshot <file>] [--format text|json]
   zt-check --charts-json <file> [--format text|json]
@@ -47,7 +49,8 @@ every mode: [--workspace human|agent] [--report <file>]
 limits: --max-sentences 12 --max-chars 400 --max-steps 6 --max-explain-sentences 16
         --max-explain-chars 600 --min-idea-chars 40 --max-idea-chars 300 --min-reason 8
 exit: 0 complete and no blocking fault, 1 complete with a blocking fault,
-      2 invalid, incomplete, stale contract, or infrastructure failure";
+      2 invalid, incomplete, stale contract, or infrastructure failure
+      --post-triage-all exits 0 for a complete report with any per-head verdict";
 
 // --- inputs -----------------------------------------------------------------------------------
 
@@ -625,6 +628,26 @@ fn setting_body_with_lookup<'a>(
     formal_head: Option<&str>,
     explicit_setting: Option<&str>,
 ) -> Result<Option<String>> {
+    setting_body_with_reader(card_at, default_setting, formal_head, explicit_setting, |address, required| {
+        read_setting_card(zt, address, required)
+    })
+}
+
+fn read_setting_card(zt: &mut Zt, address: &str, required: bool) -> Result<Option<Value>> {
+    if required {
+        Ok(zt.cards(&[address.to_owned()], "text")?.cards.into_iter().next())
+    } else {
+        zt.optional_card(address, "text")
+    }
+}
+
+fn setting_body_with_reader<'a>(
+    card_at: impl Fn(&str) -> Option<&'a Value>,
+    default_setting: &str,
+    formal_head: Option<&str>,
+    explicit_setting: Option<&str>,
+    mut read_card: impl FnMut(&str, bool) -> Result<Option<Value>>,
+) -> Result<Option<String>> {
     let explicit_setting = explicit_setting.filter(|at| !at.is_empty());
     if explicit_setting.is_none()
         && let Some(head) = formal_head
@@ -632,7 +655,7 @@ fn setting_body_with_lookup<'a>(
             if let Some(card) = card_at(address) {
                 return Ok(Some(card.clone()));
             }
-            zt.optional_card(address, "text")
+            read_card(address, false)
         })?
     {
         return Ok(Some(notation));
@@ -644,8 +667,9 @@ fn setting_body_with_lookup<'a>(
     if let Some(card) = card_at(setting) {
         return Ok(Some(ps_string(prop(card, "body"))));
     }
-    let read = zt.cards(&[setting.to_string()], "text")?;
-    Ok(Some(ps_string(read.cards[0].get("body"))))
+    let card = read_card(setting, true)?
+        .with_context(|| format!("missing setting `{setting}`"))?;
+    Ok(Some(ps_string(card.get("body"))))
 }
 
 /// What one live run checked under the archive contract, and what it knows it did
@@ -666,30 +690,25 @@ pub(crate) struct Served {
     pub(crate) identity: Value,
 }
 
-/// Command-lifetime cache of archive-wide read-only facts (`export_titles` projections,
-/// `declared_register_parts`, and raw `get_terms` replies) keyed on `(archive_identity, archive_revision)`.
+/// Command-lifetime cache of read-only facts keyed on `(archive_identity, archive_revision)`.
+/// Scoped classification, register parts, and Term lists can be reused before any global title read.
 #[derive(Default)]
 pub struct ArchiveCheckCache {
     identity: Value,
     revision: u64,
     valid: bool,
+    has_full_titles: bool,
     title_context: TitleContext,
     literature: HashSet<String>,
     anchors: HashMap<String, usize>,
+    scoped_trees: HashMap<String, (bool, usize)>,
     register_parts: Option<HashSet<String>>,
     terms_by_list: HashMap<String, (Vec<String>, Vec<(String, String)>)>,
 }
 
 impl ArchiveCheckCache {
     pub fn invalidate(&mut self) {
-        self.valid = false;
-        self.identity = Value::Null;
-        self.revision = 0;
-        self.title_context = TitleContext::default();
-        self.literature.clear();
-        self.anchors.clear();
-        self.register_parts = None;
-        self.terms_by_list.clear();
+        *self = Self::default();
     }
 
     fn matches(&mut self, identity: &Value, revision: u64) -> bool {
@@ -785,8 +804,23 @@ fn check_model(
     options: &Options,
     served: &Served,
 ) -> Result<Checked> {
-    let revision = served.revision;
     let structure = zt.call("get_model", json!({ "at": at }))?;
+    let checked = check_model_snapshot(&structure, at, options, served, |address, required| {
+        read_setting_card(zt, address, required)
+    })?;
+    if zt.cards(&[], "text")?.archive_revision != served.revision {
+        bail!("incomplete checker inputs: changing read view");
+    }
+    Ok(checked)
+}
+
+fn check_model_snapshot(
+    structure: &Value,
+    at: &str,
+    options: &Options,
+    served: &Served,
+    read_card: impl FnMut(&str, bool) -> Result<Option<Value>>,
+) -> Result<Checked> {
     let head = structure["head"]["address"]
         .as_str()
         .with_context(|| format!("`{at}` belongs to no model"))?;
@@ -829,12 +863,12 @@ fn check_model(
     }
     let is_formal_model = ps_eq(&level, "formal") && math_form.is_none();
     // Resolve R6 terms BEFORE `--skip-shared` drops borrowed notation cards from `cards`.
-    let body = setting_body(
-        zt,
-        &cards,
+    let body = setting_body_with_reader(
+        |at| card_at(&cards, at),
         &setting,
         is_formal_model.then_some(head),
         options.setting.as_deref(),
+        read_card,
     )?;
     if options.skip_shared {
         cards.retain(|card| !ps_in(&ps_string(prop(card, "address")), &shared));
@@ -843,9 +877,6 @@ fn check_model(
         .with_terms(body.as_deref())
         .with_shared(shared)
         .with_policies(served.contract.policy.clone());
-    if zt.cards(&[], "text")?.archive_revision != revision {
-        bail!("incomplete checker inputs: changing read view");
-    }
     let mut checked = Checked {
         diagnostics: check.report(&cards),
         ..Checked::default()
@@ -857,11 +888,50 @@ fn check_model(
     Ok(checked)
 }
 
+pub(crate) fn skip_shared_snapshot(
+    model: &Value,
+    head: &str,
+    served: &Served,
+    read_card: impl FnMut(&str, bool) -> Result<Option<Value>>,
+) -> Result<Value> {
+    let options = Options { skip_shared: true, ..Options::default() };
+    let report = CheckReport::of(check_model_snapshot(model, head, &options, served, read_card)?.diagnostics);
+    // Match the Step 7a adapter's existing projection of the standalone fault lines.
+    let mut faults = Vec::new();
+    if report.blockers > 0 {
+        for diagnostic in &report.diagnostics {
+            let rule = diagnostic.rule.as_str();
+            let line = diagnostic.line();
+            if !line.contains("(advisory)") && ["R", "FM", "EM"].iter().any(|prefix| {
+                rule.strip_prefix(*prefix)
+                    .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            }) {
+                faults.push(json!({"rule": rule, "card": diagnostic.address, "line": line}));
+            }
+        }
+        if faults.is_empty() {
+            faults.push(json!({"rule": "unknown", "line": report_lines(&report)[0]}));
+        }
+    }
+    Ok(json!({"ok": report.blockers == 0, "faults": faults, "blockers": report.blockers}))
+}
+
+fn verify_fact_view(reply: &Value, revision: u64, identity: &Value, source: &str) -> Result<()> {
+    if reply["archive_revision"].as_u64() != Some(revision) {
+        bail!("incomplete checker inputs: missing or changing archive revision ({source})");
+    }
+    if &reply["archive_identity"] != identity {
+        bail!("incomplete checker inputs: missing or changing archive identity ({source})");
+    }
+    Ok(())
+}
+
 /// The Idea Cards each Workspace's Register declares under `词条分册` and files as immediate
 /// Side successors (§8.5, D188). The server validates both facts before setting `place: "ok"`.
-pub(crate) fn declared_register_parts_checked(
+fn declared_register_parts_checked(
     zt: &mut Zt,
-    expected_view: Option<(u64, &Value)>,
+    revision: u64,
+    identity: &Value,
 ) -> Result<HashSet<String>> {
     let mut parts = HashSet::new();
     for workspace in ["agent", "human"] {
@@ -869,23 +939,21 @@ pub(crate) fn declared_register_parts_checked(
             "get_register",
             json!({ "workspace": workspace, "entry_offset": 0, "entry_limit": 1 }),
         )?;
-        if let Some((exp_rev, exp_id)) = expected_view {
-            if let Some(rev) = view.get("archive_revision").and_then(Value::as_u64)
-                && rev != exp_rev
-            {
-                bail!("incomplete checker inputs: changing read view (register)");
-            }
-            if !exp_id.is_null()
-                && view.get("archive_identity").filter(|v| !v.is_null()) != Some(exp_id)
-            {
-                bail!("incomplete checker inputs: changing read view (register archive identity)");
-            }
+        verify_fact_view(&view, revision, identity, "register")?;
+        let present = match (view.get("register_missing"), view.get("present")) {
+            (Some(missing), None) => missing.as_bool().map(|missing| !missing),
+            (None, Some(present)) => present.as_bool(),
+            _ => None,
         }
-        if view["register_missing"] == true {
+        .context("incomplete checker inputs: get_register lacks a valid presence flag")?;
+        if !present {
             continue;
         }
+        let declared = view["parts"]
+            .as_array()
+            .context("incomplete checker inputs: get_register lacks a parts array")?;
         parts.extend(
-            view["parts"].as_array().into_iter().flatten()
+            declared.iter()
                 .filter(|part| part["place"] == "ok")
                 .filter_map(|part| part["address"].as_str().filter(|at| !at.is_empty()))
                 .map(str::to_owned),
@@ -941,26 +1009,17 @@ fn term_context_with_cache(
             entry.clone()
         } else {
             let terms = zt.call("get_terms", json!({ "at": list }))?;
-            if let Some(rev) = terms.get("archive_revision").and_then(Value::as_u64)
-                && rev != revision
-            {
-                bail!("incomplete checker inputs: changing read view (terms)");
-            }
-            if !identity.is_null()
-                && terms.get("archive_identity").filter(|v| !v.is_null()) != Some(identity)
-            {
-                bail!("incomplete checker inputs: changing read view (terms archive identity)");
-            }
+            verify_fact_view(&terms, revision, identity, "terms")?;
             let rows = terms["rows"]
                 .as_array()
-                .into_iter()
-                .flatten()
+                .context("incomplete checker inputs: get_terms lacks a rows array")?
+                .iter()
                 .filter_map(|row| row["term"].as_str().map(str::to_string))
                 .collect::<Vec<_>>();
             let part_heads = terms["parts"]
                 .as_array()
-                .into_iter()
-                .flatten()
+                .context("incomplete checker inputs: get_terms lacks a parts array")?
+                .iter()
                 .filter_map(|part| Some((part["address"].as_str()?.to_string(), part["head"].as_str()?.to_string())))
                 .collect::<Vec<_>>();
             fetched_terms.insert(list.clone(), (rows.clone(), part_heads.clone()));
@@ -1108,12 +1167,116 @@ fn term_entry_fields(
     }
 }
 
+/// Only Book-shaped tree keys affect classification. Use the same filed membership and
+/// address predicate as the global title projection, without building a title context.
+fn scoped_classification(
+    zt: &mut Zt,
+    cards: &[Value],
+    served: &Served,
+    cached_trees: Option<&HashMap<String, (bool, usize)>>,
+    fetched_trees: &mut HashMap<String, (bool, usize)>,
+) -> Result<Option<(HashSet<String>, HashMap<String, usize>)>> {
+    let trees = cards.iter().filter_map(|card| card["tree"].as_str())
+        .collect::<BTreeSet<_>>();
+    let mut literature = HashSet::new();
+    let mut anchors = HashMap::new();
+    for tree in trees {
+        let (is_literature, count) = if let Some(&facts) = cached_trees.and_then(|trees| trees.get(tree)) {
+            facts
+        } else {
+            let Some(facts) = scoped_tree_facts(zt, cards, served, tree)? else {
+                return Ok(None);
+            };
+            fetched_trees.insert(tree.to_owned(), facts);
+            facts
+        };
+        if is_literature {
+            literature.insert(tree.to_owned());
+            anchors.insert(tree.to_owned(), count);
+        }
+    }
+    Ok(Some((literature, anchors)))
+}
+
+fn scoped_tree_facts(
+    zt: &mut Zt,
+    cards: &[Value],
+    served: &Served,
+    tree: &str,
+) -> Result<Option<(bool, usize)>> {
+    if !BOOK_CARD.is_match(tree) {
+        return Ok(Some((false, 0)));
+    }
+    let (reply, rows_key) = match crate::post_digest::bounded_read(zt, "get_tree", json!({"tree": tree}))? {
+        Some(reply) => (reply, "cards"),
+        // A large tree's summaries can hit the wire cap. Its title projection is leaner
+        // and selects from the same filing coordinates.
+        None => {
+            let reply = zt.call("export_titles", json!({"tree": tree}))?;
+            (reply, "titles")
+        }
+    };
+    // get_tree and export_titles may omit identity. The identified Card read and the
+    // closing identified fence bind these scoped reads to the command's archive.
+    if reply["archive_revision"].as_u64() != Some(served.revision)
+        || (!served.identity.is_null()
+            && reply.get("archive_identity").is_some_and(|id| id != &served.identity))
+    {
+        bail!("incomplete checker classification: changing read view ({tree})");
+    }
+    let rows = reply[rows_key].as_array().context("incomplete scoped classification")?;
+    if reply["complete"] != true
+        || (rows_key == "cards" && reply["tree"] != tree)
+        || (rows_key == "titles" && reply["count"].as_u64() != Some(rows.len() as u64))
+    {
+        return Ok(None);
+    }
+    let mut addresses = HashSet::new();
+    for row in rows {
+        if row["tree"] != tree {
+            return Ok(None);
+        }
+        addresses.insert(row["address"].as_str().context("incomplete classification address")?);
+    }
+    if addresses.len() != rows.len()
+        || cards.iter().filter(|card| card["tree"] == tree)
+            .any(|card| !card["address"].as_str().is_some_and(|at| addresses.contains(at)))
+    {
+        return Ok(None);
+    }
+    let count = addresses.iter().filter(|at| BOOK_ANCHOR.is_match(at)).count();
+    Ok(Some((true, count)))
+}
+
+fn can_skip_global_titles(
+    cards: &[Value],
+    literature: &HashSet<String>,
+    anchors: &HashMap<String, usize>,
+    register_parts: &HashSet<String>,
+    book: &str,
+    policies: &crate::policy::PolicySet,
+) -> bool {
+    use crate::policy::{Setting, Workspace};
+
+    cards.iter().all(|card| {
+        let category = crate::graph::category_with_parts(card, literature, anchors, register_parts);
+        if category != "idea" {
+            return true;
+        }
+        let tree = ps_string(card.get("tree"));
+        if crate::core::is_literature_note(&json!({"category": category, "tree": tree, "book": book})) {
+            return true;
+        }
+        let workspace = Workspace::parse(&ps_string(card.get("workspace"))).unwrap_or(Workspace::Agent);
+        policies.policy(workspace).effective("I6") == Some(Setting::Off)
+    })
+}
+
 /// `--cards`: self-check.ps1. Each Card as digest-audit.ps1 sees it: a Model
 /// part or Model Card with its model (setting, level, and every Derivation
 /// part with an explanation); an Idea Card, an anchor, an Event Card, or a
-/// Finding Card with
-/// its layer rules; any other Card with the R rules only. Returns every
-/// diagnostic, before the rule filter, under the archive policy.
+/// Finding Card with its layer rules; any other Card with the R rules only.
+/// Returns every diagnostic, before the rule filter, under the archive policy.
 fn check_cards(
     zt: &mut Zt,
     addresses: &[String],
@@ -1137,9 +1300,37 @@ fn check_cards(
     let cache_hit = cache
         .as_deref_mut()
         .is_some_and(|c| c.matches(identity, revision));
-    let (context, literature, anchors) = if cache_hit {
-        let c = cache.as_deref().expect("cache hit");
+    let has_full_titles = cache_hit && cache.as_deref().is_some_and(|c| c.has_full_titles);
+    // Classify register parts before deciding whether any Card can reach I6.
+    let register_parts = if cache_hit
+        && let Some(parts) = cache.as_deref().and_then(|c| c.register_parts.as_ref())
+    {
+        parts.clone()
+    } else {
+        declared_register_parts_checked(zt, revision, identity)?
+    };
+    let mut fetched_trees = HashMap::new();
+    let scoped = if has_full_titles {
+        None
+    } else {
+        scoped_classification(
+            zt,
+            &batch.cards,
+            served,
+            cache.as_deref().map(|c| &c.scoped_trees),
+            &mut fetched_trees,
+        )?
+    };
+    let mut loaded_global_titles = false;
+    let (context, literature, anchors) = if has_full_titles {
+        let c = cache.as_deref().expect("full-title cache hit");
         (c.title_context.clone(), c.literature.clone(), c.anchors.clone())
+    } else if let Some((literature, anchors)) = scoped
+        && can_skip_global_titles(
+            &batch.cards, &literature, &anchors, &register_parts, book, &served.contract.policy,
+        )
+    {
+        (TitleContext::default(), literature, anchors)
     } else {
         let catalogue = zt.call("export_titles", json!({}))?;
         let titles = catalogue["titles"]
@@ -1180,18 +1371,10 @@ fn check_cards(
                     .or_default() += 1;
             }
         }
+        loaded_global_titles = true;
         (context, literature, anchors)
     };
     let mut cards = batch.cards;
-    // The parts a register declares under 词条分册 are navigation Cards, not substantive Ideas
-    // (§8.5, D188): the root declaration is the one source of that category.
-    let register_parts = if cache_hit
-        && let Some(parts) = cache.as_deref().and_then(|c| c.register_parts.as_ref())
-    {
-        parts.clone()
-    } else {
-        declared_register_parts_checked(zt, Some((revision, identity)))?
-    };
     // The Term context (S09, #152): each distinct list's rows, the head of every checked part,
     // the head's category, and the exact name or wrong role of every Term-link target.
     let mut fetched_terms = HashMap::new();
@@ -1365,16 +1548,16 @@ fn check_cards(
             c.identity = identity.clone();
             c.revision = revision;
             c.valid = true;
+        }
+        if loaded_global_titles {
+            c.has_full_titles = true;
             c.title_context = context;
             c.literature = literature;
             c.anchors = anchors;
-            c.register_parts = Some(register_parts);
-            c.terms_by_list = fetched_terms;
-        } else {
-            for (list, entry) in fetched_terms {
-                c.terms_by_list.insert(list, entry);
-            }
         }
+        c.register_parts = Some(register_parts);
+        c.scoped_trees.extend(fetched_trees);
+        c.terms_by_list.extend(fetched_terms);
     }
     let mut checked = Checked {
         diagnostics,
@@ -1421,6 +1604,9 @@ struct Options {
     chapters: Option<String>,
     tree: Option<String>,
     snapshot: Option<String>,
+    post_triage_all: bool,
+    skip_concept: bool,
+    heads: Option<Vec<String>>,
     format_json: bool,
 }
 
@@ -1435,6 +1621,7 @@ impl Options {
     fn parse(args: &[String]) -> Result<Self> {
         let mut options = Options::default();
         let mut limit_flag_set = false;
+        let mut format_json = None;
         let mut index = 0;
         while index < args.len() {
             let flag = args[index].as_str();
@@ -1478,13 +1665,23 @@ impl Options {
                 "--chapters" => options.chapters = Some(value()?),
                 "--tree" => options.tree = Some(value()?),
                 "--snapshot" => options.snapshot = Some(value()?),
+                "--post-triage-all" => options.post_triage_all = true,
+                "--skip-concept" => options.skip_concept = true,
+                "--heads" => {
+                    let list = value()?;
+                    let heads = list.split(',').map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+                    if heads.iter().any(String::is_empty) {
+                        bail!("--heads needs comma-separated non-empty Model Card addresses");
+                    }
+                    options.heads = Some(heads);
+                }
                 "--format" => {
                     let fmt = value()?.to_lowercase();
-                    match fmt.as_str() {
-                        "text" => options.format_json = false,
-                        "json" => options.format_json = true,
+                    format_json = Some(match fmt.as_str() {
+                        "text" => false,
+                        "json" => true,
                         other => bail!("--format is text or json, not `{other}`"),
-                    }
+                    });
                 }
                 "--workspace" => {
                     let workspace = value()?.to_lowercase();
@@ -1565,6 +1762,21 @@ impl Options {
         if model_audits == 1 && options.model.is_none() {
             bail!("--stage, --premises, --settings, --network, and --charts apply to --model only");
         }
+        if options.post_triage_all {
+            if options.tree.as_deref().or(options.model.as_deref()).is_none_or(|at| at.trim().is_empty()) {
+                bail!("--post-triage-all requires --tree <key> or --model <head>");
+            }
+            if model_audits > 0 || options.skip_shared || options.snapshot.is_some() {
+                bail!("--post-triage-all cannot be combined with a separate audit, --skip-shared, or --snapshot");
+            }
+            if format_json == Some(false) {
+                bail!("--post-triage-all uses --format json");
+            }
+        }
+        if (options.skip_concept || options.heads.is_some()) && !(options.post_triage_all && options.tree.is_some()) {
+            bail!("--skip-concept and --heads apply to --post-triage-all --tree only");
+        }
+        options.format_json = format_json.unwrap_or(options.post_triage_all);
         if options.symbols && !options.settings {
             bail!("--symbols applies to --model <head> --settings only");
         }
@@ -1595,7 +1807,7 @@ impl Options {
             bail!("--skip-shared applies to plain --model Card checks only, not post-digest audits");
         }
         if options.format_json && !options.has_post_digest_mode() {
-            bail!("--format json applies to post-digest audit modes only (--stage, --premises, --settings, --network, --charts, --charts-json, --draft-diff, --tree)");
+            bail!("--format json applies to post-digest audit modes only (--stage, --premises, --settings, --network, --charts, --charts-json, --draft-diff, --tree, --post-triage-all)");
         }
         if options.workspace.is_some() && options.has_post_digest_mode() {
             bail!("--workspace does not apply to post-digest audit modes");
@@ -1642,7 +1854,8 @@ impl Options {
     }
 
     fn has_post_digest_mode(&self) -> bool {
-        self.stage.is_some()
+        self.post_triage_all
+            || self.stage.is_some()
             || self.premises
             || self.settings
             || self.network
@@ -2244,6 +2457,26 @@ pub fn run_with_cache(
         let outcome = check_draft(&raw, InputKind::Draft, &options)?;
         return Ok(draft_run("draft_bundle", outcome));
     }
+    if options.post_triage_all {
+        let zt = server(zt, &mut own)?;
+        let served = served(zt)?;
+        let gaps = limit_gaps(&served.contract, &options);
+        if !gaps.is_empty() {
+            bail!("incomplete checker inputs: {}", gaps.join(", "));
+        }
+        let report = crate::post_digest::triage::run_live(
+            zt,
+            &served,
+            options.tree.as_deref(),
+            options.model.as_deref(),
+            options.heads.as_deref(),
+            options.skip_concept,
+        )?;
+        let mut run = live_run(&served, Checked::default(), &options);
+        run.status.mode = "post_triage_all";
+        run.lines = vec![serde_json::to_string_pretty(&report)?];
+        return Ok(run);
+    }
     if options.has_post_digest_mode() {
         let (mode_name, (lines, exit, fault_count)) = if let Some(path) = &options.charts_json {
             (
@@ -2490,9 +2723,403 @@ fn write_lines(lines: &[String]) -> Result<()> {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn global_titles_are_needed_only_for_i6_eligible_ideas() {
+        use crate::policy::{Change, PolicySet, Setting, Workspace};
+
+        let literature = HashSet::from(["K".into()]);
+        let anchors = HashMap::from([("K".into(), 7)]);
+        let register_parts = HashSet::from(["5/3".into()]);
+        let allowed = [
+            json!({"address": "K/1|a", "type": "idea", "tree": "K", "workspace": "agent"}),
+            json!({"address": "K/1", "type": "idea", "tree": "K"}),
+            json!({"address": "K/1|b", "type": "idea", "tree": "K", "body": "本卡是《一书》的结构卡"}),
+            json!({"address": "K", "kind": "literature", "type": "idea", "tree": "K"}),
+            json!({"address": "5/3", "type": "idea", "tree": "5"}),
+            json!({"address": "5/4", "type": "finding", "tree": "5"}),
+            json!({"address": "5/5", "type": "event", "tree": "5"}),
+            json!({"address": "5/6", "type": "model", "tree": "5"}),
+            json!({"address": "5/6|a", "type": "model", "facet": "设定", "tree": "5"}),
+            json!({"address": "5/7", "type": "term", "term": "定理", "tree": "5"}),
+            json!({"address": "5/8", "type": "hub", "tree": "5"}),
+        ];
+        let mut policies = PolicySet::new();
+        let eligible = |cards: &[Value], policies: &PolicySet| {
+            can_skip_global_titles(cards, &literature, &anchors, &register_parts, "", policies)
+        };
+        for card in &allowed {
+            assert!(eligible(std::slice::from_ref(card), &policies), "{card}");
+        }
+        assert!(eligible(&[], &policies));
+        let agent = json!({"address": "5/1", "type": "idea", "tree": "5", "workspace": "agent"});
+        let human = json!({"address": "6/1", "type": "idea", "tree": "6", "workspace": "human"});
+        assert!(!eligible(std::slice::from_ref(&agent), &policies));
+        assert!(!eligible(std::slice::from_ref(&human), &policies));
+        policies.change(Workspace::Agent, "I6", Change::Set(Setting::Off)).unwrap();
+        assert!(eligible(std::slice::from_ref(&agent), &policies));
+        assert!(!eligible(&[agent, human], &policies));
+    }
+
+    #[test]
+    fn scoped_literature_check_matches_global_and_does_not_fill_global_cache() {
+        use std::sync::Mutex;
+
+        let options = Options::default();
+        let served = Served {
+            contract: crate::contract::Contract::built_in(&options.limits),
+            revision: 7,
+            identity: json!({"id": "archive"}),
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let trace = Arc::clone(&calls);
+        let selected = ["K/1|a".to_owned(), "K/1|b".to_owned()];
+        let mut zt = crate::mcp::stub_tool(move |params| {
+            let tool = params["name"].as_str().unwrap();
+            let args = &params["arguments"];
+            trace.lock().unwrap().push((tool.to_owned(), args.clone()));
+            let row = |at: &str, tree: &str, kind: &str| json!({
+                "address": at, "card_id": at, "tree": tree, "type": kind,
+                "title": "制度选择改变资源分配", "body": "一条有待补出处的短句。",
+                "workspace": "agent", "links": [], "kinds": {},
+            });
+            let mut note = row("K/1|a", "K", "idea");
+            // Three anchor links are below the structure threshold when seven anchors exist.
+            note["parent_address"] = json!("K/1");
+            note["edge"] = json!("side");
+            note["links"] = json!(["K/1", "K/2", "K/3"]);
+            let finding = row("K/1|b", "K", "finding");
+            let book_rows = || {
+                let mut cards = vec![row("K", "K", "idea"), note.clone(), finding.clone()];
+                cards.extend((1..=7).map(|chapter| row(&format!("K/{chapter}"), "K", "idea")));
+                cards
+            };
+            match tool {
+                "get_cards" => {
+                    let cards: Vec<_> = args["addresses"].as_array().unwrap().iter()
+                        .map(|at| match at.as_str().unwrap() {
+                            "K/1|a" => note.clone(),
+                            "K/1|b" => finding.clone(),
+                            "5/1" => row("5/1", "5", "idea"),
+                            other => panic!("unexpected Card {other}"),
+                        })
+                        .collect();
+                    json!({"cards": cards, "missing": [], "complete": true,
+                           "archive_revision": 7, "archive_identity": {"id": "archive"}})
+                }
+                "get_tree" => json!({"tree": "K", "zone": "literature", "root": "K",
+                    "complete": true, "archive_revision": 7,
+                    "cards": book_rows()}),
+                "get_register" => json!({"register_missing": true, "archive_revision": 7,
+                    "archive_identity": {"id": "archive"}}),
+                "export_titles" => {
+                    let mut rows = book_rows();
+                    rows.extend([row("5/1", "5", "idea"), row("6/1", "6", "idea")]);
+                    json!({"complete": true, "archive_revision": 7, "count": rows.len(), "titles": rows})
+                }
+                other => panic!("unexpected tool {other}"),
+            }
+        });
+        let mut cache = ArchiveCheckCache::default();
+        let scoped = check_cards(&mut zt, &selected, &options, &served, Some(&mut cache)).unwrap();
+        assert!(cache.valid);
+        assert!(!cache.has_full_titles);
+        assert_eq!(cache.scoped_trees.get("K"), Some(&(true, 7)));
+        assert!(cache.register_parts.is_some());
+        let before_repeat = {
+            let trace = calls.lock().unwrap();
+            assert!(trace.iter().all(|(tool, _)| tool != "export_titles"));
+            assert_eq!(trace.iter().filter(|(tool, _)| tool == "get_tree").count(), 1);
+            trace.len()
+        };
+        let repeated = check_cards(&mut zt, &selected, &options, &served, Some(&mut cache)).unwrap();
+        assert_eq!(scoped.diagnostics, repeated.diagnostics);
+        assert!(!cache.has_full_titles);
+        assert!(calls.lock().unwrap()[before_repeat..].iter().all(|(tool, _)| tool == "get_cards"));
+        let topic = check_cards(&mut zt, &["5/1".into()], &options, &served, Some(&mut cache)).unwrap();
+        assert!(topic.diagnostics.iter().any(|d| d.rule == "I6" && d.message.contains("[[6/1]]")));
+        assert!(cache.has_full_titles);
+        let before = calls.lock().unwrap().len();
+        let global = check_cards(&mut zt, &selected, &options, &served, Some(&mut cache)).unwrap();
+        assert_eq!(scoped.diagnostics, global.diagnostics);
+        assert_eq!(report_lines(&CheckReport::of(scoped.diagnostics)), report_lines(&CheckReport::of(global.diagnostics)));
+        let trace = calls.lock().unwrap();
+        assert_eq!(trace.iter().filter(|(tool, args)| tool == "export_titles" && *args == json!({})).count(), 1);
+        assert!(trace[before..].iter().all(|(tool, _)| tool == "get_cards"));
+    }
+
+    #[test]
+    fn register_and_term_facts_require_valid_replies_before_caching() {
+        let options = Options::default();
+        let served = Served {
+            contract: crate::contract::Contract::built_in(&options.limits),
+            revision: 7,
+            identity: json!({"id": "archive"}),
+        };
+        let addresses = ["5/2".to_owned()];
+        for invalid in [
+            Some(("get_register", "archive_revision", None, "archive revision")),
+            Some(("get_register", "archive_identity", None, "archive identity")),
+            Some(("get_register", "archive_identity", Some(Value::Null), "archive identity")),
+            Some(("get_register", "archive_identity", Some(json!({"id": "other"})), "archive identity")),
+            Some(("get_register", "register_missing", None, "presence flag")),
+            Some(("get_register", "parts", None, "parts array")),
+            Some(("get_terms", "archive_revision", None, "archive revision")),
+            Some(("get_terms", "archive_revision", Some(json!("7")), "archive revision")),
+            Some(("get_terms", "archive_revision", Some(json!(8)), "archive revision")),
+            Some(("get_terms", "archive_identity", None, "archive identity")),
+            Some(("get_terms", "archive_identity", Some(Value::Null), "archive identity")),
+            Some(("get_terms", "archive_identity", Some(json!({"id": "other"})), "archive identity")),
+            Some(("get_terms", "rows", None, "rows array")),
+            Some(("get_terms", "rows", Some(json!({})), "rows array")),
+            Some(("get_terms", "parts", None, "parts array")),
+            None,
+        ] {
+            let fault = invalid.clone();
+            let mut zt = crate::mcp::stub_tool(move |params| {
+                let tool = params["name"].as_str().unwrap();
+                let args = &params["arguments"];
+                let mut view = match tool {
+                    "get_cards" => {
+                        let cards = if args["addresses"] == json!([]) {
+                            json!([])
+                        } else {
+                            json!([{
+                                "address": "5/2", "card_id": "term-card", "tree": "5",
+                                "workspace": "agent", "type": "term", "term": "均衡",
+                                "term_role": "card", "term_list": "5/1", "title": "均衡", "body": "",
+                            }])
+                        };
+                        return json!({"cards": cards, "missing": [], "complete": true,
+                                      "archive_revision": 7, "archive_identity": {"id": "archive"}});
+                    }
+                    "get_register" if args["workspace"] == "agent" => {
+                        return json!({"register_missing": true, "register": null, "parts": [],
+                                      "archive_revision": 7, "archive_identity": {"id": "archive"}});
+                    }
+                    "get_register" => json!({"register_missing": false, "register": "6/1",
+                                             "parts": [], "archive_revision": 7,
+                                             "archive_identity": {"id": "archive"}}),
+                    "get_terms" => json!({"rows": [], "parts": [], "archive_revision": 7,
+                                          "archive_identity": {"id": "archive"}}),
+                    other => panic!("unexpected tool {other}"),
+                };
+                if let Some((target, field, value, _)) = &fault
+                    && *target == tool
+                {
+                    let fields = view.as_object_mut().unwrap();
+                    if let Some(value) = value {
+                        fields.insert((*field).to_owned(), value.clone());
+                    } else {
+                        fields.remove(*field);
+                    }
+                }
+                view
+            });
+            let mut cache = ArchiveCheckCache::default();
+            let result = check_cards(&mut zt, &addresses, &options, &served, Some(&mut cache));
+            if let Some((tool, field, _, expected)) = invalid {
+                let error = result.err().expect("malformed reply must be refused");
+                assert!(error.to_string().contains(expected), "{tool}.{field}: {error:#}");
+                assert!(!cache.valid);
+                assert!(cache.register_parts.is_none() && cache.terms_by_list.is_empty());
+            } else {
+                result.unwrap();
+                assert!(cache.valid);
+                assert_eq!(cache.register_parts, Some(HashSet::new()));
+                let (rows, parts) = &cache.terms_by_list["5/1"];
+                assert!(rows.is_empty() && parts.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn post_triage_cli_selects_tree_or_single_model_with_json_by_default() {
+        let parse = |args: &[&str]| Options::parse(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        let book = parse(&["--post-triage-all", "--tree", "K", "--skip-concept", "--heads", "K/1, K/2", "--format", "json"]).unwrap();
+        assert!(book.post_triage_all && book.skip_concept && book.format_json);
+        assert_eq!(book.tree.as_deref(), Some("K"));
+        assert_eq!(book.heads.unwrap(), ["K/1", "K/2"]);
+        let model = parse(&["--post-triage-all", "--model", "K/1"]).unwrap();
+        assert!(model.post_triage_all && model.format_json);
+        assert_eq!(model.model.as_deref(), Some("K/1"));
+    }
+
+    fn triage_fixture_model(head: &str, level: &str) -> Value {
+        let setting = format!("{head}|a");
+        let notation = format!("{setting}|a");
+        let main = format!("{head}|b");
+        json!({
+            "head": {"address": head, "title": "判据和模型", "body": "简述。"},
+            "level": level,
+            "parts": [
+                {"address": setting, "title": "模型设定", "facet": "设定", "body": "设定。"},
+                {"address": notation, "title": "符号表与读法", "facet": "符号表与读法",
+                 "body": "沿用 [[L/1|a|a]] 的符号。"},
+                {"address": main, "title": "主要结果", "facet": "结果",
+                 "body": format!("{}。", "这是一个没有断句的句子".repeat(30))},
+            ],
+            "relations": [],
+            "blocks": [
+                {"id": "b0", "kind": "setting", "head": setting, "children": []},
+                {"id": "b1", "kind": "chapter", "head": main, "children": []}
+            ],
+            "block_edges": [],
+            "build": {
+                "setting": setting, "self_sufficient": true, "formal_structured": true,
+                "order": [
+                    {"address": setting, "line": "main"},
+                    {"address": notation, "line": "side"},
+                    {"address": main, "line": "main"}
+                ],
+                "closure": [], "reach_in": [], "forward": [], "unanchored": [], "parts": [],
+                "beyond_level": [], "import_target": [], "import_cycle": [], "formal_shape": [],
+                "setting_dependency": [], "criterion_unbound": [], "result_unbound": [],
+                "proof_unbound": [], "experiment_unbound": [], "symbol_uncovered": []
+            },
+        })
+    }
+
+    pub(crate) fn triage_fixture(
+        bulk_limit: bool,
+        drift: bool,
+        record: impl Fn(&str, &Value) + Send + 'static,
+    ) -> Zt {
+        let mut models = [
+            triage_fixture_model("K/2", "formal"),
+            triage_fixture_model("K/3", "formal"),
+            triage_fixture_model("K/4", "concept"),
+        ];
+        models[2]["blocks"] = json!([]);
+        crate::mcp::stub_tool(move |params| {
+            let tool = params["name"].as_str().unwrap();
+            let args = &params["arguments"];
+            record(tool, args);
+            match tool {
+                "get_tree_models" => {
+                    let heads = args["heads"].as_array();
+                    if bulk_limit && heads.is_none_or(|heads| heads.len() > 1) {
+                        return json!({"code": "read_limit", "complete": false});
+                    }
+                    let chosen: Vec<_> = models.iter()
+                        .filter(|model| heads.is_none_or(|heads| heads.contains(&model["head"]["address"])))
+                        .collect();
+                    let revision = if drift && heads.is_some_and(|heads| heads[0] == "K/3") { 8 } else { 7 };
+                    json!({"tree": "K", "complete": true, "missing": [], "count": chosen.len(),
+                           "archive_revision": revision, "archive_identity": {"id": "archive"}, "models": chosen})
+                }
+                "export_titles" => {
+                    let titles: Vec<_> = models.iter().map(|model| json!({
+                        "address": model["head"]["address"], "tree": "K", "type": "model", "facet": null,
+                    })).collect();
+                    json!({"titles": titles, "complete": true, "count": titles.len(), "archive_revision": 7})
+                }
+                "get_model" => models.iter().find(|model| model["head"]["address"] == args["at"]).unwrap().clone(),
+                "get_tree" => {
+                    let cards: Vec<_> = models.iter().flat_map(|model| model["parts"].as_array().unwrap())
+                        .map(|part| {
+                            let at = part["address"].as_str().unwrap();
+                            json!({"address": at, "parent": at.rsplit_once('|').unwrap().0})
+                        })
+                        .collect();
+                    json!({"tree": "K", "complete": true, "archive_revision": 7, "cards": cards})
+                }
+                "get_cards" => {
+                    let cards: Vec<_> = args["addresses"].as_array().unwrap().iter().map(|at| {
+                        let mut card = if at == "L/1|a|a" {
+                            json!({"address": at, "facet": "符号表与读法", "title": "符号表与读法",
+                                   "body": "术语表\n| 术语 | 不用 |\n| 清算 | 卖资产 |"})
+                        } else {
+                            models.iter().flat_map(|model| model["parts"].as_array().unwrap())
+                                .find(|part| part["address"] == *at).unwrap().clone()
+                        };
+                        card["card_id"] = at.clone();
+                        card
+                    }).collect();
+                    json!({"cards": cards, "missing": [], "complete": true, "archive_revision": 7,
+                           "archive_identity": {"id": "archive"}})
+                }
+                other => panic!("unexpected tool {other}"),
+            }
+        })
+    }
+
+    #[test]
+    fn post_triage_matches_standalone_gates_and_reuses_model_tree_and_notation_reads() {
+        use crate::post_digest::{network, premises, settings, stage, triage};
+        use std::sync::Mutex;
+
+        let options = Options { skip_shared: true, ..Options::default() };
+        let served = Served {
+            contract: crate::contract::Contract::built_in(&options.limits),
+            revision: 7,
+            identity: json!({"id": "archive"}),
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let trace = Arc::clone(&calls);
+        let mut batch = triage_fixture(false, false, move |tool, args| {
+            trace.lock().unwrap().push((tool.to_owned(), args.clone()));
+        });
+        let report = triage::run_live(&mut batch, &served, Some("K"), None, None, true).unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["archive_revision"], 7);
+        assert_eq!(report["skipped_concept_heads"], json!(["K/4"]));
+        assert_eq!(*calls.lock().unwrap(), [
+            ("get_tree_models".to_owned(), json!({"tree": "K", "expected_archive_revision": 7})),
+            ("get_cards".to_owned(), json!({"addresses": ["L/1|a|a"], "view": "text"})),
+            ("get_tree".to_owned(), json!({"tree": "K"})),
+            ("get_cards".to_owned(), json!({"addresses": [], "view": "text"})),
+        ]);
+
+        let mut individual = triage_fixture(false, false, |_, _| {});
+        let json_report = |(lines, _, _): (Vec<String>, u8, usize)| {
+            serde_json::from_str::<Value>(&lines.join("\n")).unwrap()
+        };
+        for head in ["K/2", "K/3"] {
+            let combined = &report["heads"][head];
+            assert_eq!(combined["settings"], json_report(settings::run_live(&mut individual, head, false, true).unwrap()));
+            assert_eq!(combined["network"], json_report(network::run_live(&mut individual, head, true).unwrap()));
+            assert_eq!(combined["premises"], json_report(premises::run_live(&mut individual, head, true).unwrap()));
+            assert_eq!(combined["restructure"], json_report(stage::run_live(&mut individual, head, stage::Stage::Restructure, true).unwrap()));
+            let checked = check_model(&mut individual, head, &options, &served).unwrap();
+            let standalone = live_run(&served, checked, &options);
+            let blockers = standalone.status.blocking;
+            assert!(blockers > 0);
+            let faults: Vec<_> = standalone.diagnostics.iter().filter(|d| d.blocking()).map(|d| {
+                json!({"rule": d.rule, "card": d.address, "line": d.line()})
+            }).collect();
+            assert_eq!(combined["skip_shared"], json!({"ok": false, "faults": faults, "blockers": blockers}));
+        }
+        let single = triage::run_live(&mut individual, &served, None, Some("K/2"), None, false).unwrap();
+        assert_eq!(single["heads"]["K/2"], report["heads"]["K/2"]);
+        assert_eq!(single["heads"].as_object().unwrap().len(), 1);
+        let all = triage::run_live(&mut individual, &served, Some("K"), None, None, false).unwrap();
+        assert_eq!(all["heads"].as_object().unwrap().len(), 3);
+        assert_eq!(all["heads"]["K/4"]["network"]["ok"], false);
+        assert_eq!(all["ok"], true);
+    }
+
+    #[test]
+    fn post_triage_splits_limited_model_reads_and_refuses_revision_drift() {
+        use crate::post_digest::triage;
+
+        let served = Served {
+            contract: crate::contract::Contract::built_in(&Limits::default()),
+            revision: 7,
+            identity: json!({"id": "archive"}),
+        };
+        let heads = ["K/3".to_owned()];
+        let mut limited = triage_fixture(true, false, |_, _| {});
+        let report = triage::run_live(&mut limited, &served, Some("K"), None, Some(&heads), false).unwrap();
+        assert_eq!(report["heads"].as_object().unwrap().len(), 1);
+        assert_eq!(report["heads"]["K/3"]["level"], "formal");
+        let mut drifting = triage_fixture(true, true, |_, _| {});
+        let error = triage::run_live(&mut drifting, &served, Some("K"), None, None, true).unwrap_err();
+        assert!(error.to_string().contains("changing read view"));
+    }
 
     #[test]
     fn draft_envelope_keeps_its_first_line_requirement_and_error() {
@@ -3757,13 +4384,20 @@ mod tests {
         cache.identity = id_a.clone();
         cache.revision = 42;
         cache.valid = true;
+        cache.has_full_titles = true;
+        cache.scoped_trees.insert("K".to_string(), (true, 7));
+        cache.register_parts = Some(HashSet::new());
         assert!(!cache.matches(&id_b, 42));
         assert!(!cache.valid, "identity mismatch must invalidate cache");
+        assert!(!cache.has_full_titles && cache.scoped_trees.is_empty() && cache.register_parts.is_none());
         // Different revision at same identity misses and invalidates
         cache.identity = id_a.clone();
         cache.revision = 42;
         cache.valid = true;
+        cache.scoped_trees.insert("K".to_string(), (true, 7));
+        cache.register_parts = Some(HashSet::new());
         assert!(!cache.matches(&id_a, 43));
         assert!(!cache.valid, "revision mismatch must invalidate cache");
+        assert!(cache.scoped_trees.is_empty() && cache.register_parts.is_none());
     }
 }

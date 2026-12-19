@@ -2,13 +2,12 @@
 //! (docs/digest-card-layers-proposal.md, proposal 7): the Literature Card index and the structure
 //! Card. A digest writes only the Literature tree (docs/literature-only-digest-design.md); the
 //! Topic bodies are zt-idea-grow's. The tool builds each frame from the manifest and the
-//! trees; one DeepSeek job writes the short texts as JSON; Opus gives only the thesis.
+//! book's tree. One DeepSeek job writes the short texts as JSON.
 //!
 //!   zt-digest skeleton -Step plan|apply -Staging <folder> -Work <folder> [-Audit <audit.json>]
 //!                      [-Thesis <text>] [-Decisions <decisions.json>] [-Apply]
 //!
-//! -Audit names an audit.json of the book; without it the tool runs the audit in-process into
-//! <Work>\audit (the script ran digest-audit.ps1). Every step prints compact JSON as its last line.
+//! -Audit is accepted for compatibility. Every step prints compact JSON as its last line.
 //!
 //!   plan   writes job.md (one section per group, the book's Model Cards with their levels, its
 //!          Event Cards, and the SELF-CHECK line
@@ -20,11 +19,13 @@ use crate::args::Args;
 use crate::organize::common::{self, Lazy, Sb, prop, pstr};
 use crate::ps::{self, CiMap, eq, field, is_in};
 use crate::util;
-use anyhow::Result;
+use crate::zt::Zt;
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
+use zt_check::mcp::{reply_error, reply_text, scope::is_topic_address};
 
 static SEMICOLON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[；;]").unwrap());
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
@@ -39,13 +40,12 @@ struct Params {
     step: String,
     staging: String,
     work: String,
-    audit: String,
     thesis: String,
     decisions: String,
     apply: bool,
 }
 
-/// What the book holds, from the manifest and the audit.
+/// What the book holds, from the manifest and one Literature tree read.
 struct Book {
     key: String,
     title: String,
@@ -54,6 +54,70 @@ struct Book {
     known: HashSet<String>,
     models: Vec<Value>,
     events: Vec<Value>,
+    structure: Option<Value>,
+    term_table: Option<String>,
+}
+
+impl Book {
+    fn from_tree(manifest: &Value, tree: &Value) -> Result<Self> {
+        let key = pstr(manifest, "citation_key");
+        if tree["root"].as_str() != Some(key.as_str())
+            || tree["workspace"] != "agent" || tree["zone"] != "literature"
+        {
+            bail!("no agent Literature tree `{key}`");
+        }
+        let cards = tree["cards"].as_array().context("incomplete skeleton tree read: missing cards")?;
+        if tree["complete"] != true {
+            bail!("incomplete skeleton tree read for `{key}`");
+        }
+        let groups: Vec<Value> = ps::pipe(prop(manifest, "groups")).into_iter().cloned().collect();
+        let anchors: Vec<String> = groups.iter().map(|g| format!("{key}/{}", pstr(g, "n"))).collect();
+        let mut known = HashSet::new();
+        let mut models = Vec::new();
+        let mut events = Vec::new();
+        for card in cards {
+            let address = card["address"].as_str().filter(|a| !a.is_empty())
+                .context("incomplete skeleton tree read: missing Card address")?;
+            if !is_topic_address(address) {
+                known.insert(address.to_owned());
+            }
+            match card["type"].as_str() {
+                Some("model") if pstr(card, "facet").is_empty() && pstr(card, "model_facet").is_empty() => {
+                    models.push(card.clone());
+                }
+                Some("event") => events.push(card.clone()),
+                _ => {}
+            }
+        }
+        // The audit catalogue listed both in lexical address order.
+        models.sort_by(|a, b| a["address"].as_str().cmp(&b["address"].as_str()));
+        events.sort_by(|a, b| a["address"].as_str().cmp(&b["address"].as_str()));
+
+        let first_anchor = format!("{key}/1");
+        let structure = cards.iter().find(|c| STRUCTURE.is_match(&pstr(c, "excerpt"))).or_else(|| {
+            // Older structure Cards have no marker. Look for the Side idea linking at least half of the anchors.
+            cards.iter().find(|c| {
+                eq(&pstr(c, "parent"), &first_anchor)
+                    && eq(&pstr(c, "edge"), "side")
+                    && eq(&pstr(c, "type"), "idea")
+                    && !TERM_TABLE.is_match(&pstr(c, "title"))
+                    && ps::pipe(prop(c, "links")).iter().filter(|l| is_in(&ps::s(l), &anchors)).count() * 2 >= anchors.len()
+            })
+        }).cloned();
+        let term_table = cards.iter().find(|c| TERM_TABLE.is_match(&pstr(c, "title"))).map(|c| pstr(c, "address"));
+        Ok(Self { key, title: pstr(manifest, "book_title"), groups, anchors, known, models, events, structure, term_table })
+    }
+
+    fn add_known_targets(&mut self, cards: &[(String, Value)]) {
+        for (requested, card) in cards {
+            // The former address list contained only exact addresses of agent Cards.
+            if !is_topic_address(requested)
+                && card["workspace"] == "agent" && card["address"].as_str() == Some(requested.as_str())
+            {
+                self.known.insert(requested.clone());
+            }
+        }
+    }
 }
 
 pub fn cli(argv: &[String]) -> Result<i32> {
@@ -64,20 +128,17 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         step,
         staging: common::mandatory(&a, "Staging")?,
         work: common::mandatory(&a, "Work")?,
-        audit: a.str("Audit"),
         thesis: a.str("Thesis"),
         decisions: a.str("Decisions"),
         apply: a.flag("Apply"),
     };
     let manifest = common::manifest(&p.staging)?;
     let key = pstr(&manifest, "citation_key");
-    let title = pstr(&manifest, "book_title");
+    let planning = p.step == "plan";
     let out = ps::join(&p.work, "out");
     let mut zt = Lazy::new();
-    // R328 (§15.2): the plan allocates the one skeleton job and the apply writes the structure Card,
-    // the Literature Card index and the Topic bodies. Both read the locked tree normally, and both
-    // stop before their first file or Card when the book's Literature tree is locked by the owner.
-    if p.step == "plan" || p.apply {
+    // R328 (§15.2): plan and live apply stop before their first file or Card on a locked tree.
+    if planning || p.apply {
         if let Some(refusal) = crate::lockcheck::preflight_strict(zt.get()?, "skeleton", &p.step, &key)? {
             return crate::lockcheck::stop("skeleton", &refusal);
         }
@@ -85,86 +146,105 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     std::fs::create_dir_all(&p.work)?;
     std::fs::create_dir_all(&out)?;
 
-    // --- what the book holds ---
-    let work_audit = ps::join(&p.work, "audit\\audit.json");
-    let candidate = if p.audit.is_empty() { work_audit.clone() } else { p.audit.clone() };
-    if usable_audit(&mut zt, &key, &candidate)? {
-        p.audit = candidate;
+    if planning {
+        let (book, cards) = read_book(zt.get()?, &manifest, None, false)?;
+        plan(&p, &book, &out, &cards)
     } else {
-        if !p.audit.is_empty() {
-            crate::util::emit_err(&format!("zt-digest skeleton: -Audit {} is stale or mismatched; rerunning audit", p.audit));
+        let file = ps::join(&out, "skeleton.json");
+        if !ps::exists(&file) {
+            util::print_line(&ps::json_compact(&json!({ "ok": false, "error": "no skeleton.json" })))?;
+            return Ok(0);
         }
-        p.audit = work_audit;
-        common::run_audit(zt.get()?, &key, &ps::parent(&p.audit))?;
+        let sk = common::read_json(&file)?;
+        let (book, cards) = read_book(zt.get()?, &manifest, Some(&sk), p.apply)?;
+        apply(&mut p, &book, &sk, &cards, zt.get()?)
     }
-    let audit_dir = ps::parent(&p.audit);
-    let audit = common::read_json(&p.audit)?;
-    let book = ps::at(&ps::pipe(&audit["books"]), 0);
-    let cards = ps::ps_items(&common::read_json(&ps::join(&audit_dir, "audit-cards.json"))?);
-    let mut known = HashSet::new();
-    for line in ps::read_lines(&ps::join(&audit_dir, "audit-addresses.txt"))? {
-        if !line.is_empty() {
-            known.insert(line.trim().to_string());
-        }
-    }
-    let groups: Vec<Value> = ps::pipe(prop(&manifest, "groups")).into_iter().cloned().collect();
-    let anchors: Vec<String> = groups.iter().map(|g| format!("{key}/{}", pstr(g, "n"))).collect();
-    let models: Vec<Value> = ps::ps_items(&book["models"]["list"]).into_iter().filter(|m| ps::truthy(&m["address"])).collect();
-    let events: Vec<Value> = cards.iter().filter(|c| eq(&field(c, "category"), "event") && eq(&field(c, "book"), &key)).cloned().collect();
-    let b = Book { key, title, groups, anchors, known, models, events };
-    if p.step == "plan" { plan(&p, &b, &out, &mut zt) } else { apply(&mut p, &b, &out, &mut zt) }
 }
 
-fn usable_audit(zt: &mut Lazy, key: &str, audit_path: &str) -> Result<bool> {
-    if !ps::exists(audit_path) {
-        return Ok(false);
+fn read_book(zt: &mut Zt, manifest: &Value, sk: Option<&Value>, write: bool) -> Result<(Book, HashMap<String, Value>)> {
+    let key = pstr(manifest, "citation_key");
+    let targets = sk.map(cited_targets).unwrap_or_default();
+    util::retry_changing_view(true, &[0, 0], |_| {}, || {
+        let tree = zt.call("get_tree", json!({ "tree": key }))?;
+        let revision = tree["archive_revision"].as_u64().context("incomplete skeleton tree read: missing archive revision")?;
+        let identity = &tree["archive_identity"];
+        if identity["id"].as_str().is_none_or(str::is_empty) {
+            bail!("incomplete skeleton tree read: missing archive identity");
+        }
+        let mut book = Book::from_tree(manifest, &tree)?;
+        let mut addresses = if sk.is_none() {
+            book.anchors.clone()
+        } else {
+            targets.iter().filter(|a| !is_topic_address(a) && !book.known.contains(*a)).cloned().collect()
+        };
+        if write && let Some(structure) = &book.structure {
+            // Read the edit base at the same revision used to identify the structure Card.
+            addresses.push(pstr(structure, "address"));
+        }
+        addresses.sort_unstable();
+        addresses.dedup();
+        let mut cards = HashMap::new();
+        if !addresses.is_empty() {
+            let resolved = read_skeleton_cards(zt, &addresses, revision, identity, sk.is_none())?;
+            if sk.is_some() {
+                book.add_known_targets(&resolved);
+            }
+            cards.extend(resolved);
+        }
+        Ok((book, cards))
+    })
+}
+
+// Keep the identity from each optional batch. The optional Card wrapper exposes only its revision.
+fn read_skeleton_cards(zt: &mut Zt, mut addresses: &[String], revision: u64, identity: &Value, required: bool) -> Result<Vec<(String, Value)>> {
+    let mut resolved = Vec::new();
+    let mut width = 64;
+    while !addresses.is_empty() {
+        let chunk = &addresses[..addresses.len().min(width)];
+        let mut reply = zt.request("get_cards", json!({"addresses": chunk, "view": "text"}))?;
+        let error = reply_error(&reply);
+        let mut view = match reply.pointer_mut("/result/structuredContent").filter(|v| !v.is_null()) {
+            Some(view) => view.take(),
+            None if error.is_some() => bail!("get_cards: {}", error.unwrap()),
+            None => serde_json::from_str(&reply_text(&reply)).context("invalid skeleton Card reply")?,
+        };
+        if let Some(error) = error {
+            if view["code"] == "read_limit" && chunk.len() > 1 {
+                width = chunk.len() / 2;
+                continue;
+            }
+            bail!("get_cards: {error}");
+        }
+        if view["archive_revision"].as_u64() != Some(revision) || &view["archive_identity"] != identity {
+            bail!("changing read view while reading skeleton Cards");
+        }
+        let Value::Array(rows) = view["cards"].take() else {
+            bail!("incomplete skeleton Card read: missing cards");
+        };
+        let missing = view["missing"].as_array().context("incomplete skeleton Card read: missing dispositions")?;
+        if view["complete"].as_bool() != Some(missing.is_empty()) || (required && !missing.is_empty()) {
+            bail!("incomplete skeleton Card read: missing {missing:?}");
+        }
+        let expected: HashSet<_> = chunk.iter().map(String::as_str).collect();
+        let mut accounted = HashSet::new();
+        fn requested(card: &Value) -> Option<&str> {
+            card["requested"].as_str().or_else(|| card["address"].as_str())
+        }
+        for at in rows.iter().map(requested).chain(missing.iter().map(Value::as_str)) {
+            if !at.is_some_and(|at| expected.contains(at) && accounted.insert(at)) {
+                bail!("incomplete skeleton Card read: invalid requested address");
+            }
+        }
+        if accounted != expected || rows.iter().any(|row| {
+            row["address"].as_str().is_none_or(str::is_empty)
+                || row["card_id"].as_str().is_none_or(str::is_empty)
+        }) {
+            bail!("incomplete skeleton Card read: missing requested address or Card identity");
+        }
+        resolved.extend(rows.into_iter().map(|card| (requested(&card).unwrap().to_owned(), card)));
+        addresses = &addresses[chunk.len()..];
     }
-    let dir = ps::parent(audit_path);
-    let cards_path = ps::join(&dir, "audit-cards.json");
-    let addr_path = ps::join(&dir, "audit-addresses.txt");
-    if !ps::exists(&cards_path) || !ps::exists(&addr_path) {
-        return Ok(false);
-    }
-    let Ok(audit) = common::read_json(audit_path) else {
-        return Ok(false);
-    };
-    if audit["complete"] != json!(true) || audit["skip_models"] != json!(false) {
-        return Ok(false);
-    }
-    let Some(exp_cards_sha) = audit["sidecars"]["cards_sha256"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(false);
-    };
-    let Some(exp_addr_sha) = audit["sidecars"]["addresses_sha256"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(false);
-    };
-    let Ok(cards_bytes) = std::fs::read(&cards_path) else {
-        return Ok(false);
-    };
-    let Ok(addr_bytes) = std::fs::read(&addr_path) else {
-        return Ok(false);
-    };
-    if crate::canon::sha256_hex(&cards_bytes) != exp_cards_sha || crate::canon::sha256_hex(&addr_bytes) != exp_addr_sha {
-        return Ok(false);
-    }
-    let books = ps::pipe(&audit["books"]);
-    if books.len() != 1 || !eq(&field(books[0], "key"), key) {
-        return Ok(false);
-    }
-    let Some(audit_rev) = audit["archive_revision"].as_u64() else {
-        return Ok(false);
-    };
-    let Some(audit_id) = audit["baseline"]["evidence"]["archive"]["id"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(false);
-    };
-    let client = zt.get()?;
-    let contract_view = client.call("get_cards", json!({ "addresses": [], "view": "text" }))?;
-    let Some(live_rev) = contract_view["archive_revision"].as_u64() else {
-        return Ok(false);
-    };
-    let identity_view = client.archive_view()?;
-    let id_rev = identity_view["archive_revision"].as_u64();
-    let live_id = identity_view["archive_identity"]["id"].as_str();
-    Ok(live_rev == audit_rev && id_rev == Some(audit_rev) && live_id == Some(audit_id))
+    Ok(resolved)
 }
 
 fn level_name(level: &Value, other: &str) -> String {
@@ -188,15 +268,8 @@ fn self_check(staging: &str, work: &str) -> String {
     format!("SELF-CHECK: `zt-digest skeleton -Step apply -Staging \"{staging}\" -Work \"{work}\"`（不要加 -Apply）")
 }
 
-fn plan(p: &Params, b: &Book, out: &str, zt: &mut Lazy) -> Result<i32> {
+fn plan(p: &Params, b: &Book, out: &str, by_address: &HashMap<String, Value>) -> Result<i32> {
     let key = &b.key;
-    let addresses: Vec<String> = b.anchors.clone();
-    let calls: Vec<(&str, Value)> = addresses.iter().map(|a| ("get_card", json!({ "at": a }))).collect();
-    let read = if calls.is_empty() { Vec::new() } else { common::reads(zt.get()?, &calls)? };
-    let mut by_address: CiMap<Value> = CiMap::new();
-    for c in read {
-        by_address.insert(&pstr(&c, "address"), c);
-    }
     let none = Value::Null;
     let mut sb = Sb::new();
     sb.line(format!("# 骨架任务：《{}》", b.title)).blank().line(format!("把结果写入 `{}`。", ps::join(out, "skeleton.json"))).blank();
@@ -258,6 +331,28 @@ fn links(text: &str) -> Vec<(String, String)> {
     out
 }
 
+fn address_list(row: &Value, name: &str) -> Vec<String> {
+    row.get(name).and_then(Value::as_array).into_iter().flatten()
+        .map(ps::s).filter(|a| !a.trim().is_empty()).collect()
+}
+
+/// The targets whose existence `check` tests. Anchors and model references are checked against
+/// the book's own lists, and Topic bodies are refused in their entirety.
+fn cited_targets(sk: &Value) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    for (section, name) in [("chapters", "says"), ("argument", "adds"), ("models", "shows")] {
+        for row in ps::pipe(&sk[section]) {
+            targets.extend(links(&field(row, name)).into_iter().map(|(_, target)| target));
+        }
+    }
+    for (section, name) in [("argument", "key_cards"), ("events", "supports")] {
+        for row in ps::pipe(&sk[section]) {
+            targets.extend(address_list(row, name));
+        }
+    }
+    targets
+}
+
 /// An argument line of the structure Card.
 struct Argument {
     anchor: String,
@@ -281,7 +376,7 @@ fn check(sk: &Value, b: &Book) -> Checked {
             problems.push(format!("{at}: invalid link syntax ({fault:?})"));
         }
         for (raw, target) in links(text) {
-            if !b.known.contains(&target) {
+            if is_topic_address(&target) || !b.known.contains(&target) {
                 problems.push(format!("{at}: {raw} does not exist"));
             }
         }
@@ -340,14 +435,7 @@ fn check(sk: &Value, b: &Book) -> Checked {
         if adds.is_empty() {
             problems.push(format!("{anchor}: argument adds is empty"));
         }
-        let raw_keys: Vec<String> = if a.get("key_cards").is_some_and(Value::is_array) {
-            strings(a.get("key_cards").unwrap_or(&Value::Null))
-                .into_iter()
-                .filter(|k| !k.trim().is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let raw_keys = address_list(a, "key_cards");
         if raw_keys.len() > 3 {
             problems.push(format!("{anchor}: more than 3 key_cards ({})", raw_keys.len()));
         }
@@ -448,14 +536,7 @@ fn check(sk: &Value, b: &Book) -> Checked {
                 problems.push(format!("events: duplicate event `{address}`"));
                 continue;
             }
-            let raw_supports: Vec<String> = if e.get("supports").is_some_and(Value::is_array) {
-                strings(e.get("supports").unwrap_or(&Value::Null))
-                    .into_iter()
-                    .filter(|k| !k.trim().is_empty())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let raw_supports = address_list(e, "supports");
             if raw_supports.len() > 3 {
                 problems.push(format!("{address}: more than 3 supports ({})", raw_supports.len()));
             }
@@ -526,15 +607,21 @@ fn structure_body(marker: &str, key: &str, c: &Checked) -> Result<String> {
     Ok(sb.0.trim_end().to_string())
 }
 
-fn apply(p: &mut Params, b: &Book, out: &str, zt: &mut Lazy) -> Result<i32> {
-    let key = &b.key;
-    let file = ps::join(out, "skeleton.json");
-    if !ps::exists(&file) {
-        util::print_line(&ps::json_compact(&json!({ "ok": false, "error": "no skeleton.json" })))?;
-        return Ok(0);
+fn guarded_edit(at: &str, card: &Value, title: Option<&str>, body: &str) -> Result<Value> {
+    if card["address"].as_str() != Some(at) {
+        bail!("edit base for `{at}` resolved to a different Card");
     }
-    let sk = common::read_json(&file)?;
-    let c = check(&sk, b);
+    let base = card["text"].as_str().with_context(|| format!("missing raw edit base for `{at}`"))?;
+    let mut arguments = json!({ "at": at, "base": base, "body": body });
+    if let Some(title) = title {
+        arguments["title"] = json!(title);
+    }
+    Ok(json!({ "tool": "edit_card", "arguments": arguments }))
+}
+
+fn apply(p: &mut Params, b: &Book, sk: &Value, cards: &HashMap<String, Value>, zt: &mut Zt) -> Result<i32> {
+    let key = &b.key;
+    let c = check(sk, b);
     if !c.problems.is_empty() {
         util::print_line(&ps::json_compact(&json!({ "ok": false, "problems": c.problems })))?;
         return Ok(0);
@@ -544,25 +631,8 @@ fn apply(p: &mut Params, b: &Book, out: &str, zt: &mut Lazy) -> Result<i32> {
     if p.thesis.is_empty() && !p.decisions.is_empty() && ps::exists(&p.decisions) {
         p.thesis = field(&common::read_json(&p.decisions)?, "thesis");
     }
-    let tree = common::read_first(zt.get()?, "get_tree", json!({ "tree": key }))?;
-    let tree_cards = ps::each(prop(&tree, "cards"));
-    let mut structure = tree_cards.iter().find(|x| STRUCTURE.is_match(&pstr(x, "excerpt"))).copied();
-    // A structure Card of an older digest has no marker line: a Side successor of <key>/1 that links
-    // at least half of the anchors (and is no anchor, model, event, or term table).
-    if structure.is_none() {
-        structure = tree_cards
-            .iter()
-            .find(|x| {
-                eq(&pstr(x, "parent"), &format!("{key}/1"))
-                    && eq(&pstr(x, "edge"), "side")
-                    && eq(&pstr(x, "type"), "idea")
-                    && !TERM_TABLE.is_match(&pstr(x, "title"))
-                    && ps::pipe(prop(x, "links")).iter().filter(|l| is_in(&ps::s(l), &b.anchors)).count() * 2 >= b.anchors.len()
-            })
-            .copied();
-    }
     if p.thesis.trim().is_empty() {
-        p.thesis = match structure {
+        p.thesis = match &b.structure {
             Some(s) => pstr(s, "title"),
             None => format!("《{}》的论证结构", b.title),
         };
@@ -571,15 +641,20 @@ fn apply(p: &mut Params, b: &Book, out: &str, zt: &mut Lazy) -> Result<i32> {
     let body = structure_body(&marker, key, &c)?;
     let mut written = Map::new();
     if p.apply {
-        let call = match structure {
-            Some(s) => json!({ "tool": "edit_card", "arguments": { "at": pstr(s, "address"), "title": p.thesis, "body": body } }),
+        let call = match &b.structure {
+            Some(s) => {
+                let at = pstr(s, "address");
+                let card = cards.get(&at).with_context(|| format!("missing structure Card `{at}`"))?;
+                guarded_edit(&at, card, Some(&p.thesis), &body)?
+            }
             None => json!({ "tool": "create_successor", "arguments": { "at": format!("{key}/1"), "kind": "side", "title": p.thesis, "body": body } }),
         };
-        let lines = common::write_all(zt.get()?, &[call])?;
+        let lines = common::write_all(zt, &[call])?;
         let structure_at = common::first_ok(&lines);
         written.insert("structure".into(), json!(structure_at));
-        // The Literature Card: the index, the structure Card, and the document line it had.
-        let root = common::read_first(zt.get()?, "get_card", json!({ "at": key }))?;
+        // Writing the structure can update the root's generated reverse links. Read the root
+        // afterwards and use that same read for its document lines and the edit's raw base.
+        let root = common::read_first(zt, "get_card", json!({ "at": key }))?;
         let root_body = pstr(&root, "body");
         let docs: Vec<&str> = root_body.split('\n').filter(|l| DOCUMENT.is_match(l)).collect();
         let mut index = Sb::new();
@@ -593,14 +668,14 @@ fn apply(p: &mut Params, b: &Book, out: &str, zt: &mut Lazy) -> Result<i32> {
             index.line(format!("- 第 {} 组（{}）：{text} → [[{a}]]", pstr(g, "n"), pstr(g, "chapter")));
         }
         index.blank().line(format!("全书的论证结构见 [[{structure_at}]]。"));
-        if let Some(t) = tree_cards.iter().find(|x| TERM_TABLE.is_match(&pstr(x, "title"))) {
-            index.line(format!("本书的术语见 [[{}]]。", pstr(t, "address")));
+        if let Some(t) = &b.term_table {
+            index.line(format!("本书的术语见 [[{t}]]。"));
         }
         if !docs.is_empty() {
             index.blank().line(docs.join("\n"));
         }
-        let calls = vec![json!({ "tool": "edit_card", "arguments": { "at": key, "body": index.0.trim_end() } })];
-        common::write_all(zt.get()?, &calls)?;
+        let root_edit = guarded_edit(key, &root, None, index.0.trim_end())?;
+        common::write_all(zt, &[root_edit])?;
         written.insert("literature".into(), json!(key));
     }
     let last = json!({
@@ -624,7 +699,105 @@ mod tests {
             known: ["K/1", "K/2", "K/1|a", "K/2|a", "K/1|b", "K/2|b", "5/1", "5/2"].iter().map(|s| s.to_string()).collect(),
             models: vec![json!({ "address": "K/1|a", "level": "concept", "title": "模型" })],
             events: vec![json!({ "address": "K/2|a", "category": "event", "book": "K" })],
+            structure: None,
+            term_table: None,
         }
+    }
+
+    #[test]
+    fn book_facts_come_from_the_manifest_and_tree_summary() {
+        let manifest = json!({ "citation_key": "K", "book_title": "书", "groups": [{ "n": 1 }, { "n": 2 }] });
+        let mut tree = json!({
+            "root": "K", "workspace": "agent", "zone": "literature", "complete": true, "archive_revision": 19,
+            "cards": [
+                { "address": "K", "type": "idea", "title": "索引" },
+                { "address": "K/1", "type": "idea" },
+                { "address": "K/1|a", "type": "model", "facet": null, "level": "concept", "title": "概念" },
+                { "address": "K/1|a|a", "type": "model", "facet": "setting", "title": "设定" },
+                { "address": "K/1|a|b", "type": "model", "model_facet": "results", "title": "结论" },
+                { "address": "K/1|b", "type": "idea", "parent": "K/1", "edge": "side", "title": "术语表", "links": ["K/1", "K/2"] },
+                { "address": "K/1|c", "type": "idea", "parent": "K/1", "edge": "side", "title": "旧结构", "links": ["K/2"] },
+                { "address": "K/2", "type": "idea" },
+                { "address": "K/2|a", "type": "event", "title": "事件二", "links": ["K/2", "Other/1"] },
+                { "address": "K/10|a", "type": "event", "title": "事件十", "links": ["K/1"] },
+                { "address": "K/10|b", "type": "model", "level": "formal", "title": "形式" },
+                { "address": "K/10|c", "type": "idea", "title": "论证结构", "excerpt": "本卡是《书》的结构卡：按阅读顺序列出论证。" }
+            ]
+        });
+        let facts = Book::from_tree(&manifest, &tree).unwrap();
+        assert_eq!(facts.title, "书");
+        assert_eq!(facts.anchors, ["K/1", "K/2"]);
+        assert_eq!(facts.models.iter().map(|m| (pstr(m, "title"), pstr(m, "level"))).collect::<Vec<_>>(),
+            [("形式".to_owned(), "formal".to_owned()), ("概念".to_owned(), "concept".to_owned())]);
+        assert_eq!(facts.events.len(), 2);
+        assert_eq!(facts.events[0]["address"], "K/10|a");
+        assert_eq!(facts.events[1]["title"], "事件二");
+        assert_eq!(facts.events[1]["links"], json!(["K/2", "Other/1"]));
+        assert!(facts.known.contains("K/1|a|a"));
+        assert!(!facts.known.contains("Other/1"));
+        assert_eq!(facts.structure.unwrap()["address"], "K/10|c");
+        assert_eq!(facts.term_table.as_deref(), Some("K/1|b"));
+
+        tree["cards"].as_array_mut().unwrap().pop().unwrap();
+        let legacy = Book::from_tree(&manifest, &tree).unwrap();
+        assert_eq!(legacy.structure.unwrap()["address"], "K/1|c");
+    }
+
+    #[test]
+    fn scoped_targets_use_exact_live_agent_addresses_and_still_refuse_topic_key_cards_and_supports() {
+        let sk = json!({
+            "chapters": [{ "anchor": "K/1", "says": "见 [[Other/1]]。" }, { "anchor": "K/2", "says": "见 [[6/2]]。" }],
+            "argument": [
+                { "anchor": "K/1", "adds": "承接 [[均衡@Other/1]]。", "key_cards": ["Other/1", "K/1|b", "6/2"] },
+                { "anchor": "K/2", "adds": "第二组。", "key_cards": ["other/1", "Human/1", " "] }
+            ],
+            "models": [{ "address": "K/1|a", "shows": "依赖 [[Missing/3]]。", "builds_on": ["K/1|a"] }],
+            "events": [{ "address": "K/2|a", "supports": ["Other/1", "6/2"] }]
+        });
+        let mut facts = book();
+        let targets = cited_targets(&sk);
+        assert_eq!(targets.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["6/2", "Human/1", "K/1|b", "Missing/3", "Other/1", "other/1"]);
+        let external = targets.iter().filter(|a| !facts.known.contains(*a)).map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(external, ["6/2", "Human/1", "Missing/3", "Other/1", "other/1"]);
+        // get_cards reports Missing/3 in `missing`, with no corresponding resolved row.
+        facts.add_known_targets(&[
+            ("6/2".into(), json!({ "address": "6/2", "workspace": "agent" })),
+            ("Human/1".into(), json!({ "address": "Human/1", "workspace": "human" })),
+            ("Other/1".into(), json!({ "address": "Other/1", "workspace": "agent" })),
+            ("other/1".into(), json!({ "address": "Other/1", "workspace": "agent" })),
+        ]);
+        assert!(!facts.known.contains("6/2"));
+        assert!(facts.known.contains("Other/1"));
+        let checked = check(&sk, &facts);
+        for problem in [
+            "K/1: key_card `[[6/2]]` is invalid or unknown",
+            "K/2: key_card `[[other/1]]` is invalid or unknown",
+            "K/2: key_card `[[Human/1]]` is invalid or unknown",
+            "K/1|a: [[Missing/3]] does not exist",
+            "K/2: [[6/2]] does not exist",
+            "K/2|a: support `[[6/2]]` is invalid or unknown",
+        ] {
+            assert!(checked.problems.iter().any(|p| p == problem), "{problem}: {:?}", checked.problems);
+        }
+        assert!(!checked.problems.iter().any(|p| p.contains("Other/1")), "{:?}", checked.problems);
+        assert_eq!(checked.argument[0].key, ["Other/1", "K/1|b"]);
+    }
+
+    #[test]
+    fn both_existing_card_edits_carry_the_exact_raw_text() {
+        let structure = json!({ "address": "K/1|c", "body": "旧结构。", "text": "# 旧结构\r\n\r\n旧结构。\r\n" });
+        let root = json!({ "address": "K", "body": "原书文档：[[K/1]]", "text": "# 旧索引\n\n原书文档：[[K/1]]\n\n" });
+        let structure_edit = guarded_edit("K/1|c", &structure, Some("论点"), "新结构。").unwrap();
+        let root_edit = guarded_edit("K", &root, None, "新索引。\n\n原书文档：[[K/1]]").unwrap();
+        assert_eq!(structure_edit, json!({ "tool": "edit_card", "arguments": {
+            "at": "K/1|c", "title": "论点", "base": structure["text"], "body": "新结构。"
+        } }));
+        assert_eq!(root_edit, json!({ "tool": "edit_card", "arguments": {
+            "at": "K", "base": root["text"], "body": "新索引。\n\n原书文档：[[K/1]]"
+        } }));
+        assert!(guarded_edit("K", &json!({ "address": "K", "body": "旧索引。" }), None, "新索引。").is_err());
+        assert!(guarded_edit("K", &structure, None, "新索引。").is_err());
     }
 
     // The index line's sentences are measured with its group label and arrow link, so the writer shortens says itself.

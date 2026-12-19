@@ -1,6 +1,7 @@
 // node imports.mjs plan <modelHead> [--json]
 // node imports.mjs apply <modelHead> [--only <root,root,...>]
 // node imports.mjs check <modelHead> [--json]
+// node imports.mjs check-plan <modelHead> [--json]
 // Lets one model use other models' building blocks without copying them (#205,
 // docs/model-shared-blocks-proposal.md). A building block is imported by a line of the Model Card's
 // **引入** section: `单卡 [[X]]` takes the Card X, `整块 [[X]]` takes X with every part under its Side
@@ -247,7 +248,7 @@ export function rewrite(body, changes) {
 }
 
 /** The gate: faults that keep the model's imports from being right, and advice. */
-export function audit(m) {
+export function audit(m, p = propose(m)) {
   const b = m.build || {}
   const faults = [
     ...(b.import_target || []).map((f) => ({ kind: 'import target', target: f.target, fix: f.fix })),
@@ -256,7 +257,6 @@ export function audit(m) {
       .map((c) => ({ kind: 'outside premise', target: c.to, fix: `${c.from} rests on ${c.to} of ${c.card.models[0]}: import it (plan proposes the line)` })),
     ...(m.imports || []).filter((i) => i.mode === 'legacy').map((i) => ({ kind: 'legacy share', target: i.root, fix: `${i.root} is shared by a （共用） line: write it as an import line (plan proposes it)` })),
   ]
-  const p = propose(m)
   const advice = [
     ...(b.tolerated || []).map((t) => ({ kind: 'tolerated', target: t.premise?.address, fix: `${t.part} rests on ${t.premise?.address}, which stays in its home model: a reader leaves this model there` })),
     ...p.advice,
@@ -265,53 +265,75 @@ export function audit(m) {
   return { head: m.head?.address, ok: faults.length === 0, faults, advice }
 }
 
-async function main() {
-  const [step, head, ...rest] = process.argv.slice(2)
-  if (!['plan', 'apply', 'check'].includes(step) || !head) {
-    console.error('usage: node imports.mjs plan|apply|check <modelHead> [--json] [--only root,...]')
-    process.exit(2)
+export async function runImports([step, head, ...rest], { client, stdout = console.log, stderr = console.error } = {}) {
+  if (!['plan', 'apply', 'check', 'check-plan'].includes(step) || !head) {
+    stderr('usage: node imports.mjs plan|apply|check|check-plan <modelHead> [--json] [--only root,...]')
+    return 2
   }
-  const { reads, writes, model } = await import('./zt.mjs')
+  const { reads, writes, model } = client ?? await import('./zt.mjs')
   const m = model(head)
-  if (!m.head || m.head.address !== head) {
-    console.error(`${head} is not a Model Card${m.head ? `: it belongs to the model ${m.head.address}; give that address` : ''}`)
-    process.exit(2)
+  if (!m?.head || m.head.address !== head) {
+    stderr(`${head} is not a Model Card${m?.head ? `: it belongs to the model ${m.head.address}; give that address` : ''}`)
+    return 2
   }
   const json = rest.includes('--json')
+  if (step === 'check-plan') {
+    const plan = propose(m)
+    stdout(JSON.stringify({ check: audit(m, plan), plan }, null, 2))
+    return 0
+  }
   if (step === 'check') {
     const r = audit(m)
-    if (json) console.log(JSON.stringify(r, null, 2))
+    if (json) stdout(JSON.stringify(r, null, 2))
     else {
-      for (const f of r.faults) console.log(`fault (${f.kind}): ${f.fix}`)
-      for (const a of r.advice) console.log(`advice (${a.kind}): ${a.fix}`)
-      console.log(r.ok ? `imports: ${head} takes what it uses from other models by import lines` : `imports: ${r.faults.length} fault(s); run plan, then apply`)
+      for (const f of r.faults) stdout(`fault (${f.kind}): ${f.fix}`)
+      for (const a of r.advice) stdout(`advice (${a.kind}): ${a.fix}`)
+      stdout(r.ok ? `imports: ${head} takes what it uses from other models by import lines` : `imports: ${r.faults.length} fault(s); run plan, then apply`)
     }
-    process.exit(r.ok ? 0 : 1)
+    return r.ok ? 0 : 1
   }
   const p = propose(m)
   if (step === 'plan') {
-    if (json) console.log(JSON.stringify(p, null, 2))
+    if (json) stdout(JSON.stringify(p, null, 2))
     else {
-      for (const c of p.changes) console.log(`${c.why}: ${c.mode} [[${c.root}]]${c.absorbed.length ? ` (absorbs ${c.absorbed.join(', ')})` : ''}`)
-      for (const x of p.manual) console.log(`by hand (${x.kind}): ${x.fix}`)
-      for (const x of p.advice) console.log(`advice (${x.kind}): ${x.fix}`)
-      console.log(p.changes.length ? `${p.changes.length} import line(s) to write: node imports.mjs apply ${head}` : 'nothing to import')
+      for (const c of p.changes) stdout(`${c.why}: ${c.mode} [[${c.root}]]${c.absorbed.length ? ` (absorbs ${c.absorbed.join(', ')})` : ''}`)
+      for (const x of p.manual) stdout(`by hand (${x.kind}): ${x.fix}`)
+      for (const x of p.advice) stdout(`advice (${x.kind}): ${x.fix}`)
+      stdout(p.changes.length ? `${p.changes.length} import line(s) to write: node imports.mjs apply ${head}` : 'nothing to import')
     }
-    process.exit(0)
+    return 0
   }
   const tree = head.split('/')[0]
   const locked = reads([{ tool: 'list_trees', arguments: {} }])[0].trees.some((t) => t.tree === tree && t.locked)
-  if (locked) { console.error(`${tree} is locked: ask the owner to unlock it`); process.exit(1) }
+  if (locked) { stderr(`${tree} is locked: ask the owner to unlock it`); return 1 }
   const onlyAt = rest.indexOf('--only')
   const only = onlyAt >= 0 ? new Set((rest[onlyAt + 1] || '').split(',').filter(Boolean)) : null
   const changes = p.changes.filter((c) => !only || only.has(c.root))
-  if (!changes.length) { console.log('nothing to write'); process.exit(0) }
-  const card = reads([{ tool: 'get_card', arguments: { at: head } }])[0]
-  const r = writes([{ tool: 'edit_card', arguments: { at: head, body: rewrite(card.body, changes) } }], [head])
-  if (r.errors.length) { console.error(r.errors.join('\n')); process.exit(1) }
+  if (!changes.length) { stdout('nothing to write'); return 0 }
+  const observed = reads([{ tool: 'get_card', arguments: { at: head } }])
+  const [card] = observed
+  if (observed.length !== 1 || card?.address !== head || typeof card.body !== 'string'
+      || typeof card.text !== 'string' || !card.text || card.term_links === 'label') {
+    stderr(`no raw Card text for ${head}`)
+    return 1
+  }
+  const plannedArchive = m.archive_identity
+  const currentArchive = card.archive_identity
+  const archiveChanged = (plannedArchive != null || currentArchive != null)
+    && (typeof plannedArchive?.id !== 'string' || plannedArchive.id !== currentArchive?.id
+      || typeof plannedArchive.path !== 'string' || plannedArchive.path !== currentArchive?.path)
+  if (card.body !== m.head.body || typeof card.title !== 'string' || card.title !== m.head.title
+      || typeof m.head.card_id !== 'string' || !m.head.card_id || card.card_id !== m.head.card_id
+      || !Number.isSafeInteger(m.archive_revision) || card.archive_revision !== m.archive_revision
+      || archiveChanged) {
+    stderr(`${head} changed since planning; run plan again`)
+    return 1
+  }
+  const r = writes([{ tool: 'edit_card', arguments: { at: head, base: card.text, body: rewrite(card.body, changes) } }], [head])
+  if (r.errors.length || r.ok !== 1) { stderr(r.errors.join('\n') || `no confirmed write for ${head}`); return 1 }
   const after = audit(model(head))
-  console.log(`wrote ${changes.length} import line(s); tolerated ${(m.build.tolerated || []).length} -> ${after.advice.filter((a) => a.kind === 'tolerated').length}; ${after.ok ? 'check passes' : `${after.faults.length} fault(s) left: run plan again`}`)
-  process.exit(after.ok ? 0 : 1)
+  stdout(`wrote ${changes.length} import line(s); tolerated ${(m.build.tolerated || []).length} -> ${after.advice.filter((a) => a.kind === 'tolerated').length}; ${after.ok ? 'check passes' : `${after.faults.length} fault(s) left: run plan again`}`)
+  return after.ok ? 0 : 1
 }
 
-if (import.meta.main) main()
+if (import.meta.main) process.exitCode = await runImports(process.argv.slice(2))

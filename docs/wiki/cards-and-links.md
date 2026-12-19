@@ -15,7 +15,7 @@ paths:
   - "tests/term_links.rs"
   - "tests/term_lifecycle.rs"
 synced: cbd3c82ebe3b
-updated: 2026-12-08
+updated: 2026-12-19
 ---
 
 # Cards, Workspaces and Links
@@ -162,6 +162,8 @@ The rules for each type:
 `model::set` (in `src/model.rs`) also clears `model_level` and `math_form` when a Card stops being a Model Card head, and clears `hub_level` when it stops being a Hub Card. `ops::resolve_term` clears `term_name` when a Card stops being a Term Card, unless the same combined edit sets a term.
 
 ### Term structure and roles (`src/term.rs`)
+
+The subtree read combines the indexed descendant range with the exact-root predicate `location = ?3 OR citation_key = ?3`. Local Term-link fault checks constrain the indexed `links.source` to the root and source-tree ranges in SQL before grouping occurrences (P2-D2).
 
 | Item | Signature | Behaviour and errors |
 |---|---|---|
@@ -518,6 +520,8 @@ Gaps: no unit test drives `Access::ensure_link_rewrites_allowed`, `tree_workspac
 - **Stale test message.** In `tests/card_types.rs`, the assertion message "the schema accepts only the three Card types" predates Finding and Hub Cards; the check itself (refusing `fact`) is still right.
 
 ## Change history
+
+- `2026-12-19` — **zt 0.82.0**: P2-D2 pushes exact Term-root and local source-tree matching into indexed SQL.
 
 - `2026-12-08` — Added `LinkLifecycle::broken_link_count` (`src/link.rs`) to count broken links without constructing `BrokenLink` source-line rows for `/api/overview`.
 

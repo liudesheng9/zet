@@ -13,12 +13,12 @@
 
 use zt_check::mcp::scope::is_topic_address;
 use crate::canon;
-use crate::card::relatedness::{Relatedness, TokenizedDoc, pretokenize};
+use crate::card::relatedness::{CompactRelatedness, CompactScratch, Relatedness, TokenizedDoc, pretokenize};
 use crate::ps::s;
 use crate::zt::Zt;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The pack offers at most this many earlier Cards (D091, D286).
 pub(crate) const CANDIDATES: usize = 20;
@@ -173,10 +173,13 @@ fn match_register(answer: &Value, text: &str) -> Register {
 }
 
 /// Steady-revision batch cache for `earlier::build_with_cache`: holds the Literature title
-/// catalog rows, their pre-tokenized title documents, and the raw agent `get_register` response.
+/// catalog rows, title indexes keyed by the exclusion set, and the raw agent `get_register` response.
+/// The enclosing TreeCache binds these to one archive identity and revision.
 pub(crate) struct CatalogCache {
     pub(crate) catalog: Vec<Value>,
-    pub(crate) pretokenized: Vec<TokenizedDoc>,
+    pretokenized: Vec<TokenizedDoc>,
+    indexes: HashMap<BTreeSet<String>, (CompactRelatedness, usize)>,
+    scratch: CompactScratch,
     pub(crate) raw_register: Option<Value>,
 }
 
@@ -191,8 +194,29 @@ impl CatalogCache {
         Self {
             catalog,
             pretokenized,
+            indexes: HashMap::new(),
+            scratch: CompactScratch::default(),
             raw_register: None,
         }
+    }
+
+    fn rank_titles(
+        &mut self,
+        query: &str,
+        exclude: &BTreeSet<String>,
+        register: &BTreeMap<String, Vec<String>>,
+    ) -> Ranked {
+        let (model, corpus) = self.indexes.entry(exclude.clone()).or_insert_with(|| {
+            CompactRelatedness::from_pretokenized(&self.pretokenized, KEEP, |id| !exclude.contains(id))
+        });
+        let mut found: Vec<_> = model.rank_text_scored(query, MATCH_CAP, &mut self.scratch)
+            .into_iter().map(|(id, _)| id).collect();
+        let mut ranking = "tfidf";
+        if found.is_empty() && *corpus > 0 {
+            found = model.overlap(query, MATCH_CAP);
+            ranking = "overlap";
+        }
+        select_titles(&self.catalog, found, *corpus, ranking, register)
     }
 }
 
@@ -278,23 +302,20 @@ pub(crate) fn build_with_cache(
     );
     register.targets.retain(|address, _| !is_topic_address(address));
     let owned_catalog;
-    let (catalog, pretokenized) = match cache.as_deref() {
-        Some(cached) => (cached.catalog.as_slice(), Some(cached.pretokenized.as_slice())),
+    let (catalog, ranked) = match cache {
+        Some(cached) => {
+            let ranked = cached.rank_titles(&text, &request.exclude, &register.targets);
+            (cached.catalog.as_slice(), ranked)
+        }
         None => {
             owned_catalog = rows(trees)
                 .into_iter()
                 .filter(|row| !is_topic_address(&s(&row["address"])))
                 .collect::<Vec<Value>>();
-            (owned_catalog.as_slice(), None)
+            let ranked = rank_titles(&owned_catalog, &text, &request.exclude, &register.targets);
+            (owned_catalog.as_slice(), ranked)
         }
     };
-    let ranked = rank_titles_with_cache(
-        catalog,
-        pretokenized,
-        &text,
-        &request.exclude,
-        &register.targets,
-    );
     let mut attempt = 0;
     let cards = loop {
         attempt += 1;
@@ -358,24 +379,9 @@ fn rank_titles(
     exclude: &BTreeSet<String>,
     register: &BTreeMap<String, Vec<String>>,
 ) -> Ranked {
-    rank_titles_with_cache(catalog, None, query, exclude, register)
-}
-
-fn rank_titles_with_cache(
-    catalog: &[Value],
-    pretokenized: Option<&[TokenizedDoc]>,
-    query: &str,
-    exclude: &BTreeSet<String>,
-    register: &BTreeMap<String, Vec<String>>,
-) -> Ranked {
-    let (model, corpus) = match pretokenized {
-        Some(docs) => Relatedness::from_pretokenized(docs, KEEP, |id| !exclude.contains(id)),
-        None => {
-            let documents = catalog_documents(catalog, exclude);
-            let len = documents.len();
-            (Relatedness::new(&documents, KEEP), len)
-        }
-    };
+    let documents = catalog_documents(catalog, exclude);
+    let corpus = documents.len();
+    let model = Relatedness::new(&documents, KEEP);
     let mut found = model.rank_text(query, MATCH_CAP, |id| exclude.contains(id));
     let mut ranking = "tfidf";
     if found.is_empty() && corpus > 0 {
@@ -384,6 +390,16 @@ fn rank_titles_with_cache(
         found = model.overlap(query, MATCH_CAP, |id| exclude.contains(id));
         ranking = "overlap";
     }
+    select_titles(catalog, found, corpus, ranking, register)
+}
+
+fn select_titles(
+    catalog: &[Value],
+    found: Vec<String>,
+    corpus: usize,
+    ranking: &'static str,
+    register: &BTreeMap<String, Vec<String>>,
+) -> Ranked {
     let capped = found.len() >= MATCH_CAP;
     let matches = found.len();
     let mut read: Vec<String> = found.iter().take(POOL).cloned().collect();
@@ -1133,7 +1149,7 @@ mod tests {
             ]
         });
         let trees = vec![tree];
-        let cache = CatalogCache::from_trees(&trees);
+        let mut cache = CatalogCache::from_trees(&trees);
         let raw_reg = json!({
             "register": "索引/0",
             "title": "概念注册表",
@@ -1151,17 +1167,44 @@ mod tests {
                 exclude.insert(a.to_string());
             }
             let uncached = rank_titles(&cache.catalog, "剩余控制权", &exclude, &reg.targets);
-            let cached = rank_titles_with_cache(
-                &cache.catalog,
-                Some(&cache.pretokenized),
-                "剩余控制权",
-                &exclude,
-                &reg.targets,
-            );
+            let cached = cache.rank_titles("剩余控制权", &exclude, &reg.targets);
+            let index_count = cache.indexes.len();
+            let reused = cache.rank_titles("剩余控制权", &exclude, &reg.targets);
+            assert_eq!(cached.read, reused.read);
+            assert_eq!(index_count, cache.indexes.len());
+
+            let docs = catalog_documents(&cache.catalog, &exclude);
+            let old = Relatedness::new(&docs, KEEP);
+            let compact = &cache.indexes[&exclude].0;
+            for query in ["剩余控制权", "专有投资", "债务契约", "不存在"] {
+                let bits = |scores: Vec<(String, f64)>| -> Vec<_> {
+                    scores.into_iter().map(|(id, score)| (id, score.to_bits())).collect()
+                };
+                assert_eq!(
+                    bits(compact.rank_text_scored(query, MATCH_CAP, &mut CompactScratch::default())),
+                    bits(old.rank_text_scored(query, MATCH_CAP, |_| false)),
+                );
+                assert_eq!(compact.overlap(query, MATCH_CAP), old.overlap(query, MATCH_CAP, |_| false));
+            }
             assert_eq!(cached.read, uncached.read);
             assert_eq!(cached.matches, uncached.matches);
             assert_eq!(cached.corpus, uncached.corpus);
             assert_eq!(cached.ranking, uncached.ranking);
         }
+        assert_eq!(cache.indexes.len(), 3);
+    }
+
+    #[test]
+    fn cached_rank_uses_raw_overlap_when_all_terms_are_universal() {
+        let rows = vec![
+            row("K/1", "ownership", "agent", "idea", "regular"),
+            row("K/2", "ownership", "agent", "idea", "regular"),
+        ];
+        let mut cache = CatalogCache::from_trees(&[json!({"cards": rows})]);
+        let old = rank_titles(&cache.catalog, "ownership", &BTreeSet::new(), &BTreeMap::new());
+        let cached = cache.rank_titles("ownership", &BTreeSet::new(), &BTreeMap::new());
+        assert_eq!(old.ranking, "overlap");
+        assert_eq!(cached.ranking, old.ranking);
+        assert_eq!(cached.read, old.read);
     }
 }

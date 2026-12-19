@@ -35,12 +35,18 @@ pub(crate) fn log_event(root: &Path, event: &str) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let line = format!("{seconds} {event}\n");
+    let lock_path = root.join("zt.log.lock");
+    let guard = open_guard_file(&lock_path)
+        .with_context(|| format!("failed to open {}", lock_path.display()))?;
+    guard.lock()
+        .with_context(|| format!("failed to lock {}", lock_path.display()))?;
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path(root))
         .with_context(|| format!("failed to open {}", log_path(root).display()))?;
-    writeln!(file, "{seconds} {event}")?;
+    file.write_all(line.as_bytes())?;
     Ok(())
 }
 
@@ -164,6 +170,10 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
     ensure_cited_cards(&conn, root)?;
     ensure_empirical_level(&conn, root)?;
     ensure_markdown_cards_on(&mut conn, root)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS cards_hub_register
+         ON cards(workspace, hub_level) WHERE card_type = 'hub'",
+    )?;
     link_index::ensure_on_conn(root, &mut conn)?;
     // The Tree Lock tables and triggers are installed after every Card-table rebuild, so a
     // migration never drops the SQL backstop it just installed. The guarded startup comparison
@@ -1532,6 +1542,41 @@ mod startup_and_topic_tests {
     use super::*;
 
     #[test]
+    fn concurrent_log_writers_keep_every_record_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let payload = "x".repeat(16 * 1024);
+        let barrier = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            for writer in 0..8 {
+                let (barrier, payload) = (&barrier, &payload);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for record in 0..32 {
+                        log_event(root, &format!("{writer}:{record} {payload}")).unwrap();
+                    }
+                });
+            }
+        });
+        let log = fs::read_to_string(log_path(root)).unwrap();
+        assert!(log.ends_with('\n'));
+        let mut seen = BTreeSet::new();
+        for line in log.lines() {
+            let (timestamp, rest) = line.split_once(' ').unwrap();
+            assert!(timestamp.parse::<u64>().is_ok());
+            let (id, body) = rest.split_once(' ').unwrap();
+            assert_eq!(body, payload);
+            assert!(seen.insert(id), "duplicate log record {id}");
+        }
+        assert_eq!(seen.len(), 8 * 32);
+        for writer in 0..8 {
+            for record in 0..32 {
+                assert!(seen.contains(format!("{writer}:{record}").as_str()));
+            }
+        }
+    }
+
+    #[test]
     fn cards_rebuild_preserves_references_and_restores_foreign_keys_after_rollback() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let conn = open_db(temp.path())?;
@@ -1910,7 +1955,7 @@ impl Drop for EditLock {
     fn drop(&mut self) {
         // Remove the file before its OS lock is released, under the guard, so no process can
         // find it free and take it over in between.
-        let guard = open_edit_guard(&edit_guard_path(&self.root)).and_then(|guard| {
+        let guard = open_guard_file(&edit_guard_path(&self.root)).and_then(|guard| {
             guard.lock()?;
             Ok(guard)
         });
@@ -1947,7 +1992,7 @@ impl Drop for EditLock {
     }
 }
 
-fn open_edit_guard(path: &Path) -> io::Result<fs::File> {
+fn open_guard_file(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1984,7 +2029,7 @@ fn try_acquire_edit_lock(
     let path = edit_lock_path(root);
     let guard_path = edit_guard_path(root);
     let guard_holder = "zt.edit.guard";
-    let guard = open_edit_guard(&guard_path)
+    let guard = open_guard_file(&guard_path)
         .map_err(|err| classify_lock_step(err, "open", &guard_path, guard_holder))?;
     match guard.try_lock() {
         Ok(()) => {}
@@ -2252,7 +2297,7 @@ mod edit_lock_tests {
     fn a_failed_marker_write_removes_the_incomplete_lock() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let guard = open_edit_guard(&edit_guard_path(root)).unwrap();
+        let guard = open_guard_file(&edit_guard_path(root)).unwrap();
         guard.lock().unwrap();
         let path = edit_lock_path(root);
         fs::write(&path, b"zt edit").unwrap();
@@ -2269,7 +2314,7 @@ mod edit_lock_tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let held = acquire_edit_lock(root, "holder").unwrap();
-        let guard = open_edit_guard(&edit_guard_path(root)).unwrap();
+        let guard = open_guard_file(&edit_guard_path(root)).unwrap();
         guard.lock().unwrap();
         let waiter_root = root.to_path_buf();
         let patience = Duration::from_millis(30);

@@ -10156,37 +10156,33 @@ fn group_start_with_cache(
     }
     renew(p, &unit, token)?;
     let anchor = zt.cards(&[field(group, "anchor")?.to_string()], "text")?;
-    let (trees, revision, snapshot) = match cache.as_ref() {
-        Some(cached) if cached.revision == anchor.archive_revision => (
-            cached.trees.clone(),
-            cached.revision,
-            cached.own_snapshot.clone(),
-        ),
-        _ => {
-            let trees = crate::snapshot::read_literature_trees(zt)?;
-            let revision = trees
-                .first()
-                .and_then(|t| t["archive_revision"].as_u64())
-                .context("group snapshot has no prepared archive view")?;
-            // docs/literature-only-digest-design.md: the group reads and links Literature trees only.
-            // scheiner2022baghdad (2026-11-04): a 1.34 MB list of every Card of the box went to each writer. The frozen
-            // record keeps this book only, and no job carries it: the earlier-context pack names the related Cards.
-            let own: Vec<Value> = trees
-                .iter()
-                .filter(|t| t["tree"] == p.contract["citation_key"])
-                .cloned()
-                .collect();
-            let (snapshot, _) = crate::snapshot::render(&own, 40);
-            let earlier_cache = crate::earlier::CatalogCache::from_trees(&trees);
-            *cache = Some(batch::TreeCache {
-                revision,
-                trees: trees.clone(),
-                own_snapshot: snapshot.clone(),
-                earlier_cache,
-            });
-            (trees, revision, snapshot)
-        }
-    };
+    if cache.as_ref().is_none_or(|cached| {
+        !cached.matches(&p.contract["archive_identity"], anchor.archive_revision)
+    }) {
+        let trees = crate::snapshot::read_literature_trees(zt)?;
+        let revision = trees
+            .first()
+            .and_then(|t| t["archive_revision"].as_u64())
+            .context("group snapshot has no prepared archive view")?;
+        // docs/literature-only-digest-design.md: the group reads and links Literature trees only.
+        // scheiner2022baghdad (2026-11-04): a 1.34 MB list of every Card of the box went to each writer. The frozen
+        // record keeps this book only, and no job carries it: the earlier-context pack names the related Cards.
+        let own: Vec<Value> = trees
+            .iter()
+            .filter(|t| t["tree"] == p.contract["citation_key"])
+            .cloned()
+            .collect();
+        let (snapshot, _) = crate::snapshot::render(&own, 40);
+        let earlier_cache = crate::earlier::CatalogCache::from_trees(&trees);
+        *cache = Some(batch::TreeCache {
+            identity: p.contract["archive_identity"].clone(),
+            revision,
+            trees,
+            own_snapshot: snapshot,
+            earlier_cache,
+        });
+    }
+    let revision = cache.as_ref().unwrap().revision;
     let after = zt.archive_view()?;
     if after["archive_identity"] != p.contract["archive_identity"] {
         *cache = None;
@@ -10210,7 +10206,7 @@ fn group_start_with_cache(
     let prompt_path = directory.join("prompt.md");
     let job_path = directory.join("job.json");
     let draft_path = directory.join("draft.json");
-    let mut snapshot_record = publish(&snapshot_path, &snapshot)?;
+    let mut snapshot_record = publish(&snapshot_path, &cache.as_ref().unwrap().own_snapshot)?;
     snapshot_record["archive_revision"] = json!(revision);
     let run_options = run_options(
         field(&p.contract, "variant")?,
@@ -10300,10 +10296,11 @@ fn group_start_with_cache(
             },
             exclude,
         };
+        let cached = cache.as_mut().unwrap();
         let pack = crate::earlier::build_with_cache(
             zt,
-            &trees,
-            cache.as_mut().map(|c| &mut c.earlier_cache),
+            &cached.trees,
+            Some(&mut cached.earlier_cache),
             revision,
             &p.contract["archive_identity"],
             &request,
@@ -15471,6 +15468,7 @@ fn empirical_result(
     token: i64,
     input_hash: &str,
     inputs: &Value,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
 ) -> Result<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     let unit = empirical_unit(layer, number);
@@ -15795,7 +15793,7 @@ fn empirical_result(
             rules: layer.rules.to_string(),
             ..Default::default()
         };
-        let lines = check.run(zt)?;
+        let lines = check.run_with_cache(zt, cache)?;
         let mut checked = checked_lines(lines)?;
         checked["rules"] = json!(layer.rules);
         checked
@@ -15931,7 +15929,14 @@ fn empirical_output_keys(result: &Value) -> Result<std::collections::BTreeSet<St
 
 /// Repeated completion rereads the accepted Cards and re-runs their rules; a changed Card or
 /// a changed answer makes the retained completion stale.
-fn empirical_done(p: &Prepared, zt: &mut Zt, layer: &Empirical, number: u64, token: i64) -> Result<Value> {
+fn empirical_done(
+    p: &Prepared,
+    zt: &mut Zt,
+    layer: &Empirical,
+    number: u64,
+    token: i64,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
+) -> Result<Value> {
     let unit = empirical_unit(layer, number);
     let conn = connect(&p.out.join("ledger.sqlite3"), false)?;
     let tx = conn.unchecked_transaction()?;
@@ -15986,7 +15991,7 @@ fn empirical_done(p: &Prepared, zt: &mut Zt, layer: &Empirical, number: u64, tok
         bail!("{unit} input hash mismatch");
     }
     empirical_producer(p, &inputs, layer, number)?;
-    let current = empirical_result(p, zt, layer, number, token, field(&result, "unit_input_hash")?, &inputs)?;
+    let current = empirical_result(p, zt, layer, number, token, field(&result, "unit_input_hash")?, &inputs, cache)?;
     if current["candidates"] != result["candidates"]
         || current["accepted"] != result["accepted"]
         || current["disposition"] != result["disposition"]
@@ -16013,6 +16018,7 @@ fn empirical_finish(
     number: u64,
     token: i64,
     check_only: bool,
+    cache: Option<&mut zt_check::check::ArchiveCheckCache>,
 ) -> Result<Value> {
     let unit = empirical_unit(layer, number);
     finish_claim_checked(p, &unit, token)?;
@@ -16024,14 +16030,14 @@ fn empirical_finish(
     }
     empirical_producer(p, &inputs, layer, number)?;
     if done {
-        let mut result = empirical_done(p, zt, layer, number, token)?;
+        let mut result = empirical_done(p, zt, layer, number, token, cache)?;
         if check_only {
             result["check_only"] = json!(true);
             result["applied"] = json!(false);
         }
         return Ok(result);
     }
-    let mut result = empirical_result(p, zt, layer, number, token, &claimed.input_hash, &inputs)?;
+    let mut result = empirical_result(p, zt, layer, number, token, &claimed.input_hash, &inputs, cache)?;
     if check_only {
         result["check_only"] = json!(true);
         result["applied"] = json!(false);
@@ -16167,7 +16173,7 @@ fn empirical_finish_cli(argv: &[String], layer: &Empirical, name: &str) -> Resul
         }
     };
     let (p, mut zt) = Prepared::open(&out, true)?;
-    let result = empirical_finish(&p, &mut zt, layer, group, token, check_only)?;
+    let result = empirical_finish(&p, &mut zt, layer, group, token, check_only, None)?;
     util::print_line(&serde_json::to_string(&result)?)?;
     Ok(0)
 }
@@ -22054,7 +22060,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
                 {
                     bail!("completion evidence locator mismatch");
                 }
-                empirical_finish(&p, &mut zt, layer, number, token, false)?
+                empirical_finish(&p, &mut zt, layer, number, token, false, None)?
             } else if let Some(number) = cards_number(&unit) {
                 // The Cards/group unit has no caller-supplied draft: its deterministic
                 // verifier re-runs the offline SELF-CHECK over the frozen owned set.

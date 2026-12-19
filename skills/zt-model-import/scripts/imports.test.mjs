@@ -1,7 +1,177 @@
 // node --test imports.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { propose, rewrite, audit } from './imports.mjs'
+import { propose, rewrite, audit, runImports } from './imports.mjs'
+
+const importHead = 'A/1|a'
+
+function importFixture() {
+  const body = '**结构**\r\n- [[A/1|a|a]]\r\n\r\n来源：[[A]]'
+  const text = '# 本模型\r\n\r\n' + body + '\r\n<!-- zt:reverse-links -->\r\n[[B/1]]'
+  const card = {
+    address: importHead, title: '本模型', body, text, workspace: 'agent', card_id: 'head-1',
+    archive_revision: 10, archive_identity: { id: 'a'.repeat(32), path: 'test-archive' },
+  }
+  const m = {
+    head: { address: importHead, title: card.title, body, card_id: card.card_id },
+    parts: [{ address: 'A/1|a|a', title: '设定' }],
+    build: {
+      order: [{ address: 'A/1|a|a', role: 'setting' }],
+      closure: [{
+        from: 'A/1|a|a', to: 'B/2|b',
+        card: { type: 'model', facet: '设定', models: ['B/2'], title: '外部前提' },
+      }],
+    },
+    archive_revision: card.archive_revision,
+    archive_identity: { ...card.archive_identity },
+  }
+  const modelReads = []
+  const reads = []
+  const edits = []
+  const fixture = { card, m, modelReads, reads, edits }
+  fixture.client = {
+    model(at) {
+      modelReads.push(at)
+      return edits.length && !fixture.conflict ? { ...m, build: { ...m.build, closure: [] } } : m
+    },
+    reads(calls) {
+      reads.push(...calls)
+      return calls.map(({ tool, arguments: args }) => {
+        if (tool === 'list_trees') return { trees: [{ tree: 'A', locked: false }] }
+        assert.equal(tool, 'get_card')
+        assert.equal(args.at, importHead)
+        fixture.beforeCardRead?.(card)
+        return { ...card }
+      })
+    },
+    writes(calls, allow) {
+      assert.deepEqual(allow, [importHead])
+      edits.push(...calls)
+      const [{ tool, arguments: args }] = calls
+      assert.equal(tool, 'edit_card')
+      assert.equal(args.at, importHead)
+      if (fixture.conflict) card.text += '\r\nThe owner edited this card.'
+      if (args.base !== card.text) return { ok: 0, errors: ['0 error card changed since it was opened'] }
+      card.body = args.body
+      return { ok: 1, errors: [] }
+    },
+  }
+  return fixture
+}
+
+async function importCommand(client, verb) {
+  const output = []
+  const errors = []
+  const exit = await runImports([verb, importHead, '--json'], {
+    client,
+    stdout: (message) => output.push(message),
+    stderr: (message) => errors.push(message),
+  })
+  return { exit, output, errors }
+}
+
+test('check-plan returns the independent check and plan payloads from one model read', async () => {
+  const { client, modelReads, reads, edits } = importFixture()
+  const check = await importCommand(client, 'check')
+  const plan = await importCommand(client, 'plan')
+  assert.equal(check.exit, 1)
+  assert.equal(plan.exit, 0)
+  assert.deepEqual(modelReads, [importHead, importHead])
+  modelReads.length = 0
+
+  const both = await importCommand(client, 'check-plan')
+  assert.equal(both.exit, 0)
+  assert.deepEqual(JSON.parse(both.output[0]), { check: JSON.parse(check.output[0]), plan: JSON.parse(plan.output[0]) })
+  assert.deepEqual(modelReads, [importHead])
+  assert.deepEqual(reads, [])
+  assert.deepEqual(edits, [])
+})
+
+test('imports apply passes the exact observed raw base and fails closed on concurrent editing', async () => {
+  for (const conflict of [false, true]) {
+    const fixture = importFixture()
+    fixture.conflict = conflict
+    const { client, card, modelReads, edits } = fixture
+    const base = card.text
+    const result = await importCommand(client, 'apply')
+    assert.equal(result.exit, conflict ? 1 : 0)
+    assert.equal(edits.length, 1)
+    assert.equal(edits[0].arguments.base, base)
+    assert.match(edits[0].arguments.body, /单卡 \[\[B\/2\|b\]\]/)
+    if (conflict) {
+      assert.match(result.errors[0], /card changed/)
+      assert.match(card.text, /owner edited/)
+      assert.doesNotMatch(card.body, /\*\*引入\*\*/)
+      assert.deepEqual(modelReads, [importHead])
+    } else {
+      assert.match(card.body, /\*\*引入\*\*/)
+      assert.deepEqual(modelReads, [importHead, importHead])
+    }
+  }
+})
+
+test('imports apply refuses a Card without an exact raw base before attempting the edit', async () => {
+  const { client, card, edits } = importFixture()
+  delete card.text
+  const result = await importCommand(client, 'apply')
+  assert.equal(result.exit, 1)
+  assert.match(result.errors[0], /no raw Card text/)
+  assert.deepEqual(edits, [])
+})
+
+test('imports apply leaves an owner edit between the model and Card reads intact', async () => {
+  const fixture = importFixture()
+  const { client, card, edits, modelReads } = fixture
+  // The owner changed the import description after get_model planned the legacy share conversion.
+  const ownerBody = '**结构**\r\n- [[A/1|a|a]]\r\n- [[B/2|b]]（共用）：所有者的新说明\r\n\r\n来源：[[A]]'
+  const ownerText = '# 本模型\r\n\r\n' + ownerBody
+  fixture.beforeCardRead = () => Object.assign(card, { body: ownerBody, text: ownerText })
+  const result = await importCommand(client, 'apply')
+  assert.equal(result.exit, 1)
+  assert.match(result.errors[0], /changed since planning/)
+  assert.deepEqual(modelReads, [importHead])
+  assert.deepEqual(edits, [])
+  assert.equal(card.body, ownerBody)
+  assert.equal(card.text, ownerText)
+})
+
+test('imports apply rejects title, card identity, and revision drift independently', async () => {
+  for (const changed of [{ title: '新标题' }, { card_id: 'head-2' }, { archive_revision: 11 }]) {
+    const fixture = importFixture()
+    fixture.beforeCardRead = (card) => Object.assign(card, changed)
+    const result = await importCommand(fixture.client, 'apply')
+    assert.equal(result.exit, 1)
+    assert.match(result.errors[0], /changed since planning/)
+    assert.deepEqual(fixture.edits, [])
+  }
+})
+
+test('imports apply rejects missing Card IDs and revisions even when the title and body match', async () => {
+  for (const side of ['get_model', 'get_card', 'both']) {
+    for (const field of ['card_id', 'archive_revision']) {
+      const fixture = importFixture()
+      if (side !== 'get_card') delete (field === 'card_id' ? fixture.m.head : fixture.m)[field]
+      if (side !== 'get_model') delete fixture.card[field]
+      assert.equal(fixture.card.title, fixture.m.head.title)
+      assert.equal(fixture.card.body, fixture.m.head.body)
+      const result = await importCommand(fixture.client, 'apply')
+      assert.equal(result.exit, 1, `${side} omitted ${field}`)
+      assert.match(result.errors[0], /changed since planning/)
+      assert.deepEqual(fixture.edits, [])
+    }
+  }
+})
+
+test('imports apply compares both archive identity fields when supplied', async () => {
+  for (const change of [{ id: 'b'.repeat(32) }, { path: 'another-archive' }]) {
+    const fixture = importFixture()
+    Object.assign(fixture.card.archive_identity, change)
+    const result = await importCommand(fixture.client, 'apply')
+    assert.equal(result.exit, 1)
+    assert.match(result.errors[0], /changed since planning/)
+    assert.deepEqual(fixture.edits, [])
+  }
+})
 
 // One model as get_model reports it: H rests on parts of A (K/2|a) and has a legacy share of C.
 const H = 'K/7|a'

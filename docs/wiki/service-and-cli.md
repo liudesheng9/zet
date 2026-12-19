@@ -14,6 +14,7 @@ paths:
   - "src/export.rs"
   - "tests/portable_export.rs"
   - "tests/cli_service.rs"
+  - "tests/phase2_release_a.rs"
   - "tests/gate_policy.rs"
   - "tests/gate_writes.rs"
   - "tests/check_routes.rs"
@@ -30,7 +31,7 @@ paths:
   - "scripts/verify-release.ps1"
   - "scripts/release-live.ps1"
 synced: cbd3c82ebe3b
-updated: 2026-12-13
+updated: 2026-12-19
 ---
 
 # Service, CLI and storage
@@ -315,10 +316,12 @@ Location helpers (all pure except where a `conn` is taken):
 ### Start the service (`zt up`)
 
 1. `zt up` resolves the archive root to an absolute path. Under the lifecycle lock, `start_service_at` returns a ready service, joins an in-flight startup, or admits one run.
-2. `spawn_daemon` starts the current executable with the root and a random run ID. Admission records the run ID, pid, and request time in `zt.service`. Windows uses `CREATE_NO_WINDOW` and disables handle inheritance. A process marked `ZT_MCP_OWNED_JOB=1` also uses `CREATE_BREAKAWAY_FROM_JOB`.
+2. `spawn_daemon` starts the current executable with the root, a random run ID and the launcher PID. Admission records the run ID, pid, and request time in `zt.service`. Windows uses `CREATE_NO_WINDOW` and disables handle inheritance. A process marked `ZT_MCP_OWNED_JOB=1` also uses `CREATE_BREAKAWAY_FROM_JOB`.
 3. `wait_for_start` polls for that run’s ready status or startup error, reports cancellation if superseded, and allows 15 seconds for the child to reach election. Once that run holds the lifetime lock, its startup can continue through a longer migration. `zt up` reports whether it started the service and gives the GUI outcome.
 
 ### The daemon (`cmd_daemon`)
+
+`src/main.rs` records the launcher `parent_pid` and the inherited `zt_mcp_owned_job` value. Abnormal-exit and panic log lines include those launch facts and `exit_code`. The launcher records an exit code when it observes one for the same run. `src/archive.rs::log_event` formats a complete record into one buffer and appends it while holding the archive’s `zt.log.lock` (P2-D10).
 
 1. `elect_daemon` verifies the run ID and pid and takes the lifetime lock under the lifecycle lock. The elected child calls `initialize_database` and records any startup error for waiting callers.
 2. The child records the daemon run and checks for a prior abnormal exit. It starts the GUI and captures its URL or error. `publish_ready` rechecks the run under the lifecycle lock, opens `zt.sessions` in append mode to preserve existing registrations, and publishes the pid and ready state.
@@ -496,6 +499,8 @@ The Link-index migration already records `metadata.archive_id` as 16 OS-random b
 
 ### Tree Lock storage (`src/tree_lock.rs`)
 
+`LockView::read` propagates errors from reading or validating the Lock generation. An absent generation is the lock-free case (P2A-11).
+
 The archive holds four Tree Lock tables beside `cards` and `metadata`: `locks` (one row per Lock, with `root_row`, `root_address`, `tree`, `workspace`, optional `note`, `locked_at`, the full `range_fingerprint` seal, `member_count` and optional `unlocked_at`), `lock_members` (the promised row identity, exact address and authored fingerprint per member), `lock_pins` (each locked source's external target row and address) and `lock_events` (the owner's `lock`/`unlock`/`note`/`reseal`/`integrity-fault` history as canonical-JSON `detail`). A partial unique index `locks_active_tree` permits one active Lock per root address; `lock_members_by_row`, `lock_pins_by_target` and `lock_events_by_lock` serve the gate and the panel. There are deliberately no foreign keys to `cards`, so a Card-table rebuild or an ordinary delete never destroys the Lock's evidence.
 
 ### Lock events, notes and retained history (S04 / #127)
@@ -592,6 +597,8 @@ archive_root=D:\zt-archive
 ```
 
 ### `cards` table (`cards_table`)
+
+`src/archive.rs` installs `cards_hub_register` after the Card-table migrations. The partial index covers `(workspace, hub_level)` for `card_type = 'hub'` and supports the register lookup (P2-D2).
 
 | Column | Type / constraint | Meaning |
 |---|---|---|
@@ -856,6 +863,8 @@ Gaps:
 - **Case:** a Citation key is unique case-insensitively but found case-sensitively; `[[deletelit]]` does not reach `DeleteLit`.
 
 ## Change history
+
+- `2026-12-19` — **zt 0.82.0**: Phase 2 adds the Hub register index, serialized event logging and daemon launch diagnostics. Lock reads surface generation errors.
 
 - `2026-12-11` — Default export folders preserve `~` in Connection handles. Portable v4 resolves native Connection Card bookmarks to their exported Filing Coordinates.
 - `2026-12-10` — Dump v3 carries the complete appearance library and bindings. Portable v4 carries referenced appearance and authoritative Home tree keys.

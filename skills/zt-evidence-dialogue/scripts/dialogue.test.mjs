@@ -1,7 +1,435 @@
 // node --test dialogue.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { termTargets, linkTargets, section, headTerms, estimateTerms, otherSide, judgedKeys, unjudged, judgedFile, statementKey, termSyncEquivs, surveyId, widen, pairsFor, messages, withCorrespondence, linksFromAnswers, termSyncStats } from './dialogue.mjs'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createZt } from './zt.mjs'
+import { termTargets, linkTargets, section, headTerms, estimateTerms, otherSide, judgedKeys, unjudged, judgedFile, statementKey, termSyncEquivs, surveyId, widen, pairsFor, messages, withCorrespondence, linksFromAnswers, termSyncStats, runDialogue } from './dialogue.mjs'
+
+const aHead = 'A/2|a'
+const aSecond = 'A/3|a'
+const bHead = 'B/2|a'
+const aEstimate = aHead + '|a'
+const bEstimate = bHead + '|a'
+
+function workDir(t) {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'zt-dialogue-test-'))
+  t.after(() => fs.rmSync(out, { recursive: true, force: true }))
+  return out
+}
+
+function mockArchive() {
+  const trees = ['A', 'B'].map((tree) => ({ tree, kind: 'literature' }))
+  const models = new Map([aHead, aSecond, bHead].map((address) => [address, {
+    head: { address, title: '模型', body: '**问题**\n估计什么' },
+    level: 'empirical',
+    build: { order: [{ address: address + '|a', role: 'estimate' }, { address: 'A/99', role: 'estimate', line: 'shared' }] },
+  }]))
+  const records = new Map()
+  function put(address, body, type = 'model') {
+    const title = '卡片 ' + address
+    const text = '# ' + title + '\r\n\r\n' + body + '\r\n'
+    records.set(address, { address, title, body, text, type, card_id: address, workspace: 'agent', statement_fingerprint: address })
+  }
+  for (const at of models.keys()) put(at + '|a', '估计 [[规模@' + at[0] + '/9]]')
+  for (const tree of ['A', 'B']) {
+    put(tree + '/5', '发现 [[规模@' + tree + '/9]]', 'finding')
+    put(tree + '/9', '等义术语：[[' + (tree === 'A' ? 'B' : 'A') + '/9]]', 'term')
+    records.get(tree + '/9').links = linkTargets(records.get(tree + '/9').body)
+  }
+  const calls = []
+  const archive = { models, records, calls, put, revision: 10 }
+  const view = () => ({ archive_revision: archive.revision, archive_identity: { archive_id: 'fixture' } })
+  archive.client = createZt((batch, options) => {
+    calls.push(...batch)
+    const output = []
+    for (const [i, { tool, arguments: args }] of batch.entries()) {
+      const override = archive.override?.(tool, args)
+      if (override?.code) {
+        output.push(i + ' error ' + override.error, 'refusal ' + JSON.stringify(override))
+        break
+      }
+      let reply = override
+      if (!reply && tool === 'list_trees') reply = { trees }
+      if (!reply && tool === 'get_tree') {
+        const cards = [...models.keys()].filter((at) => at.startsWith(args.tree + '/'))
+          .map((address) => ({ address, type: 'model', level: 'empirical' }))
+        cards.push({ address: args.tree + '/5', type: 'finding' })
+        reply = { tree: args.tree, cards, complete: true, ...view() }
+      }
+      if (!reply && tool === 'get_tree_models') {
+        assert.equal(args.expected_archive_revision, archive.revision)
+        const addresses = args.heads || [...models.keys()].filter((at) => at.startsWith(args.tree + '/'))
+        reply = { models: addresses.map((at) => models.get(at)), missing: [], complete: true, count: addresses.length, ...view() }
+      }
+      if (!reply && tool === 'get_cards') {
+        const cards = args.addresses.filter((at) => records.has(at)).map((at) => records.get(at))
+        const missing = args.addresses.filter((at) => !records.has(at))
+        reply = { cards, missing, complete: !missing.length, ...view() }
+      }
+      if (!reply && tool === 'get_card') reply = records.get(args.at)
+      if (!reply && tool === 'edit_card') {
+        assert.deepEqual(options.allow, [args.at])
+        const live = records.get(args.at)
+        if (archive.beforeEdit) archive.beforeEdit(args, live)
+        if (args.base !== live.text) {
+          const message = 'card ' + args.at + ' changed since it was opened; reload it and try again'
+          output.push(i + ' error ' + message, message + ' ' + JSON.stringify({ error: message }))
+          break
+        }
+        if (!archive.discardWrite) {
+          records.set(args.at, { ...live, body: args.body, text: '# ' + live.title + '\n\n' + args.body })
+          // zt refreshes the stored Reverse links of a target as part of a forward edit.
+          const target = records.get(args.at === aEstimate ? bEstimate : aEstimate)
+          target.text += '\n<!-- zt:reverse-links -->\n[[' + args.at + ']]'
+          archive.revision++
+        }
+        output.push(i + ' ok ' + args.at)
+        continue
+      }
+      assert.ok(reply, 'unexpected call ' + tool)
+      output.push(i + ' ' + JSON.stringify(reply))
+    }
+    return output.join('\n')
+  })
+  return archive
+}
+
+test('batch and book survey reuse one tree and model scan and produce the same artifacts as positional survey', (t) => {
+  const work = workDir(t)
+  const { client, calls } = mockArchive()
+  const options = { client, judgedPath: path.join(work, 'judged.jsonl') }
+  const batch = runDialogue(['survey', '--heads', [aHead, aSecond, bHead].join(','), '--out', work, '--json'], options)
+  assert.deepEqual(batch.surveys.map((row) => row.head), [aHead, aSecond, bHead])
+  assert.equal(batch.surveys[0].out, path.join(work, 'A__2_a'))
+  assert.equal(calls.filter((c) => c.tool === 'list_trees').length, 1)
+  for (const tool of ['get_tree', 'get_tree_models']) {
+    assert.deepEqual(calls.filter((c) => c.tool === tool).map((c) => c.arguments.tree), ['A', 'B'])
+  }
+  const fetched = calls.filter((c) => c.tool === 'get_cards').flatMap((c) => c.arguments.addresses)
+  assert.equal(fetched.length, new Set(fetched).size)
+  assert.ok(fetched.includes('A/9') && fetched.includes('B/9'))
+  assert.equal(calls.some((c) => ['get_model', 'get_card'].includes(c.tool)), false)
+
+  for (const { head, out, pairs_file, survey_id, messages, ...summary } of batch.surveys) {
+    const singleOut = path.join(work, 'single-' + head.replace(/[^A-Za-z0-9]/g, '-'))
+    const single = runDialogue(['survey', head, '--out', singleOut], options)
+    assert.deepEqual(single, { head, survey_id, ...summary, messages: single.messages })
+    const pairs = JSON.parse(fs.readFileSync(pairs_file, 'utf8')).pairs
+    assert.ok(pairs.length)
+    if (head === aHead) assert.deepEqual(pairs.map((p) => p.to), [aSecond + '|a', bEstimate, 'B/5'])
+    assert.equal(fs.readFileSync(pairs_file, 'utf8'), fs.readFileSync(path.join(singleOut, 'pairs.json'), 'utf8'))
+    assert.equal(messages.length, single.messages.length)
+    for (const file of fs.readdirSync(out).filter((name) => name.startsWith('judge-'))) {
+      assert.deepEqual(fs.readFileSync(path.join(out, file)), fs.readFileSync(path.join(singleOut, file)))
+    }
+  }
+
+  calls.length = 0
+  const book = runDialogue(['survey', '--book', 'A', '--out', path.join(work, 'book')], options)
+  assert.deepEqual(book.surveys.map((row) => row.survey_id), batch.surveys.slice(0, 2).map((row) => row.survey_id))
+  assert.deepEqual(calls.filter((c) => c.tool === 'get_tree_models' && c.arguments.tree === 'A')
+    .map((c) => c.arguments.heads), [undefined])
+})
+
+test('an interrupted revision scan is discarded and retried as one fresh view', (t) => {
+  const out = workDir(t)
+  const archive = mockArchive()
+  let drifted = false
+  archive.override = (tool, args) => {
+    if (tool === 'get_tree_models' && !drifted) {
+      drifted = true
+      archive.revision++
+      return { code: 'revision_drift', error: 'changing view', archive_revision: archive.revision }
+    }
+    if (tool === 'get_tree' && args.tree === 'B') {
+      assert.equal(fs.existsSync(path.join(out, 'pairs.json')), false)
+    }
+  }
+  const r = runDialogue(['survey', aHead, '--out', out], { client: archive.client, judgedPath: path.join(out, 'judged.jsonl') })
+  assert.equal(r.pairs, 3)
+  assert.equal(archive.calls.filter((c) => c.tool === 'list_trees').length, 2)
+  assert.deepEqual(archive.calls.filter((c) => c.tool === 'get_tree_models' && c.arguments.tree === 'A')
+    .map((c) => c.arguments.expected_archive_revision), [10, 11])
+})
+
+function stageApply(t, kind = 'estimate', {
+  from = aEstimate, to = kind === 'estimate' ? bEstimate : 'B/5', verdictKind = '印证',
+} = {}) {
+  const out = workDir(t)
+  const answers = path.join(out, 'answers.jsonl')
+  const judgedPath = path.join(out, 'judged.jsonl')
+  const archive = mockArchive()
+  for (const at of [from, to]) {
+    if (!archive.records.has(at)) archive.put(at, '估计 ' + at)
+  }
+  const pair = {
+    id: 'p1', from, to, kind,
+    from_sk: statementKey(archive.records.get(from).body),
+    to_sk: statementKey(archive.records.get(to).body),
+  }
+  fs.writeFileSync(path.join(out, 'pairs.json'), JSON.stringify({ head: aHead, pairs: [pair] }))
+  fs.writeFileSync(answers, JSON.stringify({ pair: 'p1', same: true, kind: verdictKind, reason: '测试判断' }) + '\n')
+  return { out, judgedPath, archive, to, apply: () => runDialogue(['apply', aHead, '--out', out, '--answers', answers],
+    { client: archive.client, judgedPath }) }
+}
+
+test('apply writes each carrier once using exact raw text, including a fresh reverse-link base, then records the verified verdict', (t) => {
+  const staged = stageApply(t)
+  const { archive, judgedPath } = staged
+  const bases = []
+  archive.beforeEdit = (_args, live) => bases.push(live.text)
+  archive.override = (tool, args) => {
+    if (tool === 'get_cards' && args.addresses?.length) {
+      assert.equal(fs.existsSync(judgedPath), false)
+      assert.deepEqual(args.addresses, [aEstimate, bEstimate])
+    }
+  }
+  const result = staged.apply()
+  assert.equal(result.ok, true)
+  const edits = archive.calls.filter((c) => c.tool === 'edit_card').map((c) => c.arguments)
+  assert.deepEqual(edits.map((a) => a.at), [aEstimate, bEstimate])
+  assert.deepEqual(edits.map((a) => a.base), bases)
+  assert.match(edits[0].base, /\r\n/)
+  assert.match(edits[1].base, /zt:reverse-links/)
+  assert.match(archive.records.get(bEstimate).body, /印证 \[\[A\/2\|a\|a\]\]/)
+  assert.equal(JSON.parse(fs.readFileSync(judgedPath, 'utf8')).same, true)
+})
+
+test('stale base names the refused carrier and never records the partially written positive pair', (t) => {
+  const staged = stageApply(t)
+  const { archive, judgedPath, out } = staged
+  archive.beforeEdit = ({ at }, live) => {
+    if (at !== bEstimate) return
+    live.text += '\n[[B/6]]'
+  }
+  const result = staged.apply()
+  assert.equal(result.ok, false)
+  assert.equal(result.errors, 1)
+  assert.equal(result.written, 1)
+  assert.deepEqual(result.failedAt, [bEstimate])
+  assert.equal(result.failures[0].ok, false)
+  assert.match(result.failures[0].error.error, /changed since it was opened/)
+  assert.equal(fs.existsSync(judgedPath), false)
+
+  const surveyOut = path.join(out, 'recovery')
+  const recoverable = () => {
+    runDialogue(['survey', aHead, '--out', surveyOut], { client: archive.client, judgedPath })
+    return JSON.parse(fs.readFileSync(path.join(surveyOut, 'pairs.json'), 'utf8')).pairs.some((p) => p.to === bEstimate)
+  }
+  assert.equal(recoverable(), true)
+  archive.beforeEdit = null
+  const retry = staged.apply()
+  assert.equal(retry.ok, true)
+  assert.equal(retry.written, 1)
+  assert.match(archive.records.get(bEstimate).body, /印证 \[\[A\/2\|a\|a\]\]/)
+  assert.equal(JSON.parse(fs.readFileSync(judgedPath, 'utf8')).same, true)
+  fs.rmSync(judgedPath)
+  assert.equal(recoverable(), false)
+})
+
+test('a half-written retry refuses an opposing correspondence in either direction', (t) => {
+  for (const [at, target] of [['A/1', 'B/1'], ['B/1', 'A/1']]) {
+    const staged = stageApply(t, 'estimate', { from: 'A/1', to: 'B/1', verdictKind: '反驳' })
+    const { archive, judgedPath } = staged
+    const card = archive.records.get(at)
+    card.body += `\n**对应**\n印证 [[${target}]]：old。`
+    const body = card.body
+    card.text = '# ' + card.title + '\n\n' + body
+
+    const result = staged.apply()
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.failedAt, [at])
+    assert.deepEqual(result.unverified, ['p1'])
+    assert.equal(result.failures[0].error.code, 'conflicting_correspondence')
+    assert.equal(archive.calls.some((call) => call.tool === 'edit_card'), false)
+    assert.equal(archive.records.get(at).body, body)
+    assert.equal(fs.existsSync(judgedPath), false)
+  }
+})
+
+test('apply withholds judgment if either direction persists with the wrong relation kind', (t) => {
+  for (const at of [aEstimate, bEstimate]) {
+    const staged = stageApply(t)
+    const { archive, judgedPath } = staged
+    archive.beforeEdit = (args) => {
+      if (args.at !== bEstimate) return
+      if (at === bEstimate) args.body = args.body.replace('印证', '对照')
+      else {
+        const forward = archive.records.get(aEstimate)
+        forward.body = forward.body.replace('印证', '对照')
+        forward.text = forward.text.replace('印证', '对照')
+      }
+    }
+
+    const result = staged.apply()
+    assert.equal(result.written, 2)
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.unverified, ['p1'])
+    const target = at === aEstimate ? bEstimate : aEstimate
+    assert.ok(archive.records.get(at).body.includes(`对照 [[${target}]]`))
+    assert.equal(fs.existsSync(judgedPath), false)
+  }
+})
+
+test('apply refuses a Finding that changed before the write and withholds judgment if it changes during the write', (t) => {
+  for (const when of ['before apply', 'before edit', 'during edit']) {
+    const staged = stageApply(t, 'finding')
+    const { archive, judgedPath, to } = staged
+    const changeFinding = () => {
+      const finding = archive.records.get(to)
+      finding.body += '\n**量级**：9'
+      finding.text += '\n**量级**：9'
+      archive.revision++
+    }
+    if (when === 'during edit') archive.beforeEdit = changeFinding
+    else if (when === 'before edit') {
+      let endpointReads = 0
+      archive.override = (tool, args) => {
+        if (tool === 'get_cards' && args.addresses.includes(to) && ++endpointReads === 2) changeFinding()
+      }
+    } else changeFinding()
+    const result = staged.apply()
+    assert.equal(result.ok, false)
+    assert.deepEqual(result.unverified, ['p1'])
+    assert.match(result.verification_error, /B\/5.*run a new survey/)
+    assert.equal(archive.calls.filter((c) => c.tool === 'edit_card').length, Number(when === 'during edit'), when)
+    assert.equal(fs.existsSync(judgedPath), false)
+  }
+})
+
+test('apply requires a raw base and persisted correspondence even when the write reports success', (t) => {
+  const missing = stageApply(t, 'finding')
+  delete missing.archive.records.get(aEstimate).text
+  const refused = missing.apply()
+  assert.deepEqual(refused.failedAt, [aEstimate])
+  assert.equal(missing.archive.calls.some((c) => c.tool === 'edit_card'), false)
+  assert.equal(fs.existsSync(missing.judgedPath), false)
+
+  const lost = stageApply(t, 'finding')
+  lost.archive.discardWrite = true
+  lost.archive.records.get(aEstimate).body += '\n来源：[[B/5]]'
+  const result = lost.apply()
+  assert.equal(result.written, 1)
+  assert.equal(result.ok, false)
+  assert.deepEqual(result.unverified, ['p1'])
+  assert.equal(fs.existsSync(lost.judgedPath), false)
+})
+
+test('survey, withCorrespondence and check agree on authored correspondence section boundaries', (t) => {
+  const out = workDir(t)
+  const { client, records } = mockArchive()
+  const options = { client, judgedPath: path.join(out, 'judged.jsonl') }
+  const link = '印证 [[B/5]]：方向一致。'
+  const cases = [
+    ['**对应**：' + link, true],
+    ['对应：' + link, true],
+    ['**对应**：\r\n\r\n' + link, true],
+    ['**对应**\n\n**量级**：' + link, false, true],
+    ['**对应**\n## 量级\n' + link, false, true],
+    ['**对应**\n出处：' + link, false, true],
+    ['**对应**\n<!-- zt:reverse-links -->\n' + link, false],
+    ['普通引用 [[B/5]]\n**对应**\n[[规模@B/5]]', false, true],
+  ]
+  for (const [body, existing, ordinary] of cases) {
+    fs.writeFileSync(path.join(out, 'applied.json'), JSON.stringify({ links: [{ from: aEstimate, to: 'B/5', line: link }] }))
+    const card = records.get(aEstimate)
+    card.body = '估计 [[规模@A/9]]\n' + body
+    const edited = withCorrespondence(card.body, 'B/5', link)
+    assert.equal(edited === null, existing, body)
+    const report = runDialogue(['check', aHead, '--out', out], options)
+    assert.equal(report.missing_links, existing ? 0 : 1, body)
+    assert.equal(report.proposed_again, existing || ordinary ? 0 : 1, body)
+    if (edited !== null) {
+      card.body = edited
+      assert.equal(runDialogue(['check', aHead, '--out', out], options).ok, true, body)
+    }
+  }
+})
+
+test('ordinary authored citations exclude a pair in either direction with the baseline survey ID', (t) => {
+  const out = workDir(t)
+  // Pair lists and IDs from 4fdaf34c for these two citation directions.
+  for (const [from, to, surveyId] of [
+    [aEstimate, 'B/5', '81cb48ba9408b7bd'],
+    ['B/5', aEstimate, 'ff1e5a24f2a4b52d'],
+  ]) {
+    const { client, records } = mockArchive()
+    records.get(from).body += `\n普通引用 [[${to}]]。`
+    const report = runDialogue(['survey', aHead, '--out', out], { client, judgedPath: path.join(out, 'judged.jsonl') })
+    const { pairs } = JSON.parse(fs.readFileSync(path.join(out, 'pairs.json'), 'utf8'))
+    assert.deepEqual(pairs.map((p) => [p.id, p.from, p.to]), [
+      ['p1', aEstimate, aSecond + '|a'],
+      ['p2', aEstimate, bEstimate],
+    ])
+    assert.equal(report.survey_id, surveyId)
+  }
+})
+
+test('bulk text reads start at 200, shrink bounded replies and keep missing slots in request order', () => {
+  const addresses = Array.from({ length: 201 }, (_, i) => 'A/' + i)
+  const sizes = []
+  const client = createZt((calls) => {
+    const lines = []
+    for (const [i, call] of calls.entries()) {
+      const chunk = call.arguments.addresses
+      sizes.push(chunk.length)
+      assert.equal(call.arguments.view, 'text')
+      if (chunk.length === 200) {
+        lines.push(i + ' error reply exceeds limit', 'refusal {"code":"read_limit","limit_kind":"reply_bytes"}')
+        break
+      }
+      const missing = chunk.filter((at) => at === addresses[3])
+      const cards = chunk.filter((at) => !missing.includes(at)).map((address) => ({ address }))
+      lines.push(i + ' ' + JSON.stringify({ cards, missing, complete: !missing.length }))
+    }
+    return lines.join('\n')
+  })
+  const cards = client.cards(addresses)
+  assert.deepEqual(sizes, [200, 100, 100, 1])
+  assert.deepEqual(cards.map((c) => c?.address ?? null), addresses.map((at, i) => i === 3 ? null : at))
+})
+
+test('the transport rejects silent omissions and reports failed and unattempted writes separately', () => {
+  const reads = [{ tool: 'get_card', arguments: { at: aEstimate } }, { tool: 'get_card', arguments: { at: bEstimate } }]
+  assert.throws(() => createZt(() => '0 {}').reads(reads), /1 results for 2 calls/)
+  assert.throws(() => createZt(() => '1 {}').reads(reads), /out of sequence/)
+  assert.throws(() => createZt(() => '0 {"cards":[],"missing":[],"complete":true}').cards([aEstimate]), /misaligned/)
+
+  const calls = [aEstimate, bEstimate, 'C/1'].map((at) => ({ tool: 'edit_card', arguments: { at, base: 'raw' } }))
+  const response = '0 ok ' + aEstimate + '\n1 error card_locked: owner lock\ncard_locked {"error":"card_locked","tree":"B"}\nresume: -From 1'
+  assert.deepEqual(createZt(() => response).writes(calls), [
+    { at: aEstimate, ok: true, error: null, address: aEstimate },
+    { at: bEstimate, ok: false, error: { message: 'card_locked: owner lock', error: 'card_locked', tree: 'B' } },
+    { at: 'C/1', ok: false, error: { code: 'not_run', message: 'an earlier write failed' } },
+  ])
+})
+
+test('writes require a successful acknowledgment for the requested address', () => {
+  const calls = [{ tool: 'edit_card', arguments: { at: aEstimate } }]
+  for (const payload of ['{}', 'ok ' + bEstimate, JSON.stringify({ address: aEstimate, error: 'refused' }),
+    JSON.stringify({ address: aEstimate, isError: true })]) {
+    assert.equal(createZt(() => '0 ' + payload).writes(calls)[0].ok, false, payload)
+  }
+  assert.equal(createZt(() => '0 ' + JSON.stringify({ address: aEstimate })).writes(calls)[0].ok, true)
+})
+
+test('writes reject negative acknowledgments even for the requested address', () => {
+  const calls = [{ tool: 'edit_card', arguments: { at: 'A/1' } }]
+  for (const payload of ['{"address":"A/1","ok":false}', '{"address":"A/1","applied":false}']) {
+    assert.deepEqual(createZt(() => '0 ' + payload).writes(calls), [
+      { at: 'A/1', ok: false, error: { code: 'unconfirmed_write', message: 'no confirmed write for A/1' } },
+    ])
+  }
+})
+
+test('indexed JSON payloads preserve literal Unicode line and paragraph separators', () => {
+  const card = { address: aEstimate, body: '前\u2028中\u2029后' }
+  const calls = [{ tool: 'get_card', arguments: { at: aEstimate } }]
+  assert.deepEqual(createZt(() => '0 ' + JSON.stringify(card)).reads(calls), [card])
+})
+
 
 test('Term links and plain Links are read apart', () => {
   const text = '社交技能[[社交技能@A/1|c|3]]与企业规模[[企业规模@A/1|c|9]]，见 [[A/5|c]]。'
@@ -254,6 +682,13 @@ test('statementKey ignores generated **对应** section so writing a corresponde
   const withCorr = withCorrespondence(base, 'C/9|a', '印证 [[C/9|a]]：方向一致。')
   assert.equal(statementKey(base), statementKey(withCorr))
   assert.notEqual(statementKey(base), statementKey(base.replace('0.04', '0.09')))
+})
+
+test('statementKey includes inline bold and Markdown sections after correspondence', () => {
+  for (const heading of ['**量级**：', '## 量级\n']) {
+    const body = '估计\n\n**对应**\n印证 [[B/5]]。\n\n' + heading + '1'
+    assert.notEqual(statementKey(body), statementKey(body.replace(/1$/, '9')))
+  }
 })
 
 test('termSyncEquivs reads only explicit 等义术语 links and ignores ordinary cross-book citations', () => {

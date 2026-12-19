@@ -1,16 +1,18 @@
 // The evidence dialogue of one empirical model (docs/empirical-models-proposal.md §9.5): the conversation of §7
 // between its estimates and the rest of the box, found by script, judged by DeepSeek, written by script.
 //   node dialogue.mjs survey <head> [--out <dir>]   the candidate pairs and the judge's message files
+//   node dialogue.mjs survey (--heads <h1,h2,...> | --book <key>) [--out <root>] [--json]
 //   node dialogue.mjs apply  <head> --answers <file> [--out <dir>]   writes the judged Links (agent Cards only)
 //   node dialogue.mjs check  <head> [--out <dir>]   every written Link resolves; a second survey proposes nothing
 // A candidate pair is one estimate of this model and one Card elsewhere that may state the same estimand: an
 // estimate part of another empirical model, or a Finding Card of another book, whose text shares a Term with this
 // model's estimand (a Term link `[[label@address]]`, or a Term the zt-term-sync pass linked to it). A pair that
-// is already linked either way is never proposed again.
+// has an ordinary citation or all required correspondence links is already covered.
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import * as zt from './zt.mjs'
 
 /** The Term addresses a text links (`[[label@address]]`). */
 export function termTargets(text) {
@@ -83,6 +85,9 @@ export function frameTerms(termLists) {
   return new Set(n >= 3 ? [...count].filter(([, k]) => 2 * k >= n).map(([t]) => t) : [])
 }
 
+const isModelHead = (row) => row.type === 'model' && !row.head
+const isEmpiricalHead = (row) => isModelHead(row) && row.level === 'empirical'
+
 /**
  * The other side of the dialogue, read from every Literature tree (`get_tree` replies): the heads of the other
  * empirical models, and the Finding Cards of the other books. search_cards stops at 200 rows and has no paging.
@@ -91,7 +96,7 @@ export function otherSide(trees, head) {
   const key = head.split('/')[0]
   const rows = trees.flatMap((t) => t.cards || [])
   return {
-    heads: rows.filter((r) => r.type === 'model' && r.level === 'empirical' && !r.head && r.address !== head).map((r) => r.address),
+    heads: rows.filter((r) => isEmpiricalHead(r) && r.address !== head).map((r) => r.address),
     findings: rows.filter((r) => r.type === 'finding' && !r.address.startsWith(key + '/')).map((r) => r.address),
   }
 }
@@ -123,19 +128,10 @@ export function judgedKeys(records) {
  * judged negative pairs (A, B) whose substantive estimate did not change (Astra #17).
  */
 export function statementKey(body) {
-  const rawLines = String(body || '').replace(/\r\n?/g, '\n').split('<!-- zt:reverse-links -->')[0].split('\n')
-  const kept = []
-  let inCorr = false
-  for (const l of rawLines) {
-    if (l.trim().replace(/[：:]$/, '') === '**对应**') { inCorr = true; continue }
-    if (inCorr) {
-      if (/^\s*\*\*[^*]+\*\*\s*[：:]?\s*$/.test(l) || /^\s*(来源|出处|Source)\s*[：:]/.test(l)) inCorr = false
-      else continue
-    }
-    if (/^\s*(来源|出处|Source)\s*[：:]/.test(l)) continue
-    kept.push(l)
-  }
-  const text = kept.join('\n')
+  const lines = String(body || '').replace(/\r\n?/g, '\n').split('<!-- zt:reverse-links -->')[0].split('\n')
+  const { at, end } = correspondenceSection(lines)
+  if (at >= 0) lines.splice(at, end - at)
+  const text = lines.filter((l) => !/^\s*(来源|出处|Source)\s*[：:]/.test(l)).join('\n')
     .replace(/\[\[([^\]@]*)@[^\]]*\]\]/g, '$1')
     .replace(/\[\[[^\]]*\]\]/g, '[[]]')
     .trim()
@@ -200,7 +196,7 @@ export function termSyncStats(equivalents) {
 }
 
 /**
- * The candidate pairs, not already linked either way. `ours`: [{address, body, terms, specific}] (estimateTerms),
+ * The candidate pairs without an ordinary citation or complete correspondence. `ours`: [{address, body, terms, specific}] (estimateTerms),
  * `theirs`: [{address, body, kind, own, head}]: `own` the Terms of their Card's text, `head` its model head's Terms
  * (empty for a Finding Card). A specific estimate pairs with a Card whose own text shares one of its Terms; an
  * estimate without Terms of its own pairs with a Card in another book that shares a head Term in its text or its
@@ -208,17 +204,22 @@ export function termSyncStats(equivalents) {
  */
 export function pairsFor(ours, theirs) {
   const pairs = []
+  const sources = ours.map((o) => [o, o.authoredLinks ?? authoredLinkTargets(o.body)])
   for (const t of theirs) {
     const tBook = String(t.address || '').split('/')[0]
-    for (const o of ours) {
+    const own = t.frame ? new Set([...t.own].filter((x) => !t.frame.has(x))) : t.own
+    const target = t.authoredLinks ?? authoredLinkTargets(t.body)
+    for (const [o, source] of sources) {
       const sameBook = String(o.address || '').split('/')[0] === tBook
       if (sameBook && !o.specific) continue
-      const own = t.frame ? new Set([...t.own].filter((x) => !t.frame.has(x))) : t.own
       const pool = o.specific ? own : new Set([...own, ...t.head])
       const shared = [...pool].filter((x) => o.terms.has(x))
       if (!shared.length) continue
-      const linked = linkTargets(o.body).includes(t.address) || linkTargets(t.body).includes(o.address)
-      if (linked) continue
+      if (source.ordinary.has(t.address) || target.ordinary.has(o.address)) continue
+      const forward = source.correspondence.has(t.address)
+      const back = target.correspondence.has(o.address)
+      const bidirectional = t.kind === 'estimate' && o.workspace === 'agent' && t.workspace === 'agent'
+      if (bidirectional ? forward && back : forward || back) continue
       pairs.push({ id: `p${pairs.length + 1}`, from: o.address, to: t.address, from_fp: o.statement_fingerprint, to_fp: t.statement_fingerprint, from_sk: statementKey(o.body), to_sk: statementKey(t.body), kind: t.kind, shared })
     }
   }
@@ -235,20 +236,69 @@ export function messages(pairs, text) {
   return out
 }
 
+const CORRESPONDENCE = /^\s*(?:\*\*对应\*\*(?:\s*[：:]\s*(.*))?|对应\s*[：:]\s*(.*))\s*$/
+const CARD_END = /^\s*(?:(?:来源|出处|Source)\s*[：:]|<!-- zt:reverse-links -->)/
+const SECTION_END = /^\s*(?:\*\*[^*]+\*\*(?:\s*[：:].*|\s*)$|#{1,6}\s)/
+
+function correspondenceSection(lines) {
+  const boundary = lines.findIndex((l) => CARD_END.test(l))
+  const limit = boundary < 0 ? lines.length : boundary
+  for (let at = 0; at < limit; at++) {
+    const match = CORRESPONDENCE.exec(lines[at])
+    if (!match) continue
+    let end = at + 1
+    while (end < limit && !SECTION_END.test(lines[end])) end++
+    return { at, end, inline: match[1] ?? match[2] ?? '', limit }
+  }
+  return { at: -1, end: limit, inline: '', limit }
+}
+
+function sectionTargets(lines, section) {
+  const { at, end, inline } = section
+  return new Set(at < 0 ? [] : linkTargets([inline, ...lines.slice(at + 1, end)].join('\n')))
+}
+
+function correspondenceTargets(body) {
+  const lines = String(body || '').split('\n')
+  return sectionTargets(lines, correspondenceSection(lines))
+}
+
+const CORRESPONDENCE_RELATION = /^\s*(?:[-*+]\s+)?(印证|反驳|对照)\s*\[\[([^\]@]+)\]\]/
+
+function correspondenceKinds(body, target) {
+  const lines = String(body || '').split('\n')
+  const { at, end, inline } = correspondenceSection(lines)
+  const kinds = new Set()
+  if (at < 0) return kinds
+  for (const line of [inline, ...lines.slice(at + 1, end)]) {
+    const match = CORRESPONDENCE_RELATION.exec(line)
+    if (match && match[2].trim() === target) kinds.add(match[1])
+  }
+  return kinds
+}
+
+function authoredLinkTargets(body) {
+  const lines = String(body || '').split('<!-- zt:reverse-links -->')[0].split('\n')
+  const section = correspondenceSection(lines)
+  const correspondence = sectionTargets(lines, section)
+  if (section.at >= 0) lines.splice(section.at, section.end - section.at)
+  return { ordinary: new Set(linkTargets(lines.join('\n'))), correspondence }
+}
+
 /** A body with one more line in its `**对应**` section (made when missing); none when the Link is there already. */
 export function withCorrespondence(body, target, line) {
-  if (linkTargets(body).includes(target)) return null
   const lines = String(body || '').split('\n')
-  const at = lines.findIndex((l) => l.trim() === '**对应**')
+  const section = correspondenceSection(lines)
+  const { at, limit } = section
   if (at >= 0) {
-    let end = at + 1
-    while (end < lines.length && lines[end].trim() && !/^\s*\*\*[^*]+\*\*\s*$/.test(lines[end]) && !/^\s*来源[：:]/.test(lines[end])) end++
+    if (sectionTargets(lines, section).has(target)) return null
+    let { end } = section
+    while (end > at + 1 && !lines[end - 1].trim()) end--
     lines.splice(end, 0, line)
     return lines.join('\n')
   }
-  const source = lines.findIndex((l) => /^\s*来源[：:]/.test(l))
   const block = ['**对应**', line, '']
-  if (source >= 0) lines.splice(source, 0, ...block)
+  if (limit < lines.length) lines.splice(limit, 0, ...block)
   else lines.push('', ...block.slice(0, 2))
   return lines.join('\n')
 }
@@ -271,86 +321,132 @@ export function linksFromAnswers(pairs, answers) {
 
 // --- the box ---------------------------------------------------------------------------------------------------
 
-async function box() {
-  const { reads, writes, model, cards } = await import('./zt.mjs')
-  return { reads, writes, model, cards }
+const bookOf = (at) => at.split('/')[0]
+const estimateAddresses = (m) => (m.build.order || [])
+  .filter((o) => ['estimate', 'parameter'].includes(o.role) && o.line !== 'shared').map((o) => o.address)
+
+function surveyCorpus({ heads = [], book }, { reads, cards, treeModels }) {
+  const [{ trees }] = reads([{ tool: 'list_trees', arguments: {} }])
+  const literature = trees.filter((t) => t.kind === 'literature')
+  if (book && !literature.some((t) => t.tree === book)) throw new Error(`${book} is not a Literature tree`)
+  const views = reads(literature.map(({ tree }) => ({ tool: 'get_tree', arguments: { tree } })))
+  for (const [i, view] of views.entries()) {
+    if (view.complete !== true || view.tree !== literature[i].tree || !Array.isArray(view.cards)) {
+      throw new Error(`get_tree returned an incomplete view of ${literature[i].tree}`)
+    }
+  }
+
+  const { heads: candidateHeads, findings } = otherSide(views, '')
+  const candidateSet = new Set(candidateHeads)
+  const selectedOnly = new Map()
+  for (const head of heads) {
+    if (candidateSet.has(head)) continue
+    const tree = bookOf(head)
+    if (!selectedOnly.has(tree)) selectedOnly.set(tree, [])
+    selectedOnly.get(tree).push(head)
+  }
+  const requests = []
+  for (const { tree, cards: rows } of views) {
+    if (tree === book) {
+      requests.push({ tree, allHeads: rows.filter(isModelHead).map((r) => r.address) })
+    } else {
+      const targets = [...rows.filter(isEmpiricalHead).map((r) => r.address), ...(selectedOnly.get(tree) || [])]
+      if (targets.length) requests.push({ tree, heads: targets })
+    }
+    selectedOnly.delete(tree)
+  }
+  for (const [tree, targets] of selectedOnly) requests.push({ tree, heads: targets })
+  const models = treeModels(requests)
+  const modelByHead = new Map(models.map((m) => [m.head.address, m]))
+  const selection = book ? models.filter((m) => m.level === 'empirical' && bookOf(m.head.address) === book)
+    .map((m) => m.head.address) : heads
+  for (const at of selection) {
+    const m = modelByHead.get(at)
+    if (m?.level !== 'empirical') throw new Error(`${at} is not an empirical model (level ${m?.level})`)
+  }
+  const specs = new Map([...new Set([...candidateHeads, ...selection])].map((at) => {
+    const m = modelByHead.get(at)
+    if (m?.level !== 'empirical') throw new Error(`get_tree_models did not return empirical model ${at}`)
+    return [at, { head: new Set(headTerms(m.head)), addresses: estimateAddresses(m) }]
+  }))
+  const findingAddresses = findings.filter((at) => selection.some((head) => bookOf(head) !== bookOf(at)))
+  const addresses = [...new Set([...Array.from(specs.values()).flatMap((s) => s.addresses), ...findingAddresses])]
+  const byAddress = new Map()
+  const keep = (requested, rows) => rows.forEach((c, i) => byAddress.set(requested[i], c))
+  keep(addresses, cards(addresses))
+  const evidence = new Map()
+  for (const [at, c] of byAddress) {
+    if (!c) throw new Error(`survey Card missing at ${at}`)
+    evidence.set(at, { ...c, own: new Set(termTargets(`${c.title}\n${c.body}`)), authoredLinks: authoredLinkTargets(c.body) })
+  }
+  for (const spec of specs.values()) {
+    const estimates = spec.addresses.map((at) => evidence.get(at))
+    const frame = frameTerms(estimates.map((c) => c.own))
+    spec.estimates = estimates.map((c) => ({
+      ...c, kind: 'estimate', frame, head: spec.head,
+      specificTerms: [...c.own].filter((t) => !frame.has(t)),
+    }))
+  }
+  const termsByHead = new Map(selection.map((head) => {
+    const spec = specs.get(head)
+    return [head, new Set([...spec.head, ...spec.estimates.flatMap((c) => c.specificTerms)])]
+  }))
+  const unreadTerms = [...new Set(Array.from(termsByHead.values()).flatMap((terms) => [...terms]))]
+    .filter((at) => !byAddress.has(at))
+  keep(unreadTerms, cards(unreadTerms))
+  const equivalents = new Map()
+  for (const terms of termsByHead.values()) for (const at of terms) {
+    if (equivalents.has(at)) continue
+    const c = byAddress.get(at)
+    equivalents.set(at, c ? termSyncEquivs(c.body).filter((target) => c.links.includes(target)) : [])
+  }
+  return {
+    selection, specs, candidateHeads, termsByHead, equivalents,
+    findings: findingAddresses.map((at) => ({ ...evidence.get(at), kind: 'finding', head: new Set() })),
+    text: new Map([...evidence.values()].map((c) => [c.address, `${c.title}\n\n${c.body}`])),
+  }
 }
 
-async function survey(head, out) {
-  const { reads, model, cards } = await box()
-  const m = model(head)
-  if (m.level !== 'empirical') throw new Error(`${head} is not an empirical model (level ${m.level})`)
-  const order = m.build.order || []
-  const ourAddresses = order.filter((o) => ['estimate', 'parameter'].includes(o.role) && o.line !== 'shared').map((o) => o.address)
-  const ours = cards(ourAddresses)
-  // Term equivalences: each Term of our estimand and its zt-term-sync Links to Term Cards.
-  // Batch get_card reads (40 per process) instead of spawning one zt-digest process per Term Card.
-  const equivalents = new Map()
-  const rawHeadTerms = headTerms(m.head)
-  const ourFrame = frameTerms(ours.map((c) => termTargets(`${c.title}\n${c.body}`)))
-  const allTermAddrs = [...new Set([
-    ...rawHeadTerms,
-    ...ours.flatMap((c) => termTargets(`${c.title}\n${c.body}`).filter((t) => !ourFrame.has(t))),
-  ])]
-  const termByAddr = new Map()
-  for (let i = 0; i < allTermAddrs.length; i += 40) {
-    const chunk = allTermAddrs.slice(i, i + 40)
-    const got = reads(chunk.map((at) => ({ tool: 'get_card', arguments: { at } })))
-    for (const c of got) if (c && c.address) termByAddr.set(c.address, c)
-  }
-  const equiv = (t) => {
-    if (!equivalents.has(t)) {
-      const c = termByAddr.get(t)
-      if (!c) {
-        equivalents.set(t, [])
-      } else if (typeof c.body === 'string') {
-        const broken = new Set((c.outbound || []).filter((l) => l.broken).map((l) => l.address))
-        equivalents.set(t, termSyncEquivs(c.body).filter((addr) => !broken.has(addr)))
-      } else {
-        equivalents.set(t, (c.outbound || []).filter((l) => l.kind !== 'term' && !l.broken).map((l) => l.address))
-      }
-    }
-    return equivalents.get(t)
-  }
-  const widened = (terms) => widen(terms, new Map(terms.map((t) => [t, equiv(t)])))
-  const estimandTerms = widened(rawHeadTerms)
-  const oursTerms = ours.map((c) => ({ ...c, ...estimateTerms('', estimandTerms, widened(termTargets(`${c.title}\n${c.body}`).filter((t) => !ourFrame.has(t))), ourFrame) }))
-  // Their side: the estimates of every other empirical model (with their head's Terms), and the Finding Cards of
-  // other books. Batch get_model (20 per process) and get_cards across all models to avoid N*2 process starts.
-  const literature = reads([{ tool: 'list_trees', arguments: {} }])[0].trees.filter((t) => t.kind === 'literature')
-  const side = otherSide(reads(literature.map((t) => ({ tool: 'get_tree', arguments: { tree: t.tree } }))), head)
-  const theirs = []
-  const ownTerms = (c) => new Set(termTargets(`${c.title}\n${c.body}`))
-  const otherModels = []
-  for (let i = 0; i < side.heads.length; i += 20) {
-    const chunk = side.heads.slice(i, i + 20)
-    otherModels.push(...reads(chunk.map((at) => ({ tool: 'get_model', arguments: { at } }))))
-  }
-  const modelSpecs = otherModels.map((other) => ({
-    theirHead: new Set(headTerms(other.head)),
-    addresses: (other.build.order || []).filter((o) => ['estimate', 'parameter'].includes(o.role) && o.line !== 'shared').map((o) => o.address),
+function writeSurvey(head, out, corpus, judged) {
+  const spec = corpus.specs.get(head)
+  const estimandTerms = widen(spec.head, corpus.equivalents)
+  const ours = spec.estimates.map((c) => ({
+    ...c, ...estimateTerms('', estimandTerms, widen(c.specificTerms, corpus.equivalents), c.frame),
   }))
-  const allTheirEstimateAddrs = [...new Set(modelSpecs.flatMap((s) => s.addresses))]
-  const theirCardByAddr = new Map(cards(allTheirEstimateAddrs).map((c) => [c.address, c]))
-  for (const { theirHead, addresses } of modelSpecs) {
-    const theirCards = addresses.map((a) => theirCardByAddr.get(a)).filter(Boolean)
-    const frame = frameTerms(theirCards.map((c) => [...ownTerms(c)]))
-    for (const c of theirCards) theirs.push({ ...c, kind: 'estimate', own: ownTerms(c), frame, head: theirHead })
-  }
-  for (const c of cards(side.findings)) theirs.push({ ...c, kind: 'finding', own: ownTerms(c), head: new Set() })
-  // A pair judged before (by this model's survey or the other model's) is not judged again.
-  const pairs = unjudged(pairsFor(oursTerms, theirs), judgedKeys(readJudged()))
+  const theirs = [
+    ...corpus.candidateHeads.filter((at) => at !== head).flatMap((at) => corpus.specs.get(at).estimates),
+    ...corpus.findings.filter((c) => bookOf(c.address) !== bookOf(head)),
+  ]
+  const pairs = unjudged(pairsFor(ours, theirs), judged)
+  const equivalents = new Map([...corpus.termsByHead.get(head)].map((t) => [t, corpus.equivalents.get(t)]))
   const { total_terms, synced_terms } = termSyncStats(equivalents)
   const sid = surveyId(head, pairs)
-  const text = (at) => { const c = [...ours, ...theirs].find((x) => x.address === at); return `${c.title}\n\n${c.body}` }
   fs.mkdirSync(out, { recursive: true })
   // Remove stale answer/audit/applied files from an earlier survey so reused p1..pN IDs or old apply results can never be misread.
   for (const f of fs.readdirSync(out)) {
     if (/^(?:answers(?:-\d+)?\.jsonl|audit_same_true\.json|applied\.json)$/.test(f)) fs.rmSync(path.join(out, f))
   }
   fs.writeFileSync(path.join(out, 'pairs.json'), JSON.stringify({ head, survey_id: sid, estimand_terms: [...estimandTerms], synced_terms, total_terms, pairs }, null, 2))
-  const files = writeMessages(out, head, messages(pairs, text))
+  const files = writeMessages(out, head, messages(pairs, (at) => corpus.text.get(at)))
   return { head, survey_id: sid, ours: ours.length, theirs: theirs.length, pairs: pairs.length, synced_terms, total_terms, messages: files }
+}
+
+const defaultOut = (head) => path.join(os.tmpdir(), 'zt-evidence-dialogue', head.replace(/[^A-Za-z0-9]+/g, '-'))
+const swarmSlug = (head) => head.replaceAll('/', '__').replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
+
+export function surveyBatch(selection, root, { client = zt, judgedPath = judgedFile() } = {}) {
+  const corpus = client.withRevision((view) => surveyCorpus(selection, view))
+  const judged = judgedKeys(readJudged(judgedPath))
+  const outputs = corpus.selection.map((head) => root ? path.join(root, swarmSlug(head)) : defaultOut(head))
+  if (new Set(outputs.map((out) => out.toLowerCase())).size !== outputs.length) throw new Error('survey output paths collide')
+  return { surveys: corpus.selection.map((head, i) => ({
+    ...writeSurvey(head, outputs[i], corpus, judged), out: outputs[i], pairs_file: path.join(outputs[i], 'pairs.json'),
+  })) }
+}
+
+export function survey(head, out, { client = zt, judgedPath = judgedFile() } = {}) {
+  const corpus = client.withRevision((view) => surveyCorpus({ heads: [head] }, view))
+  return writeSurvey(head, out, corpus, judgedKeys(readJudged(judgedPath)))
 }
 
 /** Writes the judge's message files, after removing the ones an earlier survey left in `out`. */
@@ -370,86 +466,190 @@ export function readApplied(out) {
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { links: [] }
 }
 
-async function apply(head, out, answersFile) {
-  const { reads, writes } = await box()
-  const { pairs } = JSON.parse(fs.readFileSync(path.join(out, 'pairs.json'), 'utf8'))
-  const answers = fs.readFileSync(answersFile, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
-  const links = linksFromAnswers(pairs, answers)
-  const calls = []
-  const bodies = new Map()
-  const body = (at) => {
-    if (!bodies.has(at)) bodies.set(at, reads([{ tool: 'get_card', arguments: { at } }])[0])
-    return bodies.get(at)
-  }
-  const plannedTargets = new Map()
-  for (const l of links) {
-    const targets = []
-    for (const [at, target, line] of [[l.from, l.to, l.line], ...(l.back ? [[l.to, l.from, l.back]] : [])]) {
-      const card = body(at)
-      // A human Card is never a carrier.
-      if (!card || card.workspace !== 'agent') continue
-      targets.push(at)
-      const next = withCorrespondence(card.body, target, line)
-      if (next) { card.body = next; calls.push({ tool: 'edit_card', arguments: { at, body: next } }) }
-    }
-    plannedTargets.set(l.pair, targets)
-  }
-  const merged = new Map()
-  for (const c of calls) merged.set(c.arguments.at, c)
-  // Write links FIRST before persisting positive judgments so a failed/interrupted write never silently
-  // suppresses the pair on the next survey (Astra #16).
-  const result = merged.size ? writes([...merged.values()]) : { ok: 0, errors: [] }
-  const failedAt = new Set((result.errors || []).map((e) => e?.at || e?.arguments?.at || '').filter(Boolean))
-  const writeFailedAll = (result.errors || []).length > 0 && failedAt.size === 0
-  const byId = new Map(pairs.map((p) => [p.id, p]))
-  const judged = answers
-    .filter((a) => byId.has(a.pair))
-    .filter((a) => {
-      if (a.same !== true) return true
-      if (writeFailedAll) return false
-      const targets = plannedTargets.get(a.pair) || []
-      return targets.every((at) => !failedAt.has(at))
-    })
-    .map((a) => ({ from: byId.get(a.pair).from, to: byId.get(a.pair).to, from_fp: byId.get(a.pair).from_fp, to_fp: byId.get(a.pair).to_fp, from_sk: byId.get(a.pair).from_sk, to_sk: byId.get(a.pair).to_sk, same: a.same, kind: a.kind, verdict: a.verdict, head, at: new Date().toISOString() }))
-  if (judged.length) {
-    fs.mkdirSync(path.dirname(judgedFile()), { recursive: true })
-    fs.appendFileSync(judgedFile(), judged.map((j) => `${JSON.stringify(j)}\n`).join(''))
-  }
-  fs.writeFileSync(path.join(out, 'applied.json'), JSON.stringify({ head, links, written: [...merged.keys()], errors: result.errors }, null, 2))
-  return { head, links: links.length, written: merged.size, errors: result.errors.length }
+const carriers = (l) => [[l.from, l.to, l.line], ...(l.back ? [[l.to, l.from, l.back]] : [])]
+
+function readEndpoints(links, client, consistent = true) {
+  const addresses = [...new Set(links.flatMap((l) => [l.from, l.to]))]
+  if (!addresses.length) return new Map()
+  const cards = consistent ? client.withRevision((view) => view.cards(addresses)) : client.cards(addresses)
+  return new Map(addresses.map((at, i) => [at, cards[i]]))
 }
 
-async function check(head, out) {
-  const { reads } = await box()
+function changedEndpoint(pair, cards) {
+  for (const [at, key] of [[pair.from, pair.from_sk], [pair.to, pair.to_sk]]) {
+    const card = cards.get(at)
+    if (typeof card?.body !== 'string' || statementKey(card.body) !== key) return at
+  }
+}
+
+const changedStatement = (at) => `statement at ${at} changed or is missing; run a new survey`
+
+function applyRefusal(links, byId, cards) {
+  for (const link of links) {
+    const changed = changedEndpoint(byId.get(link.pair), cards)
+    if (changed) return { at: changed, ok: false, error: { code: 'stale_statement', message: changedStatement(changed) } }
+    for (const [at, target, line] of carriers(link)) {
+      const [, kind] = CORRESPONDENCE_RELATION.exec(line)
+      for (const existing of correspondenceKinds(cards.get(at)?.body, target)) {
+        if (existing === kind) continue
+        return { at, ok: false, error: {
+          code: 'conflicting_correspondence',
+          message: `${at} already has ${existing} to ${target}; cannot apply ${kind}`,
+        } }
+      }
+    }
+  }
+}
+
+export function apply(head, out, answersFile, { client = zt, judgedPath = judgedFile() } = {}) {
+  const { pairs } = JSON.parse(fs.readFileSync(path.join(out, 'pairs.json'), 'utf8'))
+  const byId = new Map(pairs.map((p) => [p.id, p]))
+  const answers = fs.readFileSync(answersFile, 'utf8').split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('{')).map((l) => JSON.parse(l))
+  const links = linksFromAnswers(pairs, answers)
+  const additions = new Map()
+  for (const l of links) for (const [at, target, line] of carriers(l)) {
+    if (!additions.has(at)) additions.set(at, [])
+    additions.get(at).push([target, line, l])
+  }
+  const observed = new Map()
+  const written = []
+  const failures = []
+  try {
+    const refusal = applyRefusal(links, byId, readEndpoints(links, client))
+    if (refusal) failures.push(refusal)
+  } catch (error) {
+    failures.push({ ok: false, error: error.details || { message: error.message } })
+  }
+  // Refresh each carrier's raw base and its paired statements after earlier writes.
+  for (const [at, lines] of additions) {
+    if (failures.length) break
+    try {
+      const scoped = lines.map(([, , link]) => link)
+      const current = readEndpoints(scoped, client, false)
+      const refusal = applyRefusal(scoped, byId, current)
+      if (refusal) {
+        failures.push(refusal)
+        break
+      }
+      const card = current.get(at)
+      observed.set(at, card)
+      if (card?.workspace === 'human') continue
+      if (card?.workspace !== 'agent' || card.address !== at || typeof card.text !== 'string'
+          || !card.text || typeof card.body !== 'string' || card.term_links === 'label') {
+        failures.push({ at, ok: false, error: { code: 'missing_base', message: `no raw Card text for ${at}` } })
+        break
+      }
+      let body = card.body
+      for (const [target, line] of lines) body = withCorrespondence(body, target, line) ?? body
+      if (body === card.body) continue
+      const [result] = client.writes([{ tool: 'edit_card', arguments: { at, body, base: card.text } }], [at])
+      if (!result.ok) {
+        failures.push(result)
+        break
+      }
+      written.push(at)
+    } catch (error) {
+      failures.push({ at, ok: false, error: error.details || { message: error.message } })
+      break
+    }
+  }
+  const failedAt = new Set(failures.map((r) => r.at).filter(Boolean))
+  let reread = new Map()
+  let verification_error
+  try { reread = readEndpoints(links, client) }
+  catch (error) { verification_error = error.message }
+  const verified = new Set()
+  const unverified = new Set()
+  for (const l of links) {
+    const changed = changedEndpoint(byId.get(l.pair), reread)
+    if (changed) verification_error ??= changedStatement(changed)
+    const expected = carriers(l)
+    // A positive verdict needs at least one agent carrier and every required direction persisted.
+    const complete = !changed
+      && expected.some(([at]) => observed.get(at)?.workspace === 'agent')
+      && expected.every(([at, target, line]) => {
+        const before = observed.get(at)
+        const after = reread.get(at)
+        if (!before || !after || failedAt.has(at) || before.card_id !== after.card_id
+            || before.workspace !== after.workspace) return false
+        if (after.workspace === 'human') return true
+        const [, kind] = CORRESPONDENCE_RELATION.exec(line)
+        const kinds = correspondenceKinds(after.body, target)
+        return kinds.size === 1 && kinds.has(kind)
+      })
+    if (complete) verified.add(l.pair)
+    else unverified.add(l.pair)
+  }
+  const judged = answers
+    .filter((a) => byId.has(a.pair))
+    .filter((a) => a.same !== true || (KINDS.has(a.kind) && verified.has(a.pair) && !unverified.has(a.pair)))
+    .map((a) => ({ from: byId.get(a.pair).from, to: byId.get(a.pair).to, from_fp: byId.get(a.pair).from_fp, to_fp: byId.get(a.pair).to_fp, from_sk: byId.get(a.pair).from_sk, to_sk: byId.get(a.pair).to_sk, same: a.same, kind: a.kind, verdict: a.verdict, head, at: new Date().toISOString() }))
+  if (judged.length) {
+    fs.mkdirSync(path.dirname(judgedPath), { recursive: true })
+    fs.appendFileSync(judgedPath, judged.map((j) => `${JSON.stringify(j)}\n`).join(''))
+  }
+  fs.writeFileSync(path.join(out, 'applied.json'), JSON.stringify({ head, links, written, errors: failures, unverified: [...unverified], verification_error }, null, 2))
+  const errors = failures.length || unverified.size
+  const error = failures[0]?.error.error
+  return { head, links: links.length, written: written.length, errors, ok: errors === 0,
+    failedAt: [...failedAt], unverified: [...unverified], failures, verification_error, ...(error && { error }) }
+}
+
+export function check(head, out, options = {}) {
   const applied = readApplied(out)
+  const cards = readEndpoints(applied.links, options.client ?? zt)
   const broken = []
   const missing = []
   for (const l of applied.links) {
-    const fromCard = reads([{ tool: 'get_card', arguments: { at: l.from } }])[0]
-    const toCard = reads([{ tool: 'get_card', arguments: { at: l.to } }])[0]
-    if (!fromCard) broken.push(l.from)
-    if (!toCard) broken.push(l.to)
-    if (fromCard && fromCard.workspace === 'agent' && !linkTargets(section(fromCard.body, '对应')).includes(l.to)) {
-      missing.push(`${l.from}->${l.to}`)
-    }
-    if (l.back && toCard && toCard.workspace === 'agent' && !linkTargets(section(toCard.body, '对应')).includes(l.from)) {
-      missing.push(`${l.to}->${l.from}`)
+    if (!cards.get(l.from)) broken.push(l.from)
+    if (!cards.get(l.to)) broken.push(l.to)
+    for (const [at, target] of carriers(l)) {
+      const card = cards.get(at)
+      if (card?.workspace === 'agent' && !correspondenceTargets(card.body).has(target)) missing.push(`${at}->${target}`)
     }
   }
-  const again = await survey(head, path.join(out, 'second'))
+  survey(head, path.join(out, 'second'), options)
   const judged = new Set(applied.links.map((l) => `${l.from}>${l.to}`))
   const fresh = JSON.parse(fs.readFileSync(path.join(out, 'second', 'pairs.json'), 'utf8')).pairs.filter((p) => judged.has(`${p.from}>${p.to}`))
   return { head, broken: broken.length, missing_links: missing.length, proposed_again: fresh.length, ok: !broken.length && !missing.length && !fresh.length }
 }
 
-async function main() {
-  const [verb, head, ...rest] = process.argv.slice(2)
-  const opt = (name) => { const i = rest.indexOf(name); return i >= 0 ? rest[i + 1] : null }
-  if (!verb || !head) { console.error('usage: node dialogue.mjs survey|apply|check <head> [--out <dir>] [--answers <file>]'); process.exit(2) }
-  const out = opt('--out') || path.join(os.tmpdir(), 'zt-evidence-dialogue', head.replace(/[^A-Za-z0-9]+/g, '-'))
-  const result = verb === 'survey' ? await survey(head, out) : verb === 'apply' ? await apply(head, out, opt('--answers')) : await check(head, out)
-  console.log(JSON.stringify(result))
-  process.exit(result.ok === false ? 1 : 0)
+export function runDialogue([verb, ...args], options = {}) {
+  const usage = () => Object.assign(new Error('usage: node dialogue.mjs survey|apply|check <head> [--out <dir>] [--answers <file>] or survey (--heads <h1,h2,...> | --book <key>) [--out <root>] [--json]'), { exitCode: 2 })
+  const opt = (name) => {
+    const i = args.indexOf(name)
+    if (i < 0) return null
+    const value = args[i + 1]
+    if (!value || value.startsWith('--')) throw usage()
+    return value
+  }
+  const head = args[0]?.startsWith('--') ? null : args[0]
+  const batch = args.includes('--heads') || args.includes('--book')
+  const heads = [...new Set((opt('--heads') || '').split(',').map((at) => at.trim()).filter(Boolean))]
+  const book = opt('--book')
+  const out = opt('--out')
+  if (verb === 'survey' && batch && !head && (args.includes('--heads') !== args.includes('--book'))
+      && ((heads.length && heads.every((at) => !at.startsWith('--'))) || book)) {
+    return surveyBatch({ heads, book }, out, options)
+  }
+  if (head && !batch) {
+    if (verb === 'survey') return survey(head, out || defaultOut(head), options)
+    if (verb === 'apply') {
+      const answers = opt('--answers')
+      if (answers) return apply(head, out || defaultOut(head), answers, options)
+    }
+    if (verb === 'check') return check(head, out || defaultOut(head), options)
+  }
+  throw usage()
 }
 
-if (import.meta.main) main()
+function main() {
+  const result = runDialogue(process.argv.slice(2))
+  console.log(JSON.stringify(result))
+  process.exitCode = result.ok === false ? 1 : 0
+}
+
+if (import.meta.main) {
+  try { main() }
+  catch (error) { console.error(error.message); process.exitCode = error.exitCode || 1 }
+}
