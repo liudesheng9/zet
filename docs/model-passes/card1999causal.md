@@ -88,3 +88,40 @@ Backup: `D:\zt\backups\zt-before-econ10-illustrate-20261219.sqlite3`.
 - `qa-box.mjs --key card1999causal`: 0 of 17 charts with a fault.
 - `term-link -Step relink`, then `-PlanOnly`: `cards_changed 0`, `complete true`, `cards_refused 0`.
 - `zt-check --tree card1999causal`: `no fault`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/2|b` | formal | `/2|b|c` | 6 | 3 |
+| `/2|c` | empirical | `/2|c|c` | 1 | 4 |
+| `/3|a` | formal | `/3|a|c` | 29 | 0 |
+| `/3|g|b` | empirical | `/3|g|b|c` | 1 | 3 |
+| `/4|f|a` | empirical | `/4|f|a|c` | 1 | 2 |
+| `/4|g|a` | empirical | `/4|g|a|c` | 2 | 3 |
+
+61 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/2|b|a|d`: 假设 2（线性年限）没有显示方程；它的含义和数据检查已由 2|c|a|5|c 的解读卡（图 2）讲清
+- `/2|c|a|3|a`: 与基准同一右边，只换因变量；由 2|c|a|3 的解读卡说明
+- `/2|c|a|3|b`: 与基准同一右边，只换因变量；由 2|c|a|3 的解读卡说明
+- `/2|c|a|3|c`: 与基准同一右边，只换因变量；由 2|c|a|3 的解读卡说明
+- `/2|c|a|3|d`: 与基准同一右边，只换因变量；由 2|c|a|3 与 2|c|a|4|d 的解读卡说明
+- `/2|c|a|3|e`: 只换种族指示变量与样本口径；由 2|c|a|5|a 的解读卡说明
+- `/2|c|a|3|f`: 两点连线的对照；由 2|c|a|5|c 的解读卡说明
+- `/3|g|b|a|3|a`: 只换分组和控制变量，问题相同；由 3|g|b|a|3 的解读卡说明
+- `/4|f|a|a|3|a`: 把母亲换成父亲的同一均值式；由 4|f|a|a|3 与 4|f|a|a|4|a 的解读卡说明
+- `/4|g|a|a|3|a`: 只加一个控制变量；由 4|g|a 的直觉卡与 4|g|a|a|3|b 的解读卡说明
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **The paper's own statement, note added:** family background is a valid instrument only if λ1=λ2=ψ1=ψ2=0. `/3|g|b|a|2|a` and `/3|g` add that this is sufficient and give the exact condition.
+- **The paper's own statement, note added:** the estimates fall 5–10% with the control. Table 5 gives 3.5% to 14.0%; `/4|g|a|a|4|c`, `/4|g|a|a|4|d|a` and `/4|g` say so.
+- **Corrected:** `/3|a|a|j` now states that ρ0≠ρ1 needs ρ≠0.
+- **Corrected:** `/2|b|a|c` and `/2|c|a|2|a` read Figure 1, drawn by age, as a direct test of curves parallel in experience.
+- **Corrected:** `/3|a|a` cited 第 14 节脚注; the statement is in footnote 15.
+- **Corrected:** `/4|g|a|a|4|b`, `|c`, `|e`, `|f`, `|g` and the table of `/4|g|a` named the columns of Table 5 wrongly or not at all.

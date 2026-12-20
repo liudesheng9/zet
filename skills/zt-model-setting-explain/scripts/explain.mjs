@@ -81,17 +81,21 @@ export function sections(body) {
   return out
 }
 
-/** Format faults of one explanation card body; `parent` is the parent's address. */
-export function formatFaults(body, parent) {
+/**
+ * Format faults of one explanation card body; `parent` is the parent's address. `statement`: the parent states no
+ * display equation, so the card opens with **陈述** (the statement in words) instead of **式子**.
+ */
+export function formatFaults(body, parent, { statement = false } = {}) {
+  const first = statement ? '陈述' : '式子'
   const faults = []
   const secs = sections(body)
   const named = secs.slice(1)
-  if (!secs[0].lines.join('').trim()) faults.push('no lead paragraph before **式子**')
-  if (!named.length || named[0].name !== '式子') faults.push('the first section is not **式子**')
+  if (!secs[0].lines.join('').trim()) faults.push(`no lead paragraph before **${first}**`)
+  if (!named.length || named[0].name !== first) faults.push(`the first section is not **${first}**`)
   else {
     const s = named[0].lines.join('\n')
-    if (!/\$\$[\s\S]+?\$\$/.test(s)) faults.push('**式子** holds no display equation')
-    if (!/出处：/.test(s) || !s.includes(`[[${parent}]]`)) faults.push(`**式子** has no 出处： line that links the parent [[${parent}]]`)
+    if (!statement && !/\$\$[\s\S]+?\$\$/.test(s)) faults.push('**式子** holds no display equation')
+    if (!/出处：/.test(s) || !s.includes(`[[${parent}]]`)) faults.push(`**${first}** has no 出处： line that links the parent [[${parent}]]`)
   }
   if (!named.some((x) => x.name === '逐项读法')) faults.push('no **逐项读法** section')
   if (!named.some((x) => WHY.test(x.name))) faults.push('no **怎样得出**, **为什么…** or **经济含义** section')
@@ -132,8 +136,9 @@ export function audit({ S, parts, tree, texts }) {
     }
     if (!TITLE.test(c.title || '')) fault('title', a, `${a}: the title must read 解读 <label>：<claim> (for example 解读 (2.17)：… or 解读假设 A.1：…)`)
     const own = displays(body)
-    if (own.length !== 1) fault('one', a, `${a} holds ${own.length} display equations: an explanation card shows exactly one; write other steps inline with $…$`)
-    if (own.length >= 1 && isPart(p)) {
+    const statement = isPart(p) && displays(parts[p].body).length === 0
+    if (statement ? own.length : own.length !== 1) fault('one', a, `${a} holds ${own.length} display equations: an explanation card shows exactly one (none when the parent states none); write other steps inline with $…$`)
+    if (own.length >= 1 && isPart(p) && !statement) {
       const theirs = displays(parts[p].body).map((d) => norm(d.tex))
       if (!theirs.includes(norm(own[0].tex))) fault('match', a, `${a}: its display equation is not one of ${p}'s display equations: copy it verbatim from the parent`)
       else {
@@ -143,7 +148,7 @@ export function audit({ S, parts, tree, texts }) {
         covered.set(p, seen)
       }
     }
-    for (const f of formatFaults(body, p)) fault('format', a, `${a}: ${f}`)
+    for (const f of formatFaults(body, p, { statement })) fault('format', a, `${a}: ${f}`)
     const kinds = texts[a]?.kinds || {}
     for (const [target, kind] of Object.entries(kinds)) {
       if (kind === 'rests-on' && (inChapter(target, S) || (pos.has(target) && pos.get(target) > pos.get(a)))) fault('kind', a, `${a} announces rests-on to ${target}, which a reader meets later: a downstream reference reads 见 [[…]] with no rests-on word (依赖, 依据, 用到, 代入, 基于, 沿用…) before it`)

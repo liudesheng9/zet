@@ -93,3 +93,49 @@ Head: `acemoglu2018race/2|c` (75 Cards). Module: `C:\Users\chenx\.claude\skills\
 - `qa-box.mjs --key acemoglu2018race`: charts with a fault 0 / 30.
 - `term-link -Step relink`: applied, 1 Card changed, 1 Link added. `-PlanOnly` afterwards: `complete` true, `cards_changed` 0, `cards_refused` 0.
 - `zt-check --tree acemoglu2018race`: no fault.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/1|d` | empirical | `/1|d|d` | 2 | 5 |
+| `/2|c` | formal | `/2|c|c` | 22 | 9 |
+| `/8|a|b` | empirical | `/8|a|b|c` | 1 | 4 |
+
+46 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/2|c|a|b`: 无展示式；单调性的作用已在 2|c|a|f|a 的解读（指数比较优势）中说明
+- `/2|c|a|c`: 无展示式；作为假设 2′ 的特例，已在 2|c|a|c|a 的解读中说明扭曲来自 σ−ζ
+- `/2|c|a|d`: 无展示式；条件 R>W/γ(N) 的含义已在引理 A2 的解读中说明
+- `/2|c|a|f|d`: 无展示式；分工流水线已在假设 1′′（2|c|a|f|d|a）的解读中说明
+- `/2|c|a|g`: 无展示式；摩擦与乘子已在命题 B2、命题 9 与计划者基准的解读中说明
+- `/2|c|a|h|a`: 无展示式；与假设 2 作用相同
+- `/1|d|a|3|a`: 基准 (B1) 只增减控制、权重或样本；估计的含义在 4|b、5|d、6|a 的解读中说明
+- `/1|d|a|3|b`: 基准 (B1) 只增减控制、权重或样本；估计的含义在 4|b、5|d、6|a 的解读中说明
+- `/1|d|a|3|c`: 基准 (B1) 只增减控制、权重或样本；估计的含义在 4|b、5|d、6|a 的解读中说明
+- `/1|d|a|3|d`: 基准 (B1) 只增减控制、权重或样本；估计的含义在 4|b、5|d、6|a 的解读中说明
+- `/1|d|a|3|e`: 基准 (B1) 只增减控制、权重或样本；估计的含义在 4|b、5|d、6|a 的解读中说明
+- `/1|d|a|3|f`: 基准 (B1) 只增减控制、权重或样本；估计的含义在 4|b、5|d、6|a 的解读中说明
+- `/1|d|a|3|g`: 长差分的变体；窗口拉长的含义在 1|d|a|7|d 的解读中说明
+- `/1|d|a|3|h`: 长差分的变体；窗口拉长的含义在 1|d|a|7|d 的解读中说明
+- `/1|d|a|3|i`: 长差分的变体；窗口拉长的含义在 1|d|a|7|d 的解读中说明
+- `/1|d|a|3|j`: 长差分的变体；窗口拉长的含义在 1|d|a|7|d 的解读中说明
+- `/1|d|a|3|k`: 长差分的变体；窗口拉长的含义在 1|d|a|7|d 的解读中说明
+- `/8|a|b|a|3|a`: 基准 (B2) 去掉人口趋势
+- `/8|a|b|a|3|b`: 图 9 左图的补写式；含义在 8|a|b|a|4|b 的解读中说明
+- `/8|a|b|a|3|c`: 只把回归元换成期初学历；含义在 8|a|b|a|6|c 的解读中说明
+- `/8|a|b|a|3|d`: 均值回归规格去掉人口趋势
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **Corrected:** `/2|c` and `/2|c|a|2` said automation lowers the wage at high capital. The corrected Proposition 3 (`/2|c|a|2|b`) puts it at the low-capital end.
+- **Corrected:** `/2|c|a|c|a` (assumption 2′) read its condition (iii) in the wrong direction. A larger γ(N)/γ(N−1) makes the condition harder to meet.
+- **Corrected:** the display (28) in `/2|c|a|f|c|b` lacked an `S`. The print lacks it too; the card now shows the form its note derives.
+- **Corrected:** the symbol table `/2|c|a|a` defined m as N−M; it is M−I, as in the derivation `/2|c|a|6|a|a`.
+- **The paper's own statement, note added:** assumption 2′ and footnote 11 print the exponent 2+2σ+η, the end of the proof in Appendix B prints 2+2σ+ζ. `/2|c|a|c|a` and `/2|c|a|1|a|b` say so, with the condition under which the first form is enough (ζ ≤ 2+σ+η).
+- **The paper's own statement, note added:** Table B1 panel B prints contributions 8.29 and 2.17 in columns 4 and 6. The other columns imply about 6.95 and 2.62. `/1|d|a|5|a` and `/1|d|a|7|b` say so; the printed numbers stay.
+- **Corrected:** the caption of `/2|c|a|1|c` used ε_L before the card that defines it. It now names the elasticity in words.

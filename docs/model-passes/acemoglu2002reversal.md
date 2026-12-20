@@ -76,3 +76,57 @@ Backup: `D:\zt\backups\zt-before-econ10-illustrate-20261219.sqlite3`. Skill `zt-
 Gates: `zt-check --model … --charts`: "5 chart(s) in 17 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉". `verify.mjs`: 0 render failures in both themes. `qa-box.mjs`: 0 faulty of 7 charts. `zt-check --model --skip-shared`: faults 0. `zt-check --tree`: "no fault". `check-settings`, `check-model --stage final`, `check-network` and `check-premises` pass. `term-link`: relink and plan both give `complete` true, `cards_changed` 0, `cards_refused` 0. No broken Link names this key.
 
 Charts outside a formal model, 2026-12-19: `3|a|b|a|2|a` and `3|b|b|a|1` are redrawn as svg with the chart kit. Backup: `D:\zt\backups\zt-before-plane-axes-20261219.sqlite3`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/2|b|a` | empirical | `/2|b|a|c` | 2 | 5 |
+| `/2|d|b` | formal | `/2|d|b|c` | 6 | 0 |
+| `/3|a|b` | concept | `/3|a|b|b` | 1 | 1 |
+| `/3|b|b` | concept | `/3|b|b|b` | 0 | 1 |
+| `/3|d|b` | empirical | `/3|d|b|c` | 1 | 3 |
+| `/4|a|d` | empirical | `/4|a|d|c` | 2 | 6 |
+| `/6|a|1|a` | empirical | `/6|a|1|a|c` | 3 | 2 |
+| `/6|b|b` | empirical | `/6|b|b|c` | 1 | 4 |
+
+46 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/2|b|a|a|2|a`: variant of an explained spec: read in the card on the 1900 conversion (2|b|a|a|2)
+- `/2|b|a|a|2|b|a`: only adds continent dummies to the explained Table 2 spec (2|b|a|a|2|b)
+- `/2|b|a|a|2|b|b`: only adds period fixed effects; the fixed effects are read in the two-way estimate (2|b|a|a|4|e)
+- `/2|b|a|a|2|b|b|a`: the two fixed effects are read in the estimate it gives (2|b|a|a|4|e)
+- `/2|b|a|a|2|b|c`: same equation with other 1500 series; read in the five-series card (2|b|a|a|5|a)
+- `/2|d|b|a|b`: parameter domain and constant productivity; the role of rho<1 and theta is read in the cards on equations (1) and (2) (2|d|b|a)
+- `/3|b|b|a`: a classification without equation or result; explained in the 直觉 card of the model (3|b|b)
+- `/3|d|b|a|3|a`: same equation with log density; read in the estimate card (3|d|b|a|4|c)
+- `/3|d|b|a|3|b`: both proxies together; read in the joint-estimate card (3|d|b|a|4|d)
+- `/3|d|b|a|3|c`: only adds latitude; read in the assumption card (3|d|b|a|2|a)
+- `/3|d|b|a|3|d`: only adds years since independence to the explained spec (3|d|b|a|3)
+- `/4|a|d|a|3|a`: only adds controls to the explained baseline (4|a|d|a|3); results read in the card on assumption 1 (4|a|d|a|2|a)
+- `/4|a|d|a|3|b`: same equation with log density; read in the estimate card (4|a|d|a|4|f)
+- `/4|a|d|a|3|b|a`: splits density into population and land; linked from the density estimate card (4|a|d|a|4|f)
+- `/4|a|d|a|3|b|b`: same two-stage logic as the explained density-for-urbanization IV (4|a|d|a|3|d)
+- `/4|a|d|a|3|c`: both proxies together; read in the IV estimate card (4|a|d|a|5|b) and in 3|d|b|a|4|d
+- `/4|a|d|a|3|e`: regression of a later value on an earlier one; read in the two estimate cards (4|a|d|a|6|b, 4|a|d|a|6|c)
+- `/6|a|1|a|a|3|a`: OLS form of the explained structural equation (3) (6|a|1|a|a|3)
+- `/6|a|1|a|a|3|b|a`: drops Z from the explained 2SLS; the comparison is read in that card (6|a|1|a|a|3|b)
+- `/6|a|1|a|a|3|b|b`: swaps Z for the share of Europeans; read in its estimate card (6|a|1|a|a|5|a)
+- `/6|a|1|a|a|3|b|b|a`: variant of the European-share check, read in 6|a|1|a|a|5|a
+- `/6|a|1|a|a|3|b|b|a|a`: OLS variant of the European-share check, read in 6|a|1|a|a|5|a
+- `/6|b|b|a|3|a`: only drops country fixed effects from the explained equation (5) (6|b|b|a|3)
+- `/6|b|b|a|3|b`: average institutions in place of yearly ones; read in the IV estimate card (6|b|b|a|4|d)
+- `/6|b|b|a|3|b|a`: instrument for the interaction; read in its estimate card (6|b|b|a|4|d)
+- `/6|b|b|a|3|b|a|a`: only adds the latitude interaction to that IV
+- `/6|b|b|a|3|c`: log income in place of industrial output; read in its estimate card (6|b|b|a|4|e)
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **The paper's own statement, note added:** "three times richer" for a density ratio of seven. The elasticity −0.38 gives 7^0.38 ≈ 2.1; `/4|a|d|a|4|f` says so.
+- **The paper's own statement, note added:** Table A1 gives log settler mortality as 1.7–6.2, while the same data reach about 7–8 in a figure of acemoglu2005institutions. `/6|a|1|a|a` and `/6|b|b|a` mark the upper limit as doubtful.
+- **The paper's own statement, note added:** "10 points, about 40%" for Panel B. The estimate without fixed effects gives 40%, the two-way estimate 0.026 gives about 30%; `/2|b|a|a|4|e` says so.
+- **Corrected:** the 关联 line of `/3|a|b` cited section 2; the geography hypothesis is in section 3.1.

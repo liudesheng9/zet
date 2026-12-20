@@ -91,3 +91,34 @@ Backup: `D:\zt\backups\zt-before-econ10-illustrate-20261219.sqlite3`.
 - `term-link -Step relink` (1 Card, 1 Link added), then `-PlanOnly`: cards_changed 0, cards_refused 0, complete true.
 
 Charts outside a formal model, 2026-12-19: `3|b|a|4|a` (figure I, from table II panel A) is redrawn on formal axes. Backup: `D:\zt\backups\zt-before-plane-axes-20261219.sqlite3`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/2|b|b` | formal | `/2|b|b|c` | 9 | 1 |
+| `/3|b` | empirical | `/3|b|e` | 5 | 8 |
+| `/7|b` | formal | `/7|b|c` | 3 | 2 |
+
+31 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/2|b|b|a|b`: read inline in the 解读 card of 2|b|b|a (the plus sign)
+- `/2|b|b|a|c`: read inline in the 解读 card of 2|b|b|a (the outer exponents)
+- `/2|b|b|a|d`: follows from production function (1); worked number in the 解读 card of 2|b|b|a
+- `/2|b|b|a|e`: step 1 of the solution order in the 解读 card of 2|b|b|a|g
+- `/3|b|a|3|a`: explained with its estimate, the 解读 card of 3|b|a|5|a
+- `/3|b|a|3|b`: same equation as 3|b|a|3 in other decades; read in the 解读 cards of 3|b|a|2|a and 3|b|a|6|a
+- `/3|b|a|3|c`: same equation, other task measure; read in the 解读 card of 3|b|a|7|b
+- `/3|b|a|3|d|a`: (14) with another capital control
+- `/3|b|a|3|e`: read with its estimate, the 解读 card of 3|b|a|8|b
+- `/3|b|a|3|f|a`: (16) with added controls
+- `/7|b|a|b`: read inline in the 解读 card of 7|b|a|c
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **Resolved:** the 1970–98 changes in `/3|b|a|4|d` (6.8, 11.5, −8.7, −4.3) are the 1998 CPS means minus the second 1970 Census means. They differ from the sums of the decade changes because the Census and CPS means of 1980 differ. The card now explains this.
+- **Corrected:** `/3|b|a|5|c`, `|d` and `|e` and the table of `/3|b` said no standard error is given; Table III gives 4.74, 5.54 and 5.77.

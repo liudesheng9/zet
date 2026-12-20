@@ -49,3 +49,13 @@ Backup: `D:\zt\backups\zt-before-econ10-illustrate-20261219.sqlite3`.
 **Axis charts.** Computed from Table I (products 1 and 2, costs y and y/2): the wage schedule with both cost lines (`|a|g`), general cost slopes (`|a|g|a`), the separating interval 1 < y* < 2 (`|a|1|b`, Figure III), the net income of group II against 2 − q1 (`|a|1|c`), the zero-education case y* > 2q1 (`|a|2|a`, Figure IV), the all-signal case y* < 1 − q1 (`|a|2|b`), the map of the three equilibria over (q1, y*) (Model Card part 3, `|a|2`), and the two gender cases (`|a|3|a|b`, `|a|3|b`, Figures VI and VII).
 
 **Gates.** `zt-check --charts`: 17 charts in 37 Cards, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉. `verify.mjs`: 0 lint faults, 0 render failures, light and dark. `qa-box.mjs`: 0 of 17 charts with a fault. Relink and PlanOnly: `cards_changed` 0, `cards_refused` 0, `complete` true.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/2|b` | formal | `/2|b|c` | 6 | 5 |
+
+12 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.

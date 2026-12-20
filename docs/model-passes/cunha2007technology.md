@@ -85,3 +85,23 @@ Head: `cunha2007technology/3|b` (38 Cards). Module: `C:\Users\chenx\.claude\skil
 - `verify.mjs`, light and dark: 0 lint faults, 0 render failures.
 - `qa-box.mjs --key cunha2007technology`: charts with a fault 0 / 15.
 - `term-link -Step relink` and then `-PlanOnly`: `complete` true, `cards_changed` 0, `cards_refused` 0.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/3|b` | formal | `/3|b|c` | 14 | 3 |
+
+18 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/3|b|a|b`: regularity conditions read at sight; concavity is used in the 解读 card of 3|b|a|3|a
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **Corrected:** `/3|b` and `/3|b|a|2` called equation (9) a characterization (iff); the result card `/3|b|a|2|a` claims a necessary condition.
+- **The paper's own statement, note added:** footnote 18 calls both periods critical in an extended sense. `/3|b|a|e|b` says why the definition in `/3|b|a|c` does not apply directly.
+- **Corrected:** `/3|b|a|3|b|b` said the bracket is 1 at σ=1. A factor β remains in the corrected formula; only the printed formula gives 1.

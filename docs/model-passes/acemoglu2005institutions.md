@@ -84,3 +84,35 @@ Models: `1|d|b` (concept, was `2|b`), `2|b` (concept, was `3|b`), `3|c` (concept
 N/A: no formal models.
 
 Charts outside a formal model, 2026-12-19: `1|d|b|a` and `2|b|a|3` are redrawn as svg with the chart kit. Backup: `D:\zt\backups\zt-before-plane-axes-20261219.sqlite3`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/1|d|b` | concept | `/1|d|b|b` | 1 | 1 |
+| `/2|b` | concept | `/2|b|b` | 0 | 2 |
+| `/3|c` | concept | `/3|c|b` | 0 | 1 |
+| `/4|h|b` | empirical | `/4|h|b|c` | 1 | 4 |
+| `/5|b` | concept | `/5|b|b` | 0 | 2 |
+| `/9|d|b` | concept | `/9|d|b|b` | 0 | 2 |
+
+20 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/2|b|a`: a setting without equation or result; explained in the 直觉 card of the model
+- `/3|c|a`: a setting without equation or result; explained in the 直觉 card of the model
+- `/5|b|a`: a setting without equation or result; explained in the 直觉 card of the model
+- `/9|d|b|a`: a setting without equation or result; explained in the 直觉 card of the model
+- `/4|h|b|a|3|a`: first stage of the explained 2SLS; read in its estimate card (4|h|b|a|4|a)
+- `/4|h|b|a|3|b`: reduced form; read in the 2SLS card as the numerator (4|h|b|a|3)
+- `/4|h|b|a|3|c`: only adds geography controls to the explained 2SLS
+- `/4|h|b|a|3|d`: only adds culture controls to the explained 2SLS
+- `/4|h|b|a|3|e`: the reversal in the British subsample; read in its estimate card (4|h|b|a|5|d)
+- `/4|h|b|a|3|f`: the reversal in the low-European subsample; its slope is read in 4|h|b|a|5|d
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **The paper's own statement, note added:** the relation is 极为紧密 at R² = 0.26. `/4|h|b|a|4|a` attributes the word to the paper and adds the correlation of about −0.51; its title no longer says 紧密.

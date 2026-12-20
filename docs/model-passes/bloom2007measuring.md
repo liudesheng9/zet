@@ -75,3 +75,57 @@ Model Cards: `2|a` concept (5 Cards), `3|b|b` concept (5), `3|a` empirical (81).
 ## Post-digest Stage 2: illustrate (2026-12-19)
 
 N/A: no formal models
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/2|a` | concept | `/2|a|b` | 0 | 1 |
+| `/3|a` | empirical | `/3|a|c` | 4 | 15 |
+| `/3|b|b` | concept | `/3|b|b|b` | 0 | 1 |
+
+24 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/2|a|a`: the reasons for bad management are read in the 直觉 card of 2|a and cited from 3|a|a|7|b
+- `/3|b|b|a`: choice and neutrality of the tool are read in the 直觉 card of 3|b|b
+- `/3|a|a|3|a`: column without capital and materials; compared in the 解读 card of 3|a|a|5|b
+- `/3|a|a|3|b`: nested column of Table I; compared in the 解读 card of 3|a|a|5|b
+- `/3|a|a|3|c`: nested column of Table I (0.032); compared in the 解读 card of 3|a|a|5|b
+- `/3|a|a|3|d`: same equation by Olley-Pakes; result 0.038 named in the 解读 card of 3|a|a|5|b
+- `/3|a|a|3|e`: same right side, other outcome (ROCE)
+- `/3|a|a|3|f`: read with its estimate, the 解读 card of 3|a|a|5|e
+- `/3|a|a|3|g`: read with its estimate, the 解读 card of 3|a|a|5|f
+- `/3|a|a|3|h`: read with its estimate, the 解读 card of 3|a|a|5|g
+- `/3|a|a|3|j`: read with its result, the 解读 card of 3|a|a|6|a
+- `/3|a|a|3|k`: side check on CEO pay, not part of the main argument
+- `/3|a|a|3|l`: read in the 解读 card of 3|a|a|7|b
+- `/3|a|a|3|l|a`: read in the 解读 card of 3|a|a|7|b
+- `/3|a|a|3|l|b`: read in the 解读 card of 3|a|a|7|b
+- `/3|a|a|3|l|b|a`: read in the 解读 card of 3|a|a|7|b
+- `/3|a|a|3|l|b|a|a`: same as column 4 with average wage for skill
+- `/3|a|a|3|m`: import penetration; compared in the 解读 card of 3|a|a|7|d
+- `/3|a|a|3|m|a`: Lerner index alone; its joint estimate is read in the 解读 card of 3|a|a|7|f
+- `/3|a|a|3|m|b`: read with its estimate, the 解读 card of 3|a|a|7|d
+- `/3|a|a|3|m|c`: read with its estimate, the 解读 card of 3|a|a|7|f
+- `/3|a|a|3|n`: one indicator of the nested set read in the 解读 card of 3|a|a|3|n|c
+- `/3|a|a|3|n|a`: one indicator of the nested set read in the 解读 card of 3|a|a|3|n|c
+- `/3|a|a|3|n|b`: one indicator of the nested set read in the 解读 card of 3|a|a|3|n|c
+- `/3|a|a|3|n|b|a`: fewer controls only
+- `/3|a|a|3|n|c|a`: result -0.379 named in the 解读 card of 3|a|a|7|i
+- `/3|a|a|3|o`: step of the decomposition read in the 解读 card of 3|a|a|3|o|a|a|a
+- `/3|a|a|3|o|a`: step of the decomposition read in the 解读 card of 3|a|a|3|o|a|a|a
+- `/3|a|a|3|o|a|a`: step of the decomposition read in the 解读 card of 3|a|a|3|o|a|a|a
+- `/3|a|a|3|o|a|a|a|a`: adds education; result named in the 解读 card of 3|a|a|8|d
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **Corrected:** `/3|a|a|5|f` listed 0.024 as a standard error; it is a p-value.
+- **Corrected:** `/3|a|a|7|d` and the table of `/3|a` gave the standard error 0.043; Table III gives 0.040.
+- **Corrected:** `/3|a|a|7|e` and `|f` said no standard error is given; Table III gives 0.073 and 0.562.
+- **The paper's own statement, note added:** the Lerner index is defined as 1 − profit/sales, while its mean 0.055 in Table A.1 has the size of profit/sales. `/3|a|a|b` and `/3|a|a|4|a` say so.
+- **The paper's own statement, note added:** the two panels of Figure II hold 722 firms, not 732; the paper gives no reason. `/3|a|a|8|a` says so.
+- **The paper's own statement, note added:** competition is slightly lower in the UK than in the US. Table A.1 gives 2.56 for both; `/3|a|a|8|e` says so.

@@ -86,3 +86,40 @@ Backup: `D:\zt\backups\zt-before-econ10-illustrate-20261219.sqlite3`. Skill `zt-
 - `/6|a|a|a|1|b|a`: the digest's hand-drawn chart is rebuilt with d3 axes. The message is the same: the shift is 3 at elasticity 0.5 and 6 at elasticity 2.
 
 Gates: `zt-check --model … --charts`: "6 chart(s) in 24 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉" and "4 chart(s) in 12 card(s)" with the same zeros. `verify.mjs`: 0 render failures in both themes. `qa-box.mjs`: 0 faulty of 10 charts. `zt-check --model --skip-shared`: faults 0 for both heads. `zt-check --tree`: "no fault". `check-settings`, `check-model --stage final` and `check-network` pass. `check-premises` lists 5 hits for `/4|b|a` and 1 for `/6|a|a`. All six are in text of the digest outside the figures: pointers to a later result or to footnote 14. They are left. `term-link`: relink and plan both give `complete` true, `cards_changed` 0, `cards_refused` 0. No broken Link names this key.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/3|b` | empirical | `/3|b|c` | 1 | 4 |
+| `/4|b|a` | formal | `/4|b|a|c` | 9 | 1 |
+| `/4|d|a` | empirical | `/4|d|a|c` | 2 | 4 |
+| `/5|c|a` | empirical | `/5|c|a|c` | 2 | 4 |
+| `/5|d|a` | empirical | `/5|d|a|c` | 2 | 2 |
+| `/6|a|a` | formal | `/6|a|a|c` | 3 | 2 |
+| `/6|a|b` | empirical | `/6|a|b|c` | 1 | 5 |
+| `/6|b|a` | empirical | `/6|b|a|c` | 1 | 4 |
+
+55 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/3|b|a|2|a`: the 90–10 gap is read in the card of katz1992changes/3|b|a|4|b, which says what it measures and why it is used instead of the variance
+- `/3|b|a|2|b`: the same gap on raw wages, read in the card of katz1992changes/3|b|a|4|d
+- `/4|d|a|a|3|b`: a descriptive fit whose slopes the source does not print; the sign test is explained at katz1992changes/4|d|a|a|3
+- `/5|c|a|a|3|a`: equation (14) on 50 industries, read with katz1992changes/5|c|a|a|3 and katz1992changes/5|c|a|a|3|b
+- `/6|a|b|a|3|a`: the equivalence weights are explained at katz1992changes/6|a|a|a|b
+- `/6|a|b|a|3|b`: equation (18) is explained at katz1992changes/6|a|a|a|1|a and its series at katz1992changes/6|a|b|a|5|d
+- `/6|a|b|a|3|c`: the supply trend 0.045 is read in the card of katz1992changes/6|a|b|a|4|b
+- `/6|b|a|a|2|a`: adds one regressor to the baseline; its coefficient and reason are explained at katz1992changes/6|b|a|a|4|c and katz1992changes/6|b|a|a|1|b
+- `/6|b|a|a|2|b`: weight construction; the weights that matter are read in the card of katz1992changes/6|b|a|a|3|b
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **Corrected:** `/5|c|a` and `/5|d|a` cited sections IV.B and IV.C; they are V.B and V.C.
+- **Corrected:** the title of `/5|d|a|a|3|c|a` said 2–3 times for all groups; the eight ratios run from 1.2 to 6.0.
+- **The paper's own statement, note added:** "about one third" in `/6|a|b|a|5`, `|b` and `|c`. Table VIII gives 24–29% for σ between 4 and 0.5.
+- **The paper's own statement, note added:** the within-industry change of college graduates accelerated. Table VI shows it for men only in the 1980s; `/5|c|a|a|5` and `/8|ap` say so.
+- **The paper's own statement, note added:** a larger σ means larger swings in D(t). `/6|a|a` and `/6|a|a|a|1` now use the wording of the result card `/6|a|a|a|1|b` or name its extra condition.

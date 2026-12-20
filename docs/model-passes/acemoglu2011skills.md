@@ -81,3 +81,51 @@ The other setting Cards kept their 直觉.
 **Gates.** `zt-check --charts`: `3|c|b` 11 charts in 20 Cards, `4|b` 17 charts in 45 Cards, both with 0 lint faults, 0 Cards without a figure, 0 without a full 直觉. `zt-check --skip-shared`: 0 faults in both. `verify.mjs`: 0 lint faults, 0 render failures, light and dark. `qa-box.mjs --key acemoglu2011skills`: 0 of 29 charts with a fault (one chart is outside these two models). Relink and PlanOnly: `cards_changed` 0, `cards_refused` 0, `complete` true. `zt-check --tree`: no fault.
 
 Charts outside a formal model, 2026-12-19: `2|f|c|b|a|1` is redrawn as svg with the chart kit. Backup: `D:\zt\backups\zt-before-plane-axes-20261219.sqlite3`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ10-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `/2|d|b` | empirical | `/2|d|b|c` | 1 | 4 |
+| `/2|f|c|b` | concept | `/2|f|c|b|b` | 0 | 1 |
+| `/2|f|d|b` | empirical | `/2|f|d|b|c` | 1 | 3 |
+| `/2|f|g|b` | empirical | `/2|f|g|b|c` | 1 | 2 |
+| `/2|f|h|b` | empirical | `/2|f|h|b|c` | 1 | 3 |
+| `/3|c|b` | formal | `/3|c|b|c` | 8 | 1 |
+| `/3|e|b` | empirical | `/3|e|b|c` | 2 | 2 |
+| `/3|e|c` | empirical | `/3|e|c|c` | 1 | 2 |
+| `/4|b` | formal | `/4|b|c` | 13 | 9 |
+| `/5|b` | empirical | `/5|b|c` | 1 | 2 |
+
+68 cards in all. Gate: `explain-model.mjs check` 0 faults; term-link plan: no change; `zt-check --tree` "no fault"; the formal models' other checks as before.
+
+Optional parts without a card, with the reason:
+
+- `/2|d|b|a|3|a`: 归一化只是每条曲线减同一个 1973 年基准，已在直觉卡与基准规格卡读出
+- `/2|d|b|a|3|b`: 虚拟变量规格在检验卡 5|b 的解读里读出
+- `/2|f|c|b|a`: 设定没有公式，三类任务的划分在机制的解读里读出
+- `/2|f|d|b|a|3|a`: 只把职业大类换成性别与学历组，已在基准规格的解读里读出
+- `/2|f|d|b|a|3|b`: 换一套量表的同一打分公式，已在假设 1 与文书估计的解读里读出
+- `/2|f|h|b|a|3|a`: 与基准同一偏 R 平方式，只换解释变量或样本口径，结果在估计与假设的解读里读出
+- `/2|f|h|b|a|3|b`: 与基准同一偏 R 平方式，只换解释变量或样本口径，结果在估计与假设的解读里读出
+- `/2|f|h|b|a|3|c`: 与基准同一偏 R 平方式，只换解释变量或样本口径，结果在估计与假设的解读里读出
+- `/2|f|h|b|a|3|d`: 与基准同一偏 R 平方式，只换解释变量或样本口径，结果在估计与假设的解读里读出
+- `/2|f|h|b|a|3|e`: 与基准同一偏 R 平方式，只换解释变量或样本口径，结果在估计与假设的解读里读出
+- `/3|e|b|a|3|a`: 与基准同一回归，只换样本期或趋势形式，已在假设与样条估计的解读里读出
+- `/3|e|b|a|3|b`: 与基准同一回归，只换样本期或趋势形式，已在假设与样条估计的解读里读出
+- `/3|e|b|a|3|c`: 与基准同一回归，只换样本期或趋势形式，已在假设与样条估计的解读里读出
+- `/3|e|b|a|3|d`: 与基准同一回归，只换样本期或趋势形式，已在假设与样条估计的解读里读出
+- `/3|e|c|a|3|a`: 同一式子逐组估计，斜率差异已在假设 1 的解读里读出
+- `/4|b|a|f|a`: 排序条件在引理 2 的解读里与门槛一起读出
+- `/5|b|a|3|a`: 基准式加三组加性主效应，已在基准规格与估计的解读里读出
+
+Statements of the digest's own cards found wrong or doubtful while writing, then checked against the paper on 2026-12-19 (backup `D:\zt\backups\zt-before-econ10-corrections-20261219.sqlite3`):
+
+- **Corrected:** the 主要估计 table of `/2|f|g|b` showed 1.68 in all five rows; it now shows 1.68, 4.46, −3.54, −3.20 and −1.15.
+- **Corrected:** the 主要估计 table of `/2|f|h|b` showed 0.236 for women; Table 7 gives 0.249.
+- **Corrected:** the 主要估计 table of `/5|b` showed 0.409 (0.046) for the male service slope; the part `|a|4|c` gives 1.007 (0.332).
+- **Corrected:** `/2|f|d|b` and its parts labelled within-group standard deviations 标准误, and the title of `|a|5|b` said 显著高于 without a test.
+- **Corrected:** `/3|c|b|a|1|a|a|1`, step 1: `sigma` lacked its backslash.
+- **The paper's own statement, note added:** the partial R² of the tasks exceeds that of the ten occupation dummies. Footnote 51 says this is possible; by the usual definition it is not on one sample. `/2|f|h|b|a|2|a` quotes the footnote and the explanation card gives the limit.
