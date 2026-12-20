@@ -42,3 +42,19 @@
 ## Final term-link convergence (2026-11-29)
 
 - `zt-digest term-link -Step relink -CitationKey klepper2005entry -PlanOnly`: cards_changed 0, complete true, cards_refused 0. `list_broken_links` empty.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|c` | formal | `3\|c\|c` | 0 | 8 |
+| `5\|b` | empirical | `5\|b\|c` | 2 | 6 |
+
+18 cards in all. Gate: `explain-model.mjs check` 2 models, 18 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `5|b|a|5|d`, `5|c`: the paper says "12 times higher" and "1.1 greater still" for each year. The odds become about 12 times as large (e^2.484), and each year multiplies them by about 1.15 (e^0.139).
+- **The paper's own statement, note added:** `5|b|a|5|g`, `5|j`: Table 2 marks 4.382 (1.718) at 1%. The ratio is 2.55 (p about 0.011), so it reaches 5% only.

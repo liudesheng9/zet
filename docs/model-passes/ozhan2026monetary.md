@@ -1,5 +1,7 @@
 # ozhan2026monetary: post-digest model passes
 
+Owner: Xingtong Chen
+
 Ozhan, Sander, Wende and Yang, *Monetary Policy Under Network-Level Bottlenecks* (IMF WP/26/244), Work 29957. The digest is complete in its ledger (`run_complete:true`); its run report lists one gap, a figure the source gives no label. The Bridge was rebuilt fresh on 2026-11-14. All passes ran on the live box (`D:\zt`), 2026-11-14.
 
 ## Stage 1: fold
@@ -557,3 +559,52 @@ Chapter 5's **本章估计** now lists both cards; chapter 4 (`5|e|a|7`, the §4
 - `5|e`: `check-settings` `settings: the data tree and the specification ladder are in place`; `check-model` `members 180`, `relations {"refers":171,"rests-on":261,"corresponds":20,"illustrates":9,"contrasts":7}; loose 0; self_sufficient true`; `check-network` `network: clean`; `check-premises` 1 hit (the 变量表 row for (20), a pointer); `imports.mjs check` exit 0.
 - `list_broken_links` (agent): empty. Term relink: `{"applied":true,"rounds":1,"cards_changed":3,"links_added":9,"ok":true}`.
 - 2 Cards created, 3 edited (`5|e`, `5|e|a|7`, `5|e|a|8`), none deleted. The evidence dialogue was not rerun; the new estimates can pair once another book states the same estimand.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|a` | formal | `3\|a\|b` | 8 | 2 |
+| `4\|h` | formal | `4\|h\|b` | 51 | 3 |
+| `5\|e` | empirical | `5\|e\|b` | 1 | 6 |
+| `7\|b\|f` | formal | `7\|b\|f\|b` | 1 | 3 |
+
+79 cards in all. Gate: `explain-model.mjs check` 4 models, 79 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `4|h|a|9|c`: 记账式：总量等于人口乘按队列份额加权的人均量；权重（队列份额）已由 4|h|a|i 的解读卡解释。
+- `4|h|a|10|e`: 记账式：总消费是两类家庭消费直接相加，一眼可读；两项分别由 9|f 与 i|c 的解读卡解释。
+- `4|h|a|10|f`: 记账式：出口减进口，按消费品与中间品逐项相加；它在净国外资产中的作用由 10|g 的解读卡解释。
+- `4|h|a|11|a`: 与 4|h|a|c|a 的需求移动因子是同一归一式，只多写目的国上标；已由 c|a 的解读卡解释（含求和范围）。
+- `4|h|a|13|a`: 国内三个价格相等的记账式；国内与跨境标价的区别已由 5|c 与 13|b 的解读卡解释。
+- `4|h|a|14|a`: 市场出清的记账式：国内销售等于最终消费加中间使用，一眼可读；它的折算由 14|c 的解读卡解释。
+- `4|h|a|14|b`: 市场出清的记账式：出口等于各对手国的最终与中间需求之和，一眼可读；它的折算由 14|c 的解读卡解释。
+- `4|h|a|j|a|a|a`: 与 4|h|a|f|a|a 的部门通胀预期方程同形，已由 f|a|a 的解读卡解释（含工资预期取纯前瞻的校准）。
+- `4|h|a|j|b|a`: 记账式：按人口占比加权的工时等于总劳动，一眼可读；总劳动的含义由 j|b 与 6|a 的解读卡解释。
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|a|a|1|a|a|3`: step 4 said less task-A labour means a smaller gain from one more worker; the direction is reversed now: more labour, smaller gain (Section 2.2.1).
+- **Corrected:** `3|a|a|d|a`: said services have no capacity limit; it now says services have one that is not reached in the two cases solved, (9) and (14) (Section 2.2).
+- **Corrected:** `5|e|a|4|b`, `5|e|a|4|c`, `5|e|a|4`: said the authors simply assign the values; now 0.8 follows Atalay (2017) and Baqaee and Farhi (2019), and 0.95 follows Kumhof et al. (2010) with 20 periods of remaining working life (Section 3.7).
+- **Corrected:** `5|e|a|5|c`, `5|e|a|5|d`, `5|e|a|5|e`, `5|e|a|5|f`: named the plotted index the multiplier λ^L; it is now constrained labour relative to steady-state labour, not the shadow value (Figure 15 caption, Section 4.2).
+- **Corrected:** `5|e|a|5|d`, `5|e|a|5|a`, `5|e|a|5`, `5|e`: said sector S02 is tightest in early 2022; now the year 2022, with the low of about 0.41 at mid-year (read from the figure). `5|e|a|5|a` shows a rest-of-world panel, so it now points to `10|a|3` for the US path.
+- **Corrected:** `4|h|a|j|a|a`: said κ_w has no value; now 0.3 when wage stickiness is active (Section 3.7).
+- **Corrected:** `4|h|a|10|b`: said neither habit weight has a value; now the backward weight is 0.5 and only the forward weight has none (Section 3.7).
+- **Corrected:** `4|h|a|13|d`, `4|h|a|13|d|a`, `4|h|a|13|d|a|1`, `4|h|a|13|d|a|2`, `9|c`, `9|c|b|3`, `11|o`: read A^Y and A^X as undefined markup terms; they are now domestic and export total factor productivity (Section 7.7), and PZ/A is the unit cost. That the subsidy removes the markup from the gap is marked as our addition.
+- **Corrected:** `4|h|a|10|a`: said the exchange-rate term turns foreign-currency wages into home currency; it now turns wages in the home basket into the US basket, the numeraire (Section 7.4).
+- **Corrected:** `4|h|a|12|c|a`: said marginal cost does not change with output; now true only at given input prices, because capital is fixed and its rental rate rises with output (Sections 3.6 and 7.2.2).
+- **The paper's own statement, note added:** `3|a|a|2|b`, `3|b|b|1`: recomputed from (8): the exponent in (14) and (15) should carry κ1, the goods share; the paper prints κ2. `3|a|a|2|b|a` already said so.
+- **The paper's own statement, note added:** `3|b|b|2`: recomputed from (6) and (7): the factor 1/α in (16) does not follow. `3|a|a|2|c|a|1` already said so.
+- **The paper's own statement, note added:** `5|e|a|4|e`, `5|b|b|1`: Table 2 gives an inflation response of 1.5, Section 3.7 gives 3 for the US and 1.5 for the rest of the world. Table 2 also prints 1/σ = 2 where Section 3.7 has σ = 2.
+- **The paper's own statement, note added:** `4|h|a|2|a`: from the printed utility the coefficient is (1−η)/η, as in Appendix 7.1; the text prints the inverse.
+- **The paper's own statement, note added:** `4|h|a|2|c`: the sum starts at s > 0 and so omits current income; Appendix 7.1 starts at the current period.
+- **The paper's own statement, note added:** `4|h|a|2|e`: the Euler equation puts the interest-rate term in the numerator; the paper prints it in the denominator.
+- **The paper's own statement, note added:** `4|h|a|2|f`: the exponents σ and 1−σ agree with Appendix 7.1.1 only if σ is read as the elasticity of substitution.
+- **The paper's own statement, note added:** `4|h|a|j|b`: the weight exponent in (23) has the opposite sign to the one implied by labour supply and the wage index.
+- **Left as it is:** `4|h|a|5|b`: the card already shows that the middle and right terms of the transfer formula do not agree; the paper prints it so.
+- **Left as it is:** `4|h|a|4|b|b`: the card already says that the slope differs from the one in Section 3.2.2.
+- **Left as it is:** `4|h|a|10|c`: the paper does not say which real rate r is, so whether the product J·r = θ is an error cannot be decided.

@@ -34,3 +34,29 @@
 - **Head**: `acemoglu2018innovation/2|a` (异质性企业创新、内生退出、政策实验与扩展理论模型，§I、§IV、§V.D–§V.G)
 - **Coverage**: 26 targets written (`2|a` with 3 `part()` subcharts + all 13 owned `设定` cards + all 10 owned `假设` cards with figures & 3-line `**直觉**` + 2 owned `定义` cards `2|a|a|c|a`, `2|a|a|7|a|b` with refreshed 3-line `**直觉**`; fixed 5 stale pre-fold chapter refs and canonicalized `退出阈值`).
 - **Verification**: `apply.mjs --write` (`written 26, errors 0`), `verify.mjs --model acemoglu2018innovation/2|a` (`24 chart(s) in 122 card(s); 0 lint fault(s); 0 render failure(s); 0 card(s) without a figure; 0 card(s) without a full 直觉`), `zt-check --charts` (`ok: true`), `zt-check --stage final` (`pass`), post-Stage-7 `term-link relink` (`+22` links) & `-PlanOnly` (`cards_changed: 0`).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | formal | `2\|a\|c` | 32 | 11 |
+| `3\|a` | empirical | `3\|a\|c` | 1 | 8 |
+
+54 cards in all. Gate: `explain-model.mjs check` 2 models, 54 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|a|a|g`: 记账恒等式：三种产品线份额之和为 1，读者一看即明；份额的含义与数值已在 2|a|a|4|a 与 2|a|a|g|b 的解读卡中说明
+- `2|a|a|k|b`: 重述：技能劳动出清式 (22) 只多加一个类型，已在 2|a|a|g|b 的解读卡中说明；福利式 (24) 已在 2|a|a|7|a 的解读卡中说明
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `2|a|a|10`, `2|a|a|10|b`, `2|a|a|10|b|b` (title): 45.7% was given as the share of skilled labour used in operations. Now it is the share of operating labour that is skilled (§V.D; in Table 16 operations use 71.3% of skilled labour).
+- **Corrected:** `2|a|a|f`: q̂ of a product line was called constant in steady state. Now it falls at rate g between innovations, and its distribution is constant (§I.F).
+- **Corrected:** `2|a|a|g|a`: the lead normalized relative productivity; now it normalizes the expectation of q_0^(ε−1) (§I.I).
+- **Corrected:** `2|a|a|9`: the later optimal policy was called a tax by firm type; now it is a uniform operation tax (§IV.E).
+- **Corrected:** `2|a|a|8|d`, `2|a|a|8|d|b` (title): the entry subsidy was said to shorten the life of incumbent lines through entry. τ falls from 17.16 to 17.09 in Table 9, so displacement does not rise. Now the cards name skilled labour, wages and higher exit thresholds, and mark the wage channel as not in the paper (§IV.C gives no mechanism).
+- **The paper's own statement, note added:** `2|a|a|f|d`: equations (15) and (16) have r on the left side. With V = QṼ and Q growing at g, the exact rate is r − g. Equation (17) has the same convention; its card has no separate note.
+- **The paper's own statement, note added:** `2|a|a|9|a|a`: the text says that row 4 of Table 11 keeps the entry rate at the baseline, but the row prints 0.94 and the baseline is 0.51 (checked in the PDF).

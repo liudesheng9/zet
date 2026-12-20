@@ -217,3 +217,20 @@ From `D:\zt-digest\stuart2006scientists\book.zh.md`: `# 引言`; `# 研究背景
 ## Stage 7: illustrate
 
 Not applicable (`stuart2006scientists` holds 1 empirical model and 1 concept model, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|a` | concept | `3\|a\|b` | 0 | 1 |
+| `5\|a` | empirical | `5\|a\|c` | 2 | 9 |
+
+14 cards in all. Gate: `explain-model.mjs check` 2 models, 14 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `5|a|a|4|d`: the ratio was attributed to the baseline Cox regression. It is a descriptive ratio of group means (Figure 1). The Link stays, with its true relation, and a broken figure number is gone.
+- **The paper's own statement, note added:** `5|a|a|6|h`: the definition and Table 3 use the total patent count of the coauthors; the results text says the average.
+- **The paper's own statement, note added:** `5|a|a|7|b`, `5|c`: the text says that most interaction effects remain significant. The two period interactions in Table 4, model 1 are not: -.001 (.007) and .121 (.234).

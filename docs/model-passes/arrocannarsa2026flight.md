@@ -1,5 +1,7 @@
 # arrocannarsa2026flight: post-digest model passes
 
+Owner: Xingtong Chen
+
 Arro-Cannarsa (2026), *Flight to Safety: Monetary Policy in an Open Economy*, IMEN1 queue paper 5. Digest run wf_f3ec6ae3-25c plus mode term-link wf_0c70dc55-951 (2026-11-13, OpenCode Go), run report `complete: true`, 0 gaps. Post-digest sequence (`zt-post-digest`) on the live box at the owner's request, run by a side session of the IMEN1 queue (2026-11-14) while the queue digested other books on the same box. Stage subagents run on Opus at effort medium (owner).
 
 Open owner decision carried from the digest: Event Cards 16\|a\|7\|a and 11\|b\|2\|a\|a record the same 2009-03-12 Swiss National Bank FX intervention. Merge them? This sequence does not decide it; the Result section gives their final addresses.
@@ -509,3 +511,40 @@ Live box, on the owner's request ("solve them", 2026-11-21). Box backup taken be
 **Gates.** `verify.mjs --model arrocannarsa2026flight/3|e` (light and dark): `44 chart(s) in 257 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 setting card(s) without a full 直觉` (no dead target). `apply.mjs` rerun: `same` for all 38. check-settings `settings: all in the setting part, as a dependency tree`; check-model `self_sufficient true`; check-network `network: clean`; check-premises the same 26 existing pointers as at Stage 5; `imports.mjs check` exit 0; `list_broken_links` (agent) empty. Term relink: 0 Cards, 0 links (plan-only rerun also 0). Screenshots looked at, light and dark: the part 二 and the digest chart in the session scratchpad `ab/arro-verify2/` (`arrocannarsa2026flight-3-e-part2-{light,dark}.png`, `arrocannarsa2026flight-3-e-a-19-c-b-{light,dark}.png`).
 
 Not fixed: the 26 `check-premises` pointers (item 2 of Stage 5's list, not in this brief) and open item 3 (evidence pairs wait for a term-sync pass). Nothing committed.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|e` | formal | `3\|e\|b` | 46 | 29 |
+| `5\|c\|a` | empirical | `5\|c\|a\|b` | 1 | 2 |
+| `6\|f\|a` | empirical | `6\|f\|a\|b` | 1 | 4 |
+
+86 cards in all. Gate: `explain-model.mjs check` 3 models, 86 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `3|e|a|1|a|a|a|7`: (64) 与 1|a 的 (3) 是同一个式子，已在那里解读
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `6|f|a|a|6|e`: 印证 is now 限定: on the final size of the appreciation the unconstrained case (5.9%), not the floor branch (7.9%), matches the data (§5.6).
+- **Corrected:** `3|e|a|11|b`: with ψ=0 only one root is 1; the other is 1/β.
+- **Corrected:** `3|e|a|11|d|a`: the derivation is rewritten from (47) and (49). It now gives S=−λp̂_N for every λ and agrees with `17|c|a`.
+- **Corrected:** `3|e|a|13|d|a`: the two slopes were swapped; −1 below the kink, Φ1 above it.
+- **Corrected:** `3|e|a|6|b`, `3|e|a|6|b|a`, `3|e|a|6|b|a|1`: (47), (48) and (50) compare two sectors of the home country, not two countries; only (49) compares countries.
+- **Corrected:** `3|e|a|9|a|a`: q̂ is the residents' real holding of the convenient asset, not a relative price.
+- **Corrected:** `3|e|a|17|a`, `3|e|a|17|b|b`, `3|e|a|17|c|b`: q* is the foreigners' holding of the home convenient asset, f the households' foreign bonds, q the residents' holding. The central bank rebates the proceeds and buys no foreign bonds (§5.4, C.5). A duplicate image line with a broken hash is removed.
+- **Corrected:** `10|c`, `10|c|a`, `10|d|a|2`, `10|d|a|a`, `10|d|e`, `10|f|a|1`, `10|f|a|4`, `10|i|a`: not logged, the same wrong names (q as the real exchange rate, f as foreign holdings); corrected, with the titles of `10|c` and `10|c|a`.
+- **Corrected:** `3|e|a|14|b|a`: the rate, demand and inflation equations had lost their expected values, and the amplification ran forward in time. It is rewritten as a backward solution from the end of the flight; inflation is lowest on impact (Figure 13).
+- **Corrected:** `3|e|a|19|b|a|1`: there is no gap of 0.02: −0.21−0.006=−0.216, and divided by 1−ν it is −0.22 a quarter (§C.8).
+- **Corrected:** `3|e|a|19|c|a`: note 27 gives only the symbol ρ. The card now says that the value is not stated and gives both cases: 0.95 (1.825 and −34.675) and 0.9999 (0.00365 and −36.49635). The path is the same.
+- **Corrected:** `3|e|a|14|d`: −1.7 and −24.9 are changes from the steady state in percentage points, not rate levels (Table 11).
+- **Corrected:** `11|bx`: the expected exchange-rate change is the negative of expected consumption growth.
+- **The paper's own statement, note added:** `3|e|a|15|d`, `3|e|a|15|d|a|2`: (77) is printed twice with D/K; with the exponent 1/(1−θ) it should be K/D.
+- **The paper's own statement, note added:** `3|e|a|4|a|a|1`, `3|e|a|4|a|a|2`, `3|d|b|1`, `3|d|b|2`: (19) and (20) print S_t/S_{t+1}; the first-order conditions (5) to (7) give S_{t+1}/S_t. The step that called it notation is corrected.
+- **The paper's own statement, note added:** `3|e|a|1|a|a|a|5`: (63) has one ω too many, because P in (64) contains it.
+- **The paper's own statement, note added:** `3|e|a|11|a`, `3|e|a|11|a|a|3`, `6|d|b|2`: Proposition 2 (iii) lacks the steady-state level f. Recomputed: −1.29 points with f, −0.22 without; the paper reports −1.3, and its proof in Appendix B has f.
+- **The paper's own statement, note added:** `3|e|a|12|c`, `6|e|a|7`: §5.5 equates the expected exchange-rate change with expected consumption growth; by S=−C_T it is the negative.

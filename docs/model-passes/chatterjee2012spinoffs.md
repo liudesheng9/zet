@@ -268,4 +268,27 @@ Date: 2026-11-27, live box (`D:\zt`, user-authorized autonomous run; all writes 
 - `zt-check --model 'chatterjee2012spinoffs/2|a' --skip-shared`: **PASS** (RC=0) — `faults: 0`.
 - `list_broken_links` (`agent`): **PASS** — `total_broken: 0`, `chatterjee_broken: []`.
 
+## Claude's explanation cards (2026-12-19)
 
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | formal | `2\|a\|c` | 29 | 13 |
+| `5\|b` | empirical | `5\|b\|c` | 1 | 5 |
+
+50 cards in all. Gate: `explain-model.mjs check` 2 models, 50 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|a|a|g|c`: 式 (8) 是式 (3) 取线性获悉的写法，已由 2|a|a|f|c 与 2|a|a|4|a 的解读卡解释；留存条件已由 2|a|a|2|c 的解读卡解释
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `2|a|a|2|c`: justified the retention cutoff by the fall in average revenue; retention depends on whether the project adds to profit, and P_L = w under linear utility (Section 3, Proposition 1).
+- **Corrected:** `2|a|a|i|a` (title and text), `2|a|a|6|a`, `2|a|a|6|a|a|1`: the positive denominator of the price formula was an assumption; it always holds because 1-e^{-b(P-w)} < 1 (Appendix A.7).
+- **Corrected:** `2|a|a|6|b` (title, also in `2|a`): the positive denominator is no longer listed as a limitation.
+- **Corrected:** `5|b|a|4|c`: 90% and 10% were attributed to the ratio 0.0736, which gives about 93% and 7%; 90% and 10% belong to the 1/9 of Figure 5.
+- **The paper's own statement, note added:** `2|a|a|7|b`: Proposition 7 states P_H = w; under the Bellman equations of Appendix B it is slightly below w, because an entrepreneur does not pay f on own ideas.
+- **The paper's own statement, note added:** `2|a|a|7|b|a`: the paper says f replaces f_0; f is charged once, while f_0 of Eq. (6) also enters the continuation term.
+- **The paper's own statement, note added:** `2|a|a|7|a`: θ = 1 counts entrepreneurs' own ideas, which do not reach the market; workers' ideas alone give 1-1/ν (Appendix B).

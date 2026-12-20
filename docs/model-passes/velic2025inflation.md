@@ -1,5 +1,7 @@
 # Model passes: velic2025inflation
 
+Owner: Xingtong Chen
+
 Velic (2025), *On Inflation Dynamics: International Comovements, Nonlinearities, and Persistence* (TEP Working Paper 1825). Digest run wf_840a17d6-f7c (2026-11-12/13, OpenCode Go), run report `complete: true`, 0 gaps. Post-digest sequence (`zt-post-digest`) on the live box at the owner's request, 2026-11-13. Subagents run at effort medium (owner).
 
 ## Stage 1: fold
@@ -131,3 +133,31 @@ Five models: 3|a formal ESTAR (two chapters, five figures, full 直觉), 4|a, 5|
 ## Follow-up after zt 0.62.2 (2026-11-13)
 
 zt 0.62.2 deployed on the live box (`zt.exe.0.62.1-old` aside). `check-settings` on 5|d|a is now clean (the three false `uncovered` faults are gone). Backup `D:\zt\backups\zt-before-velic2025inflation-imports2.sqlite3` (integrity ok). 5|b|a takes `整块 [[4|a|a]]` in its **引入**, and its data card 5|b|a|a's **起点** now rests on 4|a|a. Gate: `imports.mjs check` exit 0, `check-settings` clean, `check-model` self_sufficient true and loose 0, Term relink 0 Cards, `list_broken_links` empty. The sample start still differs (5|b|a|a 1996:01, 4|a|a 1996:02); both lines stay as the source states them.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|a` | formal | `3\|a\|c` | 5 | 2 |
+| `4\|a` | empirical | `4\|a\|b` | 1 | 3 |
+| `5\|b\|a` | empirical | `5\|b\|a\|b` | 1 | 5 |
+| `5\|c\|a` | concept | `5\|c\|a\|b` | 0 | 1 |
+| `5\|d\|a` | empirical | `5\|d\|a\|b` | 1 | 7 |
+
+31 cards in all. Gate: `explain-model.mjs check` 5 models, 31 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `5|b|a|a|4`: restates 4|a|a|3|f (Belgium 0.022/0.005, Table 2) and 4|a|a|2 (Table 1 correlations), each explained by its own card
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `5|d|a|a|5|b`, `5|c`, `5|d`, `5|e`, `5|f` (under `5|d|a|a|`) and the table of `5|d|a`: the cards said that Table 6 has no standard errors. Now they give the robust values 0.285, 0.303, 0.094, 0.267 and 0.349 (Table 6, column 1).
+- **Corrected:** `5|b|a|a|3|b`: 1 + φ + φ*F was called the effective adjustment coefficient. Now it is the persistence coefficient, and φ + φ*F is the adjustment coefficient (equation (2), note to Table 8).
+- **Corrected:** `5|d|a|a|4|b`: the list of columns of Table 5 contradicted the table. Now column 5 has no time dummies, columns 6 to 8 have them, and columns 7 and 8 add uncertainty; the Link for column 5 goes to `5|d|a|a|3|a|b`, and the wrong entry for column 3 is removed.
+- **The paper's own statement, note added:** `4|a|a|3|e`, `5|b|a|a|4|a`: the paper gives medians of 0.6 for ρ and 0.36 for ρ²; the 38 values of Table 1 give about 0.56 and 0.32.
+- **The paper's own statement, note added:** `5|b|a|a|4|b`, `4|a|a|3|b`: the paper calls σ in Table 2 a variance; its size (Belgium 0.023, mean absolute change 0.022) shows a standard deviation.
+- **The paper's own statement, note added:** `5|d|a|a|7|a`, `5|d|a|a|7`: 'no cross-section dependence overall' is now attributed to the author. At the 5% level six columns of Table 4 and three of Table 8 reject independence; no column of Table 5 does.
+- **The paper's own statement, note added:** `5|d|a|a|6|f`, `4|c`, `4|i`, `5|b`, `5|c` (under `5|d|a|a|`): the percentage in the text summarizes all columns and does not follow from the one coefficient on the card. Each card now gives both conversions, for example 3.7% for 0.380 and about 2% for the mean of Table 8.

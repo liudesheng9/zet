@@ -44,3 +44,13 @@ Klette & Kortum (2004, *JPE*): `一、引言`, `二、关于创新企业的经�
 - **Head**: `klette2004innovating/3|a` (Klette-Kortum multi-product innovating firms, industry dynamics, and general equilibrium growth)
 - **Coverage**: 7 targets written (`3|a` with 3 `part()` subcharts + all 6 owned `设定`/`假设` cards `3|a|a`, `3|a|a|b`, `3|a|a|d`, `3|a|a|e`, `3|a|a|e|b`, `3|a|a|e|b|a` each with figure + 3-line `**直觉**`; 0 chapter `定义` parts).
 - **Verification**: `apply.mjs --write` (`written 7, errors 0`), `verify.mjs --model klette2004innovating/3|a` (`7 chart(s) in 52 card(s); 0 lint fault(s); 0 render failure(s); 0 card(s) without a figure; 0 card(s) without a full 直觉`), `zt-check --charts` (`ok: true`), `zt-check --stage final` (`pass`), post-Stage-7 `term-link relink` (`+8` links) & `-PlanOnly` (`cards_changed: 0`).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|a` | formal | `3\|a\|c` | 20 | 2 |
+
+23 cards in all. Gate: `explain-model.mjs check` 1 models, 23 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

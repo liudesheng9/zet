@@ -57,3 +57,21 @@ Gate: `scripts/check.mjs` and `zt-check --tree gompers2005entrepreneurial` no fa
 N/A — no formal models. `get_model` levels: `gompers2005entrepreneurial/1|d` concept, `gompers2005entrepreneurial/2|b` empirical. No Stage 2 backup was taken, because nothing was written.
 
 Final `term-link -PlanOnly`: cards_changed 0, complete true, cards_refused 0.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|d` | concept | `1\|d\|b` | 0 | 1 |
+| `2\|b` | empirical | `2\|b\|c` | 1 | 7 |
+
+11 cards in all. Gate: `explain-model.mjs check` 2 models, 11 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `2|b`, `2|b|a|5|c`, `2|b|a|5|d`, `2|b|a|5|e`, `2|b|a|5|f`, `2|b|a|5|g`, `2|b|a|5|h`, `2|b|a|6|c`, `2|b|a|6|d`, `2|b|a|7|f`, `2|b|a|8|d`, `2|b|a|8|e`, `2|b|a|9|b`, `2|b|a|9|c`: the numbers in brackets in the tables were labelled as standard errors. The notes to the tables say that they are t statistics; the cards now say so, and each number was found in brackets in the paper.
+- **The paper's own statement, note added:** `2|b|a|5|c`: the dependent variable is ln(1+S), so 0.3772 means that 1+S is about 45.8% higher. The paper reads it as 37.7%.
+- **The paper's own statement, note added:** `2|b|a|d`: Table I gives 221 and 804 start-ups; the text gives 218 and 799.
+- **The paper's own statement, note added:** `2|b|a|d`, `2|b|a|a`, `3|b|b|1`: the paper says that technology start-ups are about two-thirds of each year's total. Table I gives 65% (1986), 49% (1995) and 29% (1999).

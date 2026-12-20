@@ -42,3 +42,19 @@
 - Module: `C:\Users\chenx\.claude\skills\zt-model-illustrate\modules\hamilton2000entrepreneurship-3_b.mjs`. Figures written to `3|b` (three parts: 决策顺序, 因果结构, 预测与传导), `3|b|a` (earnings equation (1)), `3|b|a|b` (pure wealth maximization), `3|b|a|d` (error decomposition (2) and the two information structures), `3|b|a|e` (non-money working conditions and risk). The digest's **直觉** sections were right and are kept. The criterion card `3|b|a|c` has no figure (optional).
 - Gates: `zt-check --model 3|b --charts`: 5 charts, 0 lint faults, 0 cards without a figure, 0 without a full 直觉. `verify.mjs --model 3|b`: 0 lint faults, 0 render failures, light and dark PNGs inspected (one clipped box in `3|b|a|b` and an arrow over a heading in `3|b|a|d` fixed in a second write). `check-settings`: unchanged against the baseline (settings all in the setting part, the same 2 advice lines). `check-model --stage final` pass, `check-network` clean, `check-premises` none used before their card, `zt-check --model 3|b --skip-shared` faults 0 (3 pre-existing R20 advisories on chapter cards). A rerun of `apply.mjs` prints `same` for every Card.
 - Final relink: `term-link -Step relink` cards_changed 0; `-PlanOnly` cards_changed 0, complete true, cards_refused 0. `list_broken_links` empty.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b` | formal | `3\|b\|c` | 2 | 8 |
+| `4\|b` | empirical | `4\|b\|c` | 3 | 6 |
+
+21 cards in all. Gate: `explain-model.mjs check` 2 models, 21 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|b|a|2|a`, `4|b|a|2`, `4|b`: the title said that both the draw and the EAD include net capital gains. Only the EAD does (Section III.A).
+- **The paper's own statement, note added:** `4|b|a|5|b`: Section IV says that the 25-year present value is over 35% lower; the conclusion (Section VII) says over 25%. A broken figure number is also gone.

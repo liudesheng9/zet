@@ -249,3 +249,21 @@ Batches (tail-to-head via `batch.mjs --commit`, all previewed with `complete: tr
 ## Stage 7: illustrate
 
 Not applicable (`azoulay2020age` holds 3 empirical models, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | empirical | `2\|a\|c` | 1 | 3 |
+| `3\|b` | empirical | `3\|b\|c` | 1 | 4 |
+| `3\|f\|a` | empirical | `3\|f\|a\|c` | 1 | 5 |
+
+18 cards in all. Gate: `explain-model.mjs check` 3 models, 18 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|f|a|a|5|c`: the Figure 2 Panel B values were read too high. Read again against the gridlines: 0.0010 at 30, 0.0008 to 0.0016 at 35 to 45, 0.0019 at 46 and at 50, 0.0025 to 0.0026 at 56 and 59, 0.0009 at 65, marked 据图读数.
+- **The paper's own statement, note added:** `3|f|a|a|5|d`: the paper reports the jump at 46 without separating the panels. It is visible in Panel B; in Panel A the values at 45 to 47 are about 0.0018 to 0.0020, and the clearer rise is at 51.
+- **Left as it is:** `3|f|a|a|6|b`: note 15 is attached to the sentence on Figure 1, so Figure A4 may be an age distribution. It is in the online appendix, which is not in the archive, so this cannot be decided.

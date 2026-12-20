@@ -41,3 +41,18 @@
 N/A — no formal models. The book has two Model Cards: `2|d` (level `concept`) and `4|e` (level `empirical`). No backup taken for Stage 2.
 
 Final `term-link -PlanOnly`: cards_changed 0, complete true, cards_refused 0.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|d` | concept | `2\|d\|b` | 0 | 1 |
+| `4\|e` | empirical | `4\|e\|c` | 1 | 6 |
+
+10 cards in all. Gate: `explain-model.mjs check` 2 models, 10 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|e`, `4|e|a|4|b`, `4|e|a|4|c`, `4|e|a|4|d`, `4|e|a|4|e`, `4|e|a|5|b`, `4|e|a|5|f`, `4|e|a|5|g`, `4|e|a|6|b`, `4|e|a|6|c`, `4|e|a|6|f`, `4|e|a|6|h`, `4|e|a|7|a`, `4|e|a|7|c`, `4|e|a|7|d`, `4|e|a|7|e`: the numbers in brackets in the tables were labelled as standard errors. The notes to the tables say that they are t statistics; the cards now say so, and each number was found in brackets in the paper.

@@ -1,5 +1,7 @@
 # bergin2026exchange: post-digest model passes
 
+Owner: Xingtong Chen
+
 Owner's order (2026-11-13), relayed by the IMEN1 queue session: run the zt-post-digest sequence on the live box while the queue digests assenza2026louder on the same box. Subagents run at effort medium. Digest run report: `complete: true` after the hand cleanup rerun on zt-digest 0.53.2 (bef70bcf).
 
 ## Stage 1: fold
@@ -389,3 +391,29 @@ Not a misstatement. The source writes the second term as $p_{H,t}y_{H,t}$: the o
 ### Left open
 
 - Result open items 3, 5 (advice lines; evidence-dialogue rerun after a term-sync pass) were not in this request. The 为什么 lines that go beyond the old text are marked `（补：书中未写）`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `4\|d` | empirical | `4\|d\|e` | 3 | 5 |
+| `5\|h` | formal | `5\|h\|b` | 17 | 8 |
+
+35 cards in all. Gate: `explain-model.mjs check` 2 models, 35 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|d|a|5|b`, `4|d|a|5|c`, `4|d|a|5|d`, `4|d|a|5|e`, `4|d|a|5|f`: β₃ showed the Capital controls row; now the interaction row: 1.017** (0.454), 2.009*** (0.589), 0.090 (0.313), 2.532** (1.217), 19.847** (8.749) (Table 3, columns 1 to 5). Claude's card under `4|d|a|5|c` no longer says that its parent shows the other row.
+- **Corrected:** `4|d|a|6|d|a`: the p values were shifted by one column; now AR(2) 0.120, 0.643, 0.290, 0.232 and over-identification 0.263, 0.442, 0.224, 0.262 (Table 4, columns 1 to 4).
+- **Corrected:** `5|h|a|c` (text and figure), `5|h|a|2|b|a`: the interior solution read ρ > 1; now ρ > 0 and φ > 1 (the calibration is ρ = 0.5, Section 3.7).
+- **Corrected:** `5|h|a|7`, `5|h|a|7|b`, `5|h|a|7|b|a` (text and figure), `7|b|c|b|4`, `7|b|e|e`: 0.577 read as a yearly average or a percentage; now it is the 5-year cumulative growth of 2.9% divided by average annual reserve accumulation of 5% of GDP (Section 5.1.2, Table 6). `7|b|e|a|2` keeps the paper's "0.431%" with a note that it is the same ratio.
+- **Corrected:** `5|h|a|6|b|a|1`: firm value after the policy read as equal to the constant term; now below it, because Ω is negative after the policy (permanent deficit of 1.1% of GDP, Section 5.1.1; equations (30) and (32)).
+- **Corrected:** `5|h|a|9|c`: said that the book gives no percentages; now home −0.223% and foreign 0.571% (Table 6, column 6). A note adds that in the baseline both countries gain (1.552% and 0.718%), so only the home sign reverses, although Section 5.3 says that the result is opposite to the baseline.
+- **Corrected:** `5|h|a|2|b`: a 1% rise in the relative price lowered consumption by ρ percentage points; now by about ρ percent, given C and P (equation (8a)).
+- **The paper's own statement, note added:** `5|h|a|f|c`: Ω is a share of GDP in equation (28), but Section 4.1 uses the same symbol for the amount (TB = Ω).
+- **The paper's own statement, note added:** `5|h|a|4|b|a`, `5|c|b|3`: the discount ratio is printed μ_{t+s}/μ_t; by the Euler equation (12) and the recursion (37) it is μ_t/μ_{t+s}.
+- **The paper's own statement, note added:** `4|d|a`, `4|d`, `4|a|b`, `4|d|a|h|a`, `2|d`, `2|e`: Section 2.1 says 22 emerging and 23 advanced economies; the list in Table 1 counts 23 and 22, and Table 2 column 3 has 23 emerging markets.
+- **The paper's own statement, note added:** `5|h|a|3|d`, `5|b|b|6`: the transversality condition discounts with 1/i; i is a net rate in (11) and (12), so the factor is 1/(1+i) and initial wealth is (1+i)B + M.
+- **Corrected:** `5|h|a|9`, `7|d`: both called the welfare direction opposite to the baseline. In Table 6 both countries gain in the baseline, so only the home direction reverses; both cards now say so.

@@ -65,3 +65,32 @@ From `D:\zt-digest\evans1989estimated\book.zh.md` (JPE 1989 paper): abstract, `I
 ## Final term-link convergence (2026-11-29)
 
 `zt-digest term-link -Step relink -CitationKey evans1989estimated -PlanOnly`: `ok true`, `complete true`, `cards_changed 0`, `links_added 0`, `cards_refused 0`. `list_broken_links`: empty.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 8 | 2 |
+| `3\|b` | empirical | `3\|b\|c` | 2 | 7 |
+
+21 cards in all. Gate: `explain-model.mjs check` 2 models, 21 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a|c`: 参数与矩条件的作用已在 (2)、(6)、(11) 的解读卡中说明
+- `3|b|a|3|a`: 只加入上期工资，作用在表 2 财富系数的解读卡中说明
+- `3|b|a|3|b`: 收入回归的读法在弹性 .1424 的解读卡中说明
+- `3|b|a|3|b|a`: 只换年份与样本，在弹性 .1424 与留存检验的解读卡中说明
+- `3|b|a|3|c|a`: 只令 δ₁=0，在联合似然与 δ₁ 的解读卡中说明
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `3|b|a|4|a`, `3|b|a|4|b`, `3|a|1`: F = 2.24 gives p of about .107, not .0107, and the standard error .0282 does not fit 10% significance; probably .0028 (Table 2).
+- **The paper's own statement, note added:** `3|b|a|5|b`, `4|a|1`, `4|b`: 1.4401 ± 3 × .0429 has the upper end 1.57, the paper prints 1.59 (Section IV).
+- **The paper's own statement, note added:** `3|b|a|6|a`, `3|a|3|a`: the smaller coefficient of about .6 exceeds .1424 of the main sample; probably .06 (note 23, Table 3).
+- **The paper's own statement, note added:** `3|b|a|6|a`, `3|a|3|a`, `3|f`: a price rise of 159.7% does not fit note 30; probably an index with 1976 = 100. If 111% is a true increase, failures' real assets grew (note 22). The titles keep the paper's claim.
+- **The paper's own statement, note added:** `3|b|a|7|b`, `4|a|3`: a person three standard deviations above the mean with $5,927 cannot use the optimal capital of $16,739, the limit is about $8,535; one standard deviation ($4,421) fits (Section IV).
+- **The paper's own statement, note added:** `4|a|3`: the paper swaps the labels 1' and 2' of Section II for constrained and unconstrained entrepreneurs.
+- **Left as it is:** `3|b|a|7|a`: it assigns 3.75% and 0.06% to the right groups (reason: the swapped labels are noted in `4|a|3`).

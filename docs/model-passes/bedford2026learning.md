@@ -1,5 +1,7 @@
 # Model passes: bedford2026learning
 
+Owner: Xingtong Chen
+
 Bedford, Moers and Timmermans (2026), *Learning and Frictions in Manager-Firm Matching* (Scholar Archive Work 30032, bilingual file 2408). Digest: zt-econ-digest 6.12.10 on OpenCode Go, run `wf_836460fa-e8a` plus the repair modes term-cards (twice), cited-cards, finalize and audit; run report `complete: true`, 0 gaps (2026-11-21). Before the post-digest sequence, the three identical Finding Card pairs under the introduction (1|j = 1|g, 1|k = 1|h, 1|l = 1|i, same body and statement fingerprint) were deleted `into` the card they repeat; the structure Card moved from 1|m to 1|j. Backup before that: `D:\zt\backups\zt-before-bedford2026learning-postdigest.sqlite3`.
 
 ## Stage 1: fold
@@ -590,3 +592,43 @@ All seven stages passed their gates. Open items across the sequence (addresses a
 Date 2026-11-21, live box. Backup: `D:\zt\backups\zt-before-bedford2026learning-finding-dedup.sqlite3` (`VACUUM INTO`, integrity ok). Stage 7 reported 30 pairs of Finding Cards with identical titles. A script compared every Finding Card's `statement_fingerprint`: all 30 pairs were exact duplicates (same statement, no inbound Link on either copy), 63 Finding Cards for 33 statements, which is the 33 the first Findings pass created (`mid_applied_created 33`). The Findings retry of the digest wrote the already-applied groups a second time (a workflow fault; recorded in `docs/agents/workflow-principles.md`). Each later copy was deleted `into` the earlier one, from the highest address down so that no pending address shifted (30 deletes, 0 errors). The re-pointed Links left 19 "另见" lines that named one Card twice; a script kept the first of each and rewrote those 19 Cards (read back the same). Two **关联** prose lines and the tables lead that name a Card twice on purpose were left.
 
 Gate: 33 Finding Cards, 0 duplicate fingerprints; `list_broken_links` (agent) empty; Term relink 0 changes; `check-model.mjs` `self_sufficient true`, `loose 0` on all 12 heads (3|b|a, 4|a|a, 4|b|a, 4|c|a, 5|b|b, 5|c|a, 5|d|a, 6|a, 6|c|b, 7|b|a, 7|c|a, 7|c|b). The Literature tree went from 872 to 842 Cards.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b\|a` | formal | `3\|b\|a\|b` | 0 | 1 |
+| `4\|a\|a` | empirical | `4\|a\|a\|d` | 1 | 2 |
+| `4\|b\|a` | formal | `4\|b\|a\|b` | 1 | 1 |
+| `4\|c\|a` | empirical | `4\|c\|a\|c` | 1 | 4 |
+| `5\|b\|b` | empirical | `5\|b\|b\|c` | 1 | 3 |
+| `5\|c\|a` | empirical | `5\|c\|a\|c` | 1 | 3 |
+| `5\|d\|a` | empirical | `5\|d\|a\|c` | 1 | 4 |
+| `6\|a` | formal | `6\|a\|b` | 11 | 2 |
+| `6\|c\|b` | empirical | `6\|c\|b\|c` | 2 | 5 |
+| `7\|b\|a` | empirical | `7\|b\|a\|d` | 1 | 4 |
+| `7\|c\|a` | empirical | `7\|c\|a\|c` | 1 | 3 |
+| `7\|c\|b` | empirical | `7\|c\|b\|c` | 1 | 3 |
+
+69 cards in all. Gate: `explain-model.mjs check` 12 models, 69 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `5|b|b|a|4|b`, `5|b|b|a|2|b`: read −0.190 as a drop in probability; the mean rate of forced turnover is 2.6%, so it is now a coefficient, with implied probabilities of about 6% and 4% read from Figure 7, Panel A.
+- **Corrected:** `5|b|b|a|3`, `5|b|b|a|3|a`, `5|b|b|a|3|b`, `5|b|b|a|3|c`, `5|b|b|a|a`: the equation we supplied was linear in probability; it is now F(·) with F unspecified. The card says that the paper names no estimator and that a probit reading is our inference (pseudo R² in Table 4, Figure 7).
+- **Corrected:** `5|b|b|b`, `5|b|b|a|4|c`, `5|b|b|a|4|d`, `5|b|b|a|4|e`, `5|b|b|a|4|f`, `5|b|b|a|5|a`: said the paper gives no conversion; now Figure 7, Panel A gives implied probabilities for the match-quality deciles, and none for the return deciles or column (4).
+- **Corrected:** `5|b|b|a|3|b`, `5|b|b|a|a`, `4|c|a|a|3|b`, `4|c|a|a|a`: had industry-by-year effects; now separate industry and year effects, and firms within an industry are still compared (Tables 2 and 4, rows on fixed effects).
+- **Corrected:** `5|c|a|a|a`: named the learning model `6|a` as the source of the score; now the distance-function model `4|b|a` (Section III, Appendix B).
+- **Corrected:** `4|c|a|a|a`: said the score lies in [0,1]; now first-stage efficiency is at most 1 and the residualized score can be negative (Table 3: mean 0.006, 10th percentile −0.130).
+- **Corrected:** `5|d|a|a|3`, `5|d|a|a|3|a`, `5|d|a|a|3|b`, `5|d|a|a|a`: the equation had a dummy for all 41 days plus event effects; now one base day is left out (day −1 in the note to Figure 8).
+- **Corrected:** `5|d|a|b`: said the smaller samples of columns (2) and (3) are unexplained; they are the lowest and highest quartiles only (note to Table 5).
+- **Corrected:** `5|d|a|a|a`: said the loadings are estimated outside the event window; the paper does not say so, and the card now gives only what note 13 says.
+- **Corrected:** `6|a|a|e`: the condition on the predicted belief was t > 1; with the subscript t+1 it is now t ≥ 1 (equation (C8)).
+- **Corrected:** `6|a|a|3|a|4`: said the belief slowly leaves 1 under a bad match; it now drifts toward 0 (Appendix C.B).
+- **Corrected:** `6|a|a|3|a`, `6|a|a|3|a|2`: the dependency Link for equation (9) pointed to `6|a|a|2|b`; now `6|a|a|2|a`, which holds (9).
+- **Corrected:** `7|b|a|a|4`, `7|b|a`: said five frictions are significant; now 11 of 14 at the 10% level or better and 3 not, with the chapter title changed (Table 8).
+- **Corrected:** `7|c|b|a|a`, `7|c|b|a|3`, `7|c|b|a|2`, `7|c|b`: read the Table 10 rates as one-year rates. The paper gives no horizon. The rates are about 36% to 61%, against 28% to 31% a year in Table 9, so the card now says, as an inference, that they look like moves within the first five years.
+- **The paper's own statement, note added:** `6|c|b|a|6|c`: the paper speaks of a smaller further decline for strong initial matches; Table 6, column (1) gives −0.053 + 0.095 = +0.042, a rise.
+- **Left as it is:** `3|b|a`, `6|c|b`, `6|c|b|a|2|a`, `6|c|b|a|2|d`, `6|c|b|a|d`, `7|c|a`, `7|c|b`: the chapter numbers 4 to 7 are chapters of the learning model `6|a`, which has them.

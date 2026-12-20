@@ -56,6 +56,8 @@ When a part states several equations, explain the one a reader must understand, 
 2. Write one draft per card in `<draftDir>` (`01-….md`, `02-….md`, in reading order): `parent: <address>`, a blank line, `# <title>`, the body. Link an earlier draft's card as `[[@<file name without .md>]]`.
 3. `node scripts/explain-model.mjs lint <draftDir>` until it reports 0 faults.
 4. Back up the box, then `node scripts/explain-model.mjs apply <draftDir>`: it creates the cards, binds both styles and records the addresses in `applied.json`. To change a card later, edit the draft and run `apply` again.
-5. `node scripts/explain-model.mjs check <key> --skips <draftDir>/skips.json`: 0 faults. Then the model's other checks (`check-settings`, `check-model`, `check-network`, `zt-check --model --charts`, `zt-check --tree`) give the results they gave before.
+5. `node scripts/explain-model.mjs check <key> --skips <draftDir>/skips.json`: 0 faults. `check` sees more than `lint`: 批评 or 质疑 in a sentence with a Link reads as `objects`, and 代入 or 依赖 before a Link to a later card reads as a premise. Then the model's other checks (`check-settings`, `check-model`, `check-network`, `zt-check --model --charts`, `zt-check --tree`) give the results they gave before.
+
+A large book is split over several writers, each with its own models and its own draft folder: every command takes `--heads <Model Card,Model Card,…>` and then reads, writes and checks only those models. Two writers never hold the same model.
 6. `zt-digest term-link -Step relink -CitationKey <key>`, then `-PlanOnly` reports no change.
 7. Record the pass in `docs/model-passes/<key>.md`.

@@ -1,5 +1,7 @@
 # deming2015growing: post-digest sequence
 
+Owner: Xingtong Chen
+
 Deming (2015), *The Growing Importance of Social Skills in the Labor Market* (NBER WP 21473). Stages 1–6 (fold, settings, restructure, import with the explanation refresh, illustrate of the formal model, evidence dialogue of the empirical models) ran on 2026-11-10 and are recorded in `docs/empirical-models-proposal.md` §14.12. This file records stage 7, which had not run: the model passes were done, but the tree still had the digest's group layout.
 
 ## Stage 7: literature organize (2026-11-21)
@@ -100,3 +102,38 @@ Top line now: 1 I. 引言, 2 II. 模型, 3 III. 数据, 4 IV. NLSY79 结果, 5 V
 4. **Done 2026-11-22** (4e43a6c2): the judged record already matched zt statement fingerprints (since 2026-11-12), but those keep Links as written, so an organize that rewrites Links inside a statement changed them. Judged pairs are now also keyed by `statementKey` (the statement with each Link's address dropped). Records written before this keep only their address and fingerprint keys.
 5. **Done 2026-11-22** (fa72e72b, zt-digest 0.54.13 deployed): the brief counts only the parts filed under the Model Card (`built_as_is` with `list::own_parts`), as the model listing already did.
 6. Appendix and main-text equation numbers clash at (7) and (12)–(17); the notation card maps them.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 21 | 8 |
+| `4\|a\|a` | empirical | `4\|a\|a\|d` | 1 | 5 |
+| `4\|b\|a` | empirical | `4\|b\|a\|c` | 1 | 4 |
+| `4\|c\|b` | empirical | `4\|c\|b\|c` | 1 | 4 |
+| `5\|b\|a` | empirical | `5\|b\|a\|c` | 1 | 4 |
+| `5\|c\|a` | empirical | `5\|c\|a\|c` | 1 | 3 |
+| `7\|a\|8\|b` | empirical | `7\|a\|8\|b\|d` | 1 | 3 |
+| `8\|a\|a` | concept | `8\|a\|a\|b` | 0 | 1 |
+
+67 cards in all. Gate: `explain-model.mjs check` 8 models, 67 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `7|a|8|b`, `7|a|8|b|a|4`, `7|a|8|b|a|4|d`, `7|a|8|b|a|4|d|a`, `7|a|8`, `7|a|8|a`, `7|a|9`, `7`: said the link between jobs and social skill intensity disappears with other task measures. From column (2) on there is a math × social term, so 0.001 holds only at math intensity 0; at 5 the point estimate is 0.076, with no standard error reported. Titles changed too (Table A.5, Section V.A).
+- **Corrected:** `7|a|8|b|a|4|h|a`, `7|a|8|b|a|4|h`: said assumption 3 fails; now −0.058 is read with the interaction of 0.018 (significant at 5%), which gives 0.032 at math intensity 5, and the paper calls the growth robust (Table A.5, column (7); Section V.A).
+- **Corrected:** `7|a|8|b|a|4|g|a`: said assumption 2 fails; now not decided, since the point estimates at math intensity 5 are positive in all three periods (Table A.5, columns (4) to (6)).
+- **Corrected:** `7|a|8|b|c`, `7|a|8|b|a|5|d|a` and the 21 estimate cards `7|a|8|b|a|4|b` to `7|a|8|b|a|4|l` and `7|a|8|b|a|5|b` to `7|a|8|b|a|5|k`: said the paper only has table notes; Section V.A has a paragraph on Tables A.5 and A.6, which the cards now report.
+- **Corrected:** `4|a|a|c`, `4|a|a`: the same claim about Tables A.2 to A.4, found while checking; Section IV.A comments on them briefly.
+- **Corrected:** `2|b|a|3|a|a|2`: the note to step 3 gave S*ω > γ(i); now ω > S*γ(i) (Appendix C, equation (43)).
+- **Corrected:** `2|b|a|2|j`: 0.49 and 0.09 are slopes of the log gains, not of the gains (equations (39) and (40)).
+- **Corrected:** `2|b|a|2|c|a|2`, `2|b|a|2|d|a`, `2|b|a|3|a|a|1`, `2|b|a|3|b|a`, `2|b|a|5|a`: dependency Links pointed to cards without the named formula; now `2|b|a` (twice), `2|b|a|d|a` with `2|b|a|d`, `2|b|a|d|b`, `2|b|a|d`.
+- **Corrected:** `2|b|a|3|e|a`: cited `2|b|a|e` for the Cobb-Douglas aggregate; it now cites it for the exchange cost, which is what that card holds.
+- **Corrected:** `2|b|a|4|b|a`, `2|b|a|4|b|a|1`, `2|b|a|4|b|a|2`: numbered the derivative of the gain (78)(79); only (78) is that derivative, and (79) is output as gain times autarky output (Appendix C, Sections 3.6 and 3.7).
+- **The paper's own statement, note added:** `4|c|b|a|4|d`, `4|c|b|a|4|d|a`, `4|c|b|a|4|e`, `4|c|a|2`, `4|c|c`: the text says 3.9% and 8.9% per 10 percentiles; on the 0 to 10 scale in the note to Table III it is 0.39% and 0.89%. Tables II and V are converted on that scale in the text, so the conflict is real. The cards under `5|c|a` convert correctly.
+- **The paper's own statement, note added:** `4|c|a|3`: the text says the social skill interaction rises slightly; Table III shows 0.0050 falling to 0.0041. `4|c|b|a|6|b` was right.
+- **The paper's own statement, note added:** `5|c|a|a|3`: equation (21) gives ϑ a subscript s but not the variable it multiplies; Table V reports one coefficient for each task intensity.
+- **The paper's own statement, note added:** `2|b|a|4|b`: the paper argues with the arithmetic mean of productivity; autarky output in (23) is the geometric mean, so the derivative is zero at a fixed μ. The result still holds.
+- **Left as it is:** `2|b|a|a`: the sentence that names 假设 3 is right; that assumption is `2|b|a|d|b|a`.

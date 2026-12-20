@@ -1,5 +1,7 @@
 # riboni2026presidential: post-digest model passes
 
+Owner: Xingtong Chen
+
 Riboni and Ruge-Murcia, *Presidential Appointments to the Federal Reserve Board*, Work 29956. The digest is settled with one gap the owner accepted (audit/book@3); see `D:\zt-digest\_queue\imen1-queue.md`. All passes ran on the live box (`D:\zt`), 2026-11-14.
 
 ## Stage 1: fold
@@ -381,3 +383,25 @@ Cards changed: `4|f|a|2`, `2|a`, `2|b`, `2|c`, `2|d`, `2|d|a`, `2|b|d`, `2|b|d|a
 Gate (after the Term relink): `check-settings.mjs` both `settings: the data tree and the specification ladder are in place`; `check-model.mjs` 4\|f `members 109`, `relations {"refers":191,"rests-on":77,"contrasts":1}; loose 0; self_sufficient true`, 5\|c\|c unchanged (28 members, self-sufficient); `check-network.mjs` `network: clean` on both; `check-premises.mjs` 4\|f 6 hits (was 5; the new one is the 变量表 row $I_t$ naming equation (3), a pointer like the others), 5\|c\|c none; `imports.mjs check` exit 0 on both; `list_broken_links` (agent) `{"broken":[]}`; Term relink `{"links_added":12,"cards_changed":9,"cards_refused":0,"ok":true}`.
 
 Left open: Result items 1 (step 3 text not redrafted), 6 (cross-book survey after term-sync) and 8 (`leads.mjs` script observation).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `4\|f` | empirical | `4\|f\|d` | 3 | 11 |
+| `5\|c\|c` | empirical | `5\|c\|c\|c` | 1 | 4 |
+
+21 cards in all. Gate: `explain-model.mjs check` 2 models, 21 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|f|a|2|e`, `2|e|a` to `2|e|d`, `11`, `1`, `a` (under `4|f|a|`): the reconstructed SVAR-IV was normalized on the policy residual and called a policy shock. Now it is normalized on the residual of the governors' share, with a rise of 1/10, and it identifies the appointment shock (Section 5, Figure 6 panel A).
+- **Corrected:** `4|f|a|2|b`, `2|b|a`, `2|b|b`, `2|b|b|a`, `2|b|c`, `2|b|c|a`: the sample was given as election-year or other meetings only. Now it is all regular meetings, with the interaction equal to zero in the others (Section 3.4, equation (3)).
+- **Corrected:** `4|f|a|7|d`, `4|f|a|7|e`: the projections were called positive; they are negative, which is expansionary (Figure 3, panels B and C).
+- **Corrected:** `4|f|a|8|a`, `8|b`, `8|c`, `4|e|b|2`, `4|f|a|7|a`: shapes were attributed to the text, the peaks were misplaced, and the axis was read as policy stance with up as looser. Now the shapes are marked as read from Figure 4, and the axis is the policy decision with down as expansionary.
+- **Corrected:** `4|f|a|11` (design): departures were said to raise the governors' share. The paper gives no sign, so the card now compares meetings with and without departures.
+- **Corrected:** `4|f|a|11|b`, `4|f|a|11|b|a`: the band was said always to contain zero. In Figure 6 panel C the lower bound is below zero until about meeting 12 and then lies almost on zero; the peak is about 0.45 at meetings 10 to 11. The author's claim of significance stays, marked as borderline.
+- **Corrected:** `4|f|a|11|a|a`: 假设 2 is now 假设 6, the number of the linked card.
+- **Left as it is:** `5|c|c|a|b`: 第 7 章 names chapter 7 of the appointment-effect model, which exists.

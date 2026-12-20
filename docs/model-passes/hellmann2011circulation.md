@@ -47,3 +47,18 @@
 - **Head**: `hellmann2011circulation/2|a`（《企业与市场创意流通动态模型：局部声誉保护产生，市场加速完善》）
 - **Coverage**: 11 targets written (`2|a` with 3 `part()` subcharts + all 10 owned `设定`/`假设` cards `2|a|a`, `2|a|a|b`, `2|a|a|b|a`, `2|a|a|b|b`, `2|a|a|c`, `2|a|a|d`, `2|a|a|d|a`, `2|a|a|e`, `2|a|a|h`, `2|a|a|h|a` each with figure + 3-line `**直觉**`; 0 chapter `定义` parts).
 - **Verification**: `apply.mjs --write` (`written 11, errors 0`), `verify.mjs --model hellmann2011circulation/2|a` (`11 chart(s) in 51 card(s); 0 lint fault(s); 0 render failure(s); 0 card(s) without a figure; 0 card(s) without a full 直觉`), `zt-check --charts` (`ok: true`), `zt-check --stage final` (`pass`), post-Stage-7 `term-link relink` (`+6` links) & `-PlanOnly` (`cards_changed: 0`).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | formal | `2\|a\|c` | 12 | 3 |
+
+16 cards in all. Gate: `explain-model.mjs check` 1 models, 16 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `2|a|a|h`: only employees who have just finished match Q leave, a share f_G(1-phi)^Q. The paper writes f_I, which is too large for Q > 1. This changes only the constant Phi.
+- **The paper's own statement, note added:** `2|a|a|4|b`, `2|a|a|4|b|a|1`: Proposition 4(iii) rests on the paper's U-tilde, which drops a term. The exact recursion divides it by 1 + phi-tilde, and the sign can reverse: -1.2 against +45.8 for phi = .6, delta = .9, Q = 3, q = 10. Part (ii) keeps its sign.

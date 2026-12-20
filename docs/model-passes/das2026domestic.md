@@ -1,5 +1,7 @@
 # das2026domestic: post-digest model passes
 
+Owner: Xingtong Chen
+
 Das et al. (2026), *Domestic Debt Restructuring, Central Bank, and Monetary Policy in EMDEs: Lessons from Recent Country Cases*, IMEN1 queue paper 10. The digest run report is `complete: true` (Cited list rebuilt by mode cited-cards). Post-digest sequence (`zt-post-digest`) on the live box at the owner's request (2026-11-21, "Yes, run Das", after the Furceri sequence).
 
 Open owner decision carried from the digest queue: merge Das 8\|a\|12 into 8\|a\|11? This sequence does not decide it.
@@ -290,3 +292,15 @@ The owner checked both Cards and approved the merge ("merge is OK"). Both are Id
 
 - Carried into 5\|d\|a\|11 first (the only content 5\|d\|a\|12 held alone): the footnote-19 sentence (Giles Álvarez and Mooney 2020 on access to finance), the line `印证 [[das2026domestic/5|d|j]]` and the line `例示 [[das2026domestic/3|b|1]]` (主权—银行关联). No other word of 5\|d\|a\|11 changed; its title stays.
 - Then `delete_card 5|d|a|12 into 5|d|a|11`: 1 Card deleted, no successors, 1 Link re-pointed (`5|d|j`). `list_broken_links` empty; Term relink run after. The tree has 396 Cards.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|c` | concept | `3\|c\|b` | 0 | 2 |
+| `5\|b\|c` | empirical | `5\|b\|c\|d` | 1 | 5 |
+| `6\|a` | concept | `6\|a\|b` | 0 | 1 |
+
+12 cards in all. Gate: `explain-model.mjs check` 3 models, 12 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

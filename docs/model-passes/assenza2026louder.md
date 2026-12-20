@@ -1,5 +1,7 @@
 # assenza2026louder: post-digest model passes
 
+Owner: Xingtong Chen
+
 Assenza et al. (2026), *Louder than Rates* (NBER conference paper f249548), IMEN1 queue paper 3. Digest run wf_c8b337b2-d89 (2026-11-13, OpenCode Go), run report `complete: true`, 0 gaps. Post-digest sequence (`zt-post-digest`) on the live box at the owner's request, run by a side session of the IMEN1 queue (2026-11-13/14) while the queue digested other books on the same box. Subagents run at effort medium (owner).
 
 ## Stage 1: fold
@@ -513,3 +515,26 @@ Cards changed: `5|e|a|a`.
 Gate: `check-settings.mjs 5|e` `settings: all in the setting part, as a dependency tree` (no `first` fault; advice lines only); `check-model.mjs` 85 parts, `loose 0; self_sufficient true`; `check-network.mjs` `network: clean`; `check-premises.mjs` 8 hits (unchanged pointers); `imports.mjs check` exit 0; `list_broken_links` (agent) `{"broken":[]}`; Term relink `{"links_added":0,"cards_changed":0,"ok":true}`.
 
 Left open: Result items 1–4, 6 and 8 (not in this brief).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `4\|b\|d` | empirical | `4\|b\|d\|b` | 2 | 4 |
+| `4\|c\|a\|b` | formal | `4\|c\|a\|b\|b` | 2 | 0 |
+| `4\|c\|f` | empirical | `4\|c\|f\|b` | 1 | 7 |
+| `4\|d\|a` | empirical | `4\|d\|a\|b` | 1 | 5 |
+| `5\|e` | formal | `5\|e\|b` | 25 | 3 |
+
+55 cards in all. Gate: `explain-model.mjs check` 5 models, 55 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `5|e|a|5|d|a`: called v_t the transitory noise; it is the innovation of the persistent state relative to the pre-communication belief (after Eq. (20)).
+- **Corrected:** `5|e|a|6|h|a`, `5|d|b|10`: 0.20 is the discrete-time threshold λ_x^d, not λ_x of Corollary 3 (Section 3.3).
+- **Corrected:** `5|e|a|5|b` (title and text), `5|e`, `5|e|a|5`: 成反比例 is now a linear fall with slope -χ_e (Eq. (27)).
+- **Corrected:** `5|e|a|6|b`: the sentence gave the rate χ_e before a display of 1/χ_e; it now states both directions (Section 3.3).
+- **The paper's own statement, note added:** `4|b|d|a|2|b`, `4|b|c|6`: the maximum log entropy 3.02 means about 20.5 bits, above the bound of 10.1 bits that Eq. (1) allows for 1,128 n-grams (Table 1).
+- **The paper's own statement, note added:** `4|c|f`, `4|c|e`: the paper says ψ_y is always negative and ψ_π always significant; Table 6 gives ψ_y = 0.13 (2.43) for IV1 and ψ_π = 4.86 (3.22) for IV5.

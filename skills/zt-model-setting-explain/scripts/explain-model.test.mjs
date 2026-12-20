@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { cardFaults, coverage, isExplanation, readDrafts } from './explain-model.mjs'
+import { cardFaults, coverage, headOf, isExplanation, linksOf, readDrafts } from './explain-model.mjs'
 
 const tail = '\n\n来源：本卡是 Claude 的解读，原文见 [[k2000x]] 第 2 节。'
 const equation = { address: 'k2000x/1|a|1|a', isHead: false, body: '$$x<1$$' }
@@ -35,6 +35,11 @@ test('a 直觉 card has its five sections in order and no display equation', () 
   assert.deepEqual(cardFaults({ ...ok, body: ok.body.replace('推理链条', '识别思路') }), [])
   assert.ok(cardFaults({ ...ok, body: ok.body.replace('**一个例子**\n内容。\n\n', '') }).length)
   assert.ok(cardFaults({ ...ok, body: ok.body.replace('内容。', () => '$$x$$') }).some((f) => /no display/.test(f)))
+})
+
+test('a term link in a heading reads as its label', () => {
+  const linked = intuition.replace('**核心机制**', '**核心[[机制@k2000x/9|a]]**').replace('**推理链条**', '**[[识别@k2000x/9|b]]思路**')
+  assert.deepEqual(cardFaults({ title: '直觉：一句话', body: `导言。\n\n${linked}${tail}`, parent: head }), [])
 })
 
 test('coverage: a formal model needs its 直觉, results and stated equations', () => {
@@ -69,4 +74,17 @@ test('drafts read in file order; a malformed draft is named', () => {
 test('only Claude card titles count as explanations', () => {
   assert.ok(isExplanation('直觉：甲') && isExplanation('解读 (3)：甲'))
   assert.ok(!isExplanation('直觉上如此') && !isExplanation('结果：甲'))
+})
+
+test('a part belongs to the innermost Model Card above it', () => {
+  const heads = ['k2000x/1', 'k2000x/1|a|2|b', 'k2000x/10']
+  assert.equal(headOf('k2000x/1|a|2|b|a', heads), 'k2000x/1|a|2|b')
+  assert.equal(headOf('k2000x/1|a|2', heads), 'k2000x/1')
+  assert.equal(headOf('k2000x/10|a', heads), 'k2000x/10')
+  assert.equal(headOf('k2000x/2', heads), null)
+})
+
+test('a Link to an earlier draft keeps its @; a Term link gives its address', () => {
+  assert.deepEqual(linksOf('见 [[@001-model]]、[[k2000x/1|a]] 与 [[弹性@k2000x/9|b]]'), [
+    { label: undefined, target: '@001-model' }, { label: undefined, target: 'k2000x/1|a' }, { label: '弹性', target: 'k2000x/9|b' }])
 })

@@ -1,5 +1,7 @@
 # gomezcram2026government: post-digest model passes
 
+Owner: Xingtong Chen
+
 Gómez-Cram et al. (2026), *Government Funding Costs Under Financial Repression* (NBER conference paper f249580), IMEN1 queue paper 4. Digest run wf_1ae20ccf-a6e (2026-11-13, OpenCode Go), run report `complete: true`, 0 gaps (cleanup finished by hand). Post-digest sequence (`zt-post-digest`) on the live box at the owner's request, run by a side session of the IMEN1 queue (2026-11-14) while the queue digested other books on the same box. Stage subagents run on Opus at effort medium (owner).
 
 ## Stage 1: fold
@@ -487,3 +489,39 @@ The setting part of `3|i` is now a dependency tree (`zt-model-settings`); each c
 ### Not fixed
 
 - Result open item 1's other parts (result and derivation cards of `3|i` outside chapter 13 still in digest format; `3|i|a|5|c` alone) were not in this request.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|c\|e` | formal | `3\|c\|e\|b` | 2 | 1 |
+| `3\|i` | formal | `3\|i\|b` | 45 | 5 |
+| `9\|b` | formal | `9\|b\|c` | 4 | 1 |
+
+61 cards in all. Gate: `explain-model.mjs check` 3 models, 61 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `3|i|a|13|c`: 附录 A.1-5、A.1-6 就是正文 (24)，由 3|i|a|4|a 下的解读说明
+- `3|i|a|13|d`: 附录 A.1-7、A.1-8 重述 (17) 与 (18)，由 3|i|a|3|a 与 3|i|a|3|a|a 下的解读说明
+- `3|i|a|13|e`: 附录 A.1-9 至 A.1-12 重述 (13)(14)(15)(20)，由 3|i|a|d|a、d|b、d|c、d|e 下的解读说明（常数 ω_* 也在 d|e 那张）
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|i|a|1|a`: the mechanism was backwards (the wedge lowered the bond price). It now says that the wedge lowers the risk-adjusted future real return investors require and raises the price ((7) and its text). No other card of the model, the Model Card included, had the reversal.
+- **Corrected:** `9|b|a|2|a|a|1`: the coefficient of the deviation of μ is (1−w)/(μ̄(1−μ̄)) for the level deviation in (A28), confirmed numerically; the card also says now that (A28) drops the term −wE[M̂] without stating it.
+- **Corrected:** `9|b|a|c|a`: N−B was called deposits; by (A24) it is the negative of deposits.
+- **Corrected:** `3|i|a|3|a|a`, `3|i|a|3|a|a|1`: the derivation mixed two meanings of Q. It is rewritten with real debt = nominal price × face value / price level, and notes that (18) holds only when Q is the nominal price.
+- **Corrected:** `3|i|a|9|c|a|1`: the result was limited to one case; it holds for Φρ_g below and above 1.
+- **Corrected:** `3|i|a|9|d|a`, `3|i|a|9|d|a|2`: the exponent is now the product (1−ω_H)(1−ζ)/ζ, as in (24) and (A5).
+- **Corrected:** `3|i|a|12|b|b|a` with `|1` and `|2`, `3|i|a|12|b|a` with `|1` and `|3`, `3|i|a|12|c|a|1`: the interval is [−1,0), ρ^r=1 alone gives (32), and the jump coefficient is not zero, the jump only does not occur. A stale card number is replaced.
+- **Corrected:** `3|i|a|12|c|a`: one common factor was used for the q and b terms; there are two now, and the sign is proved again.
+- **Corrected:** `3|i|a|13|c`: S is the surplus (taxes less spending), which the formula for C_H needs.
+- **Corrected:** `3|i|a|7|b`: the claim of the same debt dynamics is now attributed to the paper, with the remark that the signs of b_g are opposite.
+- **The paper's own statement, note added:** `3|i|a|11|a`, `3|i|a|11|a|b`, `3|i|a|11|a|a|1`: the debt loading in (A16) lacks the factor 1/Φ; recomputed from (27) (0.622 with it, 0.574 as printed, for trial parameters).
+- **The paper's own statement, note added:** `3|i|a|9|b`, `3|i|a|9`: b_g^m>0 also needs ω_g<ρ_gΨ, which assumption 3 does not state.
+- **The paper's own statement, note added:** `3|i|a|12|d`: by (A17) the term multiplies g_t, and the inflation jump adds a term in q_π.
+- **The paper's own statement, note added:** `4|e|d|a|2`, `4|e|e|1`: not logged, found on the way. (40) and (42) print (1−ζ)/ζ as an exponent, while (24), (36) and (A5) have a product.
+- **Left as it is:** `9|b` (logged as a stale chapter number): 第 3 章 names a chapter of the other model `3|i`, so it is right.

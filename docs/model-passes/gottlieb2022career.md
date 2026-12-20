@@ -256,3 +256,31 @@ From the digested source headings (引言 through §7 before References): 引言
 ## Stage 7: illustrate
 
 Not applicable (`gottlieb2022career` holds 4 empirical models and 2 concept models, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `4\|a` | empirical | `4\|a\|c` | 1 | 10 |
+| `5\|b\|a` | concept | `5\|b\|a\|b` | 0 | 1 |
+| `6\|g\|b` | empirical | `6\|g\|b\|c` | 1 | 4 |
+| `7\|b` | concept | `7\|b\|c` | 0 | 1 |
+| `7\|c\|a` | empirical | `7\|c\|a\|c` | 1 | 4 |
+| `7\|e\|b` | empirical | `7\|e\|b\|c` | 1 | 4 |
+
+34 cards in all. Gate: `explain-model.mjs check` 6 models, 34 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|a|a|3|c`, `4|a|a|3|e`, `4|a|a|3|g`, `4|a|a|3|h`, `4|a|a|3|i`: the sample size read N = Median; now 46,545 mothers (Table 1).
+- **Corrected:** `4|a|a|3|d`, `4|a|a|3|f`: the sample size read N = Median; now 40,020 fathers (Table 1).
+- **Corrected:** `4|a|a|1|b`, `4|a|a|1|c`: 第 1 章, now 第 2 章, which has Figure 1 and the LFS correlation (Section 3).
+- **Corrected:** `4|a|a|1|j`, `4|a|a|1|k`: 第 1 and 2 章, now 第 3 and 4 章 (Sections 5.1 and 5.2).
+- **Corrected:** `4|a|a|1|l`: 第 1 and 3 章, now 第 3 and 5 章 (Table 3 Panel B; Table 7, not Table 6 as the log says; the card already had Table 7).
+- **Corrected:** `4|a|a|1|m`: 第 2 章, now 第 4 章 (Table 5, Section 5.2).
+- **Corrected:** `4|a|a|1|n`: 第 1 章, now 第 6 章 (Table 8, Section 5.4).
+- **Corrected:** `4|a|a|5|e`: 假设 3, now 假设 11, the linked card (Table 3 Panel B).
+- **The paper's own statement, note added:** `4|a|a|6|h`: Table 5 prints three stars for 0.0207 (0.0084). The ratio is 2.46, normal p about 0.014, which is two stars by the table note.
+- **Left as it is:** `7|e|b|a|3`: the note to Table 13 says only that the interaction is added to the Table 10 Panel B specification. The four years imply different shares (0.42, 0.48, 0.45, 0.22), so unlisted lower-order terms are possible but cannot be confirmed. The card already says that the equation is reconstructed and that the paper lists no such terms.

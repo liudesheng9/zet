@@ -62,3 +62,20 @@ Backup: `D:\zt\backups\zt-before-lazear2004balanced-illustrate-2026-11-29.sqlite
 ## Final term-link convergence (2026-11-29)
 
 `zt-digest term-link -Step relink -CitationKey lazear2004balanced -PlanOnly` (after Stage 2): `ok true`, `complete true`, `cards_changed 0`, `links_added 0`, `cards_refused 0`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|d` | formal | `2\|d\|c` | 5 | 1 |
+| `3\|b` | empirical | `3\|b\|c` | 1 | 4 |
+
+13 cards in all. Gate: `explain-model.mjs check` 2 models, 13 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|b|a|4|e`: 1.04 was labelled a standard error. It is the standard deviation (Table 2), and no standard error is given.
+- **The paper's own statement, note added:** `2|d|a|2|a`: case 3 compares C1 and C2 with lambda separately. On the diagonal one unit costs C1 + C2, so the condition should be C1 + C2 < lambda.
+- **The paper's own statement, note added:** `3|b|a|5|a`: Table 3 prints 0.1531 as the Tobit standard error of AGE, the same number as in the MALE row (Logit: 0.0179). Probably a misprint.

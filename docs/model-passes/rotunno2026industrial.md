@@ -1,5 +1,7 @@
 # rotunno2026industrial: post-digest model passes
 
+Owner: Xingtong Chen
+
 Rotunno, Ruta and Verma, *Industrial Policy and Trade Tensions in Strategic Sectors* (IMF WP/26/155), Work 29955. The digest is settled with two gaps the owner accepted (skeleton/book@2 and the cleanup wait); see `D:\zt-digest\_queue\imen1-queue.md`. All passes ran on the live box (`D:\zt`), 2026-11-14.
 
 ## Stage 1: fold
@@ -364,3 +366,21 @@ Cards changed: `3|e|a|4|a`, `3|e|a|f`.
 Gate (after the Term relink): `check-settings.mjs` 3\|e `settings: the data tree and the specification ladder are in place`, 4\|a `settings: all in the setting part, as a dependency tree`; `check-model.mjs` 3\|e 46 members, `relations {"refers":72,"rests-on":23,"illustrates":5}; loose 0; self_sufficient true`, 4\|a 48 members, self-sufficient; `check-network.mjs` `network: clean` on both; `check-premises.mjs` 1 hit each, the same pointers as at stage 4; `imports.mjs check` exit 0 on both; `list_broken_links` (agent) `{"broken":[]}`; Term relink `{"links_added":1,"cards_changed":1,"cards_refused":0,"ok":true}`.
 
 Left open: Result items 1, 3, 4, 5, 6 and 7 (not in this brief).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|e` | empirical | `3\|e\|b` | 2 | 5 |
+| `4\|a` | formal | `4\|a\|b` | 9 | 2 |
+
+20 cards in all. Gate: `explain-model.mjs check` 2 models, 20 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|a|a|5|b|a`: the card's own reason for the absent subsidy factor was false. By the derivation of (A.1) the cost base includes it.
+- **The paper's own statement, note added:** `4|a|a|5|b|a`: (A.5) is printed without the subsidy factor (checked in the PDF). The two forms agree when the subsidy is zero.
+- **Corrected:** `4|a|a|6|b|a|3`: step 3 called (A.13) the same identity as (A.8). It is not.
+- **The paper's own statement, note added:** `4|a|a|6|b|a|3`: (A.13) is printed with a sum over origins (checked in the PDF). From (A.5) and (A.8) it should be the sales of country n summed over destinations.

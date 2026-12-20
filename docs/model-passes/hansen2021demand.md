@@ -1,5 +1,7 @@
 # Model passes: hansen2021demand (2026-10-31)
 
+Owner: Xingtong Chen
+
 Live box (`D:\zt`, service 127.0.0.1:4717). The tree was not locked, and no Card of it was pinned by a locked tree. This record continues §14–14.2 of `docs/model-merge-proposal.md`.
 
 ## Models
@@ -61,3 +63,20 @@ Left as advice: the derivation's line `说明：独立性是写出似然所需�
 | `imports.mjs check` | ok | ok |
 
 Card counts: tree 351 → 353 (the notation card and the chapter card); `5|a` own parts 6 → 8. `list_broken_links`: empty before and after.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|c\|a` | formal | `3\|c\|a\|b` | 3 | 1 |
+| `5\|b\|b\|a` | formal | `5\|b\|b\|a\|b` | 4 | 4 |
+| `5\|c\|e` | empirical | `5\|c\|e\|d` | 1 | 5 |
+
+21 cards in all. Gate: `explain-model.mjs check` 3 models, 21 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `5|c|e|a|6|c`: Table 5, column 2 prints 0.001** (0.001). The other Probit coefficients are about 3 times the linear ones, and a coefficient equal to its standard error is not significant at 5%. Probably a misprint.
+- **The paper's own statement, note added:** `5|c|e|a|b`: the text gives 530 firms and 1,273 searches; the note of Table 5 gives 503 and 1,006.

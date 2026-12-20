@@ -33,3 +33,24 @@
 - **Head**: `garciamacia2019destructive/2|a` (三渠道外生创新与企业动态模型：静态均衡、增长分解与极端特例识别)
 - **Coverage**: 9 targets written (`2|a` with 3 `part()` subcharts + all 6 owned `设定`/`假设` cards + `2|a|a|d` `均衡定义` + `2|a|a|g|a` `判据`, each with figure & 3-line `**直觉**`; 0 chapter `定义` parts).
 - **Verification**: `apply.mjs --write` (`written 9, errors 0`), `verify.mjs --model garciamacia2019destructive/2|a` (`9 chart(s) in 46 card(s); 0 lint fault(s); 0 render failure(s); 0 card(s) without a figure; 0 card(s) without a full 直觉`), `zt-check --charts` (`ok: true`), `zt-check --stage final` (`pass`), `term-link -PlanOnly` (`cards_changed: 0`).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | formal | `2\|a\|c` | 7 | 6 |
+| `3\|a` | empirical | `3\|a\|c` | 2 | 16 |
+
+33 cards in all. Gate: `explain-model.mjs check` 2 models, 33 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|a|a|6|c`: said creative destruction dominated the slowdown; against 1993-2003 it accounts for 0.35 of the 0.98 points and own innovation for 0.49 (Table IV).
+- **Corrected:** `4|b|2` (title and text), `4`, `3|a|a|6|i` (not logged): the lower growth due to creative destruction and new varieties holds against 1983-1993; the cards name that comparison now (Section 4, Table IV).
+- **Corrected:** `3|a|a|4|c` (title, also twice in `3|a`), `3`, `3|f`: a fall of 11.5 to 12 points is now 11.4, 43.9 less 32.5; `3|a|a|4|c` adds that the text says 12 (Section 3).
+- **Corrected:** `3|a|a|15|a`, `3|a|a|15|b`: -54% and -37% are the responses of entrants' average employment; their employment share falls by about 16% and 14% (Figure 11, read from the image).
+- **The paper's own statement, note added:** `2|a|a|5|b`: with λ_i = 1 every product improves, and the largest decline is about 17%, not 25% (Section 2, note 6).
+- **The paper's own statement, note added:** `3|a|a|12|d`, `5|n`: the ICT jump is called mostly creative destruction; Tables XV and XVI give about 7.5 points for it and 7.0 for own innovation.
+- **The paper's own statement, note added:** `3|a|a|c`: almost 50% in note 30 is about 36% by Table XI, 31.9/50.1.

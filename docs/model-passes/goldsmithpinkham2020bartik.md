@@ -1,5 +1,7 @@
 # Model passes: goldsmithpinkham2020bartik (2026-11-12)
 
+Owner: Xingtong Chen
+
 Goldsmith-Pinkham, Sorkin & Swift (2020), "Bartik Instruments: What, When, Why, and How", AER 110(8). Digest wf_80084296-a4e + resume wf_aee79c2c-c41 (run report complete, 0 gaps). Live box (`D:\zt`), on the owner's request (`/zt-post-digest goldsmithpinkham2020bartik`), in the order of the `zt-post-digest` skill. The tree was not locked. Addresses below write `|` as in the box.
 
 ## Stage 1: fold
@@ -187,3 +189,25 @@ Live box, on the owner's request ("solve them", 2026-11-21). Box backup taken be
 **Gates.** `2|b|a`: check-settings `settings: all in the setting part, as a dependency tree`; check-model `self_sufficient true`; check-network `network: clean`; check-premises `premises: none used before their card`; `imports.mjs check` exit 0; `verify.mjs --model` (light and dark) `16 chart(s) in 64 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 setting card(s) without a full 直觉` (no figure was changed, so no PNG needed review). `7|a`: check-settings `settings: the data tree and the specification ladder are in place`; check-model `self_sufficient true`; check-network `network: clean`; check-premises none; `imports.mjs check` exit 0. `list_broken_links` (agent) empty. Term relink: 3 Cards, 3 links; plan-only rerun 0. zt-check on every changed Card: 1 fault left, EM4 on `7|a|a|2` (the label `**[[识别假设@…]]**` carries a Term use, so the checker does not see the plain label 识别假设). It predates this pass and was not changed: the Term-link pass wrote that macro, and removing it may be undone by the next relink.
 
 Not fixed: the EM4 label above. The module `goldsmithpinkham2020bartik-2_a.mjs` predates `part()`: a dry run of `apply.mjs` is refused by lint `parts` on the Model Card (the live figure has its parts from the backfill), so wrap its sections before any rerun; the other Stage 7 open notes (the §IV.B source lines of `5|b|2`, `5|b|3`; Figures 3–4 in §VIII; no §VII subsection heads) were not in this brief. Nothing committed.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b\|a` | formal | `2\|b\|a\|b` | 16 | 4 |
+| `7\|a` | empirical | `7\|a\|c` | 1 | 7 |
+| `8\|a` | empirical | `8\|a\|c` | 2 | 5 |
+
+38 cards in all. Gate: `explain-model.mjs check` 3 models, 38 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `8|a`, `8|a|a|4|e`: the college Bartik TSLS estimate read −0.04; now −0.08 (0.01) (Table 6, panel B, column 2).
+- **Corrected:** `8|a|a|4`, `8|a`: the chapter title and text said that the two groups are close; now the college Bartik estimate is twice the high-school one (−0.08 against −0.04; OLS −0.06 against −0.03) (Table 6).
+- **Corrected:** `8|a|a|4|d`: the college OLS estimate read −0.03; now −0.06 (0.01) (Table 6, panel B).
+- **Corrected:** `8|a|a|6|c`: the college LIML estimate read −0.04; now −0.06 (0.01), equal to over-identified TSLS and smaller in size than Bartik TSLS (Table 6, panel B).
+- **Corrected:** `8|a|a|6`: said that only the high-school HFUL differs; now HFUL is positive in both groups, 0.02 and 0.04 (Table 6).
+- **Corrected:** `2|b|a|a|d`: the control coefficient of the structural equation read τ; now ρ (equation (1)).
+- **The paper's own statement, note added:** `2|b|a|a|2|b`: the constraint is printed γ̃ = γ/(g₁−g₂); by equation (3) it is γ̃ = (g₁−g₂)γ, and the printed form is undefined when the difference is zero.

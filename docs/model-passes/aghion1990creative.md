@@ -70,3 +70,25 @@ Owner request: explain the critical equations of the setting part of `aghion1990
 - Skipped (judged not critical, `advice uncovered`): (2.2) linear technology, the symmetric aggregate $x_t=\int x_t(i)di$, (2.4) inverse demand, (2.6)–(2.7) demand and price (explained inside (2.5) and (2.8)), the drastic-innovation conditions on $C(\cdot)$, (2.15) (completed by (2.16)), the aggregate (2.18), (2.19) market clearing, (3.1) (completed by (3.2)), the 2-cycle definition (3.3), the CRRA utility $u(c)$ (explained inside (5.1)), the restated (2.5) in `|h`. The §7 setting `2|a|b|a|i` states no equation.
 - `explain.mjs check`: 16 cards, 0 faults. The first check found six misannounced Link kinds (扩展/推广 read as relaxes, 代入 as rests-on) in `|b|c|a`, `|c|a`, `|c|c`, `|e|a`; the sentences were reworded.
 - After the pass: check-settings `settings: all in the setting part, as a dependency tree` (the two old `balance` advisories); check-model stage restructure pass; check-network `network: clean`; `zt-check --model … --charts` 12 charts, 0 faults; `zt-check --model … --skip-shared` faults 0.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a\|b` | formal | `2\|a\|b\|c` | 23 | 4 |
+
+28 cards in all. Gate: `explain-model.mjs check` 1 models, 44 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|a|b|a|i`: 到达率状态与转移矩阵没有式子，它们怎样进入专利定价由 aghion1990creative/2|a|b|a|9|a 的解读卡逐项读出
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `2|a|b|a|1|b|a`: a higher α was said always to need a larger cost reduction for a drastic innovation. Now the threshold α^α falls only up to α = 1/e (minimum about 0.692) and then rises (condition (2.13)). The card has no draft and no style assignment, before or after the change, and fix.mjs accepted it.
+- **Corrected:** `2|a|b|a|3|c|a`: a 2-cycle was said to need a strongly negative η′. Now η′ must be positive, because only then does the denominator 1 − 1/η − xη′/η become smaller (equation (3.7)). The card has no draft and no style assignment, before or after the change, and fix.mjs accepted it.
+- **Corrected:** `2|a|b|a|5|a`, `6|a`, `6|b`, `8|d`, `8|d|a` (all under `2|a|b|a|`): the text announced a correction of the paper's misprint, but the formula still showed the misprint. The formulas are now right: 1 − γ^(−1) in (4.12), λ in the numerator of (4.18), Z(γc) in (4.21), F/F′ in (6.12). The PDF pages confirm that the misprints are the paper's.
+- **Corrected:** `2|a|b|a|7|b`: formula (5.5) lacked the factor 1/(1−σ) before F/F′, and the card did not say so. The factor and a note are added (PDF page 33; derived again from (5.4)).
+- **The paper's own statement, note added:** `4|b|a`, `5|a|2`: the section cards keep (4.12) and (5.5) as printed, with the correct form in one note.

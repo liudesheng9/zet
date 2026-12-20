@@ -86,3 +86,18 @@ N/A — no formal models. The tree holds two Model Cards: `bell2019inventor/4|d`
 ## Final term-link -PlanOnly (2026-11-29)
 
 `{"ok":true,"complete":true,"cards_changed":0,"links_added":0,"links_repaired":0,"cards_refused":0}`
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `4\|d` | empirical | `4\|d\|d` | 3 | 6 |
+| `7\|b` | concept | `7\|b\|b` | 0 | 1 |
+
+12 cards in all. Gate: `explain-model.mjs check` 2 models, 12 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `4|d|a|6|b`: the paper says 75%. Its inputs give 80% (1.6/2) or about 78% (1.594/2.044).

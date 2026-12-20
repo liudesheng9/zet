@@ -44,3 +44,22 @@
 - **Verification**: `verify.mjs --model` light and dark, PNGs opened: 2|d 4 charts / 20 Cards, 3|f 6/29, 4|f 4/26, 5|a|a 4/15, 5|c|b 4/22, 6|f 4/25; each 0 lint faults, 0 render failures, 0 Cards without a figure, 0 without a full 直觉 (after layout fixes the changed Cards were rendered again: 0 faults). `zt-check --model <head> --charts` clean for all six; `zt-check --model <head> --stage final` pass for all six; `check-network.mjs` clean for all six (all checks run from `E:\zet\skills\...`, not the junction path).
 - **Faults that predate this pass (recorded, not fixed, per the batch brief)**: `check-settings.mjs` reports the swarm's `inside` fault on `4|f|a|b|a`, `5|c|b|a|b|a` and `6|f|a|b` (例示 figure Cards inside the setting part), and `balance` on `2|d|a` and `5|c|b|a|b`; `check-premises.mjs` reports chapter cards that name an equation number derived later (2|d, 3|f, 4|f, 5|c|b, 6|f). None comes from a figure; the escalated heads could still pass every illustrate gate. One figure fault found and fixed: the first `2|d|a` figure wrote `y`, which made a notation `first` fault; it now writes `y_t`, and check-settings is back to its earlier state.
 - **Final term relink**: `cards_changed 0`; `-PlanOnly`: `cards_changed 0, complete true, cards_refused 0`. `list_broken_links` empty.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|d` | formal | `2\|d\|c` | 6 | 1 |
+| `3\|f` | formal | `3\|f\|c` | 11 | 1 |
+| `4\|f` | formal | `4\|f\|c` | 10 | 0 |
+| `5\|a\|a` | formal | `5\|a\|a\|c` | 3 | 1 |
+| `5\|c\|b` | formal | `5\|c\|b\|c` | 6 | 0 |
+| `6\|f` | formal | `6\|f\|c` | 7 | 1 |
+
+53 cards in all. Gate: `explain-model.mjs check` 6 models, 53 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `3|f|a|2|b`: the paper calls the effect of competition on laggard research ambiguous. The derivative from (1.14)-(1.15) is negative for all rho, h >= 0 (also checked numerically); the escape effect can only weaken it.

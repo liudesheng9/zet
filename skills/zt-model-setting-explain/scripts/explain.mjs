@@ -72,10 +72,12 @@ export function inChapter(a, S) {
 
 /** The sections of a body: [{name, lines}], with the lead (text before the first heading) as name ''. */
 export function sections(body) {
+  // a term link in a heading reads as its label: **核心[[机制@key/9|a]]** is 核心机制
+  const label = (t) => t.replace(/\[\[([^\[\]@|\n]+)@[^\[\]\n]+\]\]/g, '$1')
   const out = [{ name: '', lines: [] }]
   for (const line of String(body || '').split('\n')) {
     const h = line.match(SECTION)
-    if (h) out.push({ name: h[1].trim(), lines: [] })
+    if (h) out.push({ name: label(h[1]).trim(), lines: [] })
     else out[out.length - 1].lines.push(line)
   }
   return out

@@ -44,3 +44,17 @@ Philippe Aghion's Nobel Lecture: `导言`, `I. Aghion-Howitt 范式` (§I.A–B)
   - **Coverage**: 6 targets (`3|b|a` with 3 `part()` subcharts + `3|b|a|a`, `3|b|a|a|b`, `3|b|a|a|b|a`, `3|b|a|a|c`, `3|b|a|a|d` each with figure + 3-line `**直觉**`).
   - **Verification**: `apply.mjs --write` (`written 6, errors 0`), `verify.mjs` (`6 chart(s) in 21 card(s); 0 lint fault(s); 0 render failure(s); 0 card(s) without a figure; 0 card(s) without a full 直觉`), `--charts` (`ok: true`), `--stage final` (`pass`).
 - Post-Stage-7 `term-link relink` (`+4` links) & `-PlanOnly` (`cards_changed: 0`).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|l\|a` | formal | `2\|l\|a\|c` | 5 | 0 |
+| `3\|a\|a` | concept | `3\|a\|a\|b` | 0 | 1 |
+| `3\|b\|a` | formal | `3\|b\|a\|c` | 3 | 4 |
+| `4\|h\|a` | concept | `4\|h\|a\|b` | 0 | 1 |
+| `4\|i\|a` | concept | `4\|i\|a\|b` | 0 | 1 |
+
+20 cards in all. Gate: `explain-model.mjs check` 5 models, 20 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

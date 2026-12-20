@@ -263,3 +263,24 @@ From the Chinese bilingual source headings (7 unnumbered top sections + referenc
 ## Stage 7: illustrate
 
 Not applicable (`shaw2019productivity` holds 3 empirical models, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `4\|a` | empirical | `4\|a\|c` | 1 | 2 |
+| `5\|a` | empirical | `5\|a\|c` | 2 | 9 |
+| `5\|e\|a` | empirical | `5\|e\|a\|c` | 1 | 4 |
+
+22 cards in all. Gate: `explain-model.mjs check` 3 models, 22 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `4|a`, `4|a|a|1|a`, `4|a|a|3|g`, `4|a|a|c`, `4|c`: the paper says that serial entrepreneurs are about 10%, but 37,089/190,834 is 19%. With two firms each, 37,089 serial entrepreneurs would need at least 227,923 firms, more than the 215,645 in the sample.
+- **The paper's own statement, note added:** `5|a|a|11|a` and `5|a|a|11|c`: Table 6 prints 1.8% for sequential entrepreneurs among sole proprietors (checked in the PDF); 2,090/126,228 is 1.7%.
+- **The paper's own statement, note added:** `5|e|a|a|4|e`: the paper says 58% growth in the first year. exp(0.47)−1 is 60%; with the squared terms of its own two-year formula it is 52%.
+- **Left as it is:** `4|a|a|3|f`: the mean Firm experience of 7.87 looks too high for years, but Table 1 says 'in years'. The paper does not settle the unit.
+- **Corrected:** `5|a|a|9|h`: '假设 3' is now 假设 6, the assumption it links to.
+- **Corrected:** `5|a|a|10|e|a`: '假设 1' is now 假设 5, the assumption it links to.

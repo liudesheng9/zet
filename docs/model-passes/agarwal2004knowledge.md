@@ -61,3 +61,20 @@ N/A — no formal models. The tree has two Model Cards: `agarwal2004knowledge/1|
 ## Final term-link convergence (2026-11-29)
 
 `zt-digest term-link -Step relink -CitationKey agarwal2004knowledge -PlanOnly`: `ok true`, `complete true`, `cards_changed 0`, `links_added 0`, `cards_refused 0`.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|b` | concept | `1\|b\|b` | 0 | 1 |
+| `3\|b` | empirical | `3\|b\|d` | 1 | 6 |
+
+10 cards in all. Gate: `explain-model.mjs check` 2 models, 10 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|b|a|7|b`, `3|b|a|7`, `3|b`: the survival coefficient 0.70 was called significant against all other entrants. It is significant only against the omitted group (non-spin-out start-ups); differences from the two other types are not tested (Table 5).
+- **The paper's own statement, note added:** `3|b|a|4|e`: with the coefficients of Table 2, model 2, the index is 3.47 with both kinds of knowledge and 3.72 or 3.59 with one. The gap is well within the error, so the data do not show clearly fewer spin-outs when both are high.
+- **Corrected:** `3|b|a|8|c`: the numbers 2 and 3 meant the paper's hypotheses H2 and H3, not the identification assumptions. The card now says so.

@@ -1,5 +1,7 @@
 # furceri2026divide: post-digest model passes
 
+Owner: Xingtong Chen
+
 Furceri et al. (2026), *Divide and Indebt: How Geoeconomic Fragmentation Affects Public Debt and Macro-Fiscal Stability* (IMF WP/26/239), IMEN1 queue paper 9. The digest run report is `complete: true` (Bridge rebuilt 2026-11-14, 48/48 verified). Post-digest sequence (`zt-post-digest`) on the live box at the owner's request (2026-11-21, "Post-digest Furceri"). The papers 6–10 record ([imen1-postdigest-6-10]) left Furceri and Das unstarted on 2026-11-15; this pass starts Furceri.
 
 ## Stage 1: fold
@@ -392,3 +394,22 @@ All seven stages passed their gates. Open items across the sequence (addresses a
 6. No cross-book evidence pair for `3|e`: survey again after a zt-term-sync pass on the economics shelf (stage 6).
 7. Advice lines stay: check-settings on `5|h` (the chapter cites the assumption card by its Link); check-premises on `3|e` (9 pointer hits in the setting part: Table A1 columns, 假设 2, 5, 6) (stage 3).
 8. Stage 7: II.B's B.1 and II.C's C.1–C.3 have no lead of their own (see **Crossers**); the illustrate module keeps its file name `furceri2026divide-10_a.mjs` (head changed); the model part `3|e|a|11` keeps `对应 [[4|b]]` (now the III.B summary, which holds the income and exposure results it means), and `4|a|b|3` names `4|b` and `4|b|d` for the results; both stay true and were not touched.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|e` | empirical | `3\|e\|e` | 3 | 12 |
+| `5\|h` | formal | `5\|h\|b` | 1 | 1 |
+
+19 cards in all. Gate: `explain-model.mjs check` 2 models, 19 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|e|a|11|e`: the card said that log points cannot be compared with the percentages of the text. 0.01 log point is about 1%, and the readings of Figure 15 are now given.
+- **Corrected:** `3|e|a|11|d`, `7|a|14` (not logged): wrong readings of Figure 15. Output is about -0.0075 on impact and -0.02 in year 4 (were -0.005 and -0.013); prices in year 3 are about -0.022 (was -0.03).
+- **Corrected:** `3|e|a|14|a`, `7|a|18`, `3|e|a|14|d` (not logged): small misreadings of Figures 19 and 20 (year 1 about 2.7, was 2.6; year 4 about -0.002, was -0.003).
+- **Corrected:** `3|e|a|4|c`, `3|e|a|6|e`, `3|e|a|6|e|a`, `3|e|a|6|f`, `3|e|a|6|g`, `3|e|a|9`, `3|e|a|9|c`, `3|e|a|10`, `3|e|a|10|b`, `3|e|a|11|b`, `3|e|a|14|a`, `3|e|a|14|d`: values read from a figure now carry 据图读数.
+- **The paper's own statement, note added:** `3|e|a|14|b`, `3|e|a|14`, `5|c`, `5|h|a|1|a`: the text says that dispersion rises by about 1 percentage point in the medium term. The middle panel of Figure 19 reads about 0.6, 0.4, 0, -0.15 and -0.4.

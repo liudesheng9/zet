@@ -257,3 +257,22 @@ Calls that could go the other way: `VI.B` (`B.1`, `B.2`) and `VI.D` (`D.1–3`, 
 ## Stage 7: illustrate
 
 Not applicable (`babina2024entrepreneurial` holds 3 empirical models and 1 concept model, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|a` | concept | `3\|a\|b` | 0 | 2 |
+| `4\|b` | empirical | `4\|b\|d` | 1 | 2 |
+| `6\|a` | empirical | `6\|a\|c` | 2 | 6 |
+| `7\|a` | empirical | `7\|a\|c` | 1 | 4 |
+
+22 cards in all. Gate: `explain-model.mjs check` 4 models, 22 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|b|a|3|b`, `4|e`: the mean was in percent and the quasi median (.008) and SD (.024) in decimals, with no warning. The cards now say 0.8% and 2.4 percentage points (Table 1).
+- **The paper's own statement, note added:** `6|a`, `6|a|a`, `6|a|a|5|e`, `6|l`: the paper prints the individual-level mean as 0.0091%. This is two orders of magnitude below the establishment mean of 1.3%, so it is probably the decimal 0.0091 (0.91%).
+- **The paper's own statement, note added:** `6|a|a|4|b`, `6|a|a|7|a`, `6|b`: the paper calls a 100% R&D increase about 1 standard deviation. Table 1 gives an SD of 2.25 for log R&D, so a doubling (0.69) is about 0.3 SD.

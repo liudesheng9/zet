@@ -1,5 +1,7 @@
 # Model passes: acemoglu2025nobel (2026-10-31)
 
+Owner: Xingtong Chen
+
 Live box (`D:\zt`, service 127.0.0.1:4717). The tree was not locked, and no Card of it was pinned by a locked tree. This record continues §15–15.2 of `docs/model-merge-proposal.md`.
 
 ## Models
@@ -69,3 +71,24 @@ One network fault after the moves: the notation row for u_r^{A'}, p' read "路�
 | `imports.mjs check` | ok | ok |
 
 Card counts: tree 360 → 362 (the notation card and the chapter card); `5|a` own parts 11 → 13. `list_broken_links`: empty before and after.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|d` | concept | `1\|d\|b` | 0 | 1 |
+| `1\|e` | concept | `1\|e\|b` | 0 | 1 |
+| `3\|h\|a` | formal | `3\|h\|a\|c` | 6 | 7 |
+| `3\|i\|a` | formal | `3\|i\|a\|b` | 1 | 0 |
+| `4\|b` | concept | `4\|b\|b` | 0 | 1 |
+| `4\|l\|b` | concept | `4\|l\|b\|b` | 0 | 1 |
+
+24 cards in all. Gate: `explain-model.mjs check` 6 models, 24 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|h|a|a|3`: the card said that expropriation lowers output twice. Output falls only through effort; the expropriated part is a transfer (equations 5 and 6).
+- **Corrected:** `3|h|a|a|5|b` (the reason given): the height of the tax frontier is output net of effort cost, so the argument now rests on the alpha that maximizes net output.
+- **The paper's own statement, note added:** `3|h|a|a|5|b`, `3|h|c|1`: the paper takes the alpha that maximizes output. With the parameters of Figure 10, output peaks at 0.360 and net output at 0.502; "everywhere above" holds exactly only for the second.

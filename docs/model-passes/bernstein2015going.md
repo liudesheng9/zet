@@ -59,3 +59,18 @@ Gate: `scripts/check.mjs` no fault; the top line follows the paper's top divisio
 N/A — no formal models. `get_model` levels: `bernstein2015going/3|b` empirical, `bernstein2015going/5|c` concept. No Stage 2 backup was taken, because nothing was written.
 
 Final `term-link -PlanOnly`: cards_changed 0, complete true, cards_refused 0.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b` | empirical | `3\|b\|d` | 1 | 9 |
+| `5\|c` | concept | `5\|c\|b` | 0 | 1 |
+
+13 cards in all. Gate: `explain-model.mjs check` 2 models, 13 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `3|b|a|8|d`, `4|b|3`: Table IX marks 0.095 (0.048) with three stars. The ratio is 1.98, so it reaches 5% only.

@@ -2,6 +2,7 @@
 // node explain-model.mjs lint   <draftDir>
 // node explain-model.mjs apply  <draftDir>
 // node explain-model.mjs check  <key> [--skips <skips.json>]
+// Each takes --heads <Model Card,Model Card,…>: only these models of the tree (a large book split over several writers).
 //
 // Claude's explanation cards for every model of one Literature tree (SKILL.md, "The whole model").
 // Two kinds of card, both Idea Cards with no facet, both bound to the styles below:
@@ -90,17 +91,22 @@ export function coverage(model, children) {
   return { required, advice }
 }
 
-async function load(key) {
+/** The Model Card an address belongs to: the innermost head above it. */
+export const headOf = (address, heads) => heads.filter((h) => address === h || address.startsWith(h + '|')).sort((a, b) => b.length - a.length)[0] ?? null
+
+async function load(key, only) {
   const { reads, cards } = await import('./zt.mjs')
   const tree = reads([{ tool: 'get_tree', arguments: { tree: key } }])[0].cards
-  const heads = tree.filter((c) => c.type === 'model' && !c.facet).map((c) => c.address)
-  const text = new Map(cards(tree.filter((c) => heads.some((h) => c.address === h || c.address.startsWith(h + '|'))).map((c) => c.address)).map((c) => [c.address, c]))
+  const all = tree.filter((c) => c.type === 'model' && !c.facet).map((c) => c.address)
+  for (const h of only || []) if (!all.includes(h)) throw new Error(`--heads: ${h} is no Model Card of ${key}`)
+  const heads = only ? all.filter((h) => only.includes(h)) : all
+  const text = new Map(cards(tree.filter((c) => heads.includes(headOf(c.address, all))).map((c) => c.address)).map((c) => [c.address, c]))
   const models = heads.map((h) => ({
     address: h, level: tree.find((c) => c.address === h).level, title: tree.find((c) => c.address === h).title,
-    parts: tree.filter((c) => c.address.startsWith(h + '|') && c.facet && !heads.some((o) => o !== h && o.startsWith(h + '|') && c.address.startsWith(o)))
+    parts: tree.filter((c) => c.address.startsWith(h + '|') && c.facet && headOf(c.address, all) === h)
       .map((c) => ({ address: c.address, facet: c.facet, title: c.title, body: text.get(c.address)?.body || '' })),
   }))
-  return { tree, heads, text, models }
+  return { tree, heads, all, text, models }
 }
 
 const explanationsOf = (tree) => {
@@ -108,6 +114,12 @@ const explanationsOf = (tree) => {
   for (const c of tree) if (c.type === 'idea' && isExplanation(c.title) && c.parent) children.set(c.parent, [...(children.get(c.parent) || []), c])
   return children
 }
+
+/** The Links of a draft: [[address]], [[label@address]], or [[@<draft id>]] (target opens with @, no label). */
+export const linksOf = (body) => [...body.matchAll(/\[\[([^\]]+)\]\]/g)].map(([, t]) => {
+  const at = t.indexOf('@')
+  return at > 0 ? { label: t.slice(0, at), target: t.slice(at + 1) } : { label: undefined, target: t }
+})
 
 export function readDrafts(dir) {
   return fs.readdirSync(dir).filter((f) => f.endsWith('.md')).sort().map((f) => {
@@ -119,14 +131,14 @@ export function readDrafts(dir) {
 
 const readJson = (file) => (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {})
 
-async function lint(dir) {
+async function lint(dir, only) {
   const drafts = readDrafts(dir)
   const { reads } = await import('./zt.mjs')
   const out = []
   const seen = new Set()
   const key = drafts.find((d) => d.parent)?.parent.split('/')[0]
   if (!key) throw new Error(`no draft in ${dir}`)
-  const { tree, text, heads, models } = await load(key)
+  const { tree, text, heads, all, models } = await load(key, only)
   const known = new Map(tree.map((c) => [c.address, c]))
   const foreign = new Set()
   const planned = new Map([...explanationsOf(tree)])
@@ -135,13 +147,13 @@ async function lint(dir) {
     if (d.error) { bad(d.error); continue }
     const isHead = heads.includes(d.parent)
     if (!known.has(d.parent)) bad(`parent ${d.parent} does not exist`)
+    else if (only && !heads.includes(headOf(d.parent, all))) bad(`parent ${d.parent} is outside --heads`)
     else if (!isHead && !known.get(d.parent).facet) bad(`parent ${d.parent} is no Model part`)
     else for (const f of cardFaults({ title: d.title, body: d.body, parent: { address: d.parent, isHead, body: strip(text.get(d.parent)?.body) } })) bad(f)
-    for (const [, label, target] of d.body.matchAll(/\[\[(?:([^\]@]*)@)?(@?[^\]]+)\]\]/g)) {
+    for (const { label, target } of linksOf(d.body)) {
       if (target.startsWith('@')) { if (!seen.has(target.slice(1))) bad(`[[${target}]] names no earlier draft`) }
       else if (target.split('/')[0] === key) { if (!known.has(target)) bad(`[[${target}]] does not exist`) }
       else foreign.add(`${d.id}\t${target}`)
-      if (label === '') bad(`empty Link label before @${target}`)
     }
     if (displays(d.body).some((x) => /\n\s*[-+*] /.test(x.tex))) bad('a line inside $$ opens with a list mark')
     seen.add(d.id)
@@ -170,8 +182,8 @@ async function styles() {
   return { seal: id(SEAL), surface: id(SURFACE) }
 }
 
-async function apply(dir) {
-  if (await lint(dir)) { console.log('not applied: fix the faults first'); return 1 }
+async function apply(dir, only) {
+  if (await lint(dir, only)) { console.log('not applied: fix the faults first'); return 1 }
   const { call, reads } = await import('./zt.mjs')
   const { seal, surface } = await styles()
   const file = path.join(dir, 'applied.json')
@@ -207,8 +219,8 @@ async function apply(dir) {
   return failed ? 1 : 0
 }
 
-async function check(key, skipsFile) {
-  const { tree, heads, text, models } = await load(key)
+async function check(key, skipsFile, only) {
+  const { tree, heads, all, text, models } = await load(key, only)
   const { seal, surface } = await styles()
   const skips = skipsFile ? readJson(skipsFile) : {}
   const children = explanationsOf(tree)
@@ -216,9 +228,10 @@ async function check(key, skipsFile) {
   const faults = []
   let n = 0
   for (const [p, list] of children) {
-    if (!heads.some((h) => p === h || p.startsWith(h + '|'))) continue
+    const head = headOf(p, all)
+    if (!head || !heads.includes(head)) continue
     const isHead = heads.includes(p)
-    const S = heads.filter((h) => p === h || p.startsWith(h + '|')).sort((a, b) => b.length - a.length)[0] + '|a'
+    const S = head + '|a'
     // The tree lists chapters before the setting card's Side branches; a reader meets the setting part first.
     const later = (target, a) => pos.has(target) && (inSettingPart(target, S) === inSettingPart(a, S) ? pos.get(target) > pos.get(a) : inSettingPart(a, S) && target.startsWith(S + '|'))
     for (const c of list) {
@@ -243,8 +256,8 @@ async function check(key, skipsFile) {
   return faults.length ? 1 : 0
 }
 
-async function survey(key, dir) {
-  const { models, tree } = await load(key)
+async function survey(key, dir, only) {
+  const { models, tree } = await load(key, only)
   const children = explanationsOf(tree)
   fs.mkdirSync(dir, { recursive: true })
   for (const m of models) {
@@ -263,7 +276,8 @@ async function survey(key, dir) {
 if (import.meta.main) {
   const [cmd, arg, ...rest] = process.argv.slice(2)
   const opt = (name) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : null)
-  const run = { survey: () => survey(arg, opt('--out') || path.join(process.cwd(), `explain-${arg}`)), lint: () => lint(arg), apply: () => apply(arg), check: () => check(arg, opt('--skips')) }[cmd]
-  if (!run || !arg) { console.error('usage: node explain-model.mjs survey <key> --out <dir> | lint <draftDir> | apply <draftDir> | check <key> [--skips <file>]'); process.exit(2) }
+  const only = opt('--heads')?.split(',').map((h) => h.trim()).filter(Boolean) || null
+  const run = { survey: () => survey(arg, opt('--out') || path.join(process.cwd(), `explain-${arg}`), only), lint: () => lint(arg, only), apply: () => apply(arg, only), check: () => check(arg, opt('--skips'), only) }[cmd]
+  if (!run || !arg) { console.error('usage: node explain-model.mjs survey <key> --out <dir> | lint <draftDir> | apply <draftDir> | check <key> [--skips <file>]; all take [--heads <head,head,…>]'); process.exit(2) }
   run().then((code) => process.exit(code), (e) => { console.error(e.message); process.exit(2) })
 }

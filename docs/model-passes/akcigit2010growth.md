@@ -76,3 +76,21 @@ Results: `zt-check --model akcigit2010growth/3|b --charts`: 12 charts, 0 lint fa
 Open (not fixed, escalated): check-settings still reports `inside` for |a|c|a and |a|j|a (例示 cards in the setting part) and `balance` for |a and |a|h; these faults predate this pass and do not block the chart gates.
 
 Final `term-link -Step relink` and `-PlanOnly`: cards_changed 0, complete true, cards_refused 0. `list_broken_links` empty.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b` | formal | `3\|b\|c` | 24 | 8 |
+| `4\|b` | empirical | `4\|b\|c` | 4 | 10 |
+
+48 cards in all. Gate: `explain-model.mjs check` 2 models, 48 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `4|b|a|10|a`: value, standard error and N were those of the full sample. Now 1.202 (0.087), N = 235,968 (Appendix Table 4a, 1000+ group).
+- **Corrected:** `4|b|a|10|b`: same error. Now 1.786 (0.202), N = 40,026 (Appendix Table 4b, lowest quartile).
+- **The paper's own statement, note added:** `3|b|a|d`: the paper writes the present value of wages as w/r in (8). Wages grow at g on the balanced growth path, so it should be w/(r - g).
+- **Left as it is:** `4|b|a|9|h`: the check does test both assumptions 1 and 2 (matching and the RAD threshold). Only the Link to assumption 2 is absent, so no number is wrong.

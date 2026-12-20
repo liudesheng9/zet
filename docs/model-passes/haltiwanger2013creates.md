@@ -34,3 +34,15 @@
 - **Head**: `haltiwanger2013creates/3|b|a` (DHS 对称增长率度量、加权聚合与剔除并购的有机企业增长框架)
 - **Coverage**: 4 targets written (`3|b|a` with 3 `part()` subcharts + `3|b|a|a` `设定`, `3|b|a|a|b` `定义`, `3|b|a|a|c` `判据`, each with figure & 3-line `**直觉**`; 0 chapter `定义` parts).
 - **Verification**: `apply.mjs --write` (`written 4, errors 0`), `verify.mjs --model haltiwanger2013creates/3|b|a` (`4 chart(s) in 17 card(s); 0 lint fault(s); 0 render failure(s); 0 card(s) without a figure; 0 card(s) without a full 直觉`), `zt-check --charts` (`ok: true`), `zt-check --stage final` (`pass`), post-Stage-7 `term-link relink` (`+2` links) & `-PlanOnly` (`cards_changed: 0`).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|a\|a` | concept | `3\|a\|a\|b` | 0 | 1 |
+| `3\|b\|a` | formal | `3\|b\|a\|c` | 2 | 5 |
+| `4\|a` | empirical | `4\|a\|c` | 1 | 11 |
+
+23 cards in all. Gate: `explain-model.mjs check` 3 models, 23 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

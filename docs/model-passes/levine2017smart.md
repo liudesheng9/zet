@@ -261,3 +261,28 @@ From `D:\zt-digest\levine2017smart\book.zh.md` (body from 一、引言 through �
 ## Stage 7: illustrate
 
 Not applicable (`levine2017smart` holds 4 empirical models, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|a` | empirical | `3\|a\|c` | 1 | 3 |
+| `4\|a\|a` | empirical | `4\|a\|a\|c` | 2 | 3 |
+| `4\|b\|a` | empirical | `4\|b\|a\|c` | 1 | 3 |
+| `5\|b` | empirical | `5\|b\|c` | 3 | 6 |
+
+26 cards in all. Gate: `explain-model.mjs check` 4 models, 26 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `5|b|a|5|j`: named 假设 1 twice; the linked card is 假设 5, which it names now. The paper does not number its assumptions (Section II.D, Table III).
+- **Corrected:** `5|b|a|5|k`: 假设 3, now 假设 7, the linked card (Section V.B).
+- **Corrected:** `5|b|a|5|l`: 假设 2, now 假设 6, the linked card (note 28).
+- **Corrected:** `5|b|a|6|i`, `5|b|a|6|k`: 假设 2, now 假设 9, the linked card (notes 29 and 30).
+- **Corrected:** `5|b|a|6|j`: 假设 1, now 假设 8, the linked card (note 31).
+- **Corrected:** `5|b|a|1|h`, `5|b|a|1|i`: named 第 1 章 and 第 2 章 for the industry interactions and their checks; both are in 第 4 章 of the model (`5|b|a|6`), which the cards name now (Section V.C, Table XI).
+- **The paper's own statement, note added:** `3|a|a|1|b`: the pseudo R² of 0.99 is now attributed to the fixed effects by the paper (note 15), with a note that these variables alone can hardly give 0.99 because they are equal for all persons of one state and year. The logged card `3|a|a|4|b` does not make the claim and is unchanged.
+- **The paper's own statement, note added:** `4|a|a|a|3|b|a`: 6.6% = exp(0.339 × 0.1875) counts the interaction only; with the main effects 0.070 and -0.045 of column (8) it is about 7.2% (Section IV.A, Table VII).
+- **The paper's own statement, note added:** `5|b|a|4|b`: note 25 says the wage is very close to the earlier one, note 28 says it is higher on average; the card now names both. Neither gives a number.

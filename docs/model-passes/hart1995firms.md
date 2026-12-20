@@ -1,5 +1,7 @@
 # Model passes: hart1995firms (2026-10-31)
 
+Owner: Xingtong Chen
+
 Live box (`D:\zt`, service 127.0.0.1:4717). The tree was not locked, and no move or edit was refused for a pin by a locked tree. This record continues §13–13.2 of `docs/model-merge-proposal.md`, which folded the book into 19 models and gave the three folded models (`5|a`, `11|a|12`, `20|d`) their settings and spines. This pass covers the 16 unfolded models.
 
 ## Models
@@ -99,3 +101,42 @@ The open item of the 2026-11-03 summary-lead pass: §7.4 and §7.5 sat in a Side
 - §7.3 (`8|b|f`), §7.4 (`8|b|g`) and §7.5 (`8|b|h`) now stand side by side under `8|b`, before §7.6 (`8|c`). The section indexes of the chapter 7 lead (`8`), of `8|b` and of `8|b|f` list the sections by Link. The Links followed the moves, so the indexes now name `8|b|g` and `8|b|h`, and no lead text had to change.
 
 No Card was edited or deleted, `list_broken_links` is empty, and the Term relink found nothing to add. No model was touched (the two procedure models `8|b|d` and `8|b|e` did not move).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|b` | concept | `1\|b\|b` | 0 | 1 |
+| `2\|c` | formal | `2\|c\|b` | 3 | 0 |
+| `2\|e` | formal | `2\|e\|b` | 0 | 2 |
+| `2\|f` | concept | `2\|f\|b` | 0 | 1 |
+| `2\|g` | concept | `2\|g\|b` | 0 | 1 |
+| `3\|b\|a` | formal | `3\|b\|a\|c` | 10 | 11 |
+| `5\|b` | formal | `5\|b\|b` | 4 | 0 |
+| `5\|c` | concept | `5\|c\|b` | 1 | 0 |
+| `5\|k\|a` | formal | `5\|k\|a\|b` | 2 | 0 |
+| `6\|a\|a\|7` | formal | `6\|a\|a\|7\|c` | 3 | 1 |
+| `6\|a\|a\|12` | formal | `6\|a\|a\|12\|g` | 6 | 2 |
+| `6\|b\|c` | concept | `6\|b\|c\|b` | 0 | 1 |
+| `6\|c\|b` | formal | `6\|c\|b\|b` | 2 | 0 |
+| `7\|a\|b` | formal | `7\|a\|b\|b` | 2 | 1 |
+| `7\|b\|a` | formal | `7\|b\|a\|b` | 1 | 2 |
+| `7\|c\|a` | formal | `7\|c\|a\|b` | 1 | 1 |
+| `8\|b\|d` | concept | `8\|b\|d\|b` | 0 | 1 |
+| `8\|b\|e` | concept | `8\|b\|e\|b` | 0 | 1 |
+| `9\|d` | formal | `9\|d\|b` | 4 | 6 |
+
+90 cards in all. Gate: `explain-model.mjs check` 19 models, 90 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `6|a|a|7|b|1|a|a|2`, `6|a|a|7|b|1|a`, `6|a|a|7|b|1`, `6|a|a|8`: E was said to pay C y(a*) − y(a_E). Now C pays E and keeps y(a_E) (§5.1; the English says 'from C'). This was a translation error: book.zh.md line 1393.
+- **Corrected:** `3|b|a|a|5|b`: the reason for type 2 integration was the one that belongs to type 1. Now r′(i;a1) ≡ r′(i;∅) means that a1 alone is useless to M1, so a1 can go to M2 without loss of i; the symmetric case gives type 1 (Definition 4, Proposition 2(D)).
+- **Corrected:** `9|d|a|2|b`: the argument rested on a smaller capital loss of the rival, but she has no capital loss (300 > 200). Now the incumbent can bid 151 for the B shares, more than their value of 150 under the rival, so she must give up part of her private benefit (§8.2, case 4).
+- **Corrected:** `9|d|a|2|b|a`: 154 is now compared with the rival's maximum of 153, not with the bid of 152.
+- **Corrected:** `7|c|a|a|2`: total debt was said to be at most total cash flow for zero investment. Now zero investment needs total debt of at least total cash flow, no default needs the opposite when the firm borrows, and subcase 1 is stated (§A6.1).
+- **Corrected:** `7|c|a|a|3`: the two options were reversed. Now low debt keeps state B solvent and leaves a surplus in state A; high debt removes the surplus and makes state B bankrupt (§A6.1, subcase 2).
+- **The paper's own statement, note added:** `7|c|a|a`, `7|c|a|a|1|a|a`, `7|c|b`: the book says that the manager can borrow at most y1 + y2 − P1 − P2. This is the total that he can invest; the loan itself is at most y2 − P2.
+- **Left as it is:** `7|a|b`, `7|b|a|a|1`, `7|b|a|a|1|a`, `7|b|a|a|1|b`, `7|b|a|a|2`, `7|b|a|a|2|c`: 第 6 章 names chapter 6 of the book, so the stale-number entries were wrong.

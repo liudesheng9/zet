@@ -260,3 +260,22 @@ From `D:\zt-digest\hurst2011small\book.zh.md`:
 ## Stage 7: illustrate
 
 Not applicable (`hurst2011small` holds 4 empirical models and 1 concept model, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | empirical | `2\|a\|c` | 1 | 4 |
+| `3\|a\|a` | empirical | `3\|a\|a\|c` | 1 | 4 |
+| `5\|a` | empirical | `5\|a\|c` | 1 | 6 |
+| `6\|a\|a` | concept | `6\|a\|a\|b` | 0 | 2 |
+| `10\|a\|a` | empirical | `10\|a\|a\|c` | 1 | 4 |
+
+29 cards in all. Gate: `explain-model.mjs check` 5 models, 29 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `10|a|a|a|2|c`, `10|a|a|a|a`: the share of job creation was divided by average employment, which gives a rate. The denominator is now total job creation of the group (Figure 4); the rate is defined separately.
+- **The paper's own statement, note added:** `10|a|a|a|4|b`: the readings agree with Figures 2 and 3. A mean (13.6%) above the 90th percentile (about 9%) is possible only with an extreme right tail, and the paper does not comment on it.

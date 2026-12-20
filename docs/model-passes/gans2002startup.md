@@ -43,3 +43,14 @@
 - `verify.mjs --model gans2002startup/3|b`: 0 lint faults, 0 render failures, light and dark PNGs (and per-part PNGs) inspected; rerun of `apply.mjs` prints `same` for every Card.
 - Step-4 checks: check-settings `all in the setting part` (output identical before and after the write); check-model final pass, self_sufficient true; check-network clean; check-premises reports 3 pointer hits in the chapter head `3|b|a|1` (its result index names (A2)/(A3)); these existed before this pass and are pointers, not uses. `zt-check --model … --skip-shared`: faults 0 (two R20 advisories on 本章结果 headings).
 - Final `term-link -PlanOnly`: cards_changed 0, complete true, cards_refused 0; `list_broken_links` empty.
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b` | formal | `3\|b\|c` | 4 | 2 |
+| `4\|b` | empirical | `4\|b\|d` | 2 | 7 |
+
+17 cards in all. Gate: `explain-model.mjs check` 2 models, 17 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

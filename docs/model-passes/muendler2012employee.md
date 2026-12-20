@@ -143,3 +143,37 @@ From `muendler2012employee.source_headings.txt`: Front matter (`论文信息`, `
 ## Stage 7: illustrate
 
 Not applicable (`muendler2012employee` holds 1 empirical model, 0 formal models; Stage 7 applies to formal models only).
+
+## Claude's explanation cards (2026-12-19)
+
+Backup: `D:\zt\backups\zt-before-econ-all-explain-20261219.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `7\|a` | empirical | `7\|a\|d` | 2 | 5 |
+
+8 cards in all. Gate: `explain-model.mjs check` 1 models, 8 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `7|a|a|2|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|a|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|a|a|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|a|a|a|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|a|a|a|b`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|b|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|b|b`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|c`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|c|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|c|a|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|c|a|b`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|c|a|b|a`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|d`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|e`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|f`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|g`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+- `7|a|a|2|h`: baseline equation with another sample, control or outcome; read in the cards of 7|a|a|2, 7|a|a|2|b and the estimate cards
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `7|a|a|3|i`: Table 5 marks -.033 (.014) at 1%. The ratio is about 2.4 (at most 2.48 with rounding), so it reaches 5% only.
