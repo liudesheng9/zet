@@ -37,6 +37,8 @@
 
 **Cited Links (2026-12-21).** The 另见 Links of the Cited list now point at the Card that holds the cited passage (map: `D:\zt-digest\_post\econ20\cited\heckman1979sample\map.json`, source line numbers of the bilingual source file that the Cited plan read). 19 place lines in 6 Cited Cards retargeted, 0 kept, 0 without a line number; Term Cards carry no such Links. Gates: term-link relink then -PlanOnly cards_changed 0, complete true, cards_refused 0; zt-check --tree no fault.
 
+**Cited Links added (2026-12-22).** 12 place lines in 6 Cited Cards had no 另见 Link. Each now ends with `另见 [[heckman1979sample/…]]` to the Card that holds the cited passage, taken from the same line-to-Card map as the retargeting. Backup `D:\zt\backups\zt-before-econ20-citedadd-20261222.sqlite3`. Gates: `zt-check --tree` no fault; term-link -PlanOnly cards_changed 0, complete true, cards_refused 0.
+
 ## Post-digest Stage 2: illustrate (2026-12-21)
 
 - Owner: Xingtong Chen
