@@ -2,6 +2,7 @@
 //! fast), `Selection-States`, `Verify-Attempt`, and `Apply-Selected` (the journal in state.json,
 //! guarded edits in one batch and one read after all writes).
 
+use super::answer::{NOT_PLAIN, kind_of};
 use super::canon::{self, sort_unique_cs};
 use super::{Bridge, body_text, ceq, ceqv, cin, endpoint, field_of, get, message, zt_check_json};
 use crate::audit::book_of::{self, BookIndex};
@@ -13,7 +14,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use zt_check::mcp::{reply_error, reply_text};
-use zt_check::text::{TitleMode, split_card_text};
+use zt_check::text::{LinkForm, TitleMode, parse_links, split_card_text};
 
 static BEFORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^before L[12]\b").unwrap());
 static AFTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^after L[12]\b").unwrap());
@@ -49,11 +50,15 @@ fn ids_of(attempt: &Value) -> Vec<String> {
 /// `Expected-Fingerprint`: the intended fingerprint of the last verified attempt on the Card,
 /// else its snapshot's.
 fn expected_fingerprint(snapshot: &Value, attempts: &[Value]) -> Value {
-    let address = get(snapshot, "address");
-    match attempts.iter().filter(|a| ceqv(get(a, "carrier"), address) && ceq(get(a, "status"), "verified")).last() {
-        Some(a) => get(a, "intended_fingerprint").clone(),
-        None => get(snapshot, "fingerprint").clone(),
+    match last_verified_attempt(snapshot, attempts) {
+        Some(attempt) => attempt["intended_fingerprint"].clone(),
+        None => snapshot["fingerprint"].clone(),
     }
+}
+
+fn last_verified_attempt<'a>(snapshot: &Value, attempts: &'a [Value]) -> Option<&'a Value> {
+    let address = get(snapshot, "address");
+    attempts.iter().rev().find(|a| ceqv(get(a, "carrier"), address) && ceq(get(a, "status"), "verified"))
 }
 
 /// `Expected-Book`.
@@ -61,12 +66,23 @@ fn expected_book(snapshot: &Value, attempts: &[Value]) -> Value {
     let address = get(snapshot, "address");
     match attempts
         .iter()
-        .filter(|a| ceqv(get(a, "carrier"), address) && ceq(get(a, "status"), "verified") && a.get("intended_book").is_some())
-        .last()
+        .rev()
+        .find(|a| ceqv(get(a, "carrier"), address) && ceq(get(a, "status"), "verified") && a.get("intended_book").is_some())
     {
         Some(a) => get(a, "intended_book").clone(),
         None => get(snapshot, "book").clone(),
     }
+}
+
+fn prepared_target_fingerprint(attempt: &Value, at: &str, snapshot: &Value, attempts: &[Value]) -> Value {
+    attempt["target_fingerprints"].get(at).cloned().unwrap_or_else(|| expected_fingerprint(snapshot, attempts))
+}
+
+fn prepared_targets_changed(attempt: &Value, snapshots: &Value, attempts: &[Value], ctx: &Context) -> bool {
+    ps_items(&attempt["targets"]).iter().map(s).any(|at| {
+        let expected = prepared_target_fingerprint(attempt, &at, &snapshots[&at], attempts);
+        !ctx.cards.get(&at).is_some_and(|card| ceqv(&endpoint(card, &ctx.index)["fingerprint"], &expected))
+    })
 }
 
 /// `Body-Fingerprint`: the fingerprint the snapshot would have with `body`.
@@ -94,6 +110,59 @@ fn model_shape(model: &Value) -> Value {
     json!({ "members": members, "faults": faults })
 }
 
+/// A read-only target may have acquired Bridge paragraphs at the writer's insertion slot.
+fn compatible_target(baseline: &Value, current_card: &Value, current_endpoint: &Value, carrier: &str) -> bool {
+    if !baseline["card_id"].as_str().is_some_and(|id| !id.is_empty())
+        || current_endpoint["address"] != baseline["address"]
+        || current_endpoint["card_id"] != baseline["card_id"]
+        || ["workspace", "tree", "kind", "type", "facet", "emphasis", "level", "form", "title", "book", "category"]
+            .iter().any(|name| !ceqv(get(current_endpoint, name), get(baseline, name)))
+    {
+        return false;
+    }
+    if (ceq(&baseline["type"], "model") || ceq(&current_endpoint["type"], "model"))
+        && (!baseline["model"].is_object() || !current_card["model"].is_object()
+            || model_shape(&baseline["model"]) != model_shape(&current_card["model"]))
+    {
+        return false;
+    }
+
+    let baseline_body = body_text(&baseline["body"]);
+    let current_body = body_text(&current_endpoint["body"]);
+    let slot = baseline_body.find("\n\n**引入**").unwrap_or(baseline_body.len());
+    if current_body.len() <= baseline_body.len() {
+        return false;
+    }
+    let Some(inserted) = current_body.strip_prefix(&baseline_body[..slot])
+        .and_then(|tail| tail.strip_suffix(&baseline_body[slot..]))
+        .and_then(|inserted| inserted.strip_prefix("\n\n")) else { return false };
+
+    let mut rebuilt = baseline_body.clone();
+    for paragraph in inserted.split("\n\n") {
+        let Some(sentence) = paragraph.strip_prefix("跨书关联：") else { return false };
+        if sentence.is_empty() || NOT_PLAIN.is_match(sentence) {
+            return false;
+        }
+        let Ok(links) = parse_links(sentence) else { return false };
+        let [link] = links.as_slice() else { return false };
+        let prefix = &sentence[..link.macro_range.start];
+        let suffix = &sentence[link.macro_range.end..];
+        if link.form != LinkForm::Ordinary || link.target.trim().is_empty() || link.target.contains(['[', ']', '@', '`'])
+            || prefix.contains("[[") || prefix.contains("]]") || suffix.contains("[[") || suffix.contains("]]")
+            || ceq(&json!(link.target), carrier)
+        {
+            return false;
+        }
+        // The answer checker allows whitespace between the relation word and its Link.
+        let prefix = prefix.trim_end();
+        if !prefix.char_indices().rev().any(|(start, _)| !kind_of(&prefix[start..]).is_empty()) {
+            return false;
+        }
+        rebuilt = with_bridge_line(&rebuilt, sentence);
+    }
+    rebuilt == current_body
+}
+
 /// `@($value.Keys)`: an object's keys; anything else is one null.
 fn keys_of(value: &Value) -> Value {
     match value {
@@ -117,16 +186,39 @@ pub(super) fn directed_relation(carrier: &Value, pair: &Value) -> bool {
         && ceqv(property(&carrier["kinds"], &target), &pair["kind"])
 }
 
-fn revalidate_verified(state: &mut Value, proposals: &[Value], ctx: &Context) {
+fn verified_endpoint_ids_match(proposal: &Value, snapshots: &Value, attempts: &[Value], ctx: &Context) -> bool {
+    let id = field_of(proposal, "id");
+    let carrier = field_of(proposal, "carrier");
+    let target = field_of(proposal, "target");
+    let live_endpoint = |at: &str| ctx.cards.get(at).filter(|card| ceq(&card["address"], at));
+    let (Some(live_carrier), Some(live_target)) = (live_endpoint(&carrier), live_endpoint(&target)) else {
+        return false;
+    };
+    let matches_id = |current: &Value, stored: Option<&Value>| stored.is_none_or(|id| current["card_id"] == *id);
+    matches_id(live_carrier, snapshots[&carrier].get("card_id"))
+        && matches_id(live_target, snapshots[&target].get("card_id"))
+        && attempts.iter().filter(|attempt| {
+            attempt["status"] == "verified" && ceq(&attempt["carrier"], &carrier)
+                && ids_of(attempt).contains(&id)
+        }).all(|attempt| {
+            matches_id(live_carrier, attempt["edit"]["arguments"].get("card_id"))
+                && matches_id(live_target, attempt["target_ids"].get(&target))
+        })
+}
+
+fn revalidate_verified(state: &mut Value, proposals: &[Value], published: &Value, ctx: &Context) {
+    let attempts = ps_items(&state["attempts"]);
     for proposal in proposals {
         let id = field_of(proposal, "id");
         let carrier = field_of(proposal, "carrier");
-        let target = field_of(proposal, "target");
-        let live_endpoint = |at: &str| ctx.cards.get(at).is_some_and(|card| ceq(&card["address"], at));
-        let live_relation = live_endpoint(&carrier) && live_endpoint(&target)
-            && ctx.summaries.get(&carrier).is_some_and(|card| directed_relation(card, proposal));
         let outcome = &mut state["outcomes"][&id];
-        if outcome["status"] == "verified" && !live_relation {
+        if outcome["status"] != "verified" {
+            continue;
+        }
+        if !verified_endpoint_ids_match(proposal, &published["cards"], &attempts, ctx) {
+            outcome["status"] = json!("stale");
+            outcome["detail"] = json!("A previously verified endpoint changed identity or is missing.");
+        } else if !ctx.summaries.get(&carrier).is_some_and(|card| directed_relation(card, proposal)) {
             outcome["status"] = json!("stale");
             outcome["detail"] = json!("The previously verified directed Link or Relation kind changed.");
         }
@@ -243,7 +335,10 @@ impl Bridge {
             let linked = ps_array(get(&actual[&carrier], "links")).iter().any(|l| ceq(l, &target))
                 || ps_array(get(&actual[&target], "links")).iter().any(|l| ceq(l, &carrier));
             if journal {
-                if ctx.summaries.get(&carrier).is_some_and(|card| directed_relation(card, bridge)) {
+                if !verified_endpoint_ids_match(bridge, snapshots, &attempts, ctx) {
+                    status = "stale".into();
+                    detail = "A previously verified endpoint changed identity or is missing.".into();
+                } else if ctx.summaries.get(&carrier).is_some_and(|card| directed_relation(card, bridge)) {
                     status = "verified".into();
                     detail = outcomes.get(&id)
                         .filter(|outcome| outcome["status"] == "verified")
@@ -260,10 +355,24 @@ impl Bridge {
                 detail = "An existing Link is preserved; this is not evidence of an applied explanation.".into();
             } else {
                 for address in [&carrier, &target] {
-                    if !ceqv(get(&actual[address], "fingerprint"), &expected_fingerprint(&expected[address], &attempts)) {
-                        status = "stale".into();
-                        detail = format!("changed body or endpoint {address}");
+                    let snapshot = &expected[address];
+                    let current = &actual[address];
+                    if ceqv(&current["fingerprint"], &expected_fingerprint(snapshot, &attempts)) {
+                        continue;
                     }
+                    if address == &target {
+                        let mut baseline = snapshot.clone();
+                        if let Some(attempt) = last_verified_attempt(snapshot, &attempts) {
+                            baseline["body"] = attempt["intended_body"].clone();
+                            baseline["fingerprint"] = attempt["intended_fingerprint"].clone();
+                            baseline["book"] = expected_book(snapshot, &attempts);
+                        }
+                        if compatible_target(&baseline, &ctx.cards[address], current, &carrier) {
+                            continue;
+                        }
+                    }
+                    status = "stale".into();
+                    detail = format!("changed body or endpoint {address}");
                 }
             }
             results.push(outcome(&status, &detail));
@@ -313,8 +422,23 @@ impl Bridge {
             if snapshot["card_id"].is_string() {
                 require_card_identity(&target, &snapshot["card_id"], &target_at)?;
             }
-            let fingerprint = confirmed.get(&target_at).cloned()
-                .unwrap_or_else(|| expected_fingerprint(&snapshot, attempts));
+            let fingerprint = confirmed.get(&target_at).cloned().unwrap_or_else(|| {
+                let mut expected = prepared_target_fingerprint(attempt, &target_at, &snapshot, attempts);
+                // A target may have verified as a carrier before this attempt could be
+                // recovered. Follow only verified edits based on the saved read or its successors.
+                let mut hops = 0;
+                while hops < attempts.len() {
+                    let Some(next) = attempts.iter().find(|a| {
+                        ceq(get(a, "carrier"), &target_at)
+                            && ceq(get(a, "status"), "verified")
+                            && ceqv(get(a, "expected_fingerprint"), &expected)
+                            && !ceqv(get(a, "intended_fingerprint"), &expected)
+                    }) else { break };
+                    expected = get(next, "intended_fingerprint").clone();
+                    hops += 1;
+                }
+                expected
+            });
             if !ceqv(get(&target, "fingerprint"), &fingerprint) {
                 bail!("target changed: {target_at}");
             }
@@ -373,41 +497,23 @@ impl Bridge {
         }
     }
 
-    /// Reconcile saved intents, commit guarded carrier edits, then verify the persisted results.
-    /// The caller holds the work lock across application and publication.
-    pub(super) fn apply_selected(&mut self, chosen: &[Value], published: &Value) -> Result<Value> {
-        std::fs::create_dir_all(std::path::Path::new(&self.work).join("tmp"))?;
-        let mut state = self.get_state(published)?;
-        if state.get("accepted").is_none() {
-            state["accepted"] = json!({ "new": [], "earlier": [] });
-        }
-        for section in ["new", "earlier"] {
-            let mut ids: Vec<String> = ps_items(&state["accepted"][section]).iter().filter(|v| !v.is_null()).map(s).collect();
-            ids.extend(chosen.iter().filter(|b| ceq(get(b, "section"), section)).map(|b| field_of(b, "id")));
-            state["accepted"][section] = json!(sort_unique_cs(ids));
-        }
-        let verified: Vec<_> = super::report::verified_proposals(published, &state).collect();
-        let prior = ps_items(&published["verified_prior"]);
-        let addresses = sort_unique_cs(chosen.iter().chain(&verified).chain(&prior)
-            .flat_map(|pair| [field_of(pair, "carrier"), field_of(pair, "target")]));
-        let live_prior = |ctx: &Context| super::report::distinct_pairs(prior.iter().filter(|pair| {
-            ctx.summaries.get(&field_of(pair, "carrier")).is_some_and(|card| directed_relation(card, pair))
-        }).cloned());
-        let mut ctx = self.current_context(&addresses)?;
-        ctx.check_archive(published)?;
-        revalidate_verified(&mut state, &verified, &ctx);
-        state["verified_prior"] = json!(live_prior(&ctx));
-        state["status"] = json!("partial");
+    /// Reconcile the journal and prepare guarded edits against one fenced read.
+    fn prepare_writes(&self, chosen: &[Value], published: &Value, state: &mut Value, ctx: &Context) -> Result<Vec<usize>> {
+        let snapshots = &published["cards"];
         let chosen_carriers: Vec<String> = chosen.iter().map(|b| field_of(b, "carrier")).collect();
         let chosen_ids: Vec<String> = chosen.iter().map(|b| field_of(b, "id")).collect();
         // Reconcile saved intents before considering another paragraph on the same carrier.
-        let open: Vec<usize> = ps_items(get(&state, "attempts"))
+        let open: Vec<usize> = ps_items(&state["attempts"])
             .iter()
             .enumerate()
             .filter(|(_, a)| !cin(get(a, "status"), &["verified", "abandoned"]))
             .map(|(i, _)| i)
             .collect();
-        let confirmed = confirmed_intents(&state, &open, published, &ctx);
+        let originally_prepared: HashSet<usize> = open.iter().copied()
+            .filter(|&i| state["attempts"][i]["status"] == "prepared")
+            .collect();
+        let confirmed = confirmed_intents(state, &open, published, ctx);
+        let mut retryable = HashSet::new();
         for i in open {
             let attempt = state["attempts"][i].clone();
             let carrier = field_of(&attempt, "carrier");
@@ -418,44 +524,46 @@ impl Bridge {
             if attempt["edit"]["arguments"].get("card_id").is_some()
                 && ctx.cards.get(&carrier).is_some_and(|card| card["card_id"] != attempt["edit"]["arguments"]["card_id"])
             {
-                set_attempt(&mut state, i, "conflict", "The saved intent's carrier identity changed.");
+                set_attempt(state, i, "conflict", "The saved intent's carrier identity changed.");
                 continue;
             }
             let now_fp = now.as_ref().map(|n| get(n, "fingerprint").clone());
             let is = |key: &str| now_fp.as_ref().is_some_and(|fp| ceqv(fp, get(&attempt, key)));
             if ids_of(&attempt).iter().any(|id| !chosen_ids.contains(id)) {
-                if is("expected_fingerprint") {
+                if is("intended_fingerprint") {
+                    self.verify_into(state, i, published, ctx, &confirmed, "Recovered persisted accepted paragraph.");
+                } else if originally_prepared.contains(&i) && is("expected_fingerprint") {
                     state["attempts"][i]["status"] = json!("abandoned");
-                    set_outcomes(&mut state, i, "open", "A saved intent was never written and the new selection differs; it was dropped.");
-                } else if is("intended_fingerprint") {
-                    self.verify_into(&mut state, i, published, &ctx, &confirmed, "Recovered persisted accepted paragraph.");
+                    set_outcomes(state, i, "open", "A saved intent was never written and the new selection differs; it was dropped.");
                 } else {
-                    set_attempt(&mut state, i, "conflict", "A saved intent holds ids outside this selection, and the carrier changed.");
+                    set_attempt(state, i, "conflict", "A saved intent holds ids outside this selection and its write could not be reconciled.");
                 }
                 continue;
             }
             if is("intended_fingerprint") {
-                self.verify_into(&mut state, i, published, &ctx, &confirmed, "Recovered persisted accepted paragraph.");
+                self.verify_into(state, i, published, ctx, &confirmed, "Recovered persisted accepted paragraph.");
             } else if now.is_none() || !is("expected_fingerprint") {
-                set_attempt(&mut state, i, "conflict", "Current carrier matches neither saved expected nor intended content.");
+                set_attempt(state, i, "conflict", "Current carrier matches neither saved expected nor intended content.");
             } else {
-                state["attempts"][i]["status"] = json!("prepared");
+                // Keep the original journal status until the next receipt. A retry of the
+                // saved edit is possible, but only an originally prepared intent can be rebuilt.
+                retryable.insert(i);
             }
         }
         // Prepare every carrier's intent from the one read above. No write happened since it.
-        let snapshots = get(published, "cards").clone();
         let mut prepared: Vec<usize> = Vec::new();
         for carrier in sort_unique_cs(chosen_carriers.iter().cloned()) {
             let mut group: Vec<Value> = chosen.iter().filter(|b| field_of(b, "carrier") == carrier).cloned().collect();
             ps::ps_sort(&mut group, |a, b| canon::culture_cmp_cs(&field_of(a, "id"), &field_of(b, "id")));
-            let outcomes = self.selection_states(&group, published, &state, &ctx);
-            let pending: Vec<usize> = ps_items(get(&state, "attempts"))
+            let outcomes = self.selection_states(&group, published, state, ctx);
+            let attempts = ps_items(&state["attempts"]);
+            let pending: Vec<usize> = attempts
                 .iter()
                 .enumerate()
                 .filter(|(_, a)| field_of(a, "carrier") == carrier && !cin(get(a, "status"), &["verified", "abandoned"]))
                 .map(|(i, _)| i)
                 .collect();
-            if pending.iter().any(|&i| cin(&state["attempts"][i]["status"], &["conflict", "written_unverified"])) {
+            if pending.iter().any(|&i| !retryable.contains(&i) && cin(&state["attempts"][i]["status"], &["conflict", "written_unverified"])) {
                 // C9. Every accepted id gets an outcome: a blocked carrier names the reason.
                 for bridge in &group {
                     let id = field_of(bridge, "id");
@@ -474,10 +582,15 @@ impl Bridge {
             let mut ready: Vec<Value> = group.iter().filter(|b| ceq(&state["outcomes"][field_of(b, "id")]["status"], "ready")).cloned().collect();
             let mut resume = pending.last().copied();
             if let Some(last) = resume {
-                let saved = ids_of(&state["attempts"][last]);
-                // A target of a previously saved intent can become stale before that intent
-                // ever writes. Drop the old intent and prepare only the still-current pairs.
-                if saved.iter().any(|id| !ready.iter().any(|b| ceq(get(b, "id"), id))) {
+                let attempt = &attempts[last];
+                let saved = ids_of(attempt);
+                if saved.iter().any(|id| !ready.iter().any(|b| ceq(get(b, "id"), id)))
+                    || prepared_targets_changed(attempt, snapshots, &attempts, ctx)
+                {
+                    if attempt["status"] != "prepared" {
+                        retain_unresolved_attempt(state, last);
+                        continue;
+                    }
                     state["attempts"][last]["status"] = json!("abandoned");
                     resume = None;
                 } else {
@@ -520,6 +633,11 @@ impl Bridge {
                         Ok((at, json!(id)))
                     }).collect::<Result<_>>()?;
                     attempt.insert("target_ids".into(), Value::Object(target_ids));
+                    let target_fingerprints = targets.iter().map(s).map(|at| {
+                        let current = endpoint(&ctx.cards[&at], &ctx.index);
+                        (at, current["fingerprint"].clone())
+                    }).collect();
+                    attempt.insert("target_fingerprints".into(), Value::Object(target_fingerprints));
                     // The model shape of the carrier and targets just before the edit: verification compares with it.
                     let mut before = Map::new();
                     for address in std::iter::once(carrier.clone()).chain(targets.iter().map(s)) {
@@ -538,9 +656,40 @@ impl Bridge {
             };
             let edit = edit_item(published, &self.work, i, &state["attempts"][i], &current, ctx.revision)?;
             state["attempts"][i]["edit"] = edit;
-            set_outcomes(&mut state, i, "prepared", "Saved intent; no write verified yet.");
+            let status = field_of(&state["attempts"][i], "status");
+            set_outcomes(state, i, &status, "Saved intent; no write verified yet.");
             prepared.push(i);
         }
+        Ok(prepared)
+    }
+
+    /// Reconcile saved intents, commit guarded carrier edits, then verify the persisted results.
+    /// The caller holds the work lock across application and publication.
+    pub(super) fn apply_selected(&mut self, chosen: &[Value], published: &Value) -> Result<Value> {
+        let _timing = crate::zt::timing("bridge.apply");
+        std::fs::create_dir_all(std::path::Path::new(&self.work).join("tmp"))?;
+        let mut state = self.get_state(published)?;
+        if state.get("accepted").is_none() {
+            state["accepted"] = json!({ "new": [], "earlier": [] });
+        }
+        for section in ["new", "earlier"] {
+            let mut ids: Vec<String> = ps_items(&state["accepted"][section]).iter().filter(|v| !v.is_null()).map(s).collect();
+            ids.extend(chosen.iter().filter(|b| ceq(get(b, "section"), section)).map(|b| field_of(b, "id")));
+            state["accepted"][section] = json!(sort_unique_cs(ids));
+        }
+        let verified: Vec<_> = super::report::verified_proposals(published, &state).collect();
+        let prior = ps_items(&published["verified_prior"]);
+        let addresses = sort_unique_cs(chosen.iter().chain(&verified).chain(&prior)
+            .flat_map(|pair| [field_of(pair, "carrier"), field_of(pair, "target")]));
+        let live_prior = |ctx: &Context| super::report::distinct_pairs(prior.iter().filter(|pair| {
+            ctx.summaries.get(&field_of(pair, "carrier")).is_some_and(|card| directed_relation(card, pair))
+        }).cloned());
+        let mut ctx = self.current_context(&addresses)?;
+        ctx.check_archive(published)?;
+        revalidate_verified(&mut state, &verified, published, &ctx);
+        state["verified_prior"] = json!(live_prior(&ctx));
+        state["status"] = json!("partial");
+        let mut prepared = self.prepare_writes(chosen, published, &mut state, &ctx)?;
         self.save_state(published, &state)?;
         if !prepared.is_empty() {
             // A carrier that is also a target goes first. The authored guard excludes
@@ -553,6 +702,7 @@ impl Bridge {
             let carriers: Vec<_> = prepared.iter().map(|&i| field_of(&state["attempts"][i], "carrier")).collect();
             std::fs::write(&allow, carriers.join("\n") + "\n")?;
             let mut writer = crate::zt::start_with(&calls::scope_lists(&allow.display().to_string(), "")?)?;
+            let mut request = |tool: &str, args| writer.request(tool, args);
             let mut written = Vec::new();
             let mut start = 0;
             while start < prepared.len() {
@@ -566,7 +716,7 @@ impl Bridge {
                     bytes += body_bytes;
                     end += 1;
                 }
-                write_chunk(&mut writer, &mut state, &prepared[start..end], &mut written);
+                write_chunk(&mut request, &mut state, &prepared[start..end], &mut written);
                 self.save_state(published, &state)?;
                 start = end;
             }
@@ -585,7 +735,7 @@ impl Bridge {
                         for i in written {
                             self.verify_into(&mut state, i, published, &ctx, &confirmed, done);
                         }
-                        revalidate_verified(&mut state, &verified, &ctx);
+                        revalidate_verified(&mut state, &verified, published, &ctx);
                     }
                     Err(error) => {
                         for i in written {
@@ -624,9 +774,9 @@ fn edit_item(published: &Value, work: &str, i: usize, attempt: &Value, observed:
 
 /// A failed unseen item rolls back its chunk. Isolate the rejected edit and keep
 /// the same operation keys and original guards for all retryable siblings.
-fn write_chunk(writer: &mut crate::zt::Zt, state: &mut Value, indices: &[usize], written: &mut Vec<usize>) {
+fn write_chunk(request: &mut impl FnMut(&str, Value) -> Result<Value>, state: &mut Value, indices: &[usize], written: &mut Vec<usize>) {
     let items: Vec<Value> = indices.iter().map(|&i| state["attempts"][i]["edit"].clone()).collect();
-    let raw = match writer.request("apply_batch", json!({"items": items})) {
+    let raw = match request("apply_batch", json!({"items": items})) {
         Ok(raw) => raw,
         Err(error) => {
             for &i in indices {
@@ -647,13 +797,13 @@ fn write_chunk(writer: &mut crate::zt::Zt, state: &mut Value, indices: &[usize],
             set_attempt(state, indices[position], status, &format!("{code}: {error}"));
             for rest in [&indices[..position], &indices[position + 1..]] {
                 if !rest.is_empty() {
-                    write_chunk(writer, state, rest, written);
+                    write_chunk(request, state, rest, written);
                 }
             }
         } else if indices.len() > 1 {
             let (first, rest) = indices.split_at(indices.len() / 2);
-            write_chunk(writer, state, first, written);
-            write_chunk(writer, state, rest, written);
+            write_chunk(request, state, first, written);
+            write_chunk(request, state, rest, written);
         } else {
             set_attempt(state, indices[0], status, &format!("{code}: {error}"));
         }
@@ -679,6 +829,11 @@ fn write_chunk(writer: &mut crate::zt::Zt, state: &mut Value, indices: &[usize],
 fn set_attempt(state: &mut Value, i: usize, status: &str, detail: &str) {
     state["attempts"][i]["status"] = json!(status);
     set_outcomes(state, i, status, detail);
+}
+
+fn retain_unresolved_attempt(state: &mut Value, i: usize) {
+    let status = if state["attempts"][i]["status"] == "written_unverified" { "written_unverified" } else { "conflict" };
+    set_attempt(state, i, status, "An endpoint changed for a saved intent with an unresolved write.");
 }
 
 /// `Set-Outcomes`: one outcome per id of the attempt.
@@ -739,6 +894,560 @@ pub(crate) fn keep_bridge_lines(old: &str, draft: &str) -> String {
 mod tests {
     use super::*;
 
+    const CARRIER: &str = "New/1|a";
+    const TARGET: &str = "Old/1|a";
+    const THIRD: &str = "Third/1|a";
+    const BODY: &str = "控制权改变投资激励。";
+    const SIBLING: &str = "对照 [[Sibling/1|a]]：两处机制适用的条件不同。";
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        bridge: Bridge,
+        ctx: Context,
+        report: Value,
+        chosen: Vec<Value>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("tmp")).unwrap();
+            Self {
+                bridge: Bridge { work: dir.path().display().to_string(), ..Bridge::default() },
+                _dir: dir,
+                ctx: Context {
+                    index: BookIndex { category: HashMap::new(), book_of: HashMap::new(), books: Vec::new(), book_set: HashSet::new() },
+                    summaries: HashMap::new(), cards: HashMap::new(), revision: 1, archive_identity: json!({"id":"archive"}),
+                },
+                report: json!({"report_id":"r-fixture", "cards":{}, "proposals":[], "read_coverage":{"archive_identity":{"id":"archive"}}}),
+                chosen: Vec::new(),
+            }
+        }
+
+        fn pair() -> Self {
+            let mut fixture = Self::new();
+            fixture.add_card(CARRIER);
+            fixture.add_card(TARGET);
+            fixture.add_pair("b001", CARRIER, TARGET);
+            fixture
+        }
+
+        fn add_card(&mut self, at: &str) {
+            let tree = at.split_once('/').unwrap().0;
+            self.ctx.index.book_of.insert(at.into(), tree.into());
+            self.ctx.index.category.insert(at.into(), "idea".into());
+            self.ctx.cards.insert(at.into(), json!({
+                "address":at, "tree":tree, "card_id":format!("id-{at}"), "kind":"regular", "type":"idea",
+                "workspace":"agent", "title":"控制权与投资", "body":BODY, "links":[],
+            }));
+            self.snapshot(at);
+        }
+
+        fn snapshot(&mut self, at: &str) {
+            self.report["cards"][at] = self.endpoint(at);
+            self.report["cards"][at]["kinds"] = json!({});
+        }
+
+        fn add_pair(&mut self, id: &str, carrier: &str, target: &str) {
+            let pair = json!({
+                "id":id, "source":carrier, "carrier":carrier, "target":target, "section":"new", "kind":"corresponds",
+                "sentence":format!("对应 [[{target}]]：两张卡均讨论控制权如何改变投资。"),
+            });
+            self.report["proposals"].as_array_mut().unwrap().push(pair.clone());
+            self.chosen.push(pair);
+        }
+
+        fn endpoint(&self, at: &str) -> Value {
+            endpoint(&self.ctx.cards[at], &self.ctx.index)
+        }
+
+        fn card_mut(&mut self, at: &str) -> &mut Value {
+            self.ctx.cards.get_mut(at).unwrap()
+        }
+
+        fn append(&mut self, at: &str, sentence: &str) {
+            let card = self.card_mut(at);
+            card["body"] = json!(with_bridge_line(card["body"].as_str().unwrap(), sentence));
+        }
+
+        fn assert_status(&self, state: &Value, expected: &str) {
+            let outcomes = self.bridge.selection_states(&self.chosen, &self.report, state, &self.ctx);
+            assert_eq!(outcomes[0]["status"], expected, "{}", outcomes[0]);
+        }
+
+        fn prepare(&self, state: &mut Value) -> Vec<usize> {
+            self.bridge.prepare_writes(&self.chosen, &self.report, state, &self.ctx).unwrap()
+        }
+
+        fn persist(&mut self, attempts: &[Value]) {
+            for attempt in attempts {
+                let carrier = field_of(attempt, "carrier");
+                let mut kinds = self.ctx.summaries.get(&carrier).map(|card| card["kinds"].clone()).unwrap_or(json!({}));
+                let card = self.card_mut(&carrier);
+                card["body"] = attempt["intended_body"].clone();
+                for target in ps_items(&attempt["targets"]) {
+                    kinds[target.as_str().unwrap()] = json!("corresponds");
+                    card["links"].as_array_mut().unwrap().push(target);
+                }
+                let links = card["links"].clone();
+                self.ctx.summaries.insert(carrier, json!({"links":links, "kinds":kinds}));
+            }
+            let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
+            for (at, card) in &self.ctx.cards {
+                for target in ps_items(&card["links"]) {
+                    reverse.entry(s(&target)).or_default().push(format!("- [[{at}]]"));
+                }
+            }
+            for (at, card) in &mut self.ctx.cards {
+                let title = card["title"].as_str().unwrap();
+                let body = card["body"].as_str().unwrap();
+                let text = format!("# {title}\n\n{body}");
+                card["text"] = json!(match reverse.get(at) {
+                    Some(lines) => format!("{text}\n\n{}\n{}", zt_check::text::REVERSE_MARKER, lines.join("\n")),
+                    None => text,
+                });
+            }
+        }
+
+        fn verify(&self, state: &Value, i: usize, confirmed: &HashMap<String, Value>) -> Result<Value> {
+            self.bridge.verify(&state["attempts"][i], &self.report, &ps_items(&state["attempts"]), &self.ctx, confirmed)
+        }
+
+        fn model_target(&mut self, facet: &str) {
+            let card = self.card_mut(TARGET);
+            card["type"] = json!("model");
+            card["facet"] = json!(facet);
+            card["body"] = json!(format!("{BODY}\n\n**引入**\n\n- 单卡 [[Third/1|a]]：共同前提。"));
+            card["model"] = json!({"parts":[{"address":"Old/1|a|b"}], "build":{}});
+            let category = if facet.is_empty() { "model" } else { "part" };
+            self.ctx.index.category.insert(TARGET.into(), category.into());
+            self.snapshot(TARGET);
+        }
+    }
+
+    #[test]
+    fn one_or_many_sibling_additions_use_the_observed_target_fingerprint() {
+        for additions in [1, 14] {
+            let mut f = Fixture::pair();
+            let original = f.report.clone();
+            let words = ["对应", "类比", "对照", "区别", "例示", "印证", "案例", "放宽", "推广", "反驳", "批评", "依赖", "基于", "特例"];
+            for (i, word) in words.iter().take(additions).enumerate() {
+                f.append(TARGET, &format!("两处{word}\t[[Sibling/{i}|a]]：理由。"));
+            }
+            let mut state = json!({"attempts":[], "outcomes":{}});
+            f.assert_status(&state, "ready");
+            assert_eq!(f.prepare(&mut state), vec![0]);
+            let observed = f.endpoint(TARGET)["fingerprint"].clone();
+            assert_ne!(observed, f.report["cards"][TARGET]["fingerprint"]);
+            assert_eq!(state["attempts"][0]["target_fingerprints"][TARGET], observed);
+            let attempts = ps_items(&state["attempts"]);
+            f.persist(&attempts);
+            f.verify(&state, 0, &HashMap::new()).unwrap();
+            assert_eq!(f.report, original);
+        }
+    }
+
+    #[test]
+    fn rewriting_an_existing_bridge_or_deleting_a_duplicate_is_stale() {
+        for existing_count in [1, 2] {
+            let mut f = Fixture::pair();
+            for _ in 0..existing_count {
+                f.append(TARGET, SIBLING);
+            }
+            f.snapshot(TARGET);
+            f.card_mut(TARGET)["body"] = json!(BODY);
+            let replacement = if existing_count == 1 { "类比 [[Sibling/1|a]]：改写的理由。" } else { SIBLING };
+            f.append(TARGET, replacement);
+            f.append(TARGET, "区别 [[Sibling/1|b]]：新增的比较足够长。");
+            f.assert_status(&Value::Null, "stale");
+        }
+    }
+
+    #[test]
+    fn prose_and_metadata_changes_are_stale_and_carriers_stay_strict() {
+        let mut f = Fixture::pair();
+        f.card_mut(TARGET)["body"] = json!(format!("{BODY}\n\n改写的正文。"));
+        f.assert_status(&Value::Null, "stale");
+        for (field, value) in [("title", "新的标题"), ("emphasis", "changed"), ("tree", "Different"), ("level", "formal")] {
+            let mut f = Fixture::pair();
+            f.append(TARGET, SIBLING);
+            f.card_mut(TARGET)[field] = json!(value);
+            f.assert_status(&Value::Null, "stale");
+        }
+        let mut f = Fixture::pair();
+        f.append(TARGET, SIBLING);
+        f.ctx.index.category.insert(TARGET.into(), "finding".into());
+        f.assert_status(&Value::Null, "stale");
+        let mut f = Fixture::pair();
+        f.append(CARRIER, SIBLING);
+        f.assert_status(&Value::Null, "stale");
+    }
+
+    #[test]
+    fn malformed_sibling_paragraphs_are_stale() {
+        for sentence in [
+            "", "例证 [[Sibling/1|a]]", "特化 [[Sibling/1|a]]", "参见 [[Sibling/1|a]]", "对应理由 [[Sibling/1|a]]",
+            "对应没有链接", "对应 [[Sibling/1|a]] [[Sibling/2|a]]", "对应 [[术语@Sibling/1|a]]",
+            "对应 [[Sibling/1|a]]：<div>说明。</div>", "对应 [[Sibling/1|a]]<!--说明-->",
+            "# 对应 [[Sibling/1|a]]", "对应 [[Sibling/1|a]]\n说明。", "对应 [[Sibling/1|a]]\r说明。",
+            "对应 [[Sibling/1|a]] ```片段```", "对应 [[]]", "对应 [[Sibling/1|a]] [[", "对应 [[New/1|a]]",
+            "`对应 [[Sibling/1|a]]`", "对应 [[Sibling/1|a]]：`对应 [[Sibling/2|a]]`",
+        ] {
+            let mut f = Fixture::pair();
+            f.append(TARGET, SIBLING);
+            f.append(TARGET, sentence);
+            f.assert_status(&Value::Null, "stale");
+        }
+    }
+
+    #[test]
+    fn sibling_bridge_on_a_model_fits_only_before_the_import_section() {
+        let mut f = Fixture::pair();
+        f.model_target("");
+        let initial = f.report["cards"][TARGET]["body"].as_str().unwrap().to_owned();
+        f.append(TARGET, SIBLING);
+        f.assert_status(&Value::Null, "ready");
+        f.card_mut(TARGET)["body"] = json!(format!("{initial}\n\n跨书关联：{SIBLING}"));
+        f.assert_status(&Value::Null, "stale");
+    }
+
+    #[test]
+    fn model_head_and_part_require_real_evidence_on_both_sides() {
+        for facet in ["", "推导"] {
+            for missing_in_report in [false, true] {
+                let mut f = Fixture::pair();
+                f.model_target(facet);
+                // The empty model's shape equals the shape of null. Identity of shape alone is insufficient.
+                f.card_mut(TARGET)["model"] = json!({});
+                f.snapshot(TARGET);
+                f.append(TARGET, SIBLING);
+                if missing_in_report {
+                    f.report["cards"][TARGET].as_object_mut().unwrap().remove("model");
+                } else {
+                    f.card_mut(TARGET)["model"] = Value::Null;
+                }
+                f.assert_status(&Value::Null, "stale");
+            }
+        }
+    }
+
+    #[test]
+    fn all_model_build_fault_lists_and_model_membership_must_match() {
+        for fault in ["closure", "reach_in", "forward", "unanchored", "beyond_level"] {
+            let mut f = Fixture::pair();
+            f.model_target("");
+            f.append(TARGET, SIBLING);
+            f.card_mut(TARGET)["model"]["build"][fault] = json!([{"from":TARGET, "to":THIRD}]);
+            f.assert_status(&Value::Null, "stale");
+        }
+        let mut f = Fixture::pair();
+        f.model_target("");
+        f.append(TARGET, SIBLING);
+        f.card_mut(TARGET)["model"]["parts"] = json!([]);
+        f.assert_status(&Value::Null, "stale");
+    }
+
+    #[test]
+    fn target_baseline_uses_the_last_same_report_verified_body_and_expected_book() {
+        let mut f = Fixture::pair();
+        let first = with_bridge_line(BODY, "对应 [[Third/1|a]]：第一次已验证的说明。");
+        let last = with_bridge_line(&first, "类比 [[Third/1|b]]：第二次已验证的说明。");
+        let snapshot = &f.report["cards"][TARGET];
+        let state = json!({"attempts":[
+            {"carrier":TARGET, "status":"verified", "intended_body":first,
+             "intended_fingerprint":body_fingerprint(snapshot, &first), "intended_book":"Changed"},
+            {"carrier":TARGET, "status":"verified", "intended_body":last,
+             "intended_fingerprint":body_fingerprint(snapshot, &last)},
+            {"carrier":TARGET, "status":"written_unverified", "intended_body":"Unverified",
+             "intended_fingerprint":"sha256:unverified", "intended_book":"Unverified"},
+        ]});
+        f.ctx.index.book_of.insert(TARGET.into(), "Changed".into());
+        f.card_mut(TARGET)["body"] = json!(last);
+        f.append(TARGET, SIBLING);
+        f.assert_status(&state, "ready");
+        f.card_mut(TARGET)["body"] = json!(with_bridge_line(&first, SIBLING));
+        f.assert_status(&state, "stale");
+    }
+
+    #[test]
+    fn target_carrier_readback_prefers_confirmed_then_saved_then_legacy_fingerprint() {
+        let mut f = Fixture::pair();
+        f.add_card(THIRD);
+        f.add_pair("b002", TARGET, THIRD);
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        let indices = f.prepare(&mut state);
+        assert_eq!(indices.len(), 2);
+        let first = *indices.iter().find(|&&i| state["attempts"][i]["carrier"] == CARRIER).unwrap();
+        let second = *indices.iter().find(|&&i| state["attempts"][i]["carrier"] == TARGET).unwrap();
+        assert_ne!(state["attempts"][first]["target_fingerprints"][TARGET], state["attempts"][second]["intended_fingerprint"]);
+        let attempts = ps_items(&state["attempts"]);
+        f.persist(&attempts);
+        let confirmed = confirmed_intents(&state, &indices, &f.report, &f.ctx);
+        assert_eq!(confirmed.len(), 2);
+        f.verify(&state, first, &confirmed).unwrap();
+        f.verify(&state, second, &confirmed).unwrap();
+
+        // An unrelated verified edit cannot replace the saved fingerprint. A legacy
+        // attempt without a saved fingerprint still uses the last verified fingerprint.
+        state["attempts"][second]["status"] = json!("verified");
+        state["attempts"][second]["expected_fingerprint"] = json!(body_fingerprint(&f.report["cards"][TARGET], "另一个正文版本。"));
+        let error = f.verify(&state, first, &HashMap::new()).unwrap_err();
+        assert_eq!(error.to_string(), format!("target changed: {TARGET}"));
+        state["attempts"][first].as_object_mut().unwrap().remove("target_fingerprints");
+        f.verify(&state, first, &HashMap::new()).unwrap();
+    }
+
+    #[test]
+    fn partially_verified_batch_recovers_from_the_saved_target_fingerprint() {
+        let mut f = Fixture::pair();
+        f.add_card(THIRD);
+        f.add_pair("b002", TARGET, THIRD);
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        let indices = f.prepare(&mut state);
+        assert_eq!(indices.len(), 2);
+        let attempts = ps_items(&state["attempts"]);
+        let first = attempts.iter().position(|attempt| attempt["carrier"] == CARRIER).unwrap();
+        let second = attempts.iter().position(|attempt| attempt["carrier"] == TARGET).unwrap();
+        assert_eq!(attempts[first]["target_fingerprints"][TARGET], attempts[second]["expected_fingerprint"]);
+        f.persist(&attempts);
+        set_attempt(&mut state, first, "written_unverified", "Readback interrupted.");
+        f.bridge.verify_into(&mut state, second, &f.report, &f.ctx, &HashMap::new(), "verified");
+        assert_eq!(state["outcomes"]["b002"]["status"], "verified", "{}", state["outcomes"]["b002"]);
+        assert!(!confirmed_intents(&state, &[first], &f.report, &f.ctx).contains_key(TARGET));
+        f.verify(&state, first, &HashMap::new()).unwrap();
+
+        let mut disconnected = state.clone();
+        disconnected["attempts"][second]["expected_fingerprint"] = json!(body_fingerprint(&f.report["cards"][TARGET], "另一个正文版本。"));
+        assert!(f.prepare(&mut disconnected).is_empty());
+        assert_eq!(disconnected["outcomes"]["b001"]["status"], "written_unverified");
+        assert_eq!(disconnected["outcomes"]["b001"]["detail"], format!("target changed: {TARGET}"));
+
+        assert!(f.prepare(&mut state).is_empty());
+        assert_eq!(state["outcomes"]["b001"]["status"], "verified", "{}", state["outcomes"]["b001"]);
+        assert_eq!(state["outcomes"]["b001"]["detail"], "Recovered persisted accepted paragraph.");
+    }
+
+    #[test]
+    fn a_sibling_addition_observed_after_a_verified_target_edit_remains_the_baseline() {
+        let mut f = Fixture::pair();
+        f.add_card(THIRD);
+        let first_pair = f.chosen.pop().unwrap();
+        f.add_pair("b002", TARGET, THIRD);
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        assert_eq!(f.prepare(&mut state), vec![0]);
+        f.persist(&ps_items(&state["attempts"]));
+        f.bridge.verify_into(&mut state, 0, &f.report, &f.ctx, &HashMap::new(), "verified");
+        assert_eq!(state["outcomes"]["b002"]["status"], "verified", "{}", state["outcomes"]["b002"]);
+
+        f.append(TARGET, SIBLING);
+        f.chosen = vec![first_pair];
+        assert_eq!(f.prepare(&mut state), vec![1]);
+        assert_ne!(state["attempts"][1]["target_fingerprints"][TARGET], state["attempts"][0]["intended_fingerprint"]);
+        f.persist(&[state["attempts"][1].clone()]);
+        f.verify(&state, 1, &HashMap::new()).unwrap();
+    }
+
+    #[test]
+    fn resumed_unwritten_attempt_is_rebuilt_after_target_drift() {
+        for legacy in [false, true] {
+            let mut f = Fixture::pair();
+            let mut state = json!({"attempts":[], "outcomes":{}});
+            assert_eq!(f.prepare(&mut state), vec![0]);
+            if legacy {
+                state["attempts"][0].as_object_mut().unwrap().remove("target_fingerprints");
+                state["attempts"][0].as_object_mut().unwrap().remove("model_before");
+                assert_eq!(f.prepare(&mut state), vec![0], "a current legacy intent can still resume");
+            }
+            let original_fingerprints = state["attempts"][0]["target_fingerprints"].clone();
+            f.append(TARGET, SIBLING);
+            f.assert_status(&state, "ready");
+            assert_eq!(f.prepare(&mut state), vec![1]);
+            assert_eq!(state["attempts"][0]["status"], "abandoned");
+            assert_eq!(state["attempts"][0]["target_fingerprints"], original_fingerprints);
+            assert_eq!(state["attempts"][1]["status"], "prepared");
+            assert_eq!(state["attempts"][1]["target_fingerprints"][TARGET], f.endpoint(TARGET)["fingerprint"]);
+            assert_eq!(state["attempts"][1]["model_before"][TARGET], model_shape(&f.ctx.cards[TARGET]["model"]));
+            f.persist(&[state["attempts"][1].clone()]);
+            f.bridge.verify_into(&mut state, 1, &f.report, &f.ctx, &HashMap::new(), "verified");
+            assert_eq!(state["attempts"][1]["status"], "verified", "{}", state["outcomes"]["b001"]);
+        }
+    }
+
+    #[test]
+    fn written_unverified_and_ambiguous_attempts_keep_the_saved_target_fingerprint() {
+        for status in ["written_unverified", "conflict"] {
+            let mut f = Fixture::pair();
+            let mut state = json!({"attempts":[], "outcomes":{}});
+            assert_eq!(f.prepare(&mut state), vec![0]);
+            state["attempts"][0]["status"] = json!(status);
+            assert_eq!(f.prepare(&mut state), vec![0], "the exact same intent can retry");
+            assert_eq!(state["attempts"][0]["status"], status);
+            let saved = state["attempts"][0].clone();
+            f.append(TARGET, SIBLING);
+            f.assert_status(&state, "ready");
+            for _ in 0..2 {
+                assert!(f.prepare(&mut state).is_empty());
+                assert_eq!(state["attempts"], json!([saved]));
+                assert_eq!(state["outcomes"]["b001"]["status"], status);
+            }
+        }
+    }
+
+    #[test]
+    fn changed_selection_abandons_only_an_originally_prepared_attempt() {
+        for status in ["prepared", "written_unverified", "conflict"] {
+            let mut f = Fixture::pair();
+            let mut state = json!({"attempts":[], "outcomes":{}});
+            assert_eq!(f.prepare(&mut state), vec![0]);
+            set_attempt(&mut state, 0, status, "Saved earlier selection.");
+            assert_eq!(f.endpoint(CARRIER)["fingerprint"], state["attempts"][0]["expected_fingerprint"]);
+            assert_eq!(f.endpoint(TARGET)["fingerprint"], state["attempts"][0]["target_fingerprints"][TARGET]);
+
+            f.add_card(THIRD);
+            f.chosen.clear();
+            f.add_pair("b002", CARRIER, THIRD);
+            let writes = f.prepare(&mut state);
+            if status == "prepared" {
+                assert_eq!(writes, vec![1]);
+                assert_eq!(state["attempts"][0]["status"], "abandoned");
+                assert_eq!(state["outcomes"]["b001"]["status"], "open");
+            } else {
+                assert!(writes.is_empty());
+                assert_eq!(state["attempts"].as_array().unwrap().len(), 1);
+                assert_eq!(state["attempts"][0]["status"], "conflict");
+                assert_eq!(state["outcomes"]["b001"]["status"], "conflict");
+                assert_eq!(state["outcomes"]["b002"]["status"], "blocked");
+            }
+        }
+    }
+
+    #[test]
+    fn target_addition_during_the_write_batch_fails_readback() {
+        let mut f = Fixture::pair();
+        f.append(TARGET, SIBLING);
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        assert_eq!(f.prepare(&mut state), vec![0]);
+        f.persist(&ps_items(&state["attempts"]));
+        f.append(TARGET, "依赖 [[Sibling/2|a]]：写入期间新增的说明。");
+        let error = f.verify(&state, 0, &HashMap::new()).unwrap_err();
+        assert_eq!(error.to_string(), format!("target changed: {TARGET}"));
+        f.bridge.verify_into(&mut state, 0, &f.report, &f.ctx, &HashMap::new(), "verified");
+        assert_eq!(state["outcomes"]["b001"]["status"], "written_unverified");
+    }
+
+    #[test]
+    fn new_model_closure_fault_after_write_fails_verification() {
+        let mut f = Fixture::pair();
+        f.model_target("");
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        assert_eq!(f.prepare(&mut state), vec![0]);
+        f.persist(&ps_items(&state["attempts"]));
+        f.verify(&state, 0, &HashMap::new()).unwrap();
+
+        f.card_mut(TARGET)["model"]["build"]["closure"] = json!([{"from":TARGET, "to":THIRD}]);
+        assert_eq!(f.endpoint(TARGET)["fingerprint"], state["attempts"][0]["target_fingerprints"][TARGET]);
+        let error = f.verify(&state, 0, &HashMap::new()).unwrap_err();
+        assert_eq!(error.to_string(), format!("new model fault at {TARGET}: closure|{TARGET}|{THIRD}||"));
+        f.bridge.verify_into(&mut state, 0, &f.report, &f.ctx, &HashMap::new(), "verified");
+        assert_eq!(state["outcomes"]["b001"]["status"], "written_unverified");
+    }
+
+    #[test]
+    fn verified_endpoints_must_keep_their_address_and_stored_identity() {
+        for at in [CARRIER, TARGET] {
+            for evidence in ["report", "attempt"] {
+                let mut f = Fixture::pair();
+                let mut state = json!({"attempts":[], "outcomes":{}});
+                assert_eq!(f.prepare(&mut state), vec![0]);
+                f.persist(&ps_items(&state["attempts"]));
+                set_attempt(&mut state, 0, "verified", "verified");
+                if evidence == "attempt" {
+                    f.report["cards"][at].as_object_mut().unwrap().remove("card_id");
+                } else if at == CARRIER {
+                    state["attempts"][0]["edit"]["arguments"].as_object_mut().unwrap().remove("card_id");
+                } else {
+                    state["attempts"][0]["target_ids"].as_object_mut().unwrap().remove(at);
+                }
+                let original = f.ctx.cards[at].clone();
+                let previous_fp = f.endpoint(at)["fingerprint"].clone();
+                f.card_mut(at)["card_id"] = json!("replacement-id");
+                assert_eq!(f.endpoint(at)["fingerprint"], previous_fp);
+                revalidate_verified(&mut state, &f.chosen, &f.report, &f.ctx);
+                assert_eq!(state["outcomes"]["b001"]["status"], "stale");
+                assert_eq!(state["attempts"][0]["status"], "verified");
+                f.assert_status(&state, "stale");
+
+                f.ctx.cards.insert(at.into(), original);
+                f.card_mut(at)["address"] = json!("moved-address");
+                state["outcomes"]["b001"]["status"] = json!("verified");
+                revalidate_verified(&mut state, &f.chosen, &f.report, &f.ctx);
+                assert_eq!(state["outcomes"]["b001"]["status"], "stale");
+                f.ctx.cards.remove(at);
+                state["outcomes"]["b001"]["status"] = json!("verified");
+                revalidate_verified(&mut state, &f.chosen, &f.report, &f.ctx);
+                assert_eq!(state["outcomes"]["b001"]["status"], "stale");
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_link_to_the_carrier_takes_precedence_over_target_freshness() {
+        let mut f = Fixture::pair();
+        f.append(TARGET, &format!("对应 [[{CARRIER}]]：相同机制。"));
+        f.card_mut(TARGET)["links"] = json!([CARRIER]);
+        f.assert_status(&Value::Null, "already_linked");
+    }
+
+    #[test]
+    fn legacy_target_without_a_valid_report_identity_stays_strict() {
+        for card_id in [Value::Null, json!(""), json!(123)] {
+            let mut f = Fixture::pair();
+            if card_id.is_null() {
+                f.report["cards"][TARGET].as_object_mut().unwrap().remove("card_id");
+                f.assert_status(&Value::Null, "ready");
+            } else {
+                f.report["cards"][TARGET]["card_id"] = card_id.clone();
+                f.card_mut(TARGET)["card_id"] = card_id;
+            }
+            f.append(TARGET, SIBLING);
+            f.assert_status(&Value::Null, "stale");
+        }
+    }
+
+    #[test]
+    fn a_locked_read_only_target_with_a_sibling_bridge_needs_no_edit() {
+        let mut f = Fixture::pair();
+        f.card_mut(TARGET)["locked"] = json!(true);
+        f.append(TARGET, SIBLING);
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        assert_eq!(f.prepare(&mut state), vec![0]);
+        assert_eq!(state["attempts"][0]["edit"]["arguments"]["at"], CARRIER);
+        assert_eq!(state["attempts"][0]["target_fingerprints"][TARGET], f.endpoint(TARGET)["fingerprint"]);
+    }
+
+    #[test]
+    fn a_locked_carrier_refusal_blocks_the_write_without_scheduling_verification() {
+        let f = Fixture::pair();
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        let indices = f.prepare(&mut state);
+        assert_eq!(indices, vec![0]);
+        let refusal = json!({"error":"card_locked", "message":"The carrier's tree is locked.", "tree":"New", "cards":[CARRIER]});
+        let mut request = |tool: &str, args: Value| {
+            assert_eq!(tool, "apply_batch");
+            assert_eq!(args["items"].as_array().unwrap().len(), 1);
+            assert_eq!(args["items"][0]["arguments"]["at"], CARRIER);
+            Ok(json!({"result": {
+                "isError":true, "structuredContent":refusal, "content":[{"type":"text", "text":refusal.to_string()}],
+            }}))
+        };
+        let mut written = Vec::new();
+        write_chunk(&mut request, &mut state, &indices, &mut written);
+        assert!(written.is_empty());
+        assert_eq!(state["attempts"][0]["status"], "blocked");
+        assert_eq!(state["outcomes"]["b001"]["status"], "blocked");
+        assert!(state["outcomes"]["b001"]["detail"].as_str().unwrap().contains("card_locked"));
+    }
+
     #[test]
     fn identified_edit_binds_the_observed_body_and_card_identity() {
         let observed = json!({"address":"New/1","card_id":"stable-card-id","body":"观察到的正文。",
@@ -760,57 +1469,32 @@ mod tests {
 
     #[test]
     fn simultaneous_carrier_cycle_verifies_all_persisted_intents() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("tmp")).unwrap();
-        let bridge = Bridge { work: dir.path().display().to_string(), ..Bridge::default() };
-        let mut ctx = Context {
-            index: BookIndex { category: HashMap::new(), book_of: HashMap::new(), books: Vec::new(), book_set: HashSet::new() },
-            summaries: HashMap::new(), cards: HashMap::new(), revision: 1, archive_identity: json!({"id":"archive"}),
-        };
+        let mut f = Fixture::new();
         let addresses = ["New/1|a", "Old/1|a", "New/1|b", "Old/1|b"];
-        let mut report = json!({"cards": {}, "proposals": [], "read_coverage":{"archive_identity":{"id":"archive"}}});
-        let mut attempts = Vec::new();
-        for (i, &carrier) in addresses.iter().enumerate() {
-            let next = (i + 1) % addresses.len();
-            let target = addresses[next];
-            let incoming = addresses[(i + addresses.len() - 1) % addresses.len()];
-            let sentence = format!("对应 [[{target}]]：两张卡均讨论控制权如何改变投资。");
-            let body = "控制权改变投资激励。";
-            let title = "控制权与投资";
-            let card_id = format!("card-{i}");
-            let mut card = json!({"address":carrier, "card_id":card_id, "kind":"regular", "type":"idea",
-                                  "workspace":"agent", "title":title, "body":body, "links":[]});
-            let mut snapshot = endpoint(&card, &ctx.index);
-            snapshot["kinds"] = json!({});
-            report["cards"][carrier] = snapshot.clone();
-            let id = format!("b{:03}", i + 1);
-            report["proposals"].as_array_mut().unwrap().push(json!({
-                "id":id, "carrier":carrier, "target":target, "kind":"corresponds", "sentence":sentence,
-            }));
-            let written = with_bridge_line(body, &sentence);
-            let target_ids = Map::from_iter([(target.to_owned(), json!(format!("card-{next}")))]);
-            attempts.push(json!({
-                "carrier":carrier, "ids":[id], "targets":[target], "status":"written_unverified",
-                "intended_body":written, "intended_fingerprint":body_fingerprint(&snapshot, &written),
-                "edit":{"arguments":{"card_id":card_id}}, "target_ids":target_ids,
-            }));
-            card["body"] = json!(written);
-            card["links"] = json!([target]);
-            card["text"] = json!(format!("# {title}\n\n{written}\n\n{}\n- [[{incoming}]]", zt_check::text::REVERSE_MARKER));
-            ctx.cards.insert(carrier.to_owned(), card);
-            let mut kinds = Map::new();
-            kinds.insert(target.into(), json!("corresponds"));
-            ctx.summaries.insert(carrier.to_owned(), json!({"links":[target],"kinds":kinds}));
+        for at in addresses {
+            f.add_card(at);
         }
-        let mut state = json!({"attempts":attempts});
-        let indices: Vec<_> = (0..addresses.len()).collect();
-        let confirmed = confirmed_intents(&state, &indices, &report, &ctx);
+        f.add_card(THIRD);
+        for (i, &carrier) in addresses.iter().enumerate() {
+            let target = addresses[(i + 1) % addresses.len()];
+            f.add_pair(&format!("b{:03}", i + 1), carrier, target);
+        }
+        // The first carrier also writes a Bridge to a read-only target modified by a sibling.
+        f.add_pair("b005", addresses[0], THIRD);
+        f.append(THIRD, SIBLING);
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        let indices = f.prepare(&mut state);
+        assert_eq!(indices.len(), addresses.len());
+        f.persist(&ps_items(&state["attempts"]));
+        let confirmed = confirmed_intents(&state, &indices, &f.report, &f.ctx);
         assert_eq!(confirmed.len(), addresses.len());
+        assert!(!confirmed.contains_key(THIRD));
         for i in indices {
-            bridge.verify_into(&mut state, i, &report, &ctx, &confirmed, "verified");
+            f.bridge.verify_into(&mut state, i, &f.report, &f.ctx, &confirmed, "verified");
             let id = state["attempts"][i]["ids"][0].as_str().unwrap();
             assert_eq!(state["attempts"][i]["status"], "verified", "{}", state["outcomes"][id]);
         }
+        assert_eq!(state["outcomes"]["b005"]["status"], "verified");
     }
 
     #[test]

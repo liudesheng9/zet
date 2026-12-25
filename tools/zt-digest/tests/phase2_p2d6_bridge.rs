@@ -278,18 +278,26 @@ fn bridge_batch_and_stale_only_renewal_keep_immutable_report_and_live_pairs() {
         ("New2026/1|c", "Old2020/1|c"),
     ];
     let new = scratch.report("New2026", &pairs);
-    let old = scratch.report("Old2020", &[("Old2020/1|b", "Third2022/1|a")]);
+    let old = scratch.report("Old2020", &[("Old2020/1|a", "Third2022/1|a")]);
     let report_path = PathBuf::from(new["report_path"].as_str().unwrap());
     let hash = sha256(&report_path);
     assert_eq!(success(scratch.apply("Old2020", &old).output().unwrap())["counts"]["verified_new"], 1);
-    scratch.calls(&[json!({"tool":"edit_card","arguments":{
-        "at":pairs[2].0, "body":format!("控制权改变企业投资的激励。\n\n参见 [[{}]]。", pairs[2].1),
-    }})]);
+    scratch.calls(&[
+        json!({"tool":"edit_card","arguments":{
+            "at":pairs[1].1, "body":"控制权通过改变管理者承担的投资风险，影响企业的投资决策。",
+        }}),
+        json!({"tool":"edit_card","arguments":{
+            "at":pairs[2].0, "body":format!("控制权改变企业投资的激励。\n\n参见 [[{}]]。", pairs[2].1),
+        }}),
+    ]);
     let first = success(scratch.apply("New2026", &new).output().unwrap());
     assert_eq!(first["status"], "partial", "{first}");
     for (metric, expected) in [("selected", 3), ("verified_new", 1), ("verified_prior", 0), ("already_linked", 1), ("unresolved", 1)] {
         assert_eq!(first["counts"][metric], expected, "{metric}: {first}");
     }
+    assert!(first["outcomes"].as_array().unwrap().iter().any(|outcome| {
+        outcome["carrier"] == pairs[0].0 && outcome["target"] == pairs[0].1 && outcome["status"] == "verified"
+    }), "{first}");
     let first_state = PathBuf::from(first["state_path"].as_str().unwrap());
     let state_hash = sha256(&first_state);
     let first_markdown = PathBuf::from(first["report"].as_str().unwrap());

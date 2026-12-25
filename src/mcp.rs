@@ -597,9 +597,14 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let include_workspace_facts = args
+                .get("include_workspace_facts")
+                .map(|v| v.as_bool().context("argument `include_workspace_facts` must be a boolean"))
+                .transpose()?
+                .unwrap_or(true);
             let mut conn = crate::open_existing_db(&root)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-            let result = crate::read::book_audit_edges(&tx, &tree, &extra_addresses)?;
+            let result = crate::read::book_audit_edges(&tx, &tree, &extra_addresses, include_workspace_facts)?;
             tx.commit()?;
             Ok(result)
         }
@@ -1141,7 +1146,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "export_titles",
             "Export titles",
-            "Read titles in one selected-text pass, filtered by Tree, Workspace and Zone. Each row carries the live `card_id` when available, `restatement` when the Card holds the derived navigation role of an accepted restatement entry (a `## 同述入口` section), and its active Lock facts (`lock`, `pinned_by`). Includes count and archive revision; no bodies.",
+            "Read titles in one selected-text pass, filtered by Tree, Workspace and Zone. Each row carries the live `card_id` when available, `restatement` when the Card holds the derived navigation role of an accepted restatement entry (a `## 同述入口` section), and its active Lock facts (`lock`, `pinned_by`). Model rows include `level`, null when unclassified. Returns the count and archive revision without Card bodies.",
             json!({"tree":{"type":"string","description":"Select the root and Cards filed in this tree."},"workspace":workspace_filter,"zone":{"type":"string","enum":["topic","literature","connection","all"]}}),
             &[],
             true,
@@ -1150,8 +1155,16 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "book_audit_edges",
             "Read book audit edges",
-            "Read live Links incident to a tree or extra addresses, with canonical endpoints and the first non-Term relation kind. Returns external endpoint metadata, Literature structure candidates, and inbound sources for agent Cards outside Literature trees at one archive revision and identity. Includes no Card bodies.",
-            json!({"tree":{"type":"string","minLength":1},"extra_addresses":{"type":"array","items":{"type":"string"}}}),
+            "Read live Links incident to a tree or extra addresses, with canonical endpoints and the first non-Term relation kind. Returns external endpoint metadata at one archive revision and identity. By default, also returns workspace facts such as Literature structure candidates and inbound sources for agent Cards outside Literature trees. Includes no Card bodies.",
+            json!({
+                "tree": {"type": "string", "minLength": 1},
+                "extra_addresses": {"type": "array", "items": {"type": "string"}},
+                "include_workspace_facts": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include archive-wide audit facts. Set false to return only incident edges and external endpoints with workspace_facts_omitted set to true."
+                }
+            }),
             &["tree"],
             true,
             false,

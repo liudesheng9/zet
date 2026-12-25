@@ -199,7 +199,7 @@ pub struct Facts<'a> {
     pub books: &'a [String],
     pub cards: &'a [&'a Value],
     /// The Workspace catalogue, with outbound facts only for Cards read in full.
-    pub graph: &'a [Value],
+    pub graph: &'a [&'a Value],
     pub full_cards: &'a [Value],
     pub trees: &'a [Value],
     pub index: &'a BookIndex,
@@ -560,10 +560,10 @@ fn source_block(f: &Facts, sets: &HashMap<String, SourceSet>) -> Value {
     let human = if scope_kind(f) == "book" {
         Value::Null
     } else {
-        let graph_by: HashMap<String, &Value> = f.graph.iter().map(|card| (ps::key(&field(card, "address")), card)).collect();
+        let graph_by: HashMap<String, &Value> = f.graph.iter().copied().map(|card| (ps::key(&field(card, "address")), card)).collect();
         let mut human_cards = 0usize;
         let mut human_links = 0usize;
-        for card in f.graph.iter().filter(|card| field(card, "workspace") == "human") {
+        for card in f.graph.iter().copied().filter(|card| field(card, "workspace") == "human") {
             human_cards += 1;
             for target in ps_items(&card["links"]).iter().map(s) {
                 if graph_by.get(&ps::key(&target)).is_some_and(|found| field(found, "workspace") == "agent") {
@@ -753,7 +753,7 @@ fn p3_p5(f: &Facts, sets: &HashMap<String, SourceSet>, new: Option<&HashSet<Stri
     for card in f.cards.iter().filter(|card| in_topic_tree(f, card) && !navigation(f, card)) {
         tree_cards.insert(field(card, "tree"));
     }
-    for card in f.graph.iter().filter(|card| !navigation(f, card)) {
+    for card in f.graph.iter().copied().filter(|card| !navigation(f, card)) {
         let tree = field(card, "tree");
         if !tree_cards.contains(&tree) {
             continue;
@@ -1021,7 +1021,7 @@ fn p8(f: &Facts) -> Value {
             }
         }
     }
-    let graph_by: HashMap<String, &Value> = f.graph.iter().map(|card| (ps::key(&field(card, "address")), card)).collect();
+    let graph_by: HashMap<String, &Value> = f.graph.iter().copied().map(|card| (ps::key(&field(card, "address")), card)).collect();
     let (at_1, at_2) = register_reach(&targets, &graph_by, &navigable);
     let known = register["entries"].is_array()
         && register["parts"].is_array()
@@ -1297,7 +1297,7 @@ fn median(values: &[i64]) -> Value {
 
 fn p14(f: &Facts) -> Value {
     let human_cards = f.graph.iter().filter(|card| field(card, "workspace") == "human").count();
-    let graph_by: HashMap<String, &Value> = f.graph.iter().map(|card| (ps::key(&field(card, "address")), card)).collect();
+    let graph_by: HashMap<String, &Value> = f.graph.iter().copied().map(|card| (ps::key(&field(card, "address")), card)).collect();
     let mut authored = 0usize;
     let mut semantic = 0usize;
     let mut known = !f.graph.is_empty();
@@ -2056,7 +2056,7 @@ mod tests {
         let graph = ["12/1", "13/1", "14/1"].map(|address| json!({"address": address}));
         let index = book_of::book_index(&[], &graph);
         let facts = Facts {
-            p: &params, scope: "agent", books: &[], cards: &[], graph: &graph, full_cards: &[], trees: &[],
+            p: &params, scope: "agent", books: &[], cards: &[], graph: &graph.each_ref(), full_cards: &[], trees: &[],
             index: &index, models: &[], hubs: &hubs, register: None,
             book_rows: &[], workspace_row: &Value::Null, revision: 1, identity: &Value::Null,
             faults: &[], baseline: None, concept: None, run_report: None, sheet: &Value::Null,
@@ -2100,7 +2100,7 @@ mod tests {
         let index = book_of::book_index(&trees, &graph);
         let facts = Facts {
             p: &params, scope: "A2020", books: &["A2020".into()], cards: &[&graph[0], &graph[1]],
-            graph: &graph, full_cards: &graph, trees: &trees, index: &index, models: &[], hubs: &[], register: None,
+            graph: &graph.each_ref(), full_cards: &graph, trees: &trees, index: &index, models: &[], hubs: &[], register: None,
             book_rows: &[], workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
             baseline: Some(&baseline), concept: None, run_report: None, sheet: &Value::Null,
             zt_version: "",
@@ -2196,7 +2196,7 @@ mod tests {
             run_report: String::new(), task_sheet: String::new(),
         };
         let facts = Facts {
-            p: &params, scope: "agent", books: &[], cards: &cards, graph: &graph, full_cards: &graph, trees: &[],
+            p: &params, scope: "agent", books: &[], cards: &cards, graph: &cards, full_cards: &graph, trees: &[],
             index: &index, models: &[], hubs: &[], register: None, book_rows: &[],
             workspace_row: &Value::Null, revision: 2, identity: &identity, faults: &[],
             baseline: None, concept: None, run_report: None, sheet: &Value::Null, zt_version: "",

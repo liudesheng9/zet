@@ -1603,7 +1603,7 @@ pub(crate) fn titles(
     let mut statement = tx.prepare(&format!(
         "SELECT COALESCE(c.location,c.citation_key), c.card_title, c.is_restatement,
                 CASE WHEN c.card_title IS NULL OR c.is_restatement IS NULL THEN c.text ELSE '' END,
-                c.workspace, c.card_type, c.model_facet, c.row_id, {identity}
+                c.workspace, c.card_type, c.model_facet, c.row_id, {identity}, c.model_level
          {from} {joins}
          WHERE {predicate} AND (?{workspace_param} IS NULL OR c.workspace = ?{workspace_param})
            AND (?{zone_param} IS NULL OR ?{zone_param} = 'all' OR CASE
@@ -1626,13 +1626,14 @@ pub(crate) fn titles(
                 r.get::<_, i64>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         },
     )?;
     let mut titles = Vec::new();
     let mut title_rows = Vec::new();
     for row in rows {
-        let (at, cached_title, cached_restatement, text, workspace, card_type, facet, row_id, card_id, filed) = row?;
+        let (at, cached_title, cached_restatement, text, workspace, card_type, facet, row_id, card_id, filed, model_level) = row?;
         let (title, restatement) = match (cached_title, cached_restatement) {
             (Some(title), Some(restatement)) => (title, restatement != 0),
             _ => {
@@ -1641,22 +1642,26 @@ pub(crate) fn titles(
             }
         };
         let tree = filed.as_deref().unwrap_or_else(|| crate::tree_id(&at));
-        titles.push(json!({"address":at,"tree":tree,"workspace":workspace,"type":card_type,"facet":facet,"title":title,"restatement":restatement,"card_id":card_id}));
+        let mut value = json!({"address":at,"tree":tree,"workspace":workspace,"type":card_type,"facet":facet,"title":title,"restatement":restatement,"card_id":card_id});
+        if card_type == "model" {
+            value["level"] = json!(model_level);
+        }
+        titles.push(value);
         title_rows.push(row_id);
     }
     drop(statement);
     // A destination plan reads these titles, so it learns there which destinations a Lock freezes
     // (R208). The facts come from the same read as the rows.
-    let lock = crate::tree_lock::LockView::read(&tx, Some(&title_rows))?;
+    let lock = crate::tree_lock::LockView::read(&tx, tree.map(|_| title_rows.as_slice()))?;
     for (value, row_id) in titles.iter_mut().zip(&title_rows) {
         crate::tree_lock::decorate_card(value, *row_id, &lock);
     }
-    titles.sort_by(|a, b| {
-        crate::model::address_order(
-            a["address"].as_str().unwrap(),
-            b["address"].as_str().unwrap(),
-        )
+    // Cache borrowed address keys while sorting positions, then move each row into order.
+    let mut order: Vec<_> = (0..titles.len()).collect();
+    order.sort_by_cached_key(|&index| {
+        crate::model::address_sort_key(titles[index]["address"].as_str().unwrap())
     });
+    let titles: Vec<_> = order.into_iter().map(|index| std::mem::take(&mut titles[index])).collect();
     let value = json!({"count":titles.len(),"titles":titles,"complete":true,"archive_revision":crate::link_index::revision(&tx)?});
     tx.commit()?;
     Ok(value)
@@ -1791,6 +1796,7 @@ pub(crate) fn book_audit_edges(
     conn: &Connection,
     tree: &str,
     extra_addresses: &[String],
+    include_workspace_facts: bool,
 ) -> Result<Value> {
     let root = conn.path().and_then(|path| Path::new(path).parent())
         .context("missing archive database path")?;
@@ -1839,6 +1845,13 @@ pub(crate) fn book_audit_edges(
     }
     let external_endpoints = external.iter()
         .map(|at| book_audit_endpoint(conn, at)).collect::<Result<Vec<_>>>()?;
+    if !include_workspace_facts {
+        return Ok(json!({
+            "archive_revision": revision, "archive_identity": identity, "tree": tree,
+            "edges": edges, "external_endpoints": external_endpoints,
+            "workspace_facts_omitted": true,
+        }));
+    }
     let (named_term_addresses, cited_list_addresses) = book_audit_term_and_cited_addresses(conn)?;
 
     Ok(json!({
@@ -1887,19 +1900,21 @@ fn book_audit_endpoint(conn: &Connection, at: &str) -> Result<Value> {
     }))
 }
 
+// Only direct side branches of each Literature tree's first anchor can qualify.
+// Unary + on all three Card predicates prevents SQLite from building a transient
+// AUTOMATIC PARTIAL COVERING INDEX on any of those columns, so it uses the location range.
+const BOOK_STRUCTURE_CANDIDATES: &str =
+    "SELECT c.location, book.public_key, anchor.location FROM trees book
+     CROSS JOIN cards anchor ON anchor.location = book.public_key || '/1'
+     CROSS JOIN cards c ON c.location >= anchor.location || '|'
+                       AND c.location < anchor.location || '}'
+     WHERE book.role = 'literature' AND +c.card_type = 'idea' AND +c.is_lit = 0 AND +c.is_topic = 0
+       AND length(c.location) > length(anchor.location) + 1
+       AND substr(c.location, length(anchor.location) + 2) NOT GLOB '*[^a-z]*'
+     ORDER BY c.location";
+
 fn book_structure_candidates(conn: &Connection) -> Result<Vec<Value>> {
-    // Only the direct side branches of each Literature tree's first anchor can
-    // qualify by anchor coverage. Bound the lookup by the location index.
-    let mut candidates = conn.prepare_cached(
-        "SELECT c.location, book.public_key, anchor.location FROM trees book
-         CROSS JOIN cards anchor ON anchor.location = book.public_key || '/1'
-         CROSS JOIN cards c ON c.location >= anchor.location || '|'
-                           AND c.location < anchor.location || '}'
-         WHERE book.role = 'literature' AND c.card_type = 'idea' AND c.is_lit = 0 AND c.is_topic = 0
-           AND length(c.location) > length(anchor.location) + 1
-           AND substr(c.location, length(anchor.location) + 2) NOT GLOB '*[^a-z]*'
-         ORDER BY c.location",
-    )?;
+    let mut candidates = conn.prepare_cached(BOOK_STRUCTURE_CANDIDATES)?;
     let mut links = conn.prepare_cached(&format!(
         "SELECT l.target FROM links l {LINK_TARGET_JOINS}
          WHERE l.source = ?1 AND (l.kind IS NULL OR l.kind <> 'term')
@@ -1959,7 +1974,8 @@ fn book_audit_term_and_cited_addresses(conn: &Connection) -> Result<(Vec<String>
     let mut query = conn.prepare_cached(
         "SELECT COALESCE(location, citation_key), CASE WHEN card_type = 'cited' THEN text END
          FROM cards
-         WHERE card_type = 'cited' OR (card_type = 'term' AND term_name IS NOT NULL AND term_name <> '')",
+         WHERE (card_type = 'cited' AND instr(text, '编号') > 0 AND instr(text, '文献') > 0)
+            OR (card_type = 'term' AND term_name IS NOT NULL AND term_name <> '')",
     )?;
     let mut rows = query.query([])?;
     let mut named_terms = Vec::new();
@@ -2200,52 +2216,95 @@ pub(crate) fn links(
 pub(crate) fn broken(root: &Path, workspace: Option<crate::Workspace>) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    // A missing target is Broken for either form; a Term row whose target exists is Broken only
-    // when that row is no longer a Term head (S11, #153, design 10.3).
+    // Resolve each spelling once. The distinct-target scan reads only the target index.
+    let (joins, canonical, target_workspace) = if crate::coord::installed(&tx) {
+        (LINK_TARGET_JOINS, "COALESCE(t.location, t.citation_key, i.last_address)",
+            "COALESCE(t.workspace, i.owner_workspace)")
+    } else {
+        ("LEFT JOIN cards t ON t.location = l.target OR t.citation_key = l.target",
+            "COALESCE(t.location, t.citation_key)", "t.workspace")
+    };
     let mut query = tx.prepare(&format!(
-        "SELECT l.source, l.ord, l.target, COALESCE(t.location, t.citation_key, i.last_address)
-         FROM links l JOIN cards s ON s.location = l.source OR s.citation_key = l.source
-         {LINK_TARGET_JOINS}
-         WHERE (?1 IS NULL OR s.workspace = ?1)
-           AND (COALESCE(t.workspace, i.owner_workspace) IS NULL OR l.kind = 'term')
-         ORDER BY l.source, l.ord",
+        "WITH targets AS MATERIALIZED (SELECT DISTINCT target FROM links INDEXED BY links_by_target)
+         SELECT l.target, {canonical}, {target_workspace}
+         FROM targets l {joins}",
     ))?;
-    let rows = query
-        .query_map([workspace.map(crate::Workspace::id)], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, usize>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut missing_targets = Vec::<String>::new();
+    let mut resolved_canonical = HashMap::<String, String>::new();
+    {
+        let mut targets = query.query([])?;
+        while let Some(row) = targets.next()? {
+            let target = row.get(0)?;
+            if row.get::<_, Option<String>>(2)?.is_none() {
+                missing_targets.push(target);
+            } else {
+                resolved_canonical.insert(target, row.get(1)?);
+            }
+        }
+    }
     drop(query);
-    let mut heads: BTreeMap<String, bool> = BTreeMap::new();
+
+    let term_targets = {
+        let mut query = tx.prepare("SELECT DISTINCT target FROM links NOT INDEXED WHERE kind = 'term'")?;
+        query.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut not_head_targets = Vec::new();
+    if !term_targets.is_empty() {
+        let mut query = tx.prepare(
+            "SELECT COALESCE(location, citation_key), card_type, term_name FROM cards WHERE card_type = 'term'",
+        )?;
+        let terms = query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let valid_heads = crate::term::head_addresses(terms.iter().map(|(at, card_type, name)| {
+            (at.as_str(), crate::CardType::from_stored(card_type), name.as_deref())
+        }))?;
+        not_head_targets.extend(term_targets.into_iter().filter(|target| {
+            resolved_canonical.get(target).is_some_and(|at| !valid_heads.contains(at))
+        }));
+    }
+    drop(resolved_canonical);
+
+    let rows = if missing_targets.is_empty() && not_head_targets.is_empty() {
+        Vec::new()
+    } else {
+        let mut query = tx.prepare(
+            "WITH bad AS (
+                 SELECT value AS target, 'missing' AS reason FROM json_each(?1)
+                 UNION ALL
+                 SELECT value AS target, 'not_head' AS reason FROM json_each(?2)
+             )
+             SELECT l.source, l.ord, l.target, bad.reason
+             FROM bad
+             CROSS JOIN links l INDEXED BY links_by_target ON l.target = bad.target
+             JOIN cards s ON s.location = l.source OR s.citation_key = l.source
+             WHERE (?3 IS NULL OR s.workspace = ?3)
+               AND (bad.reason = 'missing' OR l.kind = 'term')
+             ORDER BY l.source, l.ord",
+        )?;
+        query.query_map(rusqlite::params![
+            serde_json::to_string(&missing_targets)?,
+            serde_json::to_string(&not_head_targets)?,
+            workspace.map(crate::Workspace::id),
+        ], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let mut broken = Vec::new();
     // Broken Links keep every occurrence, even when a source names the same target twice.
     for group in rows.chunk_by(|a, b| a.0 == b.0) {
         let card = crate::load_card(&tx, &group[0].0)?;
         let parsed = crate::parse_card_text(&card.text)?;
         let body = crate::link::LinkBody::parse(&parsed.body)?;
-        for (source, ord, target, canonical) in group {
+        for (source, ord, target, reason) in group {
             let occurrence = body.occurrences().get(*ord).filter(|o| o.target == target)
                 .context("Link index drift in broken-link source; run `zt status --check-links`")?;
-            let reason = if let Some(address) = canonical {
-                let is_head = match heads.get(address) {
-                    Some(is_head) => *is_head,
-                    None => {
-                        let is_head = crate::term::is_head(&tx, address)?;
-                        heads.insert(address.clone(), is_head);
-                        is_head
-                    }
-                };
-                if is_head {
-                    continue;
-                }
-                crate::link::BrokenReason::NotHead
-            } else {
+            let reason = if reason == "missing" {
                 crate::link::BrokenReason::Missing
+            } else {
+                crate::link::BrokenReason::NotHead
             };
             broken.push(json!({"source":source,"title":parsed.title,"workspace":card.workspace.id(),"target":target,"label":occurrence.label,"reason":reason.id(),"line":crate::link::line_around(&parsed.body,occurrence.macro_range.start)}));
         }
@@ -2401,6 +2460,26 @@ pub(crate) fn hubs(
             None => bail!("card `{at}` does not exist"),
             Some("hub") => {}
             Some(_) => bail!("`{at}` is not a Hub Card; set type `hub` and a level first"),
+        }
+    } else {
+        let scope = [workspace.map(crate::Workspace::id)];
+        // Keep the Hub probe separate so SQLite can use the partial Hub index.
+        let has_hubs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE card_type = 'hub' AND (?1 IS NULL OR workspace = ?1))",
+            scope, |row| row.get(0),
+        )?;
+        let topic_probe = if crate::coord::installed(&tx) {
+            "SELECT EXISTS(SELECT 1 FROM trees WHERE role = 'topic' AND (?1 IS NULL OR workspace = ?1))"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE is_topic = 1 AND (?1 IS NULL OR workspace = ?1))"
+        };
+        let has_topics: bool = tx.query_row(topic_probe, scope, |row| row.get(0))?;
+        if !has_hubs && !has_topics {
+            tx.commit()?;
+            let snapshot = Snapshot::from_cards_aliased(
+                Vec::new(), crate::tree_lock::LockView::empty(), 0, BTreeMap::new(),
+            )?;
+            return Ok(crate::hub::Graph::with_links(&snapshot, &BTreeMap::new()).list(workspace, limits));
         }
     }
     let read = hub_read(&tx)?;
@@ -2618,6 +2697,44 @@ pub(crate) fn ask(root: &Path, args: &crate::entry::AskArgs) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn book_structure_candidates_use_the_location_range_and_preserve_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        for key in ["Zulu", "Alpha"] {
+            crate::ops::create_literature(
+                root, Access::Agent, crate::Workspace::Agent,
+                &format!("@book{{{key}, title={{{key}}}}}"), "",
+            ).unwrap();
+        }
+        let conn = crate::open_existing_db(root).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cards(location, is_topic, is_lit, text, workspace, card_type) VALUES
+                 ('Zulu/1', 0, 0, '# Anchor', 'agent', 'idea'),
+                 ('Zulu/1|a', 0, 0, '# Branch', 'agent', 'idea'),
+                 ('Alpha/1', 0, 0, '# Anchor', 'agent', 'idea'),
+                 ('Alpha/1|b', 0, 0, '# Branch B', 'agent', 'idea'),
+                 ('Alpha/1|a|1', 0, 0, '# Nested', 'agent', 'idea'),
+                 ('Alpha/1|a', 0, 0, '# Branch A', 'agent', 'idea'),
+                 ('Alpha/1|c', 0, 0, '# Term', 'agent', 'term'),
+                 ('Alpha/2|a', 0, 0, '# Later branch', 'agent', 'idea');",
+        ).unwrap();
+
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {BOOK_STRUCTURE_CANDIDATES}")).unwrap();
+        let details = plan.query_map([], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(!details.iter().any(|step| step.contains("AUTOMATIC")), "{details:?}");
+        assert!(details.iter().any(|step| {
+            step.starts_with("SEARCH c USING") && step.contains("(location>? AND location<?)")
+        }), "{details:?}");
+        assert_eq!(book_structure_candidates(&conn).unwrap(), vec![
+            json!({"address": "Alpha/1|a", "tree": "Alpha", "parent_address": "Alpha/1", "edge": "side", "links": []}),
+            json!({"address": "Alpha/1|b", "tree": "Alpha", "parent_address": "Alpha/1", "edge": "side", "links": []}),
+            json!({"address": "Zulu/1|a", "tree": "Zulu", "parent_address": "Zulu/1", "edge": "side", "links": []}),
+        ]);
+    }
 
     #[test]
     fn incoming_many_starts_at_target_rows_and_preserves_alias_matches() {

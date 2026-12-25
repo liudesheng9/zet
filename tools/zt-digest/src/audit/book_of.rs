@@ -4,6 +4,7 @@
 use crate::ps::field;
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -38,7 +39,7 @@ pub fn book_index(trees: &[Value], cards: &[Value]) -> BookIndex {
 }
 
 /// The same index, with the addresses a register root declares under 词条分册 (§8.5, D188).
-pub fn book_index_with_parts(trees: &[Value], cards: &[Value], register_parts: &HashSet<String>) -> BookIndex {
+pub fn book_index_with_parts<T: Borrow<Value>>(trees: &[Value], cards: &[T], register_parts: &HashSet<String>) -> BookIndex {
     let mut books = HashSet::new();
     let mut literature = HashSet::new();
     for tree in trees {
@@ -50,14 +51,14 @@ pub fn book_index_with_parts(trees: &[Value], cards: &[Value], register_parts: &
         }
     }
     let mut anchors: HashMap<String, usize> = HashMap::new();
-    for card in cards {
+    for card in cards.iter().map(T::borrow) {
         if literature.contains(&field(card, "tree")) && ANCHOR.is_match(&field(card, "address")) {
             *anchors.entry(field(card, "tree")).or_default() += 1;
         }
     }
     let mut category_of = HashMap::new();
     let mut book_of = HashMap::new();
-    for card in cards {
+    for card in cards.iter().map(T::borrow) {
         let address = field(card, "address");
         category_of.insert(address.clone(), zt_check::graph::category_with_parts(card, &literature, &anchors, register_parts));
         if field(card, "workspace") != "agent" {

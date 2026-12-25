@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 pub static NOTATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(符号表|notation)").unwrap());
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]\r\n]+)\]\]").unwrap());
 static LINE_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\r\n]").unwrap());
-static NOT_PLAIN: LazyLock<Regex> =
+pub(super) static NOT_PLAIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[\r\n]|(?m)^\s*#|<!--|```|~~~|(?i:<(?:figure|div|script|svg|table)\b)").unwrap());
 static DRAFT_FAULT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^bridge-draft (L1|L2|R2|R3|R4|R5|R6|R7|R9)\b").unwrap());
 

@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use crate::ps::{self, key as ci, culture_cmp, group_by, ps_array, ps_count, eq, is_in, ps_int, ps_items, ps_sort, ps_sort_unique, field, s, truthy};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
@@ -25,6 +26,41 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use zt_check::mcp::{reply_error, reply_text};
 use zt_check::{core::Limits, text::TitleContext};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct GlobalAuditKey {
+    archive_identity: Value,
+    archive_revision: u64,
+    check_contract: Value,
+    scope_mode: String,
+}
+
+#[derive(Default)]
+struct GlobalAuditSnapshot {
+    all_trees: Vec<Value>,
+    base_rows: Vec<Value>,
+    positions: HashMap<String, usize>,
+    workspace: WorkspaceProjection,
+    register: Value,
+    hubs: Value,
+    hub_reports: Vec<Value>,
+    broken: Vec<Value>,
+}
+
+thread_local! {
+    static GLOBAL_AUDIT_SNAPSHOT: RefCell<Option<(GlobalAuditKey, Arc<GlobalAuditSnapshot>)>> = const { RefCell::new(None) };
+}
+
+fn global_snapshot(key: &GlobalAuditKey) -> Option<Arc<GlobalAuditSnapshot>> {
+    GLOBAL_AUDIT_SNAPSHOT.with(|slot| {
+        slot.borrow().as_ref().filter(|(cached, _)| cached == key)
+            .map(|(_, snapshot)| Arc::clone(snapshot))
+    })
+}
+
+pub(crate) fn clear_global_snapshot() {
+    GLOBAL_AUDIT_SNAPSHOT.with(|slot| drop(slot.borrow_mut().take()));
+}
 
 pub struct Params {
     pub citation_key: String,
@@ -154,9 +190,9 @@ fn tally(items: &[String]) -> Value {
 /// buckets (a book, `human`, `unattributed`), joined by a kinded Link that is not "refers".
 /// `island` is true when there are none, null when a tree could not be read (`complete` false)
 /// or no substantive Card outside the book exists (`peers` 0).
-fn bridge_counts(graph_cards: &[Value], edges: Option<&[Value]>, promoted: &HashMap<String, String>, index: &book_of::BookIndex, graph_complete: bool, key: &str) -> Value {
+fn bridge_counts(graph_cards: &[&Value], edges: Option<&[Value]>, promoted: &HashMap<String, String>, index: &book_of::BookIndex, graph_complete: bool, key: &str) -> Value {
     let category = |c: &Value| index.category.get(&field(c, "address")).cloned().unwrap_or_default();
-    let graph_by_address: HashMap<String, &Value> = graph_cards.iter().map(|c| (field(c, "address"), c)).collect();
+    let graph_by_address: HashMap<String, &Value> = graph_cards.iter().copied().map(|c| (field(c, "address"), c)).collect();
     let endpoint = |c: &Value| {
         field(c, "kind") == "regular" && ["idea", "finding", "event", "model", "part"].contains(&category(c).as_str()) && !NOTATION.is_match(&field(c, "title"))
     };
@@ -229,7 +265,7 @@ fn canonical_target<'a>(spelling: &'a str, promoted: &'a HashMap<String, String>
 
 // The text projection keeps authored spellings and omits alias lists. Resolve old handles
 // through the same Link index used by book_audit_edges, without rereading any Card bodies.
-fn promoted_targets(zt: &mut Zt, full: &[Value], graph: &[Value], revision: u64, identity: &Value) -> Result<HashMap<String, String>> {
+fn promoted_targets(zt: &mut Zt, full: &[Value], graph: &[&Value], revision: u64, identity: &Value) -> Result<HashMap<String, String>> {
     let addresses: HashSet<_> = graph.iter().filter_map(|card| card["address"].as_str()).collect();
     let mut handles = std::collections::BTreeSet::new();
     for card in full {
@@ -540,57 +576,151 @@ fn declared_orphan_targets(p: &Params) -> Result<Vec<String>> {
         .collect::<std::collections::BTreeSet<_>>().into_iter().collect())
 }
 
-/// Keep the title projection's order and body-free rows. Overlay the additional
-/// classification facts returned by the edge read and the authoritative scoped Cards.
-fn scoped_graph(trees: &mut [Value], full: &[Value], edge_view: &Value) -> Result<Vec<Value>> {
-    let mut rows: Vec<Value> = trees.iter_mut().flat_map(|tree| {
+fn flatten_title_rows(trees: &mut [Value]) -> (Vec<Value>, HashMap<String, usize>) {
+    let rows: Vec<Value> = trees.iter_mut().flat_map(|tree| {
         tree["cards"].take().as_array_mut().map(std::mem::take).into_iter().flatten()
     }).collect();
-    let positions: HashMap<String, usize> = rows.iter().enumerate()
+    let positions = rows.iter().enumerate()
         .map(|(i, row)| (field(row, "address"), i)).collect();
-    for name in ["external_endpoints", "structure_candidates"] {
-        for facts in edge_view[name].as_array().with_context(|| format!("incomplete audit edge view: {name}"))? {
-            let at = field(facts, "address");
+    (rows, positions)
+}
+
+#[derive(Default)]
+struct WorkspaceFacts {
+    structure_candidates: Vec<Value>,
+    prose_structure_addresses: Vec<String>,
+    named_term_addresses: Vec<String>,
+    cited_list_addresses: Vec<String>,
+    unattributed_inbound: Map<String, Value>,
+}
+
+const CLASSIFICATION_MARKERS: [(&str, &str); 3] = [
+    ("excerpt", "本卡是《》的结构卡"),
+    ("term", "x"),
+    ("body", "| 编号 | 文献 |"),
+];
+
+#[derive(Default)]
+struct WorkspaceProjection {
+    // Keep raw titles in the catalogue and bake only the rows with workspace facts.
+    global_rows: HashMap<usize, Value>,
+    structure_by_index: HashMap<usize, Map<String, Value>>,
+    markers_by_index: HashMap<usize, [bool; 3]>,
+    unattributed_inbound: Map<String, Value>,
+}
+
+impl WorkspaceFacts {
+    fn take_from(view: &mut Value) -> Result<Self> {
+        fn addresses(view: &mut Value, name: &str) -> Result<Vec<String>> {
+            serde_json::from_value(view[name].take())
+                .with_context(|| format!("incomplete audit edge view: {name}"))
+        }
+        Ok(Self {
+            structure_candidates: std::mem::take(view["structure_candidates"].as_array_mut()
+                .context("incomplete audit edge view: structure_candidates")?),
+            prose_structure_addresses: addresses(view, "prose_structure_addresses")?,
+            named_term_addresses: addresses(view, "named_term_addresses")?,
+            cited_list_addresses: addresses(view, "cited_list_addresses")?,
+            unattributed_inbound: std::mem::take(view["unattributed_inbound"].as_object_mut()
+                .context("incomplete audit edge view: unattributed_inbound")?),
+        })
+    }
+
+    fn bake(self, base_rows: &[Value], positions: &HashMap<String, usize>) -> Result<WorkspaceProjection> {
+        let mut projection = WorkspaceProjection {
+            unattributed_inbound: self.unattributed_inbound,
+            ..WorkspaceProjection::default()
+        };
+        for candidate in self.structure_candidates {
+            let at = field(&candidate, "address");
             let i = *positions.get(&at).with_context(|| format!("incomplete audit catalogue for `{at}`"))?;
-            for (key, value) in facts.as_object().context("incomplete audit endpoint metadata")? {
-                rows[i][key] = value.clone();
+            let Value::Object(fields) = candidate else { bail!("incomplete audit endpoint metadata") };
+            projection.structure_by_index.entry(i).or_default().extend(fields);
+        }
+        for (marker, addresses) in [self.prose_structure_addresses, self.named_term_addresses, self.cited_list_addresses]
+            .into_iter().enumerate()
+        {
+            for at in addresses {
+                let i = *positions.get(&at).with_context(|| format!("incomplete audit catalogue for `{at}`"))?;
+                projection.markers_by_index.entry(i).or_default()[marker] = true;
+            }
+        }
+        for &i in projection.structure_by_index.keys().chain(projection.markers_by_index.keys()) {
+            if !projection.global_rows.contains_key(&i) {
+                let mut row = base_rows[i].clone();
+                projection.apply_layers(i, &mut row, true);
+                projection.global_rows.insert(i, row);
+            }
+        }
+        Ok(projection)
+    }
+}
+
+impl WorkspaceProjection {
+    fn apply_layers(&self, i: usize, row: &mut Value, include_markers: bool) {
+        if let Some(fields) = self.structure_by_index.get(&i) {
+            for (key, value) in fields {
+                row[key] = value.clone();
+            }
+        }
+        if include_markers && let Some(markers) = self.markers_by_index.get(&i) {
+            for ((key, marker), present) in CLASSIFICATION_MARKERS.into_iter().zip(markers) {
+                if *present {
+                    row[key] = json!(marker);
+                }
             }
         }
     }
-    // These markers give the shared classifier the facts it normally derives
-    // from the full Card. Keep them out of Cards with an authoritative text read.
-    let full_addresses: HashSet<&str> = full.iter().filter_map(|card| card["address"].as_str()).collect();
-    for (name, key, marker) in [
-        ("prose_structure_addresses", "excerpt", "本卡是《》的结构卡"),
-        ("named_term_addresses", "term", "x"),
-        ("cited_list_addresses", "body", "| 编号 | 文献 |"),
-    ] {
-        let Some(addresses) = edge_view.get(name) else { continue };
-        for address in addresses.as_array().with_context(|| format!("incomplete audit edge view: {name}"))? {
-            let at = address.as_str().with_context(|| format!("invalid Card address in {name}"))?;
-            if !full_addresses.contains(at) {
-                let i = *positions.get(at).with_context(|| format!("incomplete audit catalogue for `{at}`"))?;
-                rows[i][key] = json!(marker);
-            }
+
+    fn graph_rows<'a>(&'a self, base_rows: &'a [Value], overrides: &'a HashMap<usize, Value>) -> Vec<&'a Value> {
+        let mut rows: Vec<&Value> = base_rows.iter().collect();
+        for (&i, row) in self.global_rows.iter().chain(overrides) {
+            rows[i] = row;
         }
+        rows
+    }
+}
+
+/// Rebuild just the incident endpoints and full Cards from raw titles. This keeps
+/// endpoint fields before the workspace layers and excludes markers on full Cards.
+fn scoped_graph(base_rows: &[Value], positions: &HashMap<String, usize>, full: &[Value],
+    external_endpoints: &[Value], workspace: &WorkspaceProjection) -> Result<HashMap<usize, Value>> {
+    let mut overrides = HashMap::new();
+    for endpoint in external_endpoints {
+        let at = field(endpoint, "address");
+        let i = *positions.get(&at).with_context(|| format!("incomplete audit catalogue for `{at}`"))?;
+        let row = overrides.entry(i).or_insert_with(|| base_rows[i].clone());
+        for (key, value) in endpoint.as_object().context("incomplete audit endpoint metadata")? {
+            row[key] = value.clone();
+        }
+    }
+    let full_addresses: HashSet<&str> = full.iter().filter_map(|card| card["address"].as_str()).collect();
+    for (&i, row) in &mut overrides {
+        let in_full_read = base_rows[i]["address"].as_str().is_some_and(|at| full_addresses.contains(at));
+        workspace.apply_layers(i, row, !in_full_read);
     }
     // The index needs classification inputs only. The body projections stay in
     // their ordered read for language checks, source evidence and sidecars.
     for card in full {
         let at = field(card, "address");
         let i = *positions.get(&at).with_context(|| format!("incomplete audit catalogue for `{at}`"))?;
+        let row = overrides.entry(i).or_insert_with(|| {
+            let mut row = base_rows[i].clone();
+            workspace.apply_layers(i, &mut row, false);
+            row
+        });
         for key in ["kind", "type", "term", "facet", "title", "edge", "parent", "tree", "workspace",
             "excerpt", "restatement", "links", "kinds"] {
             if let Some(value) = card.get(key) {
-                rows[i][key] = value.clone();
+                row[key] = value.clone();
             }
         }
         // The shared classifier also reads these two roles from prose.
-        if card["type"] == "cited" || rows[i]["restatement"].is_null() {
-            rows[i]["body"] = card["body"].clone();
+        if card["type"] == "cited" || row["restatement"].is_null() {
+            row["body"] = card["body"].clone();
         }
     }
-    Ok(rows)
+    Ok(overrides)
 }
 
 pub fn run(zt: &mut Zt, p: &Params, host: &mut dyn FnMut(&str)) -> Result<Outcome> {
@@ -616,22 +746,40 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
     // #94 S01: the archive's own identity, so a report names the archive it measured and a
     // later comparison can refuse a baseline from another one.
     let identity = contract_view["archive_identity"].clone();
-    let mut all_trees = crate::snapshot::read_title_trees(zt)?;
-    if all_trees.iter().any(|tree| tree["archive_revision"].as_u64() != Some(revision)) {
-        bail!("incomplete audit inputs: changing title view");
-    }
-    for tree in &mut all_trees {
-        let rows = ps::list(&tree["cards"]);
-        let count = rows.len();
-        let title = rows.iter().find(|card| field(card,"edge")=="root")
-            .context("incomplete audit catalogue: missing tree root")?["title"].clone();
-        tree["count"] = json!(count);
-        tree["title"] = title;
-    }
+    let scoped = !p.citation_key.is_empty();
+    let scope_mode = if zt_check::mcp::scope::literature_only() { "literature" } else { "open" };
+    let cache_key = GlobalAuditKey {
+        archive_identity: identity.clone(),
+        archive_revision: revision,
+        check_contract: gate.clone(),
+        scope_mode: scope_mode.into(),
+    };
+    let cached = scoped.then(|| global_snapshot(&cache_key)).flatten();
+    let _t_global = cached.is_none().then(|| crate::zt::timing("audit.global"));
+    let mut cold = GlobalAuditSnapshot::default();
+    let (all_trees, base_rows, positions) = if let Some(snapshot) = &cached {
+        (&snapshot.all_trees, &snapshot.base_rows, &snapshot.positions)
+    } else {
+        cold.all_trees = crate::snapshot::read_title_trees(zt)?;
+        for tree in &mut cold.all_trees {
+            if tree["archive_revision"].as_u64() != Some(revision) {
+                bail!("incomplete audit inputs: changing title view");
+            }
+            let rows = ps::list(&tree["cards"]);
+            let count = rows.len();
+            let title = rows.iter().find(|card| field(card,"edge")=="root")
+                .context("incomplete audit catalogue: missing tree root")?["title"].clone();
+            tree["count"] = json!(count);
+            tree["title"] = title;
+        }
+        if scoped {
+            (cold.base_rows, cold.positions) = flatten_title_rows(&mut cold.all_trees);
+        }
+        (&cold.all_trees, &cold.base_rows, &cold.positions)
+    };
     let trees: Vec<Value> = all_trees.iter().filter(|t| t["workspace"] == "agent")
         .map(|t| json!({"tree": t["tree"], "kind": t["kind"], "title": t["title"], "count": t["count"]}))
         .collect();
-    let scoped = !p.citation_key.is_empty();
     let all_books: Vec<String> = trees.iter().filter(|t| eq(&field(t, "kind"), "literature")).map(|t| field(t, "tree")).collect();
     let mut books = all_books.clone();
     if scoped {
@@ -642,14 +790,29 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
     }
     let tree_info: HashMap<String, &Value> = trees.iter().map(|t| (ci(&field(t, "tree")), t)).collect();
     let topic_trees: Vec<String> = trees.iter().filter(|t| eq(&field(t, "kind"), "topic")).map(|t| field(t, "tree")).collect();
+    let (register, hubs, hub_reports, broken) = if let Some(snapshot) = &cached {
+        (&snapshot.register, &snapshot.hubs, &snapshot.hub_reports, &snapshot.broken)
+    } else {
+        // The register's `词条分册` declaration identifies navigation Cards (§8.5, D188).
+        cold.register = read_register(zt)?;
+        (cold.hubs, cold.hub_reports, cold.broken) = read_hubs_and_broken(zt)?;
+        (&cold.register, &cold.hubs, &cold.hub_reports, &cold.broken)
+    };
+    drop(_t_global);
+
+    let _t_book = scoped.then(|| crate::zt::timing("audit.book"));
     let extra_addresses = declared_orphan_targets(p)?;
-    let mut addresses: Vec<String> = all_trees.iter().filter(|tree| !scoped || tree["tree"] == p.citation_key)
-        .flat_map(|tree| ps::list(&tree["cards"])).map(|card| field(card, "address")).collect();
+    let mut addresses: Vec<String> = if scoped {
+        base_rows.iter().filter(|card| card["tree"] == p.citation_key)
+            .map(|card| field(card, "address")).collect()
+    } else {
+        all_trees.iter().flat_map(|tree| ps::list(&tree["cards"]))
+            .map(|card| field(card, "address")).collect()
+    };
     if !extra_addresses.is_empty() {
-        let titles: HashMap<&str, &Value> = all_trees.iter().flat_map(|tree| ps::list(&tree["cards"]))
-            .filter_map(|card| Some((card["address"].as_str()?, card))).collect();
         for at in &extra_addresses {
-            let card = titles.get(at.as_str()).with_context(|| format!("incomplete orphan target `{at}`"))?;
+            let i = *positions.get(at).with_context(|| format!("incomplete orphan target `{at}`"))?;
+            let card = &base_rows[i];
             if card["workspace"] != "agent" {
                 bail!("orphan target `{at}` must be an agent Card");
             }
@@ -666,14 +829,32 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
     if read.archive_revision != revision || graph_identity.as_ref() != Some(&identity) {
         bail!("incomplete audit inputs: changing graph view");
     }
+    let mut returned_workspace = None;
     let edge_view = if scoped {
-        let view = zt.call("book_audit_edges", json!({"tree": p.citation_key, "extra_addresses": extra_addresses}))?;
+        let mut args = json!({"tree": p.citation_key, "extra_addresses": extra_addresses});
+        if cached.is_some() {
+            args["include_workspace_facts"] = json!(false);
+        }
+        let mut view = zt.call("book_audit_edges", args)?;
         if view["archive_revision"].as_u64() != Some(revision) || view["archive_identity"] != identity {
             return Err(anyhow::anyhow!("changing view across archive revisions or identities")
                 .context("incomplete audit inputs: changing edge view"));
         }
-        if view["tree"] != p.citation_key || !view["edges"].is_array() || !view["unattributed_inbound"].is_object() {
+        if view["tree"] != p.citation_key || !view["edges"].is_array() || !view["external_endpoints"].is_array() {
             bail!("incomplete audit edge view");
+        }
+        if view["workspace_facts_omitted"] == true {
+            if cached.is_none() {
+                bail!("incomplete audit edge view: workspace facts omitted without a snapshot");
+            }
+        } else {
+            let workspace = WorkspaceFacts::take_from(&mut view)?.bake(base_rows, positions)?;
+            if cached.is_some() {
+                // Older servers and stand-ins can answer with a complete workspace projection.
+                returned_workspace = Some(workspace);
+            } else {
+                cold.workspace = workspace;
+            }
         }
         Some(view)
     } else {
@@ -692,21 +873,27 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
     let read_cards = full_cards.iter().filter(|c| c["workspace"] == "agent").count();
     host(&format!("read {read_cards} Cards in {read_trees} trees ({} s)", secs(&sw)));
 
-    // #94 S01: the accepted register entries (P8), every page of them. It is read here because its
-    // `词条分册` declaration is what makes a part a navigation Card rather than an Idea (§8.5,
-    // D188, S11/#104).
-    let register = read_register(zt)?;
+    let workspace_projection = returned_workspace.as_ref().unwrap_or_else(|| {
+        cached.as_deref().map_or(&cold.workspace, |snapshot| &snapshot.workspace)
+    });
     let register_parts: HashSet<String> = ps_items(&register["parts"])
         .iter()
         .filter(|part| field(part, "place") == "ok")
         .map(|part| field(part, "address"))
         .filter(|address| !address.is_empty())
         .collect();
-    let metadata = edge_view.as_ref().map(|view| scoped_graph(&mut all_trees, &full_cards, view)).transpose()?;
-    let graph_cards = metadata.as_deref().unwrap_or(&full_cards);
+    let overrides;
+    let graph_cards: Vec<&Value> = if let Some(view) = &edge_view {
+        let external_endpoints = view["external_endpoints"].as_array().context("incomplete audit external endpoints")?;
+        overrides = scoped_graph(base_rows, positions, &full_cards, external_endpoints, workspace_projection)?;
+        workspace_projection.graph_rows(base_rows, &overrides)
+    } else {
+        full_cards.iter().collect()
+    };
+    let graph_cards = graph_cards.as_slice();
     let promoted = promoted_targets(zt, &full_cards, graph_cards, revision, &identity)?;
-    let cards: Vec<&Value> = graph_cards.iter().filter(|c| c["workspace"] == "agent").collect();
-    let index = book_of::book_index_with_parts(&all_trees, graph_cards, &register_parts);
+    let cards: Vec<&Value> = graph_cards.iter().copied().filter(|c| c["workspace"] == "agent").collect();
+    let index = book_of::book_index_with_parts(all_trees, graph_cards, &register_parts);
     let category_of = |at: &str| index.category.get(at).cloned().unwrap_or_default();
     let category = |c: &Value| category_of(&field(c, "address"));
     let book_of = |c: &Value| index.book_of.get(&field(c, "address")).cloned();
@@ -727,7 +914,7 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
             "restatement": card["restatement"] == true,
         });
         let title_rows: Vec<_> = if scoped {
-            graph_cards.iter().map(title_row).collect()
+            graph_cards.iter().copied().map(title_row).collect()
         } else {
             all_trees.iter().flat_map(|tree| ps::list(&tree["cards"])).map(title_row).collect()
         };
@@ -744,6 +931,7 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
     let structures = read_audit_models(&head_addresses, revision, &identity, crate::zt::service_program().is_none(), |tool, args| {
         zt.request(tool, args)
     }).context("incomplete audit model read")?;
+    drop(_t_book);
     // address (case ignored) -> (title, body)
     let mut bodies: HashMap<String, (String, String)> = HashMap::new();
     let mut facets: HashMap<String, String> = HashMap::new();
@@ -790,19 +978,16 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
         Ok(())
     };
     let mut in_model: HashSet<String> = HashSet::new();
+    let mut model_entries = Vec::new();
     for m in &structures {
         if !truthy(&m["head"]) {
             continue;
-        }
-        let mut line: HashMap<String, Value> = HashMap::new();
-        for o in ps_items(&m["build"]["order"]) {
-            line.insert(ci(&field(&o, "address")), json!(field(&o, "line")));
         }
         let entries = model_check_entries(m);
         for entry in &entries {
             in_model.insert(ci(&field(entry, "address")));
         }
-        invoke_check(entries, &field(&m["build"], "setting"), &field(m, "level"))?;
+        model_entries.push((entries, field(&m["build"], "setting"), field(m, "level")));
     }
     // The link graph of the Workspace: who links each Card, and how many Idea Cards link it with a kind word.
     let mut inbound_from: HashMap<String, Vec<String>> = HashMap::new();
@@ -824,12 +1009,12 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
             }
         }
     }
-    if let Some(view) = &edge_view {
+    if let Some(edges) = edges {
         let order: HashMap<&str, usize> = graph_cards.iter().enumerate()
             .filter_map(|(i, card)| Some((card["address"].as_str()?, i))).collect();
         let full: HashSet<&str> = full_cards.iter().filter_map(|card| card["address"].as_str()).collect();
         let mut seen: HashSet<(String, &str)> = HashSet::new();
-        for edge in edges.unwrap_or_default() {
+        for edge in edges {
             let source = edge["source"].as_str().context("incomplete audit edge source")?;
             let target = edge["target"].as_str().context("incomplete audit edge target")?;
             let folded = ci(target);
@@ -844,7 +1029,7 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
         }
         // For other agent trees only orphan status is reported. Include every
         // authored source (even when neither end is in the selected book).
-        for (target, sources) in view["unattributed_inbound"].as_object().unwrap() {
+        for (target, sources) in &workspace_projection.unattributed_inbound {
             let target = ci(target);
             for source in sources.as_array().context("incomplete unattributed inbound list")? {
                 let source = source.as_str().context("incomplete unattributed inbound source")?;
@@ -927,10 +1112,16 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
     let cards_sha256 = crate::canon::sha256_hex(cards_text.as_bytes());
     // C3 reads the freshly audited Cards even while the evidence files are still private.
     let (coverage, coverage_inputs) = audit_coverage(staging, Path::new(&out_dir), &rest);
-    // One call per book, with the book's term table (R6) when it has one.
-    for (name, group) in group_by(&rest, |e| field(e, "book")) {
-        let setting = if !name.is_empty() { term_card.get(&ci(&name)).cloned().unwrap_or_default() } else { String::new() };
-        invoke_check(group, &setting, "")?;
+    {
+        let _t_check = crate::zt::timing("audit.check");
+        for (entries, setting, level) in model_entries {
+            invoke_check(entries, &setting, &level)?;
+        }
+        // One call per book, with the book's term table (R6) when it has one.
+        for (name, group) in group_by(&rest, |e| field(e, "book")) {
+            let setting = if !name.is_empty() { term_card.get(&ci(&name)).cloned().unwrap_or_default() } else { String::new() };
+            invoke_check(group, &setting, "")?;
+        }
     }
     let faults: Vec<Fault> = fault_lines
         .iter()
@@ -946,30 +1137,6 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
     host(&format!("Card language: {} faults ({} s)", faults.len(), secs(&sw)));
 
     // --- the Workspace ---
-    let hubs = zt.call("list_hubs",json!({"workspace":"agent"}))
-        .context("incomplete audit hub read")?;
-    let broken_read = zt.call("list_broken_links",json!({"workspace":"agent"}))
-        .context("incomplete audit Broken link read")?;
-    let broken = broken_read["broken"].as_array().context("incomplete audit Broken link list")?;
-    if !hubs["hubs"].is_array() || !hubs["missing"].is_array() || !hubs["counts"].is_object() {
-        bail!("incomplete audit hub data");
-    }
-    // #94 S01: each hub's own report, so a cross-book hub line is read from the hub's parsed
-    // lines and its unreached count, never from a second parser of the same body.
-    let hub_reports: Vec<Value> = ps_items(&hubs["hubs"])
-        .iter()
-        .map(|hub| {
-            let at = field(hub, "address");
-            let report = zt.call("get_hub", json!({ "at": at })).with_context(|| format!("incomplete audit hub `{at}`"))?;
-            if report["lines"].is_array() && report["unreached_count"].is_number() {
-                Ok(report)
-            } else {
-                bail!("incomplete audit hub `{at}`: missing lines or unreached count")
-            }
-        })
-        .collect::<Result<_>>()?;
-    // #94 S01: the accepted register entries (P8) were read before the category index; every page
-    // of them is in `register`.
     let broken_from: Vec<String> = broken
         .iter()
         .map(|b| {
@@ -1242,8 +1409,8 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
         trees: &trees,
         index: &index,
         models: &structures,
-        hubs: &hub_reports,
-        register: Some(&register),
+        hubs: hub_reports,
+        register: Some(register),
         book_rows: &book_reports,
         workspace_row: &workspace,
         revision,
@@ -1286,6 +1453,7 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
         "baseline": baseline
     });
 
+    let card_count = cards.len();
     // --- files ---
     publish_sidecars(Path::new(&out_dir), &[
         ("audit-addresses.txt", &addresses),
@@ -1303,11 +1471,14 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, host: &mut dyn FnMut(
         }
         Ok(())
     })?;
+    if scoped && cached.is_none() {
+        GLOBAL_AUDIT_SNAPSHOT.with(|slot| *slot.borrow_mut() = Some((cache_key, Arc::new(cold))));
+    }
 
     // --- summary line ---
     let w = &report["workspace"];
     let summary = json!({
-        "scope": report["scope"], "out": p.out, "seconds": seconds, "cards": cards.len(),
+        "scope": report["scope"], "out": p.out, "seconds": seconds, "cards": card_count,
         "hubs_missing": w["hubs"]["missing"], "broken_links": w["broken_links"], "unattributed": w["unattributed"]["count"],
         "baseline": {
             "complete": report["baseline"]["complete"],
@@ -1453,7 +1624,7 @@ struct Inputs {
     sheet: Value,
 }
 
-fn read_inputs(p: &Params, graph_cards: &[Value], identity: &Value, revision: u64) -> Result<Inputs> {
+fn read_inputs(p: &Params, graph_cards: &[&Value], identity: &Value, revision: u64) -> Result<Inputs> {
     let baseline = if p.baseline.trim().is_empty() {
         None
     } else {
@@ -1558,6 +1729,32 @@ fn read_register(zt: &mut Zt) -> Result<Value> {
     Ok(page)
 }
 
+fn read_hubs_and_broken(zt: &mut Zt) -> Result<(Value, Vec<Value>, Vec<Value>)> {
+    let hubs = zt.call("list_hubs", json!({"workspace": "agent"}))
+        .context("incomplete audit hub read")?;
+    let mut broken_read = zt.call("list_broken_links", json!({"workspace": "agent"}))
+        .context("incomplete audit Broken link read")?;
+    let broken = std::mem::take(broken_read["broken"].as_array_mut()
+        .context("incomplete audit Broken link list")?);
+    let hub_entries = hubs["hubs"].as_array().context("incomplete audit hub data")?;
+    if !hubs["missing"].is_array() || !hubs["counts"].is_object() {
+        bail!("incomplete audit hub data");
+    }
+    // #94 S01: each hub's parsed report supplies its lines and unreached count.
+    let hub_reports = hub_entries.iter()
+        .map(|hub| {
+            let at = field(hub, "address");
+            let report = zt.call("get_hub", json!({ "at": at })).with_context(|| format!("incomplete audit hub `{at}`"))?;
+            if report["lines"].is_array() && report["unreached_count"].is_number() {
+                Ok(report)
+            } else {
+                bail!("incomplete audit hub `{at}`: missing lines or unreached count")
+            }
+        })
+        .collect::<Result<_>>()?;
+    Ok((hubs, hub_reports, broken))
+}
+
 /// `zt-digest audit`.
 pub fn cli(argv: &[String]) -> Result<i32> {
     let params = [
@@ -1609,6 +1806,85 @@ pub(crate) fn model_self_sufficient(m: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_snapshot_requires_the_entire_key_and_clears_with_the_pool() {
+        let key = GlobalAuditKey {
+            archive_identity: json!({"id": "original", "path": "archive"}),
+            archive_revision: 7,
+            check_contract: json!({"policy_hash": "original"}),
+            scope_mode: "literature".into(),
+        };
+        let snapshot = Arc::new(GlobalAuditSnapshot::default());
+        let seed = || GLOBAL_AUDIT_SNAPSHOT.with(|slot| {
+            *slot.borrow_mut() = Some((key.clone(), Arc::clone(&snapshot)));
+        });
+        seed();
+        assert!(Arc::ptr_eq(&snapshot, &global_snapshot(&key).unwrap()));
+        for different in [
+            GlobalAuditKey { archive_identity: json!({"id": "replacement", "path": "archive"}), ..key.clone() },
+            GlobalAuditKey { archive_revision: 8, ..key.clone() },
+            GlobalAuditKey { check_contract: json!({"policy_hash": "updated"}), ..key.clone() },
+            GlobalAuditKey { scope_mode: "open".into(), ..key.clone() },
+        ] {
+            assert!(global_snapshot(&different).is_none(), "{different:?}");
+        }
+        for clear in [clear_global_snapshot, crate::zt::evict_pooled, crate::zt::drain_batch_pool] {
+            seed();
+            clear();
+            assert!(global_snapshot(&key).is_none());
+        }
+    }
+
+    #[test]
+    fn scoped_graph_overlays_in_order_without_mutating_base_rows() {
+        let base = [
+            json!({"address": "Book/1", "title": "original", "excerpt": "original", "body": "original"}),
+            json!({"address": "Other/1", "title": "original", "excerpt": "original", "term": "original", "body": "original"}),
+            json!({"address": "Book/2", "type": "cited", "restatement": false, "body": "original"}),
+            json!({"address": "~1", "kind": "connection"}),
+            json!({"address": "Other/2", "title": "untouched Term"}),
+            json!({"address": "Book/3", "title": "raw title", "restatement": false}),
+        ];
+        let original = base.clone();
+        let positions = base.iter().enumerate().map(|(i, row)| (field(row, "address"), i)).collect();
+        let endpoints = [
+            json!({"address": "Book/1", "title": "endpoint", "excerpt": "endpoint"}),
+            json!({"address": "Other/1", "title": "endpoint", "excerpt": "endpoint", "edge": "side"}),
+        ];
+        let facts = WorkspaceFacts {
+            structure_candidates: vec![
+                json!({"address": "Book/1", "title": "candidate", "excerpt": "candidate", "term": "candidate"}),
+                json!({"address": "Other/1", "title": "candidate", "excerpt": "candidate", "term": "candidate", "body": "candidate", "links": ["Book/1"]}),
+                json!({"address": "Book/3", "links": ["Book/2"]}),
+            ],
+            prose_structure_addresses: vec!["Book/1".into(), "Other/1".into()],
+            named_term_addresses: vec!["Book/1".into(), "Other/1".into(), "Other/2".into()],
+            cited_list_addresses: vec!["Book/1".into(), "Other/1".into(), "Book/2".into(), "Book/3".into()],
+            ..WorkspaceFacts::default()
+        };
+        let full = [
+            json!({"address": "Book/1", "title": "full", "body": "full"}),
+            json!({"address": "Book/2", "type": "cited", "restatement": false, "body": "cited body"}),
+            json!({"address": "Book/3", "title": "full without a body overlay", "body": "full prose"}),
+        ];
+        let workspace = facts.bake(&base, &positions).unwrap();
+        let overrides = scoped_graph(&base, &positions, &full, &endpoints, &workspace).unwrap();
+        assert_eq!(overrides.len(), 4);
+        let graph = workspace.graph_rows(&base, &overrides);
+        let expected = json!([
+            {"address": "Book/1", "title": "full", "excerpt": "candidate", "body": "full", "term": "candidate"},
+            {"address": "Other/1", "title": "candidate", "excerpt": "本卡是《》的结构卡", "term": "x", "body": "| 编号 | 文献 |", "edge": "side", "links": ["Book/1"]},
+            {"address": "Book/2", "type": "cited", "restatement": false, "body": "cited body"},
+            {"address": "~1", "kind": "connection"},
+            {"address": "Other/2", "title": "untouched Term", "term": "x"},
+            {"address": "Book/3", "title": "full without a body overlay", "restatement": false, "links": ["Book/2"]},
+        ]);
+        assert_eq!(serde_json::to_string(&graph).unwrap(), expected.to_string());
+        assert!(std::ptr::eq(graph[3], &base[3]));
+        assert!(std::ptr::eq(graph[4], &workspace.global_rows[&4]));
+        assert_eq!(base, original);
+    }
 
     #[test]
     fn audit_batches_by_tree_and_preserves_head_order_with_or_without_bulk_support() {
@@ -1789,22 +2065,24 @@ mod tests {
         let read = [Some(json!({ "cards": [] })), None, Some(json!({ "cards": [] }))];
         let complete = read.iter().all(Option::is_some) && read.len() == trees.len();
         assert!(!complete);
+        let graph: Vec<&Value> = cards.iter().collect();
         let promoted = HashMap::new();
-        let b = bridge_counts(&cards, None, &promoted, &index, complete, "New2026");
+        let b = bridge_counts(&graph, None, &promoted, &index, complete, "New2026");
         assert_eq!(b["complete"], json!(false));
         assert!(b["island"].is_null());
         // The same graph read in full: one Bridge out of New2026, one into Old2020, and Lone2030 is an island.
-        let b = bridge_counts(&cards, None, &promoted, &index, true, "New2026");
+        let b = bridge_counts(&graph, None, &promoted, &index, true, "New2026");
         assert_eq!(b["out"]["books"]["Old2020"], json!(1));
         assert_eq!(b["island"], json!(false));
-        assert_eq!(bridge_counts(&cards, None, &promoted, &index, true, "Old2020")["in"]["books"]["New2026"], json!(1));
-        let lone = bridge_counts(&cards, None, &promoted, &index, true, "Lone2030");
+        assert_eq!(bridge_counts(&graph, None, &promoted, &index, true, "Old2020")["in"]["books"]["New2026"], json!(1));
+        let lone = bridge_counts(&graph, None, &promoted, &index, true, "Lone2030");
         assert_eq!(lone["island"], json!(true));
         assert!(lone["peers"].as_i64().unwrap() > 0);
         // A book alone: no peers, so not an island.
         let alone: Vec<Value> = cards.iter().filter(|c| field(c, "tree") == "Lone2030").cloned().collect();
         let index = book_of::book_index(&trees, &alone);
-        let b = bridge_counts(&alone, None, &promoted, &index, true, "Lone2030");
+        let graph: Vec<&Value> = alone.iter().collect();
+        let b = bridge_counts(&graph, None, &promoted, &index, true, "Lone2030");
         assert!(b["island"].is_null());
         assert_eq!(b["peers"], json!(0));
     }
@@ -1852,19 +2130,26 @@ mod tests {
         }
         edges.push(edges[0].clone());
         let full = cards.iter().filter(|c| c["tree"] == "New2026").cloned().collect::<Vec<_>>();
-        let view = json!({"external_endpoints": [], "structure_candidates": [{
-            "address": "Old2020/1|b", "tree": "Old2020", "parent_address": "Old2020/1", "edge": "side",
-            "links": [source, "Old2020/1", "Old2020/2", "Old2020/3"],
-        }]});
+        let facts = WorkspaceFacts {
+            structure_candidates: vec![json!({
+                "address": "Old2020/1|b", "tree": "Old2020", "parent_address": "Old2020/1", "edge": "side",
+                "links": [source, "Old2020/1", "Old2020/2", "Old2020/3"],
+            })],
+            ..WorkspaceFacts::default()
+        };
         let parts = HashSet::from(["0/2".to_owned()]);
         let global = book_of::book_index_with_parts(&trees, &cards, &parts);
-        let metadata = scoped_graph(&mut trees, &full, &view).unwrap();
+        let (base_rows, positions) = flatten_title_rows(&mut trees);
+        let workspace = facts.bake(&base_rows, &positions).unwrap();
+        let overrides = scoped_graph(&base_rows, &positions, &full, &[], &workspace).unwrap();
+        let metadata = workspace.graph_rows(&base_rows, &overrides);
         let scoped = book_of::book_index_with_parts(&trees, &metadata, &parts);
         assert_eq!(global.category, scoped.category);
         assert_eq!(global.book_of, scoped.book_of);
         let promoted = HashMap::new();
         let actual = bridge_counts(&metadata, Some(&edges), &promoted, &scoped, true, "New2026");
-        let expected = bridge_counts(&cards, None, &promoted, &global, true, "New2026");
+        let graph: Vec<&Value> = cards.iter().collect();
+        let expected = bridge_counts(&graph, None, &promoted, &global, true, "New2026");
         assert_eq!(ps::json_compact(&actual), ps::json_compact(&expected));
         assert_eq!(actual["out"], json!({"books":{"Old2020":1}, "human":0, "unattributed":0}));
         assert_eq!(actual["in"], json!({"books":{}, "human":1, "unattributed":1}));

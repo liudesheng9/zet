@@ -113,6 +113,7 @@ pub fn begin_batch_pool() {
 
 /// Drains and shuts down any pooled `Zt` client and clears cached service observation.
 pub fn drain_batch_pool() {
+    crate::audit::clear_global_snapshot();
     POOL_ENABLED.with(|enabled| enabled.set(false));
     POOL.with(|cell| {
         drop(cell.borrow_mut().take());
@@ -122,6 +123,7 @@ pub fn drain_batch_pool() {
 
 /// Evicts any pooled `Zt` client and clears cached service observation (used before transport retry).
 pub fn evict_pooled() {
+    crate::audit::clear_global_snapshot();
     POOL.with(|cell| {
         drop(cell.borrow_mut().take());
     });

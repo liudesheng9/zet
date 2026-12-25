@@ -487,7 +487,7 @@ pub(crate) fn plan_with(zt: &mut crate::zt::Zt, p: &Params, quiet: bool) -> Resu
     // for the computed Term structure. `get_tree` is deliberately not used: it parses every body
     // strictly and would refuse the whole tree on one malformed macro, while this pass must name
     // the Card that needs correction and plan the rest.
-    let titles = zt.call("export_titles", json!({"zone": "literature"}))?;
+    let titles = read_book_titles(zt, &key)?;
     ensure_book_tree(&titles, &key)?;
     let addresses = tree_addresses(&titles, &key);
     let read = zt.cards(&addresses, "text")?;
@@ -525,6 +525,36 @@ pub(crate) fn plan_with(zt: &mut crate::zt::Zt, p: &Params, quiet: bool) -> Resu
         util::print_line(&canon::canonical_json(&built.summary))?;
     }
     Ok(built.summary)
+}
+
+pub(crate) fn read_book_titles(zt: &mut crate::zt::Zt, key: &str) -> Result<Value> {
+    read_book_titles_with(key, |tool, args| zt.call(tool, args))
+}
+
+fn read_book_titles_with(key: &str, call: impl FnOnce(&str, Value) -> Result<Value>) -> Result<Value> {
+    if is_topic_tree(key) {
+        bail!("`{key}` is a topic tree, not a Literature tree; the pass is Literature-scoped");
+    }
+    let titles = match call("export_titles", json!({"tree": key, "zone": "literature"})) {
+        Err(err) => {
+            let message = err.to_string();
+            let message = message.strip_prefix("zt: ").unwrap_or(&message);
+            let head = key.split('/').next().unwrap_or(key);
+            if message == format!("Tree {key} does not exist")
+                || message == format!("tree `{key}` does not exist")
+                || message == format!("tree `{head}` does not exist")
+            {
+                bail!("tree `{key}` does not exist");
+            }
+            return Err(err);
+        }
+        Ok(titles) => titles,
+    };
+    let rows = titles["titles"].as_array().context("the title read carries no titles")?;
+    if titles["complete"] != true || titles["count"].as_u64() != Some(rows.len() as u64) {
+        bail!("incomplete title export: completeness or count mismatch");
+    }
+    Ok(titles)
 }
 
 /// One Literature tree in the agent Workspace, read as this book. The checks run before the Term
@@ -1376,6 +1406,54 @@ fn card_faults_of(plan: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn book_title_read_translates_only_exact_missing_tree_errors() {
+        let key = "Book/1";
+        for prefix in ["", "zt: "] {
+            for message in ["Tree Book/1 does not exist", "tree `Book/1` does not exist", "tree `Book` does not exist"] {
+                let err = read_book_titles_with(key, |tool, args| {
+                    assert_eq!(tool, "export_titles");
+                    assert_eq!(args, json!({"tree": key, "zone": "literature"}));
+                    bail!("{prefix}{message}");
+                }).unwrap_err();
+                assert_eq!(err.to_string(), "tree `Book/1` does not exist");
+            }
+        }
+        for message in ["zt mcp closed", "zt: database is locked", "zt: read_limit",
+            "zt: tree `Other` does not exist", "zt: Tree Book/1 does not exist (database error)"] {
+            let err = read_book_titles_with(key, |_, _| bail!("{message}")).unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn book_title_read_rejects_incomplete_exports_and_count_mismatches() {
+        for (complete, count) in [(false, 1), (true, 0), (true, 2)] {
+            let err = read_book_titles_with("Book", |_, _| Ok(json!({
+                "titles": [{"address": "Book"}], "complete": complete, "count": count,
+            }))).unwrap_err();
+            assert_eq!(err.to_string(), "incomplete title export: completeness or count mismatch");
+        }
+        let err = read_book_titles_with("Book", |_, _| Ok(json!({"complete": true, "count": 0})))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "the title read carries no titles");
+    }
+
+    #[test]
+    fn book_title_read_refuses_topics_before_rpc_and_preserves_human_workspace_refusal() {
+        let err = read_book_titles_with("17", |_, _| panic!("Topic key reached MCP")).unwrap_err();
+        assert_eq!(err.to_string(), "`17` is a topic tree, not a Literature tree; the pass is Literature-scoped");
+
+        let titles = read_book_titles_with("HumanBook", |tool, args| {
+            assert_eq!(tool, "export_titles");
+            assert_eq!(args, json!({"tree": "HumanBook", "zone": "literature"}));
+            Ok(json!({"complete": true, "count": 1,
+                "titles": [{"address": "HumanBook", "tree": "HumanBook", "workspace": "human"}]}))
+        }).unwrap();
+        let err = ensure_book_tree(&titles, "HumanBook").unwrap_err();
+        assert_eq!(err.to_string(), "the book tree `HumanBook` is in the human Workspace; the pass changes only the agent Workspace");
+    }
 
     #[test]
     fn unlinked_turns_each_term_link_back_into_its_label() {

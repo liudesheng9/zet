@@ -444,16 +444,19 @@ pub(crate) fn set(
 /// Folgezettel order: numbers by value, side letters by length then
 /// alphabet, so `3/2|b` comes before `3/2|aa` and `3/10` after `3/9`.
 pub(crate) fn address_order(a: &str, b: &str) -> Ordering {
-    fn segments(address: &str) -> Vec<(u8, u64, &str)> {
-        address
-            .split(['/', '|'])
-            .map(|segment| match segment.parse::<u64>() {
-                Ok(number) => (0, number, ""),
-                Err(_) => (1, segment.len() as u64, segment),
-            })
-            .collect()
-    }
-    segments(a).cmp(&segments(b)).then_with(|| a.cmp(b))
+    address_sort_key(a).cmp(&address_sort_key(b))
+}
+
+/// The segment order and raw-address tie-break used by both individual comparisons and bulk sorts.
+pub(crate) fn address_sort_key(address: &str) -> (Vec<(u8, u64, &str)>, &str) {
+    let segments = address
+        .split(['/', '|'])
+        .map(|segment| match segment.parse::<u64>() {
+            Ok(number) => (0, number, ""),
+            Err(_) => (1, segment.len() as u64, segment),
+        })
+        .collect();
+    (segments, address)
 }
 
 /// What a Link says about the Card it names. ZT reads it from the words its
@@ -2965,6 +2968,26 @@ fn build_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_address_keys_preserve_folgezettel_and_raw_tie_break_order() {
+        let natural = [
+            "3/02", "3/2", "3/2|a|1", "3/2|b", "3/2|aa", "3/9", "3/10",
+            "A", "A/9", "A/10", "AA", "~1#4", "~1#10", "LongBook",
+        ];
+        let edge_cases = [
+            "3/+2", "3/02", "3/2", "3|2", "3/2|", "3/18446744073709551615",
+            "3/abc", "3/字", "3/18446744073709551616", "",
+        ];
+        for expected in [natural.as_slice(), edge_cases.as_slice()] {
+            let mut addresses: Vec<_> = expected.iter().rev().copied().collect();
+            let mut compared = addresses.clone();
+            compared.sort_by(|a, b| address_order(a, b));
+            addresses.sort_by_cached_key(|&address| address_sort_key(address));
+            assert_eq!(addresses.as_slice(), expected);
+            assert_eq!(addresses, compared);
+        }
+    }
 
     // hansen2021demand/5|c|e|a|4 on the box after term-relink: the board showed the macro.
     #[test]

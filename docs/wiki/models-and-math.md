@@ -12,7 +12,7 @@ paths:
   - "tests/term_reasoning.rs"
   - "scripts/model-imports/**"
 synced: cbd3c82ebe3b
-updated: 2026-12-08
+updated: 2026-12-25
 ---
 
 # Model structure and math units
@@ -150,7 +150,7 @@ Control enters at `structure(address, by_address, parsed, inbound)`. It finds th
 | `read_links` | `fn(body: &str, name: impl Fn(&str) -> String) -> Vec<LinkRead>` | Every Link of a body, in order. `LinkRead { target, kind: RelationKind, note, form: LinkForm }`; `note` is the sentence with each Link replaced by `「name(target)」`, at most 140 characters. A Term use (`form: Term`) names its head's address and carries `RelationKind::Term`. Model relations and neighbours use the ordinary Links. Returns empty on a body `LinkBody` cannot parse. |
 | `RelationKind` | `enum { RestsOn, Illustrates, Contrasts, Relaxes, Corresponds, Objects, Specializes, Refers }`; `id()` gives `rests-on`, `illustrates`, `contrasts`, `relaxes`, `corresponds`, `objects`, `specializes`, `refers` | |
 | `RELATION_KINDS` | `[(RelationKind, &str, &[&str]); 8]` | Each kind, its meaning, and its cue words (see "Behaviour"). |
-| `address_order` | `fn(&str, &str) -> Ordering` | Folgezettel order: numbers by value, side letters by length then alphabet (`3/2` < `3/2|a|1` < `3/2|b` < `3/2|aa` < `3/9` < `3/10`). Used also by `src/place.rs` and `src/hub.rs`. |
+| `address_order` / `address_sort_key` | `fn(&str, &str) -> Ordering` / `fn(&str) -> AddressSortKey<'_>` | Folgezettel order: numbers by value, side letters by length then alphabet (`3/2` < `3/2|a|1` < `3/2|b` < `3/2|aa` < `3/9` < `3/10`), with raw-address tie-break. `address_sort_key` precomputes the borrowed segment key once per row for bulk sorts such as `read::titles` (Phase 3A `P3-1E`). Used also by `src/place.rs` and `src/hub.rs`. |
 | `is_derivation` | `fn(&Facet) -> bool` | The facet starts with `推导` or, in lower case, `derivation`. |
 | `math::is_unit_head` | `fn(&Card) -> bool` | A Model Card without a facet whose form is a unit form. |
 | `math::is_notation_table` | `fn(title: &str) -> bool` | The title starts with `符号表` or, in lower case, `notation`. |

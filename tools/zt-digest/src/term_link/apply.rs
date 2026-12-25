@@ -37,7 +37,7 @@
 
 use super::{
     APPLY, APPLY_MD, Params, PLAN, PLAN_SCHEMA, PREVIEW, SYNTAX_VERSION, book_key, build_plan,
-    card_id, counts_of, ensure_book_tree, preview_of, tree_addresses,
+    card_id, counts_of, ensure_book_tree, preview_of, read_book_titles, tree_addresses,
 };
 use crate::calls;
 use crate::canon;
@@ -169,7 +169,7 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
     let mut frozen_params = p.clone();
     frozen_params.occurrences = occurrences_of(&frozen.plan)?;
     frozen_params.cards = cards_of(&frozen.plan);
-    let titles = zt.call("export_titles", json!({"zone": "literature"}))?;
+    let titles = read_book_titles(zt, &key)?;
     ensure_book_tree(&titles, &key)?;
     let addresses = tree_addresses(&titles, &key);
     let read = zt.cards(&addresses, "text")?;
