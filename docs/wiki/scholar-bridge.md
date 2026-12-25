@@ -4,6 +4,7 @@ title: Scholar Archive bridge and artifacts
 paths:
   - "src/scholar.rs"
   - "src/artifact.rs"
+  - "src/artifact_cli.rs"
   - "tests/scholar_bridge.rs"
 synced: fe5d77864def
 updated: 2026-10-17
@@ -26,7 +27,7 @@ This block is ZET's half of the **Scholar Archive bridge**: the authenticated, r
 | | |
 |---|---|
 | Entry points | `scholar::run_cli` (the `zt scholar ...` command, dispatched from `src/main.rs`); `scholar::Bridge::connect` and its methods `hello`, `call`, `sql`, `file`, `artifact`, `export`, `document`; `scholar::keep_artifact`, `scholar::keep_figures`; `scholar::document_target`, `scholar::document_markdown`, `scholar::export_path`, `scholar::READ_TOOLS`, `scholar::DOCUMENT_SCHEME`; `scholar::pair`, `scholar::unpair`; `artifact::store`, `read`, `path`, `source`, `sniff`, `references`, `missing`, `require_present`, `is_digest`, `sha256_hex`, `SCHEME` |
-| Key files | `src/scholar.rs` — credential, signing, the `Bridge` client, figure and document helpers, the `zt scholar` command, unit tests with the known-answer vectors; `src/artifact.rs` — the content-addressed artifact store and the `artifact:` address scanner, with unit tests; `tests/scholar_bridge.rs` — end-to-end tests against a fake signing archive and a fake `scholar-archive` command; `docs/scholar-archive-bridge-design.md` — the protocol specification shared with Scholar Archive |
+| Key files | `src/scholar.rs` — credential, signing, the `Bridge` client, figure and document helpers, the `zt scholar` command, unit tests with the known-answer vectors; `src/artifact.rs` — the content-addressed artifact store and the `artifact:` address scanner, with unit tests; `src/artifact_cli.rs` — local image add, status and occurrence report, and confirmed prune; `tests/scholar_bridge.rs` — end-to-end tests against a fake signing archive and a fake `scholar-archive` command; `docs/scholar-archive-bridge-design.md` — the protocol specification shared with Scholar Archive |
 | Depends on | [Service, CLI and storage](service-and-cli.md) (`crate::config_file`, `crate::require_archive_root`); the external Scholar Archive server (`POST /bridge/v1/{action}`, `GET /api/status`) and its `scholar-archive` command (`bridge pair`, `bridge revoke`, `start`); crates `hmac` 0.12, `sha2` 0.10, `ureq` 2.12 (no default features: plain HTTP only), `getrandom` 0.4, `serde_json`, `anyhow` (`Cargo.toml`) |
 | Used by | [MCP server](mcp-server.md) (`src/mcp.rs`: the six `scholar_archive_*` tools and text validation through `src/ops.rs`); [GUI](gui.md) (`src/gui.rs`, `src/gui/document.rs`: artifact serving, figure picker, Document links, reading page); [Service, CLI and storage](service-and-cli.md) (`src/main.rs` routes `zt scholar`; `src/dump.rs` copies artifacts into `zt dp` archives); [Digest scripts](digest-scripts.md) (through the `zt scholar` command) |
 | Tests | `src/scholar.rs` (`mod tests`), `src/artifact.rs` (`mod tests`), `tests/scholar_bridge.rs` |
@@ -41,8 +42,8 @@ This block is ZET's half of the **Scholar Archive bridge**: the authenticated, r
 - `Read tool` — one of the 18 Scholar Archive MCP tools the bridge forwards through `call`, listed in `READ_TOOLS`; any other tool name is refused in ZET before a request is sent (`Bridge::call`).
 - `Answer` — one verified archive answer: body bytes plus headers, with `json()` and `header(name)` (`src/scholar.rs`).
 - `Failure` — the private classification of a failed send: `Offline` (transport error), `NotPaired` (HTTP 401), `Other` (`src/scholar.rs`).
-- `Artifact` — an image a Card shows: a figure, table, or cover from a Work's Markdown, addressed by the SHA-256 of its bytes, kept once in `artifacts/`; it belongs to no Card and never changes (`CONTEXT.md`, `src/artifact.rs`).
-- `Artifact address` — `artifact:<64 lowercase hex>` inside Markdown image syntax: `![caption](artifact:<sha256>)` (`artifact::SCHEME`, `scholar::figure_markdown`).
+- `Artifact` — a local or Scholar Archive image addressed by the SHA-256 of its bytes and kept once in `artifacts/` (`CONTEXT.md`, `src/artifact.rs`).
+- `Artifact address` — `artifact:<64 lowercase hex>` inside `![caption](artifact:<sha256>)`. The shared `artifact::figure_markdown` encodes plain-text captions canonically, including `&amp;`, `&#91;` and `&#93;`. It limits captions to 1,024 Unicode scalar values.
 - `Source record` — `artifacts/<sha256>.json`, which says where an artifact came from (`artifact::store`, `artifact::source`).
 - `Document link` — `[label](scholar:<file_id>)` with an optional fragment such as `#page=12`: a reference to a whole Scholar Archive document; not a Link, no Reverse link, no copy in the archive (`CONTEXT.md`, `scholar::document_target`).
 - `Document` — a Scholar Archive document as ZET holds it: `file_id`, `kind`, `name`, `relative_path` (below the archive's `files/`), and `path` (the verified copy in ZET's cache) (`src/scholar.rs`).
@@ -138,7 +139,7 @@ All are `pub(crate)`.
 | `DOCUMENT_SCHEME` | `const DOCUMENT_SCHEME: &str = "scholar:"` | — |
 | `document_target` | `fn document_target(dest: &str) -> Option<(u64, Option<&str>)>` | the file id (1 to 18 digits, greater than 0) and a fragment kept only when it is 1 to 64 characters of `[A-Za-z0-9=._-&]`; any other fragment is dropped, not refused |
 | `document_markdown` | `fn document_markdown(label: &str, file_id: u64) -> String` | `[label](scholar:<id>)` with newlines turned to spaces and `[`/`]` to `(`/`)` |
-| `figure_markdown` (private) | `fn figure_markdown(caption: &str, digest: &str) -> String` | `![caption](artifact:<sha256>)`, with the same caption cleaning |
+| `figure_markdown` (private) | `fn figure_markdown(caption: &str, digest: &str) -> Result<String>` | Calls `artifact::figure_markdown` for canonical caption encoding. |
 
 ### Artifact store (`src/artifact.rs`)
 
@@ -150,14 +151,13 @@ All are `pub(crate)`; `root` is the archive root.
 | `folder` | `fn folder(root: &Path) -> PathBuf` | `<root>/artifacts` |
 | `is_digest` | `fn is_digest(text: &str) -> bool` | exactly 64 characters of `0-9a-f` (lowercase only) |
 | `sha256_hex` | `fn sha256_hex(bytes: &[u8]) -> String` | lowercase hex SHA-256 |
-| `sniff` | `fn sniff(bytes: &[u8]) -> Option<(&'static str, &'static str)>` | `(extension, media type)` by magic bytes: PNG, JPEG, GIF87a/89a, WebP (`RIFF....WEBP`), BMP (`BM`), else SVG when the first 1024 bytes contain `<svg` (case-insensitive) |
-| `path` | `fn path(root: &Path, digest: &str) -> Option<PathBuf>` | the first existing `<digest>.<ext>` in the order png, jpg, gif, webp, svg, bmp; `None` for a non-digest (so `../x` cannot escape) |
-| `read` | `fn read(root: &Path, digest: &str) -> Option<(Vec<u8>, &'static str)>` | the bytes and media type, only when the bytes sniff as an image and hash back to `digest` |
-| `store` | `fn store(root: &Path, bytes: &[u8], source: &Value) -> Result<String>` | writes `<digest>.<ext>` once (temp file then rename) and always rewrites `<digest>.json`; returns the digest. Error: `an artifact must be a PNG, JPEG, GIF, WebP, SVG, or BMP image` |
+| `validate_image`, `sniff` | bytes and, for `validate_image`, a byte limit | Bounded format validation for PNG, JPEG, GIF, WebP, BMP and static SVG. `sniff` projects the validated extension and media type. |
+| `verify`, `path`, `read` | archive root and digest | Verified availability, verified blob path, or verified bytes and media type. Conflicting extensions for a digest are reported as corruption. |
+| `store_validated`, `store` | root, bytes, source, and an input limit for `store_validated` | Commits the verified blob and merged source record. `store_validated` returns digest, image metadata and deduplication status. `store` uses the 16 MiB limit and returns the digest. |
 | `source` | `fn source(root: &Path, digest: &str) -> Option<Value>` | the `source` field of `<digest>.json` |
 | `references` | `fn references(body: &str) -> Vec<String>` | distinct valid digests from authored Markdown image destinations, in first appearance order |
-| `missing` | `fn missing(root: &Path, body: &str) -> Vec<String>` | distinct malformed suffixes or valid digests with no stored image |
-| `require_present` | `fn require_present(root: &Path, text: &str) -> Result<()>` | reports the first malformed or missing artifact image. A digest must use exactly 64 lowercase ASCII hex digits. An absent image error names `scholar_archive_artifact`. |
+| `missing` | `fn missing(root: &Path, body: &str) -> Vec<String>` | distinct malformed, missing or corrupt artifact references |
+| `require_present_with_ratchet` | root, prior text, proposed text, optional digest cache | Requires every newly referenced digest to be present. Reports malformed, missing and corrupt references. |
 
 ### MCP tools that use this block (defined in `src/mcp.rs`)
 
@@ -259,10 +259,10 @@ The bridge's one write is the action `explanations`, on the owner's decision of 
 
 ### Storing and reading an artifact (`artifact::store`, `artifact::read`)
 
-1. `store` sniffs the format (refusing non-images), computes the digest, creates `artifacts/`.
-2. When `<digest>.<ext>` is absent it writes `.<digest>.tmp` and renames it; an existing file is never rewritten.
-3. It always writes `<digest>.json` = `{ sha256, bytes, file, source }`, so a second store of the same bytes replaces the source record.
-4. `read` finds the file with `path`, sniffs it, and returns it only when its SHA-256 equals the requested digest. The GUI serves only through `read`.
+1. `store_validated` bounds the bytes, checks the container and dimensions, then hashes the image. The general limit is 16 MiB and the MCP inline limit is 4 MiB decoded. Raster images are limited to 16,384 pixels per side and 32 megapixels.
+2. Static SVG is validated as XML with a bounded element count and nesting depth. The validator accepts standard namespaces and fragment references and rejects DTDs, scripts, event attributes, animation, foreign content and external resources.
+3. Under the exclusive `zt.artifacts.lock`, the store publishes the blob and sidecar by rename. A byte-identical store refreshes the blob's mtime for the prune age threshold. Scholar provenance takes precedence over local. A new Scholar record replaces a valid prior Scholar record, and sidecar repair retains usable Scholar provenance.
+4. `ArtifactStatus` distinguishes `Present` (verified format and hash), `Missing` (no candidate) and `Corrupt` (a candidate exists but fails verification). `read` serves the verified bytes.
 
 ### Rules the code keeps
 
@@ -271,7 +271,7 @@ The bridge's one write is the action `explanations`, on the owner's decision of 
 - Every non-401 answer, errors included, must be signed over this request's nonce; ZET never trusts an unsigned body.
 - `file` and `artifact` bodies are additionally checked against `X-Zet-Bridge-File-Sha256`.
 - An artifact address is a lowercase 64-hex digest; `path`, `read`, and `source` return `None` for anything else, which also stops path traversal.
-- Only the MCP server enforces `require_present`; the GUI and the Session can save a Card showing an artifact ZET lacks, and the GUI renders it as a figure whose image fails to load (`figure_html` in `src/gui.rs`).
+- The write-time check requires verified availability for new references and permits a body edit to preserve, replace or remove a legacy unavailable reference. See [Card operations](card-operations.md).
 - Recovery happens at most once per kind per `request` call: one server start, one re-pair.
 - There is no concurrency control in the bridge: each caller makes its own `Bridge`. Two parallel first uses may both run `bridge pair`; pairing again returns the same credential (`docs/scholar-archive-bridge-design.md`), and `save_credential` replaces the file by rename.
 
@@ -308,10 +308,9 @@ Both caches keep their files. Document downloads resolve the current bytes throu
 artifacts/
   86460e5d...c1.png    # the image bytes; name = SHA-256 of the bytes + sniffed extension
   86460e5d...c1.json   # source record
-  .86460e5d...c1.tmp   # only while a store is in progress
 ```
 
-Source record written by `artifact::store`, with the `source` that `keep_artifact` passes:
+The sidecar stores `sha256`, `bytes`, `file` and `source`. Local uploads use `{"kind":"local"}`. `keep_artifact` supplies the Scholar Archive source:
 
 ```json
 {
@@ -331,14 +330,16 @@ Source record written by `artifact::store`, with the `source` that `keep_artifac
 In a Card body:
 
 ```markdown
-![FIGURE 1: GROWTH (REWEIGHTED)](artifact:86460e5d...c1)
+![FIGURE 1: GROWTH &#91;REWEIGHTED&#93;](artifact:86460e5d...c1)
 
 See the [paper's Markdown](scholar:3) and the [PDF, page 12](scholar:85#page=12).
 ```
 
 ### Garbage handling
 
-Artifacts belong to the archive. Editing or deleting a Card leaves the image and source record in `artifacts/`. `zt dp` uses `artifact::references` to copy held images from authored Markdown into the dump. It skips absent files and copies only image bytes. The next store of the same bytes can replace a stray `.<digest>.tmp` left by an interrupted write.
+Artifacts belong to the archive. `zt artifact info <sha256>` reports verified status, provenance and live Card occurrences. `zt artifact prune` prints counts and bytes in a dry run. When there are eligible artifacts, `--apply` prints the confirmation plan and the command to apply it. Confirmed `--apply` rechecks live references and deletes eligible unreferenced blobs and their sidecars. With `--move-to <dir>`, it verifies the destination copies before removing the originals. A corrupt blob or corrupt sidecar keeps the artifact out of the prune plan (`src/artifact_cli.rs`).
+
+Prune takes the edit lock before the exclusive Artifact lock. Dumps and portable exports stage verified images under the shared Artifact lock, and dumps carry valid sidecars as well.
 
 ### Wire format
 
@@ -388,6 +389,10 @@ zt scholar figure 22 nber/w1_mineru/images/a1.jpg --caption "Figure 1"
 zt scholar keep-figures 83 --min-bytes 3000 --out figs.json
 zt scholar export --scholar 7 --format bibtex --out works.bib
 zt scholar pair --rotate                      # new secret; zt scholar unpair disconnects
+zt artifact add plot.png --caption "Baseline estimates"
+zt artifact info <sha256> --json
+zt artifact prune                             # report counts and bytes
+zt artifact prune --apply                     # print the confirmation plan and apply command
 ```
 
 The book digest calls the same commands from PowerShell, for example `& $Zt scholar keep-figures $FileId --min-bytes $MinBytes --out $out` (`scripts/book-digest/figures.ps1`) and `zt scholar file $FileId` (`scripts/book-digest/attach-figures.ps1`).
@@ -413,7 +418,7 @@ crate::artifact::require_present(&root, &text)?;
 
 - **A new archive read tool.** Add its name to `READ_TOOLS` in `src/scholar.rs`. The MCP `scholar_archive_read` enum and description pick it up from the constant (`src/mcp.rs`). The Scholar Archive must also offer it through `call`; update the tool list in `docs/scholar-archive-bridge-design.md` and keep that file identical to Scholar Archive's `docs/zet-bridge.md`.
 - **A new action.** Add a typed method on `Bridge` that calls `self.request("<action>", &json!({...}))`; check any content hash header the action returns as `file` and `artifact` do. Add the action to the table in the design doc, a case to `FakeArchive` in `tests/scholar_bridge.rs`, and a `run_cli` arm with its usage text (and the catch-all usage line).
-- **A new image format.** Add `(extension, media type)` to `KINDS` and a magic-byte check to `sniff` in `src/artifact.rs`; `path` searches `KINDS` in order, so existing files keep resolving.
+- **Adding an image format.** Add its extension, media type and bounded validator in `src/artifact.rs` and update the portable viewer's media-type allowlist.
 
 ## Testing
 
@@ -437,14 +442,14 @@ What they cover:
 | `a_document_link_names_a_file_and_maybe_a_page` | `src/scholar.rs` | `document_target` ids and fragments, an unsafe fragment dropped, bad addresses refused; `document_markdown` cleaning |
 | `decodes_url_safe_base64_names` | `src/scholar.rs` | `base64_url_decode` with ASCII and Unicode names |
 | `refuses_answers_not_signed_by_the_paired_archive` | `src/scholar.rs` | `Bridge::with` against a `tiny_http` server with a bad signature |
-| `an_image_is_kept_once_by_its_content_and_read_back_verified` | `src/artifact.rs` | `store` idempotence, source record replaced, `read` verifies, `path` refuses `../secret`, non-image refused |
-| `a_body_names_its_artifacts_and_only_held_ones_pass` | `src/artifact.rs` | `references` order and dedupe, short digests ignored, `missing`, `require_present` |
-| `formats_are_recognized_by_their_bytes` | `src/artifact.rs` | `sniff` for JPEG, GIF, WebP, SVG; PDF refused |
+| `verifies_and_repairs_blobs_and_rejects_extension_conflicts` | `src/artifact.rs` | Verifies hashes and format, repairs a damaged blob, and reports extension conflicts. |
+| `reference_ratchet_allows_legacy_damage_and_checks_new_digests` | `src/artifact.rs` | Permits retained legacy damage and refuses newly referenced missing or corrupt digests. |
+| `recognizes_complete_images_and_dimensions` | `src/artifact.rs` | Verifies supported image containers and reads dimensions. |
 | `zet_pairs_itself_then_reads_works_sql_and_documents` | `tests/scholar_bridge.rs` | first `zt scholar call` pairs through the fake command; `sql`, `file` (name from base64 header, bytes on disk), `zt scholar` status |
 | `write_tools_are_refused_before_anything_is_sent` | `tests/scholar_bridge.rs` | `update_work`, `apply_archive_operations`, `backup_database`, `start_archive` refused; the fake archive saw no request |
 | `answers_not_signed_by_the_paired_archive_are_refused` | `tests/scholar_bridge.rs` | a tampering fake archive is refused through the CLI |
 | `zt_mcp_offers_the_bridge_as_read_only_tools` | `tests/scholar_bridge.rs` | six `scholar_archive_*` tools, `readOnlyHint` true for all but `scholar_archive_artifact`; `read`, `file` text, a refused write tool |
-| `a_card_shows_a_figure_only_after_zet_keeps_it_from_the_archive` | `tests/scholar_bridge.rs` | `zt up` with `ZT_GUI_PORT=0`; `create_topic` refused with an unknown artifact, `scholar_archive_artifact` stores `artifacts/<sha>.png` and its record, caption brackets cleaned, then `create_topic` succeeds |
+| `a_card_shows_a_figure_only_after_zet_keeps_it_from_the_archive` | `tests/scholar_bridge.rs` | Refusal of an unknown artifact, storage of a valid 1 × 1 PNG and its sidecar, canonical encoding of caption brackets, then successful `create_topic`. |
 
 The integration tests set `ZT_CONFIG_DIR` to a temp folder, `ZT_SCHOLAR_ARCHIVE` to a generated `.cmd` (Windows) or `sh` script that prints the credential only for `bridge pair`, and `ZT_SCHOLAR_NO_START=1`. The `FakeArchive` checks request signatures like the real one and answers `hello`, `call`, `sql`, `file`, and `artifact`.
 
@@ -460,7 +465,7 @@ The integration tests set `ZT_CONFIG_DIR` to a temp folder, `ZT_SCHOLAR_ARCHIVE`
 - **Local only.** The credential URL must be `127.0.0.1` or `localhost`, and `ureq` is built without TLS; the trust boundary is the Windows user profile (design doc, "Trust boundary").
 - **Automatic connection.** First use pairs; a 401 re-pairs once; a transport error starts the server once. The user never runs a setup step (design doc, "Running automatically").
 - **Artifacts by content, kept by ZET.** A Card depends only on ZET's own copy, named by SHA-256, so the archive may move, rename, or drop its file (design doc, "Artifacts"; `CONTEXT.md`, "Artifact"). Documents are the opposite: a Document link keeps no copy in the archive and is fetched on demand into the cache (`CONTEXT.md`, "Document link").
-- **Card artifact images require a valid digest and a stored file.** `artifact::require_present` supplies the refusal and tells MCP callers how to fetch an absent image.
+- **A new Card image requires a verified digest.** The refusal names the local and Scholar ingestion paths for missing images.
 
 ### Pitfalls
 
@@ -469,9 +474,7 @@ The integration tests set `ZT_CONFIG_DIR` to a temp folder, `ZT_SCHOLAR_ARCHIVE`
 - **The GUI's `/api/scholar/*` calls block the GUI.** They run on the single `zt-gui` request thread (`src/gui.rs`), so a stopped archive (start plus up to 30 s wait) or a slow answer (600 s timeout) holds up every other GUI request. Only `/scholar/file/` and `/scholar/figure/` run on a thread of their own (`src/gui/document.rs`).
 - **The document cache filename is a digest.** Use `FileCopy::name` or `Document::name` for display. Files under `scholar-cache/` can have no extension.
 - **Artifact image recognition follows authored Markdown.** `src/artifact.rs` parses image destinations before the generated Reverse marker. Literal examples in code and prose, ordinary Markdown links, and generated text are outside that scan. The full image destination suffix must match the digest grammar.
-- **`artifact::path` does not verify.** It only checks that a file exists; `require_present`, `missing`, `/api/artifact` (`held`), and `zt dp` accept a damaged file. Only `artifact::read` (and so the `/artifact/` route) checks the hash.
-- **The source record keeps only the last source.** `store` rewrites `<digest>.json` on every store, so the record names the most recent Work and path that gave these bytes, not the first. The `.json` write is not atomic, unlike the image write.
-- **Nothing collects garbage.** Artifacts and cached documents and exports stay forever (see "Garbage handling").
+- **Keep the Artifact lock short.** Take it after the edit lock when both are required. Complete uploads and Scholar network reads before taking the exclusive Artifact lock.
 - **`unpair` reads revocation by string match.** It reports `revoked_by_archive: true` only when stdout contains exactly `"revoked": true` (with one space); a change in the archive's JSON formatting turns it false while the revoke still happened.
 - **`pair` needs one-line JSON.** It parses only the last stdout line starting with `{`; a pretty-printed credential would fail with `failed to parse the bridge credential`.
 - **`zt scholar sql` takes no params.** It always sends `[]`; use `scholar_archive_sql` or the Rust API for placeholders.
@@ -479,6 +482,8 @@ The integration tests set `ZT_CONFIG_DIR` to a temp folder, `ZT_SCHOLAR_ARCHIVE`
 - **Run the tests with `ZT_GUI_PORT=0`.** The figure test runs `zt up`; without it a test daemon could take the live GUI port 4717 (`tests/scholar_bridge.rs` sets it).
 
 ## Change history
+
+- `2026-12-25` — Local and Scholar images share bounded validation, verified availability, canonical captions and provenance merging. `src/artifact_cli.rs` adds `zt artifact add`, `info` and confirmed `prune`.
 
 - `2026-12-08` — `src/scholar.rs` bounds readiness probes, verifies streamed documents before publication, and reports partial figure batches. `src/artifact.rs` validates authored Markdown image destinations.
 

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use zt_check::markdown_images::without_images_or_definitions;
 
 use crate::Card;
 use crate::card_type::CardType;
@@ -170,7 +171,7 @@ pub(crate) struct Line {
     pub(crate) targets: Vec<String>,
     /// The 1-based body line the item sits on, so a report can name it.
     pub(crate) line: usize,
-    /// The authored item without its list mark: the words a member match quotes (D202).
+    /// The item's text without its list mark or images: the words a member match quotes (D202).
     pub(crate) text: String,
 }
 
@@ -184,6 +185,7 @@ pub(crate) struct Body {
 }
 
 pub(crate) fn parse_body(body: &str) -> Body {
+    let body = without_images_or_definitions(body);
     let mut parsed = Body::default();
     let mut group: Option<String> = None;
     let mut fenced = false;
@@ -326,6 +328,7 @@ pub(crate) fn register_entry_key<'a>(
 /// The term rows of a register body. The parser is deliberately tolerant: a row that breaks the
 /// grammar stays a row, so a check can name it instead of letting it vanish.
 pub(crate) fn register_rows(body: &str) -> Vec<RegisterRow> {
+    let body = without_images_or_definitions(body);
     let mut rows = Vec::new();
     let mut group: Option<String> = None;
     let mut fenced = false;
@@ -413,6 +416,7 @@ pub(crate) struct RegisterPartRow {
 /// label comes before the Link (`- A–F：[[3/1]]`) or after it (`- [[3/1]] A–F`), so a hand-written
 /// declaration and the compiler's own rows read the same.
 pub(crate) fn register_part_rows(body: &str) -> Vec<RegisterPartRow> {
+    let body = without_images_or_definitions(body);
     let mut rows = Vec::new();
     let mut group: Option<String> = None;
     let mut fenced = false;
@@ -599,6 +603,7 @@ pub(crate) fn load_bodies_batch(
 /// every row, once. A part's identity is these Links plus its place as an immediate Side successor
 /// of the register.
 pub(crate) fn register_part_targets(body: &str) -> Vec<String> {
+    let body = without_images_or_definitions(body);
     let mut group: Option<String> = None;
     let mut fenced = false;
     let mut targets = Vec::new();
@@ -838,7 +843,7 @@ fn source_evidence_with<'a>(
         }
     };
     if let Some(body) = body(address) {
-        for line in body.lines() {
+        for line in without_images_or_definitions(body).lines() {
             let line = line.trim();
             if !is_source_line(line) {
                 continue;
@@ -2621,6 +2626,15 @@ mod tests {
     }
 
     #[test]
+    fn an_image_after_a_hub_link_counts_as_no_reason() {
+        let body = format!("- [[3/2]] ![fig](artifact:{})", "a".repeat(64));
+        let parsed = parse_body(&body);
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].target, "3/2");
+        assert_eq!(reason_chars(&parsed.lines[0].reason), 0);
+    }
+
+    #[test]
     fn a_member_line_with_a_malformed_link_is_kept_for_the_checks() {
         let parsed = parse_body("## 起点\n- [[0/1]]：第一张。\n- [[0/01]]：地址写错了。\n");
         assert_eq!(parsed.lines.len(), 2);
@@ -3182,6 +3196,25 @@ mod tests {
             .join("\n");
         let flat = archive.faults(&archive.register, "field", &format!("## Book A\n{lines}"));
         assert!(flat.contains(&"flat".to_string()), "{flat:?}");
+    }
+
+    #[test]
+    fn figures_between_hub_groups_add_no_members_or_precheck_faults() {
+        let archive = DraftArchive::new();
+        let first = "## Book A\n- [[bookA]]：多重均衡来自策略互补。";
+        let second = "## Book B\n- [[bookB]]：学习机制解释长期生产率。";
+        let original = format!("{first}\n\n{second}");
+        let digest = "a".repeat(64);
+        let figure = format!("![说明\n    ## 假分组\n    - [[3/99]]](artifact:{digest})");
+        let with_figures = format!("{first}\n\n{figure}\n\n- ![另一个 [[3/99]]](artifact:{digest})\n\n{second}");
+        let parsed = parse_body(&with_figures);
+        assert_eq!(parsed.groups, ["Book A", "Book B"]);
+        let targets = parsed.lines.iter().map(|line| line.target.as_str()).collect::<Vec<_>>();
+        assert_eq!(targets, ["bookA", "bookB"]);
+        assert_eq!(
+            archive.faults(&archive.register, "field", &with_figures),
+            archive.faults(&archive.register, "field", &original),
+        );
     }
 
     /// S17 (#118, D235-D237, S17-AC01, S17-AC02): a Spread that spans Trees becomes a field-hub

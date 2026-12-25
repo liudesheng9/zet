@@ -37,7 +37,10 @@ use serde_json::{Map, Value, json};
 /// 11 (2026-11-27, docs/math-rendering-fix-design.md): R22 and T10 also refuse `\tag`/`\tag*`
 /// inside inline math (`text::inline_tag_in_math`) and bare LaTeX outside math delimiters
 /// (`text::bare_latex_in_prose`) across body, title, and facet (plus unclosed `$` in facet).
-pub const RULE_VERSION: &str = "11";
+/// 12 (Free Card Images): content rules project Markdown images out of their input.
+/// I2 waives its lower bound for a titled, image-only Idea Card with a valid Artifact digest.
+/// R19 blocks Artifact images in titles.
+pub const RULE_VERSION: &str = "12";
 
 /// The version of the published diagnostic shape: the eight fields of
 /// `core::Diagnostic::to_json` and the `block`/`advise` and `local`/`graph`

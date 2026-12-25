@@ -4,6 +4,9 @@
 //! archive or platform binding, so the standalone checker, zt-digest, and the
 //! zt service evaluate one definition of Card legality.
 
+use crate::markdown_images::{
+    ARTIFACT_SCHEME, occurrences, without_images, without_images_or_definitions,
+};
 use crate::text::{
     TitleContext, TitleRow, Terms, bare_latex_in_prose, bigrams, book_place, broken_display,
     culture, culture_cmp, culture_starts_with, entry_section, from_utf16_form, inline_tag_in_math,
@@ -20,6 +23,7 @@ use std::sync::{Arc, LazyLock};
 
 // The rules.
 pattern!(SEMICOLON, r"[；;]");
+pattern!(FORMULA_KEY_SPACES, r"[ \t]+");
 pattern!(LIGHT_VERB, r"(进行|加以|予以|作出|做出)[㐀-鿿豈-﫿]");
 pattern!(
     NOUN_PHRASE,
@@ -81,6 +85,7 @@ pattern!(LIST_ITEM, r"^\s*([-*+]|\d+[.、)])\s+");
 /// bound, because it carries the source's argument rather than one claim.
 pub const LITERATURE_TITLE_CHARS: i64 = 60;
 pub const LITERATURE_MIN_CHARS: i64 = 80;
+pub(crate) const ARTIFACT_IN_TITLE: &str = "artifact_in_title";
 
 const HEDGES: [&str; 18] = [
     "值得注意的是",
@@ -224,7 +229,8 @@ fn corruption(body: &str, title: &str, address: &str, faults: &mut Faults) {
             seen.insert(text, (start, end));
         }
     }
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let raw = body.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = without_images_or_definitions(&raw);
     let lines: Vec<_> = normalized.split('\n').collect();
     let mut quoted = HashSet::new();
     let mut start = 0;
@@ -243,7 +249,7 @@ fn corruption(body: &str, title: &str, address: &str, faults: &mut Faults) {
     let mut math: Option<String> = None;
     let mut html_quote = 0usize;
     let mut lazy_quote = false;
-    for (index, line) in lines.iter().enumerate() {
+    for (index, (raw_line, line)) in raw.split('\n').zip(&lines).enumerate() {
         let trim = line.trim();
         if let Some((mark, length)) = fence {
             let run = trim.chars().take_while(|c| *c == mark).count();
@@ -333,13 +339,13 @@ fn corruption(body: &str, title: &str, address: &str, faults: &mut Faults) {
             lazy_quote = true;
             continue;
         }
-        if line.starts_with("    ") || line.starts_with('\t') {
+        if raw_line.starts_with("    ") || raw_line.starts_with('\t') {
             if !paragraph.is_empty() {
                 paragraph.push((index + 1, *line));
             }
             continue;
         }
-        if trim.starts_with('|') || trim.starts_with("<!--") || trim.starts_with("![") {
+        if trim.starts_with('|') || trim.starts_with("<!--") {
             flush(&mut paragraph, &mut seen, address, faults);
             continue;
         }
@@ -699,34 +705,49 @@ impl Check {
     /// R2 to R19 for one Card; returns its prose characters (I2 reads them).
     fn language(&self, card: &Value, address: &str, faults: &mut Faults) -> i64 {
         let level = self.level_of(card);
-        let title = text(prop(card, "title"));
+        let raw_title = ps_string(prop(card, "title"));
+        for image in occurrences(&raw_title)
+            .into_iter()
+            .filter(|image| image.destination.starts_with(ARTIFACT_SCHEME))
+        {
+            faults.add(
+                address,
+                "R19",
+                ARTIFACT_IN_TITLE,
+                &image.destination,
+                "the title contains an Artifact image; move the image into the body",
+            );
+        }
+        let projected_title = utf16_form(&without_images(&raw_title));
+        let title = projected_title.trim();
         let authored_body = text(prop(card, "body"));
+        let body = without_images_or_definitions(&authored_body);
         // A Term Card reports its balanced-formula fault as T10, the Term-facing label of R22
         // (design 11.3): one fault, not two labels for one predicate.
         let is_term = ps_eq(&text(prop(card, "type")), "term");
         // A Cited Card reads like a Literature note and is navigation for the referent rules (#218).
         let is_cited = ps_eq(&text(prop(card, "type")), "cited");
         let formula_rule = if is_term { "T10" } else { "R22" };
-        corruption(&authored_body, &title, address, faults);
-        if open_math(&authored_body) {
+        corruption(&authored_body, title, address, faults);
+        if open_math(&body) {
             faults.add(
                 address,
                 formula_rule,
                 "open_formula",
-                &format!("body:{authored_body}"),
+                &format!("body:{body}"),
                 "the body leaves an inline formula open (an odd number of $; write a currency as 美元 or \\$)",
             );
         }
-        if broken_display(&authored_body) {
+        if broken_display(&body) {
             faults.add(
                 address,
                 formula_rule,
                 "broken_display",
-                &format!("body:{authored_body}"),
+                &format!("body:{body}"),
                 "the body breaks a display formula: close each $$ block, keep single $ out of it, and keep every line inside it from reading as Markdown (no blank line, no line that starts with `- `, `+ `, `* `, `>`, `# ` or `1. `; write a leading minus as -x); a \\tag holds plain text, with any script in $…$ (\\tag{6-9$^{\\prime}$}); a backspace or form feed means a JSON escape ate the backslash of \\bar or \\frac",
             );
         }
-        for tag in inline_tag_in_math(&authored_body) {
+        for tag in inline_tag_in_math(&body) {
             faults.add(
                 address,
                 formula_rule,
@@ -735,7 +756,7 @@ impl Check {
                 &format!("inline formula uses {tag} (KaTeX allows \\tag only in $$...$$ display blocks; move the equation to $$...$$ or write the number as plain text)"),
             );
         }
-        for token in bare_latex_in_prose(&authored_body) {
+        for token in bare_latex_in_prose(&body) {
             faults.add(
                 address,
                 formula_rule,
@@ -791,7 +812,7 @@ impl Check {
         // A Model Card or a Model part: every size limit is twice as loose (`loosen`).
         let model = ps_eq(&text(prop(card, "type")), "model") || !facet.is_empty();
         if !title.is_empty() {
-            let measure = measure(&title);
+            let measure = measure(title);
             let limit = if literature {
                 LITERATURE_TITLE_CHARS
             } else if measure.words {
@@ -809,17 +830,17 @@ impl Check {
                     literature,
                 );
             }
-            if SEMICOLON.is_match(&plain(&title)) {
+            if SEMICOLON.is_match(&plain(title)) {
                 faults.add_row(
                     address,
                     "R12",
                     "two_claims",
-                    &title,
+                    title,
                     &format!("two claims: {title}"),
                     literature,
                 );
             }
-            if open_math(&title) {
+            if open_math(title) {
                 faults.add(
                     address,
                     formula_rule,
@@ -828,7 +849,7 @@ impl Check {
                     &format!("the title leaves an inline formula open (an odd number of $): {title}"),
                 );
             }
-            for tag in inline_tag_in_math(&title) {
+            for tag in inline_tag_in_math(title) {
                 faults.add(
                     address,
                     formula_rule,
@@ -837,7 +858,7 @@ impl Check {
                     &format!("the title's inline formula uses {tag} (KaTeX allows \\tag only in $$...$$ display blocks): {title}"),
                 );
             }
-            for token in bare_latex_in_prose(&title) {
+            for token in bare_latex_in_prose(title) {
                 faults.add(
                     address,
                     formula_rule,
@@ -865,11 +886,11 @@ impl Check {
         // part's title per line), not authored prose: each title is checked as its part's own title. On
         // grossman2002integration trials 10 and 11 a long Derivation facet made a 结构 line an R2 fault in a done
         // Model Card that the bounded correction may not reopen.
-        let structure = structure_lines(&text(prop(card, "body")));
+        let structure = structure_lines(&authored_body);
         // The **直觉** section (是什么 / 为什么需要 / 怎样进入模型) explains a setting or 定义 part, like 思路 and
         // 解读 explain a derivation: the owner (2026-11-11) keeps it, header included, outside R13.
         let mut intuition = false;
-        for line in prose_lines(&text(prop(card, "body"))) {
+        for line in prose_lines(&authored_body) {
             if structure.contains(line.text.trim()) {
                 continue;
             }
@@ -2075,23 +2096,15 @@ impl Check {
                     literature,
                 );
             }
-            if is(&["idea"]) && literature {
-                // A note carries the source's argument, so only a body too thin to hold one is
-                // advised, and no upper bound applies.
+            if is(&["idea"]) {
                 let size = prose_chars.get(&key(&address)).copied().unwrap_or(0);
-                if size < LITERATURE_MIN_CHARS {
-                    faults.add_row(
-                        &address,
-                        "I2",
-                        "idea_size",
-                        &format!("{size} characters < {LITERATURE_MIN_CHARS}"),
-                        &format!("({size} characters < {LITERATURE_MIN_CHARS}) merge candidate"),
-                        literature,
-                    );
-                }
-            } else if is(&["idea"]) {
-                let size = prose_chars.get(&key(&address)).copied().unwrap_or(0);
-                if size > limits.max_idea_chars {
+                // A Literature note has its own minimum and no upper bound.
+                let min = if literature {
+                    LITERATURE_MIN_CHARS
+                } else {
+                    limits.min_idea_chars
+                };
+                if !literature && size > limits.max_idea_chars {
                     faults.add(
                         &address,
                         "I2",
@@ -2102,16 +2115,14 @@ impl Check {
                             limits.max_idea_chars
                         ),
                     );
-                } else if size < limits.min_idea_chars {
-                    faults.add(
+                } else if size < min && !image_only_idea(size, card) {
+                    faults.add_row(
                         &address,
                         "I2",
                         "idea_size",
-                        &format!("{size} characters < {}", limits.min_idea_chars),
-                        &format!(
-                            "({size} characters < {}) merge candidate",
-                            limits.min_idea_chars
-                        ),
+                        &format!("{size} characters < {min}"),
+                        &format!("({size} characters < {min}) merge candidate"),
+                        literature,
                     );
                 }
             }
@@ -2176,9 +2187,10 @@ impl Check {
                         &format!("no date in the title: {title}"),
                     );
                 }
+                let event_body = without_images_or_definitions(&body);
                 let missing = EVENT_LABELS
                     .iter()
-                    .filter(|(_, pattern)| !pattern.is_match(&body))
+                    .filter(|(_, pattern)| !pattern.is_match(&event_body))
                     .map(|(label, _)| *label)
                     .collect::<Vec<_>>();
                 if !missing.is_empty() {
@@ -2343,7 +2355,8 @@ impl Check {
             .filter(|card| ps_eq(&text(prop(card, "category")), "event"))
         {
             let title = text(prop(card, "title"));
-            let Some(year) = YEAR.find(&title) else {
+            let title = without_images(&title);
+            let Some(year) = YEAR.find(title.trim()) else {
                 continue;
             };
             let year = year.as_str().to_owned();
@@ -2352,7 +2365,7 @@ impl Check {
             events.push((
                 text(prop(card, "address")),
                 year,
-                bigrams(&title),
+                bigrams(title.trim()),
                 peers.len(),
             ));
         }
@@ -2372,6 +2385,20 @@ impl Check {
             }
         }
     }
+}
+
+fn image_only_idea(chars: i64, card: &Value) -> bool {
+    if chars != 0 || prop(card, "type").is_some_and(|kind| !ps_eq(&text(Some(kind)), "idea")) {
+        return false;
+    }
+    let title = ps_string(prop(card, "title"));
+    let body = ps_string(prop(card, "body"));
+    !without_images(&title).trim().is_empty()
+        && prop(card, "verified_artifact_image")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| occurrences(&body).iter().any(|image| image.digest.is_some()))
+        // The legacy I2 total counts Chinese characters only. An English fragment is still prose.
+        && !prose_lines(&body).iter().any(|line| WORD.is_match(&plain(&line.text)))
 }
 
 /// Whether a rule's Literature-note row turns the rule off for this entry (issue #184): the fault
@@ -2721,7 +2748,8 @@ pub fn source_evidence(card: &Value) -> Vec<String> {
         }
     }
     let mut sources: Vec<String> = Vec::new();
-    for line in text(prop(card, "body")).split('\n') {
+    let authored_body = text(prop(card, "body"));
+    for line in without_images_or_definitions(&authored_body).split('\n') {
         if !SOURCE_LINE.is_match(line.trim()) {
             continue;
         }
@@ -2789,10 +2817,8 @@ fn own_source_dependency(card: &Value, address: &str, faults: &mut Faults, liter
 /// else any text. F3: one result per Card: one `结果` label, with at most one
 /// list item under it. F4: an Idea Card links it with a kind word.
 fn finding_rules(card: &Value, address: &str, body: &str, faults: &mut Faults) {
-    let lines = body
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r'))
-        .collect::<Vec<_>>();
+    let projected = without_images_or_definitions(body);
+    let lines = projected.lines().collect::<Vec<_>>();
     let is_label = |line: &str| {
         FINDING_LABELS
             .iter()
@@ -2863,11 +2889,26 @@ fn finding_rules(card: &Value, address: &str, body: &str, faults: &mut Faults) {
             ),
         );
     } else if let Some((index, _)) = results.first() {
-        let items = lines[index + 1..]
-            .iter()
-            .take_while(|line| !line.trim().is_empty() && !is_label(line))
-            .filter(|line| LIST_ITEM.is_match(line))
-            .count();
+        let mut items = 0;
+        let mut blank_run = false;
+        let mut has_figure = false;
+        for (raw, line) in body.lines().zip(&lines).skip(index + 1) {
+            let masked = raw != *line;
+            let empty_item = masked
+                && LIST_ITEM.find(line).is_some_and(|marker| line[marker.end()..].trim().is_empty());
+            if line.trim().is_empty() || empty_item {
+                blank_run = true;
+                has_figure |= masked;
+                continue;
+            }
+            // A figure and the blank lines around it do not split a result list.
+            if (blank_run && !has_figure) || is_label(line) {
+                break;
+            }
+            blank_run = false;
+            has_figure = false;
+            items += usize::from(LIST_ITEM.is_match(line));
+        }
         if items > 1 {
             faults.add(
                 address,
@@ -2959,11 +3000,17 @@ impl Faults {
         scope: Scope,
         subcase: bool,
     ) {
+        // The image projection preserves byte offsets with spaces. The ratchet key only
+        // needs one separator per run, while the diagnostic keeps its original text and lines.
+        let key = match rule {
+            "R22" | "T10" => FORMULA_KEY_SPACES.replace_all(key, " "),
+            _ => key.into(),
+        };
         self.diagnostics.push(Diagnostic {
             address: from_utf16_form(address),
             rule: rule.to_string(),
             fault: fault.to_string(),
-            key: from_utf16_form(key),
+            key: from_utf16_form(&key),
             message: from_utf16_form(message),
             severity,
             legacy: false,
@@ -3032,6 +3079,187 @@ mod tests {
     use super::*;
     use crate::policy::{CheckReport, DEFAULT_RULES, filter_rules};
     use serde_json::json;
+
+    fn artifact_figure(caption: &str) -> String {
+        format!("![{caption}](artifact:{})", "a".repeat(64))
+    }
+
+    #[test]
+    fn common_language_rules_ignore_image_evidence_across_card_types() {
+        let figure = artifact_figure(r"平衡 $ 未闭合 \frac{1}{2} (H1)");
+        let settings = "**术语表**\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n| 均衡 | 平衡 | 稳定 | §1 |";
+        let check = Check::new(Limits::default(), false, "").with_terms(Some(settings));
+        for (kind, level, form) in [
+            ("idea", "", ""),
+            ("event", "", ""),
+            ("finding", "", ""),
+            ("hub", "", ""),
+            ("term", "", ""),
+            ("cited", "", ""),
+            ("model", "concept", ""),
+            ("model", "formal", ""),
+            ("model", "empirical", ""),
+            ("model", "formal", "theorem"),
+        ] {
+            let card = json!({
+                "address": "3/1", "title": "制度改变资源配置",
+                "type": kind, "category": kind, "level": level, "form": form,
+                "body": format!("{figure}实际陈述。\n\n{figure}\n\n另一个陈述。{figure}")
+            });
+            let found = check.report(&[card]);
+            for rule in ["R2", "R6", "R18", "R19", "R22", "T10"] {
+                assert!(!found.iter().any(|d| d.rule == rule), "{kind}/{level}/{form}: {found:#?}");
+            }
+        }
+        let long = format!("{figure}{}。", "甲".repeat(41));
+        assert_eq!(line_r2_faults(&long).len(), 1);
+        let real_rejection = json!({"address": "3/1", "body": format!("{figure}这里称它为平衡。")});
+        assert!(check.report(&[real_rejection]).iter().any(|d| d.rule == "R6"));
+        let repeated = json!({
+            "address": "3/1", "body": format!("{figure}实际陈述。\n\n实际陈述。{figure}")
+        });
+        let report = check.report(&[repeated]);
+        assert!(report.iter().any(|d| d.rule == "R18" && d.message.contains("lines 1-1 and 3-3")));
+    }
+
+    #[test]
+    fn artifact_images_in_titles_block_and_other_images_contribute_no_title_length() {
+        let figure = artifact_figure(&"图".repeat(100));
+        use crate::policy::{Change, PolicySet, Setting, Workspace};
+        let mut policies = PolicySet::new();
+        policies.change(Workspace::Agent, "R19", Change::Set(Setting::Off)).unwrap();
+        let check = Check::new(Limits::default(), false, "").with_policies(policies);
+        for markup in [figure, "![无效](artifact:bad)".to_owned()] {
+            let envelope = crate::text::split_card_text(
+                &format!("# Title {markup}\n\n正文。"),
+                crate::text::TitleMode::RequireNonEmpty,
+            ).unwrap();
+            let found = check.report(&[json!({"address": "3/1", "title": envelope.title, "body": envelope.body})]);
+            assert!(found.iter().any(|d| d.rule == "R19" && d.fault == "artifact_in_title" && d.blocking()), "{found:#?}");
+            assert!(!found.iter().any(|d| d.rule == "R12"), "{found:#?}");
+        }
+        let card = json!({
+            "address": "3/1", "title": format!("正文标题 ![{}](image.png)", "图".repeat(100)),
+            "body": "# 正文标题 ![另一幅图](other.png)\n\n实际陈述。"
+        });
+        let found = Check::new(Limits::default(), false, "").report(&[card]);
+        assert!(found.iter().any(|d| d.rule == "R19" && d.fault == "repeated_title"), "{found:#?}");
+        assert!(!found.iter().any(|d| d.rule == "R12" || d.fault == "artifact_in_title"));
+    }
+
+    #[test]
+    fn i2_waives_only_the_lower_bound_for_a_titled_image_only_idea() {
+        let figure = artifact_figure("说明");
+        let check = Check::new(Limits::default(), false, "");
+        let titled = "制度改变资源配置";
+        let reference = format!("![图][插图]\n\n[插图]: artifact:{}", "a".repeat(64));
+        for (title, body, expected_i2) in [
+            (titled, figure.clone(), false),
+            (titled, reference, false),
+            (titled, format!("{figure}五个中文字"), true),
+            (titled, format!("short {figure}"), true),
+            ("", figure.clone(), true),
+            ("![图](image.png)", figure.clone(), true),
+            (titled, "![图](https://example.com/chart.png)".into(), true),
+            (titled, "![图](artifact:invalid)".into(), true),
+            (titled, format!("{figure}{}", "甲".repeat(1000)), true),
+        ] {
+            let card = json!({
+                "address": "3/1", "type": "idea", "category": "idea", "title": title, "body": body,
+                "tree": "3", "book": "Test2026", "links": [], "kinds": [],
+                "sources": ["Test2026"], "relations": {"Test2026/2": "rests-on"}
+            });
+            let found = check.report(&[card]);
+            let has = |rule: &str| found.iter().any(|d| d.rule == rule);
+            assert_eq!(has("I2"), expected_i2, "{found:#?}");
+            assert!(has("I3") && has("I4") && has("I7"), "{found:#?}");
+        }
+    }
+
+    #[test]
+    fn i2_uses_artifact_verification_when_supplied_by_the_gate() {
+        let check = Check::new(Limits::default(), false, "");
+        for (verified, expected_i2) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let mut card = json!({
+                "address": "3/1", "type": "idea", "category": "idea", "title": "制度改变资源配置",
+                "body": artifact_figure("说明"),
+            });
+            if let Some(verified) = verified {
+                card["verified_artifact_image"] = json!(verified);
+            }
+            let report = check.report(&[card]);
+            assert_eq!(report.iter().any(|d| d.rule == "I2" && d.blocking()), expected_i2, "{report:#?}");
+        }
+    }
+
+    #[test]
+    fn caption_length_changes_keep_open_formulas_as_legacy_advice() {
+        use crate::policy::{Applicability, PolicySet, ratchet};
+
+        let check = Check::new(Limits::default(), false, "").with_policies(PolicySet::new());
+        for (kind, rule) in [("idea", "R22"), ("term", "T10")] {
+            let card = |caption| json!({
+                "address": "3/1", "workspace": "agent", "type": kind, "category": kind, "title": "均衡条件",
+                "body": format!("正文{}含未闭合公式 $x\n\n来源：原文", artifact_figure(caption)),
+            });
+            let before = card("图");
+            let proposed = card("这是一条更长的图注");
+            let old = check.report(std::slice::from_ref(&before));
+            let new = check.report(std::slice::from_ref(&proposed));
+            let is_open_formula = |d: &Diagnostic| d.rule == rule && d.fault == "open_formula";
+            let old_fault = old.iter().find(|d| is_open_formula(d)).unwrap();
+            let new_fault = new.iter().find(|d| is_open_formula(d)).unwrap();
+            assert_eq!(old_fault.key, new_fault.key);
+            assert!(new_fault.blocking());
+
+            let before_context = Applicability::of(&before);
+            let proposed_context = Applicability::of(&proposed);
+            let report = ratchet(&old, new, |d| before_context.comparable(&proposed_context, &d.rule));
+            let fault = report.diagnostics.iter().find(|d| is_open_formula(d)).unwrap();
+            assert!(fault.legacy && !fault.blocking(), "{fault:#?}");
+        }
+    }
+
+    #[test]
+    fn event_images_can_accompany_fields_but_cannot_supply_dates_or_labels() {
+        let check = Check::new(Limits::default(), false, "");
+        let fake = artifact_figure("时间：1900年\n地点：城内\n参与者：市民\n经过：开门\n来源：[[Test2026]]");
+        let event = |title: &str, body: &str| {
+            json!({"address": "3/1", "type": "event", "category": "event", "title": title, "body": body})
+        };
+        let date = artifact_figure("1900年");
+        let report = check.report(&[
+            event(&format!("会议召开 {date}"), &fake),
+            json!({"address": "3/2", "category": "event", "title": format!("会议召开 {date}"), "body": fake})
+        ]);
+        assert_eq!(report.iter().filter(|d| d.rule == "E1").count(), 2);
+        assert!(report.iter().any(|d| d.rule == "E2" && d.key == "labels:时间,地点,参与者,经过,来源"));
+        assert!(!report.iter().any(|d| d.rule == "E5"));
+        let good = format!(
+            "时间：1900年\n地点：城内\n参与者：市民\n\n{}\n\n经过：开门\n来源：[[Test2026]]",
+            artifact_figure("会议现场")
+        );
+        let report = check.report(&[event("1900年会议召开", &good)]);
+        assert!(!report.iter().any(|d| matches!(d.rule.as_str(), "E1" | "E2")), "{report:#?}");
+    }
+
+    #[test]
+    fn finding_figures_do_not_hide_a_second_result_or_create_source_evidence() {
+        let figure = artifact_figure("来源：[[Test2026]]");
+        let check = Check::new(Limits::default(), false, "");
+        let fields = "测量：收入\n数据：样本\n方法：比较\n结果：\n- 收入上升。";
+        let card = |body: String| json!({
+            "address": "3/1", "type": "finding", "category": "finding", "title": "收入上升",
+            "book": "Test2026", "body": body
+        });
+        let good = check.report(&[card(format!("{fields}\n\n- {figure}\n\n局限：样本有限\n来源：[[Test2026]]"))]);
+        assert!(!good.iter().any(|d| matches!(d.rule.as_str(), "F1" | "F2" | "F3")), "{good:#?}");
+        let bad = check.report(&[card(format!("{fields}\n\n{figure}\n\n- 工资下降。\n局限：样本有限\n来源：{figure}"))]);
+        assert!(bad.iter().any(|d| d.rule == "F3" && d.key == "2 items"), "{bad:#?}");
+        assert!(bad.iter().any(|d| d.rule == "F2"), "{bad:#?}");
+        let missing = check.report(&[card(format!("{fields}\n局限：样本有限\n{figure}"))]);
+        assert!(missing.iter().any(|d| d.rule == "F1" && d.key == "labels:来源"), "{missing:#?}");
+    }
 
     const CARD_STYLE_FIXTURE: &str =
         include_str!("../../../scripts/book-digest/tests/card-style-fixture.json");

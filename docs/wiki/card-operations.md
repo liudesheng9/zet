@@ -133,6 +133,7 @@ All items are `pub(crate)`. ZT is one binary crate, with no library API.
 | `create_literature(root, access, workspace, bibtex, text) -> Result<String>` | one BibTeX entry, Card text whose title is ignored | the Citation key | BibTeX parse errors; `Literature Card <key> already exists` (case-insensitive); Access refusal | inserts a Literature Card. Its title is always the BibTeX `title`, and only the body of `text` is kept |
 | `edit(root, access, at, text, change, base) -> Result<String>` | optional new full text, `TypeChange`, optional `base` (the stored text the caller read) | the Card's address (unchanged) | `card ... changed since it was opened; reload it and try again`; Access refusal; `only Regular Cards can be Event, Finding, Model, or Hub Cards`; `only Model Cards can have a Model facet`; `only Model parts can have an emphasis; give the Card a Model facet first`; `` `<a>` is the Model Card of N Model part(s) (...); change or move them first``; `LEVEL_NEEDS_MODEL_CARD`, `hub::LEVEL_NEEDS_HUB_CARD`, `math::FORM_NEEDS_MODEL_CARD`; link-target errors | updates text (a Literature Card keeps its BibTeX title), then type/facet/emphasis, then level, hub level, and form |
 | `edit_metadata(root, access, at, bibtex, base, confirm) -> Result<Outcome>` | a Literature Card, new BibTeX, optional `base`, optional `confirm` | `Done({"address": <key>})`, or `Confirm{"move", lines}` when the Citation key changes | `only Literature Cards have BibTeX metadata`; `` Citation key `<k>` conflicts with an existing Literature Card`` (also for a change of case only); ``Location `<loc>` already uses Citation key `<k>` ``; Access and Link-rewrite refusals | rewrites BibTeX and title. On a rename it renames the whole Literature tree, rewrites Links, and Spreads follow |
+| `edit_card_image(root, access, req) -> Result<Value>` | Card ID, optional Coordinate ID, base authored fingerprint, image index and digest, and caption, replace or remove action | `{card_id, address, changed, authored_fingerprint, archive_revision, warnings}` | Card or image changed, unavailable replacement, legacy Links in the image, Access or Home Lock refusal | Edits one authored body occurrence through the ordinary Card write transaction. |
 | `delete(root, access, at, into, confirm) -> Result<Outcome>` | Card address, optional `into` (a Card that stays and takes over the inbound Links), optional `confirm` | `Done({"deleted": n, "moved": {old: new}, "address": <parent or null>})`, or `Confirm{"delete" or the root address, lines}` | `` `<into>` is deleted too; re-point the Links to a Card that stays``; Access refusal; ``this change would rewrite Links in human workspace Card `<a>`, which is read-only for AI agents`` (from re-pointing or side compaction) | deletes the Card and its subtree (a Tree root: its whole tree), re-points Links to `into`, compacts later Side successors, Spreads drop the Cards, regenerates Reverse links |
 | `move_card(root, access, at, target, alone, confirm) -> Result<Outcome>` | Card address, `&Target`, `alone`, optional `confirm` | `Done({"address": <new>, "moved": {old: new}})`, or `Confirm{"move", lines}` | see [Move errors](#move-and-insert-errors); Access and Link-rewrite refusals | renames Locations, rewrites every Link, Spreads follow, regenerates Reverse links |
 | `insert_card(root, access, before, card_type, part, text, confirm) -> Result<Outcome>` | address of the Regular Card `before`, type, optional `Part`, text whose Links use today's addresses, optional `confirm` | `Done({"address": <new card>, "moved": {old: new}})`, or `Confirm{"insert", lines}` | `cannot insert before a tree root; insert before its Direct successor instead`; facet/emphasis errors; link-target errors; Access and Link-rewrite refusals | moves `before` and its subtree down one place, writes the new Card at the freed place, regenerates Reverse links |
@@ -177,7 +178,7 @@ Full Snapshots read the library, both binding maps (`card_styles: BTreeMap<Strin
 | `search_in(query, workspace, card_type, form, limit)` | MCP `search_cards`: substring match over address, title, and body. An empty query lists all Cards of a type or form. With no query, type, or form it returns `[]`. `search(...)` is the `#[cfg(test)]` form without `form` |
 | `broken(workspace)` | Broken links `{source, title, workspace, target, line}`, filtered by the source's Workspace |
 
-Free functions: `kind(card)` (`"literature"`, `"topic"`, or `"regular"`), `zone(card)` (`"literature"` or `"topic"`, from the tree id), `excerpt(body)` (a Term use previews as its visible label, S29/#171) (the first prose line, at most 140 characters, without Markdown marks; it skips code fences, raw HTML lines, and `![...]` images), and `clip(text, n)` (cuts to `n` characters with `…`).
+Free functions include `kind(card)`, `zone(card)`, `excerpt(body)` and `clip(text, n)`. `excerpt` projects out Markdown images and reference definitions and uses the first prose line, with visible Term labels, up to 140 characters. When prose is absent it uses the first nonempty image caption, then `Image` for an uncaptioned image. Code fences and raw HTML lines are skipped.
 
 ### Placement (`src/place.rs`)
 
@@ -307,6 +308,12 @@ The second call computes the plan again from the current Cards. The word does no
 3. Write the text: `update_literature_text` for a Literature Card (the title is taken again from BibTeX) or `update_card_text`. Each one validates Links (a Link that was already broken may stay) and regenerates Reverse links in its own transaction.
 4. If the type changed, `model::set` writes `card_type`, `model_facet`, and `model_emphasis`. It also clears `model_level`/`math_form` when the Card is no longer a Model Card without a facet, and `hub_level` when it is no longer a Hub Card.
 5. Reload the Card, then write a changed level (`model::set_level`), hub level (`hub::set_level`), or form (`math::set_form`).
+
+### Edit an image occurrence
+
+`ops::edit_card_image` checks the optional Coordinate against the live Card ID, then checks Access, the Home Tree Lock and the authored fingerprint under the edit lock and an immediate SQLite transaction. It identifies one occurrence by its authored index and current digest. Caption and replacement edits change the selected span and can turn a reference-style image into an inline image. Removal also drops an empty standalone image line. The candidate must have the expected occurrence change and preserve existing Link and Term targets.
+
+The ordinary write path verifies new artifact digests inside the transaction under `zt.edit.lock`, with a per-operation cache for repeated digests. It permits an existing missing or corrupt reference to remain while the Card is edited. A new or changed `# Title` carrying an artifact image is refused, including titles derived from BibTeX. An unchanged legacy title can stay while its body is edited.
 
 ### Edit Literature metadata
 
@@ -563,6 +570,8 @@ Pitfalls:
 - `rustfmt --check --edition 2024 src/place.rs` already reports drift (the long `set(&[...])` lines in its tests). Format only what you change.
 
 ## Change history
+
+- `2026-12-25` — Added transactional image occurrence edits, artifact verification with a legacy ratchet, and image-aware excerpts.
 
 - `2026-12-10` — Style writes enforce MCP scope in the transaction, listing uses a read transaction, and SVGs preserve validated root presentation attributes.
 

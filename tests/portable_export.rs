@@ -55,7 +55,13 @@ fn book() -> Book {
 
 /// Run `zt export` with these arguments and answer the folder it wrote.
 fn export(scratch: &ScratchBox, args: &[&str]) -> PathBuf {
-    let out = scratch.cmd().arg("export").args(args).output().expect("zt export");
+    let out = scratch.cmd()
+        .env("ZT_SCHOLAR_NO_START", "1")
+        .env("ZT_SCHOLAR_ARCHIVE", scratch.config_dir.join("unavailable-scholar-archive"))
+        .arg("export")
+        .args(args)
+        .output()
+        .expect("zt export");
     assert!(
         out.status.success(),
         "zt export {args:?} failed: {}\n{}",
@@ -145,13 +151,21 @@ fn term_head(mcp: &mut mcp_client::Mcp, at: &str, name: &str, table: &str) -> St
     ))
 }
 
-/// Keep an image in the scratch archive, as the Scholar bridge would; answers its digest.
-fn keep_figure(scratch: &ScratchBox, marker: u8) -> String {
+const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\
+    \x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\
+    \x10\x49\x44\x41\x54\x78\x01\x01\x05\x00\xfa\xff\x00\x00\x00\x00\xff\x01\
+    \x04\x01\x00\x79\x7e\x5e\x31\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\
+    \x82";
+const SECOND_PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\
+    \x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\
+    \x10\x49\x44\x41\x54\x78\x01\x01\x05\x00\xfa\xff\x00\xff\x00\x00\xff\x05\
+    \x00\x01\xff\xfa\x5c\x88\xd1\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\
+    \x82";
+
+/// Keep a valid PNG in the scratch archive and return its digest.
+fn keep_figure(scratch: &ScratchBox, bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    // One real pixel, so a browser decodes it; a trailing byte keeps two figures apart.
-    let mut bytes = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\xda\x63\x64\x60\xf8\x5f\x0f\x00\x02\x87\x01\x80\xeb\x47\xba\x92\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82".to_vec();
-    bytes.push(marker);
-    let digest = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let digest = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let folder = scratch.archive_root.join("artifacts");
     fs::create_dir_all(&folder).expect("artifact folder");
     fs::write(folder.join(format!("{digest}.png")), bytes).expect("artifact");
@@ -185,8 +199,8 @@ fn rich() -> Rich {
         json!({ "at": "Test2026", "title": "第一章", "body": "开头。" }),
     ));
     let head = term_head(&mut mcp, &first, "均衡", TABLE);
-    let figure = keep_figure(&scratch, 1);
-    let gone = keep_figure(&scratch, 2);
+    let figure = keep_figure(&scratch, PNG);
+    let gone = keep_figure(&scratch, SECOND_PNG);
     let shows = address(mcp.ok(
         "create_successor",
         json!({
@@ -485,6 +499,56 @@ fn a_figure_travels_once_and_a_lost_figure_is_counted() {
     assert_eq!(html.matches(&format!("data-artifact=\"{}\"", scene.figure)).count(), 2, "{html}");
     assert!(html.contains(&format!("data-artifact=\"{}\"", scene.gone)), "{html}");
     assert!(!html.contains("/artifact/"), "no server route: {html}");
+}
+
+#[test]
+fn local_bmp_and_static_svg_export_with_scholar_archive_offline() {
+    let scratch = ScratchBox::up();
+    let mut bmp = [0; 58];
+    bmp[..2].copy_from_slice(b"BM");
+    for (offset, byte) in [(2, 58), (10, 54), (14, 40), (18, 1), (22, 1), (26, 1), (28, 24), (34, 4)] {
+        bmp[offset] = byte;
+    }
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>"#;
+    let mut figures = Vec::new();
+    for (filename, bytes, media_type) in [
+        ("pixel.bmp", &bmp[..], "image/bmp"),
+        ("square.svg", &svg[..], "image/svg+xml"),
+    ] {
+        let path = scratch.config_dir.join(filename);
+        fs::write(&path, bytes).expect("local image");
+        let result = scratch.cmd()
+            .args(["artifact", "add", "--json"])
+            .arg(&path)
+            .output()
+            .expect("zt artifact add");
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let figure: Value = serde_json::from_slice(&result.stdout).expect("artifact result");
+        figures.push((figure, media_type));
+    }
+
+    let body = format!(
+        "Local figures.\n\n{}\n\n{}",
+        figures[0].0["markdown"].as_str().unwrap(),
+        figures[1].0["markdown"].as_str().unwrap(),
+    );
+    let at = address(scratch.mcp(&[]).ok(
+        "create_topic",
+        json!({ "title": "Local images", "body": body }),
+    ));
+    let folder = export(&scratch, &[&at]);
+    assert_eq!(file_names(&folder), [CARDS, VIEWER]);
+    let data = cards_json(&folder);
+    let artifacts = data["artifacts"].as_object().expect("exported artifacts");
+    assert_eq!(artifacts.len(), 2);
+    let html = card(&data, &at)["html"].as_str().unwrap();
+    for (figure, media_type) in figures {
+        let digest = figure["sha256"].as_str().unwrap();
+        let embedded = &artifacts[digest];
+        assert_eq!(embedded["type"], media_type);
+        assert!(!embedded["base64"].as_str().unwrap().is_empty());
+        assert!(html.contains(&format!("data-artifact=\"{digest}\"")), "{html}");
+    }
 }
 
 #[test]

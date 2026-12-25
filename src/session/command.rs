@@ -195,6 +195,11 @@ const COMMANDS: &[(&str, &str, Availability)] = &[
     ("status", "show service status", Availability::Always),
     ("lsbk", "list broken links", Availability::Always),
     (
+        "artifact add <file> [--caption <text>]",
+        "store a local image and show its Markdown for pasting into the editor",
+        Availability::Always,
+    ),
+    (
         "help",
         "show the commands available here",
         Availability::Always,
@@ -927,14 +932,10 @@ pub(super) fn execute_edit(
     if card.is_lit && matches!(interaction.choose_literature_edit_part()?, crate::EditPart::Metadata) {
         let old_key = card.citation_key.as_deref().context("Literature Card is missing its Citation key")?;
         let initial = card.bibtex.as_deref().context("Literature Card is missing its BibTeX metadata")?;
-        let parsed = crate::parse_card_text(&card.text)?;
         let mut edited = None;
         let mut validate = |text: &str| {
             let metadata = crate::literature::parse_metadata(text)?;
-            if metadata.title != parsed.title {
-                let composed = crate::compose_card_text(&metadata.title, &parsed.body, "");
-                crate::artifact::require_present(root, &composed)?;
-            }
+            crate::validate_metadata_artifacts(root, &card, &metadata.title)?;
             if metadata.citation_key != old_key {
                 let conn = crate::open_existing_db(root)?;
                 if metadata.citation_key.eq_ignore_ascii_case(old_key)
@@ -966,6 +967,7 @@ pub(super) fn execute_edit(
         let mut conn = crate::open_existing_db(root)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = verify(&tx)?;
+        crate::validate_metadata_artifacts(root, &current, &metadata.title)?;
         crate::gate::validate_level_and_form(current.level, current.form)?;
         if let Some(preview) = rename_preview
             && crate::citation_rename_lines(&tx, old_key, &metadata.citation_key)? != preview
@@ -1000,8 +1002,7 @@ pub(super) fn execute_edit(
                 return Ok(());
             }
         };
-        crate::artifact::require_present(root, text)?;
-        let written = crate::save_editor_text_tx(&tx, &current, text, crate::ops::TypeChange::default())?;
+        let written = crate::save_editor_text_tx(&tx, root, &current, text, crate::ops::TypeChange::default())?;
         tx.commit()?;
         accepted = Some(written);
         Ok(())
@@ -1029,7 +1030,7 @@ pub(super) fn dispatch(
     }
     if !matches!(
         line.split_whitespace().next(),
-        None | Some("q" | "go" | "root" | "ws" | "back" | "fwd" | "stats" | "status" | "lsbk")
+        None | Some("q" | "go" | "root" | "ws" | "back" | "fwd" | "stats" | "status" | "lsbk" | "artifact")
     ) && let Some(notice) = recovery.take()
     {
         return Ok(Execution::Continue(CommandResult::NavigationNotice(format!(
@@ -1082,18 +1083,14 @@ fn edit_new_card(
         }
         let meta = crate::CreateMeta::default();
         let (location, shown) = match &draft {
-            NewCard::Topic => {
-                crate::artifact::require_present(root, text)?;
-                crate::save_topic_tx(&tx, state.workspace(), text)?
-            }
+            NewCard::Topic => crate::save_topic_tx(&tx, root, state.workspace(), text)?,
             NewCard::Successor { at, kind, location } => {
                 let parent = crate::load_card(&tx, at)?;
                 if let Err(error) = crate::verify_successor(&tx, &parent, *kind, location) {
                     outcome = Err(error);
                     return Ok(());
                 }
-                crate::artifact::require_present(root, text)?;
-                let shown = crate::save_successor_tx(&tx, &parent, location, &meta, text)?;
+                let shown = crate::save_successor_tx(&tx, root, &parent, location, &meta, text)?;
                 (location.clone(), shown)
             }
             NewCard::Insert(draft) => {
@@ -1101,7 +1098,7 @@ fn edit_new_card(
                     outcome = Err(error);
                     return Ok(());
                 }
-                crate::artifact::require_present(root, text)?;
+                crate::validate_card_artifacts(root, None, text)?;
                 let shown = crate::place::apply_insert_plan_tx(&tx, &draft.plan, &meta, text)?;
                 (draft.plan.location.clone(), shown)
             }
@@ -1120,6 +1117,41 @@ fn edit_new_card(
     outcome
 }
 
+fn session_artifact_add(root: &Path, line: &str) -> Result<Execution> {
+    const USAGE: &str = "usage: artifact add <file> [--caption <text>]";
+    let args = line.trim_start().split_once(char::is_whitespace).context(USAGE)?.1.trim_start();
+    let args = args.strip_prefix("add").filter(|tail| tail.starts_with(char::is_whitespace))
+        .context(USAGE)?.trim_start();
+    let (file, rest) = if let Some(quote) = args.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+        let (file, rest) = args[quote.len_utf8()..].split_once(quote).context(USAGE)?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            bail!("{USAGE}");
+        }
+        (file, rest.trim_start())
+    } else {
+        let end = args.find(char::is_whitespace).unwrap_or(args.len());
+        (&args[..end], args[end..].trim_start())
+    };
+    if file.is_empty() {
+        bail!("{USAGE}");
+    }
+    let caption = if rest.is_empty() {
+        None
+    } else {
+        let caption = rest.strip_prefix("--caption").filter(|tail| tail.starts_with(char::is_whitespace))
+            .context(USAGE)?.trim();
+        if caption.is_empty() {
+            bail!("{USAGE}");
+        }
+        let caption = caption.strip_prefix('"').and_then(|value| value.strip_suffix('"'))
+            .or_else(|| caption.strip_prefix('\'').and_then(|value| value.strip_suffix('\'')))
+            .unwrap_or(caption);
+        Some(caption)
+    };
+    let added = crate::artifact_cli::add_file(root, Path::new(file), caption)?;
+    Ok(Execution::Continue(CommandResult::NavigationNotice(added.markdown)))
+}
+
 fn execute_command(
     root: &Path,
     state: &mut SessionState,
@@ -1127,6 +1159,9 @@ fn execute_command(
     interaction: &mut dyn Interaction,
 ) -> Result<Execution> {
     let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.first() == Some(&"artifact") {
+        return session_artifact_add(root, line);
+    }
     if let Some(execution) = super::station::execute(root, state, &parts, line, interaction)? {
         return Ok(execution);
     }
@@ -1282,7 +1317,6 @@ fn execute_command(
             let mut save_text = |edited: &str| {
                 let parsed = crate::parse_literature_edit_text(edited)?;
                 let text = crate::compose_card_text(&metadata.title, &parsed.body, "");
-                crate::artifact::require_present(root, &text)?;
                 let _lock = crate::acquire_edit_lock(root, "session l")?;
                 let mut conn = crate::open_existing_db(root)?;
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1294,6 +1328,7 @@ fn execute_command(
                     outcome = Err(anyhow::anyhow!("Literature Card `{citation_key}` already exists"));
                     return Ok(());
                 }
+                crate::validate_card_artifacts(root, None, &text)?;
                 let shown = crate::insert_literature_card_tx(&tx, &citation_key, workspace, &bibtex, &text)?;
                 crate::ops::finish_card_creation(&tx, &citation_key)?;
                 let mut visit = Visit::new(Pointer::Card(citation_key.clone()), workspace);
@@ -1595,6 +1630,25 @@ mod tests {
         line: &str,
     ) -> Result<Execution> {
         execute(root, state, line, &mut NoopInteraction)
+    }
+
+    #[test]
+    fn artifact_add_returns_canonical_markdown_without_moving_the_pointer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        crate::initialize_database(temp.path())?;
+        let file = temp.path().join("session image.png");
+        let bytes = crate::artifact::tests::PNG;
+        fs::write(&file, bytes)?;
+        let mut state = SessionState::root();
+        let result = execute_without_interaction(
+            temp.path(), &mut state, &format!("artifact add \"{}\" --caption \"Figure [a]\"", file.display()),
+        )?;
+        let digest = crate::artifact::sha256_hex(bytes);
+        assert!(matches!(result, Execution::Continue(CommandResult::NavigationNotice(markdown))
+            if markdown == format!("![Figure &#91;a&#93;](artifact:{digest})")));
+        assert!(matches!(state.pointer(), Pointer::Root));
+        assert_eq!(crate::artifact::source(temp.path(), &digest), Some(crate::artifact::local_source()));
+        Ok(())
     }
 
     #[test]
@@ -2302,19 +2356,19 @@ mod tests {
         for (pointer, expected) in [
             (
                 SessionState::root(),
-                "go [<target>] | root | ws [<workspace>] | back | fwd | ls | t <title> | l | stats | status | lsbk | help | q",
+                "go [<target>] | root | ws [<workspace>] | back | fwd | ls | t <title> | l | stats | status | lsbk | artifact add <file> [--caption <text>] | help | q",
             ),
             (
                 SessionState::at("0/0"),
-                "go [<target>] | root | ws [<workspace>] | up | back | fwd | ls | t <title> | l | n | e | del [keep-root] | ord side <card> <card> ... | ord direct <from>..<through> ... | lt <history|economics|mathematics|others> | places | add-coord <target> [side] [gloss...] | detach-coord [reattach|detach] | promote <location> | stats | status | lsbk | help | q",
+                "go [<target>] | root | ws [<workspace>] | up | back | fwd | ls | t <title> | l | n | e | del [keep-root] | ord side <card> <card> ... | ord direct <from>..<through> ... | lt <history|economics|mathematics|others> | places | add-coord <target> [side] [gloss...] | detach-coord [reattach|detach] | promote <location> | stats | status | lsbk | artifact add <file> [--caption <text>] | help | q",
             ),
             (
                 SessionState::at("LitA"),
-                "go [<target>] | root | ws [<workspace>] | up | back | fwd | ls | t <title> | l | n | e | del [keep-root] | ord side <card> <card> ... | ord direct <from>..<through> ... | lt <history|economics|mathematics|others> | places | add-coord <target> [side] [gloss...] | detach-coord [reattach|detach] | promote <location> | stats | status | lsbk | help | q",
+                "go [<target>] | root | ws [<workspace>] | up | back | fwd | ls | t <title> | l | n | e | del [keep-root] | ord side <card> <card> ... | ord direct <from>..<through> ... | lt <history|economics|mathematics|others> | places | add-coord <target> [side] [gloss...] | detach-coord [reattach|detach] | promote <location> | stats | status | lsbk | artifact add <file> [--caption <text>] | help | q",
             ),
             (
                 SessionState::at("LitA/1"),
-                "go [<target>] | root | ws [<workspace>] | up | back | fwd | ls | t <title> | l | n | b | e | del [keep-root] | ins | mv [alone] <new-location> | mv [alone] before <location> | mv [<from>]..<through> after|side|before <location> | del [<from>]..<through> [into <location>] | in [..<through>] | out [..<through>] | ord side <card> <card> ... | ord direct <from>..<through> ... | ty <idea|event|finding|model|hub|term|cited> [<facet>] | lv <level|none> | mf <form|none> | places | add-coord <target> [side] [gloss...] | detach-coord [reattach|detach] | promote <location> | stats | status | lsbk | help | q",
+                "go [<target>] | root | ws [<workspace>] | up | back | fwd | ls | t <title> | l | n | b | e | del [keep-root] | ins | mv [alone] <new-location> | mv [alone] before <location> | mv [<from>]..<through> after|side|before <location> | del [<from>]..<through> [into <location>] | in [..<through>] | out [..<through>] | ord side <card> <card> ... | ord direct <from>..<through> ... | ty <idea|event|finding|model|hub|term|cited> [<facet>] | lv <level|none> | mf <form|none> | places | add-coord <target> [side] [gloss...] | detach-coord [reattach|detach] | promote <location> | stats | status | lsbk | artifact add <file> [--caption <text>] | help | q",
             ),
         ] {
             let mut state = pointer;
@@ -3108,7 +3162,7 @@ mod tests {
                 let mut conn = crate::open_db(self.0)?;
                 let tx = conn.transaction()?;
                 let card = crate::load_card(&tx, "0/1")?;
-                crate::save_editor_text_tx(&tx, &card, "# Concurrent\n\nNew text.\n", crate::ops::TypeChange::default())?;
+                crate::save_editor_text_tx(&tx, self.0, &card, "# Concurrent\n\nNew text.\n", crate::ops::TypeChange::default())?;
                 tx.commit()?;
                 drop(lock);
                 save("# Stale draft\n\nOld text.\n")?;

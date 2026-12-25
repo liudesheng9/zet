@@ -1200,9 +1200,10 @@
 
   /** The `data:` address of a stored figure, or `null` for anything that is not plainly an image. */
   function figureSource(artifact) {
-    if (!artifact || !/^image\/(png|jpeg|gif|webp|svg\+xml)$/.test(artifact.type)) return null;
-    if (!/^[A-Za-z0-9+/]+=*$/.test(artifact.base64 || '')) return null;
-    return `data:${artifact.type};base64,${artifact.base64}`;
+    if (!artifact || !/^image\/(png|jpeg|gif|webp|bmp|svg\+xml)$/.test(artifact.type)) return null;
+    const b64 = artifact.base64 || '';
+    if (typeof b64 !== 'string' || !b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null;
+    return `data:${artifact.type};base64,${b64}`;
   }
 
   /**

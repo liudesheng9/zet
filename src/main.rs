@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod archive;
 mod artifact;
+mod artifact_cli;
 mod autostart;
 mod batch;
 mod card;
@@ -123,6 +124,7 @@ fn run() -> Result<()> {
         [cmd] if cmd == "ws" => cmd_workspaces(),
         [cmd, rest @ ..] if cmd == "mcp" => mcp::run(rest),
         [cmd, rest @ ..] if cmd == "scholar" => scholar::run_cli(rest),
+        [cmd, rest @ ..] if cmd == "artifact" => artifact_cli::run_cli(rest),
         [cmd, rest @ ..] if cmd == "gui" => gui::run(rest),
         [cmd, rest @ ..] if cmd == "autostart" => autostart::run(rest),
         [cmd] if cmd == "__boot" => cmd_boot(),
@@ -133,6 +135,9 @@ fn run() -> Result<()> {
         [cmd, sub] if cmd == "config" && sub == "policy" => cmd_config_policy(),
         [cmd, sub, key, value] if cmd == "config" && sub == "set" && key == "archive_root" => {
             cmd_config_set_archive_root(value)
+        }
+        [cmd, sub, key, value] if cmd == "config" && sub == "set" && key == "mcp_artifact_roots" => {
+            cmd_config_set_mcp_artifact_roots(value)
         }
         [cmd, sub, key, value] if cmd == "config" && sub == "set" && key.starts_with(gate::PREFIX) => {
             cmd_config_set_gate(key, value)
@@ -366,6 +371,7 @@ fn parse_type_and_term(args: &[String]) -> Result<(Vec<String>, TypeArgs)> {
 #[derive(Debug, Default)]
 struct Config {
     archive_root: Option<PathBuf>,
+    mcp_artifact_roots: Option<String>,
     /// The declared GUI switches, in `features::KEYS` order: `Some(true)` on, `Some(false)` off,
     /// `None` when no line is written (on).
     gui_search: Option<bool>,
@@ -376,21 +382,26 @@ struct Config {
 impl Config {
     fn load() -> Result<Self> {
         let path = config_file()?;
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read config {}", path.display()))?;
+        let raw = Self::read_text(&path)?;
         let mut config = Config::default();
         for line in raw.lines() {
             if let Some(value) = line.strip_prefix("archive_root=") {
                 config.archive_root = Some(PathBuf::from(value));
+            } else if let Some(value) = line.strip_prefix("mcp_artifact_roots=") {
+                config.mcp_artifact_roots = Some(value.to_owned());
             }
         }
         config.gui_search = features::declared(&raw, features::KEYS[0]);
         config.gui_ask = features::declared(&raw, features::KEYS[1]);
         config.gui_reply = features::declared(&raw, features::KEYS[2]);
         Ok(config)
+    }
+
+    fn read_text(path: &Path) -> Result<String> {
+        match fs::read_to_string(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            result => result.with_context(|| format!("failed to read config {}", path.display())),
+        }
     }
 
     /// One declared switch, by its config key.
@@ -414,31 +425,35 @@ impl Config {
 
     fn save(&self) -> Result<()> {
         let path = config_file()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create config directory {}", parent.display())
-            })?;
-        }
+        let parent = path.parent().context("config path has no parent directory")?;
+        fs::create_dir_all(parent).with_context(|| {
+            format!("failed to create config directory {}", parent.display())
+        })?;
         // The lines this struct owns are rewritten from its fields; every other line stays as it
-        // was. A key the struct holds no value for is dropped, so `archive_root` can still be
-        // unset.
+        // was. An unset key is dropped.
         let switch_line = |key: &str, value: Option<bool>| {
             value.map(|on| format!("{key}={}\n", if on { "on" } else { "off" }))
         };
-        let owned: [(&str, Option<String>); 4] = [
+        let owned = [
             (
                 "archive_root",
                 self.archive_root
                     .as_ref()
                     .map(|root| format!("archive_root={}\n", root.to_string_lossy())),
             ),
+            (
+                "mcp_artifact_roots",
+                self.mcp_artifact_roots
+                    .as_ref()
+                    .map(|value| format!("mcp_artifact_roots={value}\n")),
+            ),
             (features::KEYS[0], switch_line(features::KEYS[0], self.gui_search)),
             (features::KEYS[1], switch_line(features::KEYS[1], self.gui_ask)),
             (features::KEYS[2], switch_line(features::KEYS[2], self.gui_reply)),
         ];
         let mut body = String::new();
-        let mut placed = [false; 4];
-        for line in fs::read_to_string(&path).unwrap_or_default().lines() {
+        let mut placed = [false; 5];
+        for line in Self::read_text(&path)?.lines() {
             let name = line
                 .split_once('=')
                 .map(|(name, _)| name.trim())
@@ -465,8 +480,56 @@ impl Config {
                 body.push_str(value);
             }
         }
-        fs::write(&path, body).with_context(|| format!("failed to write config {}", path.display()))
+        // Replace the file at once so a concurrent MCP read cannot see an empty path policy.
+        let mut staged = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("failed to stage config {}", path.display()))?;
+        staged.write_all(body.as_bytes())
+            .with_context(|| format!("failed to write config {}", path.display()))?;
+        staged.persist(&path)
+            .with_context(|| format!("failed to publish config {}", path.display()))?;
+        Ok(())
     }
+}
+
+pub(crate) enum McpArtifactPathPolicy {
+    AnyRegularFile,
+    Disabled,
+    AllowedRoots(Vec<PathBuf>),
+}
+
+impl McpArtifactPathPolicy {
+    fn parse(value: &str) -> Result<Self> {
+        if value.contains(['\0', '\r', '\n']) {
+            bail!("mcp_artifact_roots must be a single line without NUL bytes");
+        }
+        match value {
+            "" | "default" => Ok(Self::AnyRegularFile),
+            "off" | "none" => Ok(Self::Disabled),
+            roots => {
+                let separator = if cfg!(windows) { ';' } else { ':' };
+                let paths = roots
+                    .split(separator)
+                    .map(|path| {
+                        let path = path.trim();
+                        if path.is_empty() {
+                            bail!("mcp_artifact_roots contains an empty directory");
+                        }
+                        let path = PathBuf::from(path);
+                        if !path.is_absolute() {
+                            bail!("mcp_artifact_roots requires absolute directories: {}", path.display());
+                        }
+                        Ok(path)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Self::AllowedRoots(paths))
+            }
+        }
+    }
+}
+
+pub(crate) fn mcp_artifact_path_policy() -> Result<McpArtifactPathPolicy> {
+    let config = Config::load()?;
+    McpArtifactPathPolicy::parse(config.mcp_artifact_roots.as_deref().unwrap_or(""))
 }
 
 pub(crate) fn config_file() -> Result<PathBuf> {
@@ -798,6 +861,9 @@ fn cmd_config_show() -> Result<()> {
         Some(root) => println!("archive_root={}", root.display()),
         None => println!("archive_root=<unset>"),
     }
+    if let Some(roots) = &config.mcp_artifact_roots {
+        println!("mcp_artifact_roots={roots}");
+    }
     for key in features::KEYS {
         let value = match config.switch(key) {
             Some(true) => "on",
@@ -922,6 +988,23 @@ fn cmd_config_set_archive_root(value: &str) -> Result<()> {
     config.archive_root = Some(new_root.clone());
     config.save()?;
     println!("archive_root={}", new_root.display());
+    Ok(())
+}
+
+fn cmd_config_set_mcp_artifact_roots(value: &str) -> Result<()> {
+    let policy = McpArtifactPathPolicy::parse(value)?;
+    let mut config = Config::load()?;
+    config.mcp_artifact_roots = match policy {
+        McpArtifactPathPolicy::AnyRegularFile => None,
+        McpArtifactPathPolicy::Disabled | McpArtifactPathPolicy::AllowedRoots(_) => {
+            Some(value.to_owned())
+        }
+    };
+    config.save()?;
+    println!(
+        "mcp_artifact_roots={}",
+        config.mcp_artifact_roots.as_deref().unwrap_or("default")
+    );
     Ok(())
 }
 
@@ -2144,8 +2227,7 @@ fn cmd_workspaces() -> Result<()> {
 
 fn cmd_dump() -> Result<()> {
     let root = require_service_up()?;
-    let (cards, next_topic_id, locks, coordinates) = dump_view(&root)?;
-    dump::run(&root, &cards, next_topic_id, &locks, &coordinates)
+    dump::run(&root, || dump_view(&root))
 }
 
 /// What a dump holds, read in one read transaction: the Cards, the next Topic id, the archive
@@ -2153,9 +2235,7 @@ fn cmd_dump() -> Result<()> {
 /// archive state (R314, S13-AC01). In WAL mode a read transaction sees one committed state while
 /// other clients write, so a dump takes no edit lock and never refuses because a write is under
 /// way (#253). The dump module only serializes what this view read.
-fn dump_view(
-    root: &Path,
-) -> Result<(Vec<dump::DumpCard>, u64, serde_json::Value, serde_json::Value)> {
+fn dump_view(root: &Path) -> Result<dump::View> {
     let conn = open_db(root)?;
     let view = conn.unchecked_transaction()?;
     let cards = load_cards(&view)?
@@ -2241,6 +2321,7 @@ fn cmd_help() -> Result<()> {
     println!("  zt config show");
     println!("  zt config policy");
     println!("  zt config set archive_root <path>");
+    println!("  zt config set mcp_artifact_roots <roots|off|default>");
     println!("  zt config set gate.<workspace>.<rule> block|advise|off|default");
     println!("  zt config set gui_search|gui_ask|gui_reply on|off");
     println!("  zt scholar [status|pair [--rotate]|unpair|tools]");
@@ -2252,6 +2333,7 @@ fn cmd_help() -> Result<()> {
     println!(
         "  zt scholar export [--scholar <id>] [--format json|csv|bibtex] [--view profile|combined] [--out <path>]"
     );
+    println!("  zt artifact add|info|prune");
     if up {
         println!("  zt");
         println!("  zt gui [--open]");
@@ -2336,10 +2418,11 @@ fn shell_create_literature(workspace: Workspace) -> Result<()> {
     };
     let parsed = parse_literature_edit_text(&edited_text)?;
     let text = compose_card_text(&metadata.title, &parsed.body, "");
-    artifact::require_present(&root, &text)?;
+    validate_card_artifacts(&root, None, &text)?;
     let _lock = acquire_edit_lock(&root, "create_literature")?;
     let mut conn = open_existing_db(&root)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    validate_card_artifacts(&root, None, &text)?;
     let accepted = insert_literature_card_tx(&tx, &metadata.citation_key, workspace, &bibtex, &text)?;
     ops::finish_card_creation(&tx, &metadata.citation_key)?;
     tx.commit()?;
@@ -2364,11 +2447,11 @@ fn shell_create_topic(workspace: Workspace, title: &str) -> Result<()> {
     match run_editor(&topic_template(title))? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            artifact::require_present(&root, &text)?;
+            validate_card_artifacts(&root, None, &text)?;
             let _lock = acquire_edit_lock(&root, "create_topic")?;
             let mut conn = open_existing_db(&root)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let (location, accepted) = save_topic_tx(&tx, workspace, &text)?;
+            let (location, accepted) = save_topic_tx(&tx, &root, workspace, &text)?;
             tx.commit()?;
             print_warnings(&accepted);
             println!("{location}");
@@ -2377,7 +2460,8 @@ fn shell_create_topic(workspace: Workspace, title: &str) -> Result<()> {
     }
 }
 
-fn save_topic_tx(conn: &Connection, workspace: Workspace, text: &str) -> Result<(String, gate::Accepted)> {
+fn save_topic_tx(conn: &Connection, root: &Path, workspace: Workspace, text: &str) -> Result<(String, gate::Accepted)> {
+    validate_card_artifacts(root, None, text)?;
     let (location, accepted) = ops::create_topic_tx(conn, Access::Owner, workspace, text)?;
     ops::finish_card_creation(conn, &location)?;
     Ok((location, accepted))
@@ -2427,11 +2511,13 @@ fn verify_successor(
 
 fn save_successor_tx(
     conn: &Connection,
+    root: &Path,
     parent: &Card,
     location: &str,
     meta: &CreateMeta,
     text: &str,
 ) -> Result<gate::Accepted> {
+    validate_card_artifacts(root, None, text)?;
     let accepted = insert_card_tx_with_meta(conn, location, false, parent.workspace, meta, text)?;
     ops::finish_card_creation(conn, location)?;
     Ok(accepted)
@@ -2456,14 +2542,14 @@ fn shell_create_successor(
     match run_editor(&regular_template())? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            artifact::require_present(&root, &text)?;
+            validate_card_artifacts(&root, None, &text)?;
             let _lock = acquire_edit_lock(&root, operation)?;
             let mut conn = open_existing_db(&root)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let parent = home.verify(&tx)?;
             verify_successor(&tx, &parent, kind, &location)?;
             let meta = CreateMeta { card_type, term, ..CreateMeta::default() };
-            let accepted = save_successor_tx(&tx, &parent, &location, &meta, &text)?;
+            let accepted = save_successor_tx(&tx, &root, &parent, &location, &meta, &text)?;
             tx.commit()?;
             print_warnings(&accepted);
             println!("{location}");
@@ -2541,8 +2627,33 @@ impl EditorTarget {
     }
 }
 
+/// Repeat the file check under the edit lock against the live Card at commit time.
+fn validate_card_artifacts(root: &Path, before: Option<&str>, proposed: &str) -> Result<()> {
+    if !proposed.contains("![") {
+        return Ok(());
+    }
+    let before_card = before.map(parse_card_text).transpose()?;
+    let proposed_card = parse_card_text(proposed)?;
+    archive::refuse_new_card_title_artifacts(
+        before_card.as_ref().zip(before).map(|(card, text)| (card.title.as_str(), text)),
+        &proposed_card.title,
+        proposed,
+    )?;
+    artifact::require_present_with_ratchet(root, before, proposed, None)
+}
+
+fn validate_metadata_artifacts(root: &Path, before: &Card, proposed_title: &str) -> Result<()> {
+    let stored = parse_card_text(&before.text)?;
+    if stored.title == proposed_title {
+        return Ok(());
+    }
+    let proposed = compose_card_text(proposed_title, &stored.body, "");
+    validate_card_artifacts(root, Some(&before.text), &proposed)
+}
+
 fn save_editor_text_tx(
     tx: &Connection,
+    root: &Path,
     card: &Card,
     edited: &str,
     change: ops::TypeChange,
@@ -2558,6 +2669,7 @@ fn save_editor_text_tx(
             return Ok(gate::Accepted::none());
         }
         let text = compose_card_text(&metadata.title, &parsed.body, "");
+        validate_card_artifacts(root, Some(&card.text), &text)?;
         let accepted = gate::check_proposed(
             tx,
             &gate::Candidate::edit(card, &text, CardType::Idea, None, None, None, None, None),
@@ -2577,6 +2689,7 @@ fn save_editor_text_tx(
         changes.finish(tx)?;
         return Ok(accepted);
     }
+    validate_card_artifacts(root, Some(&card.text), edited)?;
     let (_, accepted) =
         ops::edit_and_finish_tx(tx, Access::Owner, &card.address, Some(edited), change, None)?;
     Ok(accepted)
@@ -2617,12 +2730,12 @@ fn shell_edit(at: &str, part: Option<EditPart>, typed: TypeArgs) -> Result<()> {
     match run_editor(&card.text)? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            artifact::require_present(&root, &text)?;
+            validate_card_artifacts(&root, Some(&card.text), &text)?;
             let _lock = acquire_edit_lock(&root, "edit")?;
             let mut conn = open_existing_db(&root)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current = target.verify(&tx, &card)?;
-            let accepted = save_editor_text_tx(&tx, &current, &text, change)?;
+            let accepted = save_editor_text_tx(&tx, &root, &current, &text, change)?;
             tx.commit()?;
             print_warnings(&accepted);
             Ok(())
@@ -2634,12 +2747,13 @@ fn shell_edit_literature_text(root: &Path, target: &EditorTarget, card: &Card) -
     match run_editor(&card.text)? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(edited) => {
-            artifact::require_present(root, &parse_literature_edit_text(&edited)?.body)?;
+            let draft = parse_literature_edit_text(&edited)?;
+            artifact::require_present_with_ratchet(root, Some(&card.text), &draft.body, None)?;
             let _lock = acquire_edit_lock(root, "edit")?;
             let mut conn = open_existing_db(root)?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current = target.verify(&tx, card)?;
-            let accepted = save_editor_text_tx(&tx, &current, &edited, ops::TypeChange::default())?;
+            let accepted = save_editor_text_tx(&tx, root, &current, &edited, ops::TypeChange::default())?;
             tx.commit()?;
             print_warnings(&accepted);
             Ok(())
@@ -2669,9 +2783,7 @@ fn shell_edit_literature_metadata(root: &Path, target: &EditorTarget, card: &Car
             }
         };
         let renaming = metadata.citation_key != citation_key;
-        if metadata.title != parse_card_text(&card.text)?.title {
-            artifact::require_present(root, &compose_card_text(&metadata.title, "", ""))?;
-        }
+        validate_metadata_artifacts(root, card, &metadata.title)?;
         let rename_preview = if renaming {
             let lines = {
                 let conn = open_existing_db(root)?;
@@ -2703,6 +2815,7 @@ fn shell_edit_literature_metadata(root: &Path, target: &EditorTarget, card: &Car
         let mut conn = open_existing_db(root)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = target.verify(&tx, card)?;
+        validate_metadata_artifacts(root, &current, &metadata.title)?;
         gate::validate_level_and_form(current.level, current.form)?;
         let mapping = if let Some(preview) = rename_preview {
             let mapping = citation_rename_mapping(&tx, citation_key, &metadata.citation_key)?;
@@ -2876,7 +2989,7 @@ fn shell_insert(at: &str, typed: TypeArgs) -> Result<()> {
     match run_editor(&regular_template())? {
         EditOutcome::Canceled => Ok(()),
         EditOutcome::Saved(text) => {
-            artifact::require_present(&root, &text)?;
+            validate_card_artifacts(&root, None, &text)?;
             let meta = CreateMeta {
                 card_type,
                 term,
@@ -2887,6 +3000,7 @@ fn shell_insert(at: &str, typed: TypeArgs) -> Result<()> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             home.verify(&tx)?;
             draft.verify(&tx)?;
+            validate_card_artifacts(&root, None, &text)?;
             let accepted = place::apply_insert_plan_tx(&tx, &draft.plan, &meta, &text)?;
             tx.commit()?;
             print_warnings(&accepted);
@@ -3032,6 +3146,55 @@ fn cmd_lsbk() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_artifact_roots_parse_owner_modes_and_directory_lists() -> Result<()> {
+        for value in ["", "default"] {
+            assert!(matches!(
+                McpArtifactPathPolicy::parse(value)?,
+                McpArtifactPathPolicy::AnyRegularFile
+            ));
+        }
+        for value in ["off", "none"] {
+            assert!(matches!(
+                McpArtifactPathPolicy::parse(value)?,
+                McpArtifactPathPolicy::Disabled
+            ));
+        }
+        let (first, second, separator) = if cfg!(windows) {
+            (r"C:\local images", r"D:\plots", ';')
+        } else {
+            ("/local images", "/plots", ':')
+        };
+        let roots = format!("{first}{separator}{second}");
+        assert!(matches!(
+            McpArtifactPathPolicy::parse(&roots)?,
+            McpArtifactPathPolicy::AllowedRoots(paths)
+                if paths == [PathBuf::from(first), PathBuf::from(second)]
+        ));
+        assert!(McpArtifactPathPolicy::parse(&format!("{roots}{separator}")).is_err());
+        assert!(McpArtifactPathPolicy::parse("relative/plots").is_err());
+        assert!(McpArtifactPathPolicy::parse(&format!("{first}{separator}relative/plots")).is_err());
+        assert!(McpArtifactPathPolicy::parse(" ").is_err());
+        assert!(McpArtifactPathPolicy::parse("folder\narchive_root=other").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn editor_artifact_checks_keep_legacy_references_and_reject_new_heading_images() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let missing = "0".repeat(64);
+        let before = format!("# Original\n\n![old](artifact:{missing})");
+        let after = format!("# Renamed\n\nText with ![old](artifact:{missing}).");
+        validate_card_artifacts(root, Some(&before), &after)?;
+        assert!(validate_card_artifacts(root, None, &after).is_err());
+        let digest = artifact::store(root, artifact::tests::PNG, &artifact::local_source())?;
+        let heading = format!("# ![title][figure]\n\n[figure]: artifact:{digest}");
+        let error = validate_card_artifacts(root, Some(&before), &heading).unwrap_err();
+        assert!(error.to_string().contains("Card title"));
+        Ok(())
+    }
 
     fn reserve_daemon(root: &Path, run_id: &str, pid: u32) {
         let _lifecycle = lock_lifecycle(root).expect("lock lifecycle");

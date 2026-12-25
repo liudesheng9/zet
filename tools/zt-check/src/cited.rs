@@ -10,6 +10,7 @@
 use serde_json::Value;
 
 use crate::core::Faults;
+use crate::markdown_images::without_images_or_definitions;
 
 /// The relation words a Cited Card may name in its `关系：` line (proposal D10).
 pub const RELATIONS: &[&str] = &["依赖", "推广", "对照", "反驳", "印证", "参照", "背景"];
@@ -26,6 +27,7 @@ pub const COLUMNS: &[&str] = &["编号", "文献", "年份", "引用处", "关�
 /// Whether a `cited` Card's body is a Cited list: it holds a table whose header names `编号`
 /// and `文献`.
 pub fn is_list_body(body: &str) -> bool {
+    let body = without_images_or_definitions(body);
     body.lines().any(|line| {
         let line = line.trim();
         line.starts_with('|') && cells(line).iter().any(|c| c == "编号") && cells(line).iter().any(|c| c == "文献")
@@ -42,7 +44,12 @@ const CLOSING: &[&str] = &["来源：", "本库中的这篇文献："];
 
 /// The text of one `## <name>` section: the lines after its heading up to the next heading or a
 /// closing line the script writes (`来源：`, `本库中的这篇文献：`).
-pub fn section<'a>(body: &'a str, name: &str) -> Option<Vec<&'a str>> {
+pub fn section(body: &str, name: &str) -> Option<Vec<String>> {
+    let projected = without_images_or_definitions(body);
+    section_lines(&projected, name).map(|lines| lines.into_iter().map(str::to_owned).collect())
+}
+
+fn section_lines<'a>(body: &'a str, name: &str) -> Option<Vec<&'a str>> {
     let mut lines = body.lines();
     lines.find(|line| line.trim().trim_start_matches('#').trim() == name && line.trim().starts_with("## "))?;
     Some(
@@ -58,7 +65,11 @@ pub fn section<'a>(body: &'a str, name: &str) -> Option<Vec<&'a str>> {
 }
 
 /// The value of one head line `<label>：<value>` at the start of the body.
-pub fn head_line<'a>(body: &'a str, label: &str) -> Option<&'a str> {
+pub fn head_line(body: &str, label: &str) -> Option<String> {
+    head_value(&without_images_or_definitions(body), label).map(str::to_owned)
+}
+
+fn head_value<'a>(body: &'a str, label: &str) -> Option<&'a str> {
     body.lines()
         .map(str::trim)
         .find_map(|line| line.strip_prefix(label).and_then(|rest| rest.strip_prefix('：')))
@@ -92,14 +103,15 @@ fn plain_links(text: &str) -> Vec<String> {
 /// The C rules for one `cited` Card entry. `cited_entry`, when the caller supplies it, is the
 /// list row's `文献` cell that the Card's `文献：` line must equal (C4).
 pub(crate) fn rules(card: &Value, address: &str, faults: &mut Faults) {
-    let body = card.get("body").and_then(Value::as_str).unwrap_or_default();
+    let projected = without_images_or_definitions(card.get("body").and_then(Value::as_str).unwrap_or_default());
+    let body = projected.as_ref();
     if is_list_body(body) {
         list_rules(body, address, faults);
         return;
     }
     // C1: the three sections, each 1–4 sentences.
     for name in SECTIONS {
-        match section(body, name) {
+        match section_lines(body, name) {
             None => faults.add(
                 address,
                 "C1",
@@ -122,10 +134,10 @@ pub(crate) fn rules(card: &Value, address: &str, faults: &mut Faults) {
         }
     }
     // C2: the relation words come from the fixed set and each one is named in the relation section.
-    match head_line(body, "关系") {
+    match head_value(body, "关系").filter(|value| !value.is_empty()) {
         None => faults.add(address, "C2", "missing_relation", "关系", "the Cited Card has no `关系：` line"),
         Some(value) => {
-            let named = section(body, "本书与该文献的关系").unwrap_or_default().join("");
+            let named = section_lines(body, "本书与该文献的关系").unwrap_or_default().join("");
             for word in value.split(['、', ',', '，', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
                 if !RELATIONS.contains(&word) {
                     faults.add(
@@ -148,7 +160,7 @@ pub(crate) fn rules(card: &Value, address: &str, faults: &mut Faults) {
         }
     }
     // C4: the reference line, equal to the list row's entry when the caller supplies it.
-    match head_line(body, "文献") {
+    match head_value(body, "文献").filter(|value| !value.is_empty()) {
         None => faults.add(address, "C4", "missing_reference", "文献", "the Cited Card has no `文献：` line"),
         Some(value) => {
             if let Some(entry) = card.get("cited_entry").and_then(Value::as_str)
@@ -166,7 +178,7 @@ pub(crate) fn rules(card: &Value, address: &str, faults: &mut Faults) {
     }
     // C5: the written sections carry no Link of their own; the script adds every Link.
     for name in SECTIONS {
-        let text = section(body, name).unwrap_or_default().join("\n");
+        let text = section_lines(body, name).unwrap_or_default().join("\n");
         for target in plain_links(&text) {
             faults.add(
                 address,
@@ -224,6 +236,7 @@ fn list_rules(body: &str, address: &str, faults: &mut Faults) {
 
 #[cfg(test)]
 mod tests {
+    use super::{head_line, section};
     use serde_json::{Value, json};
 
     use crate::core::{Check, Limits};
@@ -249,6 +262,37 @@ mod tests {
 
     fn of(lines: &[String], rule: &str) -> Vec<String> {
         lines.iter().filter(|line| line.split(' ').nth(1) == Some(rule)).cloned().collect()
+    }
+
+    #[test]
+    fn a_cited_figure_cannot_fill_an_explanation_or_supply_a_relation() {
+        let body = GOOD
+            .replace("这篇文献给出了社交技能降低协调成本的思路。本书的模型依赖这一思路。", "![来源：[[Test2026]] 参考文献。](image.png)")
+            .replace("本书依赖它的任务交换思想，并把它推广到高管与工人之间的纵向沟通。", "正文。![依赖、推广](image.png)");
+        let lines = lines(&[entry(&body)]);
+        assert!(of(&lines, "C1").iter().any(|line| line.contains("在本书研究中的作用") && line.contains("0 sentence")));
+        assert_eq!(of(&lines, "C2").len(), 2, "{lines:#?}");
+        assert!(of(&lines, "C5").is_empty(), "{lines:#?}");
+        assert_eq!(section(&body, "在本书研究中的作用"), Some(Vec::new()));
+        assert_eq!(section(&body, "本书与该文献的关系"), Some(vec!["正文。".to_owned()]));
+        let reference = "## 为什么引用\n\n![插图][ref]\n\n[ref]: image.png '来源：[[Test2026]]'";
+        assert_eq!(section(reference, "为什么引用"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_cited_table_ignores_caption_pipes_and_the_reference_field_ignores_images() {
+        let list = LIST.replace("A. Title.", "A. Title. ![说明 | 参考文献 | [[Test2026]]](image.png)");
+        let mut list = entry(&list);
+        list["title"] = json!("参考文献：《Test》引用的 2 篇文献");
+        let found = lines(&[list]);
+        assert!(of(&found, "C7").is_empty(), "{found:#?}");
+
+        let body = GOOD.replace("QJE.", "QJE. ![来源：[[Test2026]]](image.png)");
+        assert_eq!(head_line(&body, "文献"), head_line(GOOD, "文献"));
+        let empty = "文献：![书目信息](image.png)\n关系：![依赖](image.png)";
+        let found = lines(&[entry(empty)]);
+        assert_eq!(of(&found, "C4").len(), 1, "{found:#?}");
+        assert_eq!(of(&found, "C2").len(), 1, "{found:#?}");
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub mod contract;
 pub mod core;
 pub mod empirical;
 pub mod formal;
+pub mod markdown_images;
 pub mod policy;
 pub mod scope;
 pub mod term;

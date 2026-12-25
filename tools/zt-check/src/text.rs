@@ -7,6 +7,7 @@
 //! one implementation serves the `zt-check` CLI, zt-digest, and the zt service's
 //! in-process check.
 
+use crate::markdown_images::{without_images, without_images_or_definitions};
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -386,7 +387,8 @@ pub(crate) fn plain(text: &str) -> String {
     // R0270 (S12, #154): the visible word of a Term link is prose, so it is projected before the
     // ordinary Link markup is removed exactly as it already was. A rule then measures the sentence
     // a reader sees, not a macro whose address would add digits or whose label would vanish.
-    let text = strip_term_links(text);
+    let text = without_images(text);
+    let text = strip_term_links(&text);
     let text = DISPLAY_MATH.replace_all(&text, "F");
     let text = INLINE_MATH.replace_all(&text, "F");
     let text = LINK.replace_all(&text, "");
@@ -407,9 +409,10 @@ impl Measure {
 
 /// A sentence's size: characters when it holds Chinese, else words.
 pub(crate) fn measure(sentence: &str) -> Measure {
-    let plain = plain(sentence);
+    let sentence = without_images(sentence);
+    let plain = plain(&sentence);
     let plain = BOOK_TITLE.replace_all(&plain, "书").into_owned();
-    if CJK.is_match(sentence) {
+    if CJK.is_match(&sentence) {
         let stripped = MEASURE_STRIP.replace_all(&plain, "");
         let stripped = PLACEHOLDERS.replace_all(&stripped, "");
         return Measure {
@@ -446,6 +449,7 @@ pub(crate) struct ProseLine {
 /// The lines of prose in a body, each with whether it is a numbered step.
 /// The list lines of a body's `**结构**` section (each with a Link), as `prose_lines` gives their text.
 pub(crate) fn structure_lines(body: &str) -> HashSet<String> {
+    let body = without_images(body);
     let mut lines = HashSet::new();
     let mut inside = false;
     for raw in body.split('\n') {
@@ -469,6 +473,7 @@ pub(crate) fn structure_lines(body: &str) -> HashSet<String> {
 }
 
 pub(crate) fn prose_lines(body: &str) -> Vec<ProseLine> {
+    let body = without_images_or_definitions(body);
     let mut out = Vec::new();
     let mut fence = false;
     let mut display = false;
@@ -492,7 +497,6 @@ pub(crate) fn prose_lines(body: &str) -> Vec<ProseLine> {
             || culture_starts_with(trim, "|")
             || culture_starts_with(trim, ">")
             || culture_starts_with(trim, "<")
-            || culture_starts_with(trim, "![")
             || HEADING.is_match(trim)
             || DISPLAY_LINE.is_match(trim)
         {
@@ -514,7 +518,8 @@ pub(crate) fn prose_lines(body: &str) -> Vec<ProseLine> {
 /// grossman2002integration trial 8 two titles of group 4 reached the archive that way. The count
 /// is per line because two open table rows add up to an even body.
 pub fn open_math(text: &str) -> bool {
-    let probe = FENCED.replace_all(text, "");
+    let text = without_images(text);
+    let probe = FENCED.replace_all(&text, "");
     let probe = DISPLAY_MATH.replace_all(&probe, "");
     let probe = CODE.replace_all(&probe, "");
     probe.lines().any(|line| {
@@ -538,7 +543,8 @@ pub fn open_math(text: &str) -> bool {
 /// that is not plain text outside its own `$…$` pair; and a backspace or form feed, which a JSON
 /// escape leaves when it eats the backslash of `\bar` or `\frac`.
 pub fn broken_display(text: &str) -> bool {
-    let probe = FENCED.replace_all(text, "");
+    let text = without_images(text);
+    let probe = FENCED.replace_all(&text, "");
     let probe = CODE.replace_all(&probe, "");
     if probe.contains(['\u{8}', '\u{c}']) {
         return true;
@@ -745,11 +751,15 @@ pub fn term_row_duplicates(body: &str) -> Vec<TermRowDuplicate> {
 }
 
 fn term_rows(body: &str, compatibility: bool) -> Vec<TermRow> {
+    let projected = without_images(body);
     let mut rows: Vec<TermRow> = Vec::new();
     // Each kept row's folded name, so a repeat finds the row it replaces in one step (#249).
     let mut kept: HashMap<String, usize> = HashMap::new();
     let mut in_table = false;
-    for line in body.split('\n') {
+    for (raw, line) in body.lines().zip(projected.lines()) {
+        if line.trim().is_empty() && !raw.trim().is_empty() {
+            continue;
+        }
         if line.contains("术语表") || line.contains("统一用语") {
             in_table = true;
             continue;
@@ -783,10 +793,14 @@ fn term_rows(body: &str, compatibility: bool) -> Vec<TermRow> {
 
 /// The term table under a line that holds `术语表`: the term, and the words not to use.
 pub(crate) fn read_terms(body: &str) -> Terms {
+    let projected = without_images(body);
     let mut terms: Terms = Vec::new();
     let mut kept: HashMap<String, usize> = HashMap::new();
     let mut in_table = false;
-    for line in body.split('\n') {
+    for (raw, line) in body.lines().zip(projected.lines()) {
+        if line.trim().is_empty() && !raw.trim().is_empty() {
+            continue;
+        }
         if line.contains("术语表") || line.contains("统一用语") {
             in_table = true;
             continue;
@@ -1240,6 +1254,8 @@ pub fn inline_tag_in_math(text: &str) -> Vec<String> {
     if !text.contains("\\tag") {
         return Vec::new();
     }
+    let projected = without_images(text);
+    let text = projected.as_ref();
     let code = code_ranges(text);
     let dollar_math = math_ranges_in(text, &code);
     let latex_math = latex_delimiter_ranges_in(text, &code, &dollar_math);
@@ -1502,7 +1518,8 @@ pub fn bare_latex_in_prose(text: &str) -> Vec<String> {
     if !text.contains('\\') && !text.contains('{') {
         return Vec::new();
     }
-    let prose = strip_math_and_code(text);
+    let text = without_images(text);
+    let prose = strip_math_and_code(&text);
     let bytes = prose.as_bytes();
     let mut hits: Vec<(usize, usize, String)> = Vec::new();
 
@@ -1815,6 +1832,58 @@ pub fn title_similarity(a: &str, b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_projection_preserves_surrounding_prose_in_utf16_form() {
+        let image = crate::markdown_images::figure_markdown("说明🖼", &"a".repeat(64)).unwrap();
+        let prose = "实际陈述🖼。";
+        let body = utf16_form(&format!("{image}{prose}\n{image}\n{prose}{image}"));
+        let lines = prose_lines(&body);
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            assert_eq!(from_utf16_form(line.text.trim()), prose);
+            assert_eq!(measure(&line.text).size, measure(&utf16_form(prose)).size);
+        }
+        assert_eq!(from_utf16_form(plain(&body).lines().next().unwrap().trim()), prose);
+        assert!(measure(&format!("word![一](img.png)")).words);
+    }
+
+    #[test]
+    fn image_captions_are_not_formula_input() {
+        let body = r"![未配对 $](image.png)
+
+![公式 $x\tag{1}$](image.png)
+
+![坏公式 $$x$y$$ 及 \frac{1}{2}](image.png)";
+        assert!(!open_math(body));
+        assert!(!broken_display(body));
+        assert!(inline_tag_in_math(body).is_empty());
+        assert!(bare_latex_in_prose(body).is_empty());
+        assert!(open_math(&format!("{body}\n\n实际公式 $x")));
+        assert!(broken_display(&format!("{body}\n\n$$x$y$$")));
+        assert_eq!(inline_tag_in_math(&format!("{body}\n\n$x\\tag{{1}}$")), [r"\tag{1}"]);
+        assert_eq!(bare_latex_in_prose(&format!("{body}\n\n\\frac{{1}}{{2}}")), [r"\frac"]);
+    }
+
+    #[test]
+    fn raw_legacy_caption_links_keep_their_authoritative_ranges() {
+        let body = format!("![see [[1/1]]](artifact:{})", "a".repeat(64));
+        let links = link_occurrences(&body);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, "1/1");
+        assert_eq!(&body[links[0].macro_range.clone()], "[[1/1]]");
+        assert_eq!(parse_links_at(&body).unwrap().len(), 1);
+        assert!(plain(&body).trim().is_empty());
+    }
+
+    #[test]
+    fn term_table_images_leave_its_rows_and_column_boundaries_intact() {
+        let body = "**术语表**\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n| 均衡 | 平衡 | 意思 | §1 |\n![术语表 | 假行](image.png)\n| 弹性 | 挠性 | ![|](image.png)变化率 | §2 |";
+        let rows = term_table(body);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].meaning, "变化率");
+        assert_eq!(read_terms(body)[1], ("弹性".to_owned(), vec!["挠性".to_owned()]));
+    }
 
     #[test]
     fn card_envelope_separates_authored_and_reverse_text() {

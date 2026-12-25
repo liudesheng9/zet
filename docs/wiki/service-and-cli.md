@@ -189,15 +189,19 @@ Commands marked "up" call `require_service_up` and fail with `service is not up`
 | `zt ws` | up | `cmd_workspaces` | One line per Workspace: `<id> (<label>): N topic trees, N literature trees, N cards; MCP access: read-only\|read-write`. |
 | `zt apply <plan.json> [--preview]` | up | `shell_apply` | Applies one batch plan as the owner (S6, #234): the file holds `{"items": [...]}` in the `apply_batch` shape; a missing `op_key` becomes `shell/<hash of the archive revision and the file>/1/item/i<n>` and a missing `client_ref` `i<n>`, so the preview and the commit share them and a later plan never collides. It previews through `batch::apply_as(Owner)` and prints `apply_lines` (renames and deletes in start addresses, Links that break, macros rewritten, refused and blocked items); a plan with refusals stops. A plan with a tree operation reads the word `apply` (`read_confirmation`) and commits with the preview's `plan_hash`; a plan of only creates and edits commits at once. `--preview` stops after the lines. A malformed file names the JSON error or the item index. Tests: `cli_service::zt_apply_*`. |
 | `zt lsbk` | up | `cmd_lsbk` | One line per Broken link: `<source> <source title> -> <target>: <source line>`. A Term use adds its authored label and reason before the colon: `(term 均衡, missing)` or `(term 均衡, not a Term head)` (S11, #153). |
-| `zt dp` | up, lock | `cmd_dump` → `dump::run` | Interactive compression prompt, then `dumped N cards to <path>`. |
+| `zt dp` | up | `cmd_dump` → `dump::run` | Interactive compression prompt, then `dumped N cards to <path>`. Artifact staging holds the shared Artifact lock and reports missing or corrupt images and sidecars on stderr. |
 | `zt export <tree> [--out <folder>]` | up | `export::run` | `exported N cards of <tree> to <folder> (<size> MB)`, then one line each when Link targets lie outside the tree or figures are missing. |
 | `zt clear` | — | `cmd_clear` | The one-release migration notice: prints ``zt clear is now `zt del --all` `` to stderr and exits 1 without the service, a prompt or a deletion. It is no longer in `zt help`; the next release removes the handler, leaving an unknown command (R245, S12-AC08). |
 | `zt mcp` | up (checked in `mcp.rs`) | `mcp::run` | [MCP server](mcp-server.md). |
 | `zt scholar …` | — | `scholar::run_cli(rest)` | [Scholar bridge](scholar-bridge.md). |
+| `zt artifact add <file\|-> [--caption <text>] [--json]` | config | `artifact_cli::run_cli` | Stores a verified local image and returns Card Markdown or JSON. |
+| `zt artifact info <sha256> [--json]` | config, archive | `artifact_cli::run_cli` | Shows verified status, provenance and live Card occurrences. |
+| `zt artifact prune [--apply --confirm <token>] [--older-than <dur>] [--move-to <dir>] [--json]` | config, archive | `artifact_cli::run_cli` | Previews by default. Confirmed apply rechecks references and moves eligible unreferenced images and sidecars out of the store. |
 | `zt gui [--open]` | up | `gui::run(rest)` | [GUI](gui.md): `zt gui: <url>`, `port: <n>`. |
 | `zt autostart [on\|off]` | Windows | `autostart::run(rest)` | See below. |
 | `zt config show` | — | `cmd_config_show` | `archive_root=<path>` or `archive_root=<unset>`, then `gui_search=on\|off`, `gui_ask=on\|off`, `gui_reply=on\|off`, then the gate policy: `policy_archive=<path>`, `policy_hash=<64 hex>`, `policy_revision=<n>`, `gate_stage=advisory\|enforce`, `rule_version=<stable rule contract>`, `diagnostic_schema=<n>`, one `gate.<workspace>.<rule>=<value>` line per stored override, and `overrides: N (…)`. An unset root answers `policy: unavailable (archive_root is unset)`, a missing database `policy: unavailable (no archive at <path>; run \`zt up\`)`, and an unreadable policy `policy: unavailable (<reason>)`; the other lines are unchanged (S03, #145; S06, #148). |
 | `zt config policy` | config, archive | `cmd_config_policy` | `policy_archive=`, `policy_hash=`, `policy_revision=`, `rule_version=`, `diagnostic_schema=`, then one row per catalogued rule: the effective human and agent setting (a `*` marks an explicit override), the scope (`local`/`graph`) and the state (`configurable`/`pending`/`mandatory`), then a `gate_stage=` line with the rollout state and the promotion command, the `*`, `pending` and `mandatory` legends and `invariants: envelope, fields, address, links, targets, access, locks`. Shows the checker's defaults as plainly as the overrides; fails when `archive_root` is unconfigured or the archive is not initialized (S03, #145; S06, #148). |
+| `zt config set mcp_artifact_roots <roots\|off\|default>` | — | `cmd_config_set_mcp_artifact_roots` | Writes or clears the MCP path policy. `Config::save` publishes the config atomically. `zt config show` prints the key when it is set. |
 | `zt config set gate.<workspace>.<rule> block\|advise\|off\|default` | config, archive | `cmd_config_set_gate` → `gate::change` | Validates the declared key and value, then writes or removes the `metadata` row under the edit lock and advances the archive revision; prints `gate.<workspace>.<rule>=<value>` (or `=default`). A refusal (unknown Workspace/rule/value, a mandatory invariant or rule, an alias, a graph rule set to `block`) changes no row and no revision. The service may be up; a repeated value writes nothing (S03, #145). |
 | `zt config set gate.stage advisory\|enforce\|default` | config, archive | `cmd_config_set_gate` → `gate::change_stage` | Validates and stores the rollout stage in the archive's `metadata` under the edit lock, advances the revision once, and prints `gate.stage=<value>` (or `=default`); `advisory` is the rollout default and `enforce` lets policy `block` settings refuse writes (S04, #146). |
 | `zt config set scope.topic_similarity <0..1>\|default` | config, archive | `cmd_config_set_topic_similarity` → `scope::set_topic_similarity` | Stores the Topic title rule's threshold (a number above 0 and at most 1) in the archive's `metadata` under the edit lock and prints `scope.topic_similarity=<value>`; `default` removes the row (threshold 1.0: equal title keys only). Another value is refused and writes nothing (#225). It is not a `gate.*` row, which the policy loader would refuse. |
@@ -244,7 +248,7 @@ Argument parsing (`src/main.rs`): `parse_workspace_option` takes one optional le
 ### `src/dump.rs`
 
 - `pub(crate) struct DumpCard` with `new(address, workspace, card_type, text)`, `literature(address, workspace, bibtex, text)`, and builders `with_part(facet, emphasis)`, `with_level(level)`, `with_form(form)`.
-- `pub(crate) fn run(root: &Path, cards: &[DumpCard], next_topic_id: u64, locks: &serde_json::Value) -> Result<()>`: prompts on stdin and writes the dump, the versioned `locks.json` holding the caller's captured Lock export included. Errors: `no supported compression option detected; supported options: zip, tar.gz, tar.zst, 7z`, `invalid compression option`, `archive already exists: <path>`, `compression command for <fmt> failed with <status>`, `compression command for <fmt> did not write a <fmt> archive`. The module opens no database connection: it serializes and compresses what its caller read (R314).
+- `pub(crate) fn run(root: &Path, capture: impl FnOnce() -> Result<View>) -> Result<()>` prompts for compression and then invokes the caller's capture while it holds the shared Artifact lock. It stages verified artifacts and their valid sidecars before releasing the lock and compressing the dump. The caller supplies the database view and versioned Lock export (R314).
 - `const MANIFEST: &str = "archive.json"`, `const LOCKS: &str = "locks.json"`: the two named payload entries beyond `mapping.json`, Card files, `.bib` files and artifacts.
 
 ### Crate-root helpers other blocks call
@@ -454,11 +458,11 @@ Refuses Literature Cards (`Literature Card cannot be moved; edit metadata to cha
 
 ### Dump (`zt dp`)
 
-1. After the service check, `dump_view` in `src/main.rs` uses one WAL read transaction to capture the Cards, `next_topic_id`, the archive identity and revision, Tree Lock evidence, and coordinate data. The capture takes no edit lock. The read transaction closes before the compression prompt, and `src/dump.rs` serializes the captured data.
-2. `detect_compression_options`: `compression_candidates(platform)` → `expand_with(…, locate_on_path)` (one candidate per executable of that name on PATH, in PATH order) → `detect_with(…, probe_candidate)` (first candidate per format whose probe archive carries the format signature, checked by `written_as`). None → fail before creating anything.
-3. Print `compression options:` / `  1. zip` …; read one line; only an exact listed number is accepted.
-4. Use the timestamp for the archive name and stage each run in a private `TempDir` under `dump/.tmp/`. An existing destination is refused.
-5. Write `mapping.json`, `archive.json`, `locks.json`, `coordinates.json`, the Card files, and the `.bib` files. `src/dump.rs` uses `artifact::references` to collect valid digests from authored Markdown images and copies the available image files into `artifacts/`.
+1. Check the service, then probe available compressors and offer the first usable executable for each supported format.
+2. Read the owner's compression choice. An existing destination is refused. Each run stages in a private `TempDir` under `dump/.tmp/`.
+3. Acquire the shared `zt.artifacts.lock`. `dump_view` in `src/main.rs` captures the Cards, Topic counter, archive identity and revision, Tree Lock evidence and coordinates in one WAL read transaction.
+4. Stage the referenced verified image blobs and their existing valid JSON sidecars under `artifacts/`. Missing or corrupt artifacts and absent or invalid sidecars produce stderr warnings with the digest and referencing Card addresses. Release the Artifact lock after staging.
+5. Write `mapping.json`, `archive.json`, `locks.json`, `coordinates.json`, Card files and BibTeX files from the captured view.
 6. Compress in the private staging directory and verify the format. `publish_archive` syncs the completed file and hard-links it to the final name. If another run already owns that name, publication fails and the existing archive stays intact. The temporary directory is cleaned up when its owner drops it.
 
 `locks.json` is written unconditionally, so a dump of an archive that holds no Lock still proves the archive was inspected for Locks.
@@ -637,7 +641,7 @@ The gate policy adds one `gate.<workspace>.<rule>` row per declared override (`g
 2. `require_service_up`, then one `Snapshot::read`. `CoordinateCapture` compares the Coordinate data with that Snapshot's archive revision and closes its read transaction before rendering. The export takes no edit lock. `tree_id` reads a tree ID from an address. The Tree root must exist. See [Portable Coordinate capture](coordinates.md#portable-coordinate-capture).
 3. The folder is `--out` or `<root>/export/<tree>-<seconds>`. `folder_name` keeps a tree key file-safe and preserves the `~` in Connection handles such as `Hart1995~1`. A nonempty destination is refused. `export::run` parses the CLI request and prints the result. The CLI and GUI share `export::write`, and `POST /api/export` supplies a fresh GUI Snapshot.
 4. `collect_coordinates` follows the captured outline for a unified Tree. The version 2 fallback uses `collect` and `reading_order`, following the root's Direct run and each Card's Side runs. Both render Cards through `gui::Portable` ([GUI](gui.md)). `card_value` combines the Card summary with `bibtex`, authored `text`, `html`, outbound Links, and in-tree hubs and model memberships. `models_value` stores each model under its head and uses `inside_model` to keep outgoing neighbours and filter incoming evidence to the package. `authored_text` cuts the text at the Reverse marker to omit generated sections that refer to other Trees.
-5. `artifacts` reads each figure the render gathered once, as base64; one the archive does not hold is counted, and the viewer says so on the Card.
+5. `stage_figures` reads verified local and Scholar images once per digest under the shared Artifact lock and embeds them as base64 with their media types. Missing and corrupt images are counted and shown as placeholders. After releasing the lock, `add_explanations` contacts Scholar Archive only if a staged image has Scholar provenance. A local-only tree exports with Scholar Archive offline.
 6. For a new destination, `src/export.rs` stages both files privately beside it and renames the directory into place without replacing an existing path. For an existing empty directory, it publishes each staged file without replacing an existing file. If publishing `index.html` fails, it attempts to remove the `cards.json` this run published. An interruption between those publications can leave only `cards.json`.
 
 `cards.json` uses format `zt-portable-export`. Unified trees use version 4 with one entry per Coordinate in outline order and one body per live Card. The version 2 fallback uses filing order. Both carry `tree`, `exported`, `cards`, `models`, `broken`, `artifacts`, `charts`, and `outside`. Card records carry rendered HTML, authored text, `outbound`, and `ordinary_and_term` when a live target is cited in both forms. The viewer uses these fields to reconstruct its [Portable reads](gui.md#the-gui-in-a-portable-export-portablejs-portable-rulesjs-257).
@@ -657,7 +661,9 @@ zt-archive-1760600000.zip
     ├── 141284107b.md         exact cards.text
     ├── a1b2c3d4e5.md         YAML front matter + exact cards.text
     ├── Smith2024.bib         exact BibTeX bytes
-    └── artifacts/<sha256>.png
+    └── artifacts/
+        ├── <sha256>.<ext>
+        └── <sha256>.json      source record, when valid and available
 ```
 
 - File names: first 10 hex characters of SHA-256 over `address NUL text`, or for Literature Cards `key NUL bibtex NUL text`. On a name clash two fresh 10-hex-char salts (OS randomness) are appended and the hash is recomputed until unique; salts are recorded nowhere.
@@ -703,6 +709,7 @@ bibtex: |+
 | Setting | Where | Default | Effect |
 |---|---|---|---|
 | `archive_root` | `config.toml` via `zt config set archive_root <path>` | unset | The archive every command uses; refused while the service is up. |
+| `mcp_artifact_roots` | `config.toml` via `zt config set mcp_artifact_roots <roots\|off\|default>` | unset | `off` or `none` disables MCP path input. A nonempty directory list uses `;` on Windows or `:` on Unix. `default` or an empty value clears the setting. The default permits regular local files subject to the MCP path checks. |
 | `gui_search`, `gui_ask`, `gui_reply` | `config.toml` via `zt config set <key> on\|off` | on (no line) | One reader feature each, read by the GUI on every request ([GUI](gui.md#feature-switches-s28-121-design-15-release-d380)); they may change while the service is up, and they gate only the GUI's own route. |
 | `gate.<workspace>.<rule>` | the selected archive's `metadata` table via `zt config set gate.<workspace>.<rule> block\|advise\|off\|default` | the checker's design-6.2 default (`policy::catalog`) | The effective `block`/`advise`/`off` of one mechanically implemented rule in the human or agent Workspace. A missing row means the default; `default` removes the row. The catalog, validation, hash and snapshot are [zt-check](zt-check.md#the-gate-policy-catalog-and-the-effective-policy-s03-145); `gate::load` reads the rows once per operation. |
 | `ZT_CONFIG_DIR` | env var | Windows `%APPDATA%\zt`, else `$HOME/.config/zt` | Config directory (`config_file`); also carried into the login command as `--config-dir`. |
@@ -863,6 +870,8 @@ Gaps:
 - **Case:** a Citation key is unique case-insensitively but found case-sensitively; `[[deletelit]]` does not reach `DeleteLit`.
 
 ## Change history
+
+- `2026-12-25` — Added the Artifact CLI and MCP path policy to the command catalogue. Dumps stage verified blobs and source records under the shared Artifact lock. Portable exports can embed local images offline.
 
 - `2026-12-19` — **zt 0.82.0**: Phase 2 adds the Hub register index, serialized event logging and daemon launch diagnostics. Lock reads surface generation errors.
 

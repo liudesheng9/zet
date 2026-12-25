@@ -57,7 +57,7 @@ Owner: Xingtong Chen
 - `Snapshot` — a set of Cards with parsed text and its Link graph (`ops::Snapshot` in `src/ops.rs`). Search, the GUI and Session retain full archive Snapshots; indexed MCP views supply a selected context to the same calculations.
 - `Register` and `Register entry` — the one Hub Card of level `register` in a Workspace, whose `## 词条` rows are terms with one to three Links to the Cards that carry their substance. `get_register` returns the disposable entry view `entry::View` builds: every target of every term (not only the first), each target's bounded authored body, origins, faults, the declared `词条分册` parts with their accepted initial-range labels, rows an earlier equivalent row already serves (`duplicates`), and the archive revision/identity. One label written with different destinations is one `ambiguous` fault that keeps every destination as its own entry, never a chosen sense. There is no concept database: the rows are the only association, and two accepted spellings are two rows with the same targets. `at` asks for one Card's `terms`: the rows that name it plus the accepted labels its own substantive title and prose state (a Card carries a term it writes, not only one a row links).
 - `Scholar Archive bridge` — the signed, read-only connection to the Scholar Archive (`scholar::Bridge` in `src/scholar.rs`); the `scholar_archive_*` tools use it.
-- `Artifact` and `Document link` — `![caption](artifact:<sha256>)` and `[label](scholar:<file_id>)`; `scholar_archive_artifact` and `scholar_archive_file` return their Markdown, and `artifact::require_present` refuses Card text that shows an artifact ZET does not hold.
+- `Artifact` and `Document link` — `![caption](artifact:<sha256>)` and `[label](scholar:<file_id>)`. `store_artifact` and `scholar_archive_artifact` return image Markdown. `scholar_archive_file` returns the Document link.
 
 ## Architecture
 
@@ -65,7 +65,7 @@ Transport, catalogue and argument adapters are in `src/mcp.rs`; `src/read.rs` su
 
 | Component | Items in `src/mcp.rs` | Job |
 |---|---|---|
-| Transport loop | `run()` | Reads stdin line by line, skips blank lines, writes each reply as one line to stdout and flushes. Ends at EOF. |
+| Transport loop | `run()`, `read_bounded_line` | Reads stdin in bounded lines, skips blank lines, writes each reply as one line to stdout and flushes. Ends at EOF. |
 | JSON-RPC dispatcher | `Server`, `handle_line`, `handle`, `request`, `RpcError`, `error_response` | Parses one message or a batch, separates requests, notifications, and client responses, and routes methods. |
 | Tool catalogue | `INSTRUCTIONS`, `tool()`, `scholar_tool()`, `tool_definitions()` | The server instructions text and every tool's name, title, description, JSON Schema, and annotations. |
 | Card tool handlers | `call_tool`, `archive_root`, `plan_or_done`, the argument parsers (`string_arg`, `optional_string`, `title_arg`, `optional_workspace`, `target_workspace`, `optional_card_type`, `optional_form`, `optional_facet`, `optional_emphasis`, `optional_zone`) | Check the service, parse arguments, call `ops::*`, `Snapshot`, and `hub::*`, and shape results. |
@@ -305,6 +305,10 @@ Every successful write adds `warnings` (each `{rule, fault, message, legacy}`, b
 
 A plan result is `{ applied: false, confirm, plan: [lines], next: "nothing changed yet; call again with confirm = \"<text>\" to apply" }`. A wrong `confirm` returns the plan again; it is not an error.
 
+#### Local artifact tool
+
+`store_artifact` takes exactly one of `path` (up to 16 MiB) or `data_base64` (standard base64, up to 4 MiB decoded), plus an optional plain-text `caption`. It returns `{ sha256, address, media_type, bytes, markdown, deduplicated }`. It is a local, non-destructive, idempotent write to the Artifact store. The service must be up. The schema has no Card, Workspace or `target` field.
+
 #### Scholar Archive tools
 
 | Tool | Hints | Arguments (required in bold) | Result | Errors |
@@ -332,6 +336,7 @@ In `New`, requests other than `initialize` return `-32002`. In `AwaitInitialized
 ### One line
 
 1. `handle_line` parses the line as JSON. A parse failure is answered with `-32700` and id `null`.
+   The JSON-RPC stdin limit is 16 MiB of payload per line with either LF or CRLF framing. `read_bounded_line` consumes input with `fill_buf` and `consume`. It drains an oversized line through its newline and answers with `-32600` and id `null`. The next line is processed normally.
 2. `src/mcp.rs` accepts nonempty JSON-RPC batches only after negotiating `2025-03-26`. It handles each element in order and returns the replies as one array. A batch of only notifications gets no reply. An empty batch or a batch outside that protocol version returns `-32600`.
 3. `handle` requires an object with `jsonrpc: "2.0"` and a string `method`. An ID, when present, must be a string or integer. Invalid envelopes return `-32600`. A valid notification has no ID and gets no reply.
 
@@ -343,7 +348,7 @@ In `New`, requests other than `initialize` return `-32002`. In `AwaitInitialized
 2. `call_tool(name, arguments)` runs. Its `Ok(value)` becomes `tool_result(version, value, false)`. An error is encoded with `isError: true` and its typed payload when available. `structuredContent` is sent for `2025-06-18` and later, and older negotiated versions receive the text content.
 3. In `call_tool`, `scholar_archive_artifact` is handled first: `archive_root()`, then `scholar::Bridge::connect()`, then `scholar::keep_artifact(bridge, root, file_id, path, caption)`.
 4. Other `scholar_archive_*` tools call `call_scholar_tool` and can run while ZET is down. `scholar_archive_file` needs a configured archive root for its document cache.
-5. Every Card tool calls `archive_root()` = `crate::require_service_up()` with the context "the ZT service is not available; run `zt up`".
+5. Every Card tool and `store_artifact` call `archive_root()` = `crate::require_service_up()` with the context "the ZT service is not available; run `zt up`".
 6. Indexed reads open one SQLite read transaction through `src/read.rs`, select their required context and shape JSON with the existing domain calculations. Search retains a full `Snapshot::read(&root)`.
 7. For ordinary create and edit tools, `src/mcp.rs` takes the edit lock and opens one immediate transaction. `src/ops.rs` validates submitted text and metadata inside that transaction. Structural tools use the plan and confirmation path, and `apply_batch` has its own transaction in `src/batch.rs`. `ZT_EDIT_PATIENCE` controls the wait for ordinary creates, edits, and batches (1–300 seconds, default 20). The tool name appears in the wait log.
 
@@ -402,6 +407,8 @@ The handler reads the Snapshot itself (one `SELECT`, so one coherent read), and 
 
 ### Scholar Archive delegation
 
+`scholar_archive_artifact` takes figures from a Work's Markdown. Its catalogue description points to `store_artifact` for local files and inline base64 images.
+
 1. `Bridge::connect()` (`src/scholar.rs`) loads `scholar-bridge.json` beside the config file; with none it pairs automatically (`scholar-archive bridge pair --client zet`).
 2. Each request is signed. `Bridge::request` recovers once from an offline archive by running `scholar-archive start` and waiting up to 30 s (unless `ZT_SCHOLAR_NO_START` is set), and once from a lost pairing by pairing again.
 3. `scholar_archive_status` → `hello` + `call("archive_status")`; `scholar_archive_read` → `call(tool, arguments)`, which refuses names outside `READ_TOOLS` before sending; `scholar_archive_sql` → `sql`; `scholar_archive_file` → `file(file_id, None)` (verified, cached under `<archive_root>/scholar-cache/<sha256-of-bridge-url>/files/<file_id>/<sha256-of-bytes>`); `scholar_archive_export` → `export`, written to `scholar::export_path` (`scholar-archive/exports/scholar-archive-<all|scholar-N>.<json|csv|bib>`); `scholar_archive_artifact` → `keep_artifact`, which lists the Work's artifacts to find the caption, fetches and verifies the bytes, and stores them with `artifact::store` in the archive's `artifacts/` folder.
@@ -416,7 +423,7 @@ The handler reads the Snapshot itself (one `SELECT`, so one coherent read), and 
 
 ## Data and storage
 
-Card tools use the archive’s `zt.sqlite3`. `scholar_archive_artifact` writes to `<archive_root>/artifacts/`, `scholar_archive_file` writes verified documents to `<archive_root>/scholar-cache/`, and `scholar_archive_export` uses the config directory’s `scholar-archive/exports/`. See [Scholar bridge](scholar-bridge.md).
+Card tools use the archive’s `zt.sqlite3`. Both artifact tools write to `<archive_root>/artifacts/`. `scholar_archive_file` writes verified documents to `<archive_root>/scholar-cache/`. `scholar_archive_export` uses the config directory’s `scholar-archive/exports/`. See [Scholar bridge](scholar-bridge.md).
 
 ### Wire format
 
@@ -451,6 +458,7 @@ A tool failure's `structuredContent`:
 | Setting | Where | Default | Effect |
 |---|---|---|---|
 | `archive_root` | `config.toml` (`zt config set archive_root <path>`) | none | The archive the Card tools use. Without it every Card tool fails. |
+| `mcp_artifact_roots` | `config.toml` (`zt config set mcp_artifact_roots <roots\|off\|default>`) | any regular local file | `off` or `none` disables `path`. Otherwise use absolute directory paths separated by `;` on Windows or `:` on Unix. Both the config command and the MCP path policy reject relative entries. `default` or an empty value clears the setting. Inline base64 is independent of this policy. |
 | `ZT_CONFIG_DIR` | env var | `%APPDATA%\zt` (Windows), `~/.config/...` elsewhere (`config_file` in `src/main.rs`) | Folder of `config.toml`, the bridge credential `scholar-bridge.json`, and the `scholar-archive/` cache. The tests set it to a temp folder. |
 | `ZT_GUI_PORT` | env var | 4717 | Not read by `src/mcp.rs`, but a service restarted from an MCP call starts its GUI on it; the tests set `0`. |
 | `ZT_SCHOLAR_ARCHIVE` | env var | `%LOCALAPPDATA%\ScholarArchive\bin\scholar-archive.cmd` | The `scholar-archive` command used to pair and start the archive (`src/scholar.rs`). |
@@ -501,14 +509,14 @@ A `facet` implies `type: model`; `level` and `form` are refused on a part.
 {"name":"edit_card","arguments":{"at":"Agent2026/1","body":"... ![FIGURE 1](artifact:<sha256>) ..."}}
 ```
 
-Card text that shows an `artifact:` address the archive does not hold is refused ("take it from the Scholar Archive with scholar_archive_artifact first").
+For a local image, call `{"name":"store_artifact","arguments":{"path":"plot.png","caption":"Baseline estimates"}}` and paste the returned Markdown into the Card body. The path handler rejects empty and NUL-containing paths, UNC and device paths, alternate data streams, and non-regular files. Under a root list it resolves the target and allowed directories before checking directory membership. The inline handler ignores ASCII whitespace and checks standard base64 padding and the decoded size. Both routes validate the image before storing it.
 
 ### Add a new tool
 
 1. Add its definition to the `vec![...]` in `tool_definitions()` with `tool(name, title, description, properties, required, read_only, destructive)` (or `scholar_tool(...)` for a bridge read). Every `required` name must be a key of `properties` (the unit test `every_tool_has_a_unique_name_and_object_schema` checks this and unique names).
 2. Add a match arm in `call_tool` (Card tools, after `archive_root()`) or in `call_scholar_tool`. Parse arguments with the `string_arg` / `optional_*` helpers so errors read alike. Pass `ACCESS` to every `ops` call; never build an `Access::Owner`.
 3. For a destructive tool, return `ops::Outcome` and wrap it with `plan_or_done`; take a `confirm` argument.
-4. If Card text comes from the arguments, call `crate::artifact::require_present(&root, &text)` before writing.
+4. For tools that accept Card text, use the shared Card operations so artifact verification and the title invariant run inside the write transaction.
 5. Mention the tool in `INSTRUCTIONS` if agents must learn when to use it, and in `skills/zt/SKILL.md` and the README's MCP table.
 6. Add an integration test that drives it through `TestHome::mcp()` (`tests/workspaces_mcp.rs`), including a refusal on a human Card for a write tool.
 
@@ -558,7 +566,7 @@ The Lock paragraph itself is checked end to end by `scripts/book-digest/tests/ag
 - **Tool failures are results, protocol faults are errors.** A failing tool returns `isError: true` with an `error` message so the model can read it and retry; only unknown methods, unknown tools, and malformed calls are JSON-RPC errors (`docs/workspaces-and-mcp-design.md`).
 - **Each call checks the service and holds nothing.** An idle agent never blocks `zt down`, and one server process survives service restarts.
 - **Bridge tools are read-only and separate from the service.** They reach only the Scholar Archive's read actions and work without the ZT service; only `scholar_archive_artifact` writes, into ZET's own `artifacts/` (`docs/scholar-archive-bridge-design.md`).
-- **Artifact images must have a valid digest and a stored file.** `src/ops.rs` validates the authored Markdown images in submitted Card text through `artifact::require_present`. A type-only `edit_card` supplies no new text.
+- **New Artifact references must be verified.** The Card write verifies new digests and permits retained legacy missing or corrupt references. Store calls only keep the image. Workspace, WriteScope and Tree Lock gates apply when a later call edits the Card.
 - **Search has one ranking, shared with the GUI.** The MCP `mode: entry` path is a thin adapter over `entry::search`; the handler does not sort, filter, or count rows, so the two transports cannot drift (D194, D198). The plain path is the deliberate exception: it stays `Snapshot::search_in` in Card order, and the GUI's `All matches` stays `Snapshot::find`, the way each already worked.
 - **The question path has one retrieval function, shared with the GUI, and it never writes.** `ask_box` is a thin adapter over `read::ask` → `entry::gather`; the handler parses `AskArgs` and returns the value unchanged, so the MCP tool and `POST /api/ask` cannot answer one question differently. The tool is annotated read-only (`readOnlyHint: true`), as the design's permission row requires (D277): it starts no model, saves no Spread, and changes no Card, so an agent may ask without holding a write path. Keeping the proposal is a separate GUI action (S16, #116) and is not an MCP tool.
 
@@ -578,6 +586,8 @@ The Lock paragraph itself is checked end to end by `scripts/book-digest/tests/ag
 - **`INSTRUCTIONS` breaks its own Card-language rule** in one place ("use insert_card with `before`; A Hub Card"): a semicolon joins two sentences and the next one starts with a capital.
 
 ## Change history
+
+- `2026-12-25` — Added `store_artifact` for local files and base64 images, the optional owner path policy and bounded JSON-RPC line reads.
 
 - `2026-12-19` — **zt 0.82.0**: Phase 2 orders the indexed Handle lookup, adds `book_audit_edges` and publishes snapshot metadata and Model head identity.
 

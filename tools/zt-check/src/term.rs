@@ -16,6 +16,7 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use crate::core::Limits;
+use crate::markdown_images::{without_images, without_images_or_definitions};
 use crate::text::{
     TermRow, measure, prose_lines, split_sentences, title_fits, utf16_form,
 };
@@ -824,7 +825,9 @@ impl Template {
         };
         let mut rows = Vec::new();
         let mut inside = false;
-        for line in &section.content {
+        let body = section.content.join("\n");
+        let body = without_images(&body);
+        for line in body.lines() {
             let trimmed = line.trim();
             if trimmed == "符号表" || trimmed == "**符号表**" {
                 inside = true;
@@ -872,6 +875,7 @@ fn table_cells(line: &str) -> Option<Vec<String>> {
 /// Parse one authored Term Card body into the template structure (head labels, ordered sections,
 /// and the source trailer). `body` may be raw or in UTF-16 form; a fence hides its contents.
 pub fn parse_template(body: &str) -> Template {
+    let body = without_images_or_definitions(body);
     let mut template = Template::default();
     let lines: Vec<&str> = body.lines().collect();
     let mut fenced = false;
@@ -1016,7 +1020,9 @@ impl StepBlock {
 /// step; the result line (`结果：`) belongs to no step.
 pub fn step_blocks(section: &TemplateSection) -> Vec<StepBlock> {
     let mut steps: Vec<StepBlock> = Vec::new();
-    for line in &section.content {
+    let body = section.content.join("\n");
+    let body = without_images(&body);
+    for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("结果：") {
             continue;
@@ -1024,12 +1030,12 @@ pub fn step_blocks(section: &TemplateSection) -> Vec<StepBlock> {
         if let Some(number) = numbered_step(trimmed) {
             steps.push(StepBlock {
                 number,
-                lines: vec![line.clone()],
+                lines: vec![line.to_string()],
             });
         } else if let Some(last) = steps.last_mut()
             && !trimmed.is_empty()
         {
-            last.lines.push(line.clone());
+            last.lines.push(line.to_string());
         }
     }
     steps
@@ -1770,6 +1776,53 @@ fn inline_math(formula: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn term_figures_are_transparent_to_head_lines_trailers_and_prose_units() {
+        let figure = crate::markdown_images::figure_markdown(
+            r"类别：数学概念 来源：[[Test2026]] $ \frac{1}{2}",
+            &"a".repeat(64),
+        ).unwrap();
+        let base = "术语：均衡\n不用：平衡\n类别：概念\n首次定义：§1.1\n\n## 释义\n\n均衡是双方都不改变选择的状态。\n均衡不等于最优。\n均衡是稳定的状态。\n\n## 区别\n\n- 与 弹性：不同。\n\n来源：[[Test2026]] §1.1";
+        let with_images = base.replace("## 释义", &format!("{figure}\n\n## 释义"));
+        let with_images = format!("{with_images}\n\n{figure}");
+        let template = parse_template(&with_images);
+        assert!(template.unknown_lines.is_empty());
+        assert!(!template.misplaced_trailer && !template.after_trailer);
+        assert_eq!(template.trailer.unwrap().value, "[[Test2026]] §1.1");
+        assert_eq!(prose_units(&with_images), prose_units(base));
+        let entry = serde_json::json!({
+            "address": "Test2026/1|a|a", "type": "term", "term": "均衡",
+            "title": "均衡", "body": with_images
+        });
+        let report = crate::core::Check::new(Limits::default(), false, "").report(&[entry]);
+        assert!(!report.iter().any(|d| d.rule == "T1" || d.rule == "T10"), "{report:#?}");
+    }
+
+    #[test]
+    fn term_figures_cannot_supply_a_definition_or_truncate_a_symbol_table() {
+        let body = "术语：均衡\n不用：平衡\n类别：数学概念\n首次定义：§1.1\n\n## 数学定义\n\n![$$x=1$$](image.png)\n\n符号表\n| 符号 | 含义 | 类型 |\n| --- | --- | --- |\n| $x$ | 策略 | 数 |\n![| 假符号 | 假含义 |](image.png)\n| $y$ | ![插图|说明](image.png)收益 | 数 |\n\n来源：[[Test2026]]";
+        let rows = parse_template(body).symbol_table();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], ("$y$".to_owned(), "收益".to_owned(), "数".to_owned()));
+
+        let entry = serde_json::json!({
+            "address": "Test2026/1|a|a", "type": "term", "term": "均衡", "title": "均衡", "body": body
+        });
+        let report = crate::core::Check::new(Limits::default(), false, "").report(&[entry]);
+        assert!(report.iter().any(|d| d.rule == "T3" && d.fault == "missing_definition"), "{report:#?}");
+        assert!(!report.iter().any(|d| d.rule == "T3" && d.fault == "missing_symbols"), "{report:#?}");
+    }
+
+    #[test]
+    fn term_step_captions_cannot_supply_a_step_basis() {
+        let template = parse_template("## 推导：均衡\n\n![1. 假步骤](image.png)\n\n1. 实际步骤。\n![依据：H1](image.png)\n\n结果：均衡。");
+        let steps = step_blocks(template.one("推导").unwrap());
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].number, 1);
+        assert_eq!(steps[0].basis(), None);
+        assert_eq!(steps[0].text(), "1. 实际步骤。");
+    }
     use serde_json::json;
 
     #[test]

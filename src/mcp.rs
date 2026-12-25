@@ -8,14 +8,16 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 
+use crate::artifact;
 use crate::connection::optional_plan_hash;
 use crate::literature::LiteratureType;
 use crate::model::Facet;
 use crate::ops::{self, Outcome, Snapshot};
-use crate::Access;
+use crate::{Access, McpArtifactPathPolicy};
 
 /// Every change made through MCP is limited to the agent Workspace.
 const ACCESS: Access = Access::Agent;
@@ -152,28 +154,98 @@ renders. delete_card, move_card, insert_card, move_span, delete_span, indent, ou
 Citation key renames return a plan first; \
 repeat the call with the `confirm` text the plan names to apply it. The scholar_archive_* tools read the local Scholar Archive \
 (scholars, Works, abstracts, journals, workspaces, PDF/Markdown documents) through its read-only \
-bridge. File a paper you use as a Literature Card and cite its DOI. To show a paper's figure in a Card, list the Work's figures with scholar_archive_read `list_work_artifacts`, take one with scholar_archive_artifact, and paste the `![caption](artifact:<sha256>)` Markdown it returns. To point a reader at the source document itself (a PDF or Markdown the archive manages), write a Document link `[label](scholar:<file_id>)` (add `#page=12` for a PDF page). scholar_archive_file returns one as `link`. \
+bridge. File a paper you use as a Literature Card and cite its DOI. To show a paper's figure in a Card, list the Work's figures with scholar_archive_read `list_work_artifacts` and take one with scholar_archive_artifact. Use store_artifact for a local image file or inline base64 image. Paste the returned `![caption](artifact:<sha256>)` Markdown into the Card body. To point a reader at the source document itself (a PDF or Markdown the archive manages), write a Document link `[label](scholar:<file_id>)` (add `#page=12` for a PDF page). scholar_archive_file returns one as `link`. \
 Styles control the appearance of Cards and trees. list_card_styles reads both Workspace libraries. create_card_style makes a named agent style, and update_card_style replaces its definition. \
 A pure icon uses `svg` alone. A tinted seal uses `svg` with `fill`, `edge`, or both (#RRGGBB). A Card can stack pure icons and tinted seals. \
 A style with colors and no `svg` is an exclusive Card surface. Each Card can have at most one surface. \
 Use add_card_style and remove_card_style to add or remove a binding on an agent Card. Use set_card_surface to replace its surface or pass an explicit null `style_id` for Plain. \
 set_tree_style binds one style to an agent tree for its root, coordinate stamps, and mounts. Pass a null `style_id` to clear a Tree style.";
 
+const MAX_JSONRPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum LineRead {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<LineRead> {
+    // The framing CR may arrive in a different chunk from the newline.
+    let buffer_limit = max_bytes.saturating_add(1);
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if chunk.is_empty() {
+            if line.is_empty() && !too_long {
+                return Ok(LineRead::Eof);
+            }
+            break;
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let len = newline.unwrap_or(chunk.len());
+        if !too_long {
+            if len > buffer_limit - line.len() {
+                line = Vec::new();
+                too_long = true;
+            } else {
+                let needed = line.len() + len;
+                if needed > line.capacity() {
+                    let capacity = needed.max(line.capacity().saturating_mul(2)).min(buffer_limit);
+                    line.reserve_exact(capacity - line.len());
+                }
+                line.extend_from_slice(&chunk[..len]);
+            }
+        }
+        reader.consume(newline.map_or(len, |index| index + 1));
+        if newline.is_some() {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            break;
+        }
+    }
+    if too_long || line.len() > max_bytes {
+        return Ok(LineRead::TooLong);
+    }
+    String::from_utf8(line)
+        .map(LineRead::Line)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+}
+
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut scope = crate::scope::WriteScope::from_args(args)?;
     bind_startup_scope(&mut scope, crate::require_archive_root())?;
     let stdin = io::stdin();
+    let mut input = stdin.lock();
     let mut stdout = io::stdout().lock();
     let mut server = Server {
         state: State::New,
         scope,
     };
-    for line in stdin.lock().lines() {
-        let line = line.context("failed to read an MCP message")?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(reply) = server.handle_line(&line) {
+    loop {
+        let reply = match read_bounded_line(&mut input, MAX_JSONRPC_LINE_BYTES) {
+            Ok(LineRead::Eof) => break,
+            Ok(LineRead::Line(line)) if line.trim().is_empty() => continue,
+            Ok(LineRead::Line(line)) => server.handle_line(&line),
+            Ok(LineRead::TooLong) => Some(
+                error_response(
+                    Value::Null,
+                    -32600,
+                    "invalid request: message exceeds byte limit (16 MiB)",
+                )
+                .to_string(),
+            ),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Some(error_response(Value::Null, -32700, "parse error: invalid UTF-8").to_string())
+            }
+            Err(error) => return Err(error).context("failed to read an MCP message"),
+        };
+        if let Some(reply) = reply {
             writeln!(stdout, "{reply}")?;
             stdout.flush()?;
         }
@@ -496,6 +568,177 @@ fn archive_root() -> Result<PathBuf> {
     crate::require_service_up().context("the ZT service is not available; run `zt up`")
 }
 
+fn validate_artifact_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.contains('\0') {
+        bail!("store_artifact requires a nonempty local path without NUL bytes");
+    }
+    if matches!(path.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..]) {
+        bail!("UNC and Windows device paths are not allowed for store_artifact");
+    }
+    let bytes = path.as_bytes();
+    let after_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &path[2..]
+    } else {
+        path
+    };
+    if after_drive.contains(':') {
+        bail!("Windows alternate data streams are not allowed for store_artifact");
+    }
+    #[cfg(windows)]
+    {
+        let component = after_drive.rsplit(['\\', '/']).next().unwrap_or_default();
+        let name = component
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        let name = name.to_ascii_uppercase();
+        if matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || name
+                .strip_prefix("COM")
+                .or_else(|| name.strip_prefix("LPT"))
+                .is_some_and(|number| {
+                    matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+                })
+        {
+            bail!("Windows device paths are not allowed for store_artifact");
+        }
+    }
+    Ok(())
+}
+
+fn read_artifact_path(path: &str, policy: McpArtifactPathPolicy) -> Result<Vec<u8>> {
+    if matches!(policy, McpArtifactPathPolicy::Disabled) {
+        bail!("local path input is disabled for store_artifact by owner config");
+    }
+    validate_artifact_path(path)?;
+    let path = fs::canonicalize(path).context("failed to resolve the local image path")?;
+    #[cfg(windows)]
+    {
+        // Canonical paths use the verbatim namespace even for ordinary local files.
+        let resolved = path.to_string_lossy();
+        if resolved
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+            || (resolved.starts_with(r"\\") && !resolved.starts_with(r"\\?\"))
+        {
+            bail!("the image path resolves to a UNC or Windows device path");
+        }
+    }
+    if let McpArtifactPathPolicy::AllowedRoots(roots) = policy {
+        let mut allowed = false;
+        for root in roots {
+            let root = fs::canonicalize(&root)
+                .with_context(|| format!("failed to resolve MCP artifact root {}", root.display()))?;
+            if !root.is_dir() {
+                bail!("MCP artifact root {} is not a directory", root.display());
+            }
+            allowed |= path.starts_with(&root);
+        }
+        if !allowed {
+            bail!("the image path is outside the allowed MCP artifact roots");
+        }
+    }
+    if !fs::metadata(&path).context("failed to inspect the local image file")?.is_file() {
+        bail!("store_artifact requires a regular file");
+    }
+    let file = fs::File::open(path).context("failed to open the local image file")?;
+    let metadata = file.metadata().context("failed to inspect the opened image file")?;
+    if !metadata.is_file() {
+        bail!("store_artifact requires a regular file");
+    }
+    if metadata.len() > artifact::MAX_UPLOAD_BYTES as u64 {
+        bail!("image exceeds 16 MiB limit");
+    }
+    let mut bytes = Vec::new();
+    file.take(artifact::MAX_UPLOAD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("failed to read the local image file")?;
+    if bytes.len() > artifact::MAX_UPLOAD_BYTES {
+        bail!("image exceeds 16 MiB limit");
+    }
+    Ok(bytes)
+}
+
+fn decode_artifact_base64(text: &str) -> Result<Vec<u8>> {
+    // Count before allocating and decode from the original text, without a second encoded buffer.
+    let input = text.bytes().filter(|&byte| !byte.is_ascii_whitespace() && byte != b'\x0b');
+    let max_bytes = artifact::MAX_MCP_BASE64_BYTES;
+    let max_encoded = max_bytes.div_ceil(3) * 4;
+    let len = input.clone().take(max_encoded + 1).count();
+    if len > max_encoded {
+        bail!("decoded image exceeds 4 MiB limit");
+    }
+    if len == 0 || len % 4 != 0 {
+        bail!("invalid standard base64 image data");
+    }
+    let padding = input.clone().rev().take(2).take_while(|&byte| byte == b'=').count();
+    let decoded_len = len / 4 * 3 - padding;
+    if decoded_len > max_bytes {
+        bail!("decoded image exceeds 4 MiB limit");
+    }
+    let mut decoded = Vec::with_capacity(decoded_len);
+    let mut bits = 0u16;
+    let mut pending = 0;
+    for byte in input.take(len - padding) {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => bail!("invalid standard base64 image data"),
+        };
+        bits = (bits << 6) | u16::from(value);
+        pending += 6;
+        if pending >= 8 {
+            pending -= 8;
+            decoded.push((bits >> pending) as u8);
+            bits &= (1 << pending) - 1;
+        }
+    }
+    // Padded quartets must also have zero unused bits.
+    if bits != 0 {
+        bail!("invalid standard base64 image data");
+    }
+    Ok(decoded)
+}
+
+fn store_local_artifact(
+    root: &Path,
+    args: &Value,
+    path_policy: impl FnOnce() -> Result<McpArtifactPathPolicy>,
+) -> Result<Value> {
+    if args
+        .as_object()
+        .is_some_and(|fields| fields.keys().any(|name| !matches!(name.as_str(), "path" | "data_base64" | "caption")))
+    {
+        bail!("store_artifact accepts only `path`, `data_base64`, and `caption` arguments");
+    }
+    let argument = |name: &str| {
+        args.get(name)
+            .map(|value| value.as_str().with_context(|| format!("argument `{name}` must be a string")))
+            .transpose()
+    };
+    let caption = argument("caption")?.unwrap_or("");
+    artifact::encode_caption(caption)?;
+    let (bytes, limit) = match (argument("path")?, argument("data_base64")?) {
+        (Some(path), None) => (read_artifact_path(path, path_policy()?)?, artifact::MAX_UPLOAD_BYTES),
+        (None, Some(data)) => (decode_artifact_base64(data)?, artifact::MAX_MCP_BASE64_BYTES),
+        _ => bail!("store_artifact requires exactly one of `path` or `data_base64`"),
+    };
+    let stored = artifact::store_validated(root, &bytes, &artifact::local_source(), limit)?;
+    let markdown = artifact::figure_markdown(caption, &stored.sha256)?;
+    Ok(json!({
+        "sha256": stored.sha256,
+        "address": format!("artifact:{}", stored.sha256),
+        "media_type": stored.media_type,
+        "bytes": stored.bytes,
+        "markdown": markdown,
+        "deduplicated": stored.deduplicated,
+    }))
+}
+
 fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> Result<Value> {
     if name == "scholar_archive_artifact" {
         let root = archive_root()?;
@@ -516,6 +759,7 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
         return crate::connection::run_scoped(&root, ACCESS, name, args, scope);
     }
     match name {
+        "store_artifact" => store_local_artifact(&root, args, crate::mcp_artifact_path_policy),
         "apply_batch" => {
             crate::batch::apply_with_patience(&root, ACCESS, args, scope, edit_patience())
         }
@@ -964,7 +1208,7 @@ fn tool(
             "title": title,
             "readOnlyHint": read_only,
             "destructiveHint": destructive,
-            "idempotentHint": read_only || name == "apply_batch",
+            "idempotentHint": read_only || matches!(name, "apply_batch" | "store_artifact"),
             "openWorldHint": false,
         },
     })
@@ -1699,11 +1943,31 @@ fn tool_definitions() -> Vec<Value> {
             &["file_id"],
         ),
         {
+            let mut value = tool(
+                "store_artifact",
+                "Store a local image",
+                "Store a validated local or inline image by SHA-256 and return the Markdown to paste into a Card body. Supply exactly one of `path` or `data_base64`.",
+                json!({
+                    "path": { "type": "string", "description": "Path to a local image file (PNG, JPEG, GIF, WebP, BMP, or static SVG; up to 16 MiB). Mutually exclusive with `data_base64`." },
+                    "data_base64": { "type": "string", "description": "Standard base64-encoded image bytes (up to 4 MiB decoded). Mutually exclusive with `path`." },
+                    "caption": { "type": "string", "description": "Optional plain-text figure caption for the returned Markdown." },
+                }),
+                &[],
+                false,
+                false,
+            );
+            value["inputSchema"]["oneOf"] = json!([
+                { "required": ["path"] },
+                { "required": ["data_base64"] },
+            ]);
+            value
+        },
+        {
             // Reads the Scholar Archive, but keeps the image in this archive's artifact store.
             let mut value = tool(
                 "scholar_archive_artifact",
                 "Take a figure from Scholar Archive",
-                "Copy one artifact (a figure or table image of a Work's Markdown, as `list_work_artifacts` lists it: its Markdown's `file_id` and its `path`) into this archive's artifact store, verified by SHA-256, and return the `markdown` that shows it in a Card: `![caption](artifact:<sha256>)`. Paste that into a Card body; a Card may show only artifacts kept this way. The returned `path` is the local image, which you can open to see the figure. `caption` overrides the caption the archive read from the Markdown.",
+                "Copy one artifact (a figure or table image of a Work's Markdown, as `list_work_artifacts` lists it: its Markdown's `file_id` and its `path`) into this archive's artifact store, verified by SHA-256, and return the `markdown` that shows it in a Card: `![caption](artifact:<sha256>)`. Use `store_artifact` for local or inline base64 images. The returned `path` is the local image, which you can open to see the figure. `caption` overrides the caption the archive read from the Markdown.",
                 json!({
                     "file_id": { "type": "integer", "minimum": 1, "description": "The Markdown document's file_id (the artifact's `file_id`)." },
                     "path": { "type": "string", "description": "The artifact's path below the archive's files folder, exactly as listed." },
@@ -2042,6 +2306,196 @@ fn call_scholar_tool(name: &str, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_two_artifact_tools_are_advertised() {
+        let tools = tool_definitions();
+        let artifact_tools: Vec<_> = tools
+            .iter()
+            .filter(|tool| tool["name"].as_str().unwrap().contains("artifact"))
+            .collect();
+        assert_eq!(artifact_tools.len(), 2);
+        assert!(artifact_tools.iter().any(|tool| tool["name"] == "scholar_archive_artifact"));
+        let store = artifact_tools.iter().find(|tool| tool["name"] == "store_artifact").unwrap();
+        let properties = store["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), 3);
+        for name in ["path", "data_base64", "caption"] {
+            assert_eq!(properties[name]["type"], "string");
+        }
+        assert!(properties.get("target").is_none());
+        assert_eq!(store["annotations"]["readOnlyHint"], false);
+        assert_eq!(store["annotations"]["destructiveHint"], false);
+        assert_eq!(store["annotations"]["idempotentHint"], true);
+        assert_eq!(store["annotations"]["openWorldHint"], false);
+    }
+
+    #[test]
+    fn bounded_lines_count_payload_bytes_under_lf_and_crlf() -> io::Result<()> {
+        let data = b"12345678\n12345678\r\n123456789\n123456789\r\n1234567\r\r\n12345678\r";
+        for capacity in [1, 3, data.len()] {
+            let mut input = io::BufReader::with_capacity(capacity, &data[..]);
+            assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Line("12345678".into()));
+            assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Line("12345678".into()));
+            assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::TooLong);
+            assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::TooLong);
+            assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Line("1234567\r".into()));
+            assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::TooLong);
+            assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Eof);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_lines_drain_oversized_messages_and_recover() -> io::Result<()> {
+        let input = &b"12345678\n1234567890123456789\n{}\r\n\nlast"[..];
+        let mut input = io::BufReader::with_capacity(3, input);
+        assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Line("12345678".into()));
+        assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::TooLong);
+        assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Line("{}".into()));
+        assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Line(String::new()));
+        assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Line("last".into()));
+        assert_eq!(read_bounded_line(&mut input, 8)?, LineRead::Eof);
+
+        // Stream a large message without constructing it in memory, even at EOF.
+        let data = io::repeat(b'a').take(MAX_JSONRPC_LINE_BYTES as u64 + 1);
+        let mut input = io::BufReader::new(data);
+        assert_eq!(read_bounded_line(&mut input, MAX_JSONRPC_LINE_BYTES)?, LineRead::TooLong);
+        assert_eq!(read_bounded_line(&mut input, MAX_JSONRPC_LINE_BYTES)?, LineRead::Eof);
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_path_syntax_is_refused_before_filesystem_access() {
+        for (path, message) in [
+            ("", "nonempty"),
+            ("a\0.png", "NUL"),
+            (r"\\server\share\a.png", "UNC"),
+            ("//server/share/a.png", "UNC"),
+            (r"\\.\COM1", "device"),
+            (r"\\?\C:\a.png", "device"),
+            (r"C:\tmp\a.png:secret", "alternate data streams"),
+            ("a.png:ads", "alternate data streams"),
+        ] {
+            let error = read_artifact_path(path, McpArtifactPathPolicy::AnyRegularFile).unwrap_err();
+            assert!(error.to_string().contains(message), "{path:?}: {error:#}");
+        }
+    }
+
+    #[test]
+    fn path_input_is_confined_to_regular_files_under_canonical_roots() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let allowed = temp.path().join("allowed");
+        let outside = temp.path().join("allowed-other");
+        fs::create_dir(&allowed)?;
+        fs::create_dir(&outside)?;
+        let png = artifact::tests::PNG;
+        fs::write(allowed.join("inside.png"), png)?;
+        fs::write(outside.join("outside.png"), png)?;
+        let policy = || McpArtifactPathPolicy::AllowedRoots(vec![allowed.clone()]);
+        let inside = allowed.join("inside.png");
+        assert_eq!(read_artifact_path(inside.to_str().unwrap(), policy())?.as_slice(), png);
+        assert!(
+            read_artifact_path(inside.to_str().unwrap(), McpArtifactPathPolicy::Disabled)
+                .unwrap_err().to_string().contains("disabled for store_artifact by owner config")
+        );
+        assert!(
+            read_artifact_path(allowed.to_str().unwrap(), policy())
+                .unwrap_err().to_string().contains("regular file")
+        );
+        for path in [outside.join("outside.png"), allowed.join("../allowed-other/outside.png")] {
+            let error = read_artifact_path(path.to_str().unwrap(), policy()).unwrap_err();
+            assert!(error.to_string().contains("outside the allowed MCP artifact roots"));
+        }
+        #[cfg(unix)]
+        {
+            let link = allowed.join("escape.png");
+            std::os::unix::fs::symlink(outside.join("outside.png"), &link)?;
+            let error = read_artifact_path(link.to_str().unwrap(), policy()).unwrap_err();
+            assert!(error.to_string().contains("outside the allowed MCP artifact roots"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_input_stores_an_image_and_does_not_echo_rejected_file_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("input.png");
+        let args = json!({ "path": path.to_str().unwrap() });
+        let policy = || Ok(McpArtifactPathPolicy::AnyRegularFile);
+        let secret = "private text inside an invalid image";
+        fs::write(&path, secret)?;
+        let error = store_local_artifact(temp.path(), &args, policy).unwrap_err();
+        assert!(error.downcast_ref::<artifact::ValidationError>().is_some());
+        assert!(!format!("{error:#}").contains(secret));
+
+        fs::write(&path, artifact::tests::PNG)?;
+        let stored = store_local_artifact(temp.path(), &args, policy)?;
+        assert_eq!(stored["media_type"], "image/png");
+
+        fs::File::create(&path)?.set_len(artifact::MAX_UPLOAD_BYTES as u64 + 1)?;
+        let error = store_local_artifact(temp.path(), &args, policy).unwrap_err();
+        assert!(error.to_string().contains("16 MiB"));
+        Ok(())
+    }
+
+    #[test]
+    fn inline_artifacts_store_png_and_static_svg_with_canonical_captions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let png = artifact::tests::PNG;
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        let path_policy = || panic!("inline storage does not consult the path policy");
+        for (bytes, media_type) in [(png, "image/png"), (&svg[..], "image/svg+xml")] {
+            let base64 = crate::gui::base64(bytes);
+            let (head, tail) = base64.split_at(3);
+            let args = json!({ "data_base64": format!(" {head}\t\r\n{tail} "), "caption": "A & [B]" });
+            let stored = store_local_artifact(temp.path(), &args, path_policy)?;
+            let digest = artifact::sha256_hex(bytes);
+            let (held, held_type) = artifact::read(temp.path(), &digest).expect("verified artifact");
+            assert_eq!(held.as_slice(), bytes);
+            assert_eq!(held_type, media_type);
+            assert_eq!(stored, json!({
+                "sha256": digest,
+                "address": format!("artifact:{digest}"),
+                "media_type": media_type,
+                "bytes": bytes.len(),
+                "markdown": format!("![A &amp; &#91;B&#93;](artifact:{digest})"),
+                "deduplicated": false,
+            }));
+            assert_eq!(
+                store_local_artifact(temp.path(), &args, path_policy)?["deduplicated"],
+                true
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_artifacts_enforce_the_decoded_limit_and_refuse_malformed_inputs() -> Result<()> {
+        let max = artifact::MAX_MCP_BASE64_BYTES;
+        let mut base64 = crate::gui::base64(&vec![0; max]);
+        assert_eq!(decode_artifact_base64(&base64)?.len(), max);
+        let last = base64.len();
+        base64.replace_range(last - 2.., "A=");
+        assert!(decode_artifact_base64(&base64).unwrap_err().to_string().contains("4 MiB"));
+        for invalid in ["", "AAAA====", "AA=A", "AA", "AA-_", "AB==", "AAB=", "===="] {
+            assert!(decode_artifact_base64(invalid).is_err(), "{invalid:?}");
+        }
+
+        let temp = tempfile::tempdir()?;
+        let path_policy = || panic!("invalid arguments must not consult the path policy");
+        for args in [json!({}), json!({ "path": "a.png", "data_base64": "AAAA" })] {
+            let error = store_local_artifact(temp.path(), &args, path_policy).unwrap_err();
+            assert!(error.to_string().contains("exactly one"));
+        }
+        let args = json!({ "path": "a.png", "target": "0/0" });
+        let error = store_local_artifact(temp.path(), &args, path_policy).unwrap_err();
+        assert!(error.to_string().contains("accepts only"));
+        let hostile = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+        let args = json!({ "data_base64": crate::gui::base64(hostile) });
+        let error = store_local_artifact(temp.path(), &args, path_policy).unwrap_err();
+        assert!(error.downcast_ref::<artifact::ValidationError>().is_some());
+        Ok(())
+    }
 
     #[test]
     fn startup_requires_an_archive_for_either_scope_list() -> Result<()> {

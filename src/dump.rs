@@ -28,6 +28,8 @@ const LOCKS: &str = "locks.json";
 /// Coordinates, allocators, and Coordinate Lock evidence (multi-coordinate proposal §8.9).
 const COORDINATES: &str = "coordinates.json";
 
+pub(crate) type View = (Vec<DumpCard>, u64, serde_json::Value, serde_json::Value);
+
 pub(crate) struct DumpCard {
     address: String,
     workspace: Workspace,
@@ -552,19 +554,8 @@ fn publish_archive(partial: &Path, archive: &Path) -> Result<()> {
 
 pub(crate) fn run(
     root: &Path,
-    cards: &[DumpCard],
-    next_topic_id: u64,
-    locks: &serde_json::Value,
-    coordinates: &serde_json::Value,
+    capture: impl FnOnce() -> Result<View>,
 ) -> Result<()> {
-    if coordinates["version"].as_u64() == Some(crate::coord::DUMP_VERSION) {
-        for key in ["styles", "card_styles", "tree_styles"] {
-            anyhow::ensure!(
-                coordinates["appearance"][key].is_array(),
-                "coordinates.json v3 needs an appearance.{key} array"
-            );
-        }
-    }
     let options = require_detected_options(detect_compression_options())?;
 
     println!("compression options:");
@@ -593,23 +584,38 @@ pub(crate) fn run(
         bail!("archive already exists: {}", archive_path.display());
     }
 
+    let _artifact_lock = crate::artifact::lock_shared(root)?;
+    let (cards, next_topic_id, locks, coordinates) = capture()?;
+    if coordinates["version"].as_u64() == Some(crate::coord::DUMP_VERSION) {
+        for key in ["styles", "card_styles", "tree_styles"] {
+            anyhow::ensure!(
+                coordinates["appearance"][key].is_array(),
+                "coordinates.json v3 needs an appearance.{key} array"
+            );
+        }
+    }
     let staging_root = DumpStagingRoot(dump_root.join(".tmp"));
     let scratch = staging_root.tempdir()?;
     let staging = scratch.path().join(&archive_name);
     fs::create_dir(&staging)
         .with_context(|| format!("failed to create {}", staging.display()))?;
-    let payload = build_payload(cards)?;
+    let artifact_entries = stage_artifacts(root, &staging, &archive_name, &cards, |warning| {
+        eprintln!("{warning}");
+    })?;
+    drop(_artifact_lock);
+
+    let payload = build_payload(&cards)?;
     fs::write(
         staging.join("mapping.json"),
         serde_json::to_vec(&payload.mapping)?,
     )?;
-    fs::write(staging.join(MANIFEST), manifest(cards, next_topic_id)?)?;
+    fs::write(staging.join(MANIFEST), manifest(&cards, next_topic_id)?)?;
     // The Lock history and the integrity evidence of the same captured view travel with the Cards,
     // immediately after the manifest, so a reader can inspect every Lock promise after old roots
     // disappear (R315/R316, S13-AC02/S13-AC04).
-    fs::write(staging.join(LOCKS), serde_json::to_vec(locks)?)?;
+    fs::write(staging.join(LOCKS), serde_json::to_vec(&locks)?)?;
     // Preserve the coordinate payload and appearance from the same view as the Cards.
-    fs::write(staging.join(COORDINATES), serde_json::to_vec(coordinates)?)?;
+    fs::write(staging.join(COORDINATES), serde_json::to_vec(&coordinates)?)?;
     for (filename, text) in &payload.files {
         fs::write(staging.join(filename), text.as_bytes())?;
     }
@@ -625,26 +631,7 @@ pub(crate) fn run(
             .iter()
             .map(|(filename, _)| format!("{archive_name}/{filename}")),
     );
-    // The figures the Cards show travel with them, under their content names.
-    let shown = cards
-        .iter()
-        .flat_map(|card| crate::artifact::references(&card.text))
-        .collect::<BTreeSet<_>>();
-    for digest in &shown {
-        let Some(source) = crate::artifact::path(root, digest) else {
-            continue;
-        };
-        let name = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("artifact file name is not UTF-8")?
-            .to_string();
-        let folder = staging.join("artifacts");
-        fs::create_dir_all(&folder)?;
-        fs::copy(&source, folder.join(&name))
-            .with_context(|| format!("failed to copy {}", source.display()))?;
-        entries.push(format!("{archive_name}/artifacts/{name}"));
-    }
+    entries.extend(artifact_entries);
     let partial_archive = scratch.path().join(format!(
         ".{archive_name}.partial{}",
         selected.format.extension()
@@ -661,6 +648,73 @@ pub(crate) fn run(
 
     println!("dumped {} cards to {}", cards.len(), archive_path.display());
     Ok(())
+}
+
+fn stage_artifacts(
+    root: &Path,
+    staging: &Path,
+    archive_name: &str,
+    cards: &[DumpCard],
+    mut warn: impl FnMut(String),
+) -> Result<Vec<String>> {
+    use crate::artifact::{self, ArtifactStatus};
+
+    let mut shown = BTreeMap::<String, Vec<String>>::new();
+    for card in cards {
+        for digest in artifact::references(&card.text) {
+            shown.entry(digest).or_default().push(card.address.clone());
+        }
+    }
+    let mut entries = Vec::new();
+    let folder = staging.join("artifacts");
+    for (digest, mut addresses) in shown {
+        addresses.sort();
+        addresses.dedup();
+        let addresses = addresses.join(", ");
+        match artifact::verify(root, &digest) {
+            ArtifactStatus::Missing => {
+                warn(format!("warning: skipping missing artifact {digest} referenced by {addresses}"));
+                continue;
+            }
+            ArtifactStatus::Corrupt => {
+                warn(format!("warning: skipping corrupt artifact {digest} referenced by {addresses}"));
+                continue;
+            }
+            ArtifactStatus::Present => {}
+        }
+        let Some(source) = artifact::path(root, &digest) else {
+            warn(format!("warning: skipping unavailable artifact {digest} referenced by {addresses}"));
+            continue;
+        };
+        let blob_name = source.file_name().and_then(|name| name.to_str())
+            .context("artifact file name is not UTF-8")?;
+        fs::create_dir_all(&folder)?;
+        let blob_bytes = fs::copy(&source, folder.join(blob_name))
+            .with_context(|| format!("failed to copy {}", source.display()))?;
+        entries.push(format!("{archive_name}/artifacts/{blob_name}"));
+
+        let name = format!("{digest}.json");
+        let path = artifact::folder(root).join(&name);
+        let sidecar = fs::symlink_metadata(&path).and_then(|metadata| {
+            if metadata.is_file() {
+                fs::read(&path)
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "sidecar is not a regular file"))
+            }
+        });
+        match sidecar {
+            Ok(bytes) if artifact::validate_sidecar(&bytes, &digest, Some(blob_name), Some(blob_bytes)).is_some() => {
+                fs::write(folder.join(&name), bytes)?;
+                entries.push(format!("{archive_name}/artifacts/{name}"));
+            }
+            Ok(_) => warn(format!("warning: skipping corrupt sidecar for {digest} referenced by {addresses}: invalid provenance record")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                warn(format!("warning: missing sidecar for {digest} referenced by {addresses}"));
+            }
+            Err(error) => warn(format!("warning: skipping unreadable sidecar for {digest} referenced by {addresses}: {error}")),
+        }
+    }
+    Ok(entries)
 }
 
 fn build_payload(cards: &[DumpCard]) -> Result<DumpPayload> {
@@ -932,6 +986,85 @@ fn execute_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_verified_artifact_and_sidecar_and_warns_for_broken_references() -> Result<()> {
+        use crate::artifact::{self, tests::{PNG, SECOND_PNG}};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let good = artifact::store(root, PNG, &artifact::local_source())?;
+        let corrupt = artifact::store(root, SECOND_PNG, &artifact::local_source())?;
+        let missing = "0".repeat(64);
+        let no_sidecar = artifact::store(
+            root, br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+            &artifact::local_source(),
+        )?;
+        let bad_sidecar = artifact::store(
+            root, br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#,
+            &artifact::local_source(),
+        )?;
+        let folder = artifact::folder(root);
+        fs::write(folder.join(format!("{corrupt}.png")), b"damaged")?;
+        fs::remove_file(folder.join(format!("{no_sidecar}.json")))?;
+        fs::write(folder.join(format!("{bad_sidecar}.json")), b"{")?;
+        let cards = [
+            DumpCard::new(
+                "2/0".into(), Workspace::Agent, CardType::Idea,
+                format!("# Example\n\n<div>Chart</div>\n![good](artifact:{good}) ![missing](artifact:{missing}) ![corrupt](artifact:{corrupt})"),
+            ),
+            DumpCard::new(
+                "1/0".into(), Workspace::Human, CardType::Idea,
+                format!("# Example\n\n![missing](artifact:{missing}) ![without](artifact:{no_sidecar}) ![invalid](artifact:{bad_sidecar})"),
+            ),
+        ];
+        let staging = root.join("stage");
+        let mut warnings = Vec::new();
+        let entries = stage_artifacts(root, &staging, "archive", &cards, |warning| warnings.push(warning))?;
+        assert_eq!(entries.len(), 4);
+        for name in [format!("{good}.png"), format!("{good}.json"), format!("{no_sidecar}.svg"), format!("{bad_sidecar}.svg")] {
+            assert!(entries.contains(&format!("archive/artifacts/{name}")));
+            assert_eq!(fs::read(staging.join("artifacts").join(&name))?, fs::read(folder.join(name))?);
+        }
+        for warning in [
+            format!("warning: skipping missing artifact {missing} referenced by 1/0, 2/0"),
+            format!("warning: skipping corrupt artifact {corrupt} referenced by 2/0"),
+            format!("warning: missing sidecar for {no_sidecar} referenced by 1/0"),
+            format!("warning: skipping corrupt sidecar for {bad_sidecar} referenced by 1/0: invalid provenance record"),
+        ] {
+            assert!(warnings.contains(&warning));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stages_only_the_blob_when_a_sidecar_is_scalar_or_missing_source() -> Result<()> {
+        use crate::artifact::{self, tests::PNG};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let digest = artifact::store(root, PNG, &artifact::local_source())?;
+        let filename = format!("{digest}.png");
+        let sidecar = artifact::folder(root).join(format!("{digest}.json"));
+        let cards = [DumpCard::new(
+            "1/0".into(), Workspace::Human, CardType::Idea,
+            format!("# Example\n\n![Figure](artifact:{digest})"),
+        )];
+        let records = [json!(17), json!({ "sha256": digest, "file": filename, "bytes": PNG.len() })];
+        for record in records {
+            fs::write(&sidecar, serde_json::to_vec(&record)?)?;
+            let staging = tempfile::tempdir_in(root)?;
+            let mut warnings = Vec::new();
+            let entries = stage_artifacts(root, staging.path(), "archive", &cards, |warning| warnings.push(warning))?;
+            assert_eq!(entries, [format!("archive/artifacts/{filename}")]);
+            assert_eq!(fs::read(staging.path().join("artifacts").join(&filename))?, PNG);
+            assert!(!staging.path().join("artifacts").join(format!("{digest}.json")).exists());
+            assert_eq!(warnings, [format!("warning: skipping corrupt sidecar for {digest} referenced by 1/0: invalid provenance record")]);
+        }
+        Ok(())
+    }
+
     use std::cell::RefCell;
     use std::collections::VecDeque;
 

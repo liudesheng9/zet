@@ -22,7 +22,7 @@ paths:
   - "!scripts/book-digest/tests/math-steps.tests.ps1"
   - "!scripts/book-digest/tests/grow-steps.tests.ps1"
 synced: cbd3c82ebe3b
-updated: 2026-12-08
+updated: 2026-12-19
 ---
 
 # Digest scripts
@@ -909,6 +909,8 @@ Caption labels, image names, and mention patterns are Rust unit tests of `src/fi
 - `skills/zt-digest-protocol/references/scripts.md` does not list `event-compiler.ps1`, `finding-compiler.ps1`, or their tests; it now names the checker's full rule set (R2 to R19 with I, E, F, L), and the code (and `docs/zt-digest-framework.md`) has both layers.
 
 ## Change history
+
+- `2026-12-19` — The Bridge and audit suites follow phase 2 (zt-digest 0.69.0). `seam-zt-mcp.mjs` gains the opt-in `ZT_SEAM_BATCH`, which injects the race and the read fault into `apply_batch` and `get_cards`, because the Bridge apply writes and verifies in bulk. `bridge-compiler.tests.ps1` requires an empty journal in `reports/<report_id>/state.json` before an accepted apply. `bridge-validation.tests.ps1` checks that a `-Books` filter refuses a target no book owns (P2A-22). `digest-audit.tests.ps1` leaves the new provenance fields out of the frozen comparison. Run the suites with the matching `zt`, `zt-digest` and `zt-check` first on PATH: a file without a `-Zt` parameter uses the installed `zt`.
 
 - `2026-12-08` — `math-steps.ps1` settles claims in pages of 16 with 1,800-second leases. `zt-calls.ps1` can run the native fixture helper directly with UTF-8 pipes.
 

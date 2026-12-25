@@ -29,6 +29,13 @@ function Compile($arguments) {
     try { $result = $lines[-1] | ConvertFrom-Json -AsHashtable -DateKind String } catch { throw "compiler returned no final JSON: $($lines -join ' | ')" }
     $result
 }
+# Publication writes an empty apply journal (P2-D6). Before an accepted apply it records no selection, attempt or outcome.
+function Journal-Empty($report) {
+    $file = Join-Path $staging "bridge\reports\$($report.report_id)\state.json"
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    $s = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+    $s.report_id -ceq $report.report_id -and @($s.attempts).Count -eq 0 -and $s.outcomes.Count -eq 0 -and @($s.accepted.new).Count -eq 0 -and @($s.accepted.earlier).Count -eq 0
+}
 try {
     zt config set archive_root $archive | Out-Null
     zt up | Out-Null
@@ -125,21 +132,21 @@ try {
     Assert ($linked.ok -and $linked.outcomes[0].status -ceq 'already_linked' -and $preserved.body -ceq $externalBody -and -not $linked.changed_carriers.Count) 'an external existing Link preserves its prose and is not claimed as an applied explanation'
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}})|Out-Null
     $preview = Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001')
-    Assert ($CompilerExit -eq 0 -and $preview.ok -and $preview.preview -and $preview.outcomes[0].status -ceq 'ready' -and -not (Test-Path -LiteralPath (Join-Path $staging 'bridge\state.json'))) "an identified accepted selection can be previewed without creating apply state ($($preview | ConvertTo-Json -Depth 5 -Compress))"
+    Assert ($CompilerExit -eq 0 -and $preview.ok -and $preview.preview -and $preview.outcomes[0].status -ceq 'ready' -and (Journal-Empty $published)) "an identified accepted selection can be previewed without recording apply state ($($preview | ConvertTo-Json -Depth 5 -Compress))"
     foreach($bad in @(@{report='r-other';ids='b001'},@{report=$published.report_id;ids='b999'},@{report=$published.report_id;ids='b001,b001'},@{report=$published.report_id;ids='true'})){
         $denied=Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$bad.report,'-Accept',$bad.ids,'-Apply')
-        Assert ($CompilerExit -eq 1 -and -not $denied.ok -and -not (Test-Path -LiteralPath (Join-Path $staging 'bridge\state.json'))) "invalid report or selection $($bad.ids) creates no apply journal"
+        Assert ($CompilerExit -eq 1 -and -not $denied.ok -and (Journal-Empty $published)) "invalid report or selection $($bad.ids) records nothing in the apply journal"
     }
     $held=[IO.File]::Open((Join-Path $staging 'bridge\apply.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     try{$contended=Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
-        Assert ($CompilerExit -eq 1 -and -not $contended.ok -and -not(Test-Path -LiteralPath (Join-Path $staging 'bridge\state.json'))) 'a second process cannot apply while the report lock handle is held'
+        Assert ($CompilerExit -eq 1 -and -not $contended.ok -and (Journal-Empty $published)) 'a second process cannot apply while the report lock handle is held'
     }finally{$held.Dispose()}
 
     $applied = Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
     Assert ($CompilerExit -eq 0 -and $applied.ok -and $applied.outcomes[0].status -ceq 'verified') "explicit acceptance writes and verifies the selected agent carrier ($($applied | ConvertTo-Json -Depth 5 -Compress))"
     $actual = @(Invoke-Zt @(@{tool='get_card';arguments=@{at=$source}},@{tool='get_card';arguments=@{at=$target}}))
     Assert ($actual[0].body.Contains("跨书关联：$sentence") -and $actual[1].body -ceq $before[1].body -and @($actual[1].inbound | Where-Object address -CEQ $source).Count -eq 1) 'only the accepted carrier body changes and the earlier target gains a generated Reverse link'
-    $stateFile = Join-Path $staging 'bridge\state.json'
+    $stateFile = Join-Path $staging "bridge\reports\$($published.report_id)\state.json"
     $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     # Reconstruct the durable state of a process that saved intent but did not confirm its edit.
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}}) | Out-Null
@@ -166,7 +173,7 @@ try {
     # A confirmed write followed by a failed verification read must remain visible.
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}})|Out-Null
     # zt-digest reads and writes in-process: the seam stands in for its zt mcp (ZT_CHECK_ZT).
-    $env:ZT_CHECK_ZT=$seam;$env:ZT_FAIL_AFTER_EDIT=$source;$env:ZT_FAIL_CARD=$target;$env:ZT_FAIL_FLAG=Join-Path $scratch 'written.flag'
+    $env:ZT_CHECK_ZT=$seam;$env:ZT_SEAM_BATCH='1';$env:ZT_FAIL_AFTER_EDIT=$source;$env:ZT_FAIL_CARD=$target;$env:ZT_FAIL_FLAG=Join-Path $scratch 'written.flag'
     $faultWork=Join-Path $staging 'written-review';New-Item -ItemType Directory -Force $faultWork,(Join-Path $faultWork 'tmp')|Out-Null
     Copy-Item -LiteralPath $publishedFile -Destination (Join-Path $faultWork 'proposals.json')
     $unverified=Compile @('-Step','apply','-Staging',$staging,'-Work',$faultWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
@@ -176,11 +183,11 @@ try {
     $reverified=Compile @('-Step','apply','-Staging',$staging,'-Work',$faultWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
     $reread=(Invoke-Zt @(@{tool='get_card';arguments=@{at=$source}}))[0]
     Assert ($reverified.ok -and $reverified.outcomes[0].status -ceq 'verified' -and $reread.body -ceq $written.body) 'a later invocation completes verification without another append'
-    Remove-Item Env:ZT_CHECK_ZT,Env:ZT_FAIL_AFTER_EDIT,Env:ZT_FAIL_CARD,Env:ZT_FAIL_FLAG
+    Remove-Item Env:ZT_CHECK_ZT,Env:ZT_SEAM_BATCH,Env:ZT_FAIL_AFTER_EDIT,Env:ZT_FAIL_CARD,Env:ZT_FAIL_FLAG
 
     # The zt mcp seam injects a real concurrent edit after the compiler read.
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}})|Out-Null
-    $env:ZT_CHECK_ZT=$seam;$env:ZT_RACE_TARGET=$source;$env:ZT_RACE_FLAG=Join-Path $scratch 'raced';$env:ZT_RACE_LINE='并行编辑保留这句话。'
+    $env:ZT_CHECK_ZT=$seam;$env:ZT_SEAM_BATCH='1';$env:ZT_RACE_TARGET=$source;$env:ZT_RACE_FLAG=Join-Path $scratch 'raced';$env:ZT_RACE_LINE='并行编辑保留这句话。'
     $raceWork=Join-Path $staging 'race-review';New-Item -ItemType Directory -Force $raceWork,(Join-Path $raceWork 'tmp')|Out-Null
     Copy-Item -LiteralPath $publishedFile -Destination (Join-Path $raceWork 'proposals.json')
     $raced=Compile @('-Step','apply','-Staging',$staging,'-Work',$raceWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
@@ -188,7 +195,7 @@ try {
     Assert (-not $raced.ok -and $raced.outcomes[0].status -ceq 'conflict' -and $raceBody.Contains($env:ZT_RACE_LINE) -and -not $raceBody.Contains('跨书关联：')) 'a raw-base race preserves concurrent prose and reports conflict without an overwrite'
     $stale=Compile @('-Step','apply','-Staging',$staging,'-Work',$raceWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
     Assert (-not $stale.ok -and $stale.outcomes[0].status -cin @('stale','conflict')) 'retry never adopts unreviewed concurrent prose as a fresh base'
-    Remove-Item Env:ZT_CHECK_ZT,Env:ZT_RACE_TARGET,Env:ZT_RACE_FLAG,Env:ZT_RACE_LINE
+    Remove-Item Env:ZT_CHECK_ZT,Env:ZT_SEAM_BATCH,Env:ZT_RACE_TARGET,Env:ZT_RACE_FLAG,Env:ZT_RACE_LINE
     # A Literature Card cannot leave its tree (docs/literature-only-digest-design.md): move it within the book's tree.
     Write-Cards @(@{tool='move_card';arguments=@{at=$source;to='New2026/1|c'}},@{tool='move_card';arguments=@{at=$source;to='New2026/1|c';confirm='move'}})|Out-Null
     $movedWork=Join-Path $staging 'moved-review';New-Item -ItemType Directory -Force $movedWork,(Join-Path $movedWork 'tmp')|Out-Null

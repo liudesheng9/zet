@@ -43,19 +43,25 @@ $targets=@($cards.Keys|Where-Object{$_ -cnotin $sourceIds})+@('New2026/1|b')
 $plan=@{schema=1;citation_key='New2026';profile='math';options=@{max_sources=60;candidates=5;books=@('Old2020')};counts=@{eligible=4;selected=4;omitted=0};cards=$cards;book_of=@{};term_tables=@{Old2020='Old2020/1|t'};sources=@();jobs=@();no_candidates=@();omitted_sources=@()}
 for($i=0;$i -lt $sourceIds.Count;$i++){$plan.sources+=@{address=$sourceIds[$i];candidates=@($targets|ForEach-Object{@{address=$_;via=@('fixture')}})};$plan.jobs+=@{id=('br-{0:D3}' -f ($i+1));sources=@($sourceIds[$i])}}
 $planFile=Join-Path $work 'plan.json';Save $planFile $plan
+$openWork=Join-Path $scratch 'unfiltered';New-Item -ItemType Directory -Force $openWork,(Join-Path $openWork 'out'),(Join-Path $openWork 'tmp')|Out-Null
+$openFile=Join-Path $openWork 'plan.json';$plan.options.books=@();Save $openFile $plan
 # Independent implementation of the documented canonical JSON contract, not compiler internals.
 node -e 'const f=require("fs"),c=require("crypto"),p=process.argv[1],v=JSON.parse(f.readFileSync(p));const sort=x=>Array.isArray(x)?x.map(sort):x&&typeof x==="object"?Object.fromEntries(Object.keys(x).sort().map(k=>[k,sort(x[k])])):x;v.plan_id="p-"+c.createHash("sha256").update(JSON.stringify(sort(v))).digest("hex");v.created_at="2026-10-16T00:00:00Z";f.writeFileSync(p,JSON.stringify(v))' $planFile
 if($LASTEXITCODE){throw 'fixture hash failed'}
+node -e 'const f=require("fs"),c=require("crypto"),p=process.argv[1],v=JSON.parse(f.readFileSync(p));const sort=x=>Array.isArray(x)?x.map(sort):x&&typeof x==="object"?Object.fromEntries(Object.keys(x).sort().map(k=>[k,sort(x[k])])):x;v.plan_id="p-"+c.createHash("sha256").update(JSON.stringify(sort(v))).digest("hex");v.created_at="2026-10-16T00:00:00Z";f.writeFileSync(p,JSON.stringify(v))' $openFile
+if($LASTEXITCODE){throw 'unfiltered fixture hash failed'}
+$openPlan=Get-Content -LiteralPath $openFile -Raw|ConvertFrom-Json -AsHashtable -DateKind String
 $plan=Get-Content -LiteralPath $planFile -Raw|ConvertFrom-Json -AsHashtable -DateKind String
-function Check($name,$source,$carrier,$target,$word,$expected,$suffix='两张卡讨论相同的决策机制。',$gap=' '){
+function Check($name,$source,$carrier,$target,$word,$expected,$suffix='两张卡讨论相同的决策机制。',$gap=' ',$plan=$script:plan,$work=$script:work){
  $job=$plan.jobs[[Array]::IndexOf($sourceIds,$source)].id
  $a=@{schema=1;plan_id=$plan.plan_id;job=$job;sources=@(@{source=$source;none='';bridges=@(@{carrier=$carrier;target=$target;word=$word;sentence="$word$gap[[$target]]：$suffix";why='说明两张卡片的具体关系。'})})}
  Save (Join-Path $work "out\$job.json") $a
- $r=Compile @('-Step','precheck','-Staging',$scratch,'-CitationKey','New2026','-Job',$job)
+ $r=Compile @('-Step','precheck','-Staging',$scratch,'-Work',$work,'-CitationKey','New2026','-Job',$job)
  if($expected){Assert ($Code -eq 1 -and @($Lines|Where-Object{$_ -match "^$expected\b"}).Count) "$name is refused by $expected ($($Lines -join ' | '))"}
  else{Assert ($Code -eq 0 -and $r.ok) "$name passes without any archive connection ($($Lines -join ' | '))"}
 }
-Check 'human target' '0/1' '0/1' '1/1' '对应' ''
+Check 'human target outside the target-book filter' '0/1' '0/1' '1/1' '对应' 'BR3'
+Check 'human target without a target-book filter' '0/1' '0/1' '1/1' '对应' '' -plan $openPlan -work $openWork
 Check 'human carrier' 'New2026/1|a' '1/1' 'New2026/1|a' '依赖' 'BR3'
 Check 'unattributed earlier carrier' 'New2026/1|a' '2/1' 'New2026/1|a' '依赖' 'BR4'
 Check 'Model-head to part correspondence' '0/2' '0/2' 'Old2020/1|c' '对应' 'BR4'
@@ -80,7 +86,7 @@ Check 'unknown relation kind' '0/1' '0/1' 'Old2020/1|a' '引出' 'BR4'
 Check 'unplanned target' '0/1' '0/1' '3/1' '对应' 'BR2'
 Check 'an existing reverse Link' '0/1' '0/1' 'Old2020/1|z' '对应' 'BR7'
 Check 'chart markup' '0/1' '0/1' 'Old2020/1|a' '对应' 'BR8' '<div>两张卡讨论相同的决策机制。</div>'
-Check 'human target before publication' '0/1' '0/1' '1/1' '对应' ''
+Check 'allowed target before publication' '0/1' '0/1' 'Old2020/1|a' '对应' ''
 # Review fixes (2026-10-16).
 Check 'a kind word right before the Link, with no space' '0/1' '0/1' 'Old2020/1|a' '对应' '' '两张卡讨论相同的决策机制。' ''
 Check 'a Model Card carrier with an evidence word' '0/2' '0/2' 'Old2020/1|a' '印证' 'BR4'

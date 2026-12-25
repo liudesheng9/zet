@@ -15,6 +15,7 @@
 //!   `descriptive` or `cross-section`.
 
 use crate::core::Faults;
+use crate::markdown_images::{without_images, without_images_or_definitions};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -211,6 +212,7 @@ fn group(chars: &[char], at: usize) -> (usize, String) {
 /// Subscripts, superscripts, tags and functions are no symbols, so `y_{ct}`
 /// names `y` and `\gamma_j` names `\gamma`.
 pub fn symbols(tex: &str) -> Vec<String> {
+    let tex = without_images(tex);
     let chars = tex.chars().collect::<Vec<_>>();
     let mut out: Vec<String> = Vec::new();
     let mut push = |name: String| {
@@ -324,6 +326,7 @@ pub fn symbols(tex: &str) -> Vec<String> {
 
 /// The display formulas (`$$ … $$`) of a body.
 pub fn display_formulas(body: &str) -> Vec<String> {
+    let body = without_images(body);
     body.split("$$")
         .enumerate()
         .filter(|(index, _)| index % 2 == 1)
@@ -334,6 +337,7 @@ pub fn display_formulas(body: &str) -> Vec<String> {
 /// The names a 变量表 card defines: the symbols of the first cell of every
 /// table row, and a plain first cell as one name.
 pub fn table_names(body: &str) -> BTreeSet<String> {
+    let body = without_images(body);
     let mut names = BTreeSet::new();
     for line in body.lines() {
         let line = line.trim();
@@ -384,6 +388,7 @@ static LABEL_LINE: LazyLock<Regex> =
 /// none when the body has no such label. Text after the label on its own line
 /// belongs to the section.
 pub fn section(body: &str, name: &str) -> Option<String> {
+    let body = without_images_or_definitions(body);
     let mut out: Option<Vec<String>> = None;
     for line in body.lines() {
         // The source line ends every section.
@@ -424,6 +429,8 @@ static CAUSAL: LazyLock<Regex> = LazyLock::new(|| {
 /// The EM rules for one part of an empirical model. `designs` are the model's
 /// design types (EM5 reads them; none when the caller does not know them).
 pub(crate) fn rules(facet: &str, address: &str, body: &str, designs: &[String], faults: &mut Faults) {
+    let projected = without_images_or_definitions(body);
+    let body = projected.as_ref();
     match role_of(facet) {
         Some(EmpiricalRole::Estimate) => estimate_rules(address, body, designs, faults),
         Some(EmpiricalRole::Spec) => spec_rules(address, body, faults),
@@ -576,6 +583,37 @@ mod tests {
     }
 
     const GOOD_ESTIMATE: &str = "税率高 10%，收入消费比高约 7%。\n\n**估计**\n- 估计量：[[K/1|a|a|1]] 中 $\\beta$（式 (1)），表 4.2 A 列。\n- 值：0.70。\n- 标准误：0.21（White 稳健）。\n- 样本量：N = 69。\n\n**量级**\n税率升 10%，收入升约 7%。\n\n**为什么**\n税基随税率变化不大。\n\n**依据**\n依赖 [[K/1|a|a|1]]。\n\n来源：[[K]] §4.2";
+
+    #[test]
+    fn an_estimate_caption_supplies_neither_locator_nor_value_nor_uncertainty() {
+        let card = part("估计：税率弹性", "**估计**\n![图 2 标准误 3 导致 [[K/9]]](image.png)\n**量级**\n不大。\n**依据**\n见正文。");
+        let mut card = card;
+        card["design"] = json!("descriptive");
+        let report = Check::new(Limits::default(), false, "").report(&[card]);
+        for (rule, fault) in [
+            ("EM1", "no_spec_link"),
+            ("EM1", "no_cell"),
+            ("EM2", "no_value"),
+            ("EM2", "no_uncertainty"),
+        ] {
+            assert!(report.iter().any(|d| d.rule == rule && d.fault == fault), "{report:#?}");
+        }
+        assert!(!report.iter().any(|d| d.rule == "EM5"), "{report:#?}");
+    }
+
+    #[test]
+    fn empirical_extractors_use_equations_symbols_and_design_outside_images() {
+        let spec = "**估计式**\n![$$y=x$$](image.png)\n\n**各项**\n![因变量 回归元 标准误](image.png)";
+        let lines = run(part("规格：估计式", spec)).join("\n");
+        assert!(lines.contains("holds no display equation") && lines.contains("does not name"), "{lines}");
+        assert_eq!(design_of("**设计**\n![cross-section](image.png)\ndid：分阶段推行。"), ["did"]);
+        assert_eq!(display_formulas("![$$fake$$](image.png)\n\n$$y=x$$"), ["y=x"]);
+        assert_eq!(symbols("x + ![fake](image.png)y"), ["x", "y"]);
+        assert_eq!(
+            table_names("| ![$fake$](image.png) | 空 |\n| $y$ | ![|](image.png)含义 |"),
+            BTreeSet::from(["y".to_owned()])
+        );
+    }
 
     #[test]
     fn roles_are_read_from_the_facet_prefix() {

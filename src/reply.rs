@@ -56,7 +56,7 @@ pub(crate) fn write(root: &Path, request: &Request) -> Result<Outcome> {
     let mut conn = crate::open_db(root)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut changes = crate::link_index::Changes::default();
-    let outcome = write_tx(root, &tx, request, &mut changes)?;
+    let outcome = write_tx(&tx, request, &mut changes)?;
     match &outcome {
         Outcome::Saved(value) => {
             changes.resync(
@@ -74,7 +74,6 @@ pub(crate) fn write(root: &Path, request: &Request) -> Result<Outcome> {
 }
 
 fn write_tx(
-    root: &Path,
     conn: &Connection,
     request: &Request,
     changes: &mut crate::link_index::Changes,
@@ -189,11 +188,11 @@ fn write_tx(
             "substance": substance,
         })));
     }
-    crate::artifact::require_present(root, request.text)?;
     let destination = destination(conn, request.topic)?;
     let (parent, edge) = placement(conn, &destination.address)?;
     // A locked human destination is a kept refusal, not an error: the reader's draft stays in the
     // desk, the refusal names the Locked tree, and the transaction is rolled back (R061, T09).
+    // Both insert paths check the title and artifact availability on the final Card in this transaction.
     let written = if edge == crate::ops::Successor::Side
         && coord::secondary_coordinate_at(conn, &parent)?.is_some()
     {

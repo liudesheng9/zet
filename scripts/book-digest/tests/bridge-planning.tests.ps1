@@ -57,14 +57,14 @@ try{
  Assert ($report.ok -and $report.counts.proposals -eq 2 -and $report.counts.none_sources -eq 58) 'all selected source outcomes reconcile before the two-carrier recovery fixture'
  # zt-digest reads and writes in-process: the zt mcp seam (ZT_CHECK_ZT) injects the race and the fault.
  $seam=Join-Path $PSScriptRoot 'seam-zt-mcp.cmd'
- $env:ZT_CHECK_ZT=$seam;$env:ZT_RACE_TARGET=$picked[1];$env:ZT_RACE_FLAG=Join-Path $scratch 'raced';$env:ZT_RACE_LINE='并行阶段修改第二张卡片。'
+ $env:ZT_CHECK_ZT=$seam;$env:ZT_SEAM_BATCH='1';$env:ZT_RACE_TARGET=$picked[1];$env:ZT_RACE_FLAG=Join-Path $scratch 'raced';$env:ZT_RACE_LINE='并行阶段修改第二张卡片。'
  $partial=Compile @('-Step','apply','-Staging',$staging,'-Work',$partialWork,'-CitationKey','New2026','-ReportId',$report.report_id,'-Accept','all','-Apply')
  Assert (-not $partial.ok -and $partial.status -ceq 'partial' -and @($partial.outcomes|Where-Object status -CEQ 'verified').Count -eq 1 -and @($partial.outcomes|Where-Object status -CEQ 'conflict').Count -eq 1) 'one successful carrier remains verified when the later carrier conflicts'
  $first=(Invoke-Zt @(@{tool='get_card';arguments=@{at=$picked[0]}}))[0].text
  $retry=Compile @('-Step','apply','-Staging',$staging,'-Work',$partialWork,'-CitationKey','New2026','-ReportId',$report.report_id,'-Accept','all','-Apply')
  $after=(Invoke-Zt @(@{tool='get_card';arguments=@{at=$picked[0]}}))[0].text
  Assert (-not $retry.ok -and $first -ceq $after -and @($retry.outcomes|Where-Object status -CEQ 'verified').Count -eq 1) 'a partial retry preserves the first carrier without duplicating or losing progress'
- Remove-Item Env:ZT_RACE_TARGET,Env:ZT_RACE_FLAG,Env:ZT_RACE_LINE
+ Remove-Item Env:ZT_SEAM_BATCH,Env:ZT_RACE_TARGET,Env:ZT_RACE_FLAG,Env:ZT_RACE_LINE
  $env:ZT_FAIL_TREE='Old2020'
  $failedWork=Join-Path $staging 'failed'
  $failed=Compile @('-Step','plan','-Staging',$staging,'-Work',$failedWork,'-CitationKey','New2026')

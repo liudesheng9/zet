@@ -1391,7 +1391,7 @@ fn the_reader_lays_out_long_lists_only_on_request() {
     let rendered = &APP_JS[APP_JS.find("  function renderedBody(card) {").unwrap()..];
     let rendered = &rendered[..rendered.find("\n  }\n").unwrap()];
     assert!(reader.contains("const md = renderedBody(card);"), "{reader}");
-    assert!(rendered.contains("if (card.body.trim()) md.append(bodyNodes(card.html, card));"), "{rendered}");
+    assert!(rendered.contains("if (card.body.trim()) md.append(bodyNodes(card.html, ctx));"), "{rendered}");
     assert!(!reader.contains("md.innerHTML = card.html"));
     assert!(reader.contains("chipRow(card.outbound, (link) => (link.form ?? link.kind) === 'term' ? termUseChip(link) : chip(link))"));
     let body = &APP_JS[APP_JS.find("  function bodyNodes(html").unwrap()..];
@@ -1400,7 +1400,7 @@ fn the_reader_lays_out_long_lists_only_on_request() {
         "const template = document.createElement('template');",
         "const fold = tail?.fold ?? ZtLayout.foldRows(body.rows.length);",
         "for (const row of rest || []) row.remove();",
-        "wireMarkdown(row, card);",
+        "wireMarkdown(row, ctx);",
         "text: `Show all ${all} rows`",
     ] {
         assert!(body.contains(part), "{part}: {body}");

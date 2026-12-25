@@ -286,12 +286,11 @@
       // the error carries the refusal, so a dialog can name the Locked tree and keep its draft.
       const error = new Error(ZtLock.refusalText(data.refusal, data.error) || data.message || data.error || response.statusText);
       error.status = response.status;
+      error.code = data.code;
       if (response.status === 409 && data.code === 'spread_conflict') {
-        error.code = data.code;
         error.current = data.current;
       }
       if (response.status === 409 && data.code === 'surface_style_conflict') {
-        error.code = data.code;
         error.count = data.count;
         error.examples = data.examples;
       }
@@ -1880,6 +1879,7 @@
   const coordinateRows = (answer) => answer?.coordinates || answer?.placements || [];
   const currentCoordinate = () => state.conn?.station || state.unmappedStation
     || state.byCoordId.get(state.activeCoordId || state.tree?.byCoord?.get(state.card?.address));
+  const currentCoordId = () => coordId(currentCoordinate()) ?? state.activeCoordId ?? null;
   const missingCoordinate = () => {
     const row = state.byCoordId.get(state.activeCoordId);
     return row?.status === 'missing' ? row : null;
@@ -3031,7 +3031,9 @@
       const [before, hit, after] = CONN.markByBytes(card.body, mark);
       body = h('pre', { class: 'companion-body' }, before, h('mark', { text: hit }), after);
     } else {
-      body = h('div', { class: 'md' }, bodyNodes(card.html));
+      const ctx = readOnlyMarkdown(card);
+      body = h('div', { class: 'md' }, bodyNodes(card.html, ctx));
+      wireMarkdown(body, ctx);
     }
     return h('aside', { class: 'companion', 'aria-label': 'Companion card' },
       h('header', {},
@@ -4998,7 +5000,7 @@
           md);
         const head = $('.card-head', face);
         applyCardAppearance(head, cardAppearance(card));
-        if (!partial) wireMarkdown(md);
+        if (!partial) wireMarkdown(md, readOnlyMarkdown(card));
         const onTable = spreads.has(card.address);
         preview.replaceChildren(face, h('div', { class: 'preview-actions' },
           h('button', { class: 'btn primary', onclick: () => choose(card.address) }, 'Open', h('kbd', { text: '↵' })),
@@ -8739,7 +8741,7 @@
   /** A Card body as nodes, with each long table cut to its first rows before it reaches the page
    *  (#242): a generated Term or Cited list of hundreds of rows costs only what is shown. The rest
    *  lies behind "Show all N rows" and is wired like the body when it is laid out. */
-  function bodyNodes(html, card = state.card) {
+  function bodyNodes(html, ctx) {
     const deferred = [];
     if (/<table\b/i.test(html)) {
       // The Markdown renderer emits explicit tbody and tr tags. Keep the tail as HTML until
@@ -8771,7 +8773,7 @@
         onclick: () => {
           if (tail) body.insertAdjacentHTML('beforeend', tail.html);
           else body.append(...rest);
-          for (const row of rest || [...body.rows].slice(fold.shown)) wireMarkdown(row, card);
+          for (const row of rest || [...body.rows].slice(fold.shown)) wireMarkdown(row, ctx);
           button.remove();
         },
       });
@@ -8866,8 +8868,16 @@
   const renderedCards = new Map();
 
   function renderedBody(card) {
+    const ctx = {
+      card,
+      cardId: card.card_id,
+      coordId: null,
+      fingerprint: card.authored_fingerprint,
+      canEdit: !PORTABLE && !!card.writable && !card.lock,
+      mode: PORTABLE ? 'portable' : 'saved',
+    };
     const key = JSON.stringify([card.card_id || card.address, contentRevisionOf(card),
-      card.authored_fingerprint || card.html || '', card.workspace || '']);
+      card.authored_fingerprint || card.html || '', card.workspace || '', ctx.canEdit]);
     const palette = theme();
     const cached = lruGet(renderedCards, key);
     if (cached) {
@@ -8881,9 +8891,9 @@
       return cached.md;
     }
     const md = h('div', { class: 'md' });
-    if (card.body.trim()) md.append(bodyNodes(card.html, card));
+    if (card.body.trim()) md.append(bodyNodes(card.html, ctx));
     else md.append(h('p', { class: 'empty', text: 'No body yet — press e to write in Markdown.' }));
-    wireMarkdown(md, card);
+    wireMarkdown(md, ctx);
     wireUnitReader(md, card);
     lruSet(renderedCards, key, { md, palette }, MAX_RENDERED_CARDS);
     return md;
@@ -10557,7 +10567,7 @@
     // A unit is a tool by its statement; any other Card shows its whole body.
     if (unitHead) keepSections(md, 'statement');
     if (unitHead) chipLabels(md);
-    wireMarkdown(md);
+    wireMarkdown(md, { card, cardId: null, coordId: null, fingerprint: null, canEdit: false, mode: PORTABLE ? 'portable' : 'preview' });
     const node = h('aside', { class: 'pullout', role: 'dialog', 'aria-label': `Look up ${address}` },
       h('div', { class: 'pullout-card' },
         h('header', { class: 'pullout-head' },
@@ -10692,7 +10702,7 @@
             md.innerHTML = card.html;
             keepSections(md, 'statement');
             chipLabels(md);
-            wireMarkdown(md);
+            wireMarkdown(md, { card, cardId: null, coordId: null, fingerprint: null, canEdit: false, mode: PORTABLE ? 'portable' : 'preview' });
             const slot = node.querySelector('.tb-statement');
             slot.replaceChildren(md);
             slot.hidden = false;
@@ -11063,7 +11073,7 @@
         else if (meetsMotive) lean = !keepSections(md, 'motive');
         chipLabels(md);
       }
-      wireMarkdown(md);
+      wireMarkdown(md, { card, cardId: null, coordId: null, fingerprint: null, canEdit: false, mode: PORTABLE ? 'portable' : 'preview' });
       const down = as === 'focus' && isDown(s, address);
       const labels = head ? '' : desk.labels.get(address) || [...labelsOf(card)].join(' ');
       const crux = s.crux && as === 'focus';
@@ -11201,7 +11211,7 @@
         if (!card) return null;
         return h('details', { class: 'sd-slip', dataset: { at, labels: desk.labels.get(at) || null } },
           h('summary', {}, h('span', { class: 'sd-facet' }, titleNodes(facetLabel(card.facet))), ' ', titleNodes(bareTitle(card.title))),
-          (() => { const md = h('div', { class: 'md' }); md.innerHTML = card.html; wireMarkdown(md); return md; })());
+          (() => { const md = h('div', { class: 'md' }); md.innerHTML = card.html; wireMarkdown(md, readOnlyMarkdown(card)); return md; })());
       }).filter(Boolean);
       const anyDown = focus.some((node) => node.classList.contains('down'));
       const frame = desk.nest[desk.nest.length - 1];
@@ -11312,28 +11322,71 @@
     return { open, close, key, isOpen, canEnter, enter, refreshAppearance };
   })();
 
-  function wireMarkdown(root, card = state.card) {
+  const readOnlyMarkdown = (card = null) => ({
+    card, cardId: null, coordId: null, fingerprint: null, canEdit: false,
+    mode: PORTABLE ? 'portable' : 'preview',
+  });
+
+  const canEditFigure = (ctx) => Boolean(!PORTABLE && ctx?.mode === 'saved' && ctx.canEdit
+    && ctx.cardId && ctx.fingerprint && ctx.imageIndex != null && ctx.sha);
+
+  const figureReloads = new Map();
+  function figureUrl(sha) {
+    if (PORTABLE) return PORTABLE.figure(sha);
+    const reload = figureReloads.get(sha);
+    return '/artifact/' + sha + (reload ? '?reload=' + reload : '');
+  }
+
+  function wireMarkdown(root, ctx = null) {
+    ctx ??= readOnlyMarkdown();
     typeset(root);
     wireCharts(root);
     printCharts(root);
     // Figures: a print clipped to the card. One the archive lacks recedes to a quiet gap.
     for (const figure of root.querySelectorAll('.zt-figure')) {
       const image = figure.querySelector('img');
+      const rawIdx = figure.dataset.imageIndex;
+      const imageIndex = rawIdx != null && /^\d+$/.test(rawIdx) ? Number(rawIdx) : null;
+      const figureCtx = { ...ctx, imageIndex, sha: figure.dataset.artifact || '' };
+      const altText = image?.alt ?? figure.querySelector('.zt-figcaption')?.textContent ?? '';
       const lost = () => {
+        if (figure.classList.contains('missing')) return;
         figure.classList.add('missing');
-        if (image) image.replaceWith(h('span', { class: 'zt-figure-gap', text: PORTABLE ? 'figure not in this export' : 'figure not in this archive' }));
+        const gap = h('span', { class: 'zt-figure-gap', text: PORTABLE ? 'figure not in this export' : 'figure not in this archive' });
+        if (image) image.replaceWith(gap);
+        else figure.prepend(gap);
+        if (!canEditFigure(figureCtx)) return;
+        figure.classList.add('editable');
+        figure.setAttribute('role', 'button');
+        figure.tabIndex = 0;
+        figure.title = 'Broken figure — click to replace or remove';
+        const open = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          showFigure(figureCtx.sha, altText, { ...figureCtx, coordId: figureCtx.coordId ?? currentCoordId(), missing: true });
+        };
+        figure.addEventListener('click', open);
+        figure.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') open(event);
+        });
       };
-      if (!figure.dataset.artifact || !image) { lost(); continue; }
+      if (!figureCtx.sha || !image) { lost(); continue; }
+      if (!PORTABLE && figureReloads.has(figureCtx.sha)) image.src = figureUrl(figureCtx.sha);
       image.addEventListener('error', lost, { once: true });
-      if (image.complete && image.naturalWidth === 0 && image.src) lost();
-      image.addEventListener('click', () => showFigure(figure.dataset.artifact, image.alt));
+      if (image.complete && image.naturalWidth === 0 && image.src) { lost(); continue; }
+      image.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        showFigure(figureCtx.sha, image.alt, { ...figureCtx, coordId: figureCtx.coordId ?? currentCoordId(), missing: false });
+      });
       image.title = 'Open figure';
     }
     // Link chips carry their target's title and (for Model parts) facet, both of which may hold TeX.
     for (const label of root.querySelectorAll('.zt-link-title, .zt-link-facet')) {
       if (label.textContent.includes('$')) label.replaceChildren(...titleNodes(label.textContent));
     }
-    const targetWorkspaces = new Map((card?.outbound || []).map((link) => [link.address, link.workspace]));
+    const card = ctx.card;
+    const targetWorkspaces = new Map(((card ?? state.card)?.outbound || []).map((link) => [link.address, link.workspace]));
     for (const anchor of root.querySelectorAll('a[href]')) {
       const href = anchor.getAttribute('href');
       if (!/^#\/(card|place|conn)\/.+$/.test(href)) {
@@ -13014,21 +13067,80 @@
   }
 
   // ---------------------------------------------------------------- figures
+  function encodeCaption(caption) {
+    const singleLine = caption.replace(/\r\n|[\r\n\t]/g, ' ');
+    if (/\p{Cc}/u.test(singleLine)) throw new Error('An image caption cannot contain control characters');
+    const normalized = singleLine.trim();
+    if ([...normalized].length > 1024) throw new Error('An image caption may hold at most 1,024 characters');
+    return normalized.replace(/&/g, '&amp;').replace(/\[/g, '&#91;').replace(/\]/g, '&#93;')
+      .replace(/[\\*_<`]/g, (char) => '\\' + char);
+  }
+
+  const figureMarkdown = (caption, sha) => `![${encodeCaption(caption)}](artifact:${sha})`;
+
+  async function uploadLocalImage(file) {
+    if (file.size > 16 * 1024 * 1024) throw new Error('Images must be 16 MiB or smaller');
+    const response = await fetch('/api/artifact/upload', {
+      method: 'POST', headers: { 'X-ZT-Token': TOKEN, 'Content-Type': 'application/octet-stream' }, body: file,
+    });
+    const data = await response.json().catch((error) => { if (response.ok) throw error; return {}; });
+    if (!response.ok) {
+      const error = new Error(data.error || 'Upload failed');
+      error.code = data.code;
+      throw error;
+    }
+    return data;
+  }
+
+  function pickLocalImages({ multiple = true } = {}) {
+    return new Promise((resolve) => {
+      const input = h('input', {
+        type: 'file', multiple, hidden: true, accept: 'image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml',
+      });
+      const finish = (files) => { input.remove(); resolve(files); };
+      input.addEventListener('change', () => finish([...input.files]), { once: true });
+      input.addEventListener('cancel', () => finish([]), { once: true });
+      document.body.append(input);
+      input.click();
+    });
+  }
+
+  let openEditorSession = null;
+
   /** One figure, large, over a dimmed desk: the only thing to look at. */
-  function showFigure(sha, caption) {
+  function showFigure(sha, caption, figureCtx = null) {
+    caption ??= '';
     const source = h('p', { class: 'figure-source' });
-    // The explanation: written from the image and kept beside it in the Scholar Archive, read here at each click.
     const explanation = h('p', { class: 'figure-explanation' });
-    const explained = (held) => { if (held && held.explanation) explanation.textContent = held.explanation; };
+    const explained = (held) => { explanation.textContent = held?.explanation || (typeof held === 'string' ? held : ''); };
     if (PORTABLE) explained(PORTABLE.explanation(sha));
-    const dialog = h('div', { class: 'figure-view', role: 'dialog', 'aria-label': 'Figure', onclick: (event) => { if (event.target === event.currentTarget) close(); } },
-      h('img', { src: PORTABLE ? PORTABLE.figure(sha) : '/artifact/' + sha, alt: caption || '' }),
+    const warning = h('p', { class: 'figure-msg err', role: 'status' });
+    const msg = h('div', { class: 'figure-msg', role: 'status' });
+    const editRow = h('div', { class: 'figure-edit-row' });
+    const actions = h('div', { class: 'figure-actions' });
+    const mutationActions = h('div', { class: 'figure-actions' });
+    const gap = h('span', { class: 'zt-figure-gap', text: PORTABLE ? 'figure not in this export' : 'figure not in this archive' });
+    const image = figureCtx?.missing ? null : h('img', { src: figureUrl(sha), alt: caption });
+    image?.addEventListener('error', () => image.replaceWith(gap), { once: true });
+    const button = (label, onclick, cls = '') => h('button', { class: `btn ${cls}`, type: 'button', text: label, onclick });
+    const setMsg = (message, error = false) => {
+      msg.textContent = message;
+      msg.classList.toggle('err', error);
+    };
+    const closeBtn = button('Close', () => close());
+    actions.append(button('Copy Markdown', async () => {
+      try {
+        const copied = await copyText(figureMarkdown(caption, sha));
+        setMsg(copied ? 'Markdown copied' : 'Could not copy Markdown', !copied);
+      } catch (error) { setMsg(error.message, true); }
+    }), closeBtn);
+    const dialog = h('div', { class: 'figure-view', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Figure', onclick: (event) => { if (event.target === event.currentTarget) close(); } },
+      image || gap,
       caption ? h('p', { class: 'figure-caption' }, titleNodes(caption)) : null,
-      explanation,
-      source,
-      h('button', { class: 'btn', text: 'Close', onclick: () => close() }),
+      explanation, source, warning, mutationActions, editRow, actions, msg,
     );
     const closeOverlay = openOverlay(dialog);
+    closeBtn.focus({ preventScroll: true });
     const onKey = (event) => {
       if (event.key !== 'Escape' || layers.at(-1)?.firstElementChild !== dialog) return;
       event.preventDefault();
@@ -13040,20 +13152,128 @@
       closeOverlay();
     }
     document.addEventListener('keydown', onKey, true);
+
+    if (canEditFigure(figureCtx)) {
+      const { card, cardId, coordId, fingerprint, imageIndex } = figureCtx;
+      const desk = () => {
+        const session = openEditorSession;
+        if (!session || !session.isOpen()) return null;
+        return (session.cardId ? session.cardId === cardId : session.address === card?.address) ? session : null;
+      };
+      const occurrence = { index: imageIndex, sha };
+      const showDesk = () => {
+        setMsg('');
+        editRow.replaceChildren();
+        mutationActions.replaceChildren(h('span', { class: 'figure-msg', text: 'This Card is open in the writing desk' }),
+          button('Continue in writing desk', () => {
+            const session = desk();
+            if (!session) { paintActions(); return; }
+            close();
+            session.focusAndSelectOccurrence(imageIndex, sha, card);
+          }));
+      };
+      let busy = false;
+      const attempt = async (action, details = {}) => {
+        if (busy) return;
+        if (desk()) { showDesk(); return; }
+        busy = true;
+        const controls = [...mutationActions.querySelectorAll('button'), ...editRow.querySelectorAll('button, input')];
+        for (const control of controls) control.disabled = true;
+        setMsg(action === 'replace' ? '' : 'Saving figure…');
+        let result;
+        try {
+          if (action === 'replace') {
+            const [file] = await pickLocalImages({ multiple: false });
+            if (!file || !dialog.isConnected) return;
+            setMsg('Uploading image…');
+            const uploaded = await uploadLocalImage(file);
+            if (!dialog.isConnected) return;
+            details = { replacement_sha256: uploaded.sha256 };
+            setMsg('Saving figure…');
+          }
+          result = await api('card/image', {
+            card_id: cardId, coord_id: coordId ?? undefined, base_fingerprint: fingerprint,
+            image: { index: imageIndex, sha256: sha }, action, ...details,
+          }, undefined, () => dialog.isConnected && !desk());
+          if (!result && dialog.isConnected && desk()) showDesk();
+        } catch (error) {
+          const refused = ZtDraft.checkRefusal(error.check);
+          setMsg(refused ? refused.headline : error.message, true);
+          if (refused?.detail) msg.append(h('p', { text: refused.detail }));
+          if (refused?.blocking.length) msg.append(h('ul', {}, refused.blocking.map((line) => h('li', { text: `${line.rule} ${line.message}` }))));
+          if (error.code === 'legacy_links_in_image') {
+            editRow.replaceChildren(button('Open in writing desk', () => {
+              const session = desk();
+              close();
+              if (session) session.focusAndSelectOccurrence(imageIndex, sha, card);
+              else editCardText(card, occurrence).catch(fail);
+            }));
+          }
+        } finally {
+          busy = false;
+          for (const control of controls) control.disabled = false;
+        }
+        if (!result) return;
+        close();
+        // api() invalidates the archive reads, including Card text, before this refresh.
+        for (const key of renderedCards.keys()) {
+          if (JSON.parse(key)[0] === cardId) renderedCards.delete(key);
+        }
+        if (result.changed === false) {
+          // Re-uploading the same bytes can repair the image without changing the Card revision.
+          if (action === 'replace') figureReloads.set(sha, Date.now());
+          if ((actionSubject().card ?? state.card)?.card_id === cardId) renderReader();
+          return;
+        }
+        await refresh(undefined, { followRemoved: false }).catch(fail);
+      };
+      const cancel = () => { editRow.replaceChildren(); setMsg(''); };
+      function paintActions() {
+        if (desk()) { showDesk(); return; }
+        mutationActions.replaceChildren(
+          button('Edit caption', () => {
+            setMsg('');
+            const input = h('input', { type: 'text', value: caption, 'aria-label': 'Figure caption' });
+            const saveCaption = () => attempt('caption', { caption: input.value });
+            input.addEventListener('keydown', (event) => {
+              if (event.key === 'Enter') { event.preventDefault(); saveCaption(); }
+            });
+            editRow.replaceChildren(input, button('Save', saveCaption, 'primary'), button('Cancel', cancel));
+            input.focus();
+            input.select();
+          }),
+          button('Replace image', () => attempt('replace')),
+          button('Remove from Card', () => {
+            setMsg('');
+            editRow.replaceChildren(button('Confirm remove', () => attempt('remove'), 'danger'), button('Cancel', cancel));
+            editRow.firstElementChild.focus();
+          }));
+      }
+      paintActions();
+    }
+
+    if (PORTABLE) return;
     api('artifact?sha=' + enc(sha)).then((info) => {
       const from = info.source || {};
-      if (!from.work_id) return;
-      source.append(`From Scholar Archive · Work ${from.work_id} · `);
+      if (info.status === 'corrupt') {
+        warning.textContent = 'Image file is corrupt on disk — replace or remove it';
+        gap.textContent = 'corrupt figure';
+        if (image?.isConnected) image.replaceWith(gap);
+      } else if (info.status === 'missing') {
+        warning.textContent = 'Image file is not held in this archive — replace or remove it';
+        if (image?.isConnected) image.replaceWith(gap);
+      }
       if (from.file_id && from.path) {
+        source.append('From Scholar Archive', from.work_id ? ` · Work ${from.work_id}` : '', ' · ',
+          info.in_document
+            ? h('a', { href: info.in_document, target: '_blank', rel: 'noopener noreferrer', text: 'open it in the book' })
+            : from.path);
         fetch(`/scholar/explanation/${from.file_id}?path=${enc(from.path)}&sha=${enc(sha)}`)
           .then((answer) => (answer.ok ? answer.json() : null))
           .then((found) => explained(found && found.explanation))
           .catch(() => {});
-      }
-      // The figure's own place in the book it came from: the print goes back to its source.
-      source.append(info.in_document
-        ? h('a', { href: info.in_document, target: '_blank', rel: 'noopener noreferrer', text: 'open it in the book' })
-        : (from.path || ''));
+      } else if (from.kind === 'local') source.textContent = 'Local image';
+      else if (info.status === 'present') source.textContent = 'Stored image';
     }).catch(() => {});
   }
 
@@ -13062,18 +13282,21 @@
    * search starts from the Literature tree being written in, so the likely
    * figures come first; everything else stays one search away.
    */
-  function pickFigure() {
+  function pickFigure(kind, card) {
     return new Promise((resolve) => {
-      const tree = state.card ? state.card.address.split('/')[0] : '';
+      const tree = (card || state.card)?.address.split('/')[0] || '';
+      const chooseDocument = kind === 'documents';
       const rootNode = state.overview?.trees.find((node) => node.tree === tree && node.kind === 'literature');
       const query = h('input', { type: 'search', placeholder: 'Search Works by title or author', autocomplete: 'off', spellcheck: 'false', value: rootNode ? rootNode.title || '' : '' });
       const works = h('div', { class: 'figure-works' });
-      const figures = h('div', { class: 'figure-grid' }, h('p', { class: 'figure-hint', text: 'Choose a Work to see its documents and figures.' }));
+      const figures = h('div', { class: 'figure-grid' }, h('p', { class: 'figure-hint', text: `Choose a Work to see its ${kind}.` }));
       const msg = h('span', { class: 'msg' });
       let done = false;
       const finish = (markdown) => { if (done) return; done = true; close(); resolve(markdown); };
-      const close = openOverlay(h('div', { class: 'sheet-dlg figure-pick', role: 'dialog' },
-        h('div', { class: 'dlg-head' }, h('h3', { text: 'From Scholar Archive' })),
+      const close = openOverlay(h('div', { class: 'sheet-dlg figure-pick', role: 'dialog', onkeydown: (event) => {
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(null); }
+      } },
+        h('div', { class: 'dlg-head' }, h('h3', { text: chooseDocument ? 'Scholar Archive document' : 'Scholar Archive figure' })),
         h('div', { class: 'figure-pick-body' }, h('div', { class: 'figure-side' }, query, works), figures),
         h('div', { class: 'dlg-foot' }, msg, h('button', { class: 'btn', text: 'Cancel', onclick: () => finish(null) })),
       ));
@@ -13100,23 +13323,27 @@
       let workTicket = 0;
       async function openWork(work) {
         const ticket = ++workTicket;
-        figures.replaceChildren(h('p', { class: 'figure-hint', text: 'Reading documents and figures…' }));
+        figures.replaceChildren(h('p', { class: 'figure-hint', text: `Reading ${kind}…` }));
+        msg.textContent = '';
+        msg.className = 'msg';
         try {
-          const [listing, documents] = await Promise.all([
-            api('scholar/artifacts?work_id=' + work.work_id),
-            api('scholar/files?work_id=' + work.work_id).catch(() => ({ files: [] })),
-          ]);
-          if (ticket !== workTicket) return;
+          if (chooseDocument) {
+            const { files } = await api('scholar/files?work_id=' + work.work_id);
+            if (ticket !== workTicket || done) return;
+            figures.replaceChildren(files.length ? h('div', { class: 'figure-docs' },
+              h('span', { class: 'figure-docs-label', text: 'Link a document' }),
+              files.map((file) => h('button', {
+                class: 'figure-doc', title: file.path, onclick: () => finish(file.markdown),
+              }, h('span', { class: 'kind', text: file.kind === 'pdf' ? 'PDF' : file.bilingual ? 'MD 中英' : 'MD' }), h('span', { class: 'n', text: file.name }))))
+              : h('p', { class: 'figure-hint', text: 'This Work has no documents available.' }));
+            return;
+          }
+          const listing = await api('scholar/artifacts?work_id=' + work.work_id);
+          if (ticket !== workTicket || done) return;
           const shown = listing.artifacts.filter((item) => item.shown && item.availability === 'present');
           const items = shown.length ? shown : listing.artifacts.filter((item) => item.availability === 'present');
-          // The Work's documents sit above its figures: a Card links a whole document, or shows one figure.
-          const shelf = documents.files.length ? h('div', { class: 'figure-docs' },
-            h('span', { class: 'figure-docs-label', text: 'Link a document' }),
-            documents.files.map((file) => h('button', {
-              class: 'figure-doc', title: file.path, onclick: () => finish(file.markdown),
-            }, h('span', { class: 'kind', text: file.kind === 'pdf' ? 'PDF' : file.bilingual ? 'MD 中英' : 'MD' }), h('span', { class: 'n', text: file.name })))) : null;
-          if (!items.length) { figures.replaceChildren(...[shelf, h('p', { class: 'figure-hint', text: 'This Work\'s Markdown shows no figures.' })].filter(Boolean)); return; }
-          figures.replaceChildren(...[shelf].filter(Boolean), ...items.map((item) => {
+          if (!items.length) { figures.replaceChildren(h('p', { class: 'figure-hint', text: 'This Work\'s Markdown shows no figures.' })); return; }
+          figures.replaceChildren(...items.map((item) => {
             const frame = h('span', { class: 'figure-thumb' });
             const cell = h('button', { class: 'figure-cell', title: item.path, onclick: async () => {
               cell.disabled = true;
@@ -13128,9 +13355,11 @@
             preview(item, frame, ticket);
             return cell;
           }));
-          msg.textContent = `${items.length} figure${items.length === 1 ? '' : 's'} · choose one to show it in the Card, or link a document`;
+          msg.textContent = `${items.length} figure${items.length === 1 ? '' : 's'} · choose one to show it in the Card`;
           msg.className = 'msg';
-        } catch (error) { figures.replaceChildren(h('p', { class: 'figure-hint err', text: error.message })); }
+        } catch (error) {
+          if (ticket === workTicket && !done) figures.replaceChildren(h('p', { class: 'figure-hint err', text: error.message }));
+        }
       }
       // Thumbnails load one after another, so the first figures appear first.
       let queue = Promise.resolve();
@@ -13144,13 +13373,73 @@
         });
       }
       query.addEventListener('input', search);
-      query.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.preventDefault(); finish(null); } });
       search();
       query.focus();
     });
   }
 
   // ----------------------------------------------------------- the editor
+  const reverseLinksLine = /^[^\S\n]*<!-- zt:reverse-links -->[^\S\n]*$/m;
+
+  function clampInsertionPoint(value, pos) {
+    const marker = reverseLinksLine.exec(value);
+    const max = marker ? Math.max(0, marker.index - 1) : value.length;
+    const at = Math.max(0, Math.min(pos, max));
+    const firstNewline = value.indexOf('\n');
+    const firstLine = firstNewline < 0 ? value : value.slice(0, firstNewline);
+    const hasTitleLine = /^#(?:[ \t]|$)/.test(firstLine);
+    if (hasTitleLine && marker?.index !== 0 && (firstNewline < 0 || at <= firstNewline)) {
+      return { at: Math.min(firstNewline < 0 ? value.length : firstNewline + 1, max), belowTitle: true };
+    }
+    return { at, belowTitle: false };
+  }
+
+  function hasImageFiles(transfer) {
+    return Array.from(transfer?.types || []).includes('Files') && (!transfer.items?.length
+      || Array.from(transfer.items).some((item) => item.kind === 'file' && item.type.startsWith('image/')));
+  }
+
+  // The rendered index distinguishes identical digests. If the source does not give a unique
+  // correspondence, leave the author's selection alone instead of selecting another image.
+  function draftFigureRange(card, value, index, sha) {
+    if (!card?.html || card.text == null) return null;
+    const saved = card.text.replace(/\r\n?/g, '\n');
+    const body = saved.slice(0, reverseLinksLine.exec(saved)?.index ?? saved.length);
+    const template = h('template', { html: card.html });
+    const figures = [...template.content.querySelectorAll('.zt-figure')].filter((figure) => figure.dataset.artifact === sha);
+    const ordinal = figures.findIndex((figure) => figure.dataset.imageIndex === String(index));
+    if (ordinal < 0) return null;
+    const labelKey = (label) => label.trim().replace(/\s+/g, ' ').toLowerCase();
+    const refs = new Map();
+    for (const ref of body.matchAll(/^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:<artifact:([a-f0-9]{64})>|artifact:([a-f0-9]{64}))(?=\s|$)/gm)) {
+      const key = labelKey(ref[1]);
+      if (!refs.has(key)) refs.set(key, ref[2] || ref[3]);
+    }
+    const candidates = [];
+    for (const match of body.matchAll(/(?<!\\)(?:\\\\)*!\[/g)) {
+      const start = match.index + match[0].length - 2;
+      let depth = 1;
+      let end = start + 2;
+      for (; depth && end < body.length; end++) {
+        if (body[end] === '\\') end++;
+        else if (body[end] === '[') depth++;
+        else if (body[end] === ']') depth--;
+      }
+      if (depth) continue;
+      const tail = body.slice(end);
+      const inline = /^\(\s*(?:<artifact:([a-f0-9]{64})>|artifact:([a-f0-9]{64}))(?:\s+(?:"[^"\n]*"|'[^'\n]*'|\([^\n)]*\)))?\s*\)/.exec(tail);
+      const ref = /^\[([^\]\n]*)\]/.exec(tail);
+      const digest = inline ? inline[1] || inline[2] : refs.get(labelKey(ref?.[1] || body.slice(start + 2, end - 1)));
+      if (digest === sha) candidates.push({ start, end: end + (inline?.[0].length ?? ref?.[0].length ?? 0) });
+    }
+    if (candidates.length !== figures.length) return null;
+    const range = candidates[ordinal];
+    if (value === saved || value.startsWith(saved.slice(0, range.end))) return range;
+    if (!value.endsWith(saved.slice(range.start))) return null;
+    const shift = value.length - saved.length;
+    return { start: range.start + shift, end: range.end + shift };
+  }
+
   /**
    * The writing desk: raw Markdown on the left, rendered on the right.
    * `save(text)` persists and returns the address to open afterwards.
@@ -13161,9 +13450,11 @@
    * with every edit, so Save is offered only for a draft that would pass it. `hub.chosen` holds
    * the placement the reader chose, for the caller's own Save.
    */
-  function openEditor({ heading, initial, literature, bibtex, save, bibtexCheck, cardType, facet, emphasis, level, term, reply, hub }) {
+  function openEditor({ heading, initial, literature, bibtex, save, bibtexCheck, cardType, facet, emphasis, level, term,
+    reply, hub, card, readonlyBody = false, onEditText, focusImage }) {
     if (notInPortable('The writing desk')) return Promise.resolve(null);
     return new Promise((resolve) => {
+      let editGen = 0;
       // Regular Cards choose a Card type; Topic and Literature Cards are always ideas.
       // A Model Card is the entry point of its model, or one of its parts when it has a facet: any
       // short label, with the common facets offered as suggestions. A part may be core or aside.
@@ -13235,6 +13526,8 @@
       ) : null;
       const text = h('textarea', { spellcheck: 'true', 'aria-label': 'Card Markdown' });
       text.value = initial;
+      text.readOnly = readonlyBody;
+      text.classList.toggle('readonly-body', readonlyBody);
       // Reply: the relation selector rewrites only the supplied prefix, never the reader's own
       // sentences, and the destination selector names the human Topic the reply is filed in.
       const replyBar = reply ? (() => {
@@ -13248,6 +13541,7 @@
             // The draft module owns the placement rule: replace the supplied prefix in place, or put
             // it back after the title when the reader removed it.
             text.value = ZtDraft.replySwapPrefix(text.value, prefixOf(draft.relation), prefixOf(index));
+            editGen += 1;
             draft.relation = index;
             dirty = true;
             update();
@@ -13425,6 +13719,13 @@
       // S17: the last hub precheck answer. Its faults are painted under the Markdown pane and Save
       // waits for a draft that would pass, so a hub is never filed with a fault the report names.
       let hubCheck = null;
+      let pendingUploads = 0;
+      let saving = false;
+      const uploadWaitMessage = 'Wait for image upload to finish before saving…';
+      const syncSaveDisabled = () => {
+        saveBtn.disabled = saving || pendingUploads > 0 || (hub && !hubCheck?.ok);
+        menuButton.disabled = saving;
+      };
       const paintHubCheck = () => {
         if (!hubFaults) return;
         const faults = (hubCheck && hubCheck.faults) || [];
@@ -13432,7 +13733,7 @@
           ? faults.map((fault) => h('div', { class: 'hub-fault', dataset: { fault: fault.fault } },
             h('span', { class: 'f', text: fault.fault }), h('span', { class: 'd', text: fault.detail })))
           : [h('div', { class: 'hub-ok', text: hubCheck ? 'the hub precheck passes' : 'checking…' })]));
-        saveBtn.disabled = faults.length > 0 || !hubCheck;
+        syncSaveDisabled();
         if (faults.length) setMsg(`${faults.length} hub fault${faults.length === 1 ? '' : 's'} to fix before Save`, 'err');
       };
       const hubPrecheck = async () => {
@@ -13473,7 +13774,9 @@
               }
             } else { bibTitle = null; setMsg('Paste or type one BibTeX entry.'); }
           }
-          const rendered = await api('render', { text: text.value, literature: !!literature });
+          const draftText = text.value;
+          const rendered = await api('render', { text: draftText, literature: !!literature });
+          if (!text.isConnected || text.value !== draftText) return;
           const title = literature ? (bibTitle ?? literature.title ?? '') : rendered.title;
           preview.innerHTML = rendered.html;
           preview.prepend(h('h1', { class: 'title' + (title ? '' : ' untitled') }, title ? titleNodes(title) : 'Untitled — start with “# Title”'));
@@ -13483,7 +13786,7 @@
             preview.prepend(h('div', { class: 'card-meta' }, stamp,
               chosenType === 'term' ? h('span', { class: 'term-pick-note', text: termName ? `defines “${termName}”` : 'Term list' }) : null));
           }
-          wireMarkdown(preview);
+          wireMarkdown(preview, readOnlyMarkdown(card));
           const termIssue = chosenType === 'term' ? ZtDraft.termNameIssue(chosenTerm) : null;
           if (termIssue) setMsg(termIssue, 'err');
           else if (!bib || !msg.classList.contains('err')) setMsg(rendered.error || (literature ? 'The title comes from BibTeX.' : ''), rendered.error ? 'err' : null);
@@ -13491,30 +13794,175 @@
         } catch (error) { setMsg(error.message, 'err'); }
       }, 160);
 
+      const figureStatus = h('span', { class: 'desk-figure-status', role: 'status' });
+      const setFigureStatus = (message, error = false) => {
+        figureStatus.textContent = message;
+        figureStatus.classList.toggle('err', error);
+      };
+      const refuseImageDuringSave = () => {
+        if (!saving) return false;
+        setFigureStatus('Save is in progress; wait for it to finish before adding images', true);
+        return true;
+      };
+      const saveCaret = () => ({ start: text.selectionStart, end: text.selectionEnd, gen: editGen });
+      function insertMarkdownSafely(markdown, caret) {
+        if (saving || !text.isConnected || readonlyBody) return null;
+        const value = text.value;
+        const unchanged = editGen === caret.gen;
+        const start = clampInsertionPoint(value, unchanged ? caret.start : text.selectionStart);
+        const end = unchanged ? clampInsertionPoint(value, caret.end).at : start.at;
+        const before = value.slice(0, start.at);
+        const after = value.slice(end);
+        const lead = !before || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+        const trail = !after || after.startsWith('\n\n') ? '' : after.startsWith('\n') ? '\n' : '\n\n';
+        const snippet = lead + markdown + trail;
+        const gen = editGen;
+        text.focus();
+        text.setSelectionRange(start.at, end);
+        let inserted = false;
+        try { inserted = document.execCommand('insertText', false, snippet); } catch { /* use the range fallback */ }
+        if (!inserted) text.setRangeText(snippet, start.at, end, 'end');
+        if (editGen === gen) text.dispatchEvent(new Event('input', { bubbles: true }));
+        return { belowTitle: start.belowTitle, caret: saveCaret() };
+      }
+
+      async function uploadImages(files, caret) {
+        if (refuseImageDuringSave() || !text.isConnected) return;
+        pendingUploads += 1;
+        syncSaveDisabled();
+        try {
+          const errors = [];
+          let belowTitle = false;
+          for (const file of files) {
+            if (!text.isConnected) return;
+            setFigureStatus('Uploading image…');
+            try {
+              const uploaded = await uploadLocalImage(file);
+              const inserted = insertMarkdownSafely(uploaded.markdown, caret);
+              if (!inserted) return;
+              belowTitle ||= inserted.belowTitle;
+              caret = inserted.caret;
+            } catch (error) { errors.push(`${file.name || 'Image'}: ${error.message}`); }
+          }
+          if (!text.isConnected) return;
+          const note = belowTitle ? 'Inserted below title (images belong in the Card body)' : '';
+          setFigureStatus([note, ...errors].filter(Boolean).join(' · ') || 'Image Markdown inserted', errors.length > 0);
+        } finally {
+          pendingUploads -= 1;
+          syncSaveDisabled();
+          if (!pendingUploads && msg.textContent === uploadWaitMessage) setMsg('');
+        }
+      }
+
+      const menu = h('div', { class: 'figure-menu', hidden: true });
+      const menuButton = h('button', {
+        class: 'figure-btn', type: 'button', 'aria-expanded': 'false', text: '＋ Image or document',
+        onclick: () => {
+          if (!menu.hidden) { closeMenu(); return; }
+          menu.hidden = false;
+          menuButton.setAttribute('aria-expanded', 'true');
+          document.addEventListener('click', onOutside, true);
+          document.addEventListener('keydown', onMenuKey, true);
+          menu.firstElementChild.focus();
+        },
+      });
+      syncSaveDisabled();
+      const menuWrap = h('span', { class: 'figure-menu-wrap' }, menuButton, menu);
+      function closeMenu() {
+        menu.hidden = true;
+        menuButton.setAttribute('aria-expanded', 'false');
+        document.removeEventListener('click', onOutside, true);
+        document.removeEventListener('keydown', onMenuKey, true);
+      }
+      function onOutside(event) { if (!menuWrap.contains(event.target)) closeMenu(); }
+      function onMenuKey(event) {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closeMenu();
+        menuButton.focus();
+      }
+      for (const [kind, label] of [['local', 'Local image…'], ['figures', 'Scholar Archive figure…'], ['documents', 'Scholar Archive document…']]) {
+        menu.append(h('button', { type: 'button', text: label, onclick: async () => {
+          if (refuseImageDuringSave()) return;
+          const caret = saveCaret();
+          closeMenu();
+          try {
+            if (kind === 'local') {
+              const files = await pickLocalImages();
+              if (files.length) await uploadImages(files, caret);
+              else if (text.isConnected) text.focus();
+            } else {
+              const markdown = await pickFigure(kind, card);
+              if (!text.isConnected || refuseImageDuringSave()) return;
+              if (!markdown) { text.focus(); return; }
+              const inserted = insertMarkdownSafely(markdown, caret);
+              setFigureStatus(inserted?.belowTitle ? 'Inserted below title (images belong in the Card body)' : '');
+            }
+          } catch (error) { if (text.isConnected) setFigureStatus(error.message, true); }
+        } }));
+      }
+
+      const markdownTools = readonlyBody
+        ? h('span', { class: 'markdown-tools' }, 'Markdown is read-only while editing BibTeX.',
+          h('button', { class: 'figure-btn', type: 'button', text: 'Edit Card text', onclick: () => {
+            if (!saveBtn.disabled && doCancel()) Promise.resolve().then(onEditText).catch(fail);
+          } }))
+        : h('span', { class: 'markdown-tools' }, PORTABLE ? null : menuWrap,
+          h('span', { text: '[[ links and term uses · text below the reverse-links marker is generated' }));
+      const pane = h('div', { class: 'pane' + (hub ? ' hub-pane' : '') },
+        bib ? h('div', { class: 'pane-label' }, h('span', { text: 'BibTeX metadata' })) : null,
+        bib,
+        h('div', { class: 'pane-label markdown-label' }, h('span', { text: 'Markdown' }), markdownTools),
+        text,
+        figureStatus,
+        hub ? h('div', { class: 'hub-check' }, h('div', { class: 'pane-label' }, h('span', { text: 'Hub precheck' })), hubFaults) : null,
+      );
+      if (!readonlyBody && !PORTABLE) {
+        text.addEventListener('paste', (event) => {
+          const transfer = event.clipboardData;
+          if (!transfer) return;
+          const items = Array.from(transfer.items || []).filter((item) => item.kind === 'file' && item.type.startsWith('image/'));
+          let files = items.map((item) => item.getAsFile()).filter(Boolean);
+          if (!files.length) files = Array.from(transfer.files || []).filter((file) => file.type.startsWith('image/'));
+          if (!files.length) return;
+          event.preventDefault();
+          if (refuseImageDuringSave()) return;
+          uploadImages(files, saveCaret());
+        });
+        const dragOver = (event) => {
+          if (!hasImageFiles(event.dataTransfer)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          event.dataTransfer.dropEffect = 'copy';
+          text.classList.add('drop-target');
+        };
+        const dragLeave = (event) => {
+          if (!pane.contains(event.relatedTarget)) text.classList.remove('drop-target');
+        };
+        const drop = (event) => {
+          text.classList.remove('drop-target');
+          const files = Array.from(event.dataTransfer?.files || []).filter((file) => file.type.startsWith('image/')
+            || /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name));
+          if (!files.length) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (refuseImageDuringSave()) return;
+          uploadImages(files, saveCaret());
+        };
+        for (const target of [text, pane]) {
+          target.addEventListener('dragover', dragOver);
+          target.addEventListener('dragleave', dragLeave);
+          target.addEventListener('drop', drop);
+        }
+      }
+
       const close = openOverlay(h('div', { class: 'sheet-dlg', role: 'dialog' },
         h('div', { class: 'dlg-head' }, h('h3', { text: heading }), typePick),
         replyBar,
         hubBar,
         h('div', { class: 'dlg-body' },
-          h('div', { class: 'pane' + (hub ? ' hub-pane' : '') },
-            bib ? h('div', { class: 'pane-label' }, h('span', { text: 'BibTeX metadata' })) : null,
-            bib,
-            h('div', { class: 'pane-label' }, h('span', { text: 'Markdown' }), h('span', {},
-              h('button', { class: 'figure-btn', type: 'button', title: 'Show a figure of a Scholar Archive Work in this Card, or link one of its documents', onclick: async () => {
-                const markdown = await pickFigure();
-                if (!markdown) { text.focus(); return; }
-                const at = text.selectionStart;
-                const before = text.value.slice(0, at);
-                const lead = !before || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
-                text.setRangeText(lead + markdown + '\n\n', at, text.selectionEnd, 'end');
-                text.focus();
-                dirty = true;
-                update();
-              } }, '＋ Figure or document'),
-              ' · [[ links and term uses · text below the reverse-links marker is generated')),
-            text,
-            hub ? h('div', { class: 'hub-check' }, h('div', { class: 'pane-label' }, h('span', { text: 'Hub precheck' })), hubFaults) : null,
-          ),
+          pane,
           h('div', { class: 'pane' }, h('div', { class: 'pane-label' }, h('span', { text: 'Preview' })), preview),
         ),
         deskCheck,
@@ -13522,15 +13970,44 @@
         completion,
       ));
 
-      const finish = (address) => { close(); resolve(address); };
+      const previousSession = openEditorSession;
+      const existingAddress = card?.address ?? (hub?.destination?.how === 'edit' ? hub.destination.at : null);
+      const session = existingAddress ? {
+        cardId: card?.card_id,
+        address: existingAddress,
+        isOpen: () => text.isConnected,
+        focusAndSelectOccurrence(index, sha, renderedCard) {
+          text.focus();
+          const sourceCard = card ?? (renderedCard ? { ...renderedCard, text: hub.destination.base } : null);
+          const sameDraft = !renderedCard || sourceCard?.authored_fingerprint === renderedCard.authored_fingerprint;
+          const range = sameDraft ? draftFigureRange(sourceCard, text.value, index, sha) : null;
+          if (!range) { setFigureStatus('Find the figure in the Markdown pane. Its source could not be selected.'); return; }
+          text.setSelectionRange(range.start, range.end);
+          const line = text.value.slice(0, range.start).split('\n').length;
+          text.scrollTop = Math.max(0, line - 3) * (parseFloat(getComputedStyle(text).lineHeight) || 20);
+        },
+      } : null;
+      if (session) openEditorSession = session;
+      const finish = (address) => {
+        closeMenu();
+        if (session && openEditorSession === session) openEditorSession = previousSession?.isOpen() ? previousSession : null;
+        close();
+        resolve(address);
+      };
       const doSave = async () => {
+        if (pendingUploads > 0) {
+          setMsg(uploadWaitMessage, 'err');
+          return;
+        }
+        if (saving) return;
         if (hub && !(hubCheck && hubCheck.ok)) {
           setMsg('the hub precheck must pass before Save; fix the named faults', 'err');
           return;
         }
         const termIssue = chosenType === 'term' ? ZtDraft.termNameIssue(chosenTerm) : null;
         if (termIssue) { setMsg(termIssue, 'err'); termInput.focus(); return; }
-        saveBtn.disabled = true;
+        saving = true;
+        syncSaveDisabled();
         paintDeskCheck(null);
         try {
           // The last argument is the term name, only for a Term Card: every other type saves none.
@@ -13551,11 +14028,15 @@
               onclick: () => lockPanel(ZtLock.refusalTree(error.refusal)).catch(fail),
             }));
           }
-        } finally { saveBtn.disabled = hub ? !(hubCheck && hubCheck.ok) : false; }
+        } finally {
+          saving = false;
+          syncSaveDisabled();
+        }
       };
       const doCancel = () => {
-        if (dirty && !window.confirm('Discard your changes to this card?')) return;
+        if (dirty && !window.confirm('Discard your changes to this card?')) return false;
         finish(null);
+        return true;
       };
       saveBtn.addEventListener('click', doSave);
       cancelBtn.addEventListener('click', doCancel);
@@ -13664,11 +14145,12 @@
         text.setRangeText(option.insert + closing, at - typed, at, 'end');
         if (!closing) text.selectionStart = text.selectionEnd = at - typed + option.insert.length + 2;
         hideCompletion();
+        editGen += 1;
         dirty = true;
         update();
       };
 
-      text.addEventListener('input', () => { dirty = true; selected = 0; showCompletion(); update(); });
+      text.addEventListener('input', () => { editGen += 1; dirty = true; selected = 0; showCompletion(); update(); });
       text.addEventListener('blur', () => setTimeout(hideCompletion, 120));
       if (bib) bib.addEventListener('input', () => { dirty = true; update(); });
       const keys = (event) => {
@@ -13691,21 +14173,23 @@
         }
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); doSave(); }
         else if (event.key === 'Escape') { event.preventDefault(); doCancel(); }
-        else if (event.key === 'Tab' && event.target.tagName === 'TEXTAREA' && !event.shiftKey) {
+        else if (event.key === 'Tab' && event.target.tagName === 'TEXTAREA' && !event.target.readOnly && !event.shiftKey) {
           event.preventDefault();
           event.target.setRangeText('  ', event.target.selectionStart, event.target.selectionEnd, 'end');
+          if (event.target === text) event.target.dispatchEvent(new Event('input', { bubbles: true }));
         }
       };
       text.addEventListener('keydown', keys);
       if (bib) bib.addEventListener('keydown', keys);
       update();
-      (bib && !bib.value ? bib : text).focus();
+      (bib && (readonlyBody || !bib.value) ? bib : text).focus();
       if (!bib) {
         // Put the caret after the title heading, ready to type.
         const firstLine = text.value.indexOf('\n');
         const caret = text.value.startsWith('# \n') ? 2 : firstLine < 0 ? text.value.length : Math.min(text.value.length, firstLine + 2);
         text.setSelectionRange(caret, caret);
       }
+      if (focusImage) session?.focusAndSelectOccurrence(focusImage.index, focusImage.sha);
     });
   }
 
@@ -13903,19 +14387,30 @@
 
   async function editCard() {
     if (notInPortable('Editing a Card')) return;
-    let card = state.card;
+    const card = state.card;
     if (!card) throw new Error('e needs a Card; use go <target> first');
     gateWrite(card, 'edit');
-    // The desk starts from the stored text, which the lean Card answer leaves out (#255).
-    card = await cardWith(card, 'text');
     if (card.kind === 'literature') {
       const part = await choosePart();
-      if (part === 'metadata') return editMetadata(card);
+      if (part === 'metadata') return editMetadata(await cardWith(card, 'text'));
       if (part !== 'text') return;
+    }
+    return editCardText(card);
+  }
+
+  async function editCardText(card, focusImage = null) {
+    gateWrite(card, 'edit');
+    // The desk starts from the stored text, which the lean Card answer leaves out (#255).
+    if (card.text == null) {
+      const fingerprint = card.authored_fingerprint;
+      card = await cardWith(card, 'text');
+      if (card.authored_fingerprint !== fingerprint) focusImage = null;
     }
     const address = await openEditor({
       heading: `Edit ${card.address}`,
       initial: card.text,
+      card,
+      focusImage,
       literature: card.kind === 'literature' ? { title: card.title } : null,
       cardType: card.context === 'regular' ? card.type || 'idea' : null,
       facet: card.facet,
@@ -13992,6 +14487,9 @@
     const address = await openEditor({
       heading: `Edit metadata · ${card.address}`,
       initial: card.text,
+      card,
+      readonlyBody: true,
+      onEditText: () => editCardText(card),
       literature: { title: card.title },
       bibtex: card.bibtex,
       bibtexCheck: async (bibtex) => {

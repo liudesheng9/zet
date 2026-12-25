@@ -9,12 +9,15 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use zt_check::markdown_images::{self, ImageSyntax};
 
+use crate::artifact::ArtifactStatus;
 use crate::card_style::{self, ArchiveStyles, CardFiling, CardStyle, StyleFields};
 use crate::link::{LinkBody, LinkForm, LinkLifecycle};
 use crate::literature::LiteratureType;
@@ -110,7 +113,7 @@ pub(crate) fn create_side_before(
 ) -> Result<(String, crate::gate::Accepted)> {
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "create_side_before")?;
     let mut conn = crate::open_db(root)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (plan, accepted) = create_side_before_tx_with_term(
         &tx,
         access,
@@ -170,16 +173,26 @@ pub(crate) fn create_topic_tx(
     workspace: Workspace,
     text: &str,
 ) -> Result<(String, crate::gate::Accepted)> {
+    create_topic_tx_cached(conn, access, workspace, text, None)
+}
+
+fn create_topic_tx_cached(
+    conn: &Connection,
+    access: Access,
+    workspace: Workspace,
+    text: &str,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
+) -> Result<(String, crate::gate::Accepted)> {
     access.ensure_writable(workspace)?;
     let address = crate::next_topic_location(conn)?;
-    let accepted = crate::insert_card_tx(
+    let accepted = crate::archive::insert_card_tx_with_meta_cached(
         conn,
         &address,
         true,
         workspace,
-        CardType::Idea,
-        None,
+        &CreateMeta::default(),
         text,
+        cache,
     )?;
     Ok((address, accepted))
 }
@@ -224,6 +237,18 @@ pub(crate) fn create_successor_tx_with_meta(
     meta: &CreateMeta,
     text: &str,
 ) -> Result<(String, crate::gate::Accepted)> {
+    create_successor_tx_cached(conn, access, kind, at, meta, text, None)
+}
+
+fn create_successor_tx_cached(
+    conn: &Connection,
+    access: Access,
+    kind: Successor,
+    at: &str,
+    meta: &CreateMeta,
+    text: &str,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
+) -> Result<(String, crate::gate::Accepted)> {
     let parent = crate::load_card(conn, at)?;
     access.ensure_writable(parent.workspace)?;
     let location = match kind {
@@ -239,8 +264,9 @@ pub(crate) fn create_successor_tx_with_meta(
             crate::next_side_successor(conn, &parent.address, &BTreeSet::new())?
         }
     };
-    let accepted =
-        crate::insert_card_tx_with_meta(conn, &location, false, parent.workspace, meta, text)?;
+    let accepted = crate::archive::insert_card_tx_with_meta_cached(
+        conn, &location, false, parent.workspace, meta, text, cache,
+    )?;
     Ok((location, accepted))
 }
 
@@ -263,10 +289,10 @@ pub(crate) fn create_side_before_tx_with_term(
         term: term_name.map(str::to_owned),
         ..CreateMeta::default()
     };
-    create_side_before_tx_with_meta(conn, access, at, before, &meta, text, None)
+    create_side_before_tx_with_meta(conn, access, at, before, &meta, text, None, None)
 }
 
-pub(crate) fn create_side_before_tx_with_meta(
+fn create_side_before_tx_with_meta(
     conn: &Connection,
     access: Access,
     at: &str,
@@ -274,18 +300,20 @@ pub(crate) fn create_side_before_tx_with_meta(
     meta: &CreateMeta,
     text: &str,
     changes: Option<&mut Changes>,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(crate::place::InsertPlan, crate::gate::Accepted)> {
     if let Some(changes) = changes {
-        return create_side_before_into_with_meta(conn, access, at, before, meta, text, changes);
+        return create_side_before_into_with_meta(conn, access, at, before, meta, text, changes, cache);
     }
     let mut changes = Changes::default();
-    let result = create_side_before_into_with_meta(conn, access, at, before, meta, text, &mut changes)?;
+    let result =
+        create_side_before_into_with_meta(conn, access, at, before, meta, text, &mut changes, cache)?;
     changes.finish(conn)?;
     Ok(result)
 }
 
 /// Place a Card in its Side sibling's slot and collect the shift in the caller's index changes.
-pub(crate) fn create_side_before_into_with_meta(
+fn create_side_before_into_with_meta(
     conn: &Connection,
     access: Access,
     at: &str,
@@ -293,6 +321,7 @@ pub(crate) fn create_side_before_into_with_meta(
     meta: &CreateMeta,
     text: &str,
     changes: &mut Changes,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(crate::place::InsertPlan, crate::gate::Accepted)> {
     let parent = crate::load_card(conn, at)?;
     access.ensure_writable(parent.workspace)?;
@@ -307,6 +336,7 @@ pub(crate) fn create_side_before_into_with_meta(
     // The shifted siblings rewrite the Links that cite them, as every other re-keying write does.
     access.ensure_link_rewrites_allowed(conn, &plan.mapping)?;
     let accepted = crate::place::apply_insert_plan_into(conn, &plan, meta, text, changes)?;
+    verify_inserted_card_artifacts(conn, &plan.location, cache)?;
     Ok((plan, accepted))
 }
 
@@ -320,10 +350,6 @@ pub(crate) fn create_literature(
     text: &str,
 ) -> Result<(String, crate::gate::Accepted)> {
     access.ensure_writable(workspace)?;
-    let metadata = crate::literature::parse_metadata(bibtex)?;
-    let parsed = crate::parse_literature_edit_text(text)?;
-    let composed = crate::compose_card_text(&metadata.title, &parsed.body, "");
-    crate::artifact::require_present(root, &composed)?;
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "create_literature")?;
     let mut conn = crate::open_db(root)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -341,12 +367,25 @@ pub(crate) fn create_literature_tx(
     text: &str,
     literature_type: Option<LiteratureType>,
 ) -> Result<(String, crate::gate::Accepted)> {
+    create_literature_tx_cached(conn, access, workspace, bibtex, text, literature_type, None)
+}
+
+fn create_literature_tx_cached(
+    conn: &Connection,
+    access: Access,
+    workspace: Workspace,
+    bibtex: &str,
+    text: &str,
+    literature_type: Option<LiteratureType>,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
+) -> Result<(String, crate::gate::Accepted)> {
     access.ensure_writable(workspace)?;
     let metadata = crate::literature::parse_metadata(bibtex)?;
     let parsed = crate::parse_literature_edit_text(text)?;
     let text = crate::compose_card_text(&metadata.title, &parsed.body, "");
-    let accepted =
-        crate::insert_literature_card_tx(conn, &metadata.citation_key, workspace, bibtex, &text)?;
+    let accepted = crate::archive::insert_literature_card_tx_cached(
+        conn, &metadata.citation_key, workspace, bibtex, &text, cache,
+    )?;
     if let Some(literature_type) = literature_type {
         let row_id = crate::load_card(conn, &metadata.citation_key)?.row_id;
         crate::literature::store_type(conn, row_id, literature_type)?;
@@ -813,14 +852,28 @@ pub(crate) fn edit_and_finish_tx(
     change: TypeChange,
     base: Option<&str>,
 ) -> Result<(String, crate::gate::Accepted)> {
+    let (address, _, accepted) =
+        edit_and_finish_tx_with_change(conn, access, at, text, change, base, None)?;
+    Ok((address, accepted))
+}
+
+fn edit_and_finish_tx_with_change(
+    conn: &Connection,
+    access: Access,
+    at: &str,
+    text: Option<&str>,
+    change: TypeChange,
+    base: Option<&str>,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
+) -> Result<(String, bool, crate::gate::Accepted)> {
     let mut changes = Changes::default();
     let (address, changed, accepted) =
-        edit_tx_into(conn, access, at, text, change, base, Some(&mut changes))?;
+        edit_tx_into(conn, access, at, text, change, base, Some(&mut changes), cache)?;
     if changed {
         changes.resync(conn, &address)?;
         changes.finish(conn)?;
     }
-    Ok((address, accepted))
+    Ok((address, changed, accepted))
 }
 
 #[cfg(test)]
@@ -832,7 +885,7 @@ fn edit_tx(
     change: TypeChange,
     base: Option<&str>,
 ) -> Result<(String, bool, crate::gate::Accepted)> {
-    edit_tx_into(conn, access, at, text, change, base, None)
+    edit_tx_into(conn, access, at, text, change, base, None, None)
 }
 
 /// One combined candidate: the final text and the final metadata are checked together, then
@@ -845,6 +898,7 @@ fn edit_tx_into(
     change: TypeChange,
     base: Option<&str>,
     changes: Option<&mut Changes>,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(String, bool, crate::gate::Accepted)> {
     let card = unchanged_card(conn, at, base)?;
     access.ensure_writable(card.workspace)?;
@@ -879,6 +933,10 @@ fn edit_tx_into(
         title_changed = parsed.title != old.title;
         if title_changed || parsed.body != old.body {
             final_text = crate::compose_card_text(&parsed.title, &parsed.body, &old.reverse).into();
+            crate::archive::refuse_new_card_title_artifacts(
+                Some((&old.title, &card.text)), &parsed.title, &final_text,
+            )?;
+            crate::archive::require_artifacts_tx(conn, Some(&card.text), &final_text, cache)?;
             changed = true;
         }
     }
@@ -943,6 +1001,273 @@ fn edit_tx_into(
         ],
     )?;
     Ok((card.address, changed, accepted))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CardImageAction {
+    Caption(String),
+    Replace(String),
+    Remove,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CardImageRequest {
+    pub(crate) card_id: String,
+    pub(crate) coord_id: Option<String>,
+    pub(crate) base_fingerprint: String,
+    pub(crate) image_index: u32,
+    pub(crate) image_sha256: String,
+    pub(crate) action: CardImageAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CardImageError {
+    InvalidRequest(String),
+    InvalidDigest(String),
+    CardMissing(String),
+    ArtifactMissing(String),
+    ArtifactCorrupt(String),
+    CardChanged {
+        message: String,
+        current_fingerprint: String,
+    },
+    ImageChanged(String),
+    LegacyLinksInImage {
+        message: String,
+        image_index: u32,
+    },
+}
+
+impl std::fmt::Display for CardImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest(message)
+            | Self::InvalidDigest(message)
+            | Self::CardMissing(message)
+            | Self::ArtifactMissing(message)
+            | Self::ArtifactCorrupt(message)
+            | Self::CardChanged { message, .. }
+            | Self::ImageChanged(message)
+            | Self::LegacyLinksInImage { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CardImageError {}
+
+/// Edit one occurrence in the Card's authored body. A Coordinate identifies the view the request
+/// came from, while the Card's Home determines which Lock governs the edit.
+pub(crate) fn edit_card_image(root: &Path, access: Access, req: CardImageRequest) -> Result<Value> {
+    let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "edit_card_image")?;
+    let mut conn = crate::open_db(root)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let replacement = match &req.action {
+        CardImageAction::Replace(digest) => Some(digest.as_str()),
+        _ => None,
+    };
+    for digest in std::iter::once(req.image_sha256.as_str()).chain(replacement) {
+        if !crate::artifact::is_digest(digest) {
+            return Err(CardImageError::InvalidDigest(
+                "an artifact digest must contain 64 lowercase hexadecimal digits".into(),
+            )
+            .into());
+        }
+    }
+    let address = crate::coord::address_of_card_id(&tx, &req.card_id)?.ok_or_else(|| {
+        CardImageError::CardMissing(format!("Card `{}` is no longer live", req.card_id))
+    })?;
+    if let Some(coord_id) = &req.coord_id {
+        let coord = crate::coord::coordinate(&tx, coord_id)?.ok_or_else(|| {
+            CardImageError::CardMissing(format!("Coordinate `{coord_id}` no longer exists"))
+        })?;
+        if coord.card_id != req.card_id {
+            return Err(CardImageError::InvalidRequest(
+                "the Coordinate does not name the requested Card".into(),
+            )
+            .into());
+        }
+    }
+    let card = crate::load_card(&tx, &address)?;
+    access.ensure_writable(card.workspace)?;
+    crate::tree_lock::ensure_unlocked(&tx, crate::tree_lock::Change::Edit(card.row_id))?;
+    let fingerprint = crate::card::authored_fingerprint(&card)?;
+    if fingerprint != req.base_fingerprint {
+        return Err(CardImageError::CardChanged {
+            message: "the Card changed since you opened the figure; reload it and try again".into(),
+            current_fingerprint: fingerprint,
+        }
+        .into());
+    }
+
+    let parsed = crate::parse_card_text(&card.text)?;
+    let mut cache = BTreeMap::new();
+    let body = edit_image_body(root, &req, &parsed.body, &mut cache)?;
+    let text = crate::compose_card_text(&parsed.title, &body, "");
+    let (address, changed, accepted) = edit_and_finish_tx_with_change(
+        &tx, access, &card.address, Some(&text), TypeChange::default(), None, Some(&mut cache),
+    )?;
+    let saved = crate::load_card(&tx, &address)?;
+    let authored_fingerprint = crate::card::authored_fingerprint(&saved)?;
+    let archive_revision = crate::link_index::revision(&tx)?;
+    tx.commit()?;
+    let warnings = accepted.value(&address)["warnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Ok(json!({
+        "card_id": req.card_id,
+        "address": address,
+        "changed": changed,
+        "authored_fingerprint": authored_fingerprint,
+        "archive_revision": archive_revision,
+        "warnings": warnings,
+    }))
+}
+
+fn edit_image_body(
+    root: &Path,
+    req: &CardImageRequest,
+    body: &str,
+    cache: &mut BTreeMap<String, ArtifactStatus>,
+) -> Result<String> {
+    use zt_check::text::link_occurrences;
+
+    let images = markdown_images::occurrences(body);
+    let index = req.image_index as usize;
+    let image_changed = || {
+        CardImageError::ImageChanged("the selected image can no longer be edited here".into())
+    };
+    let image = images
+        .get(index)
+        .filter(|image| image.editable && image.digest.as_deref() == Some(req.image_sha256.as_str()))
+        .ok_or_else(image_changed)?;
+    let links = link_occurrences(body);
+    let overlaps_link = |span: &Range<usize>| {
+        links.iter().any(|link| {
+            link.macro_range.start < span.end && span.start < link.macro_range.end
+        })
+    };
+    let legacy_links = || CardImageError::LegacyLinksInImage {
+        message: "this figure caption contains ZT Links; open the writing desk to edit or remove it".into(),
+        image_index: req.image_index,
+    };
+    let inline = image.syntax == ImageSyntax::Inline;
+    let preserves_links = matches!(&req.action, CardImageAction::Replace(_))
+        && inline
+        && image.dest_span.as_ref().is_some_and(|span| !overlaps_link(span));
+    if overlaps_link(&image.span) && !preserves_links {
+        return Err(legacy_links().into());
+    }
+
+    let encode = |caption: &str| {
+        crate::artifact::encode_caption(caption)
+            .map_err(|error| CardImageError::InvalidRequest(error.to_string()))
+    };
+    let scheme = crate::artifact::SCHEME;
+    let mut expected_alt = None;
+    let (span, replacement, expected_digest) = match &req.action {
+        CardImageAction::Caption(caption) => {
+            let encoded = encode(caption)?;
+            let (span, replacement) = if inline {
+                (image.alt_span.clone().ok_or_else(image_changed)?, encoded.clone())
+            } else {
+                (image.span.clone(), format!("![{encoded}]({scheme}{})", req.image_sha256))
+            };
+            expected_alt = Some(encoded);
+            (span, replacement, Some(req.image_sha256.as_str()))
+        }
+        CardImageAction::Replace(digest) => {
+            match crate::artifact::verify(root, digest) {
+                ArtifactStatus::Present => {
+                    cache.insert(digest.clone(), ArtifactStatus::Present);
+                }
+                ArtifactStatus::Missing => {
+                    return Err(CardImageError::ArtifactMissing(
+                        format!("the archive does not hold replacement artifact:{digest}"),
+                    ).into());
+                }
+                ArtifactStatus::Corrupt => {
+                    return Err(CardImageError::ArtifactCorrupt(
+                        format!("replacement artifact:{digest} is corrupt on disk"),
+                    ).into());
+                }
+            }
+            let (span, replacement) = if inline {
+                (image.dest_span.clone().ok_or_else(image_changed)?, format!("{scheme}{digest}"))
+            } else {
+                let encoded = encode(&image.caption)?;
+                let replacement = format!("![{encoded}]({scheme}{digest})");
+                expected_alt = Some(encoded);
+                (image.span.clone(), replacement)
+            };
+            (span, replacement, Some(digest.as_str()))
+        }
+        CardImageAction::Remove => (image_removal_span(body, &image.span), String::new(), None),
+    };
+    let mut candidate = body.to_owned();
+    candidate.replace_range(span, &replacement);
+    if candidate.lines().any(|line| line.trim() == crate::card::REVERSE_MARKER) {
+        return Err(CardImageError::InvalidRequest(
+            "the image edit would introduce the generated Reverse links marker".into(),
+        )
+        .into());
+    }
+
+    let resulting_links = link_occurrences(&candidate);
+    if !links.iter().map(|l| (l.form, l.target, l.label))
+        .eq(resulting_links.iter().map(|l| (l.form, l.target, l.label)))
+    {
+        return Err(CardImageError::InvalidRequest(
+            "this image edit would change the Card's ZT Links; open the writing desk to edit it".into(),
+        )
+        .into());
+    }
+    let after = markdown_images::occurrences(&candidate);
+    if let Some(digest) = expected_digest {
+        if after.len() != images.len()
+            || after[index].span.start != image.span.start
+            || after[index].digest.as_deref() != Some(digest)
+            || match expected_alt {
+                Some(encoded) => {
+                    after[index].alt_span.as_ref().and_then(|span| candidate.get(span.clone()))
+                        != Some(encoded.as_str())
+                }
+                None => after[index].caption != image.caption,
+            }
+        {
+            return Err(image_changed().into());
+        }
+    } else if after.len() + 1 != images.len() {
+        return Err(image_changed().into());
+    }
+    // Equal counts alone can hide an edit that consumes a neighbor and exposes a different image.
+    let before_others = images.iter().enumerate().filter(|(i, _)| *i != index);
+    let after_others = after
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| expected_digest.is_none() || *i != index);
+    if !before_others
+        .map(|(_, img)| (&body[img.span.clone()], &img.destination, &img.caption))
+        .eq(after_others.map(|(_, img)| (&candidate[img.span.clone()], &img.destination, &img.caption)))
+    {
+        return Err(image_changed().into());
+    }
+    Ok(candidate)
+}
+
+fn image_removal_span(body: &str, span: &Range<usize>) -> Range<usize> {
+    let line_start = body[..span.start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = body[span.end..].find('\n').map_or(body.len(), |i| span.end + i);
+    let horizontal = |text: &str| text.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r'));
+    if !horizontal(&body[line_start..span.start]) || !horizontal(&body[span.end..line_end]) {
+        return span.clone();
+    }
+    if line_end < body.len() {
+        return line_start..line_end + 1;
+    }
+    let preceding_newline = line_start.saturating_sub(1);
+    let start = preceding_newline - usize::from(body[..preceding_newline].ends_with('\r'));
+    start..line_end
 }
 
 /// Replace a Literature Card's BibTeX. A new Citation key renames the whole
@@ -1466,6 +1791,9 @@ fn run_tree_write(
         args,
         &mut changes,
     )?;
+    if let Some(address) = &applied.created {
+        verify_inserted_card_artifacts(&tx, address, None)?;
+    }
     let hash = tree_plan_hash(&archive, revision, write.tool, args, &applied)?;
     if plan_hash.is_some_and(|given| given != hash) {
         bail!("stale plan: the archive or request changed since the plan was shown; ask for the plan again");
@@ -1663,12 +1991,23 @@ pub(crate) fn insert_card_reviewed_with_meta(
 
 /// Collect write dependencies in the caller's Link-index accumulator.
 pub(crate) fn write_card_as_into(
-    root: &Path,
+    _root: &Path,
     conn: &Connection,
     access: Access,
     name: &str,
     args: &Value,
     changes: Option<&mut Changes>,
+) -> Result<(Value, bool)> {
+    write_card_as_into_cached(conn, access, name, args, changes, None)
+}
+
+pub(crate) fn write_card_as_into_cached(
+    conn: &Connection,
+    access: Access,
+    name: &str,
+    args: &Value,
+    changes: Option<&mut Changes>,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(Value, bool)> {
     if name == "edit_card" {
         if args.get("base_fingerprint").is_some()
@@ -1718,9 +2057,6 @@ pub(crate) fn write_card_as_into(
                 Some(crate::compose_card_text(&title, &body, ""))
             }
         };
-        if let Some(text) = &text {
-            crate::artifact::require_present(root, text)?;
-        }
         let (address, changed, accepted) = edit_tx_into(
             conn,
             access,
@@ -1729,6 +2065,7 @@ pub(crate) fn write_card_as_into(
             change,
             args.get("base").and_then(Value::as_str),
             changes,
+            cache,
         )?;
         return Ok((accepted.value(&address), changed));
     }
@@ -1738,18 +2075,15 @@ pub(crate) fn write_card_as_into(
         }
         let body = optional_string(args, "body")?;
         let bibtex = string_arg(args, "bibtex")?;
-        let metadata = crate::literature::parse_metadata(&bibtex)?;
-        let parsed = crate::parse_literature_edit_text(&body)?;
-        let composed_text = crate::compose_card_text(&metadata.title, &parsed.body, "");
-        crate::artifact::require_present(root, &composed_text)?;
         let workspace = requested_workspace(args)?;
-        let (address, accepted) = create_literature_tx(
+        let (address, accepted) = create_literature_tx_cached(
             conn,
             access,
             workspace,
             &bibtex,
             &body,
             literature_type_arg(args)?,
+            cache,
         )?;
         if let Some(changes) = changes {
             collect_card_creation(conn, &address, changes)?;
@@ -1759,7 +2093,6 @@ pub(crate) fn write_card_as_into(
         return Ok((value, true));
     }
     let text = crate::compose_card_text(&title_arg(args)?, &optional_string(args, "body")?, "");
-    crate::artifact::require_present(root, &text)?;
     let accepted;
     let mut result = match name {
         "create_topic" => {
@@ -1771,7 +2104,7 @@ pub(crate) fn write_card_as_into(
             if access == crate::Access::Agent {
                 crate::scope::check_topic_title(conn, &title_arg(args)?)?;
             }
-            let (address, checked) = create_topic_tx(conn, access, workspace, &text)?;
+            let (address, checked) = create_topic_tx_cached(conn, access, workspace, &text, cache)?;
             if let Some(changes) = changes {
                 collect_card_creation(conn, &address, changes)?;
             }
@@ -1790,14 +2123,14 @@ pub(crate) fn write_card_as_into(
             let at = string_arg(args, "at")?;
             let (address, checked, moved) = if before.is_empty() {
                 let (address, checked) =
-                    create_successor_tx_with_meta(conn, access, kind, &at, &meta, &text)?;
+                    create_successor_tx_cached(conn, access, kind, &at, &meta, &text, cache)?;
                 if let Some(changes) = changes {
                     collect_card_creation(conn, &address, changes)?;
                 }
                 (address, checked, None)
             } else {
                 let (plan, checked) = create_side_before_tx_with_meta(
-                    conn, access, &at, &before, &meta, &text, changes,
+                    conn, access, &at, &before, &meta, &text, changes, cache,
                 )?;
                 (plan.location.clone(), checked, Some(plan))
             };
@@ -1829,15 +2162,26 @@ pub(crate) fn write_card_as_into(
 }
 
 /// Read the final metadata and authored text of an `insert_card` request.
-pub(crate) fn insert_request(root: &Path, args: &Value) -> Result<(CreateMeta, String)> {
+pub(crate) fn insert_request(_root: &Path, args: &Value) -> Result<(CreateMeta, String)> {
     let meta = create_meta_arg(args)?;
     let text = if args.get("title").is_none() && args.get("text").is_some() {
         string_arg(args, "text")?
     } else {
         crate::compose_card_text(&title_arg(args)?, &optional_string(args, "body")?, "")
     };
-    crate::artifact::require_present(root, &text)?;
     Ok((meta, text))
+}
+
+/// Placement can rewrite authored Links before inserting. Check the actual staged Card.
+pub(crate) fn verify_inserted_card_artifacts(
+    conn: &Connection,
+    address: &str,
+    cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
+) -> Result<()> {
+    let card = crate::load_card(conn, address)?;
+    let parsed = crate::parse_card_text(&card.text)?;
+    crate::archive::refuse_new_card_title_artifacts(None, &parsed.title, &card.text)?;
+    crate::archive::require_artifacts_tx(conn, None, &card.text, cache)
 }
 
 fn create_meta_arg(args: &Value) -> Result<CreateMeta> {
@@ -4550,15 +4894,15 @@ pub(crate) fn zone(card: &Card) -> &'static str {
 }
 
 pub(crate) fn excerpt(body: &str) -> String {
-    let fenced = crate::link::fenced_code_ranges(body);
+    let projected = image_preview_prose(body);
+    let fenced = crate::link::fenced_code_ranges(&projected);
     let mut start = 0;
-    for raw in body.split_inclusive('\n') {
+    for raw in projected.split_inclusive('\n') {
         let line_start = start;
         start += raw.len();
         // Code, charts, and raw HTML are not prose to preview.
         if fenced.iter().any(|range| range.contains(&line_start))
             || raw.trim_start().starts_with('<')
-            || raw.trim_start().starts_with("![")
         {
             continue;
         }
@@ -4571,13 +4915,47 @@ pub(crate) fn excerpt(body: &str) -> String {
             // address must not leak into a map node's excerpt or tooltip. An ordinary Link keeps
             // its address, as the digest's excerpts always have.
             let projected = zt_check::text::strip_term_links(line);
-            let plain = ["**", "__", "~~", "`", "[[", "]]"]
-                .iter()
-                .fold(projected, |text, mark| text.replace(mark, ""));
+            let plain = preview_plain(&projected);
             return clip(&plain, 140);
         }
     }
-    String::new()
+    let images = markdown_images::occurrences(body);
+    images.iter()
+        .map(|image| preview_plain(&image.caption))
+        .find(|caption| !caption.is_empty())
+        .map_or_else(
+            || if images.is_empty() { String::new() } else { "Image".to_string() },
+            |caption| clip(&caption, 140),
+        )
+}
+
+fn preview_plain(text: &str) -> String {
+    let plain = ["**", "__", "~~", "`", "[[", "]]"]
+        .iter()
+        .fold(text.to_string(), |text, mark| text.replace(mark, ""));
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn image_preview_prose(body: &str) -> std::borrow::Cow<'_, str> {
+    let projected = markdown_images::without_images(body);
+    if !body.contains("]:") {
+        return projected;
+    }
+    // Reference definitions are hidden Markdown and can still name a digest after removing an image.
+    let parser = pulldown_cmark::Parser::new(markdown_images::authored_slice(body));
+    let mut definitions = parser.reference_definitions().iter().peekable();
+    if definitions.peek().is_none() {
+        return projected;
+    }
+    let mut bytes = projected.into_owned().into_bytes();
+    for (_, definition) in definitions {
+        for byte in &mut bytes[definition.span.clone()] {
+            if !matches!(*byte, b'\r' | b'\n') {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes).expect("reference definitions have UTF-8 boundaries").into()
 }
 
 fn search_snippet(body: &str, body_term: Option<&str>) -> String {
@@ -4589,16 +4967,15 @@ fn search_snippet(body: &str, body_term: Option<&str>) -> String {
 /// The body line that holds `term` (already lower case), cleaned of Markdown
 /// marks and cut to a window of about 150 characters around the term.
 fn context_snippet(body: &str, term: &str) -> Option<String> {
-    let lower = body.to_lowercase();
+    let projected = image_preview_prose(body);
+    let lower = projected.to_lowercase();
     let at = lower.find(term)?;
-    let line = body.lines().nth(lower[..at].matches('\n').count())?;
+    let line = projected.lines().nth(lower[..at].matches('\n').count())?;
     let line = line
         .trim()
         .trim_start_matches(['#', '>', '-', '*', '+', '|', ' '])
         .trim();
-    let plain = ["**", "__", "~~", "`", "[[", "]]"]
-        .iter()
-        .fold(line.to_string(), |text, mark| text.replace(mark, ""));
+    let plain = preview_plain(line);
     let chars = plain.chars().collect::<Vec<_>>();
     let found = plain
         .to_lowercase()
@@ -4688,6 +5065,427 @@ The model"
         let temp = tempfile::tempdir().expect("temp dir");
         crate::initialize_database(temp.path()).expect("initialize database");
         temp
+    }
+
+    fn image_md(caption: &str, digest: &str) -> String {
+        format!("![{caption}](artifact:{digest})")
+    }
+
+    fn image_pair(root: &Path) -> Result<(String, String)> {
+        let source = crate::artifact::local_source();
+        Ok((
+            crate::artifact::store(root, crate::artifact::tests::PNG, &source)?,
+            crate::artifact::store(root, crate::artifact::tests::SECOND_PNG, &source)?,
+        ))
+    }
+
+    fn image_topic(root: &Path, body: &str) -> Result<String> {
+        let text = crate::compose_card_text("Image notes", body, "");
+        Ok(create_topic(root, Access::Owner, Workspace::Human, &text)?.0)
+    }
+
+    fn image_request(
+        root: &Path,
+        address: &str,
+        index: u32,
+        digest: &str,
+        action: CardImageAction,
+    ) -> Result<CardImageRequest> {
+        let conn = crate::open_db(root)?;
+        let card = crate::load_card(&conn, address)?;
+        Ok(CardImageRequest {
+            card_id: crate::coord::card_id_of_row(&conn, card.row_id)?,
+            coord_id: None,
+            base_fingerprint: crate::card::authored_fingerprint(&card)?,
+            image_index: index,
+            image_sha256: digest.to_string(),
+            action,
+        })
+    }
+
+    fn create_image_host(root: &Path) -> Result<Value> {
+        crate::connection::run(
+            root,
+            Access::Owner,
+            "create_connection_tree",
+            &json!({"title": "Figure connections"}),
+        )
+    }
+
+    fn mount_image_card(root: &Path, tree: &Value, parent: &Value, address: &str) -> Result<Value> {
+        crate::connection::run(
+            root,
+            Access::Owner,
+            "add_coordinate",
+            &json!({"tree": tree, "parent_coord_id": parent, "target_at": address}),
+        )
+    }
+
+    fn lock_image_tree(root: &Path, address: &str) -> Result<()> {
+        let mut conn = crate::open_db(root)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let plan = crate::tree_lock::plan(&tx, address, None)?;
+        crate::tree_lock::lock_tx(&tx, &plan)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn excerpts_and_search_snippets_show_image_neighbors_without_artifact_destinations() {
+        let digest = "a".repeat(64);
+        let figure = image_md("Figure", &digest);
+        assert_eq!(excerpt(&format!("{figure}实际陈述。")), "实际陈述。");
+        assert_eq!(excerpt(&format!("实际陈述。{figure}")), "实际陈述。");
+        assert_eq!(
+            context_snippet(&format!("The {figure}result holds."), "result").as_deref(),
+            Some("The result holds."),
+        );
+        assert_eq!(
+            excerpt(&format!("{}\n\n{}", image_md("", &digest), image_md("**A caption**", &digest))),
+            "A caption",
+        );
+        assert_eq!(excerpt(&image_md("", &digest)), "Image");
+        let reference = format!("![Reference caption][fig]\n\n[fig]: artifact:{digest}");
+        assert_eq!(excerpt(&reference), "Reference caption");
+        assert_eq!(context_snippet(&reference, &digest), None);
+    }
+
+    #[test]
+    fn replacing_the_second_occurrence_updates_both_mounts_and_the_home() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (first, second) = image_pair(root)?;
+        let (book, _) = create_literature(
+            root, Access::Owner, Workspace::Human,
+            "@book{Smith2024, title={Estimates}}", "Results of the estimates.",
+        )?;
+        let original = image_md("Baseline estimates", &first);
+        let robustness = image_md("Robustness comparison", &first);
+        let text = format!(
+            "# Estimates under alternative assumptions\n\nThe original estimates are below.\n\n{original}\n\nThe robustness exercise uses the same table.\n\n{robustness}",
+        );
+        let (address, _) = create_successor(
+            root, Access::Owner, Successor::Direct, &book, CardType::Idea, None, &text,
+        )?;
+        let other = image_topic(root, &format!("A separate estimate uses the same figure.\n\n{original}"))?;
+        let other_before = text_of(root, &other);
+        let host = create_image_host(root)?;
+        let mounted = mount_image_card(root, &host["tree"], &host["root_coord_id"], &address)?;
+        let mounted_again = mount_image_card(root, &host["tree"], &mounted["coord_id"], &address)?;
+        let conn = crate::open_db(root)?;
+        let revisions = crate::coord::tree_revs(&conn)?;
+        let revision = crate::link_index::revision(&conn)?;
+        let home = crate::coord::home_tree_of_address(&conn, &address)?.expect("Home tree");
+        let mut req = image_request(root, &address, 1, &first, CardImageAction::Replace(second.clone()))?;
+        req.coord_id = mounted_again["coord_id"].as_str().map(str::to_owned);
+        assert!(req.coord_id.is_some());
+
+        let result = edit_card_image(root, Access::Owner, req.clone())?;
+        assert_eq!(result["card_id"], req.card_id);
+        assert_eq!(result["address"], address);
+        assert_eq!(result["changed"], true);
+        assert!(result["warnings"].is_array());
+        assert_ne!(result["authored_fingerprint"], req.base_fingerprint);
+        assert_eq!(result["archive_revision"], revision + 1);
+        let saved = crate::load_card(&conn, &address)?;
+        assert_eq!(result["authored_fingerprint"], crate::card::authored_fingerprint(&saved)?);
+        let body = crate::parse_card_text(&saved.text)?.body;
+        assert_eq!(body.as_ref(), format!(
+            "The original estimates are below.\n\n{original}\n\nThe robustness exercise uses the same table.\n\n{}",
+            image_md("Robustness comparison", &second),
+        ));
+        assert_eq!(text_of(root, &other), other_before);
+        assert!(crate::artifact::path(root, &first).is_some());
+        assert!(crate::artifact::path(root, &second).is_some());
+        let after = crate::coord::tree_revs(&conn)?;
+        for tree_id in [home.tree_id.as_str(), host["tree_id"].as_str().unwrap()] {
+            assert_eq!(after[tree_id], revisions[tree_id] + 1);
+        }
+        for mount in [&mounted, &mounted_again] {
+            let coord_id = mount["coord_id"].as_str().unwrap();
+            assert_eq!(crate::coord::coordinate(&conn, coord_id)?.unwrap().card_id, req.card_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn image_caption_encodes_plain_text_without_authoring_links() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (digest, _) = image_pair(root)?;
+        let address = image_topic(root, &image_md("Before", &digest))?;
+        let caption = "A & B [sample] [[1/1]]";
+        let req = image_request(root, &address, 0, &digest, CardImageAction::Caption(caption.into()))?;
+        let changed = edit_card_image(root, Access::Owner, req)?;
+        let written = text_of(root, &address);
+        let parsed = crate::parse_card_text(&written)?;
+        assert_eq!(parsed.body.as_ref(), image_md("A &amp; B &#91;sample&#93; &#91;&#91;1/1&#93;&#93;", &digest));
+        assert_eq!(markdown_images::occurrences(&parsed.body)[0].caption, caption);
+        assert!(zt_check::text::link_occurrences(&parsed.body).is_empty());
+        let req = image_request(root, &address, 0, &digest, CardImageAction::Caption(caption.into()))?;
+        let unchanged = edit_card_image(root, Access::Owner, req)?;
+        assert_eq!(unchanged["changed"], false);
+        assert_eq!(unchanged["archive_revision"], changed["archive_revision"]);
+        Ok(())
+    }
+
+    #[test]
+    fn image_removal_preserves_paragraph_boundaries_and_inline_prose() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (digest, _) = image_pair(root)?;
+        let image = image_md("Remove this", &digest);
+        let address = image_topic(root, &format!(
+            "The first paragraph stands alone.\n\n {image}\t\n\nThe next paragraph has an {image}attached illustration.",
+        ))?;
+        let req = image_request(root, &address, 0, &digest, CardImageAction::Remove)?;
+        edit_card_image(root, Access::Owner, req)?;
+        let written = crate::parse_card_text(&text_of(root, &address))?;
+        assert_eq!(written.body.as_ref(), format!(
+            "The first paragraph stands alone.\n\n\nThe next paragraph has an {image}attached illustration.",
+        ));
+        let req = image_request(root, &address, 0, &digest, CardImageAction::Remove)?;
+        edit_card_image(root, Access::Owner, req)?;
+        let written = crate::parse_card_text(&text_of(root, &address))?;
+        assert_eq!(written.body.as_ref(),
+            "The first paragraph stands alone.\n\n\nThe next paragraph has an attached illustration.");
+        assert!(crate::artifact::path(root, &digest).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn reference_image_edits_keep_the_other_use_and_its_definition() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (first, second) = image_pair(root)?;
+        let address = image_topic(root, &format!(
+            "Two views share the figure.\n\n![A][fig]\n\n![B][fig]\n\n[fig]: artifact:{first}",
+        ))?;
+        let req = image_request(root, &address, 1, &first, CardImageAction::Replace(second.clone()))?;
+        edit_card_image(root, Access::Owner, req)?;
+        let parsed = crate::parse_card_text(&text_of(root, &address))?;
+        assert_eq!(parsed.body.as_ref(), format!(
+            "Two views share the figure.\n\n![A][fig]\n\n{}\n\n[fig]: artifact:{first}", image_md("B", &second),
+        ));
+        let images = markdown_images::occurrences(&parsed.body);
+        assert_eq!(images[0].digest.as_deref(), Some(first.as_str()));
+        assert_eq!(images[0].syntax, ImageSyntax::Reference);
+        assert_eq!(images[1].syntax, ImageSyntax::Inline);
+        let req = image_request(root, &address, 0, &first, CardImageAction::Caption("A & B".into()))?;
+        edit_card_image(root, Access::Owner, req)?;
+        let parsed = crate::parse_card_text(&text_of(root, &address))?;
+        assert!(parsed.body.contains(&image_md("A &amp; B", &first)));
+        assert!(parsed.body.ends_with(&format!("[fig]: artifact:{first}")));
+        Ok(())
+    }
+
+    #[test]
+    fn image_edits_refuse_a_stale_fingerprint_or_a_mismatched_occurrence() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (first, second) = image_pair(root)?;
+        let address = image_topic(root, &image_md("Before", &first))?;
+        let mut req = image_request(root, &address, 0, &first, CardImageAction::Remove)?;
+        let fingerprint = req.base_fingerprint.clone();
+        let before = text_of(root, &address);
+        req.base_fingerprint = "stale".into();
+        let err = edit_card_image(root, Access::Owner, req.clone()).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(),
+            Some(CardImageError::CardChanged { current_fingerprint, .. }) if current_fingerprint == &fingerprint));
+        req.base_fingerprint = fingerprint;
+        req.image_sha256 = second;
+        let err = edit_card_image(root, Access::Owner, req).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(), Some(CardImageError::ImageChanged(_))));
+        assert_eq!(text_of(root, &address), before);
+        Ok(())
+    }
+
+    #[test]
+    fn image_edit_requires_a_live_card_and_a_coordinate_for_that_card() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (digest, _) = image_pair(root)?;
+        let address = image_topic(root, &image_md("Before", &digest))?;
+        let mut req = image_request(root, &address, 0, &digest, CardImageAction::Remove)?;
+        let mut unknown_card = req.clone();
+        unknown_card.card_id = crate::coord::new_uuid()?;
+        let err = edit_card_image(root, Access::Owner, unknown_card).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(), Some(CardImageError::CardMissing(_))));
+
+        req.coord_id = Some(crate::coord::new_uuid()?);
+        let err = edit_card_image(root, Access::Owner, req.clone()).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(), Some(CardImageError::CardMissing(_))));
+        let host = create_image_host(root)?;
+        req.coord_id = host["root_coord_id"].as_str().map(str::to_owned);
+        assert!(req.coord_id.is_some());
+        let err = edit_card_image(root, Access::Owner, req).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(), Some(CardImageError::InvalidRequest(_))));
+        assert!(text_of(root, &address).contains(&image_md("Before", &digest)));
+        Ok(())
+    }
+
+    #[test]
+    fn image_replacement_refuses_missing_corrupt_and_malformed_digests() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (first, second) = image_pair(root)?;
+        let address = image_topic(root, &image_md("Before", &first))?;
+        let before = text_of(root, &address);
+        let conn = crate::open_db(root)?;
+        let revision = crate::link_index::revision(&conn)?;
+        let mut req = image_request(root, &address, 0, &first, CardImageAction::Replace("e".repeat(64)))?;
+        let err = edit_card_image(root, Access::Owner, req.clone()).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(), Some(CardImageError::ArtifactMissing(_))));
+        std::fs::write(crate::artifact::path(root, &second).expect("second artifact"), b"corrupt")?;
+        req.action = CardImageAction::Replace(second);
+        let err = edit_card_image(root, Access::Owner, req.clone()).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(), Some(CardImageError::ArtifactCorrupt(_))));
+        req.action = CardImageAction::Replace("bad-digest".into());
+        let err = edit_card_image(root, Access::Owner, req).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(), Some(CardImageError::InvalidDigest(_))));
+        assert_eq!(text_of(root, &address), before);
+        assert_eq!(crate::link_index::revision(&conn)?, revision);
+        Ok(())
+    }
+
+    #[test]
+    fn image_edits_follow_the_home_lock_even_when_opened_in_a_locked_mount() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (digest, _) = image_pair(root)?;
+        let address = image_topic(root, &image_md("Before", &digest))?;
+        let host = create_image_host(root)?;
+        let mount = mount_image_card(root, &host["tree"], &host["root_coord_id"], &address)?;
+        let coord_id = mount["coord_id"].as_str().unwrap().to_string();
+        lock_image_tree(root, host["tree"].as_str().unwrap())?;
+
+        let mut req = image_request(root, &address, 0, &digest, CardImageAction::Caption("After".into()))?;
+        req.coord_id = Some(coord_id.clone());
+        assert_eq!(edit_card_image(root, Access::Owner, req)?["changed"], true);
+
+        lock_image_tree(root, &address)?;
+        let mut req = image_request(root, &address, 0, &digest, CardImageAction::Remove)?;
+        req.coord_id = Some(coord_id);
+        let err = edit_card_image(root, Access::Owner, req).unwrap_err();
+        let refusal = err.downcast_ref::<crate::tree_lock::Refusal>().expect("typed Lock refusal");
+        assert_eq!(refusal.reason, crate::tree_lock::Reason::Edit);
+        assert!(text_of(root, &address).contains(&image_md("After", &digest)));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_caption_links_allow_destination_only_replacement() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (first, second) = image_pair(root)?;
+        let (target_topic, _) = create_topic(root, Access::Owner, Workspace::Human, "# Link home")?;
+        let (target, _) = create_successor(
+            root, Access::Owner, Successor::Direct, &target_topic, CardType::Idea, None,
+            "# Linked Card\n\nA source for the figure.",
+        )?;
+        let caption = format!("Legacy [[{target}]]");
+        let address = image_topic(root, &format!("The existing figure has a Link.\n\n{}", image_md(&caption, &first)))?;
+        let reverse_before = crate::parse_card_text(&text_of(root, &target))?.reverse;
+        for action in [CardImageAction::Caption("New caption".into()), CardImageAction::Remove] {
+            let req = image_request(root, &address, 0, &first, action)?;
+            let err = edit_card_image(root, Access::Owner, req).unwrap_err();
+            assert!(matches!(err.downcast_ref::<CardImageError>(),
+                Some(CardImageError::LegacyLinksInImage { image_index: 0, .. })));
+        }
+        let req = image_request(root, &address, 0, &first, CardImageAction::Replace(second.clone()))?;
+        edit_card_image(root, Access::Owner, req)?;
+        assert!(text_of(root, &address).contains(&image_md(&caption, &second)));
+        let reverse_after = crate::parse_card_text(&text_of(root, &target))?.reverse;
+        assert!(reverse_before.contains(&format!("[[{address}]]")));
+        assert_eq!(reverse_before, reverse_after);
+        Ok(())
+    }
+
+    #[test]
+    fn image_removal_cannot_join_brackets_into_a_link() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (digest, _) = image_pair(root)?;
+        let address = image_topic(root, &image_md("Before", &digest))?;
+        let body = format!("[{}[1/1]]", image_md("Before", &digest));
+        let before = crate::compose_card_text("Image notes", &body, "");
+        // Simulate legacy text with an unmatched closing delimiter.
+        let conn = crate::open_db(root)?;
+        let card = crate::load_card(&conn, &address)?;
+        conn.execute("UPDATE cards SET text = ?1 WHERE row_id = ?2", rusqlite::params![before, card.row_id])?;
+        let req = image_request(root, &address, 0, &digest, CardImageAction::Remove)?;
+        let err = edit_card_image(root, Access::Owner, req).unwrap_err();
+        assert!(matches!(err.downcast_ref::<CardImageError>(),
+            Some(CardImageError::InvalidRequest(message)) if message.contains("would change the Card's ZT Links")));
+        assert_eq!(text_of(root, &address), before);
+        Ok(())
+    }
+
+    #[test]
+    fn card_edits_ratchet_legacy_bad_artifacts_and_refuse_new_bad_references() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (first, second) = image_pair(root)?;
+        let body = format!("Earlier prose.\n\n{}\n\n{}", image_md("Missing", &first), image_md("Corrupt", &second));
+        let address = image_topic(root, &body)?;
+        std::fs::remove_file(crate::artifact::path(root, &first).expect("first artifact"))?;
+        std::fs::write(crate::artifact::path(root, &second).expect("second artifact"), b"corrupt")?;
+        let with_prose = crate::compose_card_text("Image notes", &body.replace("Earlier", "Revised"), "");
+        edit(root, Access::Owner, &address, Some(&with_prose), TypeChange::default(), None)?;
+        let absent = image_md("New missing", &"b".repeat(64));
+        let refused = format!("# Image notes\n\n{body}\n\n{absent}");
+        let error = edit(root, Access::Owner, &address, Some(&refused), TypeChange::default(), None)
+            .unwrap_err().to_string();
+        assert!(error.contains("which this archive does not hold"), "{error}");
+        let replacement = crate::artifact::store(root, crate::artifact::tests::PNG, &crate::artifact::local_source())?;
+        let req = image_request(root, &address, 1, &second, CardImageAction::Replace(replacement))?;
+        edit_card_image(root, Access::Owner, req)?;
+        edit(root, Access::Owner, &address, Some("# Image notes\n\nRevised prose."), TypeChange::default(), None)?;
+        assert!(markdown_images::occurrences(&text_of(root, &address)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn topic_and_bibtex_title_writes_refuse_new_artifact_images() -> Result<()> {
+        let temp = archive();
+        let root = temp.path();
+        let (held, _) = image_pair(root)?;
+        let image = image_md("Title figure", &held);
+        let expect_title_refusal = |error: anyhow::Error| {
+            assert!(error.to_string().contains("a Card title cannot contain an Artifact image"), "{error:#}");
+        };
+        expect_title_refusal(
+            create_topic(root, Access::Owner, Workspace::Human, &format!("# {image}")).unwrap_err(),
+        );
+        expect_title_refusal(
+            create_topic(
+                root, Access::Owner, Workspace::Human,
+                &format!("# ![Title figure][fig]\n\n[fig]: artifact:{held}"),
+            ).unwrap_err(),
+        );
+        let topic = image_topic(root, "The text stays.")?;
+        expect_title_refusal(edit(
+            root, Access::Owner, &topic, Some(&format!("# {image}\n\nThe text stays.")),
+            TypeChange::default(), None,
+        ).unwrap_err());
+        let bad_bibtex = format!("@book{{Book2026, title={{{image}}}}}");
+        expect_title_refusal(
+            create_literature(root, Access::Owner, Workspace::Human, &bad_bibtex, "").unwrap_err(),
+        );
+        let body = image_md("Body figure", &held);
+        let (book, _) = create_literature(
+            root, Access::Owner, Workspace::Human, "@book{Book2026, title={A book}}", &body,
+        )?;
+        std::fs::remove_file(crate::artifact::path(root, &held).expect("body artifact"))?;
+        edit_metadata(
+            root, Access::Owner, &book, "@book{Book2026, title={Revised book title}}", None, None,
+        )?;
+        let result = edit_metadata(root, Access::Owner, &book, &bad_bibtex, None, None);
+        expect_title_refusal(result.err().expect("BibTeX image title refusal"));
+        let saved = crate::parse_card_text(&text_of(root, &book))?;
+        assert_eq!(saved.title, "Revised book title");
+        assert_eq!(saved.body.as_ref(), body);
+        Ok(())
     }
 
     #[test]

@@ -573,6 +573,10 @@ impl Policy {
     /// the catalog does not name keeps the severity the core gave it, so a rule
     /// added by a later checker is never silently disabled.
     pub fn decide(&self, mut diagnostic: Diagnostic) -> Option<Diagnostic> {
+        // Artifact images belong in Card bodies even when the R19 prose check is disabled.
+        if diagnostic.rule == "R19" && diagnostic.fault == crate::core::ARTIFACT_IN_TITLE {
+            return Some(diagnostic);
+        }
         if diagnostic.subcase {
             diagnostic.severity = Severity::Advise;
             return Some(diagnostic);
@@ -870,6 +874,8 @@ impl Applicability {
                 self.in_category(&["idea", "anchor"]),
                 self.literature
             ),
+            // I2's image-only exception is a content predicate. Every Idea Card still
+            // takes the same applicability signature for its size rule.
             "I2" | "I4" | "I7" => format!(
                 "idea:{}:{}",
                 self.in_category(&["idea"]),

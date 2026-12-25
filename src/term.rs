@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use zt_check::markdown_images::without_images_or_definitions;
 
 use crate::CardType;
 
@@ -812,6 +813,7 @@ pub(crate) fn structure(conn: &Connection, at: &str) -> Result<Value> {
 /// columns, and an HTML comment in the body other than the generated Reverse marker. The list's
 /// four-column table stays the table R6 reads; no fifth column or hidden comment rides in it.
 fn table_shape_faults(body: &str, faults: &mut Vec<(u8, String, Value)>) {
+    let body = without_images_or_definitions(body);
     let mut fenced = false;
     let mut data_row = 0usize;
     for (index, raw) in body.lines().enumerate() {
@@ -932,6 +934,28 @@ fn uses_of(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn images_do_not_add_columns_or_comments_to_a_term_table() {
+        let figure = format!("![说明 | | <!-- caption -->](artifact:{})", "a".repeat(64));
+        let body = format!(
+            "## 术语表\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n| 均衡 | 平衡 | {figure}稳定状态 | §1 |\n{figure}\n| 弹性 | | 变化率 | §2 |"
+        );
+        let mut faults = Vec::new();
+        table_shape_faults(&body, &mut faults);
+        assert!(faults.is_empty(), "{faults:?}");
+        let rows = zt_check::text::term_table(&body);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].meaning, "稳定状态");
+
+        let malformed = format!("{body}\n| 名称 | | 释义 | §3 | 多余 |\n<!-- hidden -->");
+        table_shape_faults(&malformed, &mut faults);
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        assert_eq!(faults[0].2["fault"], "extra_column");
+        assert_eq!(faults[0].2["row"], 3);
+        assert_eq!(faults[1].2["fault"], "hidden_comment");
+        assert_eq!(faults[1].2["line"], 8);
+    }
 
     #[test]
     fn term_subtree_uses_address_indexes_without_changing_the_selected_cards() {

@@ -22,6 +22,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use zt_check::markdown_images::without_images_or_definitions;
 
 use crate::link::{LinkBody, LinkForm, LinkOccurrence};
 use crate::{Card, CardType};
@@ -929,6 +930,7 @@ fn section_lines<'a>(body: &'a str, names: &[&str]) -> Vec<&'a str> {
 }
 
 /// An empty section still has a heading. Skip every line in a fenced example.
+/// Content readers project images before calling this; authored Link readers pass the original body.
 pub(crate) fn named_section_lines<'a>(body: &'a str, names: &[&str]) -> Option<Vec<&'a str>> {
     let mut fences = zt_check::text::fenced_code_ranges(body).into_iter().peekable();
     let mut inside = false;
@@ -983,9 +985,10 @@ pub(crate) fn line_targets(lines: &[&str]) -> Vec<String> {
 
 /// The authored import items in order. Keep malformed items so the build can report their text.
 pub(crate) fn import_lines(body: &str) -> Vec<ImportLine> {
+    let body = without_images_or_definitions(body);
     let mut lines = Vec::new();
     let mut seen = BTreeSet::new();
-    for line in section_lines(body, &["引入"]) {
+    for line in section_lines(&body, &["引入"]) {
         let text = line.trim();
         let text = text
             .strip_prefix(['-', '*', '+'])
@@ -1021,13 +1024,14 @@ pub(crate) fn import_lines(body: &str) -> Vec<ImportLine> {
 
 /// The Cards a Model Card names in its structure: the Links of its `结构` section and of any line
 /// that opens with `结构：`. A part of another model named here is a legacy share (`（共用）`).
-fn structure_targets(body: &str) -> BTreeSet<String> {
-    let mut lines = section_lines(body, &["结构"]);
+fn structure_targets(body: &str, resolve: &impl Fn(&str) -> String) -> BTreeSet<String> {
+    let body = without_images_or_definitions(body);
+    let mut lines = section_lines(&body, &["结构"]);
     lines.extend(body.lines().filter(|line| {
         let t = line.trim_start();
         t.starts_with("结构：") || t.starts_with("结构:")
     }));
-    line_targets(&lines).into_iter().collect()
+    line_targets(&lines).into_iter().map(|at| resolve(&at)).collect()
 }
 
 /// Whether `address` lies in the block of `root` (#205, D2a): the root itself, or a Card under one of
@@ -1554,8 +1558,10 @@ pub(crate) fn structure_in_indexed<'a>(
     let level = by_address[&head].level;
     let form = by_address[&head].form;
     let authored_imports = membership.imports(&head);
+    let named_shares = structure_targets(body_of(&head), resolve);
     let build = build_report(
         &head, level, parts, by_address, parsed, &name, authored_imports, membership, resolve,
+        &named_shares,
     );
     let math = match form {
         Some(crate::math::MathForm::Theory) => crate::math::theory_report(&math_view(), &head),
@@ -1573,7 +1579,9 @@ pub(crate) fn structure_in_indexed<'a>(
     let order = build["order"].as_array().map_or(&[][..], Vec::as_slice);
     let faults = part_faults(order, &divisions);
     build["parts"] = json!(faults);
-    let imports = imports_report(&head, authored_imports, &build, by_address, membership, &title);
+    let imports = imports_report(
+        &head, authored_imports, &build, by_address, membership, &title, &named_shares,
+    );
     let badge_mode = |model_addr: &str| -> BadgeMode {
         let Some(card) = by_address.get(model_addr) else {
             return BadgeMode::None;
@@ -1633,6 +1641,7 @@ fn imports_report(
     by_address: &BTreeMap<String, Card>,
     membership: &ModelIndex,
     title: &dyn Fn(&str) -> String,
+    named_shares: &BTreeSet<String>,
 ) -> Value {
     let order = build["order"].as_array().map_or(&[][..], Vec::as_slice);
     let shared = order.iter().filter(|e| e["line"] == "shared").collect::<Vec<_>>();
@@ -1664,9 +1673,10 @@ fn imports_report(
             "interface": { "results": results, "notation": notation },
         }));
     }
-    let stray = build["false_share"].as_array().map_or(&[][..], Vec::as_slice).iter().map(|f| f["target"].clone()).collect::<Vec<_>>();
-    for e in shared.iter().filter(|e| e["legacy"] == json!(true) && !stray.contains(&e["address"])) {
-        let at = e["address"].as_str().unwrap_or_default();
+    for e in shared.iter().filter(|e| e["legacy"] == json!(true)) {
+        let Some(at) = e["address"].as_str().filter(|at| named_shares.contains(*at)) else {
+            continue;
+        };
         out.push(json!({ "root": at, "title": title(at), "mode": "legacy", "home": home(at), "members": [at], "closure": [] }));
     }
     json!(out)
@@ -1861,7 +1871,7 @@ fn blocks_report_with<'b>(
                     own.iter().map(|o| s(o, "address")).filter(|o| *o != at && in_block(o, &at)).collect()
                 };
                 let badge = match import_mode {
-                    BadgeMode::Empirical => empirical::badge(facet, body_of(&at)),
+                    BadgeMode::Empirical => empirical::badge(facet, &without_images_or_definitions(body_of(&at))),
                     BadgeMode::Formal => formal::badge(facet, body_of(&at), proof.len()),
                     BadgeMode::None => None,
                 };
@@ -1909,13 +1919,16 @@ fn blocks_report_with<'b>(
 /// The opening of a card's `**直觉**` section (the marker on its own line or before the text):
 /// its first sentence, and the second too when the first is shorter than 20 characters; or None.
 fn lead(body: &str) -> Option<String> {
-    let mut lines = body.lines();
+    let projected = without_images_or_definitions(body);
+    let mut lines = body.lines().zip(projected.lines()).filter_map(|(raw, line)| {
+        let line = line.trim();
+        (!line.is_empty() || raw.trim().is_empty()).then_some(line)
+    });
     let mut text = String::new();
     while let Some(line) = lines.next() {
-        if let Some(rest) = line.trim().strip_prefix("**直觉**") {
+        if let Some(rest) = line.strip_prefix("**直觉**") {
             text.push_str(rest.trim_start_matches(['：', ':', ' ']).trim());
             for next in lines.by_ref() {
-                let next = next.trim();
                 if next.is_empty() {
                     if text.is_empty() {
                         continue;
@@ -1946,7 +1959,8 @@ fn lead(body: &str) -> Option<String> {
 /// The `**分部**` section of a Model Card body: each line `- <name>：[[<main part>]] 起` as
 /// (name, address), in order.
 fn parse_divisions(body: &str, resolve: &impl Fn(&str) -> String) -> Vec<(String, String)> {
-    section_lines(body, &["分部"])
+    let body = without_images_or_definitions(body);
+    section_lines(&body, &["分部"])
         .into_iter()
         .filter_map(|line| {
             let item = line.trim().strip_prefix("- ")?;
@@ -1999,7 +2013,7 @@ fn child_value<'b>(e: &Value, block: &[&Value], body_of: &dyn Fn(&str) -> &'b st
         all_descendants.clone()
     };
     let badge = match mode {
-        BadgeMode::Empirical => empirical::badge(facet, body_of(at)),
+        BadgeMode::Empirical => empirical::badge(facet, &without_images_or_definitions(body_of(at))),
         BadgeMode::Formal => formal::badge(facet, body_of(at), proof.len()),
         BadgeMode::None => None,
     };
@@ -2023,7 +2037,7 @@ fn chain_badges<'b>(e: &Value, block: &[&Value], chain: &[&str], body_of: &dyn F
     let mut out = serde_json::Map::new();
     for at in chain {
         let facet = block.iter().find(|m| m["address"].as_str() == Some(at)).and_then(|m| m["facet"].as_str()).unwrap_or_default();
-        if let Some(badge) = empirical::badge(facet, body_of(at)) {
+        if let Some(badge) = empirical::badge(facet, &without_images_or_definitions(body_of(at))) {
             out.insert((*at).to_string(), badge);
         }
     }
@@ -2199,6 +2213,7 @@ fn build_report(
     imports: &[ImportRecord],
     membership: &ModelIndex,
     resolve: &impl Fn(&str) -> String,
+    named_shares: &BTreeSet<String>,
 ) -> Value {
     let title = |at: &str| {
         parsed
@@ -2671,13 +2686,10 @@ fn build_report(
             })
         })
         .collect::<Vec<_>>();
-    // The transition (#205, owner decision 2): a Link from the Model Card to another model's part
-    // outside `结构` and `**引入**` still makes a member, but it shares by accident.
+    // The transition (#205, owner decision 2): content that links to another model's part
+    // outside `结构` and `**引入**` shares it by accident. The Link-based membership is separate.
     let head_body = parsed.get(head).map_or("", |parsed| parsed.body.as_ref());
-    let named = structure_targets(head_body)
-        .iter()
-        .map(|at| resolve(at))
-        .collect::<BTreeSet<_>>();
+    let projected_head = without_images_or_definitions(head_body);
     let declared = imports
         .iter()
         .filter_map(|import| import.line.link_target())
@@ -2685,9 +2697,9 @@ fn build_report(
         .collect::<BTreeSet<_>>();
     let mut false_share = Vec::new();
     let mut flagged = BTreeSet::new();
-    for read in read_links_with(head_body, name, resolve) {
+    for read in read_links_with(&projected_head, name, resolve) {
         if shared_set.contains(&read.target)
-            && !named.contains(&read.target)
+            && !named_shares.contains(&read.target)
             && !declared.contains(&read.target)
             && flagged.insert(read.target.clone())
         {
@@ -2810,7 +2822,7 @@ fn build_report(
     let roles = (level == Some(Level::Empirical)).then(|| {
         let facet = |at: &str| by_address.get(at).and_then(|card| card.facet.as_ref().map(|f| f.id().to_string()));
         let body = |at: &str| parsed.get(at).map(|parsed| parsed.body.to_string()).unwrap_or_default();
-        let rests = |at: &str| rests_on(at).into_iter().map(|read| read.target).collect::<Vec<_>>();
+        let rests = |at: &str, body: &str| rests_on_targets(at, body, resolve);
         let titled = |at: &str| title(at);
         empirical::faults(
             head,
@@ -2822,12 +2834,13 @@ fn build_report(
     });
     // The Level 2 formal role rules (docs/formal-models-proposal.md §5.5): applied to every
     // Level 2 formal economic model (excluding mathematical units which carry `form`).
-    let head_body = parsed.get(head).map_or("", |p| p.body.as_ref());
     let is_math_unit = by_address.get(head).and_then(|c| c.form).is_some();
     let is_formal_model = !is_math_unit && level == Some(Level::Formal);
     let formal_roles = is_formal_model.then(|| {
         let facet = |at: &str| by_address.get(at).and_then(|card| card.facet.as_ref().map(|f| f.id().to_string()));
-        let body = |at: &str| parsed.get(at).map(|parsed| parsed.body.to_string()).unwrap_or_default();
+        let body = |at: &str| parsed.get(at)
+            .map(|parsed| without_images_or_definitions(&parsed.body).into_owned())
+            .unwrap_or_default();
         let rests = |at: &str| rests_on(at).into_iter().map(|read| read.target).collect::<Vec<_>>();
         let titled = |at: &str| title(at);
         formal::faults(
@@ -3301,6 +3314,71 @@ mod tests {
             let following = import_lines(&format!("{body}\n\n- 单卡 [[K/3]]"));
             assert_eq!(following.len(), 1);
             assert_eq!(following[0].link_target(), Some("K/3"));
+        }
+    }
+
+    #[test]
+    fn figures_in_an_import_section_create_no_import_target_faults() {
+        let figure = format!("![diagram [[K/3]]](artifact:{})", "a".repeat(64));
+        let body = format!("**引入**\n\n{figure}\n\n- {figure}");
+        assert!(import_lines(&body).is_empty());
+        let report = |body: &str| {
+            let (cards, parsed) = model_fixture(&[("K/1", None, body)]);
+            structure("K/1", &cards, &parsed, &BTreeMap::new()).unwrap()
+        };
+        let clean = report(&body);
+        assert_eq!(clean["imports"], json!([]));
+        assert_eq!(clean["build"]["import_target"], json!([]));
+
+        let malformed = format!("{body}\n- 缺少链接");
+        let imports = import_lines(&malformed);
+        assert_eq!(imports.len(), 1);
+        assert!(imports[0].malformed);
+        let with_fault = report(&malformed);
+        let faults = with_fault["build"]["import_target"].as_array().unwrap();
+        assert_eq!(faults.len(), 1);
+        assert_eq!(faults[0]["target"], "缺少链接");
+    }
+
+    #[test]
+    fn reference_figures_and_orphaned_definitions_create_no_import_faults() {
+        let definition = format!("[fig]: artifact:{}", "a".repeat(64));
+        for image in ["![Diagram][fig]\n\n", ""] {
+            let body = format!("**引入**\n\n{image}{definition}");
+            assert!(import_lines(&body).is_empty());
+            let (cards, parsed) = model_fixture(&[("K/1", None, &body)]);
+            let report = structure("K/1", &cards, &parsed, &BTreeMap::new()).unwrap();
+            assert_eq!(report["build"]["import_target"], json!([]));
+        }
+    }
+
+    #[test]
+    fn legacy_image_links_do_not_declare_or_flag_model_shares() {
+        let target = "K/2|a";
+        let figure = format!("![说明\n结构：[[{target}]]](artifact:{})", "a".repeat(64));
+        let stray = format!("{figure}\n\n正文对照 [[{target}]]。");
+        let declared = format!("{figure}\n\n结构：[[{target}]]");
+        for (body, expected_faults, has_import) in [
+            (figure.as_str(), 0, false),
+            (stray.as_str(), 1, false),
+            (declared.as_str(), 0, true),
+        ] {
+            let (cards, parsed) = model_fixture(&[
+                ("K/1", None, body),
+                ("K/2", None, ""),
+                (target, Some("设定"), ""),
+            ]);
+            let report = structure("K/1", &cards, &parsed, &BTreeMap::new()).unwrap();
+            assert_eq!(report["parts"][0]["address"], target);
+            let imports = report["imports"].as_array().unwrap();
+            if has_import {
+                assert_eq!(imports.len(), 1);
+                assert_eq!(imports[0]["root"], target);
+                assert_eq!(imports[0]["mode"], "legacy");
+            } else {
+                assert!(imports.is_empty());
+            }
+            assert_eq!(report["build"]["false_share"].as_array().unwrap().len(), expected_faults);
         }
     }
 

@@ -104,6 +104,56 @@ pub(crate) fn db_path(root: &Path) -> PathBuf {
     root.join("zt.sqlite3")
 }
 
+/// A transaction's artifact store is beside its database. Use the caller's connection so
+/// transaction helpers also work for shell, Session, and batch callers without a separate root.
+pub(crate) fn require_artifacts_tx(
+    conn: &Connection,
+    before: Option<&str>,
+    text: &str,
+    cache: Option<&mut BTreeMap<String, crate::artifact::ArtifactStatus>>,
+) -> Result<()> {
+    if !text.contains('!') {
+        return Ok(());
+    }
+    let root = conn
+        .path()
+        .and_then(|path| Path::new(path).parent())
+        .context("Card artifact verification needs the archive directory")?;
+    crate::artifact::require_present_with_ratchet(root, before, text, cache)
+}
+
+/// Also check the heading in its full Markdown context, where references can resolve through
+/// definitions in the Card body.
+pub(crate) fn refuse_new_card_title_artifacts(
+    before: Option<(&str, &str)>,
+    title: &str,
+    text: &str,
+) -> Result<()> {
+    crate::artifact::refuse_new_title_artifact_images(before.map(|(title, _)| title), title)?;
+    if !title.contains('!') {
+        return Ok(());
+    }
+    let destinations = |text: &str| {
+        let heading = text.trim_start();
+        let heading_end = text.len() - heading.len() + heading.lines().next().map_or(0, str::len);
+        zt_check::markdown_images::occurrences(text)
+            .into_iter()
+            .take_while(|image| image.span.start < heading_end)
+            .filter_map(|image| {
+                image.destination.starts_with(crate::artifact::SCHEME).then_some(image.destination)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut old = before.filter(|(old, _)| *old == title)
+        .map(|(_, text)| destinations(text))
+        .unwrap_or_default()
+        .into_iter();
+    if destinations(text).iter().any(|dest| !old.any(|previous| &previous == dest)) {
+        bail!("a Card title cannot contain an Artifact image; put the image in the Card body");
+    }
+    Ok(())
+}
+
 pub(crate) fn log_path(root: &Path) -> PathBuf {
     root.join("zt.log")
 }
@@ -1894,11 +1944,30 @@ pub(crate) fn insert_literature_card_tx(
     bibtex: &str,
     text: &str,
 ) -> Result<gate::Accepted> {
+    insert_literature_card_tx_cached(conn, citation_key, workspace, bibtex, text, None)
+}
+
+pub(crate) fn insert_literature_card_tx_cached(
+    conn: &Connection,
+    citation_key: &str,
+    workspace: Workspace,
+    bibtex: &str,
+    text: &str,
+    cache: Option<&mut BTreeMap<String, crate::artifact::ArtifactStatus>>,
+) -> Result<gate::Accepted> {
     literature::validate_citation_key(citation_key)?;
     if citation_key_exists_case_insensitive(conn, citation_key)? {
         bail!("Literature Card `{citation_key}` already exists");
     }
     tree_lock::ensure_unlocked(conn, tree_lock::Change::CreateAt(citation_key))?;
+    let parsed = parse_card_text(text)?;
+    let composed = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
+    refuse_new_card_title_artifacts(None, &parsed.title, &composed)?;
+    if bibtex.contains('!') {
+        let metadata = literature::parse_metadata(bibtex)?;
+        crate::artifact::refuse_new_title_artifact_images(None, &metadata.title)?;
+    }
+    require_artifacts_tx(conn, None, &composed, cache)?;
     let accepted = gate::check_proposed(
         conn,
         &gate::Candidate::create(
@@ -1910,16 +1979,14 @@ pub(crate) fn insert_literature_card_tx(
             None,
         ),
     )?;
-    let parsed = parse_card_text(text)?;
     let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
-    let text = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
     conn.execute(
         "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, card_title, is_restatement)
          VALUES(NULL, ?1, 0, 1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             citation_key,
             bibtex,
-            text,
+            composed,
             workspace.id(),
             CardType::Idea.id(),
             parsed.title,
@@ -2003,7 +2070,7 @@ enum EditLockError {
 }
 
 #[derive(Debug)]
-struct EditBusy {
+pub(crate) struct EditBusy {
     operation: &'static str,
     holder: String,
     waited: Duration,
@@ -2599,8 +2666,9 @@ pub(crate) fn update_literature_metadata_tx_mapped(
     // A Citation-key remap or another BibTeX field changes no authored prose, so it keeps the
     // existing structural path and runs no prose check (S04-AC08). A new title is authored text
     // and is checked like any other edit.
+    refuse_new_card_title_artifacts(Some((&parsed.title, &old_card.text)), title, &text)?;
+    crate::artifact::require_present_with_ratchet(root, Some(&old_card.text), &text, None)?;
     let mut before_snapshot = if title != parsed.title {
-        crate::artifact::require_present(root, &text)?;
         Some(gate::capture_before(conn, old_card)?)
     } else {
         None
@@ -2753,6 +2821,18 @@ pub(crate) fn insert_card_tx_with_meta(
     meta: &CreateMeta,
     text: &str,
 ) -> Result<gate::Accepted> {
+    insert_card_tx_with_meta_cached(conn, location, is_topic, workspace, meta, text, None)
+}
+
+pub(crate) fn insert_card_tx_with_meta_cached(
+    conn: &Connection,
+    location: &str,
+    is_topic: bool,
+    workspace: Workspace,
+    meta: &CreateMeta,
+    text: &str,
+    cache: Option<&mut BTreeMap<String, crate::artifact::ArtifactStatus>>,
+) -> Result<gate::Accepted> {
     if !is_valid_location(location) {
         bail!("invalid location `{location}`");
     }
@@ -2790,6 +2870,10 @@ pub(crate) fn insert_card_tx_with_meta(
     // Access and Locks precede the authored change; the gate then checks the final candidate
     // inside this same transaction (R0155).
     tree_lock::ensure_unlocked(conn, tree_lock::Change::CreateAt(location))?;
+    let parsed = parse_card_text(text)?;
+    let composed = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
+    refuse_new_card_title_artifacts(None, &parsed.title, &composed)?;
+    require_artifacts_tx(conn, None, &composed, cache)?;
     let kind = if is_topic {
         gate::Kind::Topic
     } else {
@@ -2799,9 +2883,7 @@ pub(crate) fn insert_card_tx_with_meta(
         conn,
         &gate::Candidate::create_with_meta(location, kind, workspace, text, meta),
     )?;
-    let parsed = parse_card_text(text)?;
     let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
-    let text = compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
     conn.execute(
         "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace,
                            card_type, model_facet, model_emphasis, model_level, hub_level, math_form,
@@ -2810,7 +2892,7 @@ pub(crate) fn insert_card_tx_with_meta(
         params![
             location,
             if is_topic { 1 } else { 0 },
-            text,
+            composed,
             workspace.id(),
             card_type.id(),
             facet.map(model::Facet::id),
@@ -2875,7 +2957,9 @@ pub(crate) fn update_card_text(
     )?;
     let restatement = i64::from(entry::is_restatement_entry(&after.body));
     let text = compose_card_text(&after.title, &after.body, &after.reverse);
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    refuse_new_card_title_artifacts(Some((&before.title, &card.text)), &after.title, &text)?;
+    require_artifacts_tx(&tx, Some(&card.text), &text, None)?;
     tx.execute(
         "UPDATE cards SET text = ?1, card_title = ?2, is_restatement = ?3 WHERE row_id = ?4",
         params![text, after.title, restatement, card.row_id],
@@ -3411,6 +3495,7 @@ pub(crate) fn apply_delete_plan_into(
             }
             let text = replace_link_locations(&card.text, &repoint)?;
             if text.as_str() != card.text.as_ref() {
+                require_artifacts_tx(tx, Some(&card.text), &text, None)?;
                 tx.execute(
                     "UPDATE cards SET text = ?1 WHERE row_id = ?2",
                     params![text, card.row_id],
@@ -3630,6 +3715,7 @@ pub(crate) fn apply_location_mapping_with_insert_tx(
     for card in cards {
         let text = replace_link_locations(&card.text, &authored)?;
         if text.as_str() != card.text.as_ref() {
+            require_artifacts_tx(conn, Some(&card.text), &text, None)?;
             conn.execute(
                 "UPDATE cards SET text = ?1 WHERE row_id = ?2",
                 params![text, card.row_id],

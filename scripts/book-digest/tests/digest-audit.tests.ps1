@@ -104,7 +104,7 @@ try {
     }
     # The baseline, gate and term sections have their own suites. Compare every frozen field here.
     foreach ($current in $report, $bulkReport) {
-        foreach ($key in 'generated', 'seconds', 'complete', 'archive_revision', 'orphan_check', 'baseline', 'gate', 'skip_models', 'coverage', 'sidecars') {
+        foreach ($key in 'generated', 'seconds', 'complete', 'archive_revision', 'orphan_check', 'baseline', 'gate', 'skip_models', 'coverage', 'sidecars', 'archive_identity', 'orphan_targets', 'coverage_inputs') {
             $current.Remove($key)
         }
         $current.workspace.Remove('terms')

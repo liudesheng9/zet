@@ -773,32 +773,29 @@ pub(crate) fn keep_artifact(
         "path": path,
         "caption": listed["caption"],
     });
-    let stored = crate::artifact::store(root, &bytes, &source)?;
-    debug_assert_eq!(stored, digest);
     let caption = caption
         .map(str::to_string)
         .or_else(|| listed["caption"].as_str().map(str::to_string))
         .unwrap_or_default();
+    let markdown = figure_markdown(&caption, &digest)?;
+    let stored = crate::artifact::store_validated(root, &bytes, &source, crate::artifact::MAX_UPLOAD_BYTES)?;
+    debug_assert_eq!(stored.sha256, digest);
     Ok(json!({
         "sha256": digest,
         "address": format!("{}{digest}", crate::artifact::SCHEME),
-        "markdown": figure_markdown(&caption, &digest),
+        "markdown": markdown,
         "caption": caption,
         "work_id": listing["work_id"],
         "file_id": file_id,
         "path": crate::artifact::path(root, &digest).map(|path| path.display().to_string()),
-        "media_type": crate::artifact::sniff(&bytes).map(|(_, media_type)| media_type),
-        "bytes": bytes.len(),
+        "media_type": stored.media_type,
+        "bytes": stored.bytes,
     }))
 }
 
 /// The Markdown that shows a kept artifact in a Card.
-fn figure_markdown(caption: &str, digest: &str) -> String {
-    let alt = caption
-        .replace(['\r', '\n'], " ")
-        .replace('[', "(")
-        .replace(']', ")");
-    format!("![{}]({}{digest})", alt.trim(), crate::artifact::SCHEME)
+fn figure_markdown(caption: &str, digest: &str) -> Result<String> {
+    crate::artifact::figure_markdown(caption, digest)
 }
 
 /// Take every figure a Markdown document shows into this archive's artifact store, in reading
@@ -832,18 +829,19 @@ pub(crate) fn keep_figures(
             "path": path,
             "caption": item["caption"],
         });
+        let caption = item["caption"].as_str().unwrap_or_default();
         let stored = bridge.artifact(file_id, path).and_then(|(bytes, digest)| {
+            let markdown = figure_markdown(caption, &digest)?;
             crate::artifact::store(root, &bytes, &source)?;
-            Ok((bytes.len(), digest))
+            Ok((bytes.len(), digest, markdown))
         });
-        let (size, digest) = match stored {
+        let (size, digest, markdown) = match stored {
             Ok(stored) => stored,
             Err(error) => {
                 failed.push(json!({ "path": path, "error": format!("{error:#}") }));
                 continue;
             }
         };
-        let caption = item["caption"].as_str().unwrap_or_default();
         figures.push(json!({
             "number": item["number"],
             "name": item["name"],
@@ -851,7 +849,7 @@ pub(crate) fn keep_figures(
             "caption": item["caption"],
             "captions": item["captions"],
             "sha256": digest,
-            "markdown": figure_markdown(caption, &digest),
+            "markdown": markdown,
             "bytes": size,
             "stored": crate::artifact::path(root, &digest).map(|path| path.display().to_string()),
             "explanation": item["explanation"],
@@ -1225,10 +1223,9 @@ fn status_cli() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifact::tests::{PNG, SECOND_PNG as LAST_PNG};
 
     const SECRET: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfigure";
-    const LAST_PNG: &[u8] = b"\x89PNG\r\n\x1a\nlast figure";
 
     #[test]
     fn unpair_reads_compact_revocation_json() {
@@ -1421,6 +1418,17 @@ mod tests {
     }
 
     #[test]
+    fn figure_markdown_uses_lossless_canonical_caption_encoding() {
+        let digest = "a".repeat(64);
+        assert_eq!(
+            figure_markdown("图 1 [[增长]] & \\\n标准误", &digest).unwrap(),
+            format!("![图 1 &#91;&#91;增长&#93;&#93; &amp; \\\\ 标准误](artifact:{digest})")
+        );
+        assert!(figure_markdown("caption\0", &digest).is_err());
+        assert!(figure_markdown(&"字".repeat(1025), &digest).is_err());
+    }
+
+    #[test]
     fn keep_figures_reports_partial_results_independently_of_unpair() {
         let (mut bridge, server) = test_archive(8, |mut request| {
             let mut bytes = Vec::new();
@@ -1430,7 +1438,10 @@ mod tests {
                 "/bridge/v1/call" => {
                     assert_eq!(payload["tool"], "list_work_artifacts");
                     let present = |path: &str| {
-                        json!({ "path": path, "availability": "present", "size_bytes": PNG.len() })
+                        json!({
+                            "path": path, "availability": "present", "size_bytes": PNG.len(),
+                            "caption": "Figure [detail] & notes"
+                        })
                     };
                     let missing = json!({ "path": "missing.png", "availability": "missing" });
                     let items = match payload["arguments"]["file_id"].as_u64().unwrap() {
@@ -1501,6 +1512,10 @@ mod tests {
         assert!(partial.get("removed_credential").is_none());
         for (figure, bytes) in figures.iter().zip([PNG, LAST_PNG]) {
             assert_eq!(fs::read(figure["stored"].as_str().unwrap()).unwrap(), bytes);
+            assert_eq!(
+                figure["markdown"],
+                format!("![Figure &#91;detail&#93; &amp; notes](artifact:{})", sha256_hex(bytes))
+            );
         }
         let skipped_only = keep_figures(&mut bridge, root.path(), 4, 0).unwrap();
         assert_eq!(skipped_only["complete"], false);

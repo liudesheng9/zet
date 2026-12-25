@@ -5,6 +5,7 @@
 //! carrying `form`).
 
 use crate::core::Faults;
+use crate::markdown_images::without_images_or_definitions;
 use crate::text::{LinkForm, link_occurrences};
 use regex::Regex;
 use std::collections::BTreeSet;
@@ -234,6 +235,8 @@ pub fn family_tags_of(model_body: &str) -> Vec<String> {
 /// Targets bound by `沿用 [[…]] 的全部符号` (or `沿用 [[…]] … 符号`) in a `符号表与读法` Card.
 /// Parses only links attached to the `沿用` clause (ignoring earlier `参见 [[...]]` clauses on the same line).
 pub fn borrowed_notation_targets(body: &str) -> Vec<String> {
+    let projected = without_images_or_definitions(body);
+    let body = projected.as_ref();
     let mut out = Vec::new();
     let separators = ['\n', '。', '；', ';'];
     for link in link_occurrences(body) {
@@ -262,21 +265,22 @@ pub fn borrowed_notation_targets(body: &str) -> Vec<String> {
 
 /// The first ordinary Link of each authored 引入 item, in declaration order.
 pub fn direct_notation_import_targets(body: &str) -> Vec<&str> {
-    let mut fences = crate::text::fenced_code_ranges(body).into_iter().peekable();
+    let projected = without_images_or_definitions(body);
+    let mut fences = crate::text::fenced_code_ranges(&projected).into_iter().peekable();
     let mut offset = 0;
     let mut inside = false;
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
-    for line in body.split_inclusive('\n') {
+    for raw in projected.split_inclusive('\n') {
         let start = offset;
-        offset += line.len();
+        offset += raw.len();
         while fences.peek().is_some_and(|range| range.end <= start) {
             fences.next();
         }
         if fences.peek().is_some_and(|range| range.contains(&start)) {
             continue;
         }
-        let line = line.trim();
+        let line = raw.trim();
         let heading = line.strip_prefix("**").and_then(|rest| rest.split_once("**"))
             .or_else(|| line.starts_with('#').then(|| (line.trim_start_matches('#').trim(), "")));
         let item = if let Some((label, rest)) = heading {
@@ -290,7 +294,9 @@ pub fn direct_notation_import_targets(body: &str) -> Vec<&str> {
             && let Some(link) = links.into_iter().find(|link| link.form == LinkForm::Ordinary)
             && seen.insert(link.target)
         {
-            targets.push(link.target);
+            // Projection preserves byte offsets, so return the same borrowed target as before.
+            let item_start = start + (raw.len() - raw.trim_start().len()) + line.len() - item.len();
+            targets.push(&body[item_start + link.target_range.start..item_start + link.target_range.end]);
         }
     }
     targets
@@ -300,6 +306,7 @@ pub fn direct_notation_import_targets(body: &str) -> Vec<&str> {
 /// any `统一用语` / `术语表` table at the bottom of the Card so headers and prose terms are not
 /// confused with math symbols.
 pub fn notation_symbols(body: &str) -> BTreeSet<String> {
+    let body = without_images_or_definitions(body);
     let mut filtered = Vec::new();
     let mut in_terms = false;
     for line in body.lines() {
@@ -423,6 +430,8 @@ pub(crate) fn rules(
     has_parts: bool,
     faults: &mut Faults,
 ) {
+    let projected = without_images_or_definitions(body);
+    let body = projected.as_ref();
     if is_head {
         head_rules(address, body, has_parts, faults);
         return;
@@ -1077,6 +1086,34 @@ mod tests {
 
     fn run(entry: Value) -> Vec<String> {
         fm(Check::new(Limits::default(), false, "").run(&[entry]))
+    }
+
+    #[test]
+    fn an_image_cannot_supply_a_result_intuition_or_proof_route() {
+        let body = "**陈述**\n命题 1。力度：sufficient。条件与作用域：短期。\n\n**为什么**\n![因为收入增长。](image.png)\n\n**依据**\n局部证明 ![见 [[K/2]]](image.png)";
+        let report = Check::new(Limits::default(), false, "").report(&[formal_part("结果：命题 1", body)]);
+        assert!(report.iter().any(|d| d.rule == "FM3" && d.fault == "empty_intuition"));
+        assert!(report.iter().any(|d| d.rule == "FM3" && d.fault == "local_justification_unlinked"));
+    }
+
+    #[test]
+    fn notation_images_do_not_define_symbols_or_imports_and_can_sit_inside_rows() {
+        let bad = "**引入**\n![沿用 [[K/9]] 的全部符号](image.png)\n\n**符号表**\n| 符号 | 含义 | 首次出现 |\n| $x$ | ![说明](image.png) | [[K/2]] |";
+        assert!(borrowed_notation_targets(bad).is_empty());
+        assert!(direct_notation_import_targets(bad).is_empty());
+        assert!(run(formal_part("符号表与读法", bad)).iter().any(|line| line.contains("must define symbol table rows")));
+
+        let good = "**引入**\n![借用 [[K/9]]](image.png)- [[K/2]]\n\n**符号表**\n| 符号 | 含义 | 首次出现 |\n| $x$ | 状态 ![| 术语表 |](image.png) | [[K/2]] |\n\n**统一用语**\n无专用术语";
+        assert_eq!(direct_notation_import_targets(good), ["K/2"]);
+        assert!(notation_symbols(good).contains("x"));
+        assert!(run(formal_part("符号表与读法", good)).is_empty());
+    }
+
+    #[test]
+    fn a_figure_does_not_create_a_derivation_step() {
+        let body = "**步骤**\n![1. 证明。](image.png)\n\n1. 实际推导。 ![说明：附注](image.png)";
+        let steps = crate::text::prose_lines(body).into_iter().filter(|line| line.step).count();
+        assert_eq!(steps, 1);
     }
 
     #[test]

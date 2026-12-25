@@ -10,6 +10,7 @@
 //! both Workspaces and is loaded once per operation, so a whole atomic batch
 //! uses one policy (design 6.1, S03-AC05).
 
+use crate::artifact::{self, ArtifactStatus};
 use crate::link_index;
 use crate::model::{Emphasis, Facet, FilingNode, Level};
 use crate::{Card, CardType, Workspace};
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use zt_check::core::{Check, Diagnostic, Limits, Severity};
+use zt_check::markdown_images::without_images_or_definitions;
 use zt_check::policy::{self, Applicability, Change, CheckReport, PolicySet, Workspace as GateWorkspace};
 
 /// The metadata prefix that is reserved for gate overrides.
@@ -793,7 +795,7 @@ fn check_before(
     let stored = Candidate::stored(card);
     let parsed = crate::parse_card_text(&card.text)?;
     let facts = gather(conn, &stored, &parsed)?;
-    let entry = entry(&stored, &parsed, &facts);
+    let entry = entry(conn, &stored, &parsed, &facts);
     Ok((
         check_with(&facts, &entry, policies)?,
         Applicability::of(&entry),
@@ -836,7 +838,7 @@ pub(crate) fn check_proposed_with_before(
         }
     };
     let facts = gather(conn, candidate, &parsed)?;
-    let proposed = entry(candidate, &parsed, &facts);
+    let proposed = entry(conn, candidate, &parsed, &facts);
     let proposed_report = check_with(&facts, &proposed, &policies)?;
     let before = match (snapshot, &candidate.before) {
         (Some(snapshot), _) => Some((
@@ -900,7 +902,8 @@ fn check_with(
 }
 
 /// The proposed entry in the checker's existing JSON Card shape (R0094, R0097).
-fn entry(candidate: &Candidate, parsed: &crate::ParsedCard, facts: &Facts) -> Value {
+fn entry(conn: &Connection, candidate: &Candidate, parsed: &crate::ParsedCard, facts: &Facts) -> Value {
+    // The Link scans and the checker's Artifact rules read the authored text.
     let links = link_targets(&parsed.body);
     let relations = relations(&parsed.body);
     let mut value = json!({
@@ -917,6 +920,15 @@ fn entry(candidate: &Candidate, parsed: &crate::ParsedCard, facts: &Facts) -> Va
         "kinds": relations.keys().cloned().collect::<Vec<_>>(),
         "relations": relations,
     });
+    if let Some(root) = conn.path()
+        .filter(|path| !path.is_empty() && *path != ":memory:")
+        .and_then(|path| Path::new(path).parent())
+    {
+        let verified = artifact::references(&parsed.body)
+            .iter()
+            .any(|digest| artifact::verify(root, digest) == ArtifactStatus::Present);
+        value["verified_artifact_image"] = json!(verified);
+    }
     if candidate.workspace == Workspace::Agent
         && let Some(book) = &facts.book
     {
@@ -1062,12 +1074,13 @@ fn gather(
 
 /// The Literature tree the `来源`/`出处`/`Source` line of a body names first, if it exists.
 fn source_book(conn: &Connection, body: &str) -> Result<Option<String>> {
+    let body = without_images_or_definitions(body);
     // The `来源` line decides, as the Finding rules read it, also when it names no book; `出处`
     // and `Source` count only on a Card without a `来源` line.
-    if !source_lines(body, &["来源"]).is_empty() {
-        return source_book_by(conn, body, &["来源"]);
+    if !source_lines(&body, &["来源"]).is_empty() {
+        return source_book_by(conn, &body, &["来源"]);
     }
-    source_book_by(conn, body, &["出处", "Source", "source"])
+    source_book_by(conn, &body, &["出处", "Source", "source"])
 }
 
 /// The text after each labelled source line (`**来源**：`, `- 来源：`), read by the checker's own
@@ -1270,10 +1283,11 @@ fn term_table(
                 let Some((parsed_card, facet)) = card_at(address)? else {
                     return Ok(None);
                 };
+                let body = without_images_or_definitions(&parsed_card.body);
                 let is_not = facet.is_some_and(|f| f.id().starts_with("符号"))
                     || parsed_card.title.trim_start().starts_with("符号")
-                    || parsed_card.body.contains("统一用语")
-                    || parsed_card.body.contains("术语表");
+                    || body.contains("统一用语")
+                    || body.contains("术语表");
                 Ok(is_not.then(|| parsed_card.body.to_string()))
             };
             if let Some(nb) = is_notation_at(&notation)? {
@@ -1702,6 +1716,127 @@ mod write_gate_tests {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.rule == rule && diagnostic.blocking())
+    }
+
+    #[test]
+    fn a_finding_caption_is_a_legacy_link_but_does_not_supply_its_source_book() {
+        let (_temp, mut conn) = archive();
+        for key in ["FakeBook", "RealBook"] {
+            crate::insert_literature_card(
+                &mut conn,
+                key,
+                Workspace::Agent,
+                &format!("@book{{{key}, title={{{key}}}}}"),
+                &format!("# {key}\n\n该书。"),
+            )
+            .expect("book");
+        }
+        let figure = format!(
+            "![说明\n来源：[[FakeBook]]\n依赖 [[FakeBook]]](artifact:{})",
+            "a".repeat(64)
+        );
+        let finding = |body: &str| {
+            Candidate::create(
+                "~1#2",
+                Kind::Regular,
+                Workspace::Agent,
+                &format!("# 制度改变资源配置\n\n{body}"),
+                CardType::Finding,
+                None,
+            )
+        };
+        let candidate = finding(&figure);
+        let parsed = crate::parse_card_text(&candidate.text).unwrap();
+        let facts = gather(&conn, &candidate, &parsed).unwrap();
+        assert_eq!(facts.book, None);
+        assert!(facts.targets.contains("FakeBook"));
+        let proposed = entry(&conn, &candidate, &parsed, &facts);
+        assert_eq!(proposed["body"], figure);
+        assert_eq!(proposed["links"], json!(["FakeBook"]));
+        assert_eq!(proposed["relations"]["FakeBook"], "rests-on");
+        let with_source = format!("{figure}\n\nSource: [[RealBook]]");
+        assert_eq!(
+            source_book(&conn, &with_source).unwrap().as_deref(),
+            Some("RealBook")
+        );
+    }
+
+    #[test]
+    fn an_image_only_idea_passes_the_enforced_size_rule() {
+        let (temp, mut conn) = archive();
+        let digest = crate::artifact::store(
+            temp.path(),
+            crate::artifact::tests::PNG,
+            &crate::artifact::local_source(),
+        )
+        .expect("store the fixture image");
+        enforce(&mut conn);
+        change(&mut conn, "gate.agent.I4", "off").expect("isolate the size rule from the Link requirement");
+
+        let title = "# 制度改变资源配置";
+        let without_figure = regular("0/1", Workspace::Agent, title);
+        let result = refusal(check_proposed(&conn, &without_figure).expect_err("I2 blocks an empty Idea"));
+        assert!(has_rule(&result, "I2"));
+
+        let text = format!("{title}\n\n![图][fig]\n\n[fig]: artifact:{digest}");
+        let idea = regular("0/1", Workspace::Agent, &text);
+        let accepted = check_proposed(&conn, &idea).expect("a titled image-only Idea passes I2");
+        let report = accepted.report.unwrap();
+        assert!(report.diagnostics.iter().all(|diagnostic| diagnostic.rule != "I2"));
+    }
+
+    #[test]
+    fn an_idea_cannot_drop_its_prose_and_keep_only_an_unverified_legacy_image() {
+        let (temp, mut conn) = archive();
+        enforce(&mut conn);
+        change(&mut conn, "gate.agent.I4", "off").expect("isolate the size rule from the Link requirement");
+
+        let missing = "a".repeat(64);
+        let corrupt = "b".repeat(64);
+        let folder = artifact::folder(temp.path());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{corrupt}.png")), b"corrupt image").unwrap();
+
+        let title = "# 制度改变资源配置";
+        let prose = "制度改变了资源配置。政府通过税收改变企业的成本。企业因此调整产量和用工。市场价格随后反映这些变化。";
+        for (at, digest, status) in [
+            ("0/1", missing, ArtifactStatus::Missing),
+            ("0/2", corrupt, ArtifactStatus::Corrupt),
+        ] {
+            assert_eq!(artifact::verify(temp.path(), &digest), status);
+            let figure = format!("![图](artifact:{digest})");
+            legacy(&conn, at, Workspace::Agent, &format!("{title}\n\n{prose}\n\n{figure}"));
+            let card = crate::load_card(&conn, at).expect("legacy card");
+            let text = format!("{title}\n\n{figure}");
+            let idea = Candidate::edit(&card, &text, CardType::Idea, None, None, None, None, None);
+            let result = refusal(check_proposed(&conn, &idea).expect_err("I2 blocks the prose removal"));
+            assert!(has_rule(&result, "I2"), "{status:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn an_in_memory_gate_entry_leaves_artifact_verification_unset() {
+        let conn = Connection::open_in_memory().unwrap();
+        let text = format!("# 制度改变资源配置\n\n![图](artifact:{})", "a".repeat(64));
+        let candidate = regular("0/1", Workspace::Agent, &text);
+        let parsed = crate::parse_card_text(&candidate.text).unwrap();
+        let facts = Facts::new(&candidate.address);
+        let proposed = entry(&conn, &candidate, &parsed, &facts);
+        assert!(proposed.get("verified_artifact_image").is_none());
+    }
+
+    #[test]
+    fn an_artifact_image_in_a_card_title_is_refused_by_the_gate() {
+        let (_temp, mut conn) = archive();
+        enforce(&mut conn);
+        let text = format!("# Title ![图](artifact:{})\n\n正文。", "a".repeat(64));
+        let candidate = Candidate::create(
+            "0/0", Kind::Topic, Workspace::Agent, &text, CardType::Idea, None,
+        );
+        let result = refusal(check_proposed(&conn, &candidate).expect_err("R19 blocks the title image"));
+        assert!(result.report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.rule == "R19" && diagnostic.fault == "artifact_in_title" && diagnostic.blocking()
+        }));
     }
 
     /// S04-AC04/US015: in the advisory rollout a fault is returned as advice; a deliberate

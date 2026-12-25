@@ -15,7 +15,7 @@ use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -290,7 +290,37 @@ enum PendingWrite {
         query: BTreeMap<String, String>,
         body: Value,
     },
+    Upload {
+        request: Request,
+        bytes: Vec<u8>,
+        reservation: UploadReservation,
+    },
     RecordLockFaults,
+}
+
+const MAX_QUEUED_UPLOAD_BYTES: usize = 4 * crate::artifact::MAX_UPLOAD_BYTES;
+
+/// Keep queued upload bytes reserved until the writer handles or drops the job.
+struct UploadReservation {
+    queued: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl UploadReservation {
+    fn reserve(queued: &Arc<AtomicUsize>, bytes: usize) -> Option<Self> {
+        queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(bytes).filter(|&total| total <= MAX_QUEUED_UPLOAD_BYTES)
+            })
+            .ok()?;
+        Some(Self { queued: Arc::clone(queued), bytes })
+    }
+}
+
+impl Drop for UploadReservation {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// The writer lane (#252): GUI writes run one at a time and in arrival order. Request threads
@@ -306,7 +336,7 @@ fn writes_on_post(path: &str, body: &Value) -> bool {
         | "/api/metadata" | "/api/delete" | "/api/move" | "/api/batch"
         | "/api/insert" | "/api/reply" | "/api/lock" | "/api/unlock" | "/api/lock/note"
         | "/api/scholar/artifact" | "/api/spreads" | "/api/styles/create"
-        | "/api/styles/update" | "/api/styles/delete" | "/api/card/styles/add"
+        | "/api/styles/update" | "/api/styles/delete" | "/api/card/styles/add" | "/api/card/image"
         | "/api/card/styles/remove" | "/api/card/surface" | "/api/tree/style" => true,
         _ => false,
     }
@@ -1441,6 +1471,8 @@ struct Snapshots {
     root: PathBuf,
     state: Mutex<CacheState>,
     gui_reads: GuiReads,
+    /// The App's upload budget, shared by request threads and writer jobs.
+    upload_queued: Arc<AtomicUsize>,
     stopping: Arc<AtomicBool>,
     /// Advances whenever a warm Snapshot must be reset, even across probe replacements.
     reset_gen: AtomicU64,
@@ -1532,6 +1564,7 @@ impl Snapshots {
             root: root.to_path_buf(),
             state: Mutex::new(CacheState::default()),
             gui_reads: GuiReads::default(),
+            upload_queued: Arc::default(),
             stopping: Arc::default(),
             reset_gen: AtomicU64::new(0),
             built: std::sync::Condvar::new(),
@@ -1930,6 +1963,8 @@ fn chart_path(id: &str, card_id: Option<&str>, ordinal: usize) -> String {
 struct ApiError {
     message: String,
     status: u16,
+    code: Option<&'static str>,
+    detail: Option<(&'static str, Value)>,
     refusal: Option<Value>,
     check: Option<Value>,
     spread_current: Option<Value>,
@@ -1941,6 +1976,8 @@ impl ApiError {
         Self {
             message: message.into(),
             status: 400,
+            code: None,
+            detail: None,
             refusal: None,
             check: None,
             spread_current: None,
@@ -1951,58 +1988,93 @@ impl ApiError {
     fn unavailable(message: impl Into<String>) -> Self {
         Self { status: 503, ..Self::new(message) }
     }
+
+    fn coded(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code: Some(code), ..Self::new(message) }
+    }
+
+    fn invalid_request(message: impl Into<String>) -> Self {
+        Self::coded(400, "invalid_request", message)
+    }
+
+    fn upload_busy() -> Self {
+        Self::coded(503, "writer_busy", "too many uploads in progress; try again shortly")
+    }
+
+    fn card_image(error: anyhow::Error) -> Self {
+        use ops::CardImageError;
+
+        if let Some(image_error) = error.downcast_ref::<CardImageError>() {
+            let (status, code, detail) = match image_error {
+                CardImageError::InvalidRequest(_) => (400, "invalid_request", None),
+                CardImageError::InvalidDigest(_) => (400, "invalid_digest", None),
+                CardImageError::CardMissing(_) => (404, "card_missing", None),
+                CardImageError::ArtifactMissing(_) => (404, "artifact_missing", None),
+                CardImageError::ArtifactCorrupt(_) => (409, "artifact_corrupt", None),
+                CardImageError::CardChanged { current_fingerprint, .. } => (
+                    409, "card_changed", Some(("current_fingerprint", json!(current_fingerprint))),
+                ),
+                CardImageError::ImageChanged(_) => (409, "image_changed", None),
+                CardImageError::LegacyLinksInImage { image_index, .. } => (
+                    409, "legacy_links_in_image", Some(("image_index", json!(image_index))),
+                ),
+            };
+            return Self { detail, ..Self::coded(status, code, image_error.to_string()) };
+        }
+        if error.is::<crate::tree_lock::Refusal>() {
+            return Self { code: Some("tree_locked"), ..Self::from(error) };
+        }
+        if error.is::<crate::gate::Refusal>() {
+            return Self { status: 422, code: Some("card_check"), ..Self::from(error) };
+        }
+        if let Some(refusal) = error.downcast_ref::<crate::scope::Refusal>() {
+            return Self::coded(403, "scope_refused", refusal.to_string());
+        }
+        if let Some(busy) = error.downcast_ref::<crate::archive::EditBusy>() {
+            return Self::coded(503, "writer_busy", busy.to_string());
+        }
+        let cause = error.root_cause().to_string();
+        // Access::ensure_writable reports its refusal as a plain anyhow error.
+        if cause.contains("workspace is read-only for AI agents") {
+            return Self::coded(403, "workspace_read_only", error.to_string());
+        }
+        Self::from(error)
+    }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(refusal) = error.downcast_ref::<crate::tree_lock::Refusal>() {
             return Self {
-                message: refusal.to_string(),
                 status: 409,
                 refusal: Some(refusal.value()),
-                check: None,
-                spread_current: None,
-                conflict: None,
+                ..Self::new(refusal.to_string())
             };
         }
         if let Some(refusal) = error.downcast_ref::<crate::tree_lock::IndexRefusal>() {
             return Self {
-                message: refusal.to_string(),
                 status: 409,
                 refusal: Some(refusal.value()),
-                check: None,
-                spread_current: None,
-                conflict: None,
+                ..Self::new(refusal.to_string())
             };
         }
         if let Some(refusal) = error.downcast_ref::<crate::gate::Refusal>() {
             return Self {
-                message: refusal.to_string(),
-                status: 400,
-                refusal: None,
                 check: Some(refusal.value()),
-                spread_current: None,
-                conflict: None,
+                ..Self::new(refusal.to_string())
             };
         }
         if let Some(incomplete) = error.downcast_ref::<crate::gate::Incomplete>() {
             return Self {
-                message: incomplete.to_string(),
-                status: 400,
-                refusal: None,
                 check: Some(incomplete.value()),
-                spread_current: None,
-                conflict: None,
+                ..Self::new(incomplete.to_string())
             };
         }
         if let Some(conflict) = error.downcast_ref::<card_style::SurfaceStyleConflict>() {
             return Self {
-                message: conflict.to_string(),
                 status: 409,
-                refusal: None,
-                check: None,
-                spread_current: None,
                 conflict: Some(conflict.value()),
+                ..Self::new(conflict.to_string())
             };
         }
         let message = format!("{error:#}");
@@ -2200,11 +2272,13 @@ impl App {
             .iter()
             .any(|h| h.field.equiv(TOKEN_HEADER) && h.value.as_str() == self.token);
         if !authorized {
-            respond_json(
-                request,
-                403,
-                &json!({ "error": "missing or invalid GUI token" }),
-            );
+            let mut error = json!({ "error": "missing or invalid GUI token" });
+            if method == Method::Post
+                && matches!(path.as_str(), "/api/artifact/upload" | "/api/card/image")
+            {
+                error["code"] = json!("invalid_gui_token");
+            }
+            respond_json(request, 403, &error);
             return;
         }
         // A reader feature the release turned off answers one clear refusal; every other route
@@ -2223,24 +2297,27 @@ impl App {
             );
             return;
         }
+        if method == Method::Post && path == "/api/artifact/upload" {
+            self.enqueue_upload(request, writes);
+            return;
+        }
         let body = if method == Method::Post {
+            let json_error = |message| {
+                if path == "/api/card/image" {
+                    ApiError::invalid_request(message)
+                } else {
+                    ApiError::new(message)
+                }
+            };
             let mut raw = String::new();
             if request.as_reader().read_to_string(&mut raw).is_err() {
-                respond_json(
-                    request,
-                    400,
-                    &json!({ "error": "request body must be UTF-8" }),
-                );
+                respond_result(request, Err(json_error("request body must be UTF-8".to_string())));
                 return;
             }
             match serde_json::from_str::<Value>(if raw.is_empty() { "{}" } else { &raw }) {
                 Ok(value) => value,
                 Err(error) => {
-                    respond_json(
-                        request,
-                        400,
-                        &json!({ "error": format!("invalid JSON: {error}") }),
-                    );
+                    respond_result(request, Err(json_error(format!("invalid JSON: {error}"))));
                     return;
                 }
             }
@@ -2382,11 +2459,60 @@ impl App {
         }
     }
 
-    /// Answer a POST or persist an observed Lock fault on the Writer lane.
+    /// Read a bounded binary body before handing it to the writer lane.
+    fn enqueue_upload(&self, mut request: Request, writes: &Writes) {
+        use std::io::Read;
+
+        let max = crate::artifact::MAX_UPLOAD_BYTES;
+        let too_large = |bytes| {
+            ApiError::coded(
+                413,
+                "image_too_large",
+                crate::artifact::ValidationError::TooLarge { bytes, max }.to_string(),
+            )
+        };
+        let declared = request.body_length();
+        if let Some(len) = declared.filter(|&len| len > max) {
+            respond_result(request, Err(too_large(len)));
+            return;
+        }
+        let mut bytes = Vec::new();
+        if request.as_reader().take(max as u64 + 1).read_to_end(&mut bytes).is_err() {
+            respond_result(request, Err(ApiError::invalid_request("could not read image upload")));
+            return;
+        }
+        if bytes.len() > max {
+            respond_result(request, Err(too_large(bytes.len())));
+            return;
+        }
+        if declared.is_some_and(|len| len != bytes.len()) {
+            respond_result(request, Err(ApiError::invalid_request("image upload ended before its declared length")));
+            return;
+        }
+        let Some(reservation) = UploadReservation::reserve(&self.snapshots.upload_queued, bytes.len()) else {
+            respond_result(request, Err(ApiError::upload_busy()));
+            return;
+        };
+        if let Err(mpsc::SendError(PendingWrite::Upload { request, bytes, reservation })) =
+            writes.send(PendingWrite::Upload { request, bytes, reservation })
+        {
+            drop(bytes);
+            drop(reservation);
+            respond_result(request, Err(ApiError::upload_busy()));
+        }
+    }
+
+    /// Answer a POST or persist an observed Lock fault on the writer lane.
     fn answer_pending(&self, write: PendingWrite) {
         match write {
             PendingWrite::Post { request, path, query, body } => {
                 let result = self.answer_write(&Method::Post, &path, &query, &body);
+                respond_result(request, result);
+            }
+            PendingWrite::Upload { request, bytes, reservation } => {
+                let result = self.upload_artifact(&bytes);
+                drop(bytes);
+                drop(reservation);
                 respond_result(request, result);
             }
             PendingWrite::RecordLockFaults => {
@@ -2551,6 +2677,7 @@ impl App {
                 card_style::optional_arg(body, "style_id")?,
             )?),
             (Method::Post, "/api/edit") => self.edit(body),
+            (Method::Post, "/api/card/image") => self.edit_card_image(body),
             (Method::Post, "/api/metadata") => self.edit_metadata(body),
             (Method::Post, "/api/delete") => self.delete(body),
             (Method::Post, "/api/move") => self.move_card(body),
@@ -3889,9 +4016,16 @@ impl App {
         Ok(value)
     }
 
-    /// Where a kept artifact came from.
+    /// An artifact's verified availability and provenance.
     fn artifact(&self, digest: &str) -> ApiResult {
-        let held = crate::artifact::path(&self.root, digest).is_some();
+        use crate::artifact::ArtifactStatus;
+
+        let (status, info, bytes) = crate::artifact::inspect_stored(&self.root, digest);
+        let status_str = match status {
+            ArtifactStatus::Present => "present",
+            ArtifactStatus::Missing => "missing",
+            ArtifactStatus::Corrupt => "corrupt",
+        };
         let source = crate::artifact::source(&self.root, digest);
         // Its place in the document it came from, which the reading page marks by file stem.
         let in_document = source.as_ref().and_then(|source| {
@@ -3902,7 +4036,44 @@ impl App {
                 document::figure_anchor(path)
             ))
         });
-        Ok(json!({ "sha256": digest, "held": held, "source": source, "in_document": in_document }))
+        Ok(json!({
+            "sha256": digest,
+            "held": status == ArtifactStatus::Present,
+            "status": status_str,
+            "media_type": info.map(|i| i.media_type),
+            "bytes": bytes,
+            "width": info.and_then(|i| i.width),
+            "height": info.and_then(|i| i.height),
+            "source": source,
+            "in_document": in_document,
+        }))
+    }
+
+    fn upload_artifact(&self, bytes: &[u8]) -> ApiResult {
+        use crate::artifact::{self, ValidationError};
+
+        let stored = artifact::store_validated(
+            &self.root, bytes, &artifact::local_source(), artifact::MAX_UPLOAD_BYTES,
+        ).map_err(|error| {
+            let (status, code) = match error.downcast_ref::<ValidationError>() {
+                Some(ValidationError::TooLarge { .. }) => (413, "image_too_large"),
+                Some(ValidationError::Unsupported(_)) => (415, "unsupported_image"),
+                Some(ValidationError::Invalid(_)) => (422, "invalid_image"),
+                None => return ApiError { status: 500, ..ApiError::new(format!("{error:#}")) },
+            };
+            ApiError::coded(status, code, error.to_string())
+        })?;
+        let markdown = artifact::figure_markdown("", &stored.sha256)?;
+        Ok(json!({
+            "sha256": stored.sha256,
+            "address": format!("artifact:{}", stored.sha256),
+            "media_type": stored.media_type,
+            "bytes": stored.bytes,
+            "width": stored.width,
+            "height": stored.height,
+            "deduplicated": stored.deduplicated,
+            "markdown": markdown,
+        }))
     }
 
     /// Works in the Scholar Archive with Markdown documents, whose figures a Card can show.
@@ -4106,6 +4277,8 @@ impl App {
         let kind = str_field(body, "kind")?;
         let text = str_field(body, "text")?;
         crate::artifact::require_present(&self.root, &text)?;
+        let parsed = crate::parse_card_text(&text)?;
+        crate::artifact::refuse_new_title_artifact_images(None, &parsed.title)?;
         let part = crate::model::Part::from_args(
             facet_field(body)?.flatten(),
             emphasis_field(body)?.flatten(),
@@ -4176,11 +4349,17 @@ impl App {
 
     fn create_literature(&self, body: &Value) -> ApiResult {
         let text = str_field(body, "text")?;
+        let bibtex = str_field(body, "bibtex")?;
+        let metadata = crate::literature::parse_metadata(&bibtex)?;
+        let parsed = crate::parse_literature_edit_text(&text)?;
+        let composed = crate::compose_card_text(&metadata.title, &parsed.body, "");
+        crate::artifact::require_present(&self.root, &composed)?;
+        crate::artifact::refuse_new_title_artifact_images(None, &metadata.title)?;
         let (address, accepted) = ops::create_literature(
             &self.root,
             ACCESS,
             workspace_field(body)?,
-            &str_field(body, "bibtex")?,
+            &bibtex,
             &text,
         )?;
         Ok(accepted.value(&address))
@@ -4213,9 +4392,6 @@ impl App {
         } else {
             body.get("text").and_then(Value::as_str).map(str::to_string)
         };
-        if let Some(text) = &text {
-            crate::artifact::require_present(&self.root, text)?;
-        }
         let (address, accepted) = ops::edit(
             &self.root,
             ACCESS,
@@ -4225,6 +4401,48 @@ impl App {
             base_field(body),
         )?;
         Ok(accepted.value(&address))
+    }
+
+    fn edit_card_image(&self, body: &Value) -> ApiResult {
+        use ops::{CardImageAction, CardImageRequest};
+
+        let string = |name: &str| {
+            body[name].as_str()
+                .ok_or_else(|| ApiError::invalid_request(format!("`{name}` must be a string")))
+        };
+        let nonempty = |name: &str| {
+            let value = string(name)?;
+            if value.trim().is_empty() {
+                return Err(ApiError::invalid_request(format!("`{name}` must not be empty")));
+            }
+            Ok(value.to_string())
+        };
+        let coord_id = match body.get("coord_id") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(string("coord_id")?.to_string()),
+        };
+        let image = body["image"].as_object()
+            .ok_or_else(|| ApiError::invalid_request("`image` must be an object"))?;
+        let image_index = image.get("index").and_then(Value::as_u64)
+            .and_then(|index| u32::try_from(index).ok())
+            .ok_or_else(|| ApiError::invalid_request("`image.index` must be a u32"))?;
+        let image_sha256 = image.get("sha256").and_then(Value::as_str)
+            .ok_or_else(|| ApiError::invalid_request("`image.sha256` must be a string"))?;
+        let action = match string("action")? {
+            "caption" => CardImageAction::Caption(string("caption")?.to_string()),
+            "replace" => CardImageAction::Replace(string("replacement_sha256")?.to_string()),
+            "remove" => CardImageAction::Remove,
+            _ => return Err(ApiError::invalid_request("`action` must be caption, replace, or remove")),
+        };
+        let req = CardImageRequest {
+            card_id: nonempty("card_id")?,
+            coord_id,
+            base_fingerprint: nonempty("base_fingerprint")?,
+            image_index,
+            image_sha256: image_sha256.to_string(),
+            action,
+        };
+        ops::edit_card_image(&self.root, ACCESS, req).map_err(ApiError::card_image)
     }
 
     fn edit_metadata(&self, body: &Value) -> ApiResult {
@@ -4804,18 +5022,21 @@ pub(crate) fn portable_viewer() -> String {
     page.replacen("</head>", &head, 1).replacen("</body>", &scripts, 1)
 }
 
-fn card_markdown_source(body: &str) -> String {
+pub(crate) fn card_markdown_source(body: &str) -> String {
     fence_html_charts(&protect_table_pipes(&normalize_math_delimiters(body)))
 }
 
-fn card_markdown(source: &str) -> pulldown_cmark::OffsetIter<'_> {
-    use pulldown_cmark::{Options, Parser};
-    let options = Options::ENABLE_TABLES
+pub(crate) fn card_markdown_options() -> pulldown_cmark::Options {
+    use pulldown_cmark::Options;
+    Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_MATH;
-    Parser::new_ext(source, options).into_offset_iter()
+        | Options::ENABLE_MATH
+}
+
+fn card_markdown(source: &str) -> pulldown_cmark::OffsetIter<'_> {
+    pulldown_cmark::Parser::new_ext(source, card_markdown_options()).into_offset_iter()
 }
 
 fn chart_text(events: &mut pulldown_cmark::OffsetIter<'_>) -> String {
@@ -4911,14 +5132,21 @@ fn markdown_destinations(
 }
 
 fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
-    use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd, html};
+    use pulldown_cmark::{CodeBlockKind, Event, LinkType, Tag, TagEnd, html};
     let source = card_markdown_source(body);
+    let raw_occurrences = zt_check::markdown_images::occurrences(body);
+    let raw_images: HashMap<_, _> = raw_occurrences.iter().map(|occ| (occ.span.start, occ)).collect();
+    let raw_bangs = bang_offsets(body);
+    let rendered_bangs = bang_offsets(&source);
+    let correlate_images = matches!(target, Target::Gui { .. })
+        && raw_bangs.len() == rendered_bangs.len();
     let mut parser = card_markdown(&source);
     let mut events: Vec<Event> = Vec::new();
     let mut pending = String::new();
     let mut in_code_block = false;
     let mut chart_ordinal = 0;
-    let mut figure: Option<(String, String)> = None;
+    let mut figure = None::<(String, String, bool, Option<u32>)>;
+    let mut figure_depth: usize = 0;
     let mut custom_link_close = None;
     let flush = |pending: &mut String, events: &mut Vec<Event>, in_code_block: bool| {
         if pending.is_empty() {
@@ -4932,15 +5160,22 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
         }
     };
     while let Some((event, span)) = parser.next() {
-        if let Some((_, caption)) = figure.as_mut() {
+        if let Some((_, caption, _, _)) = figure.as_mut() {
             match event {
                 Event::Text(text)
                 | Event::Code(text)
                 | Event::InlineMath(text)
                 | Event::InlineHtml(text) => caption.push_str(&text),
+                Event::SoftBreak | Event::HardBreak => caption.push(' '),
+                Event::Start(Tag::Image { .. }) => figure_depth += 1,
                 Event::End(TagEnd::Image) => {
-                    let (digest, caption) = figure.take().unwrap_or_default();
-                    events.push(Event::InlineHtml(figure_html(&digest, &caption, target).into()));
+                    figure_depth -= 1;
+                    if figure_depth == 0 {
+                        let (digest, caption, is_block, index) = figure.take().unwrap_or_default();
+                        events.push(Event::InlineHtml(
+                            figure_html(&digest, &caption, is_block, index, target).into(),
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -4964,14 +5199,38 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
                     .into(),
                 ));
             }
-            Event::Start(Tag::Image { dest_url, .. })
+            Event::Start(Tag::Image { dest_url, link_type, .. })
                 if dest_url.starts_with(crate::artifact::SCHEME) =>
             {
                 flush(&mut pending, &mut events, in_code_block);
+                let digest = &dest_url[crate::artifact::SCHEME.len()..];
+                // Preprocessing shifts offsets but preserves the ordinal of every literal bang.
+                let matched_occ = if correlate_images {
+                    rendered_bangs.binary_search(&span.start).ok()
+                        .and_then(|ordinal| raw_images.get(&raw_bangs[ordinal]).copied())
+                        .filter(|occ| occ.editable && occ.digest.as_deref() == Some(digest))
+                } else {
+                    None
+                };
+                let is_block = if let Some(occ) = matched_occ {
+                    standalone_image(body, &occ.span)
+                } else {
+                    let mut span = span;
+                    // pulldown-cmark 0.13 omits the consumed `[]` from collapsed image offsets.
+                    if matches!(link_type, LinkType::Collapsed | LinkType::CollapsedUnknown)
+                        && source[span.end..].starts_with("[]")
+                    {
+                        span.end += 2;
+                    }
+                    standalone_image(&source, &span)
+                };
                 figure = Some((
-                    dest_url[crate::artifact::SCHEME.len()..].to_string(),
+                    digest.to_string(),
                     String::new(),
+                    is_block,
+                    matched_occ.map(|occ| occ.index),
                 ));
+                figure_depth = 1;
             }
             Event::Start(Tag::Link { ref dest_url, ref title, .. }) => {
                 flush(&mut pending, &mut events, in_code_block);
@@ -5039,11 +5298,30 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
     output
 }
 
+fn bang_offsets(text: &str) -> Vec<usize> {
+    text.bytes()
+        .enumerate()
+        .filter_map(|(offset, byte)| (byte == b'!').then_some(offset))
+        .collect()
+}
+
+fn standalone_image(text: &str, span: &std::ops::Range<usize>) -> bool {
+    let before = text[..span.start].rsplit('\n').next().unwrap_or_default();
+    let after = text[span.end..].split('\n').next().unwrap_or_default();
+    before.bytes().chain(after.bytes()).all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+}
+
 /// An artifact shown in a Card: the image, framed like a print clipped to the
 /// card, with its caption. Inline spans keep it valid inside a paragraph; the
 /// page marks a figure whose image this archive does not hold. A portable figure names its digest
 /// only: its reader fills the image from the export.
-fn figure_html(digest: &str, caption: &str, target: Target<'_>) -> String {
+fn figure_html(
+    digest: &str,
+    caption: &str,
+    is_block: bool,
+    image_index: Option<u32>,
+    target: Target<'_>,
+) -> String {
     let caption = caption.trim();
     let digest = if crate::artifact::is_digest(digest) {
         digest
@@ -5059,8 +5337,10 @@ fn figure_html(digest: &str, caption: &str, target: Target<'_>) -> String {
             String::new()
         }
     };
+    let layout = if is_block { "block" } else { "inline" };
+    let index = image_index.map_or_else(String::new, |index| format!(" data-image-index=\"{index}\""));
     format!(
-        "<span class=\"zt-figure\" data-artifact=\"{digest}\"><img{source} alt=\"{alt}\" loading=\"lazy\">{caption}</span>",
+        "<span class=\"zt-figure {layout}\" data-artifact=\"{digest}\"{index}><img{source} alt=\"{alt}\" loading=\"lazy\">{caption}</span>",
         alt = escape_html(caption),
         caption = if caption.is_empty() {
             String::new()
@@ -5154,18 +5434,32 @@ fn is_table_delimiter_row(trimmed: &str) -> bool {
     count > 0
 }
 
-/// Protect pipes inside closed `[[…]]` Links, inline code spans (`` `…` ``), and inline/display
-/// math (`$…$`, `$$…$$`) on Markdown table rows so the GFM table parser does not split a cell at a
+/// Protect pipes inside image alt text, closed `[[…]]` Links, inline code spans (`` `…` ``), and
+/// inline/display math (`$…$`, `$$…$$`) on Markdown table rows so GFM does not split a cell at a
 /// Side address (`[[b/19|a|3]]`), code literal (`` `$x|y$` ``), or math absolute value
 /// (`$|\mathcal{N}|$`). GFM unescapes `\|` back to `|` inside table cells (code and math
 /// included), so every protected cell reaches downstream rendering intact. Handles both
 /// leading-`|` rows and outer-pipe-less GFM tables outside fenced code.
+/// Every literal ASCII `!` byte is preserved in its original order for image occurrence matching.
 fn protect_table_pipes(source: &str) -> String {
+    // Parse the whole document without tables so reference definitions resolve before GFM
+    // splits cells. The outermost image spans arrive in source order.
+    let image_alts: Vec<_> = zt_check::markdown_images::occurrences(source)
+        .into_iter()
+        .filter_map(|image| image.alt_span)
+        .collect();
+    let mut remaining_alts = image_alts.as_slice();
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let mut out = String::with_capacity(source.len());
     let mut fence: Option<&str> = None;
     let mut in_pipeless_table = false;
+    let mut line_end = 0;
     for (idx, &line) in lines.iter().enumerate() {
+        let line_start = line_end;
+        line_end += line.len();
+        while remaining_alts.first().is_some_and(|alt| alt.end <= line_start) {
+            remaining_alts = &remaining_alts[1..];
+        }
         let trimmed = line.trim_start();
         let trimmed_all = trimmed.trim_end_matches(['\r', '\n']);
         if let Some(open) = fence {
@@ -5183,7 +5477,7 @@ fn protect_table_pipes(source: &str) -> String {
             if is_table_delimiter_row(trimmed_all) {
                 out.push_str(line);
             } else {
-                out.push_str(&escape_table_pipes(line));
+                out.push_str(&escape_table_pipes(line, line_start, remaining_alts));
             }
         } else if !in_pipeless_table
             && trimmed_all.contains('|')
@@ -5192,7 +5486,7 @@ fn protect_table_pipes(source: &str) -> String {
                 .is_some_and(|next| is_table_delimiter_row(next.trim()))
         {
             in_pipeless_table = true;
-            out.push_str(&escape_table_pipes(line));
+            out.push_str(&escape_table_pipes(line, line_start, remaining_alts));
         } else if in_pipeless_table {
             if trimmed_all.is_empty() || !trimmed_all.contains('|') {
                 in_pipeless_table = false;
@@ -5200,7 +5494,7 @@ fn protect_table_pipes(source: &str) -> String {
             } else if is_table_delimiter_row(trimmed_all) {
                 out.push_str(line);
             } else {
-                out.push_str(&escape_table_pipes(line));
+                out.push_str(&escape_table_pipes(line, line_start, remaining_alts));
             }
         } else {
             out.push_str(line);
@@ -5236,9 +5530,24 @@ fn push_escaping_unescaped_pipes(out: &mut String, slice: &str) {
     }
 }
 
-/// One table row with every unescaped `|` inside a closed inline code span, `[[…]]` Link, or
-/// `$…$`/`$$…$$` math span rewritten to `\|`.
-fn escape_table_pipes(line: &str) -> String {
+/// Escape cell separators inside image alt text, inline code, Link macros and inline math.
+fn escape_table_pipes(line: &str, line_start: usize, image_alts: &[std::ops::Range<usize>]) -> String {
+    let line_end = line_start + line.len();
+    let mut escaped_images = String::new();
+    let mut offset = 0;
+    for alt in image_alts.iter().take_while(|alt| alt.start < line_end) {
+        let start = alt.start.max(line_start) - line_start;
+        let end = alt.end.min(line_end) - line_start;
+        escaped_images.push_str(&line[offset..start]);
+        push_escaping_unescaped_pipes(&mut escaped_images, &line[start..end]);
+        offset = end;
+    }
+    let line = if offset == 0 {
+        line
+    } else {
+        escaped_images.push_str(&line[offset..]);
+        &escaped_images
+    };
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + 8);
     let mut i = 0usize;
@@ -5337,6 +5646,7 @@ fn escape_table_pipes(line: &str) -> String {
 
 /// Rewrite `\(...\)` as `$...$` and `\[...\]` as `$$...$$` in Markdown prose,
 /// so TeX written with LaTeX delimiters renders like TeX written with dollars.
+/// Every literal ASCII `!` byte is preserved in its original order for image occurrence matching.
 fn normalize_math_delimiters(body: &str) -> String {
     if !body.contains("\\(") && !body.contains("\\[") {
         return body.to_string();
@@ -5401,7 +5711,8 @@ const CHART_TAGS: [&str; 9] = [
 /// that opens a chart element to the line that closes it, so blank lines
 /// inside it do not cut it the way they cut a Markdown HTML block; charts
 /// separated only by blank lines (a `<div>` and its `<script>`) are one chart.
-fn fence_html_charts(body: &str) -> String {
+/// Every literal ASCII `!` byte is preserved in its original order for image occurrence matching.
+pub(crate) fn fence_html_charts(body: &str) -> String {
     let lines: Vec<&str> = body.split_inclusive('\n').collect();
     let fenced = crate::link::fenced_code_ranges(body);
     let mut starts = Vec::with_capacity(lines.len());
@@ -5991,6 +6302,7 @@ fn respond_artifact(request: Request, media_type: &str, body: Vec<u8>) {
         .with_header(header("Content-Type", media_type))
         .with_header(header("Cache-Control", "max-age=31536000, immutable"))
         .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("Cross-Origin-Resource-Policy", "same-origin"))
         .with_header(header(
             "Content-Security-Policy",
             "sandbox; default-src 'none'; style-src 'unsafe-inline'",
@@ -6040,6 +6352,12 @@ fn api_response(result: ApiResult) -> (u16, Value) {
                 return (409, conflict);
             }
             let mut value = json!({ "error": error.message });
+            if let Some(code) = error.code {
+                value["code"] = json!(code);
+            }
+            if let Some((key, detail)) = error.detail {
+                value[key] = detail;
+            }
             if let Some(current) = error.spread_current {
                 value["code"] = json!("spread_conflict");
                 value["current"] = current;
@@ -8512,6 +8830,25 @@ return module.exports; }})();"#,
     }
 
     #[test]
+    fn portable_bmp_base64_accepts_large_payloads_and_rejects_malformed_input() {
+        let Some(result) = page_module_js(
+            "portable-rules.js",
+            PORTABLE_RULES_JS,
+            "ZtPortableRules",
+            r#"(() => {
+                const source = base64 => ZtPortableRules.figureSource({ type: 'image/bmp', base64 });
+                const base64 = 'A'.repeat(16_777_216);
+                return [source(base64) === 'data:image/bmp;base64,' + base64,
+                        ...['ABC', 'A===', 'A=AA', ''].map(source)];
+            })()"#,
+        ) else {
+            eprintln!("node is not installed; the portable BMP regression was not run");
+            return;
+        };
+        assert_eq!(result, json!([true, null, null, null, null]));
+    }
+
+    #[test]
     fn the_portable_chart_page_is_filled_as_the_chart_route_fills_it() {
         let Some(answers) = portable_js(
             "[rules.chartDocument('<html data-theme=\"__ZT_THEME__\"><!--zt:katex--><!--zt:frame-->', 'dark', { frame: 'F$&', katexCss: 'C', katexJs: 'J' }), rules.chartDocument('<!--zt:frame-->__ZT_THEME__', 'light', { frame: 'F', katexCss: 'C', katexJs: 'J' })]",
@@ -9338,6 +9675,9 @@ return module.exports; }})();"#,
                 script.push('\n');
             }
         }
+        let ro_start = APP_JS.find("  const readOnlyMarkdown =").unwrap();
+        let ro_end = ro_start + APP_JS[ro_start..].find("  });\n").unwrap() + "  });\n".len();
+        script.push_str(&APP_JS[ro_start..ro_end]);
         let same_id_start = APP_JS.find("  const sameCardIdentity =").unwrap();
         let same_id_end = same_id_start + APP_JS[same_id_start..].find('\n').unwrap() + 1;
         script.push_str(&APP_JS[same_id_start..same_id_end]);
@@ -9502,6 +9842,70 @@ return module.exports; }})();"#,
         let start = APP_JS.find(head).unwrap_or_else(|| panic!("no function {head}"));
         let body = &APP_JS[start..];
         &body[..body.find("\n  }\n").expect("end of function") + 4]
+    }
+
+    #[test]
+    fn the_writing_desk_refuses_image_upload_and_insertion_during_save() {
+        let desk = js_function("function openEditor(");
+        let section = |start: &str, end: &str| {
+            let tail = &desk[desk.find(start).expect(start)..];
+            &tail[..tail.find(end).expect(end)]
+        };
+        let sync = section("const syncSaveDisabled =", "const paintHubCheck =");
+        let image_actions = section("const refuseImageDuringSave =", "const menu =");
+        let save = section("const doSave =", "const doCancel =");
+        let script = format!(
+            r#"
+            import assert from 'node:assert/strict';
+            const text = {{ value: '# Draft', isConnected: true }};
+            const saveBtn = {{}}, menuButton = {{}};
+            const hub = null, bib = null, chosenType = 'idea', readonlyBody = false;
+            const statuses = [];
+            let saving = false, pendingUploads = 0, uploads = 0, resolveSave;
+            const setFigureStatus = (message, error) => statuses.push([message, error]);
+            const uploadLocalImage = async () => {{
+                uploads += 1;
+                return {{ markdown: 'late image' }};
+            }};
+            const paintDeskCheck = () => {{}};
+            const save = draft => new Promise(resolve => {{
+                assert.equal(draft, '# Draft');
+                resolveSave = resolve;
+            }});
+            const finish = () => {{ text.isConnected = false; }};
+            {sync}
+            {image_actions}
+            {save}
+            const inFlight = doSave();
+            assert.equal(saving, true);
+            assert.equal(menuButton.disabled, true);
+            await uploadImages([{{ name: 'late.bmp' }}], {{}});
+            assert.deepEqual(statuses, [['Save is in progress; wait for it to finish before adding images', true]]);
+            assert.equal(uploads, 0);
+            assert.equal(pendingUploads, 0);
+            assert.equal(insertMarkdownSafely('late image', {{}}), null);
+            assert.equal(text.value, '# Draft');
+            resolveSave('0/1');
+            await inFlight;
+            assert.equal(menuButton.disabled, false);
+            "#,
+        );
+        let output = match std::process::Command::new("node")
+            .args(["--input-type=module", "-e", script.as_str()])
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("node is not installed; the writing desk Save regression was not run");
+                return;
+            }
+            Err(error) => panic!("could not start node: {error}"),
+        };
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// Every address stamp copies its Card's address through one component: the reader's whole
@@ -9949,7 +10353,7 @@ return module.exports; }})();"#,
 
         let create = js_function("async function newCard(");
         assert!(create.contains("term: ZtDraft.termField(type, term, 'create')"), "{create}");
-        let edit = js_function("async function editCard()");
+        let edit = js_function("async function editCardText(");
         assert!(edit.contains("term: card.term,") && edit.contains("term: ZtDraft.termField(type, term, 'edit'),") && edit.contains("base: card.text"), "{edit}");
         let insert = js_function("async function insertCard()");
         assert!(insert.contains("term: ZtDraft.termField(type, term, 'create'),"), "{insert}");
@@ -11517,7 +11921,7 @@ return module.exports; }})();"#,
         // The hub precheck runs with every edit and gates Save.
         assert!(APP_JS.contains("hubCheck = await hub.check(text.value, hubPlaced.level, hubPlaced.how, hubPlaced.at);"));
         assert!(APP_JS.contains("await hubPrecheck();"), "every edit rechecks the draft");
-        assert!(APP_JS.contains("saveBtn.disabled = faults.length > 0 || !hubCheck;"));
+        assert!(APP_JS.contains("saveBtn.disabled = saving || pendingUploads > 0 || (hub && !hubCheck?.ok);"));
         assert!(APP_JS.contains("if (hub && !(hubCheck && hubCheck.ok)) {"));
         assert!(APP_JS.contains("the hub precheck must pass before Save; fix the named faults"));
         assert!(APP_JS.contains("h('div', { class: 'hub-fault', dataset: { fault: fault.fault } }"));
@@ -11632,6 +12036,7 @@ return module.exports; }})();"#,
 #[cfg(test)]
 mod render_tests {
     use super::*;
+    use crate::artifact::tests::{PNG, SECOND_PNG};
     use crate::ops::Successor;
 
     fn snapshot() -> (tempfile::TempDir, Snapshot) {
@@ -11665,6 +12070,304 @@ mod render_tests {
             tree_cache: TreeCache::default(),
             sky_cache: SkyCache::default(),
         }
+    }
+
+    struct ImageHttp {
+        app: Arc<App>,
+        pool: Option<Pool>,
+    }
+
+    impl ImageHttp {
+        fn new(root: &Path) -> Self {
+            let server = Arc::new(Server::http("127.0.0.1:0").expect("bind GUI"));
+            let mut app = app_at(root);
+            app.port = server.server_addr().to_ip().expect("IP address").port();
+            let app = Arc::new(app);
+            let pool = serve(&server, Arc::clone(&app)).expect("serve GUI");
+            Self { app, pool: Some(pool) }
+        }
+
+        fn request(&self, method: &str, path: &str, headers: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::net::TcpStream;
+
+            let port = self.app.port;
+            let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect to GUI");
+            let timeout = Some(Duration::from_secs(10));
+            client.set_read_timeout(timeout).unwrap();
+            client.set_write_timeout(timeout).unwrap();
+            write!(client, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\r\n").unwrap();
+            client.write_all(body).unwrap();
+            let mut reader = BufReader::new(client);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let mut headers = String::new();
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0, "truncated HTTP headers");
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("Content-Length") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+                headers.push_str(&line);
+            }
+            let mut body = vec![0; length.expect("response Content-Length")];
+            reader.read_exact(&mut body).unwrap();
+            (status, headers, body)
+        }
+
+        fn json(&self, method: &str, path: &str, headers: &str, body: &[u8]) -> (u16, Value) {
+            let (status, _, body) = self.request(method, path, headers, body);
+            (status, serde_json::from_slice(&body).expect("JSON response"))
+        }
+
+        fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+            let body = serde_json::to_vec(body).unwrap();
+            let headers = format!("X-ZT-Token: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", body.len());
+            self.json("POST", path, &headers, &body)
+        }
+
+        fn upload(&self, bytes: &[u8], authorized: bool) -> (u16, Value) {
+            let token = if authorized { "X-ZT-Token: t\r\n" } else { "" };
+            let headers = format!("{token}Content-Type: application/octet-stream\r\nContent-Length: {}\r\n", bytes.len());
+            self.json("POST", "/api/artifact/upload", &headers, bytes)
+        }
+    }
+
+    impl Drop for ImageHttp {
+        fn drop(&mut self) {
+            self.pool.take().unwrap().stop();
+        }
+    }
+
+    fn assert_image_error(result: (u16, Value), status: u16, code: &str) -> Value {
+        let (actual, value) = result;
+        assert_eq!(actual, status, "{value}");
+        assert_eq!(value["code"], code, "{value}");
+        assert!(value["error"].is_string(), "{value}");
+        value
+    }
+
+    #[test]
+    fn uploads_validate_binary_images_and_deduplicate() {
+        let temp = tempfile::tempdir().unwrap();
+        let gui = ImageHttp::new(temp.path());
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="3"/>"#;
+        for (bytes, media_type, width, height) in [(PNG, "image/png", 1, 1), (svg.as_slice(), "image/svg+xml", 2, 3)] {
+            let (status, stored) = gui.upload(bytes, true);
+            assert_eq!(status, 200, "{stored}");
+            let digest = stored["sha256"].as_str().unwrap();
+            assert!(crate::artifact::is_digest(digest), "{stored}");
+            assert_eq!(stored, json!({
+                "sha256": digest, "address": format!("artifact:{digest}"),
+                "media_type": media_type, "bytes": bytes.len(), "width": width, "height": height,
+                "deduplicated": false, "markdown": format!("![](artifact:{digest})"),
+            }));
+            let (status, duplicate) = gui.upload(bytes, true);
+            assert_eq!(status, 200, "{duplicate}");
+            assert_eq!(duplicate["sha256"], digest);
+            assert_eq!(duplicate["deduplicated"], true);
+        }
+        assert_eq!(gui.app.snapshots.upload_queued.load(Ordering::Relaxed), 0);
+
+        assert_image_error(gui.upload(PNG, false), 403, "invalid_gui_token");
+        assert_image_error(gui.upload(b"ordinary text", true), 415, "unsupported_image");
+        assert_image_error(gui.upload(b"<svg><script/></svg>", true), 422, "invalid_image");
+        let size = crate::artifact::MAX_UPLOAD_BYTES + 1;
+        let headers = format!("X-ZT-Token: t\r\nContent-Length: {size}\r\nExpect: 100-continue\r\n");
+        assert_image_error(gui.json("POST", "/api/artifact/upload", &headers, &[]), 413, "image_too_large");
+
+        let mut chunked = format!("{size:x}\r\n").into_bytes();
+        chunked.resize(chunked.len() + size, b'x');
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let headers = "X-ZT-Token: t\r\nTransfer-Encoding: chunked\r\n";
+        assert_image_error(gui.json("POST", "/api/artifact/upload", headers, &chunked), 413, "image_too_large");
+    }
+
+    #[test]
+    fn upload_queue_refuses_excess_bytes_and_reuses_released_capacity() {
+        let temp = tempfile::tempdir().unwrap();
+        let gui = ImageHttp::new(temp.path());
+        let queued = &gui.app.snapshots.upload_queued;
+        let reservation = UploadReservation::reserve(queued, MAX_QUEUED_UPLOAD_BYTES).unwrap();
+        assert_image_error(gui.upload(PNG, true), 503, "writer_busy");
+        drop(reservation);
+        assert_eq!(gui.upload(PNG, true).0, 200);
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn artifact_download_is_same_origin_and_metadata_reports_verified_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let gui = ImageHttp::new(temp.path());
+        let (_, stored) = gui.upload(PNG, true);
+        let digest = stored["sha256"].as_str().unwrap();
+        let (status, headers, bytes) = gui.request("GET", &format!("/artifact/{digest}"), "", &[]);
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().lines().any(|line| line == "cross-origin-resource-policy: same-origin"), "{headers}");
+        assert_eq!(bytes.as_slice(), PNG);
+
+        let metadata = |sha| {
+            let (status, value) = gui.json("GET", &format!("/api/artifact?sha={sha}"), "X-ZT-Token: t\r\n", &[]);
+            assert_eq!(status, 200, "{value}");
+            value
+        };
+        assert_eq!(metadata(digest), json!({
+            "sha256": digest, "held": true, "status": "present", "media_type": "image/png",
+            "width": 1, "height": 1, "bytes": PNG.len(), "source": { "kind": "local" },
+            "in_document": null,
+        }));
+        let path = crate::artifact::path(temp.path(), digest).unwrap();
+        fs::write(&path, SECOND_PNG).unwrap();
+        let corrupt = metadata(digest);
+        assert_eq!(corrupt["status"], "corrupt");
+        assert_eq!(corrupt["held"], false);
+        assert!(corrupt["media_type"].is_null());
+        fs::remove_file(path).unwrap();
+        let missing = metadata(digest);
+        assert_eq!(missing["status"], "missing");
+        assert_eq!(missing["held"], false);
+        assert!(missing["bytes"].is_null());
+    }
+
+    fn image_card(root: &Path, body: &str) -> String {
+        let text = crate::compose_card_text("Image notes", body, "");
+        ops::create_topic(root, ACCESS, Workspace::Human, &text).unwrap().0
+    }
+
+    fn store_image(root: &Path, bytes: &[u8]) -> String {
+        crate::artifact::store(root, bytes, &crate::artifact::local_source()).unwrap()
+    }
+
+    fn image_edit_request(root: &Path, address: &str, digest: &str) -> Value {
+        let conn = crate::open_db(root).unwrap();
+        let card = crate::load_card(&conn, address).unwrap();
+        json!({
+            "card_id": crate::coord::card_id_of_row(&conn, card.row_id).unwrap(),
+            "base_fingerprint": crate::card::authored_fingerprint(&card).unwrap(),
+            "image": { "index": 0, "sha256": digest },
+            "action": "remove",
+        })
+    }
+
+    fn card_text(root: &Path, address: &str) -> String {
+        let conn = crate::open_db(root).unwrap();
+        crate::load_card(&conn, address).unwrap().text.to_string()
+    }
+
+    #[test]
+    fn card_image_error_response_reports_writer_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _lock = crate::acquire_edit_lock(root, "test holder").unwrap();
+        let busy = crate::acquire_edit_lock_within(root, Duration::ZERO, "edit_card_image")
+            .err()
+            .expect("the edit lock is already held");
+        let message = busy.to_string();
+        let response = api_response(Err(ApiError::card_image(busy.context("image edit failed"))));
+        assert_eq!(response, (503, json!({ "error": message, "code": "writer_busy" })));
+    }
+
+    #[test]
+    fn card_image_posts_caption_replace_and_remove_with_authored_fingerprints() {
+        let (temp, _) = snapshot();
+        let root = temp.path();
+        let old = store_image(root, PNG);
+        let new = store_image(root, SECOND_PNG);
+        let address = image_card(root, &format!("Before.\n\n![Old caption](artifact:{old})\n\nAfter."));
+        let gui = ImageHttp::new(root);
+        let post = |body: &Value| gui.post("/api/card/image", body);
+        let mut request = image_edit_request(root, &address, &old);
+        request["action"] = json!("caption");
+        request["caption"] = json!("New caption");
+        request["coord_id"] = Value::Null;
+        let (status, caption) = post(&request);
+        assert_eq!(status, 200, "{caption}");
+        assert_eq!(caption["changed"], true);
+        assert_eq!(caption["address"], address);
+        assert_eq!(caption["card_id"], request["card_id"]);
+        assert!(card_text(root, &address).contains(&format!("![New caption](artifact:{old})")));
+
+        request["action"] = json!("replace");
+        request["replacement_sha256"] = json!(new);
+        let stale = assert_image_error(post(&request), 409, "card_changed");
+        assert_eq!(stale["current_fingerprint"], caption["authored_fingerprint"]);
+        request["base_fingerprint"] = caption["authored_fingerprint"].clone();
+        let (status, replaced) = post(&request);
+        assert_eq!(status, 200, "{replaced}");
+        assert_eq!(replaced["changed"], true);
+        assert!(card_text(root, &address).contains(&format!("![New caption](artifact:{new})")));
+
+        request["action"] = json!("remove");
+        request["image"]["sha256"] = json!(new);
+        request["base_fingerprint"] = replaced["authored_fingerprint"].clone();
+        let (status, removed) = post(&request);
+        assert_eq!(status, 200, "{removed}");
+        assert_eq!(removed["changed"], true);
+        let saved = crate::parse_card_text(&card_text(root, &address)).unwrap();
+        assert_eq!(saved.body.trim().split("\n\n").map(str::trim).collect::<Vec<_>>(), ["Before.", "After."]);
+    }
+
+    #[test]
+    fn card_image_posts_preserve_structured_refusals() {
+        let (temp, _) = snapshot();
+        let root = temp.path();
+        let old = store_image(root, PNG);
+        let corrupt = store_image(root, SECOND_PNG);
+        let blob = crate::artifact::path(root, &corrupt).unwrap();
+        fs::write(blob, PNG).unwrap();
+        let address = image_card(root, &format!("A figure with a Link.\n\n![Legacy [[0/1]]](artifact:{old})"));
+        let gui = ImageHttp::new(root);
+        let post = |body: &Value| gui.post("/api/card/image", body);
+        let mut request = image_edit_request(root, &address, &old);
+        let legacy = assert_image_error(post(&request), 409, "legacy_links_in_image");
+        assert_eq!(legacy["image_index"], 0);
+        request["action"] = json!("replace");
+        request["replacement_sha256"] = json!("e".repeat(64));
+        assert_image_error(post(&request), 404, "artifact_missing");
+        request["replacement_sha256"] = json!(corrupt);
+        assert_image_error(post(&request), 409, "artifact_corrupt");
+        request["replacement_sha256"] = json!("not-a-digest");
+        assert_image_error(post(&request), 400, "invalid_digest");
+        request["image"]["index"] = json!(u64::from(u32::MAX) + 1);
+        assert_image_error(post(&request), 400, "invalid_request");
+
+        let mut conn = crate::open_db(root).unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        let plan = crate::tree_lock::plan(&tx, &address, None).unwrap();
+        crate::tree_lock::lock_tx(&tx, &plan).unwrap();
+        tx.commit().unwrap();
+        let request = image_edit_request(root, &address, &old);
+        let locked = assert_image_error(post(&request), 409, "tree_locked");
+        assert_eq!(locked["refusal"]["error"], "card_locked");
+        assert!(card_text(root, &address).contains(&format!("![Legacy [[0/1]]](artifact:{old})")));
+    }
+
+    #[test]
+    fn ordinary_gui_edit_keeps_existing_missing_and_corrupt_artifacts() {
+        let (temp, _) = snapshot();
+        let root = temp.path();
+        let missing = store_image(root, PNG);
+        let corrupt = store_image(root, SECOND_PNG);
+        let figures = format!("![Missing](artifact:{missing})\n\n![Corrupt](artifact:{corrupt})");
+        let address = image_card(root, &format!("Original prose.\n\n{figures}"));
+        fs::remove_file(crate::artifact::path(root, &missing).unwrap()).unwrap();
+        fs::write(crate::artifact::path(root, &corrupt).unwrap(), PNG).unwrap();
+        let base = card_text(root, &address);
+        let gui = ImageHttp::new(root);
+        let (status, saved) = gui.post("/api/edit", &json!({
+            "at": address,
+            "base": base,
+            "text": base.replace("Original prose.", "Revised prose."),
+        }));
+        assert_eq!(status, 200, "{saved}");
+        let text = card_text(root, &address);
+        assert!(text.contains("Revised prose.") && text.contains(&figures), "{text}");
     }
 
     #[test]
@@ -12408,7 +13111,8 @@ mod render_tests {
             &Charts::default(),
         );
         assert!(
-            html.contains(&format!("<span class=\"zt-figure\" data-artifact=\"{digest}\"><img src=\"/artifact/{digest}\" alt=\"Figure 1: &lt;GDP&gt; &amp; growth\" loading=\"lazy\"><span class=\"zt-figcaption\">Figure 1: &lt;GDP&gt; &amp; growth</span></span>")),
+            html.contains(&format!("<span class=\"zt-figure block\" data-artifact=\"{digest}\""))
+                && html.contains(&format!("<img src=\"/artifact/{digest}\" alt=\"Figure 1: &lt;GDP&gt; &amp; growth\" loading=\"lazy\"><span class=\"zt-figcaption\">Figure 1: &lt;GDP&gt; &amp; growth</span></span>")),
             "{html}"
         );
         assert!(
@@ -12417,6 +13121,111 @@ mod render_tests {
         );
         let forged = render_markdown("![x](artifact:../../secret)", &snapshot, &Charts::default());
         assert!(forged.contains("data-artifact=\"\""), "{forged}");
+    }
+
+    #[test]
+    fn artifact_captions_keep_text_after_nested_images() {
+        let (_temp, snapshot) = snapshot();
+        let digest = "ab".repeat(32);
+        let html = render_markdown(
+            &format!("![Before ![nested](https://example.org/image.png) after](artifact:{digest})"),
+            &snapshot,
+            &Charts::default(),
+        );
+        assert_eq!(html.matches("class=\"zt-figure ").count(), 1, "{html}");
+        assert!(html.contains("<span class=\"zt-figcaption\">Before nested after</span>"), "{html}");
+    }
+
+    #[test]
+    fn artifact_captions_join_soft_and_hard_line_breaks_with_spaces() {
+        let (_temp, snapshot) = snapshot();
+        let digest = "ab".repeat(32);
+        let html = render_markdown(
+            &format!("![First\nsecond  \nthird](artifact:{digest})"),
+            &snapshot,
+            &Charts::default(),
+        );
+        assert!(html.contains("<span class=\"zt-figcaption\">First second third</span>"), "{html}");
+    }
+
+    #[test]
+    fn artifact_captions_with_pipes_keep_their_table_cell_and_image_index() {
+        let (_temp, snapshot) = snapshot();
+        let digest = "ab".repeat(32);
+        let body = format!("| Image | Value |\n| --- | --- |\n| ![A|B](artifact:{digest}) | val |");
+        assert_eq!(protect_table_pipes(&body), body.replace("A|B", "A\\|B"));
+        let html = render_markdown(&body, &snapshot, &Charts::default());
+        assert_eq!(html.matches("<td>").count(), 2, "{html}");
+        assert!(html.contains("<td>val</td>"), "{html}");
+        assert!(html.contains(&format!(
+            "<span class=\"zt-figure inline\" data-artifact=\"{digest}\" data-image-index=\"0\">"
+        )), "{html}");
+        assert!(html.contains("<span class=\"zt-figcaption\">A|B</span>"), "{html}");
+    }
+
+    #[test]
+    fn reference_artifact_captions_with_pipes_keep_their_table_cell_and_image_index() {
+        let (_temp, snapshot) = snapshot();
+        let digest = "ab".repeat(32);
+        let body = format!(
+            "| Image | Value |\n| --- | --- |\n| ![A|B][fig] | val |\n\n[fig]: artifact:{digest}"
+        );
+        assert_eq!(protect_table_pipes(&body), body.replace("A|B", "A\\|B"));
+        let html = render_markdown(&body, &snapshot, &Charts::default());
+        assert_eq!(html.matches("<th>").count(), 2, "{html}");
+        assert_eq!(html.matches("<td>").count(), 2, "{html}");
+        assert!(html.contains("<td>val</td>"), "{html}");
+        assert!(html.contains(&format!(
+            "<span class=\"zt-figure inline\" data-artifact=\"{digest}\" data-image-index=\"0\">"
+        )), "{html}");
+        assert!(html.contains("<span class=\"zt-figcaption\">A|B</span>"), "{html}");
+    }
+
+    #[test]
+    fn card_preprocessors_preserve_literal_bangs() {
+        let math = r"Preamble! \( n! \) `\(code!\)` \[ m! \] \![escaped]";
+        let table = "| `code!|!` | $|x!|$ |\r\n| --- | --- |\r\n\nOutside!";
+        let chart = "Before!\r\n\r\n<div title=\"!\">\r\n\r\n![Image!](/test.png)\r\n</div>\r\n\r\nAfter!";
+        for (input, output, expected) in [
+            (math, normalize_math_delimiters(math), r"Preamble! $n!$ `\(code!\)` $$m!$$ \![escaped]"),
+            (table, protect_table_pipes(table), "| `code!\\|!` | $\\|x!\\|$ |\r\n| --- | --- |\r\n\nOutside!"),
+            (chart, fence_html_charts(chart), "Before!\r\n\r\n```chart\n<div title=\"!\">\r\n\r\n![Image!](/test.png)\r\n</div>\n```\n\r\nAfter!"),
+        ] {
+            assert_eq!(output, expected);
+            assert_eq!(bang_offsets(input).len(), bang_offsets(&output).len());
+        }
+    }
+
+    #[test]
+    fn artifact_rendering_matches_duplicate_occurrences_and_uses_line_layout() {
+        let (_temp, snapshot) = snapshot();
+        let digest = "ab".repeat(32);
+        let body = format!(
+            "Punctuation! \\( n! \\).\n\n  ![First!](artifact:{digest}) \t\r\n\nText ![Second](artifact:{digest}) after.\n\n![**Rich**](artifact:{digest})",
+        );
+        let html = render_markdown(&body, &snapshot, &Charts::default());
+        assert!(html.contains(&format!("class=\"zt-figure block\" data-artifact=\"{digest}\" data-image-index=\"0\"><img src=\"/artifact/{digest}\" alt=\"First!\"")), "{html}");
+        assert!(html.contains(&format!("class=\"zt-figure inline\" data-artifact=\"{digest}\" data-image-index=\"1\"><img src=\"/artifact/{digest}\" alt=\"Second\"")), "{html}");
+        assert_eq!(html.matches("data-image-index=").count(), 2, "{html}");
+
+        let portable = Portable::new("0").render(&body, &snapshot);
+        assert_eq!(portable.matches("zt-figure block").count(), 2, "{portable}");
+        assert_eq!(portable.matches("zt-figure inline").count(), 1, "{portable}");
+        assert!(!portable.contains("data-image-index"), "{portable}");
+    }
+
+    #[test]
+    fn artifact_after_fenced_raw_chart_keeps_its_authored_index() {
+        let (_temp, snapshot) = snapshot();
+        let digest = "ab".repeat(32);
+        // The blank line ends the raw CommonMark HTML block, so the authored parser sees both
+        // images. The GUI fences the entire div and renders only the second image as a figure.
+        let body = format!("<div>\n\n![Hidden!](artifact:{digest})\n</div>\n\n![Visible](artifact:{digest})\n");
+        assert_eq!(zt_check::markdown_images::occurrences(&body).len(), 2);
+        let html = render_markdown(&body, &snapshot, &Charts::default());
+        assert!(html.contains("class=\"zt-chart\""), "{html}");
+        assert!(html.contains("data-image-index=\"1\""), "{html}");
+        assert_eq!(html.matches("data-image-index=").count(), 1, "{html}");
     }
 
     #[test]

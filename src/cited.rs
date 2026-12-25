@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use zt_check::markdown_images::without_images_or_definitions;
 
 use crate::CardType;
 
@@ -30,10 +31,15 @@ pub(crate) struct Row {
 /// The rows of a Cited list body: the first Markdown table whose header names `编号` and `文献`.
 /// The other columns are read by their header names, so a missing column reads as empty.
 pub(crate) fn table(body: &str) -> Vec<Row> {
+    let projected = without_images_or_definitions(body);
     let mut header: Option<Vec<String>> = None;
     let mut rows = Vec::new();
-    for line in body.lines() {
+    for (raw, line) in body.lines().zip(projected.lines()) {
         let line = line.trim();
+        // A masked image or reference definition does not end a table.
+        if line.is_empty() && !raw.trim().is_empty() {
+            continue;
+        }
         if !line.starts_with('|') {
             if header.is_some() && !rows.is_empty() {
                 break;
@@ -80,6 +86,7 @@ fn cells(line: &str) -> Vec<String> {
 
 /// The list row a Cited Card names in its source line (`参考文献第 n 条`), if any.
 pub(crate) fn named_row(body: &str) -> Option<usize> {
+    let body = without_images_or_definitions(body);
     let start = body.rfind("参考文献第")? + "参考文献第".len();
     let digits: String = body[start..]
         .trim_start()
@@ -265,6 +272,22 @@ pub(crate) fn structure(conn: &Connection, at: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_captions_do_not_supply_table_cells_or_reference_numbers() {
+        let figure = format!("![| 编号 | 文献 | 参考文献第 99 条 |](artifact:{})", "a".repeat(64));
+        let body = format!(
+            "{figure}\n\n| 编号 | 文献 | 年份 | 引用处 | 关系 |\n| --- | --- | --- | --- | --- |\n| 1 | {figure} A. Title. | 2017 | §1 | 依赖 |\n{figure}\n| 2 | B. Other. | 2009a | §2 | 背景 |"
+        );
+        let rows = table(&body);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].entry, "A. Title.");
+        assert_eq!(rows[0].year, "2017");
+        assert_eq!(rows[1].row, 2);
+        assert_eq!(rows[1].entry, "B. Other.");
+        assert_eq!(named_row(&figure), None);
+        assert_eq!(named_row(&format!("来源：[[book]] 参考文献第 2 条 {figure}")), Some(2));
+    }
 
     #[test]
     fn the_table_is_read_by_its_header_names_and_the_named_row_by_its_source_line() {

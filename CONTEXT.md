@@ -70,7 +70,7 @@ HTML in a Card body that the GUI shows as a figure: a ```` ```chart ```` fence, 
 _Avoid_: Widget, embed, diagram card
 
 **Artifact**:
-An image a Card shows: a figure, table, or cover taken from a Scholar Archive Work's Markdown. A Card shows it with `![caption](artifact:<sha256>)`, where the address is the SHA-256 of the image's bytes. ZET keeps the bytes once, in the archive's `artifacts/` folder, beside a record of where they came from; an artifact belongs to no Card, never changes, and stays when the Scholar Archive moves or drops its copy. A Card may show only artifacts ZET holds.
+An image a Card body shows with `![caption](artifact:<sha256>)`. The GUI can upload a local image, the owner can run `zt artifact add`, and an MCP client can call `store_artifact`. ZET also takes figures from Scholar Archive. It verifies the image and keeps the bytes once in the archive's `artifacts/` folder, addressed by their SHA-256. When the same bytes arrive from both origins, Scholar Archive provenance takes precedence over local provenance. The image belongs to the archive and can appear in several Cards. Removing a reference leaves the image available until an explicit, confirmed `zt artifact prune` moves it out of the store.
 _Avoid_: Attachment, asset, embed, image card
 
 **Explanation**:

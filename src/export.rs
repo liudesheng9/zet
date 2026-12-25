@@ -39,8 +39,9 @@ const USAGE: &str = "usage: zt export <tree> [--out <folder>]";
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let (tree, out) = parse_args(args)?;
     let root = crate::require_service_up()?;
+    let artifact_lock = crate::artifact::lock_shared(&root)?;
     let snapshot = Snapshot::read(&root)?;
-    let written = write(&root, &snapshot, &tree, out)?;
+    let written = write_locked(&root, &snapshot, &tree, out, artifact_lock)?;
     println!(
         "exported {} cards of {} to {} ({:.1} MB)",
         written.cards,
@@ -74,6 +75,18 @@ pub(crate) fn write(
     tree: &str,
     out: Option<PathBuf>,
 ) -> Result<Written> {
+    // The GUI supplies its cached Snapshot. The coordinate read checks its revision under this lock.
+    let artifact_lock = crate::artifact::lock_shared(root)?;
+    write_locked(root, snapshot, tree, out, artifact_lock)
+}
+
+fn write_locked(
+    root: &Path,
+    snapshot: &Snapshot,
+    tree: &str,
+    out: Option<PathBuf>,
+    artifact_lock: crate::artifact::ArtifactLock,
+) -> Result<Written> {
     let tree = coord::Handle::parse(tree)
         .filter(|handle| handle.local.is_some())
         .and_then(|_| snapshot.by_address.get(snapshot.canonical(tree)))
@@ -96,7 +109,7 @@ pub(crate) fn write(
     });
     let existing_empty = existing_empty_folder(&folder)?;
 
-    let export = collect_tree(root, snapshot, &tree, &root_address, seconds)?;
+    let export = collect_tree(root, snapshot, &tree, &root_address, seconds, artifact_lock)?;
     let viewer = portable_viewer();
     let cards = serde_json::to_vec(&export.document)?;
     publish(&folder, existing_empty, &cards, viewer.as_bytes())?;
@@ -176,11 +189,12 @@ fn collect_tree(
     tree_key: &str,
     root_address: &str,
     seconds: u64,
+    artifact_lock: crate::artifact::ArtifactLock,
 ) -> Result<Export> {
     let capture = CoordinateCapture::read(&crate::open_existing_db(root)?, snapshot, tree_key)?;
     match capture {
-        Some(capture) => collect_coordinates(root, snapshot, &capture, seconds),
-        None => collect(root, snapshot, tree_key, root_address, seconds),
+        Some(capture) => collect_coordinates(root, snapshot, &capture, seconds, artifact_lock),
+        None => collect(root, snapshot, tree_key, root_address, seconds, artifact_lock),
     }
 }
 
@@ -190,6 +204,7 @@ fn collect(
     tree: &str,
     root_address: &str,
     seconds: u64,
+    artifact_lock: crate::artifact::ArtifactLock,
 ) -> Result<Export> {
     let members: Vec<&Card> = snapshot
         .cards
@@ -217,8 +232,7 @@ fn collect(
     let models = models_value(snapshot, heads, &inside);
     let broken = broken_links(snapshot, members);
     let (charts, figures) = portable.gathered();
-    let (mut artifacts, missing) = artifacts(root, &figures);
-    add_explanations(root, &mut artifacts);
+    let (artifacts, missing) = stage_figures(root, &figures, artifact_lock);
     let root_card = &snapshot.by_address[root_address];
     let outside: Vec<Value> = outside
         .into_iter()
@@ -468,6 +482,18 @@ fn visit<'a>(
     }
 }
 
+fn stage_figures(
+    root: &Path,
+    figures: &BTreeSet<String>,
+    artifact_lock: crate::artifact::ArtifactLock,
+) -> (BTreeMap<String, Value>, usize) {
+    let (mut held, missing) = artifacts(root, figures);
+    let sources = scholar_sources(root, &held);
+    drop(artifact_lock);
+    add_explanations(sources, &mut held);
+    (held, missing)
+}
+
 /// Each figure once, as base64, with how many the archive does not hold.
 fn artifacts(root: &Path, figures: &BTreeSet<String>) -> (BTreeMap<String, Value>, usize) {
     let mut held = BTreeMap::new();
@@ -486,16 +512,22 @@ fn artifacts(root: &Path, figures: &BTreeSet<String>) -> (BTreeMap<String, Value
     (held, missing)
 }
 
-/// A portable export has no Scholar Archive, so each figure's explanation goes with it. Figures
-/// with no recorded source ask nothing; the export stands without the texts the archive cannot give.
-fn add_explanations(root: &Path, artifacts: &mut BTreeMap<String, Value>) {
-    let sources: Vec<(String, u64, String)> = artifacts
+/// Capture the provenance of the staged figures while their artifact lock is still held.
+fn scholar_sources(root: &Path, artifacts: &BTreeMap<String, Value>) -> Vec<(String, u64, String)> {
+    artifacts
         .keys()
         .filter_map(|digest| {
             let source = crate::artifact::source(root, digest)?;
+            if !crate::artifact::is_scholar_source(&source) {
+                return None;
+            }
             Some((digest.clone(), source["file_id"].as_u64()?, source["path"].as_str()?.to_string()))
         })
-        .collect();
+        .collect()
+}
+
+/// Attach the available explanations after releasing the artifact lock.
+fn add_explanations(sources: Vec<(String, u64, String)>, artifacts: &mut BTreeMap<String, Value>) {
     if sources.is_empty() {
         return;
     }
@@ -683,6 +715,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_bmp_and_static_svg_export_without_scholar_sources() -> Result<()> {
+        use crate::artifact;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        crate::initialize_database(root)?;
+        let mut bmp = [0; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        for (offset, byte) in [(2, 58), (10, 54), (14, 40), (18, 1), (22, 1), (26, 1), (28, 24), (34, 4)] {
+            bmp[offset] = byte;
+        }
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>"#;
+        let bmp_digest = artifact::store(root, &bmp, &artifact::local_source())?;
+        let svg_digest = artifact::store(root, svg, &artifact::local_source())?;
+        let (address, _) = ops::create_topic(
+            root, crate::Access::Owner, Workspace::Human,
+            &format!("# Local images\n\n![Bitmap](artifact:{bmp_digest})\n\n![Vector](artifact:{svg_digest})\n\n![Bitmap again](artifact:{bmp_digest})"),
+        )?;
+        let lock = artifact::lock_shared(root)?;
+        let snapshot = Snapshot::read(root)?;
+        let export = collect_tree(root, &snapshot, crate::tree_id(&address), &address, 0, lock)?;
+        assert_eq!(export.missing, 0);
+        let held: BTreeMap<String, Value> = serde_json::from_value(export.document["artifacts"].clone())?;
+        assert_eq!(held.len(), 2);
+        assert!(scholar_sources(root, &held).is_empty());
+        assert_eq!(held[&bmp_digest], json!({ "type": "image/bmp", "base64": base64(&bmp) }));
+        assert_eq!(held[&svg_digest], json!({ "type": "image/svg+xml", "base64": base64(svg) }));
+        Ok(())
+    }
+
+    #[test]
     fn a_marker_line_ends_the_authored_text_and_a_mention_does_not() {
         assert_eq!(
             authored_text("# T\n\nbody\n\n<!-- zt:reverse-links -->\n## Reverse links\n\n- [[x]]\n"),
@@ -826,12 +889,16 @@ mod tests {
         }
 
         let snapshot = Snapshot::read(root)?;
-        let book = collect_tree(root, &snapshot, "Hart1995", "Hart1995", 0)?.document;
+        let book = collect_tree(
+            root, &snapshot, "Hart1995", "Hart1995", 0, crate::artifact::lock_shared(root)?,
+        )?.document;
         assert_eq!(book["version"], 4);
         assert_eq!(book["coordinates"].as_array().unwrap().len(), 1);
         assert!(book.get("connection_tree").is_none());
 
-        let export = collect_tree(root, &snapshot, "Hart1995~1", "Hart1995~1", 0)?.document;
+        let export = collect_tree(
+            root, &snapshot, "Hart1995~1", "Hart1995~1", 0, crate::artifact::lock_shared(root)?,
+        )?.document;
         assert_eq!(export["version"], 4);
         assert_eq!(export["tree"]["id"], "Hart1995~1");
         assert_eq!(export["connection_tree"]["stations"][2]["coord"], "Hart1995~1/2");
@@ -953,6 +1020,7 @@ fn collect_coordinates(
     snapshot: &Snapshot,
     capture: &CoordinateCapture,
     seconds: u64,
+    artifact_lock: crate::artifact::ArtifactLock,
 ) -> Result<Export> {
     let CoordinateCapture { shape, identities, edges } = capture;
     let tree = &shape.tree;
@@ -1126,8 +1194,7 @@ fn collect_coordinates(
         row["state"] = json!("broken in archive");
     }
     let (charts, figures) = portable.gathered();
-    let (mut artifacts, missing) = artifacts(root, &figures);
-    add_explanations(root, &mut artifacts);
+    let (artifacts, missing) = stage_figures(root, &figures, artifact_lock);
     let outside: Vec<Value> = outside
         .into_iter()
         .map(|(address, from)| json!({"address": address, "title": snapshot.title(&address), "from": from, "state": "outside this export"}))

@@ -571,12 +571,12 @@ fn paragraph_spans(body: &str, paragraph: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 fn owned_paragraph(
-    root: &Path,
     conn: &rusqlite::Connection,
     access: crate::Access,
     args: &Value,
     current: &str,
     changes: &mut crate::link_index::Changes,
+    cache: &mut BTreeMap<String, crate::artifact::ArtifactStatus>,
 ) -> Result<(Value, bool)> {
     for key in args
         .as_object()
@@ -727,7 +727,7 @@ fn owned_paragraph(
             body.clone()
         };
         written.replace_range(range, &inserted);
-        crate::artifact::require_present(root, &written)?;
+        crate::archive::require_artifacts_tx(conn, Some(&card.text), &written, Some(cache))?;
         accepted = crate::gate::check_proposed(
             conn,
             &crate::gate::Candidate::edit(
@@ -1308,6 +1308,8 @@ fn simulate(
 ) -> Result<Simulated> {
     let mut follow = track_moves.then(|| Follow::start(tx, items)).transpose()?;
     let mut changes = crate::link_index::Changes::default();
+    // Preview savepoints can roll back Card writes, but the edit lock holds throughout the batch.
+    let mut artifact_cache = BTreeMap::new();
     let mut gone = BTreeSet::new();
     let (mut replayed, mut written) = (0usize, 0usize);
     let mut made = BTreeSet::new();
@@ -1481,6 +1483,7 @@ fn simulate(
                 track_moves,
                 verified,
                 preview,
+                &mut artifact_cache,
             )
         };
         let outcome = if preview {
@@ -1860,6 +1863,7 @@ fn apply_item(
     track_moves: bool,
     verified: BTreeMap<&str, &Draft>,
     preview: bool,
+    artifact_cache: &mut BTreeMap<String, crate::artifact::ArtifactStatus>,
 ) -> Result<ItemOutcome> {
     let _rewrites = scope.rewrite_guard(tool);
     scope.check(conn, tool, &arguments, made)?;
@@ -1872,6 +1876,9 @@ fn apply_item(
     let card_output = has_card_output(tool, &arguments);
     let (mut result, wrote, tree, coord, coord_live_sources) = if tree_dispatch {
         let applied = crate::tree_ops::apply_tx(root, conn, access, tool, &arguments, changes)?;
+        if let Some(address) = &applied.created {
+            crate::ops::verify_inserted_card_artifacts(conn, address, Some(artifact_cache))?;
+        }
         let mut result = json!({
             "address": applied.address,
             "moved": applied.mapping,
@@ -1904,7 +1911,7 @@ fn apply_item(
         )
     } else if is_connection_batch_tool(tool) {
         let batch =
-            crate::connection::apply_batch_tx(root, conn, access, tool, &arguments, changes)?;
+            crate::connection::apply_batch_tx(conn, access, tool, &arguments, changes, artifact_cache)?;
         let mut result = batch.value;
         if result.get("address").and_then(Value::as_str).is_none() {
             result["address"] = json!(batch.address);
@@ -1953,12 +1960,12 @@ fn apply_item(
             && arguments.get("owned_paragraph").is_some()
         {
             owned_paragraph(
-                root,
                 conn,
                 access,
                 &arguments,
                 before.as_deref().expect("edit base"),
                 changes,
+                artifact_cache,
             )?
         } else {
             if tool == "edit_card" {
@@ -1968,7 +1975,9 @@ fn apply_item(
                 fields.remove("base_fingerprint");
                 fields.remove("base_receipt");
             }
-            crate::ops::write_card_as_into(root, conn, access, tool, &arguments, Some(&mut *changes))?
+            crate::ops::write_card_as_into_cached(
+                conn, access, tool, &arguments, Some(&mut *changes), Some(artifact_cache),
+            )?
         };
         if wrote && track_moves && result.get("moved").is_none() {
             let at = result["address"]

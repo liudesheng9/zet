@@ -127,7 +127,9 @@ flowchart TD
 
 ### Session commands
 
-The command bar takes bare words; the line is split on whitespace (so quotes are literal text: `t "Quoted Topic"` makes a Topic titled `"Quoted Topic"`). A first token that matches no command gives `unknown session command: <first token>` (so `zt e` gives `unknown session command: zt`). A known command with the wrong arguments gives its `usage:` line or, for the argument-less commands `root`, `ls`, `stats`, `status`, `lsbk`, `help`, `q`, `l`, `n`, `b`, `e`, `del`, `ins`, also `unknown session command: <name>`. Commands that need a Card fail at ROOT with `<cmd> needs a Card; use go <target> first`.
+The command bar takes bare words. Most commands split the line on whitespace and treat quotes as literal text, so `t "Quoted Topic"` makes a Topic titled `"Quoted Topic"`. A first token that matches no command gives `unknown session command: <first token>` (so `zt e` gives `unknown session command: zt`). A known command with the wrong arguments gives its `usage:` line or, for the argument-less commands `root`, `ls`, `stats`, `status`, `lsbk`, `help`, `q`, `l`, `n`, `b`, `e`, `del`, `ins`, also `unknown session command: <name>`. Commands that need a Card fail at ROOT with `<cmd> needs a Card; use go <target> first`.
+
+`artifact add <file> [--caption <text>]` accepts single or double quotes around the file path and caption. For example, `artifact add "local images/chart.png" --caption "Baseline estimates"` stores the image and displays its Markdown for copying into a Card (`src/session/command.rs`).
 
 "Offered" is the help context (`Availability`): ROOT, Tree root, Regular. It filters `help` only; the operations themselves refuse what does not apply (for example `b` on a Tree root).
 

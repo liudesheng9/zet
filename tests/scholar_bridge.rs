@@ -20,7 +20,11 @@ use tempfile::TempDir;
 
 const SECRET: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const DOCUMENT: &str = "# Fixture paper\n\nExact Unicode: α，β.";
-const FIGURE: &[u8] = b"\x89PNG\r\n\x1a\nfixture figure";
+const FIGURE: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\
+    \x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\
+    \x10\x49\x44\x41\x54\x78\x01\x01\x05\x00\xfa\xff\x00\x00\x00\x00\xff\x01\
+    \x04\x01\x00\x79\x7e\x5e\x31\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\
+    \x82";
 const FIGURE_PATH: &str = "nber/paper_mineru/images/one.png";
 
 fn hex(bytes: &[u8]) -> String {
@@ -441,7 +445,7 @@ fn a_card_shows_a_figure_only_after_zet_keeps_it_from_the_archive() {
     assert_eq!(kept["sha256"], digest);
     assert_eq!(
         kept["markdown"],
-        format!("![FIGURE 1: GROWTH (REWEIGHTED)](artifact:{digest})")
+        format!("![FIGURE 1: GROWTH &#91;REWEIGHTED&#93;](artifact:{digest})")
     );
     assert_eq!(kept["work_id"], 42);
     let stored = root.join("artifacts").join(format!("{digest}.png"));

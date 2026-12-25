@@ -11,6 +11,7 @@
 
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use zt_check::markdown_images::without_images_or_definitions;
 
 use super::{RelationKind, read_links};
 
@@ -23,13 +24,17 @@ pub(crate) struct PartView<'a> {
     pub(crate) facet: &'a dyn Fn(&str) -> Option<String>,
     pub(crate) title: &'a dyn Fn(&str) -> String,
     pub(crate) body: &'a dyn Fn(&str) -> String,
-    pub(crate) rests_on: &'a dyn Fn(&str) -> Vec<String>,
+    pub(crate) rests_on: &'a dyn Fn(&str, &str) -> Vec<String>,
 }
 
 impl PartView<'_> {
-    /// Read the authored relation used by the specification variant check.
+    fn content(&self, at: &str) -> String {
+        without_images_or_definitions(&(self.body)(at)).into_owned()
+    }
+
+    /// Read specification relations from the part's prose.
     fn relaxes(&self, at: &str) -> impl Iterator<Item = String> {
-        read_links(&(self.body)(at), str::to_string)
+        read_links(&self.content(at), str::to_string)
             .into_iter()
             .filter(move |read| read.kind == RelationKind::Relaxes && read.target != at)
             .map(|read| read.target)
@@ -68,7 +73,7 @@ pub(crate) fn faults(
 ) -> Faults {
     let role = |at: &str| (view.facet)(at).as_deref().and_then(role_of);
     let has = |at: &str, wanted: &[EmpiricalRole]| {
-        (view.rests_on)(at)
+        (view.rests_on)(at, &view.content(at))
             .iter()
             .any(|target| {
                 target != at
@@ -160,7 +165,7 @@ pub(crate) fn faults(
         .cloned();
     let mut names = Vec::new();
     for at in &tables {
-        for name in table_names(&(view.body)(at)) {
+        for name in table_names(&view.content(at)) {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -171,7 +176,7 @@ pub(crate) fn faults(
             continue;
         }
         let mut seen = Vec::new();
-        for formula in display_formulas(&(view.body)(at)) {
+        for formula in display_formulas(&view.content(at)) {
             for symbol in symbols(&formula) {
                 if !names.contains(&symbol) && !seen.contains(&symbol) {
                     seen.push(symbol);
@@ -275,13 +280,7 @@ mod tests {
             }
             .to_string()
         };
-        let rests_on = |at: &str| {
-            read_links(&body(at), str::to_string)
-                .into_iter()
-                .filter(|read| read.kind == RelationKind::RestsOn)
-                .map(|read| read.target)
-                .collect()
-        };
+        let rests_on = |at: &str, body: &str| crate::model::rests_on_targets(at, body, &str::to_string);
         let view = PartView { facet: &facet, title: &str::to_string, body: &body, rests_on: &rests_on };
         faults("head", &main, &in_range, &in_range, &view)
     }
@@ -302,6 +301,17 @@ mod tests {
     fn an_empirical_variant_needs_another_specification_in_the_model() {
         for body in ["放宽 [[data]]。", "放宽 [[external]]。", "放宽 [[variant]]。", "对照 [[baseline]]。"] {
             let report = variant_faults(body);
+            assert_eq!(report.spec_unbound.len(), 2, "{body}");
+            assert_eq!(report.spec_unbound[1]["address"], "variant");
+        }
+    }
+
+    #[test]
+    fn a_legacy_image_caption_does_not_bind_a_specification_variant() {
+        for (word, kind) in [("放宽", RelationKind::Relaxes), ("依赖", RelationKind::RestsOn)] {
+            let body = format!("![{word} [[baseline]]](artifact:{})", "a".repeat(64));
+            assert!(read_links(&body, str::to_string).iter().any(|read| read.kind == kind));
+            let report = variant_faults(&body);
             assert_eq!(report.spec_unbound.len(), 2, "{body}");
             assert_eq!(report.spec_unbound[1]["address"], "variant");
         }

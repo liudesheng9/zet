@@ -7,6 +7,9 @@
 //   ZT_RACE_TARGET, ZT_RACE_FLAG, ZT_RACE_LINE   once (no flag file yet), before the first edit_card
 //       of the Card ZT_RACE_TARGET, append ZT_RACE_LINE to that Card, as a parallel digest stage would
 //       between a compiler's read and its write; then create the flag file.
+//   ZT_SEAM_BATCH   the race and the read fault also apply to a carrier edit inside `apply_batch`, and
+//       ZT_FAIL_CARD also fails a get_cards that asks for that Card: the Bridge apply writes and
+//       verifies in bulk.
 //   ZT_RACE_AFTER_READ   (see above) the injected edit happens before an addressed read is
 //       forwarded, so the read already sees it.
 //   ZT_RACE_AFTER_BULK_REPLY, with ZT_RACE_TARGET/ZT_RACE_LINE/ZT_RACE_FLAG   once, AFTER an
@@ -198,12 +201,15 @@ async function handle(line) {
   if (tool === 'export_titles' && env.ZT_FAIL_EXPORT_TITLES) return send(fault(message.id, 'simulated unavailable title export'))
   if (tool === 'get_model' && env.ZT_FAIL_MODEL && at.at === env.ZT_FAIL_MODEL) return send(fault(message.id, 'simulated unavailable model'))
   if (tool === 'get_tree_models' && env.ZT_FAIL_MODEL && (!Array.isArray(at.heads) || at.heads.includes(env.ZT_FAIL_MODEL))) return send(fault(message.id, 'simulated unavailable model'))
+  const batchEdits = env.ZT_SEAM_BATCH && tool === 'apply_batch' && !at.preview
+    ? (at.items || []).filter(item => item.tool === 'edit_card').map(item => item.arguments && item.arguments.at) : []
+  if (env.ZT_SEAM_BATCH && tool === 'get_cards' && flag(env.ZT_FAIL_FLAG) && (at.addresses || []).includes(env.ZT_FAIL_CARD)) return send(fault(message.id, 'simulated unavailable target after persistence'))
   if (tool === 'get_card' && flag(env.ZT_FAIL_FLAG) && at.at === env.ZT_FAIL_CARD) return send(fault(message.id, 'simulated unavailable target after persistence'))
-  if (tool === 'edit_card' && env.ZT_RACE_TARGET && at.at === env.ZT_RACE_TARGET && env.ZT_RACE_FLAG && !flag(env.ZT_RACE_FLAG)) {
+  if (env.ZT_RACE_TARGET && ((tool === 'edit_card' && at.at === env.ZT_RACE_TARGET) || batchEdits.includes(env.ZT_RACE_TARGET)) && env.ZT_RACE_FLAG && !flag(env.ZT_RACE_FLAG)) {
     fs.writeFileSync(env.ZT_RACE_FLAG, '')
-    const read = await call('get_card', { at: at.at })
+    const read = await call('get_card', { at: env.ZT_RACE_TARGET })
     const card = JSON.parse(read.result.content.map(c => c.text).join('\n'))
-    await call('edit_card', { at: at.at, body: card.body.trimEnd() + '\n\n' + env.ZT_RACE_LINE })
+    await call('edit_card', { at: env.ZT_RACE_TARGET, body: card.body.trimEnd() + '\n\n' + env.ZT_RACE_LINE })
   }
   if (tool === 'apply_batch' && !at.preview && env.ZT_FAIL_BATCH_BEFORE_WRITE) return send(fault(message.id, 'injected failure before the archive write'))
   if (tool === 'apply_batch' && !at.preview && env.ZT_HANG_BATCH_BEFORE_WRITE_FLAG && !flag(env.ZT_HANG_BATCH_BEFORE_WRITE_FLAG)) await hangBatch(env.ZT_HANG_BATCH_BEFORE_WRITE_FLAG)
@@ -268,7 +274,7 @@ async function handle(line) {
     const card = JSON.parse(read.result.content.map(c => c.text).join('\n'))
     await call('edit_card', { at: env.ZT_RACE_TARGET, body: card.body.trimEnd() + '\n\n' + env.ZT_RACE_LINE })
   }
-  if (tool === 'edit_card' && env.ZT_FAIL_AFTER_EDIT && at.at === env.ZT_FAIL_AFTER_EDIT && env.ZT_FAIL_FLAG && !failed(reply)) fs.writeFileSync(env.ZT_FAIL_FLAG, '')
+  if (env.ZT_FAIL_AFTER_EDIT && ((tool === 'edit_card' && at.at === env.ZT_FAIL_AFTER_EDIT) || batchEdits.includes(env.ZT_FAIL_AFTER_EDIT)) && env.ZT_FAIL_FLAG && !failed(reply)) fs.writeFileSync(env.ZT_FAIL_FLAG, '')
   if (env.ZT_LOCK_TREE && env.ZT_LOCK_FLAG && !flag(env.ZT_LOCK_FLAG) && !failed(reply)
       && (!env.ZT_LOCK_AFTER_TOOL || tool === env.ZT_LOCK_AFTER_TOOL)) {
     lockCalls += 1

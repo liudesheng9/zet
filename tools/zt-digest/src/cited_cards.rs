@@ -589,10 +589,12 @@ fn render(book: &Book, row: &Value, item: &Value) -> (String, String) {
 /// The book's own titles are never reworded (atkinson2015lectures: `公司税的影响`, `资本课税的归宿`, where the
 /// Term list avoids 公司税 and 资本课税), so only the writer's text counts.
 ///
-/// A title that opens on a letter label (`A. 聘任时点匹配质量的差异`, bedford2026learning) makes the checker's
-/// snippet start after the label, so the snippet no longer opens on `引用处：`. Such a snippet counts as a
-/// title when every piece (between `、`, before `（`) that holds the word stands inside one of the book's
-/// own section titles.
+/// A title that opens on a letter or numeric label (`A. 聘任时点匹配质量的差异`, bedford2026learning;
+/// `3.3.1. 股价驱动动机`, graham2005economic) makes the checker's snippet start after the label, so the
+/// snippet no longer opens on `引用处：`. Such a snippet counts as a title when every piece (between `、`,
+/// before `（`) that holds the word either stands strictly inside one of the book's own section titles or
+/// equals a section title's post-label body inside a `引用处：` tail snippet (`（共 ` or a sibling title
+/// prefix across `、`).
 fn only_in_section_title(message: &str, titles: &[String]) -> bool {
     let Some(word) = message.split('`').nth(1) else {
         return false;
@@ -606,13 +608,25 @@ fn only_in_section_title(message: &str, titles: &[String]) -> bool {
     if let Some((_, written)) = line.split_once("行）：") {
         return !written.contains(word);
     }
-    let pieces: Vec<&str> = line
+    fn heading_body(t: &str) -> &str {
+        t.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | ' ' | '-' | '—' | '–'))
+            .trim()
+    }
+    let all_pieces: Vec<&str> = line
         .split('、')
         .map(|p| p.split('（').next().unwrap_or("").trim())
-        .filter(|p| p.contains(word))
+        .filter(|p| !p.is_empty())
         .collect();
+    let pieces: Vec<&str> = all_pieces.iter().copied().filter(|p| p.contains(word)).collect();
+    let at_line_tail = line.contains("（共 ")
+        || all_pieces
+            .iter()
+            .any(|other| !other.contains(word) && titles.iter().any(|t| t.starts_with(other)));
     !pieces.is_empty()
-        && pieces.iter().all(|p| p.chars().count() >= word.chars().count() + 2 && titles.iter().any(|t| t.contains(p)))
+        && pieces.iter().all(|p| {
+            (p.chars().count() >= word.chars().count() + 2 && titles.iter().any(|t| t.contains(p)))
+                || (at_line_tail && titles.iter().any(|t| heading_body(t) == *p))
+        })
 }
 
 /// The faults of one draft item: C3 against the source, then the zt-check rules on the render.
@@ -1141,5 +1155,19 @@ mod tests {
         assert_eq!(item["locations"][0], json!({ "line": 3, "use": "本书用它说明谈判。", "see": "tiny2026/7|a" }));
         assert_eq!(item["locations"][1], json!({ "line": 9, "use": "再次引用。" }));
         assert!(parse_card("标题", "不是文献引用卡。").is_none());
+    }
+
+    #[test]
+    fn only_in_section_title_handles_numeric_prefix_exact_body_matches() {
+        let titles = vec![
+            "3.3.1. 股价驱动动机".to_string(),
+            "3.3.5. 债券契约".to_string(),
+            "4.4. 信息披露".to_string(),
+        ];
+        assert!(only_in_section_title("uses `股价驱动动机` for `股价动机`: 股价驱动动机（共 2 处）", &titles));
+        assert!(only_in_section_title("uses `股价驱动动机` for `股价动机`: 股价驱动动机、4.4.", &titles));
+        assert!(only_in_section_title("uses `债券契约` for `债务契约`: 债券契约（共 4 处）", &titles));
+        assert!(!only_in_section_title("uses `股价驱动动机` for `股价动机`: 作者检验股价驱动动机。", &titles));
+        assert!(!only_in_section_title("uses `债券契约` for `债务契约`: 债券契约与股权激励。", &titles));
     }
 }

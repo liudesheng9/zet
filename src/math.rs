@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use zt_check::markdown_images::without_images_or_definitions;
 
 use crate::link::{LinkBody, LinkForm};
 use crate::model::{self, Emphasis, Facet, Level, ModelIndex, RelationKind};
@@ -234,6 +235,7 @@ pub(crate) fn labels(body: &str) -> Vec<String> {
 }
 
 fn named_labels(text: &str, parenthesized: bool) -> Vec<String> {
+    let text = without_images_or_definitions(text);
     let mut found = Vec::<String>::new();
     let bytes = text.as_bytes();
     for (start, &byte) in bytes.iter().enumerate() {
@@ -262,7 +264,8 @@ fn named_labels(text: &str, parenthesized: bool) -> Vec<String> {
 /// prerequisite, a motivating example) cite a unit and never enrol it. Both directions of
 /// membership read this (docs/math-digest-redesign-proposal.md §3.6).
 fn theory_members(body: &str) -> Option<Vec<String>> {
-    let mut lines = model::named_section_lines(body, &["结构", "structure"])?;
+    let body = without_images_or_definitions(body);
+    let mut lines = model::named_section_lines(&body, &["结构", "structure"])?;
     // The card's `来源：` line names the book, not a member.
     lines.retain(|line| !line.trim_start().starts_with("来源"));
     Some(model::line_targets(&lines))
@@ -270,7 +273,8 @@ fn theory_members(body: &str) -> Option<Vec<String>> {
 
 /// Ordinary Links in a named section, in the order they appear outside fenced code.
 fn section_links(body: &str, names: &[&str]) -> Vec<String> {
-    model::line_targets(&model::named_section_lines(body, names).unwrap_or_default())
+    let body = without_images_or_definitions(body);
+    model::line_targets(&model::named_section_lines(&body, names).unwrap_or_default())
 }
 
 struct TheoryEntry {
@@ -384,11 +388,12 @@ impl View<'_> {
     fn reads(&self, at: &str) -> Vec<IndexedLink> {
         memo_entry(&self.index.links_by_source, at)
             .get_or_init(|| {
-                let body = self.body(at);
-                let Ok(links) = LinkBody::parse(body) else {
+                // These Links define the unit's premises and study order.
+                let body = without_images_or_definitions(self.body(at));
+                let Ok(links) = LinkBody::parse(&body) else {
                     return Vec::new();
                 };
-                model::read_link_kinds_from_parsed(body, &links)
+                model::read_link_kinds_from_parsed(&body, &links)
                     .map(|(target, kind, form)| IndexedLink {
                         target: (self.resolve)(target),
                         kind,
@@ -508,7 +513,7 @@ fn part_labels(view: &View<'_>, head: &str) -> BTreeMap<String, Vec<String>> {
         .chain(parts.iter().map(String::as_str))
         .map(|at| {
             let facet = view.by_address[at].facet.as_ref().map_or("", Facet::id);
-            let text = format!("{facet} {} {}", view.title(at), view.body(at));
+            let text = format!("{facet} {}\n\n{}", view.title(at), view.body(at));
             (at.to_string(), named_labels(&text, false))
         })
         .collect::<BTreeMap<_, _>>();
@@ -1339,6 +1344,20 @@ mod tests {
         assert_eq!(section_links(theory, &["主要结果"]), ["b/4|d", "b/4|e"]);
         assert_eq!(section_links(theory, &["对象"]), ["b/4|b"]);
         assert_eq!(section_links(theory, &["结构"]), ["b/4|c"]);
+    }
+
+    #[test]
+    fn image_captions_do_not_supply_math_labels_or_theory_members() {
+        let figure = format!("![(H1) (C1) $f$ 依赖 [[b/5|b]]](artifact:{})", "a".repeat(64));
+        assert!(labels(&figure).is_empty());
+        assert!(named_labels(&figure, false).is_empty());
+        let statement = format!("{figure} (H1) $f$ 连续。");
+        assert_eq!(labels(&statement), ["H1"]);
+        assert_eq!(named_labels(&statement, false), ["H1"]);
+
+        let theory = format!("## 结构\n- {figure}\n- [[b/5|a]]");
+        assert_eq!(theory_members(&theory).unwrap(), ["b/5|a"]);
+        assert_eq!(section_links(&theory, &["结构"]), ["b/5|a"]);
     }
 
     #[test]

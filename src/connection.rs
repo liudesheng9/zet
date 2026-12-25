@@ -305,7 +305,6 @@ pub(crate) fn run_scoped(
         }
     }
     let mut ctx = Ctx {
-        root,
         conn: &tx,
         access,
         tool,
@@ -367,7 +366,6 @@ pub(crate) fn run_scoped(
 }
 
 struct Ctx<'a> {
-    root: &'a Path,
     conn: &'a Connection,
     access: Access,
     tool: &'a str,
@@ -419,20 +417,7 @@ fn write(ctx: &mut Ctx) -> Result<Value> {
             ctx.args,
             ctx.changes.dirty_trees_mut(),
             &mut |word, lines, effects| {
-                let plan = confirm_plan(
-                    ctx.conn,
-                    ctx.tool,
-                    ctx.args,
-                    ctx.revision,
-                    word,
-                    lines,
-                    effects,
-                )?;
-                if plan.is_none() {
-                    let title = ctx.args["title"].as_str().unwrap_or_default();
-                    require_root_artifacts(ctx.root, title, "")?;
-                }
-                Ok(plan)
+                confirm_plan(ctx.conn, ctx.tool, ctx.args, ctx.revision, word, lines, effects)
             },
         )
         .map(|value| {
@@ -1427,6 +1412,9 @@ pub(crate) fn create_tree_tx(
         given => given,
     };
     let text = crate::compose_card_text(title, body, "");
+    let parsed = crate::parse_card_text(&text)?;
+    crate::archive::refuse_new_card_title_artifacts(None, &parsed.title, &text)?;
+    crate::archive::require_artifacts_tx(conn, None, &text, None)?;
     let accepted = crate::gate::check_proposed(
         conn,
         &crate::gate::Candidate::create(
@@ -1438,7 +1426,6 @@ pub(crate) fn create_tree_tx(
             None,
         ),
     )?;
-    let parsed = crate::parse_card_text(&text)?;
     let restatement = i64::from(crate::entry::is_restatement_entry(&parsed.body));
     let text = crate::compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
     conn.execute(
@@ -1484,11 +1471,6 @@ pub(crate) fn create_tree_tx(
     Ok(value)
 }
 
-fn require_root_artifacts(root: &Path, title: &str, body: &str) -> Result<()> {
-    let text = crate::compose_card_text(title.trim(), body, "");
-    crate::artifact::require_present(root, &text)
-}
-
 fn create_tree(ctx: &mut Ctx) -> Result<Value> {
     let workspace = match opt_str(ctx.args, "workspace")? {
         Some(w) => Workspace::parse(w)?,
@@ -1499,7 +1481,6 @@ fn create_tree(ctx: &mut Ctx) -> Result<Value> {
     };
     let title = opt_str(ctx.args, "title")?.unwrap_or_default();
     let body = opt_str(ctx.args, "body")?.unwrap_or_default();
-    require_root_artifacts(ctx.root, title, body)?;
     let value = create_tree_tx(
         ctx.conn,
         ctx.access,
@@ -1774,15 +1755,15 @@ pub(crate) struct BatchCoordResult {
 }
 
 pub(crate) fn apply_batch_tx(
-    root: &Path,
     conn: &Connection,
     access: Access,
     tool: &str,
     args: &Value,
     changes: &mut Changes,
+    cache: &mut BTreeMap<String, crate::artifact::ArtifactStatus>,
 ) -> Result<BatchCoordResult> {
     match tool {
-        "create_connection_card" => create_native_into(root, conn, access, args, changes),
+        "create_connection_card" => create_native_into(conn, access, args, changes, Some(cache)),
         "move_placement" | "move_coordinate" => {
             move_station_into(conn, access, tool, args, 0, changes, true)
         }
@@ -1795,18 +1776,18 @@ pub(crate) fn apply_batch_tx(
 }
 
 fn create_native(ctx: &mut Ctx) -> Result<Value> {
-    let batch = create_native_into(ctx.root, ctx.conn, ctx.access, ctx.args, &mut ctx.changes)?;
+    let batch = create_native_into(ctx.conn, ctx.access, ctx.args, &mut ctx.changes, None)?;
     ctx.changed = batch.changed;
     ctx.finish_links = batch.changed;
     Ok(batch.value)
 }
 
 fn create_native_into(
-    root: &Path,
     conn: &Connection,
     access: Access,
     args: &Value,
     changes: &mut Changes,
+    cache: Option<&mut BTreeMap<String, crate::artifact::ArtifactStatus>>,
 ) -> Result<BatchCoordResult> {
     let tree = coord::resolve_tree(conn, arg_str(args, "tree")?)?;
     ensure_host_writable(conn, access, &Host(tree.clone()))?;
@@ -1830,7 +1811,9 @@ fn create_native_into(
         .map(|g| plain_line(g, "gloss", coord::GLOSS_MAX))
         .transpose()?;
     let text = crate::compose_card_text(title, body, "");
-    crate::artifact::require_present(root, &text)?;
+    let parsed = crate::parse_card_text(&text)?;
+    crate::archive::refuse_new_card_title_artifacts(None, &parsed.title, &text)?;
+    crate::archive::require_artifacts_tx(conn, None, &text, cache)?;
     let (local, handle) = allocate_native_handle(conn, &tree)?;
     let accepted = crate::gate::check_proposed(
         conn,
@@ -1843,7 +1826,6 @@ fn create_native_into(
             None,
         ),
     )?;
-    let parsed = crate::parse_card_text(&text)?;
     let restatement = i64::from(crate::entry::is_restatement_entry(&parsed.body));
     let text = crate::compose_card_text(&parsed.title, &parsed.body, &parsed.reverse);
     conn.execute(
@@ -3316,7 +3298,6 @@ fn extract(ctx: &mut Ctx) -> Result<Value> {
     if let Some(plan) = ctx.confirmed("extract", &lines, &effects)? {
         return Ok(plan);
     }
-    require_root_artifacts(ctx.root, title, "")?;
     let created = create_tree_tx(
         conn,
         ctx.access,
@@ -3685,14 +3666,10 @@ pub(crate) fn write_filing_mapping(
         crate::load_cards(conn)?
     };
     changes.renamed(conn, &rewrite)?;
-    // The archive database sits beside its artifact store. In-memory databases have no store.
-    let root = conn.path().and_then(|path| Path::new(path).parent());
     for card in affected {
         let text = crate::replace_link_locations(&card.text, &rewrite)?;
         if text.as_str() != card.text.as_ref() {
-            if let Some(root) = root {
-                crate::artifact::require_present(root, &text)?;
-            }
+            crate::archive::require_artifacts_tx(conn, Some(&card.text), &text, None)?;
             conn.execute(
                 "UPDATE cards SET text = ?2 WHERE row_id = ?1",
                 params![card.row_id, text],
