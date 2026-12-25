@@ -63,10 +63,12 @@ fn archive_with_term_list(heads: usize) -> tempfile::TempDir {
     let conn = crate::open_db(temp.path()).unwrap();
     let tx = conn.unchecked_transaction().expect("seed term fixtures");
     let insert = |location: Option<&str>, key: Option<&str>, lit: bool, text: &str, card_type: &str, name: Option<&str>| {
+        let (title, restatement) = crate::card_title_meta(text).unwrap();
         tx.execute(
-            "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace, card_type, term_name)
-             VALUES(?1, ?2, 0, ?3, ?4, ?5, 'agent', ?6, ?7)",
-            rusqlite::params![location, key, lit, lit.then_some("@book{bk, title={B}}"), text, card_type, name],
+            "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace,
+                               card_type, term_name, card_title, is_restatement)
+             VALUES(?1, ?2, 0, ?3, ?4, ?5, 'agent', ?6, ?7, ?8, ?9)",
+            rusqlite::params![location, key, lit, lit.then_some("@book{bk, title={B}}"), text, card_type, name, title, restatement],
         )
         .unwrap();
     };
@@ -82,6 +84,7 @@ fn archive_with_term_list(heads: usize) -> tempfile::TempDir {
     }
     insert(Some("bk/2"), None, false, "# 一张卡\n\n这里用到[[术语5@bk/1|e]]。\n", "idea", None);
     crate::coord::sync_raw_seeded_cards_for_test(&tx).expect("register the seeded filings");
+    crate::link_index::rebuild(&tx).expect("populate Link index for term fixtures");
     tx.commit().expect("commit term fixtures");
     temp
 }
@@ -122,37 +125,35 @@ fn edit_elsewhere(root: &Path, title: &str) {
     .unwrap();
 }
 
+fn catalog_summary(app: &App, tree_id: &str) -> Arc<Value> {
+    Arc::clone(&app.snapshots.gui_reads.catalog.lock().unwrap().trees[tree_id].1)
+}
+
 #[test]
 fn m1_appearance_and_spread_isolation_reuses_snapshot_core() {
     let temp = small_archive();
     let app = app_at(temp.path());
     let overview0 = get(&app, "/api/overview", &[]);
-    let snap0 = app.snapshot().unwrap();
-    assert_eq!(app.snapshots.core_rebuilds(), 1);
-    assert_eq!(app.snapshots.style_reloads(), 0);
-
     let card = get(&app, "/api/card", &[("at", "bk/2"), ("places", "1")]);
     let card_id = card["card_id"].as_str().unwrap();
     assert_eq!(card["content_revision"], overview0["content_revision"]);
     let tree = get(&app, "/api/tree", &[("id", "bk")]);
     let tree_id = tree["tree_id"].as_str().unwrap();
     assert_eq!(tree["content_revision"], overview0["content_revision"]);
+    let summary0 = catalog_summary(&app, tree_id);
 
     let write = |path, body: Value| {
         app.answer_write(&Method::Post, path, &BTreeMap::new(), &body)
             .unwrap_or_else(|error| panic!("{path}: {}", error.message))
     };
-    let mut style_reloads = 0;
+    let mut style_writes = 0;
     let mut after_style = |card_styles: Value, tree_styles: Value| {
-        style_reloads += 1;
+        style_writes += 1;
         let overview = get(&app, "/api/overview", &[]);
-        let snapshot = app.snapshot().unwrap();
-        assert!(snapshot.same_core(&snap0));
-        assert_eq!(app.snapshots.core_rebuilds(), 1);
-        assert_eq!(app.snapshots.style_reloads(), style_reloads);
+        assert!(Arc::ptr_eq(&catalog_summary(&app, tree_id), &summary0));
         assert_eq!(overview["content_revision"], overview0["content_revision"]);
         assert_eq!(overview["appearance_writes"], json!(
-            overview0["appearance_writes"].as_u64().unwrap() + style_reloads as u64
+            overview0["appearance_writes"].as_u64().unwrap() + style_writes
         ));
         assert_eq!(overview["spread_writes"], overview0["spread_writes"]);
         assert_eq!(overview["reset_gen"], overview0["reset_gen"]);
@@ -214,7 +215,6 @@ fn m1_appearance_and_spread_isolation_reuses_snapshot_core() {
     assert!(bindings["styles"].get(surface_id).is_none());
 
     let before_spread = get(&app, "/api/overview", &[]);
-    let snap_before_spread = app.snapshot().unwrap();
     let base = get(&app, "/api/spreads", &[]);
     let mut spread_doc = json!({
         "current": "desk",
@@ -222,18 +222,13 @@ fn m1_appearance_and_spread_isolation_reuses_snapshot_core() {
     });
     let saved = write("/api/spreads", json!({"base": base, "doc": spread_doc}));
     assert_eq!(saved, spread_doc);
-    let cached = app.snapshots.overview(|_, _| panic!("Spread save rebuilt the cached overview")).unwrap();
     let after_spread = get(&app, "/api/overview", &[]);
-    let snap_after_spread = app.snapshot().unwrap();
-    assert!(Arc::ptr_eq(&snap_after_spread, &snap_before_spread));
-    assert_eq!(app.snapshots.core_rebuilds(), 1);
-    assert_eq!(app.snapshots.style_reloads(), style_reloads);
+    assert!(Arc::ptr_eq(&catalog_summary(&app, tree_id), &summary0));
     for field in ["revision", "content_revision", "appearance_writes", "reset_gen", "fingerprint"] {
         assert_eq!(after_spread[field], before_spread[field], "{field}");
     }
     let spread_writes = before_spread["spread_writes"].as_u64().unwrap();
     assert_eq!(after_spread["spread_writes"], json!(spread_writes + 1));
-    assert_eq!(cached["spread_writes"], after_spread["spread_writes"]);
 
     ops::add_card_style(temp.path(), ACCESS, "bk/2", seal_id).unwrap();
     spread_doc["spreads"][0]["cards"][0]["x"] = json!(30.0);
@@ -245,9 +240,7 @@ fn m1_appearance_and_spread_isolation_reuses_snapshot_core() {
     assert!(matches!(outcome, crate::spread::SaveOutcome::Saved(doc) if doc == spread_doc));
 
     let mixed = get(&app, "/api/overview", &[]);
-    assert!(app.snapshot().unwrap().same_core(&snap0));
-    assert_eq!(app.snapshots.core_rebuilds(), 1);
-    assert_eq!(app.snapshots.style_reloads(), style_reloads + 1);
+    assert!(Arc::ptr_eq(&catalog_summary(&app, tree_id), &summary0));
     assert_eq!(mixed["content_revision"], before_spread["content_revision"]);
     assert_eq!(mixed["appearance_writes"], json!(after_spread["appearance_writes"].as_u64().unwrap() + 1));
     assert_eq!(mixed["spread_writes"], json!(spread_writes + 2));
@@ -257,11 +250,10 @@ fn m1_appearance_and_spread_isolation_reuses_snapshot_core() {
 
     edit_elsewhere(temp.path(), "Content changed");
     let edited = get(&app, "/api/overview", &[]);
-    assert!(!app.snapshot().unwrap().same_core(&snap0));
-    assert_eq!(app.snapshots.core_rebuilds(), 2);
-    assert_eq!(app.snapshots.style_reloads(), style_reloads + 1);
+    assert!(!Arc::ptr_eq(&catalog_summary(&app, tree_id), &summary0));
     assert_eq!(edited["content_revision"], json!(mixed["content_revision"].as_u64().unwrap() + 1));
     assert_eq!(edited["reset_gen"], mixed["reset_gen"]);
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
 }
 
 #[test]
@@ -269,10 +261,9 @@ fn m1_warm_raw_sql_edit_triggers_conservative_rebuild_and_bumps_reset_gen() {
     let temp = small_archive();
     let app = app_at(temp.path());
     let warm = get(&app, "/api/overview", &[]);
-    let before = app.snapshot().unwrap();
+    let tree_id = warm["trees"][0]["tree_id"].as_str().unwrap();
+    let before = catalog_summary(&app, tree_id);
     assert_eq!(warm["reset_gen"], json!(0));
-    assert_eq!(app.snapshots.reset_gen(), 0);
-    assert_eq!(app.snapshots.core_rebuilds(), 1);
 
     let text = "# Raw SQL edit\n\nThe revised Card text.\n";
     let conn = crate::open_existing_db(temp.path()).unwrap();
@@ -280,15 +271,48 @@ fn m1_warm_raw_sql_edit_triggers_conservative_rebuild_and_bumps_reset_gen() {
 
     let overview = get(&app, "/api/overview", &[]);
     assert_eq!(overview["reset_gen"], json!(1));
-    assert_eq!(app.snapshots.reset_gen(), 1);
-    assert_eq!(app.snapshots.core_rebuilds(), 2);
-    assert_eq!(app.snapshots.style_reloads(), 0);
-    assert!(!app.snapshot().unwrap().same_core(&before));
+    assert!(!Arc::ptr_eq(&catalog_summary(&app, tree_id), &before));
+    assert_ne!(overview["trees"][0]["fingerprint"], warm["trees"][0]["fingerprint"]);
+    assert_eq!(overview["trees"][0]["tree_rev"], warm["trees"][0]["tree_rev"]);
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
     for field in ["revision", "content_revision", "appearance_writes", "spread_writes"] {
         assert_eq!(overview[field], warm[field], "{field}");
     }
     let card = get(&app, "/api/card", &[("at", "bk/2"), ("text", "1")]);
     assert_eq!(card["text"], text);
+}
+
+#[test]
+fn p0_05_card_and_styles_return_reset_gen() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let card = || get(&app, "/api/card", &[("at", "bk/2")]);
+    let styles = || get(&app, "/api/styles", &[("bindings", "1")]);
+    let conn = crate::open_existing_db(temp.path()).unwrap();
+    let archive_id = crate::link_index::read_stamp(&conn).unwrap().archive_id;
+    assert!(!archive_id.is_empty());
+    let initial_card = card();
+    let initial_styles = styles();
+    assert_eq!(initial_card["archive_id"], archive_id);
+    assert_eq!(initial_card["reset_gen"], 0);
+    assert_eq!(initial_styles["reset_gen"], 0);
+
+    let raw_edit = |text: &str| {
+        assert_eq!(conn.execute("UPDATE cards SET text = ?1 WHERE location = 'bk/2'", [text]).unwrap(), 1);
+    };
+    raw_edit("# First raw edit\n\nUpdated prose.\n");
+    let updated_card = card();
+    assert_eq!(updated_card["title"], "First raw edit");
+    assert_eq!(updated_card["archive_id"], archive_id);
+    assert_eq!(updated_card["archive_revision"], initial_card["archive_revision"]);
+    assert_eq!(updated_card["reset_gen"], 1);
+    assert_eq!(styles()["reset_gen"], updated_card["reset_gen"]);
+
+    raw_edit("# Second raw edit\n\nUpdated again.\n");
+    let updated_styles = styles();
+    assert_eq!(updated_styles["archive_revision"], initial_styles["archive_revision"]);
+    assert_eq!(updated_styles["reset_gen"], 2);
+    assert_eq!(card()["reset_gen"], updated_styles["reset_gen"]);
 }
 
 fn wait_for_snapshot_builder(app: &App) {
@@ -302,35 +326,34 @@ fn wait_for_snapshot_builder(app: &App) {
 #[test]
 fn audit_p0_01_concurrent_supported_write_during_probe_window_does_not_bump_reset_gen() {
     let temp = small_archive();
-    let app = Arc::new(app_at(temp.path()));
+    let app = app_at(temp.path());
     let warm = get(&app, "/api/overview", &[]);
     let base = get(&app, "/api/spreads", &[]);
 
-    let gate = app.snapshots.build_gate.lock().unwrap();
     post(&app, "/api/styles/create", &json!({
         "workspace": "agent", "name": "Surface", "fill": "#dbeafe",
     }));
-    let reader = {
-        let app = Arc::clone(&app);
-        thread::spawn(move || app.snapshots.fresh().unwrap())
-    };
-    wait_for_snapshot_builder(&app);
-    let mut conn = crate::open_existing_db(temp.path()).unwrap();
-    let doc = json!({"current": "desk", "spreads": [{"id": "desk", "name": "Desk", "cards": []}]});
-    let saved = crate::spread::compare_and_save(&mut conn, crate::spread::SaveSpreads {
-        base, doc: doc.clone(),
-    }).unwrap();
-    assert!(matches!(saved, crate::spread::SaveOutcome::Saved(saved) if saved == doc));
-    drop(gate);
-    let built = reader.join().unwrap();
-
-    let after = get(&app, "/api/overview", &[]);
-    assert_eq!(after["appearance_writes"].as_u64(), Some(warm["appearance_writes"].as_u64().unwrap() + 1));
-    assert_eq!(after["spread_writes"].as_u64(), Some(warm["spread_writes"].as_u64().unwrap() + 1));
-    assert!(Arc::ptr_eq(&built, &app.snapshot().unwrap()));
-    assert_eq!(app.snapshots.reset_gen(), 0);
-    assert_eq!(app.snapshots.core_rebuilds(), 1);
-    assert_eq!(app.snapshots.style_reloads(), 1);
+    // The metadata SELECT runs between the two data_version samples.
+    let (during, ()) = read_with_concurrent_write(
+        "SELECT key, value FROM metadata WHERE key IN",
+        || get(&app, "/api/overview", &[]),
+        || {
+            let mut conn = crate::open_existing_db(temp.path()).unwrap();
+            let doc = json!({"current": "desk", "spreads": [{"id": "desk", "name": "Desk", "cards": []}]});
+            let saved = crate::spread::compare_and_save(&mut conn, crate::spread::SaveSpreads {
+                base, doc: doc.clone(),
+            }).unwrap();
+            assert!(matches!(saved, crate::spread::SaveOutcome::Saved(saved) if saved == doc));
+        },
+    );
+    let settled = get(&app, "/api/overview", &[]);
+    for overview in [&during, &settled] {
+        assert_eq!(overview["appearance_writes"].as_u64(), Some(warm["appearance_writes"].as_u64().unwrap() + 1));
+        assert_eq!(overview["spread_writes"].as_u64(), Some(warm["spread_writes"].as_u64().unwrap() + 1));
+        assert_eq!(overview["content_revision"], warm["content_revision"]);
+        assert_eq!(overview["reset_gen"], warm["reset_gen"]);
+    }
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
 }
 
 #[test]
@@ -380,11 +403,11 @@ fn audit_p0_r3_01_spread_retry_exhaustion_preserves_newer_spread_stamp_in_overvi
     let app = app_at(temp.path());
     let first = get(&app, "/api/overview", &[]);
     assert_eq!(first["spread_writes"], json!(0));
-    let warm = Arc::clone(&app.snapshots.lock().current.as_ref().unwrap().snapshot);
+    let tree_id = first["trees"][0]["tree_id"].as_str().unwrap();
+    let warm = catalog_summary(&app, tree_id);
 
-    let root = temp.path().to_path_buf();
-    let write_spread = move |n: usize| {
-        let mut conn = crate::open_existing_db(&root).unwrap();
+    let write_spread = |n: usize| {
+        let mut conn = crate::open_existing_db(temp.path()).unwrap();
         let base = crate::spread::load(&conn).unwrap();
         let doc = json!({
             "current": format!("s{n}"),
@@ -397,23 +420,28 @@ fn audit_p0_r3_01_spread_retry_exhaustion_preserves_newer_spread_stamp_in_overvi
         assert!(matches!(saved, crate::spread::SaveOutcome::Saved(saved) if saved == doc));
     };
     write_spread(1);
-    let mut writes = 1;
-    *app.snapshots.before_probe_recheck.lock().unwrap() = Some(Box::new(move || {
-        if writes < 10 {
-            writes += 1;
-            write_spread(writes);
-        }
-    }));
+    // The tree revision query follows the stamp that pinned this Overview's read view.
+    let (older, newer) = read_with_concurrent_write(
+        "SELECT tree_id, tree_rev FROM trees",
+        || get(&app, "/api/overview", &[]),
+        || {
+            for n in 2..=10 {
+                write_spread(n);
+            }
+            get(&app, "/api/overview", &[])
+        },
+    );
 
-    let overview = get(&app, "/api/overview", &[]);
-    *app.snapshots.before_probe_recheck.lock().unwrap() = None;
-    assert_eq!(overview["spread_writes"], json!(9));
-    assert_eq!(overview["reset_gen"], json!(0));
-    assert!(Arc::ptr_eq(&app.snapshots.lock().current.as_ref().unwrap().snapshot, &warm));
-
+    assert_eq!(older["spread_writes"], json!(1));
+    assert_eq!(newer["spread_writes"], json!(10));
     let settled = get(&app, "/api/overview", &[]);
-    assert_eq!(settled["spread_writes"], json!(10));
-    assert_eq!(settled["reset_gen"], json!(0));
+    for overview in [&older, &newer, &settled] {
+        assert_eq!(overview["reset_gen"], first["reset_gen"]);
+        assert_eq!(overview["fingerprint"], first["fingerprint"]);
+    }
+    assert_eq!(settled["spread_writes"], newer["spread_writes"]);
+    assert!(Arc::ptr_eq(&catalog_summary(&app, tree_id), &warm));
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
 }
 
 #[test]
@@ -422,59 +450,44 @@ fn audit_p0_r3_02_raw_sql_retry_exhaustion_bumps_reset_gen_and_invalidates_proje
     let app = app_at(temp.path());
     let first = get(&app, "/api/overview", &[]);
     assert_eq!(first["reset_gen"], json!(0));
-    let tree_before = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
+    let query = BTreeMap::from([("id".into(), "bk".into())]);
+    let read_tree = || raw_tree_json(&app, &query);
+    let tree_before = read_tree();
     assert!(!tree_before.contains("Raw Title"));
 
-    let root = temp.path().to_path_buf();
-    let raw_edit = move |n: usize| {
-        let conn = crate::open_db(&root).unwrap();
-        conn.execute(
+    let raw_edit = |n: usize| {
+        let conn = crate::open_existing_db(temp.path()).unwrap();
+        assert_eq!(conn.execute(
             "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
             [format!("# Raw Title {n}\n\nBody.")],
-        ).unwrap();
+        ).unwrap(), 1);
     };
     raw_edit(1);
-    let mut writes = 1;
-    *app.snapshots.before_probe_recheck.lock().unwrap() = Some(Box::new(move || {
-        if writes < 10 {
-            writes += 1;
-            raw_edit(writes);
-        }
-    }));
-
-    // Even across consecutive retry exhaustions, each unversioned raw SQL rebuild gets a unique
-    // generation and advances past it so neither ephemeral nor settled reads share TreeCache keys.
-    let tree_during_1 = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
-    assert!(tree_during_1.contains("Raw Title 9"), "{tree_during_1}");
-    assert_eq!(app.snapshots.reset_gen(), 2);
-    assert!(app.snapshots.lock().current.is_none());
-
-    let root_2 = temp.path().to_path_buf();
-    let raw_edit_2 = move |n: usize| {
-        let conn = crate::open_db(&root_2).unwrap();
-        conn.execute(
-            "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
-            [format!("# Raw Title {n}\n\nBody.")],
-        ).unwrap();
-    };
-    let mut writes_2 = 10;
-    *app.snapshots.before_probe_recheck.lock().unwrap() = Some(Box::new(move || {
-        if writes_2 < 20 {
-            writes_2 += 1;
-            raw_edit_2(writes_2);
-        }
-    }));
-
-    let tree_during_2 = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
-    *app.snapshots.before_probe_recheck.lock().unwrap() = None;
-    assert!(tree_during_2.contains("Raw Title 18"), "{tree_during_2}");
-    assert_eq!(app.snapshots.reset_gen(), 3);
-    assert!(app.snapshots.lock().current.is_none());
-
+    // This query runs after TreeCache has chosen a key and pinned the old read view.
+    let (older, newer) = read_with_concurrent_write(
+        "SELECT DISTINCT p.card_id FROM coordinates p WHERE p.tree_id =",
+        read_tree,
+        || {
+            raw_edit(2);
+            read_tree()
+        },
+    );
+    assert!(older.contains("Raw Title 1"), "{older}");
+    assert!(newer.contains("Raw Title 2"), "{newer}");
+    let older: Value = serde_json::from_str(&older).unwrap();
+    let latest: Value = serde_json::from_str(&newer).unwrap();
+    assert_eq!(older["reset_gen"], json!(1));
+    assert_eq!(latest["reset_gen"], json!(2));
+    assert_eq!(older["tree_rev"], latest["tree_rev"]);
+    assert_eq!(latest["content_revision"], first["content_revision"]);
     let settled = get(&app, "/api/overview", &[]);
-    assert_eq!(settled["reset_gen"], json!(3));
-    let tree_after = app.tree_query_raw(&BTreeMap::from([("id".into(), "bk".into())])).ok().unwrap();
-    assert!(tree_after.contains("Raw Title 19") || tree_after.contains("Raw Title 20"), "{tree_after}");
+    assert_eq!(settled["reset_gen"], latest["reset_gen"]);
+    assert_eq!(app.tree_cache_hits(), 0);
+    assert_eq!(read_tree(), newer);
+    let cache = app.tree_cache.lock();
+    assert_eq!(cache.hits, 1);
+    assert_eq!(cache.entries.len(), 1);
+    assert_eq!(cache.entries[0].0.reset_gen, 2);
 }
 
 #[test]
@@ -522,6 +535,319 @@ fn within<T: Send + 'static>(patience: Duration, read: impl FnOnce() -> T + Send
     (answer, handle, receive)
 }
 
+// The caller dirties the warmed Snapshot before taking the gate. Join the builder after
+// releasing the gate even if the read under test timed out.
+fn during_held_snapshot_rebuild<T>(app: &App, run: impl FnOnce() -> T) -> T {
+    thread::scope(|scope| {
+        let gate = app.snapshots.build_gate.lock().unwrap();
+        let builder = scope.spawn(|| app.snapshots.fresh().unwrap());
+        wait_for_snapshot_builder(app);
+        let result = run();
+        drop(gate);
+        builder.join().unwrap();
+        result
+    })
+}
+
+#[test]
+fn m5_migrated_reads_bypass_snapshot_rebuild_under_concurrent_writes() {
+    let temp = small_archive();
+    let app = Arc::new(app_at(temp.path()));
+    app.snapshots.fresh().unwrap();
+
+    let external = app_at(temp.path());
+    let map = post(&external, "/api/connection", &json!({
+        "tool": "create_connection_tree", "args": {"title": "External map", "workspace": "human"},
+    }));
+    let station = post(&external, "/api/connection", &json!({
+        "tool": "add_coordinate", "args": {
+            "tree": map["tree"], "parent_coord_id": map["root_coord_id"],
+            "edge": "direct", "target_at": "bk/2",
+        },
+    }));
+    let style = post(&external, "/api/styles/create", &json!({
+        "workspace": "agent", "name": "External surface", "fill": "#dbeafe",
+    }));
+    let style_id = style["style"]["style_id"].as_str().unwrap();
+    post(&external, "/api/card/styles/add", &json!({"at": "bk/2", "style_id": style_id}));
+
+    let read_routes = |app: &App, bookmark: &str| {
+        [
+            get(app, "/api/card", &[("at", "bk/2"), ("places", "1")]),
+            get(app, "/api/card", &[("at", "bk/2")]),
+            get(app, "/api/places", &[("ats", "bk/2")]),
+            get(app, "/api/resolve", &[("at", "bk/2")]),
+            get(app, "/api/resolve", &[("at", bookmark)]),
+            get(app, "/api/styles", &[("bindings", "1")]),
+            post(app, "/api/connection", &json!({"tool": "list_connection_trees"})),
+        ]
+    };
+    let assert_reads = |title: &str, [card, lean, places, resolved, place, styles, listing]: [Value; 7]| {
+        assert_eq!(card["address"], "bk/2");
+        assert_eq!(card["title"], title);
+        assert_eq!(lean["title"], title);
+        assert_eq!(lean["card_id"], card["card_id"]);
+        assert!(lean.get("places").is_none());
+        assert_eq!(card["places"], places["places"]["bk/2"]);
+        assert!(card["places"].as_array().unwrap().iter().any(|row| {
+            row["coord_id"] == station["coord_id"] && row["card_id"] == card["card_id"]
+        }));
+        assert_eq!(resolved["exists"], true);
+        assert_eq!(resolved["address"], "bk/2");
+        assert_eq!(resolved["title"], title);
+        assert_eq!(place["coord_id"], station["coord_id"]);
+        assert_eq!(place["card_id"], card["card_id"]);
+        assert_eq!(place["status"], "live");
+        assert_eq!(styles["styles"][style_id]["name"], "External surface");
+        assert_eq!(styles["card_styles"][card["card_id"].as_str().unwrap()], json!([style_id]));
+        assert_eq!(listing["trees"][0]["tree"], map["tree"]);
+        assert_eq!(listing["trees"][0]["title"], "External map");
+    };
+    let bookmark = format!("place:{}", station["coord_id"].as_str().unwrap());
+    let rebuilds = app.snapshots.core_rebuilds();
+    let (early, reader, _) = during_held_snapshot_rebuild(&app, || {
+        edit_elsewhere(temp.path(), "Written during the build");
+        let app = Arc::clone(&app);
+        let bookmark = bookmark.clone();
+        within(Duration::from_secs(2), move || read_routes(&app, &bookmark))
+    });
+    reader.join().unwrap();
+    assert_reads("Written during the build", early.expect("the migrated routes waited for the Snapshot builder"));
+    assert_eq!(app.snapshots.core_rebuilds(), rebuilds + 1);
+
+    // With no other builder, the first read after an external commit must also bypass it.
+    let style_reloads = app.snapshots.style_reloads();
+    edit_elsewhere(temp.path(), "Written after the build");
+    assert_reads("Written after the build", read_routes(&app, &bookmark));
+    assert_eq!(app.snapshots.core_rebuilds(), rebuilds + 1);
+    assert_eq!(app.snapshots.style_reloads(), style_reloads);
+    assert!(!app.snapshots.building());
+}
+
+#[test]
+fn m5_card_markdown_place_href_stays_within_single_transaction() {
+    let temp = small_archive();
+    let external = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let map = external("create_connection_tree", json!({"title": "Markdown map", "workspace": "human"}));
+    let parent = external("add_coordinate", json!({
+        "tree": map["tree"], "parent_coord_id": map["root_coord_id"],
+        "edge": "direct", "target_at": "bk/2",
+    }));
+    let add_side = || external("add_coordinate", json!({
+        "tree": map["tree"], "parent_coord_id": parent["coord_id"],
+        "edge": "side", "target_at": "bk/2",
+    }));
+    let first = add_side();
+    let second = add_side();
+    let path = first["coord"].as_str().unwrap();
+    let first_id = first["coord_id"].as_str().unwrap();
+    let second_id = second["coord_id"].as_str().unwrap();
+    assert_ne!(first_id, second_id);
+    ops::edit(
+        temp.path(),
+        ACCESS,
+        "bk/2",
+        Some(&format!("# Markdown station link\n\n[Open station](place:{path})\n")),
+        TypeChange::default(),
+        None,
+    ).unwrap();
+
+    let app = Arc::new(app_at(temp.path()));
+    let assert_card = |card: &Value, revision: &Value, coord_id: &str| {
+        assert_eq!(card["address"], "bk/2");
+        assert_eq!(card["title"], "Markdown station link");
+        assert_eq!(card["card_id"], first["card_id"]);
+        assert_eq!(&card["archive_revision"], revision);
+        let matched = card["places"].as_array().unwrap().iter()
+            .find(|place| place["coord"] == path).expect("the linked path is in Places");
+        assert_eq!(matched["coord_id"], coord_id);
+        assert_eq!(matched["card_id"], card["card_id"]);
+        let html = card["html"].as_str().unwrap();
+        assert!(html.contains(&format!("href=\"#/place/{coord_id}\"")), "{html}");
+    };
+    let before = get(&app, "/api/card", &[("at", "bk/2"), ("places", "1")]);
+    assert_card(&before, &before["archive_revision"], first_id);
+
+    let mut reorder = json!({
+        "tree": map["tree"], "parent_coord_id": parent["coord_id"],
+        "order": [second["coord_id"], first["coord_id"]],
+    });
+    let plan = external("reorder_coordinates", reorder.clone());
+    assert_eq!(plan["applied"], false, "{plan}");
+    for field in ["confirm", "expected_revision", "plan_hash"] {
+        reorder[field] = plan[field].clone();
+    }
+
+    let (pinned, at_places) = std::sync::mpsc::channel();
+    let (resume, after_commit) = std::sync::mpsc::channel::<()>();
+    let reader = {
+        let app = Arc::clone(&app);
+        thread::spawn(move || {
+            let mut pinned = Some(pinned);
+            with_request_sql_trace_observing(
+                || get(&app, "/api/card", &[("at", "bk/2"), ("places", "1")]),
+                move |sql| {
+                    // The Places lookup runs after the request has pinned its read view.
+                    if sql.contains("FROM coordinates WHERE card_id =")
+                        && let Some(pinned) = pinned.take()
+                        && pinned.send(()).is_ok()
+                    {
+                        let _ = after_commit.recv();
+                    }
+                },
+            ).0
+        })
+    };
+    at_places.recv_timeout(Duration::from_secs(2)).expect("the Card did not reach its Places lookup");
+    let applied = external("reorder_coordinates", reorder);
+    resume.send(()).unwrap();
+    let during = reader.join().unwrap();
+    assert_eq!(applied["changed"], true, "{applied}");
+    assert_card(&during, &before["archive_revision"], first_id);
+
+    let after = get(&app, "/api/card", &[("at", "bk/2"), ("places", "1")]);
+    assert_card(&after, &applied["archive_revision"], second_id);
+}
+
+#[test]
+fn m5_list_connection_trees_returns_fresh_data_without_snapshot_wait() {
+    let temp = small_archive();
+    let app = Arc::new(app_at(temp.path()));
+    let list_body = json!({"tool": "list_connection_trees", "args": {"workspace": "human"}});
+    let before = post(&app, "/api/connection", &list_body);
+    assert_eq!(before["trees"], json!([]));
+    app.snapshots.fresh().unwrap();
+    edit_elsewhere(temp.path(), "Start a Snapshot rebuild");
+
+    let (early, reader, _) = during_held_snapshot_rebuild(&app, || {
+        let app = Arc::clone(&app);
+        let root = temp.path().to_path_buf();
+        within(Duration::from_secs(2), move || {
+            let created = crate::connection::run(&root, ACCESS, "create_connection_tree", &json!({
+                "title": "New Connection", "workspace": "human", "purpose": "Initial purpose",
+            })).unwrap();
+            let first = post(&app, "/api/connection", &list_body);
+            let updated = crate::connection::run(&root, ACCESS, "edit_connection_tree", &json!({
+                "tree": created["tree"], "purpose": "New purpose",
+            })).unwrap();
+            let second = post(&app, "/api/connection", &list_body);
+            (created, first, updated, second)
+        })
+    });
+    reader.join().unwrap();
+    let (created, first, updated, second) = early.expect("the Connection list waited for the Snapshot builder");
+    assert_eq!(first["trees"][0]["tree_id"], created["tree_id"]);
+    assert_eq!(first["trees"][0]["title"], "New Connection");
+    assert_eq!(first["trees"][0]["purpose"], "Initial purpose");
+    assert_eq!(first["archive_revision"], created["archive_revision"]);
+    assert!(first["archive_revision"].as_u64().unwrap() > before["archive_revision"].as_u64().unwrap());
+    assert_eq!(updated["changed"], true);
+    assert_eq!(second["trees"][0]["tree_id"], created["tree_id"]);
+    assert_eq!(second["trees"][0]["purpose"], "New purpose");
+    assert_eq!(second["archive_revision"], updated["archive_revision"]);
+    assert!(second["archive_revision"].as_u64().unwrap() > first["archive_revision"].as_u64().unwrap());
+}
+
+#[test]
+fn m5_card_preserves_retired_uuid_precedence_and_handles() {
+    let temp = small_archive();
+    let retired_id = "a0000000-0000-4000-8000-000000000001";
+    let citation_card_id = {
+        let mut conn = crate::open_existing_db(temp.path()).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO cards(citation_key, is_topic, is_lit, bibtex, text, workspace)
+             VALUES (?1, 0, 1, ?2, '# UUID citation', 'agent')",
+            rusqlite::params![retired_id, format!("@book{{{retired_id}, title={{UUID citation}}}}")],
+        ).unwrap();
+        crate::coord::sync_raw_seeded_cards_for_test(&tx).unwrap();
+        crate::link_index::rebuild(&tx).unwrap();
+        let citation_card_id = crate::coord::card_id_of(&tx, retired_id).unwrap();
+        tx.execute(
+            "INSERT INTO card_identity(card_id, owner_workspace, status, last_address, last_title, retired_at_rev)
+             VALUES (?1, 'agent', 'retired', 'bk/3', 'Deleted Card', 1)",
+            [retired_id],
+        ).unwrap();
+        tx.commit().unwrap();
+        citation_card_id
+    };
+
+    let external = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let map = external("create_connection_tree", json!({"title": "Promotion source", "workspace": "human"}));
+    let native = external("create_connection_card", json!({
+        "tree": map["tree"], "parent_coord_id": map["root_coord_id"], "edge": "direct",
+        "title": "Promoted note", "body": "A note with a permanent Handle.",
+    }));
+    let handle = native["handle"].as_str().unwrap();
+    let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Destination\n\nBody.\n").unwrap();
+    let destination = crate::direct_successor(&topic).unwrap();
+    let app = Arc::new(app_at(temp.path()));
+    assert_eq!(get(&app, "/api/card", &[("at", &citation_card_id)])["address"], retired_id);
+    assert_eq!(get(&app, "/api/card", &[("at", handle)])["address"], handle);
+
+    let plan = external("promote_card", json!({"at": handle, "to": destination}));
+    let promoted = external("promote_card", json!({
+        "at": handle, "to": destination, "confirm": plan["confirm"],
+        "plan_hash": plan["plan_hash"], "expected_revision": plan["expected_revision"],
+    }));
+    assert_eq!(promoted["applied"], true, "{promoted}");
+    let (early, reader, _) = during_held_snapshot_rebuild(&app, || {
+        let app = Arc::clone(&app);
+        let handle = handle.to_owned();
+        within(Duration::from_secs(2), move || {
+            let by_handle = get(&app, "/api/card", &[("at", &handle), ("places", "1")]);
+            let retired = api_response(app.route(
+                &Method::Get,
+                "/api/card",
+                &BTreeMap::from([
+                    ("at".into(), retired_id.into()),
+                    ("places".into(), "1".into()),
+                ]),
+                &Value::Null,
+            ));
+            (by_handle, retired)
+        })
+    });
+    reader.join().unwrap();
+    let (by_handle, (status, body)) = early.expect("Card identity resolution waited for the Snapshot builder");
+    assert_eq!(status, 400, "the retired UUID returned its colliding Citation: {body}");
+    assert!(body["error"].as_str().unwrap().contains(retired_id), "{body}");
+    assert_eq!(by_handle["address"], destination);
+    assert_eq!(by_handle["card_id"], native["card_id"]);
+    assert_eq!(by_handle["title"], "Promoted note");
+    assert_eq!(by_handle["archive_revision"], promoted["archive_revision"]);
+    let places = by_handle["places"].as_array().unwrap();
+    assert!(places.iter().any(|place| place["is_filing"] == true && place["coord"] == destination));
+    assert!(places.iter().any(|place| place["is_filing"] == false && place["coord_id"] == native["coord_id"]));
+}
+
+#[test]
+fn m5_resolve_reports_invalid_coordinate_error_instead_of_swallowing() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let external = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let map = external("create_connection_tree", json!({"title": "Coordinate paths", "workspace": "human"}));
+    let host = map["tree"].as_str().unwrap();
+    let first = external("add_coordinate", json!({
+        "tree": host, "parent_coord_id": map["root_coord_id"], "edge": "direct", "target_at": "bk/1",
+    }));
+    let second = external("add_coordinate", json!({
+        "tree": host, "parent_coord_id": first["coord_id"], "edge": "direct", "target_at": "bk/2",
+    }));
+    let valid = get(&app, "/api/resolve", &[("at", second["coord"].as_str().unwrap())]);
+    assert_eq!(valid["exists"], true);
+    assert_eq!(valid["address"], "bk/2");
+    assert_eq!(valid["coord_id"], second["coord_id"]);
+
+    // A missing station and a noncanonical spelling of the live second station are both errors.
+    for target in [format!("{host}/99"), format!("{host}/1|1")] {
+        let query = BTreeMap::from([("at".to_owned(), target.clone())]);
+        let (status, body) = api_response(app.route(&Method::Get, "/api/resolve", &query, &Value::Null));
+        assert_eq!(status, 400, "invalid Coordinate {target} was accepted: {body}");
+        assert!(body["error"].as_str().unwrap().contains(&target), "{body}");
+    }
+}
+
 /// #251: the cache's lock is a read lock. While one reader builds the changed Snapshot, the
 /// others are answered from the previous one at once, instead of waiting behind the build. The
 /// build ends with the change, and the next read gets it.
@@ -563,13 +889,12 @@ fn reads_during_a_rebuild_are_answered_from_the_previous_snapshot() {
     assert!(Arc::ptr_eq(&snapshots.get().unwrap(), &built), "the next read gets the change");
 }
 
-/// #251: a Card the previous Snapshot lacks is not refused while a build is running: its read
-/// waits for the build and opens the new Card.
+/// #251: the Card route opens a newly created Card while the old Snapshot is being rebuilt.
 #[test]
 fn a_card_created_elsewhere_opens_while_a_rebuild_runs() {
     let temp = small_archive();
     let app = Arc::new(app_at(temp.path()));
-    get(&app, "/api/card", &[("at", "bk/2")]);
+    app.snapshots.fresh().unwrap();
     crate::ops::create_successor(
         temp.path(),
         Access::Owner,
@@ -580,24 +905,12 @@ fn a_card_created_elsewhere_opens_while_a_rebuild_runs() {
         "# 新卡\n\n新的。\n",
     )
     .unwrap();
-    let gate = app.snapshots.build_gate.lock().unwrap();
-    let builder = {
+    let (early, reader, _) = during_held_snapshot_rebuild(&app, || {
         let app = Arc::clone(&app);
-        thread::spawn(move || get(&app, "/api/overview", &[]))
-    };
-    let start = Instant::now();
-    while !app.snapshots.building() {
-        assert!(start.elapsed() < Duration::from_secs(5), "the builder never started");
-        thread::sleep(Duration::from_millis(5));
-    }
-    let (_, reader, answer) = within(Duration::from_millis(100), {
-        let app = Arc::clone(&app);
-        move || get(&app, "/api/card", &[("at", "bk/3")])
+        within(Duration::from_secs(2), move || get(&app, "/api/card", &[("at", "bk/3")]))
     });
-    drop(gate);
-    builder.join().unwrap();
-    let card = answer.recv_timeout(Duration::from_secs(5)).expect("the new Card's read ends");
     reader.join().unwrap();
+    let card = early.expect("the new Card waited for the Snapshot builder");
     assert_eq!(card["title"], "新卡");
 }
 
@@ -656,35 +969,24 @@ fn reads_are_answered_while_writes_wait_for_the_edit_lock() {
     pool.stop();
 }
 
-/// #251/#252: a POST's own change is what the page reads next: after a write is answered, a
-/// read never gets a Snapshot from before it, even while another reader's build is running.
+/// #251/#252: after the write is answered, a Tree read gets the change while a Snapshot builds.
 #[test]
 fn a_read_after_a_gui_write_sees_the_write() {
     let temp = small_archive();
     let app = Arc::new(app_at(temp.path()));
-    get(&app, "/api/card", &[("at", "bk/2")]);
+    app.snapshots.fresh().unwrap();
+    let before = get(&app, "/api/tree", &[("id", "bk")]);
     let body = json!({ "kind": "direct", "at": "bk/2", "text": "# 页面写的\n\n正文。\n" });
     if let Err(error) = app.answer_write(&Method::Post, "/api/create", &Default::default(), &body) {
         panic!("the write: {}", error.message);
     }
-    let gate = app.snapshots.build_gate.lock().unwrap();
-    let builder = {
+    let (early, reader, _) = during_held_snapshot_rebuild(&app, || {
         let app = Arc::clone(&app);
-        thread::spawn(move || get(&app, "/api/overview", &[]))
-    };
-    let start = Instant::now();
-    while !app.snapshots.building() {
-        assert!(start.elapsed() < Duration::from_secs(5), "the builder never started");
-        thread::sleep(Duration::from_millis(5));
-    }
-    let (_, reader, answer) = within(Duration::from_millis(100), {
-        let app = Arc::clone(&app);
-        move || get(&app, "/api/tree", &[("id", "bk")])
+        within(Duration::from_secs(2), move || get(&app, "/api/tree", &[("id", "bk")]))
     });
-    drop(gate);
-    builder.join().unwrap();
-    let tree = answer.recv_timeout(Duration::from_secs(5)).expect("the read ends");
     reader.join().unwrap();
+    let tree = early.expect("the Tree read waited for the Snapshot builder");
+    assert!(tree["tree_rev"].as_u64().unwrap() > before["tree_rev"].as_u64().unwrap());
     assert!(tree.to_string().contains("页面写的"), "the read after the write sees it");
 }
 
@@ -720,11 +1022,11 @@ fn a_slow_card_is_marked_pending_then_named() {
     assert_eq!(out, json!(["none", "none", "pending", "pending", "slow", "slow"]));
 }
 
-/// #254: `loadPointer` aborts the request it supersedes, drops a late answer (Card and tree), and
+/// #254: `route` aborts the request it supersedes, drops a late answer (Card and tree), and
 /// shows the pending mark from `pendingStage`; a dropped answer never toasts or falls back.
 #[test]
 fn load_pointer_applies_only_its_latest_answer() {
-    let start = APP_JS.find("async function route()").expect("route");
+    let start = APP_JS.find("async function route(").expect("route");
     let load = &APP_JS[start..start + APP_JS[start..].find("\n  }\n").unwrap()];
     for needle in [
         "const seq = pointerLoads.begin();",
@@ -732,11 +1034,14 @@ fn load_pointer_applies_only_its_latest_answer() {
         "pointerAbort.abort()",
         "pointerLoads.isLatest(seq)",
         "showPending(",
+        "const selected = () => current() && !signal.aborted",
+        "const { kind, entry: prepared, error } = await selection.loadMap(selected);",
+        "if (!selected() || kind === 'superseded') return;",
     ] {
         assert!(load.contains(needle), "route lacks `{needle}`:\n{load}");
     }
     let checks = load.matches("if (!current()) return;").count();
-    assert!(checks >= 3, "after the Card answer, its error and the tree answer: {checks}");
+    assert!(checks >= 3, "after the Card answer, missing Card resolution, and errors: {checks}");
     let catch = &load[load.rfind("} catch (error) {").expect("the error path")..];
     assert!(
         catch.find("if (!current()) return;").unwrap() < catch.find("fail(error);").unwrap(),
@@ -762,6 +1067,7 @@ fn archive_with_many_inbound() -> tempfile::TempDir {
         .unwrap();
     }
     crate::coord::sync_raw_seeded_cards_for_test(&tx).expect("register the seeded filings");
+    crate::link_index::rebuild(&tx).expect("populate the Link index for raw fixture");
     tx.commit().expect("commit inbound fixtures");
     temp
 }
@@ -802,15 +1108,26 @@ fn overview_counts_broken_occurrences_and_keeps_summaries_lazy() {
         "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
         ["# Source\n\n[[Gone]] and [[Gone]], alongside [[term@bk/2]] and [[bk/1]].\n"],
     ).unwrap();
+    crate::link_index::rebuild(&conn).unwrap();
     let app = app_at(temp.path());
+    // Direct route calls have no Heavy lane. A cold Overview can report no completed result.
+    let cold = get(&app, "/api/overview", &[]);
+    assert_eq!(cold["broken"], 0);
+    assert!(cold["broken_as_of"].is_null());
+    let broken = get(&app, "/api/broken", &[]);
+    assert_eq!(broken["broken_count"], 3);
+    let occurrences = broken["broken"].as_array().unwrap();
+    assert_eq!(occurrences.len(), 3);
+    assert_eq!(occurrences.iter().filter(|link| link["target"] == "Gone").count(), 2);
+    assert_eq!(occurrences.iter().filter(|link| link["target"] == "bk/2").count(), 1);
+
     let overview = get(&app, "/api/overview", &[]);
-    let snapshot = app.snapshot().unwrap();
-    let count = snapshot.lifecycle.broken_link_count().unwrap();
-    assert_eq!(count, 3);
-    assert_eq!(count, snapshot.lifecycle.broken_links().unwrap().len());
-    assert_eq!(overview["broken"], json!(count));
-    assert!(!snapshot.summaries_initialized());
-    assert_eq!(overview["trees"][0]["fingerprint"], snapshot.tree_prints()["bk"]);
+    assert_eq!(overview["broken"], broken["broken_count"]);
+    assert_eq!(overview["broken_as_of"], broken["broken_as_of"]);
+    assert_eq!(overview["broken_as_of"], overview["content_revision"]);
+    assert_eq!(overview["trees"][0]["fingerprint"], cold["trees"][0]["fingerprint"]);
+    assert!(app.tree_cache.lock().entries.is_empty());
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
 }
 
 #[test]
@@ -821,25 +1138,30 @@ fn m2_cold_overview_and_tree_parse_links_once_and_cache_hub_index() {
         "UPDATE cards SET card_type = 'hub', hub_level = 'line', text = ?1 WHERE location = 'bk/2'",
         ["# Hub\n\n## Reading\n- [[bk]]: The book.\n- [[bk/1]]: Its glossary.\n- [[bk/1|a]]: A definition.\n\nUses [[术语2@bk/1|b]] and mentions [[Gone]].\n"],
     ).unwrap();
+    crate::link_index::rebuild(&conn).unwrap();
 
     let app = app_at(temp.path());
+    let broken = get(&app, "/api/broken", &[]);
+    assert_eq!(broken["broken_count"], 1);
     let before = crate::link::link_body_parse_calls();
     let overview = get(&app, "/api/overview", &[]);
+    assert_eq!(crate::link::link_body_parse_calls(), before);
     let tree = get(&app, "/api/tree", &[("id", "bk")]);
-    let snapshot = app.snapshot().unwrap();
     let parses = crate::link::link_body_parse_calls() - before;
-    assert!(parses <= snapshot.cards.len(), "{parses} Link parses for {} Cards", snapshot.cards.len());
+    let cards = tree["cards"].as_array().unwrap().len();
+    assert!(parses <= cards, "{parses} Link parses for {cards} Cards");
     assert_eq!(tree["archive_revision"], overview["revision"]);
-    let broken = snapshot.lifecycle.broken_links().unwrap().len();
-    assert_eq!(broken, 1);
-    assert_eq!(overview["broken"], json!(broken));
+    assert_eq!(overview["broken"], broken["broken_count"]);
+    assert_eq!(overview["broken_as_of"], overview["content_revision"]);
+    assert_eq!(get(&app, "/api/tree", &[("id", "bk")]), tree);
+    assert_eq!(app.tree_cache_hits(), 1);
+    assert_eq!(crate::link::link_body_parse_calls(), before + parses);
 
-    let before = crate::hub::hub_index_builds();
     for at in ["bk", "bk/1", "bk/1|a"] {
         let card = get(&app, "/api/card", &[("at", at)]);
         assert_eq!(card["hubs"][0]["address"], "bk/2");
     }
-    assert!(crate::hub::hub_index_builds() - before <= 1);
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
 }
 
 #[test]
@@ -902,20 +1224,20 @@ fn audit_p0_03_active_lock_overview_and_appearance_writes_do_zero_extra_link_par
     }));
     assert_eq!(locked["applied"], true);
 
-    let tree_app = app_at(temp.path());
-    get(&tree_app, "/api/tree", &[("id", crate::tree_id(&root))]);
-    assert!(!tree_app.snapshots.has_cached_overview());
-    assert_eq!(tree_app.snapshot().unwrap().lock_summary.active_locks[0]["seal_intact"], true);
-
     let app = app_at(temp.path());
+    let catalog = &app.snapshots.gui_reads.catalog;
+    get(&app, "/api/tree", &[("id", crate::tree_id(&root))]);
+    assert!(catalog.lock().unwrap().locks.is_none());
+    let broken = get(&app, "/api/broken", &[]);
+    assert_eq!(broken["broken_count"], 0);
     let before = crate::link::link_body_parse_calls();
     let full_text_reads = crate::tree_lock::stored_cards_full_text_reads();
     let overview = get(&app, "/api/overview", &[]);
-    let snapshot = app.snapshot().unwrap();
-    let locks = &snapshot.lock_summary;
+    let locks = Arc::clone(catalog.lock().unwrap().locks.as_ref().unwrap());
     let after_cold = crate::link::link_body_parse_calls();
-    assert!(after_cold - before <= snapshot.cards.len());
+    assert!(after_cold - before <= 2, "the cold Lock summary parsed more than the two fixture Cards");
     assert_eq!(crate::tree_lock::stored_cards_full_text_reads(), full_text_reads);
+    assert_eq!(overview["broken_as_of"], broken["broken_as_of"]);
     assert_eq!(overview["active_locks"][0]["lock_id"], locked["lock"]["lock_id"]);
     assert_eq!(overview["active_locks"][0]["seal_intact"], true);
     assert_eq!(overview["lock_integrity"]["ok"], true);
@@ -925,7 +1247,7 @@ fn audit_p0_03_active_lock_overview_and_appearance_writes_do_zero_extra_link_par
         let updated = get(&app, "/api/overview", &[]);
         assert_eq!(updated["revision"], written["archive_revision"], "{path}");
         assert_eq!(updated["active_locks"], overview["active_locks"], "{path}");
-        assert!(Arc::ptr_eq(&app.snapshot().unwrap().lock_summary, locks), "{path}");
+        assert!(Arc::ptr_eq(catalog.lock().unwrap().locks.as_ref().unwrap(), &locks), "{path}");
         assert_eq!(crate::link::link_body_parse_calls(), after_cold, "{path}");
         written
     };
@@ -942,8 +1264,7 @@ fn audit_p0_03_active_lock_overview_and_appearance_writes_do_zero_extra_link_par
     write("/api/tree/style", json!({"tree": crate::tree_id(&outside), "style_id": null}));
     write("/api/styles/update", json!({"style_id": seal_id, "name": "Renamed Seal", "svg": svg}));
     write("/api/styles/delete", json!({"style_id": surface_id}));
-    assert_eq!(app.snapshots.core_rebuilds(), 1);
-    assert_eq!(app.snapshots.style_reloads(), 10);
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
     assert_eq!(crate::tree_lock::stored_cards_full_text_reads(), full_text_reads);
 }
 
@@ -1018,7 +1339,13 @@ fn m2_gui_list_connection_trees_caches_across_style_and_spread_writes() {
     let before = app.conn_list_cache_hits();
     let (hit, statements) = with_request_sql_trace(list);
     assert_eq!(hit, initial);
-    assert!(statements.is_empty(), "the warm list opened a query connection: {statements:?}");
+    // M5 checks the lightweight metadata stamp instead of touching Snapshot or scanning trees.
+    assert!(
+        statements.iter().all(|sql| {
+            !sql.contains("FROM trees") && !sql.contains("FROM cards") && !sql.contains("FROM links")
+        }),
+        "the warm list scanned archive tables: {statements:?}"
+    );
     assert_eq!(app.conn_list_cache_hits(), before + 1);
 
     let styled = write("/api/card/styles/add", json!({"at": "bk/2", "style_id": seal["style"]["style_id"]}));
@@ -1062,7 +1389,7 @@ fn audit_p1_04_connection_list_result_crossing_a_reset_is_not_cached() {
     let created = post(&app, "/api/connection", &json!({
         "tool": "create_connection_tree", "args": {"title": "Before reset", "workspace": "human"},
     }));
-    let snapshot = app.snapshots.fresh().unwrap();
+    let before = get(&app, "/api/overview", &[]);
     let (queried, query_ready) = std::sync::mpsc::channel();
     let (resume, continue_list) = std::sync::mpsc::channel();
     app.conn_list_cache.lock().unwrap().after_query = Some(Box::new(move || {
@@ -1083,47 +1410,56 @@ fn audit_p1_04_connection_list_result_crossing_a_reset_is_not_cached() {
         "UPDATE cards SET text = '# After reset\n\nBody.\n' WHERE location = ?1",
         [tree],
     ).unwrap(), 1);
-    assert_eq!(crate::link_index::revision(&conn).unwrap(), snapshot.revision());
-    app.snapshots.fresh().unwrap();
-    assert_eq!(app.snapshots.reset_gen(), 1);
+    assert_eq!(crate::link_index::revision(&conn).unwrap(), before["revision"].as_u64().unwrap());
+    let reset = get(&app, "/api/overview", &[]);
+    assert_eq!(reset["reset_gen"], json!(1));
     resume.send(()).unwrap();
 
     let older = reader.join().unwrap();
     assert_eq!(older["trees"][0]["title"], "Before reset");
-    assert_eq!(older["archive_revision"], snapshot.revision());
-    {
-        let cache = app.conn_list_cache.lock().unwrap();
-        assert_eq!(cache.stamp, Some((snapshot.content_revision(), 1)));
-        assert!(cache.entries.is_empty());
-    }
+    assert_eq!(older["archive_revision"], before["revision"]);
+    assert_eq!(older["reset_gen"], before["reset_gen"]);
+    assert!(app.conn_list_cache.lock().unwrap().entries.is_empty());
     let current = post(&app, "/api/connection", &list_body);
     assert_eq!(current["trees"][0]["title"], "After reset");
     assert_eq!(current["archive_revision"], older["archive_revision"]);
+    assert_eq!(current["reset_gen"], reset["reset_gen"]);
+    assert_eq!(app.conn_list_cache.lock().unwrap().stamp, Some((
+        current["connection_list_writes"].as_u64().unwrap(),
+        current["reset_gen"].as_u64().unwrap(),
+    )));
     assert_eq!(post(&app, "/api/connection", &list_body), current);
     assert_eq!(app.conn_list_cache_hits(), 1);
 }
 
 #[test]
-fn m2_gui_start_warms_snapshot_and_overview_in_background() {
+fn m2_gui_start_warms_catalog_styles_and_locks_in_background() {
     let temp = small_archive();
     let app = Arc::new(app_at(temp.path()));
+    let catalog = &app.snapshots.gui_reads.catalog;
     assert_eq!(app.snapshots.core_rebuilds(), 0);
-    assert!(!app.snapshots.has_cached_overview());
+    assert!(catalog.lock().unwrap().trees.is_empty());
 
     let interrupt = Arc::new(Mutex::new(None));
     let warmup = spawn_warmup(Arc::clone(&app), Arc::new(AtomicBool::new(false)), Arc::clone(&interrupt)).unwrap();
     let start = Instant::now();
-    while !app.snapshots.has_cached_overview() {
+    while catalog.lock().unwrap().trees.is_empty() {
         assert!(start.elapsed() < Duration::from_secs(5), "the overview did not warm up");
         thread::sleep(Duration::from_millis(5));
     }
     warmup.join().unwrap();
-    assert_eq!(app.snapshots.core_rebuilds(), 1);
+    assert!(catalog.lock().unwrap().locks.is_some());
+    assert!(catalog.lock().unwrap().styles.is_some());
+    assert!(app.snapshots.gui_reads.generation().last.is_some());
+    assert!(!app.snapshots.gui_reads.broken.pending.load(Ordering::Relaxed));
+    assert!(app.snapshots.gui_reads.broken.current.lock().unwrap().is_none());
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
     assert!(interrupt.lock().unwrap().is_none());
 
     let stopping_app = Arc::new(app_at(temp.path()));
     spawn_warmup(Arc::clone(&stopping_app), Arc::new(AtomicBool::new(true)), interrupt)
         .unwrap().join().unwrap();
+    assert!(stopping_app.snapshots.gui_reads.catalog.lock().unwrap().trees.is_empty());
     assert_eq!(stopping_app.snapshots.core_rebuilds(), 0);
 }
 
@@ -1437,14 +1773,84 @@ fn audit_p0_10_batch_resolve_content_revision_tracks_card_edits() {
 }
 
 #[test]
+fn m7_search_cache_matches_snapshot_find_and_reuses_unaffected_shards() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    crate::initialize_database(root).unwrap();
+    let (tree_a, _) = ops::create_topic(root, ACCESS, Workspace::Human,
+        "# Growth in equilibrium\n\n增长模型讨论经济均衡。\n").unwrap();
+    let (tree_b, _) = ops::create_topic(root, ACCESS, Workspace::Agent,
+        "# A model of growth\n\n经济模型，长期均衡。\n").unwrap();
+    let connection = |tool, args| crate::connection::run(root, ACCESS, tool, &args).unwrap();
+    let map = connection("create_connection_tree", json!({"title": "Promotion source", "workspace": "human"}));
+    let native = connection("create_connection_card", json!({
+        "tree": map["tree"], "parent_coord_id": map["root_coord_id"], "edge": "direct",
+        "title": "A promoted note", "body": "The original Handle remains a reference.",
+    }));
+    let handle = native["handle"].as_str().unwrap();
+    let destination = crate::direct_successor(&tree_a).unwrap();
+    let plan = connection("promote_card", json!({"at": handle, "to": destination}));
+    let promoted = connection("promote_card", json!({
+        "at": handle, "to": destination, "confirm": plan["confirm"],
+        "plan_hash": plan["plan_hash"], "expected_revision": plan["expected_revision"],
+    }));
+    assert_eq!(promoted["applied"], true, "{promoted}");
+
+    let app = app_at(root);
+    let snapshot = Snapshot::read(root).unwrap();
+    assert_eq!(snapshot.canonical(handle), destination);
+    let search = |query: &str, workspace: Option<Workspace>, card_type: Option<CardType>| {
+        get(&app, "/api/search", &[
+            ("q", query),
+            ("ws", workspace.map_or("all", Workspace::id)),
+            ("type", card_type.map_or("all", CardType::id)),
+            ("mode", "plain"),
+        ])
+    };
+    let stats = || app.snapshots.gui_reads.search.lock().unwrap().stats();
+    let full_reads = crate::archive::CARD_TEXT_READS.with(|count| count.get());
+    for query in ["growth", "均衡", "模型", "经", "，", "。", handle, &destination, ""] {
+        let mut expected = snapshot.find(query, None, None, SEARCH_LIMIT);
+        expected["mode"] = json!("plain");
+        assert_eq!(search(query, None, None), expected, "query {query:?}");
+        if query == "growth" {
+            assert_eq!(expected["total"], 2);
+            let (shards, rebuilt) = stats();
+            assert!(shards >= 2);
+            assert_eq!(rebuilt, shards, "the cold search builds all Filing shards");
+        }
+    }
+    let filter = (Some(Workspace::Agent), Some(CardType::Idea));
+    let mut expected = snapshot.find("growth", filter.0, filter.1, SEARCH_LIMIT);
+    expected["mode"] = json!("plain");
+    assert_eq!(search("growth", filter.0, filter.1), expected);
+    assert_eq!(crate::archive::CARD_TEXT_READS.with(|count| count.get()), full_reads);
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
+    let (shards, rebuilt) = stats();
+    assert_eq!(rebuilt, 0);
+
+    ops::edit(root, ACCESS, &tree_a, Some("# Growth and cycles\n\nA changed body.\n"),
+        TypeChange::default(), None).unwrap();
+    let after = search("growth", None, None);
+    assert_eq!(stats(), (shards, 1), "only Tree A's Filing shard was rebuilt");
+    let rows = after["results"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["address"] == tree_a && row["title"] == "Growth and cycles"));
+    assert!(rows.iter().any(|row| row["address"] == tree_b && row["title"] == "A model of growth"));
+    let mut expected = Snapshot::read(root).unwrap().find("growth", None, None, SEARCH_LIMIT);
+    expected["mode"] = json!("plain");
+    assert_eq!(after, expected);
+}
+
+#[test]
 fn sky_uses_compact_snapshot_order_and_preserves_mixed_edges() {
     let temp = small_archive();
     let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nBody.\n").unwrap();
     let conn = crate::open_db(temp.path()).unwrap();
     conn.execute(
-        "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
+        "UPDATE cards SET text = ?1, card_title = 'Source' WHERE location = 'bk/2'",
         [format!("# Source\n\n[[one@bk/1|a]] [[{topic}]] [[bk/1|a]] [[two@bk/1|b]] [[Gone]] [[again@bk/1|a]] [[stale@bk/1]].\n")],
     ).unwrap();
+    crate::link_index::rebuild(&conn).unwrap();
     let app = app_at(temp.path());
     let sky = get(&app, "/api/sky", &[]);
     let snapshot = app.snapshot().unwrap();
@@ -1472,6 +1878,62 @@ fn sky_uses_compact_snapshot_order_and_preserves_mixed_edges() {
     assert_eq!(nodes[a], json!([1, "bk/1|a", list, "side", 1, "术语1", [], []]));
     // The Term list is a live NotHead target and still appears among the Term edges.
     assert_eq!(nodes[index("bk/2")], json!([1, "bk/2", list, "direct", 0, "Source", [a, index(&topic)], [a, b, list]]));
+}
+
+#[test]
+fn m8_sql_sky_runs_without_snapshot_and_zero_link_parses() {
+    let temp = small_archive();
+    let connection = |tool, args| crate::connection::run(temp.path(), ACCESS, tool, &args).unwrap();
+    let tree = connection("create_connection_tree", json!({
+        "title": "Sky map", "workspace": "human", "attached_to": "bk",
+    }));
+    let mount = connection("add_coordinate", json!({
+        "tree": tree["tree"], "parent_coord_id": tree["root_coord_id"], "edge": "direct",
+        "target_at": "bk/1",
+    }));
+    let native = connection("create_connection_card", json!({
+        "tree": tree["tree"], "parent_coord_id": mount["coord_id"], "edge": "side",
+        "title": "A native Card", "body": "See [[bk/1|a]].",
+    }));
+    let app = app_at(temp.path());
+    let seal = post(&app, "/api/styles/create", &json!({
+        "workspace": "agent", "name": "Sky surface", "fill": "#dbeafe",
+    }));
+    let before_parses = crate::link::link_body_parse_calls();
+    let before_text = crate::archive::CARD_TEXT_READS.with(|count| count.get());
+    let sky = get(&app, "/api/sky", &[]);
+    let nodes = sky["nodes"].as_array().unwrap();
+    let index = |address: &Value| nodes.iter().position(|node| node[1] == *address).unwrap();
+    let root = index(&tree["tree"]);
+    let card = index(&native["address"]);
+    let target = index(&json!("bk/1|a"));
+    assert_eq!(nodes[root][2], -1);
+    assert_eq!(nodes[card], json!([
+        nodes[root][0], native["address"], root, "side", 0, "A native Card", [target], [],
+    ]));
+    assert_eq!(app.sky_cache_hits(), 0);
+    assert_eq!(crate::link::link_body_parse_calls(), before_parses);
+    assert_eq!(crate::archive::CARD_TEXT_READS.with(|count| count.get()), before_text);
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
+
+    post(&app, "/api/card/styles/add", &json!({"at": "bk/2", "style_id": seal["style"]["style_id"]}));
+    let before_parses = crate::link::link_body_parse_calls();
+    let styled = get(&app, "/api/sky", &[]);
+    assert_eq!(styled["appearance_writes"], sky["appearance_writes"].as_u64().unwrap() + 1);
+    assert_eq!(styled["content_revision"], sky["content_revision"]);
+    assert_eq!(styled["trees"], sky["trees"]);
+    assert_eq!(styled["nodes"], sky["nodes"]);
+    assert_eq!(app.sky_cache_hits(), 1);
+    assert_eq!(crate::link::link_body_parse_calls(), before_parses);
+
+    let base = get(&app, "/api/spreads", &[]);
+    let doc = json!({"current": "desk", "spreads": [{"id": "desk", "name": "Desk", "cards": []}]});
+    assert_eq!(post(&app, "/api/spreads", &json!({"base": base, "doc": doc})), doc);
+    let before_parses = crate::link::link_body_parse_calls();
+    assert_eq!(get(&app, "/api/sky", &[]), styled);
+    assert_eq!(app.sky_cache_hits(), 2);
+    assert_eq!(crate::link::link_body_parse_calls(), before_parses);
+    assert_eq!(app.snapshots.core_rebuilds(), 0);
 }
 
 #[test]
@@ -1549,18 +2011,20 @@ fn m4_sky_uses_zero_link_parses_caches_by_content_revision_and_parents_native_co
     assert_eq!(edited["content_revision"], sky["content_revision"].as_u64().unwrap() + 1);
     assert_eq!(edited["nodes"][index(&edited, "bk/2")][5], "Edited title");
 
-    let reset_gen = app.snapshots.reset_gen();
+    let reset_gen = app.snapshots.gui_reads.generation().reset_gen;
     let conn = crate::open_existing_db(temp.path()).unwrap();
     assert_eq!(conn.execute(
-        "UPDATE cards SET text = ?1 WHERE location = 'bk/2'",
+        "UPDATE cards SET text = ?1, card_title = 'Raw SQL title' WHERE location = 'bk/2'",
         ["# Raw SQL title\n\nAn unversioned edit.\n"],
     ).unwrap(), 1);
     let raw_edited = get(&app, "/api/sky", &[]);
     assert_eq!(app.sky_cache_hits(), 2);
-    assert_eq!(app.snapshots.reset_gen(), reset_gen + 1);
+    assert_eq!(app.snapshots.gui_reads.generation().reset_gen, reset_gen + 1);
     assert_eq!(raw_edited["archive_revision"], edited["archive_revision"]);
     assert_eq!(raw_edited["content_revision"], edited["content_revision"]);
     assert_eq!(raw_edited["nodes"][index(&raw_edited, "bk/2")][5], "Raw SQL title");
+    // Re-sync the Link index after simulating an external raw-SQL edit so the subsequent supported write can verify integrity.
+    crate::link_index::rebuild(&conn).unwrap();
 
     // A Connection root has one Direct child. Inserting a native child at the root moves the
     // old Direct mount beneath it, so check the root child and the updated mount ancestry here.
@@ -1577,18 +2041,15 @@ fn m4_sky_uses_zero_link_parses_caches_by_content_revision_and_parents_native_co
     assert_eq!(final_sky["nodes"][index(&final_sky, "bk~1#2")][2], index(&final_sky, "bk~1#1"));
 }
 
-/// #255: the page reads the Locks only when the overview's fingerprint moved, draws the Map's
-/// inbound arcs from `inbound_near`, and fetches what the lean answer leaves out when the reader
-/// asks for it: the stored text for the writing desk and the Stored Markdown fold, and every
-/// inbound entry for `+N more` and the Term uses.
+/// #255: boot and polling use the Overview's Lock badges. The page reads Lock details,
+/// stored Markdown, and full inbound lists on demand, and draws arcs from `inbound_near`.
 #[test]
 fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
-    let start = APP_JS.find("  function refresh(").expect("refresh");
-    let refresh = &APP_JS[start..start + APP_JS[start..].find("\n  }\n").unwrap()];
-    assert!(!refresh.contains("api('locks')"), "refresh never reads /api/locks on boot or poll");
-    assert!(APP_JS.contains("const locksMoved = overview.locks !== state.overview?.locks")
-        && APP_JS.contains("else if (!state.overview || locksMoved) {\n        await refresh(overview);"));
-    assert!(!refresh.contains("api('overview'), api('spreads'), api('locks')"), "no Locks read on every refresh");
+    for name in ["boot", "refresh", "watchForChanges", "updateFromOverview", "takeOverview"] {
+        let start = APP_JS.find(&format!("function {name}(")).unwrap_or_else(|| panic!("missing {name}"));
+        let body = &APP_JS[start..start + APP_JS[start..].find("\n  }\n").unwrap()];
+        assert!(!body.contains("api('locks") && !body.contains("loadLocks("), "{name} fetched Locks");
+    }
     assert!(APP_JS.contains("card.inbound_near"), "the Map's arcs come from inbound_near");
     for needle in [
         "async function cardWith(card, part)",
@@ -1596,10 +2057,13 @@ fn the_page_reads_what_the_lean_answer_leaves_out_on_request() {
         "(await cardWith(card, 'text')).text",
         "referredBy(await cardWith(card, 'inbound'))",
         "(await cardWith(card, 'inbound')).term_uses",
-        "if (overview.locks !== state.locksPrint) state.locks = null;",
+        "if (overview.locks !== state.locksPrint || JSON.stringify(overview.lock_integrity) !== JSON.stringify(state.lockIntegrity)) {\n      state.locks = null;\n      locksGeneration++;",
         "state.locksPrint = overview.locks;",
-        "state.locks = await api('locks');",
-        "if (!lockFlight) state.locks = null;",
+        "state.activeLocks = overview.active_locks || [];",
+        "const summary = await api('locks?summary=1');",
+        "if (generation !== locksGeneration) continue;\n        state.locks = summary;",
+        "locks = await loadLocks();",
+        "await api('locks?id=' + enc(lock.lock_id))",
     ] {
         assert!(APP_JS.contains(needle), "app.js lacks `{needle}`");
     }
@@ -1684,6 +2148,7 @@ fn a_math_unit_and_its_parts_answer_fast_with_multi_level_model_part_citers() {
         model(&format!("bk/{n}|a"), None, Some("设定"), "# 设定\n\n模型设定。");
     }
     crate::coord::sync_raw_seeded_cards_for_test(&tx).expect("register the seeded filings");
+    crate::link_index::rebuild(&tx).expect("populate Link index for math fixture");
     tx.commit().unwrap();
 
     let app = app_at(temp.path());
@@ -1696,16 +2161,15 @@ fn a_math_unit_and_its_parts_answer_fast_with_multi_level_model_part_citers() {
     let start = Instant::now();
     let non_example = get(&app, "/api/card", &[("at", "bk/1|b")]);
     let took = start.elapsed();
-    // The definition and its eight citers each need a vector, including empty vectors.
-    assert_eq!(snapshot.citers_builds(), 9);
     let head = get(&app, "/api/card", &[("at", "bk/1")]);
     let warm_start = Instant::now();
     let example = get(&app, "/api/card", &[("at", "bk/1|a")]);
     let warm_took = warm_start.elapsed();
     let theory = get(&app, "/api/card", &[("at", "bk/20")]);
-    assert_eq!(snapshot.model_index_builds(), 1);
-    assert_eq!(snapshot.math_index_builds(), 1);
-    assert_eq!(snapshot.citers_builds(), 9);
+    // M5 serves /api/card directly from a single SQLite transaction without touching the shared Snapshot.
+    assert_eq!(snapshot.model_index_builds(), 0);
+    assert_eq!(snapshot.math_index_builds(), 0);
+    assert_eq!(snapshot.citers_builds(), 0);
 
     let math = &head["model"]["math"];
     assert_eq!(math["labels"], json!(["H1", "C1"]));
@@ -2128,12 +2592,13 @@ fn m3_tree_cache_serves_hits_across_style_and_spread_writes_with_fresh_envelope(
     let title_of_book_card = |tree: &Value| {
         tree["cards"].as_array().unwrap().iter().find(|card| card["address"] == "bk/2").unwrap()["title"].clone()
     };
-    let reset_gen = app.snapshots.reset_gen();
+    let reset_gen = styled_book["reset_gen"].as_u64().unwrap();
     edit_elsewhere(temp.path(), "M3 content edit");
     let edited_book = book("bk");
     let edited_stations = stations("bk~1");
     assert_eq!(app.tree_cache_hits(), 6);
-    assert_eq!(app.snapshots.reset_gen(), reset_gen);
+    assert_eq!(edited_book["reset_gen"], reset_gen);
+    assert_eq!(edited_stations["reset_gen"], reset_gen);
     assert_eq!(edited_book["content_revision"].as_u64(), Some(styled_book["content_revision"].as_u64().unwrap() + 1));
     assert_eq!(title_of_book_card(&edited_book), "M3 content edit");
     assert_eq!(station_by_id(&edited_stations, &mount["coord_id"])["title"], "M3 content edit");
@@ -2144,7 +2609,10 @@ fn m3_tree_cache_serves_hits_across_style_and_spread_writes_with_fresh_envelope(
     let raw_book = book("bk");
     let raw_stations = stations("bk~1");
     assert_eq!(app.tree_cache_hits(), 6);
-    assert_eq!(app.snapshots.reset_gen(), reset_gen + 1);
+    assert_eq!(raw_book["reset_gen"], reset_gen + 1);
+    assert_eq!(raw_stations["reset_gen"], reset_gen + 1);
+    assert_eq!(raw_book["tree_rev"], edited_book["tree_rev"]);
+    assert_eq!(raw_stations["tree_rev"], edited_stations["tree_rev"]);
     assert_eq!(raw_book["archive_revision"], edited_book["archive_revision"]);
     assert_eq!(raw_book["content_revision"], edited_book["content_revision"]);
     assert_eq!(title_of_book_card(&raw_book), "M3 raw edit");
@@ -2361,23 +2829,62 @@ fn station_view_returns_identical_flat_json_from_raw_get_and_route() {
     }
 }
 
+fn read_with_concurrent_write<T: Send, U>(
+    pause_at: &'static str,
+    read: impl FnOnce() -> T + Send,
+    write: impl FnOnce() -> U,
+) -> (T, U) {
+    thread::scope(|scope| {
+        let (reached, ready) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let reader = scope.spawn(move || {
+            let mut reached = Some(reached);
+            with_request_sql_trace_observing(read, move |sql| {
+                if sql.contains(pause_at)
+                    && let Some(reached) = reached.take()
+                    && reached.send(()).is_ok()
+                {
+                    let _ = resumed.recv();
+                }
+            }).0
+        });
+        ready.recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("reader did not reach {pause_at}: {error}"));
+        let after_write = write();
+        resume.send(()).unwrap();
+        (reader.join().unwrap(), after_write)
+    })
+}
+
 /// Capture connections opened by the synchronous request on this test thread.
 fn with_request_sql_trace<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    with_request_sql_trace_observing(run, |_| {})
+}
+
+fn with_request_sql_trace_observing<T>(
+    run: impl FnOnce() -> T,
+    observe: impl FnMut(&str) + 'static,
+) -> (T, Vec<String>) {
     use rusqlite::{auto_extension, ffi};
     use std::ffi::{c_char, c_int};
 
+    struct Trace {
+        statements: Vec<String>,
+        observe: Box<dyn FnMut(&str)>,
+    }
     thread_local! {
-        static STATEMENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
     }
     fn record(sql: &str) {
-        STATEMENTS.with_borrow_mut(|statements| {
-            if let Some(statements) = statements {
-                statements.push(sql.to_string());
+        TRACE.with_borrow_mut(|trace| {
+            if let Some(trace) = trace {
+                trace.statements.push(sql.to_string());
+                (trace.observe)(sql);
             }
         });
     }
     fn attach(mut conn: rusqlite::Connection) -> rusqlite::Result<()> {
-        if STATEMENTS.with_borrow(Option::is_some) {
+        if TRACE.with_borrow(Option::is_some) {
             conn.trace(Some(record));
         }
         Ok(())
@@ -2394,7 +2901,7 @@ fn with_request_sql_trace<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
     impl Drop for TraceGuard {
         fn drop(&mut self) {
             auto_extension::cancel_auto_extension(initialize);
-            STATEMENTS.with_borrow_mut(|statements| *statements = None);
+            TRACE.with_borrow_mut(|trace| *trace = None);
         }
     }
 
@@ -2403,9 +2910,11 @@ fn with_request_sql_trace<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
     // SAFETY: initialize only installs a callback on the supplied handle, and never opens a DB.
     unsafe { auto_extension::register_auto_extension(initialize) }.unwrap();
     let _guard = TraceGuard;
-    STATEMENTS.with_borrow_mut(|statements| *statements = Some(Vec::new()));
+    TRACE.with_borrow_mut(|trace| {
+        *trace = Some(Trace { statements: Vec::new(), observe: Box::new(observe) });
+    });
     let result = run();
-    let statements = STATEMENTS.with_borrow_mut(|statements| statements.take().unwrap());
+    let statements = TRACE.with_borrow_mut(|trace| trace.take().unwrap().statements);
     (result, statements)
 }
 
@@ -2413,6 +2922,190 @@ fn station_by_id<'a>(view: &'a Value, id: &Value) -> &'a Value {
     view["coordinates"].as_array().expect("coordinates array")
         .iter().find(|row| &row["coord_id"] == id)
         .unwrap_or_else(|| panic!("station {id} is missing"))
+}
+
+#[test]
+fn p0_01_heavy_coalescing_never_serves_pre_commit_tree_or_sky() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    for (url, pause_at, revision) in [
+        ("/api/tree?id=bk", "SELECT DISTINCT p.card_id FROM coordinates", "tree_rev"),
+        ("/api/sky", "SELECT c.row_id, COALESCE(c.location, c.citation_key), c.card_title", "content_revision"),
+    ] {
+        let temp = small_archive();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let mut app = app_at(temp.path());
+        app.port = port;
+        let (writes, _pending) = mpsc::channel();
+        let (sender, queued) = mpsc::sync_channel(HEAVY_QUEUE);
+        let heavy = HeavyReads { sender, followers: Arc::default() };
+        let stopping = AtomicBool::new(false);
+        let dispatch = || {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(client, "GET {url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZT-Token: {}\r\nConnection: close\r\n\r\n", app.token).unwrap();
+            let request = server.recv_timeout(Duration::from_secs(5)).unwrap().expect("HTTP read");
+            let previous = HEAVY_READS.with(|lane| lane.replace(Some(heavy.clone())));
+            app.handle(request, &writes);
+            HEAVY_READS.with(|lane| lane.replace(previous));
+            client
+        };
+        let response = |mut client: TcpStream| -> Value {
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{url}: {response}");
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+
+        let first = dispatch();
+        let HeavyJob::Request(leader) = queued.try_recv().expect("the first read was queued") else {
+            panic!("expected a Heavy HTTP request");
+        };
+        let (_, (follower, newer, job)) = read_with_concurrent_write(
+            pause_at,
+            || app.answer_read(leader, &heavy.followers, &stopping),
+            || {
+                let follower = dispatch();
+                assert!(matches!(queued.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                    "{url} should coalesce before the commit");
+                edit_elsewhere(temp.path(), "Title committed during Heavy read");
+                let newer = dispatch();
+                (follower, newer, queued.try_recv())
+            },
+        );
+        let HeavyJob::Request(job) = job.expect("the post-commit read must have its own Heavy job") else {
+            panic!("expected a post-commit Heavy HTTP request");
+        };
+        app.answer_read(job, &heavy.followers, &stopping);
+        let before = response(first);
+        assert_eq!(response(follower), before, "{url}");
+        let after = response(newer);
+        assert!(after[revision].as_u64().unwrap() > before[revision].as_u64().unwrap(), "{url}");
+        assert!(!before.to_string().contains("Title committed during Heavy read"), "{url}");
+        assert!(after.to_string().contains("Title committed during Heavy read"), "{url}");
+        assert!(heavy.followers.lock().unwrap().is_empty());
+    }
+}
+
+fn audit_connection(app: &App, tool: &str, args: Value) -> Value {
+    post(app, "/api/connection", &json!({ "tool": tool, "args": args }))
+}
+
+fn audit_connection_tree_four(app: &App) -> Value {
+    let mut tree = Value::Null;
+    for number in 1..=4 {
+        tree = audit_connection(app, "create_connection_tree", json!({
+            "workspace": "human", "title": format!("Connection tree {number}"),
+        }));
+        assert_eq!(tree["tree"], format!("~{number}"));
+    }
+    tree
+}
+
+fn audit_mount(app: &App, parent: &Value, target: &str) -> Value {
+    let mounted = audit_connection(app, "add_coordinate", json!({
+        "tree": "~4", "parent_coord_id": parent, "edge": "direct", "target_at": target,
+    }));
+    assert_eq!(mounted["applied"], true, "{mounted}");
+    mounted
+}
+
+fn assert_audit_tree_invalidated(before: &Value, after: &Value) {
+    assert_eq!(after["reset_gen"], before["reset_gen"], "the write should stay scoped");
+    assert!(after["tree_rev"].as_u64().unwrap() > before["tree_rev"].as_u64().unwrap());
+}
+
+#[test]
+fn p0_02_portal_count_invalidates_on_home_create_delete() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nTopic prose.\n").unwrap();
+    assert_eq!(topic, "0/0");
+    let tree = audit_connection_tree_four(&app);
+    let portal = audit_mount(&app, &tree["root_coord_id"], "0/0");
+    let stations = || get(&app, "/api/tree", &[("id", "~4"), ("view", "stations")]);
+    let before = stations();
+    let hits = app.tree_cache_hits();
+    assert_eq!(stations(), before);
+    assert_eq!(app.tree_cache_hits(), hits + 1);
+    assert_eq!(station_by_id(&before, &portal["coord_id"])["portal"]["cards"], 1);
+
+    let child = post(&app, "/api/create", &json!({
+        "kind": "direct", "at": "0/0", "text": "# Ordinary successor\n\nNo secondary coordinates.\n",
+    }));
+    assert_eq!(child["address"], "0/1");
+    let created = stations();
+    assert_audit_tree_invalidated(&before, &created);
+    assert_eq!(station_by_id(&created, &portal["coord_id"])["portal"]["cards"], 2);
+
+    let plan = post(&app, "/api/delete", &json!({ "at": child["address"] }));
+    let deleted = post(&app, "/api/delete", &json!({
+        "at": child["address"], "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+    }));
+    assert_eq!(deleted["deleted"], 1, "{deleted}");
+    let after = stations();
+    assert_audit_tree_invalidated(&created, &after);
+    assert_eq!(station_by_id(&after, &portal["coord_id"])["portal"]["cards"], 1);
+}
+
+#[test]
+fn p0_03_crossing_exit_invalidates_on_outside_child_change() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let (topic, _) = ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Topic\n\nTopic prose.\n").unwrap();
+    assert_eq!(topic, "0/0");
+    let a = post(&app, "/api/create", &json!({
+        "kind": "direct", "at": "0/0", "text": "# Card A\n\nA Topic Card.\n",
+    }));
+    assert_eq!(a["address"], "0/1");
+    let tree = audit_connection_tree_four(&app);
+    let mounted_a = audit_mount(&app, &tree["root_coord_id"], "0/1");
+    let a_id = mounted_a["coord_id"].as_str().unwrap();
+    let topic = || get(&app, "/api/tree", &[("id", "0")]);
+    let before = topic();
+    let hits = app.tree_cache_hits();
+    assert_eq!(topic(), before);
+    assert_eq!(app.tree_cache_hits(), hits + 1);
+    assert_eq!(before["crossings"]["~4"]["exits_by_coord"][a_id], 0);
+
+    let mounted_b = audit_mount(&app, &mounted_a["coord_id"], "bk/2");
+    let added = topic();
+    assert_audit_tree_invalidated(&before, &added);
+    assert_eq!(added["crossings"]["~4"]["exits_by_coord"][a_id], 1);
+
+    let plan = audit_connection(&app, "detach_coordinate", json!({ "coord_id": mounted_b["coord_id"] }));
+    let detached = audit_connection(&app, "detach_coordinate", json!({
+        "coord_id": mounted_b["coord_id"], "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+        "expected_revision": plan["expected_revision"],
+    }));
+    assert_eq!(detached["applied"], true, "{detached}");
+    let after = topic();
+    assert_audit_tree_invalidated(&added, &after);
+    assert_eq!(after["crossings"]["~4"]["exits_by_coord"][a_id], 0);
+}
+
+#[test]
+fn p0_04_connection_root_rename_invalidates_foreign_crossings() {
+    let temp = small_archive();
+    let app = app_at(temp.path());
+    let tree = audit_connection_tree_four(&app);
+    let first = audit_mount(&app, &tree["root_coord_id"], "bk/1");
+    audit_mount(&app, &first["coord_id"], "bk/2");
+    let book = || get(&app, "/api/tree", &[("id", "bk")]);
+    let before = book();
+    let hits = app.tree_cache_hits();
+    assert_eq!(book(), before);
+    assert_eq!(app.tree_cache_hits(), hits + 1);
+    assert_eq!(before["crossings"]["~4"]["stations"].as_array().unwrap().len(), 2);
+    assert_eq!(before["crossings"]["~4"]["title"], "Connection tree 4");
+
+    ops::edit(temp.path(), ACCESS, "~4", Some("# Renamed crossing host\n\nConnection tree prose.\n"),
+        TypeChange::default(), None).unwrap();
+    let after = book();
+    assert_audit_tree_invalidated(&before, &after);
+    assert_eq!(after["crossings"]["~4"]["title"], "Renamed crossing host");
 }
 
 #[test]
@@ -2612,15 +3305,14 @@ fn station_view_projects_all_card_states_without_reparsing_or_card_text_sql() {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(Arc::ptr_eq(&old_snapshot, &app.snapshot().unwrap()));
-    let (early, reader, answer) = within(Duration::from_millis(300), {
+    let (early, reader, _) = within(Duration::from_millis(300), {
         let app = Arc::clone(&app);
         move || get(&app, "/api/tree", &[("id", "bk~1"), ("view", "stations")])
     });
     drop(gate);
     builder.join().unwrap();
-    assert!(early.is_none(), "stations answered while the Snapshot was stale: {early:?}");
-    let updated = answer.recv_timeout(Duration::from_secs(5)).expect("the station read ends with the build");
     reader.join().unwrap();
+    let updated = early.expect("stations read the new SQLite revision while the Snapshot builder was held");
     assert_eq!(updated["archive_revision"], current_db_revision);
     for id in [&first["coord_id"], &repeated["coord_id"]] {
         let row = station_by_id(&updated, id);

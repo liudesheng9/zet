@@ -327,12 +327,13 @@ fn two_books(home: &TestHome) -> (Gui, Value) {
 
 /// The archive state a question must leave exactly as it found it.
 fn state(gui: &Gui) -> Value {
+    let broken = gui.get("/api/broken");
     json!({
         "overview": gui.get("/api/overview"),
         "graph": gui.get("/api/graph"),
         "spreads": gui.get("/api/spreads"),
         "register": gui.get("/api/register?ws=agent"),
-        "broken": gui.get("/api/broken"),
+        "broken": broken,
     })
 }
 
@@ -698,4 +699,34 @@ fn legacy_spreads_load_beside_a_kept_question_and_follow_a_move_and_a_delete() {
     );
     assert_eq!(consulted_after["question"], json!(question));
     assert!(kept_spread(&followed, "old").get("question").is_none());
+}
+
+#[test]
+fn m5_spread_follow_bumps_spread_writes_only_when_changed() {
+    let home = TestHome::new();
+    let mut mcp = home.mcp();
+    let included = book(&mut mcp, "bookA", "Book A", "Included", "A note.");
+    let unrelated = book(&mut mcp, "bookB", "Book B", "Unrelated", "Another note.");
+    let gui = home.gui();
+    let base = gui.get("/api/spreads");
+    let doc = json!({ "current": "s1", "spreads": [{
+        "id": "s1", "name": "Work", "cards": [{ "at": included, "x": 0.0, "y": 0.0 }],
+    }] });
+    let saved = gui.post("/api/spreads", &json!({ "base": base, "doc": doc }));
+    assert_eq!(saved, doc);
+    let spread_writes = || {
+        gui.get("/api/overview")["spread_writes"]
+            .as_u64()
+            .expect("overview spread_writes")
+    };
+    let before = spread_writes();
+
+    mcp.ok("delete_card", json!({ "at": unrelated, "confirm": "delete" }));
+    assert_eq!(gui.get("/api/spreads"), saved);
+    assert_eq!(spread_writes(), before, "an unrelated delete leaves the counter unchanged");
+
+    mcp.ok("delete_card", json!({ "at": included, "confirm": "delete" }));
+    let followed = gui.get("/api/spreads");
+    assert_eq!(kept_spread(&followed, "s1")["cards"], json!([]));
+    assert_eq!(spread_writes(), before + 1, "removing a Card from the Spread advances the counter");
 }

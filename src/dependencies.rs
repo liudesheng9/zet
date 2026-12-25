@@ -602,6 +602,7 @@ pub(crate) fn seed(
     conn: &Connection,
     access: Access,
     args: &Value,
+    dirty: &mut crate::archive::DirtyTrees,
     confirm: &mut dyn FnMut(&str, &[String], &Value) -> Result<Option<Value>>,
 ) -> Result<Value> {
     let from = opt_str(args, "from").context("missing `from` (hub, spread, dependencies, search or outline)")?;
@@ -765,9 +766,14 @@ pub(crate) fn seed(
         return Ok(plan);
     }
     let created = crate::connection::create_tree_tx(
-        conn, access, workspace, title, "", opt_str(args, "purpose"), attached_to,
+        conn, access, workspace, title, "", opt_str(args, "purpose"), attached_to, dirty,
     )?;
-    let tree = coord::resolve_tree(conn, created["tree"].as_str().unwrap_or_default())?;
+    let tree = coord::tree_by_id(conn, created["tree_id"].as_str().unwrap_or_default())?
+        .context("the newly seeded Connection tree is missing")?;
+    let cards: BTreeSet<_> = ordered.iter().map(|(_, card_id, _)| card_id).collect();
+    for card_id in cards {
+        coord::collect_card_trees(conn, card_id, dirty)?;
+    }
     let mut parent = created["root_placement_id"].as_str().unwrap_or_default().to_string();
     let mut stations = Vec::new();
     for (address, card_id, _) in &ordered {

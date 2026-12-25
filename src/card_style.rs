@@ -106,10 +106,25 @@ CREATE TRIGGER IF NOT EXISTS card_style_retire_cleanup
 AFTER UPDATE OF status ON card_identity WHEN OLD.status = 'live' AND NEW.status = 'retired'
 BEGIN
     DELETE FROM card_style_assignments WHERE card_id = NEW.card_id;
+    -- Advance appearance_writes without double-bumping archive_revision (so retired_at_rev stays exact).
+    INSERT INTO metadata(key, value)
+    SELECT 'appearance_writes', '1'
+    WHERE changes() > 0
+    ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT);
 END;
 ";
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
+    let old_cleanup: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger'
+         AND name = 'card_style_retire_cleanup'
+         AND (instr(sql, 'appearance_writes') = 0 OR instr(sql, 'archive_revision') > 0))",
+        [],
+        |row| row.get(0),
+    )?;
+    if old_cleanup {
+        conn.execute_batch("DROP TRIGGER card_style_retire_cleanup;")?;
+    }
     Ok(conn.execute_batch(SCHEMA)?)
 }
 
@@ -266,7 +281,7 @@ fn style_from_row(row: &Row<'_>) -> rusqlite::Result<CardStyle> {
 fn has_style_schema(conn: &Connection) -> Result<bool> {
     Ok(matches!(
         crate::coord::schema_version(conn)?.as_deref(),
-        Some("3" | "4" | crate::coord::SCHEMA_VERSION)
+        Some("3" | "4" | "5" | crate::coord::SCHEMA_VERSION)
     ))
 }
 

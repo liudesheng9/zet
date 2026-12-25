@@ -76,7 +76,7 @@ pub(crate) fn write(
 ) -> Result<Written> {
     let tree = coord::Handle::parse(tree)
         .filter(|handle| handle.local.is_some())
-        .and_then(|_| snapshot.by_address.get(tree))
+        .and_then(|_| snapshot.by_address.get(snapshot.canonical(tree)))
         .and_then(|card| snapshot.filing(card.row_id))
         .map_or_else(
             || crate::tree_id(tree).to_string(),

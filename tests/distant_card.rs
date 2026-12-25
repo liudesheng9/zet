@@ -491,12 +491,13 @@ fn one_explained_distant_card_serves_the_reader_and_the_table_without_a_write() 
     assert_eq!(other, "bookB/1");
 
     // The register revision, the graph, and the Spreads before the suggestion is read.
+    let broken = gui.get("/api/broken");
     let before = json!({
         "graph": gui.get("/api/graph"),
         "overview": gui.get("/api/overview"),
         "spreads": gui.get("/api/spreads"),
         "register": gui.register(),
-        "broken": gui.get("/api/broken"),
+        "broken": broken,
     });
     let value = gui.distant(&focus, &[]);
     let candidate = &value["candidate"];
@@ -528,12 +529,13 @@ fn one_explained_distant_card_serves_the_reader_and_the_table_without_a_write() 
     assert_eq!(gui.distant(&focus, &[]), value);
 
     // Reading, opening, or laying the suggestion writes no Card, Link, or metadata row.
+    let broken = gui.get("/api/broken");
     let after = json!({
         "graph": gui.get("/api/graph"),
         "overview": gui.get("/api/overview"),
         "spreads": gui.get("/api/spreads"),
         "register": gui.register(),
-        "broken": gui.get("/api/broken"),
+        "broken": broken,
     });
     assert_eq!(after, before, "the distant selection changed the archive");
     assert_eq!(
@@ -686,12 +688,13 @@ fn a_selected_bridge_report_supplies_the_distant_slot_without_applying_it() {
     let report_id = report["report_id"].as_str().expect("report id").to_string();
     let report_path = home._tmp.path().join("bridge-report.json");
     fs::write(&report_path, serde_json::to_string(&report).expect("report JSON")).expect("write report");
+    let broken = gui.get("/api/broken");
     let before = json!({
         "graph": gui.get("/api/graph"),
         "overview": gui.get("/api/overview"),
         "spreads": gui.get("/api/spreads"),
         "register": gui.register(),
-        "broken": gui.get("/api/broken"),
+        "broken": broken,
     });
 
     // The first read starts the optional helper and answers pending: the reader keeps its Card
@@ -771,12 +774,13 @@ fn a_selected_bridge_report_supplies_the_distant_slot_without_applying_it() {
 
     // No Card, Link, Spread, or report changed: the selection is read-only, and applying still
     // needs the compiler's exact report and proposal acceptance.
+    let broken = gui.get("/api/broken");
     let after = json!({
         "graph": gui.get("/api/graph"),
         "overview": gui.get("/api/overview"),
         "spreads": gui.get("/api/spreads"),
         "register": gui.register(),
-        "broken": gui.get("/api/broken"),
+        "broken": broken,
     });
     assert_eq!(after["graph"], settled["graph"], "the projection changed a Card or a Link");
     assert_eq!(after["register"]["archive_revision"], settled["register"]["archive_revision"], "the projection bumped the archive revision");

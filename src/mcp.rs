@@ -759,6 +759,8 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                 if result.get("moved").is_none() {
                     changes.resync(&tx, address)?;
                 }
+                // The Card operations and Link resync collect DirtyTrees in this accumulator.
+                // Finish flushes them and advances the tree-write and archive revisions together.
                 changes.finish(&tx)?;
             }
             let created = (name != "edit_card")
@@ -1734,6 +1736,11 @@ fn tool_definitions() -> Vec<Value> {
 /// Coordinate tools, Connection-tree adapters, and the Dependency Lens.
 fn connection_tool_definitions() -> Vec<Value> {
     let s = |d: &str| json!({"type": "string", "description": d});
+    let attached_to = json!({
+        "type": "string",
+        "pattern": "\\S",
+        "description": "Optional top-level parent by current key or tree_id (UUID): Literature (`Hart1995`), Topic (`0`, `1`), or standalone Connection (`~4`). Attachment has one level. An attached subtree cannot host another subtree. Empty and whitespace-only strings are rejected."
+    });
     let confirm = json!({"type": "string", "description": "The confirmation word the plan returned. Send the plan's expected_revision and plan_hash with it."});
     let expected = json!({"type": "integer", "description": "The archive_revision the plan was made at; a changed archive refuses the confirmation."});
     let plan_hash = json!({"type": "string", "description": "The plan_hash of the plan; a changed plan refuses the confirmation."});
@@ -1853,12 +1860,12 @@ fn connection_tool_definitions() -> Vec<Value> {
             json!({"at": s("The Topic Card.")}),
             &["at"], true, false),
         tool("list_connection_trees", "List Connection trees",
-            "List standalone (`~n`) and Literature-attached (`Hart1995~1`) Connection trees with title, Workspace, purpose, counts, and Lock and edit status. Attached trees include the parent's current key and tree_id and the subtree number. `sort` is `number` (default) or `recent` (newest first). Filtering by `attached_to` orders the results by subtree number.",
-            json!({"workspace": {"type": "string", "enum": ["human", "agent", "all"]}, "purpose": s("Only trees with this shelf tag."), "query": s("Only trees whose title, handle or purpose contains this text."), "sort": {"type": "string", "enum": ["number", "recent"]}, "attached_to": s("Only subtrees of this Literature tree, given its current Citation key or tree_id.")}),
+            "List standalone (`~n`) and attached (`Hart1995~1`, `0~1`, `1~1`, `~4~1`) Connection trees with title, Workspace, purpose, counts, and Lock and edit status. Attached trees include the parent's current key and tree_id and the subtree number. `sort` is `number` (default) or `recent` (newest first). Filtering by `attached_to` returns the immediate subtrees of one top-level tree in subtree-number order.",
+            json!({"workspace": {"type": "string", "enum": ["human", "agent", "all"]}, "purpose": s("Only trees with this shelf tag."), "query": s("Only trees whose title, handle or purpose contains this text."), "sort": {"type": "string", "enum": ["number", "recent"]}, "attached_to": attached_to}),
             &[], true, false),
         tool("get_connection_tree", "Read a Connection tree",
             "Read one Connection tree: its root and its stations in outline order (each with placement_id, coord such as `~7/2|a`, card_id, home_address, home_role, home_workspace, host_workspace, status live|missing, origin mount|native, title, gloss, can_edit_card, can_edit_placement; a mounted tree root is one `portal` station and its home tree is never expanded), and its tree connections (coordinate_edges) with provenance \"In this tree · ~n\" and a sentence for each directed assertion. Coordinates change when the tree is reorganized; placement_id and connection_id never do.",
-            json!({"tree": s("A Connection tree key (`~7` or `Hart1995~1`), standalone number (`7`), or tree_id."), "limit": {"type": "integer", "minimum": 1, "maximum": 5000}, "cursor": s("next_cursor of the previous page."), "include_connections": {"type": "boolean"}}),
+            json!({"tree": s("A Connection tree key (`~7`, `Hart1995~1`, `0~1`, `1~1`, or `~4~1`), standalone number (`7`), or tree_id."), "limit": {"type": "integer", "minimum": 1, "maximum": 5000}, "cursor": s("next_cursor of the previous page."), "include_connections": {"type": "boolean"}}),
             &["tree"], true, false),
         tool("list_placements", "List a Card's stations",
             "Every tree a Card stands in besides its home: its stations in Connection trees and its Topic-side mounts, with coordinates and glosses. Name the Card by `at` (an address, handle, coordinate or place:<uuid>) or by `card_id` (also a retired Card, whose stations are Missing mounts).",
@@ -1873,8 +1880,8 @@ fn connection_tool_definitions() -> Vec<Value> {
             json!({"at": s("The Card (address or handle)."), "scope": {"type": "string", "enum": ["card", "unit"]}, "depth": {"type": "integer", "minimum": 1, "maximum": 3}, "max_nodes": {"type": "integer", "minimum": 1, "maximum": 2000}, "include_terms": {"type": "boolean"}, "kinds": {"type": "array", "items": {"type": "string"}, "description": "Relation kinds that count as dependence; default [\"rests-on\"]."}, "overlay_tree": s("A Connection tree to compare.")}),
             &["at"], true, false),
         tool("create_connection_tree", "Create a Connection tree",
-            "Create a Connection tree (关联树) where Cards from any tree can be mounted, freely arranged, and connected. The root Card has an optional title and body. A root without a title is listed as untitled. Returns the citable root handle (`~n` or `Hart1995~1`) and the root placement. Pass `attached_to` to attach the tree to a Literature book. `purpose` is a short shelf tag.",
-            json!({"title": s("Optional title of the root Card."), "body": s("Optional text of the root Card (Markdown)."), "purpose": s("Optional shelf tag, at most 32 characters."), "workspace": {"type": "string", "enum": ["human", "agent"], "description": "Default: agent (you may write only the agent Workspace)."}, "attached_to": s("Optional parent Literature tree, given its current Citation key or tree_id."), "op_key": op_key}),
+            "Create a Connection tree (关联树) where Cards from any tree can be mounted, freely arranged, and connected. The root Card has an optional title and body. A root without a title is listed as untitled. Returns the citable root handle (`~n`, `Hart1995~1`, `0~1`, `1~1`, or `~4~1`) and the root placement. Pass `attached_to` to attach the tree to a top-level Literature, Topic, or standalone Connection tree. Write permission follows the new tree's Workspace. `purpose` is a short shelf tag.",
+            json!({"title": s("Optional title of the root Card."), "body": s("Optional text of the root Card (Markdown)."), "purpose": s("Optional shelf tag, at most 32 characters."), "workspace": {"type": "string", "enum": ["human", "agent"], "description": "Default: agent (you may write only the agent Workspace)."}, "attached_to": attached_to, "op_key": op_key}),
             &[], false, false),
         tool("edit_connection_tree", "Edit a Connection tree's shelf tag",
             "Set or clear (null) the shelf tag `purpose` of a Connection tree. Its title and framing text are its root Card's text: edit them with edit_card at `~n`.",
@@ -1925,7 +1932,7 @@ fn connection_tool_definitions() -> Vec<Value> {
             json!({"at": s("The native Card (`~7#4`)."), "card_id": s("Or its identity."), "to": s("The free Topic Location, such as `3/6`."), "destination_topic": s("Optional check: the Topic number."), "duplicate_resolution": {"type": "string", "enum": ["detach"]}, "confirm": confirm, "expected_revision": expected, "plan_hash": plan_hash, "op_key": op_key}),
             &["to"], false, true),
         tool("seed_connection_tree", "Seed a Connection tree",
-            "Create a Connection tree with a Direct chain from Hub members, a saved Spread, a Dependency Lens prerequisite order, or an ordered search or outline selection. By default the first occurrence of each Card is used. Set mode to occurrences to include repeats in source order. Seeding creates no tree connections. Review the plan before confirming with seed.",
+            "Create a Connection tree with a Direct chain from Hub members, a saved Spread, a Dependency Lens prerequisite order, or an ordered search or outline selection. By default the first occurrence of each Card is used. Set mode to occurrences to include repeats in source order. Pass `attached_to` to seed a subtree under a top-level Literature, Topic, or standalone Connection tree. Seeding creates no tree connections. Review the plan before confirming with seed.",
             json!({
                 "from": {"type": "string", "enum": ["hub", "spread", "dependencies", "search", "outline"]},
                 "source_params": {"type": "object", "description": "hub: {at}, spread: {name | id}, dependencies: {at, scope?, depth?, order?: [addresses]}, search or outline: {cards: [ordered Card or Coordinate identifiers]} (order is an alias for cards)."},
@@ -1933,7 +1940,7 @@ fn connection_tool_definitions() -> Vec<Value> {
                 "title": s("Optional title of the new tree's root Card."),
                 "purpose": s("Optional shelf tag."),
                 "workspace": {"type": "string", "enum": ["human", "agent"]},
-                "attached_to": s("Optional parent Literature tree, given its current Citation key or tree_id."),
+                "attached_to": attached_to,
                 "confirm": confirm, "expected_revision": expected, "plan_hash": plan_hash, "op_key": op_key,
             }),
             &["from", "source_params"], false, false),

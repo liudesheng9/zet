@@ -337,6 +337,97 @@ fn tampering_with_locked_coordinate_evidence_is_an_integrity_fault() {
     assert!(text.contains("coordinate-structure-changed"), "{text}");
 }
 
+#[test]
+fn locked_top_level_trees_allow_only_the_unsealed_counters_to_advance() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    let gui = Gui::connect(scratch.cmd());
+    book(&mut mcp, "Hart1995");
+    mcp.ok("create_topic", json!({"title": "Topic", "body": "Root."}));
+    mcp.ok("create_connection_tree", json!({"title": "Map"}));
+
+    for (key, root) in [("Hart1995", "Hart1995"), ("0", "0/0"), ("~1", "~1")] {
+        gui.lock(root);
+        let db = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+        let counters = || -> (i64, i64) {
+            db.query_row(
+                "SELECT next_subtree_seq, tree_rev FROM trees WHERE public_key = ?1", [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap()
+        };
+        let (seq, rev) = counters();
+        for column in ["next_subtree_seq", "tree_rev"] {
+            let sql = format!("UPDATE trees SET {column} = {column} + 1 WHERE public_key = ?1");
+            assert_eq!(db.execute(&sql, [key]).unwrap(), 1, "{key}: {column}");
+        }
+        assert_eq!(counters(), (seq + 1, rev + 1), "{key}");
+
+        // UPDATE OF seals every listed column, even when the assigned value is unchanged.
+        for set in [
+            "tree_id = tree_id", "role = role", "workspace = workspace", "public_key = public_key",
+            "display_num = display_num", "root_card_id = root_card_id", "purpose = purpose",
+            "next_local_seq = next_local_seq", "created_at = created_at",
+            "attached_tree_id = attached_tree_id", "subtree_num = subtree_num",
+            "purpose = 'Changed', next_subtree_seq = next_subtree_seq + 1, tree_rev = tree_rev + 1",
+        ] {
+            let sql = format!("UPDATE trees SET {set} WHERE public_key = ?1");
+            let err = db.execute(&sql, [key]).expect_err("locked tree columns are sealed");
+            assert!(err.to_string().contains("card is in a locked tree"), "{key}: {set}: {err}");
+        }
+        assert_eq!(counters(), (seq + 1, rev + 1), "{key}: refused update changed a counter");
+        drop(db);
+
+        let attached = mcp.ok("create_connection_tree", json!({"title": "Independent child", "attached_to": key}));
+        assert_eq!(attached["subtree_num"], seq + 1);
+        assert_eq!(mcp.ok("get_tree_coordinates", json!({"tree": attached["tree"]}))["locked"], false);
+    }
+    locks_ok(&scratch);
+}
+
+#[test]
+fn attached_topic_and_connection_locks_block_native_insert_and_move_in() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    let gui = Gui::connect(scratch.cmd());
+    for title in ["Zero", "One"] {
+        mcp.ok("create_topic", json!({"title": title, "body": "Root."}));
+    }
+    for n in 1..=4 {
+        let tree = mcp.ok("create_connection_tree", json!({"title": format!("Map {n}")}));
+        assert_eq!(tree["tree"], format!("~{n}"));
+    }
+
+    for (parent, child) in [("1", "1~1"), ("~4", "~4~1")] {
+        let attached = mcp.ok("create_connection_tree", json!({"title": "Notes", "attached_to": parent}));
+        assert_eq!(attached["tree"], child);
+        let native = mcp.ok("create_connection_card", json!({
+            "tree": child, "parent_coord": format!("{child}/0"), "title": "Claim", "body": "Evidence."
+        }));
+        assert_eq!(native["address"], format!("{child}#1"));
+        gui.lock(child);
+
+        let db = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+        let dest = format!("{child}#4");
+        let err = db.execute(
+            "INSERT INTO cards(location, is_topic, is_lit, text, workspace, card_type)
+             VALUES(?1, 0, 0, '# Rogue', 'agent', 'idea')",
+            [&dest],
+        ).expect_err("coord_lock_native_insert must refuse a new native Card");
+        assert!(err.to_string().contains("locked tree takes no new cards"), "{dest}: {err}");
+
+        // Isolate the Coordinate move-in trigger from the generic locked-member update guard.
+        let tx = db.unchecked_transaction().unwrap();
+        tx.execute_batch("DROP TRIGGER lock_no_change;").unwrap();
+        let err = tx.execute(
+            "UPDATE cards SET location = ?1 WHERE location = ?2",
+            [dest.as_str(), native["address"].as_str().unwrap()],
+        ).expect_err("coord_lock_native_move_in must refuse the new native location");
+        assert!(err.to_string().contains("locked tree takes no new cards"), "{dest}: {err}");
+        tx.rollback().unwrap();
+    }
+    locks_ok(&scratch);
+}
+
 fn finding_body(source: &str) -> String {
     format!("**测量**：乡镇工业产值。\n**数据**：1984年县级统计。\n**方法**：县际比较。\n**结果**：产值上升约三成。\n**局限**：样本只有十个县。\n**来源**：{source}")
 }

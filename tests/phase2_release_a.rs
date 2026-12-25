@@ -34,7 +34,7 @@ fn assert_alias_state(conn: &Connection, handle: &str, home: &str, status: &str,
 }
 
 #[test]
-fn promotion_alias_survives_generation_five_upgrade_and_move_then_retires() {
+fn promotion_alias_survives_generation_six_startup_repair_and_move_then_retires() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
     mcp.ok("create_topic", json!({"title": "Filing Tree"}));
@@ -84,7 +84,7 @@ fn promotion_alias_survives_generation_five_upgrade_and_move_then_retires() {
     let generation: String = db.query_row(
         "SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0),
     ).unwrap();
-    assert_eq!(generation, "5");
+    assert_eq!(generation, "6");
     drop(db);
 
     scratch.cmd().arg("up").assert().success();

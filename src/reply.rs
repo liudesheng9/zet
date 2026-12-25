@@ -55,15 +55,17 @@ pub(crate) fn write(root: &Path, request: &Request) -> Result<Outcome> {
     let _lock = crate::acquire_edit_lock_within(root, std::time::Duration::from_secs(20), "reply")?;
     let mut conn = crate::open_db(root)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let outcome = write_tx(root, &tx, request)?;
+    let mut changes = crate::link_index::Changes::default();
+    let outcome = write_tx(root, &tx, request, &mut changes)?;
     match &outcome {
         Outcome::Saved(value) => {
-            crate::link_index::source_changed(
+            changes.resync(
                 &tx,
                 value["address"]
                     .as_str()
                     .context("reply result names no address")?,
             )?;
+            changes.finish(&tx)?;
             tx.commit()?;
         }
         Outcome::Refused(_) => tx.rollback()?,
@@ -71,7 +73,12 @@ pub(crate) fn write(root: &Path, request: &Request) -> Result<Outcome> {
     Ok(outcome)
 }
 
-fn write_tx(root: &Path, conn: &Connection, request: &Request) -> Result<Outcome> {
+fn write_tx(
+    root: &Path,
+    conn: &Connection,
+    request: &Request,
+    changes: &mut crate::link_index::Changes,
+) -> Result<Outcome> {
     let target_card_id = request.target_card_id.trim();
     if target_card_id.is_empty() {
         bail!("a reply needs the target's card_id");
@@ -235,6 +242,10 @@ fn write_tx(root: &Path, conn: &Connection, request: &Request) -> Result<Outcome
             }
         },
     };
+    if destination.created {
+        crate::ops::collect_card_creation(conn, &destination.address, changes)?;
+    }
+    crate::ops::collect_card_creation(conn, &address, changes)?;
     let mut saved = json!({
         "saved": true,
         "address": address,

@@ -2339,8 +2339,10 @@ fn shell_create_literature(workspace: Workspace) -> Result<()> {
     artifact::require_present(&root, &text)?;
     let _lock = acquire_edit_lock(&root, "create_literature")?;
     let mut conn = open_existing_db(&root)?;
-    let accepted =
-        insert_literature_card(&mut conn, &metadata.citation_key, workspace, &bibtex, &text)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let accepted = insert_literature_card_tx(&tx, &metadata.citation_key, workspace, &bibtex, &text)?;
+    ops::finish_card_creation(&tx, &metadata.citation_key)?;
+    tx.commit()?;
     print_warnings(&accepted);
     println!("{}", metadata.citation_key);
     Ok(())
@@ -2377,7 +2379,7 @@ fn shell_create_topic(workspace: Workspace, title: &str) -> Result<()> {
 
 fn save_topic_tx(conn: &Connection, workspace: Workspace, text: &str) -> Result<(String, gate::Accepted)> {
     let (location, accepted) = ops::create_topic_tx(conn, Access::Owner, workspace, text)?;
-    link_index::source_changed(conn, &location)?;
+    ops::finish_card_creation(conn, &location)?;
     Ok((location, accepted))
 }
 
@@ -2431,7 +2433,7 @@ fn save_successor_tx(
     text: &str,
 ) -> Result<gate::Accepted> {
     let accepted = insert_card_tx_with_meta(conn, location, false, parent.workspace, meta, text)?;
-    link_index::source_changed(conn, location)?;
+    ops::finish_card_creation(conn, location)?;
     Ok(accepted)
 }
 
@@ -2561,18 +2563,22 @@ fn save_editor_text_tx(
             &gate::Candidate::edit(card, &text, CardType::Idea, None, None, None, None, None),
         )?;
         let (title, is_restatement) = card_title_meta(&text)?;
+        let mut changes = link_index::Changes::default();
+        let card_id = coord::card_id_of_row(tx, card.row_id)?;
+        coord::collect_card_trees(tx, &card_id, changes.dirty_trees_mut())?;
+        if title != stored.title {
+            changes.dirty_trees_mut().mark_connection_list();
+        }
         tx.execute(
             "UPDATE cards SET text = ?1, card_title = ?2, is_restatement = ?3 WHERE row_id = ?4",
             rusqlite::params![text, title, is_restatement, card.row_id],
         )?;
-        link_index::source_changed(tx, &card.address)?;
+        changes.resync(tx, &card.address)?;
+        changes.finish(tx)?;
         return Ok(accepted);
     }
-    let (address, changed, accepted) =
-        ops::edit_tx(tx, Access::Owner, &card.address, Some(edited), change, None)?;
-    if changed {
-        link_index::source_changed(tx, &address)?;
-    }
+    let (_, accepted) =
+        ops::edit_and_finish_tx(tx, Access::Owner, &card.address, Some(edited), change, None)?;
     Ok(accepted)
 }
 
@@ -2707,7 +2713,7 @@ fn shell_edit_literature_metadata(root: &Path, target: &EditorTarget, card: &Car
         } else {
             None
         };
-        let accepted = update_literature_metadata_tx_mapped(
+        let accepted = ops::edit_literature_metadata_tx(
             &tx,
             root,
             &current,

@@ -222,28 +222,31 @@
   // drawer: each home tree has a stable hue, from a palette that leaves out the pointer's gold
   // and the Link's blue. Connection trees use the Literature colour by default.
 
-  const CONNECTION_ADDRESS = /^(?<handle>(?<key>[A-Za-z][A-Za-z0-9_-]{0,127})?~(?<tree>[1-9]\d*))(?:#(?<card>[1-9]\d*)|\/(?:0|[1-9]\d*(?:\|[a-z]+)*))?$/;
+  const CONNECTION_ADDRESS =
+    /^(?<handle>(?:(?<key>[A-Za-z][A-Za-z0-9_-]{0,127})|(?<topic>0|[1-9]\d*)|~(?<parent>[1-9]\d*))?~(?<tree>[1-9]\d*))(?:#(?<card>[1-9]\d*)|\/(?<path>0|[1-9]\d*(?:\|(?:[1-9]\d*|[a-z]+))*))?$/;
   const RESERVED_KEY = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
   const MAX_I64 = 9223372036854775807n;
 
   function connectionAddress(address) {
     const parts = CONNECTION_ADDRESS.exec(address)?.groups;
     if (!parts || RESERVED_KEY.test(parts.key ?? '')) return null;
-    if (BigInt(parts.tree) > MAX_I64 || (parts.card && BigInt(parts.card) > MAX_I64)) return null;
+    for (const number of [parts.topic, parts.parent, parts.tree, parts.card]) {
+      if (number !== undefined && BigInt(number) > MAX_I64) return null;
+    }
     return parts;
   }
 
   /** The tree of a Card or station, including an attached handle such as `Hart1995~1#4`. */
   function treeOf(address) {
-    const text = String(address || '');
+    const text = String(address ?? '');
     const key = text.split('/', 1)[0];
     return connectionAddress(text)?.handle ?? (key.includes('~') ? text : key.split('|', 1)[0]);
   }
 
   /** A tree's role from its id: a handle, a Topic number, or a Citation key. */
   function roleOf(tree) {
-    const text = String(tree || '');
-    return connectionAddress(text) ? 'connection' : /^\d/.test(text) ? 'topic' : 'literature';
+    const text = String(tree ?? '');
+    return connectionAddress(text) ? 'connection' : /^(?:0|[1-9]\d*)(?:[/|]|$)/.test(text) ? 'topic' : 'literature';
   }
 
   // OKLCH hues: lime, green, teal, cyan, sky, indigo, violet, plum, rose. Gold (the pointer, ~85)
@@ -256,7 +259,7 @@
   function treeHue(treeId, role) {
     if ((role || roleOf(treeId)) === 'connection') return OWN_HUE;
     let hash = 2166136261;
-    for (const byte of new TextEncoder().encode(String(treeId || '').toLowerCase())) {
+    for (const byte of new TextEncoder().encode(String(treeId ?? '').toLowerCase())) {
       hash ^= byte;
       hash = Math.imul(hash, 16777619) >>> 0;
     }

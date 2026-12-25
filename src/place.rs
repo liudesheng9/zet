@@ -346,6 +346,7 @@ pub(crate) fn apply_insert_plan_into(
             conn, row_id, &plan.location, workspace, &parsed.title,
         )?;
     }
+    crate::ops::collect_card_creation(conn, &plan.location, changes)?;
     changes.resync(conn, &plan.location)?;
     Ok(accepted)
 }

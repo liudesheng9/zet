@@ -425,7 +425,7 @@ kbd {
 .drawer.subdrawer > .n { grid-column: 3; }
 .drawer.holds { background: color-mix(in srgb, var(--paper) 60%, transparent); }
 .drawer.holds::before { opacity: 1; }
-/* A book's subtree: a smaller drawer tucked under the book, its handle in the Literature ink. */
+/* Attached trees use the same indented drawer in every zone. */
 .drawer.subdrawer { margin: -2px 0 2px 18px; width: calc(100% - 18px); padding: 5px 10px 5px 14px; grid-template-columns: auto minmax(0, 1fr) auto; border-radius: 8px; }
 .drawer.subdrawer .t { grid-column: auto; font-weight: 500; font-size: 12.5px; }
 .drawer.subdrawer::before { left: 5px; top: 8px; bottom: 8px; width: 2px; opacity: .45; }
@@ -475,7 +475,7 @@ kbd {
 .stage-head .seg, .stage-head .zoom, .stage-head .lens-toggle, .stage-head .spread-pick { box-shadow: none; }
 .stage-head .lens-toggle, .stage-head .spread-pick { height: 32px; }
 .stage-head .zoom .icon-btn { width: 26px; height: 26px; }
-/* A book's divider tabs: the book, then its subtrees in handle order, in a tray along the lower
+/* The parent tree and its subtree tabs in handle order, along the lower
    edge of the header. Each tab is edged in its tree's ink, as a station card is; the tab of the
    tree on the stage is lifted as a small card, the rest stay flat, so the tree in view keeps the eye. */
 .subtree-switcher {
@@ -498,8 +498,8 @@ kbd {
   color: var(--ink-soft); font-size: 12.5px; white-space: nowrap; cursor: pointer;
   transition: background .22s var(--ease), color .22s var(--ease), box-shadow .22s var(--ease);
 }
-.subtree-tab.book { --tree-ink: oklch(var(--tree-l) var(--tree-c) var(--tree-h, 40)); margin-right: 7px; }
-.subtree-tab.book::after {
+.subtree-tab.parent { --tree-ink: oklch(var(--tree-l) var(--tree-c) var(--tree-h, 40)); margin-right: 7px; }
+.subtree-tab.parent::after {
   content: ""; position: absolute; right: -5px; top: 8px; bottom: 8px; width: 1px; background: var(--line);
 }
 .subtree-tab::before {
@@ -515,7 +515,7 @@ kbd {
 .subtree-tab[aria-current]::before { left: 0; right: 0; height: 3px; border-radius: 8px 8px 0 0; opacity: 1; }
 .subtree-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .subtree-title { overflow: hidden; text-overflow: ellipsis; }
-.subtree-tab.book .subtree-title { font: 12px var(--mono); }
+.subtree-tab.parent .subtree-title { font: 12px var(--mono); }
 .subtree-title.untitled, .pm-label.untitled { font-style: italic; color: var(--ink-faint); font-weight: 400; }
 .st-num { flex: none; font: 10.5px var(--mono); color: var(--ink-faint); transition: color .22s var(--ease); }
 .subtree-tab[aria-current] .st-num, .st-row .st-num { color: var(--tree-ink); }
@@ -525,7 +525,7 @@ kbd {
   width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
 }
 .subtree-tab .st-icon { color: var(--ink-faint); }
-.subtree-tab.book .st-icon, .subtree-tab.book[aria-current] .st-icon { color: var(--tree-ink); }
+.subtree-tab.parent .st-icon, .subtree-tab.parent[aria-current] .st-icon { color: var(--tree-ink); }
 .subtree-tool {
   flex: none; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 8px;
   border: 1px dashed transparent; border-radius: 8px; background: none; color: var(--ink-faint);
@@ -746,6 +746,9 @@ body.holding, body.holding * { -webkit-user-select: none !important; user-select
 .desk-intro { max-width: 760px; margin: 0 auto 30px; text-align: center; }
 .desk-intro h1 { font: 600 34px/1.15 var(--serif); margin: 6px 0 8px; letter-spacing: -.01em; }
 .desk-intro p { color: var(--ink-soft); margin: 0; font-size: 14.5px; }
+.stack-group { min-width: 0; }
+.stack-group > .stack { width: 100%; }
+.stack-group > .subdrawer { margin-top: 5px; }
 .desk-grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 30px 26px;
   max-width: 1100px; margin: 0 auto;

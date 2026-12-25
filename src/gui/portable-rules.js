@@ -409,7 +409,8 @@
     return { styles, rows, cardStyles, treeStyles, treeHues, v2: Number(raw?.version ?? 1) >= 2 };
   }
 
-  const CONNECTION_ADDRESS = /^(?<handle>(?<key>[A-Za-z][A-Za-z0-9_-]{0,127})?~(?<tree>[1-9]\d*))(?:#(?<card>[1-9]\d*)|\/(?:0|[1-9]\d*(?:\|[a-z]+)*))?$/;
+  const CONNECTION_ADDRESS =
+    /^(?<handle>(?:(?<key>[A-Za-z][A-Za-z0-9_-]{0,127})|(?<topic>0|[1-9]\d*)|~(?<parent>[1-9]\d*))?~(?<tree>[1-9]\d*))(?:#(?<card>[1-9]\d*)|\/(?<path>0|[1-9]\d*(?:\|(?:[1-9]\d*|[a-z]+))*))?$/;
   const RESERVED_KEY = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
   const MAX_I64 = 9223372036854775807n;
   const withoutVariant = (address) => String(address ?? '').split('|', 1)[0];
@@ -417,7 +418,9 @@
   function connectionAddress(address) {
     const parts = CONNECTION_ADDRESS.exec(address)?.groups;
     if (!parts || RESERVED_KEY.test(parts.key ?? '')) return null;
-    if (BigInt(parts.tree) > MAX_I64 || (parts.card && BigInt(parts.card) > MAX_I64)) return null;
+    for (const number of [parts.topic, parts.parent, parts.tree, parts.card]) {
+      if (number !== undefined && BigInt(number) > MAX_I64) return null;
+    }
     return parts;
   }
 
@@ -679,12 +682,12 @@
 
   // Numeric slots continue their Direct run. Find the previous exported slip even if several
   // earlier slips in the run are absent from the package.
-  function previousInRun(ix, prefix, slot) {
+  function previousInRun(addresses, prefix, slot) {
     const previous = prefix + (slot - 1n);
-    if (ix.byAddress.has(previous)) return previous;
+    if (addresses.has(previous)) return previous;
     let best = 0n;
     let address = null;
-    for (const candidate of ix.byAddress.keys()) {
+    for (const candidate of addresses.keys()) {
       if (!candidate.startsWith(prefix)) continue;
       const suffix = candidate.slice(prefix.length);
       if (!/^[1-9]\d*$/.test(suffix)) continue;
@@ -699,25 +702,29 @@
 
   function nearestAncestor(ix, address) {
     if (!address) return null;
-    const parts = /^([^/]+)\/([1-9]\d*(?:\|(?:[1-9]\d*|[a-z]+))*)$/.exec(address);
-    if (!parts) {
-      const handle = connectionAddress(address);
-      return handle?.card && ix.byAddress.has(handle.handle) ? handle.handle : null;
+    const connection = connectionAddress(address);
+    if (connection && (connection.card !== undefined || connection.path === '0')) {
+      return ix.byAddress.has(connection.handle) ? connection.handle : null;
     }
-    const [, tree, path] = parts;
+    const regular = /^([^/~]+)\/([1-9]\d*(?:\|(?:[1-9]\d*|[a-z]+))*)$/.exec(address);
+    const tree = connection?.handle ?? regular?.[1];
+    const path = connection?.path ?? regular?.[2];
+    if (!path) return null;
+    const addresses = connection ? (ix.byCoordPath ?? ix.byAddress) : ix.byAddress;
+    const root = (connection || /^\d+$/.test(tree)) ? tree + '/0' : tree;
     const segments = path.split('|');
     while (segments.length) {
       const last = segments.pop();
       const prefix = tree + '/' + (segments.length ? segments.join('|') + '|' : '');
       const slot = /^\d+$/.test(last) ? BigInt(last) : 0n;
       if (slot > 1n) {
-        const previous = previousInRun(ix, prefix, slot);
+        const previous = previousInRun(addresses, prefix, slot);
         if (previous) return previous;
       }
-      const parent = segments.length ? prefix.slice(0, -1) : /^\d+$/.test(tree) ? tree + '/0' : tree;
-      if (ix.byAddress.has(parent)) return parent;
+      const parent = segments.length ? prefix.slice(0, -1) : root;
+      if (addresses.has(parent)) return parent;
     }
-    return null;
+    return connection && ix.byAddress.has(tree) ? tree : null;
   }
 
   function resolve(ix, query) {
@@ -1185,9 +1192,10 @@
     const suffix = ` · ${target}`;
     if (title && title.endsWith(suffix)) return { target, meaning: title.slice(0, -suffix.length) };
     const sep = title ? title.lastIndexOf(' · ') : -1;
-    if (sep >= 0) return { target: title.slice(sep + 3) || target, meaning: title.slice(0, sep) };
-    const handle = (title ?? '').trim();
-    return { target: connectionAddress(handle) ? handle : target, meaning: '' };
+    const hint = sep >= 0 ? title.slice(sep + 3) : (title ?? '').trim();
+    const connection = connectionAddress(hint);
+    const useHint = connection ? connection.path === undefined : sep >= 0 && hint !== '' && !hint.includes('~');
+    return { target: useHint ? hint : target, meaning: sep >= 0 ? title.slice(0, sep) : '' };
   }
 
   /** The `data:` address of a stored figure, or `null` for anything that is not plainly an image. */

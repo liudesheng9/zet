@@ -7,7 +7,7 @@
 //! Session.
 
 use anyhow::{Context, Result, bail};
-use rusqlite::InterruptHandle;
+use rusqlite::{Connection, ErrorCode, InterruptHandle};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -15,7 +15,8 @@ use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -187,13 +188,109 @@ pub(crate) struct Running {
 /// How many requests the GUI reads at once (#244): a Card read never waits behind a large tree,
 /// the graph, or a slow client. Writes go one at a time on their own lane ([`Writes`]).
 const REQUEST_THREADS: usize = 4;
+const HEAVY_THREADS: usize = 2;
+const HEAVY_QUEUE: usize = 16;
 
-/// One POST whose body has arrived, waiting for the writer lane.
-struct PendingWrite {
+struct PendingRead {
     request: Request,
+    method: Method,
     path: String,
     query: BTreeMap<String, String>,
     body: Value,
+    coalescing_key: Option<HeavyReadKey>,
+}
+
+enum HeavyJob {
+    Request(PendingRead),
+    RefreshBroken,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct HeavyReadKey {
+    url: String,
+    stamp: HeavyReadStamp,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum HeavyReadStamp {
+    // Keep the live envelope fresh even when an unrelated write leaves the projection reusable.
+    Tree { key: TreeCacheKey, revision: u64 },
+    Sky { key: ContentGeneration, revision: u64 },
+}
+
+type ReadFollowers = Mutex<HashMap<HeavyReadKey, Vec<Request>>>;
+
+#[derive(Clone)]
+struct HeavyReads {
+    sender: SyncSender<HeavyJob>,
+    followers: Arc<ReadFollowers>,
+}
+
+impl HeavyReads {
+    fn dispatch(&self, read: PendingRead) {
+        match self.send(read) {
+            Ok(()) => {}
+            Err(TrySendError::Full(read)) => {
+                respond_json(read.request, 429, &json!({ "error": "GUI Heavy queue is full" }));
+            }
+            Err(TrySendError::Disconnected(read)) => {
+                respond_result(read.request, Err(ApiError::unavailable("GUI Heavy lane is unavailable")));
+            }
+        }
+    }
+
+    fn send(&self, read: PendingRead) -> std::result::Result<(), TrySendError<PendingRead>> {
+        let Some(key) = read.coalescing_key.as_ref() else {
+            return self.send_request(read);
+        };
+        let mut followers = self.followers.lock().unwrap_or_else(|poison| poison.into_inner());
+        if followers.contains_key(key) {
+            if followers.values().map(Vec::len).sum::<usize>() >= HEAVY_QUEUE {
+                return Err(TrySendError::Full(read));
+            }
+            followers.get_mut(key).expect("pending Heavy read").push(read.request);
+            return Ok(());
+        }
+        let key = key.clone();
+        followers.insert(key.clone(), Vec::new());
+        if let Err(error) = self.send_request(read) {
+            followers.remove(&key);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn send_request(&self, read: PendingRead) -> std::result::Result<(), TrySendError<PendingRead>> {
+        match self.sender.try_send(HeavyJob::Request(read)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(HeavyJob::Request(read))) => Err(TrySendError::Full(read)),
+            Err(TrySendError::Disconnected(HeavyJob::Request(read))) => Err(TrySendError::Disconnected(read)),
+            Err(_) => unreachable!("only a request was sent"),
+        }
+    }
+}
+
+thread_local! {
+    // Only HTTP request workers dispatch to this lane. Direct route callers run inline.
+    static HEAVY_READS: RefCell<Option<HeavyReads>> = const { RefCell::new(None) };
+}
+
+fn open_gui_reader(root: &Path) -> Result<Connection> {
+    let conn = crate::open_existing_db(root)?;
+    conn.busy_timeout(Duration::from_secs(2))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    Ok(conn)
+}
+
+enum PendingWrite {
+    /// One POST whose body has arrived, waiting for the writer lane.
+    Post {
+        request: Request,
+        path: String,
+        query: BTreeMap<String, String>,
+        body: Value,
+    },
+    RecordLockFaults,
 }
 
 /// The writer lane (#252): GUI writes run one at a time and in arrival order. Request threads
@@ -206,7 +303,7 @@ fn writes_on_post(path: &str, body: &Value) -> bool {
         "/api/connection" => body["tool"].as_str().is_some_and(crate::connection::is_write_tool),
         // Batch and structural previews can acquire the edit lock or simulate writes.
         "/api/create" | "/api/literature" | "/api/literature/type" | "/api/edit"
-        | "/api/metadata" | "/api/delete" | "/api/move" | "/api/batch" | "/api/export"
+        | "/api/metadata" | "/api/delete" | "/api/move" | "/api/batch"
         | "/api/insert" | "/api/reply" | "/api/lock" | "/api/unlock" | "/api/lock/note"
         | "/api/scholar/artifact" | "/api/spreads" | "/api/styles/create"
         | "/api/styles/update" | "/api/styles/delete" | "/api/card/styles/add"
@@ -219,14 +316,14 @@ fn writes_on_post(path: &str, body: &Value) -> bool {
 struct Pool {
     server: Arc<Server>,
     workers: Vec<JoinHandle<()>>,
+    heavy: Vec<JoinHandle<()>>,
     writer: JoinHandle<()>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Answer `server`'s requests on [`REQUEST_THREADS`] threads and its writes on one writer thread,
-/// until the pool stops.
+/// Run interactive requests, Heavy reads, and ordered writes on separate threads.
 fn serve(server: &Arc<Server>, app: Arc<App>) -> Result<Pool> {
-    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = Arc::clone(&app.snapshots.stopping);
     let (writes, pending) = std::sync::mpsc::channel::<PendingWrite>();
     let writer = {
         let app = Arc::clone(&app);
@@ -243,18 +340,60 @@ fn serve(server: &Arc<Server>, app: Arc<App>) -> Result<Pool> {
     let mut pool = Pool {
         server: Arc::clone(server),
         workers: Vec::with_capacity(REQUEST_THREADS),
+        heavy: Vec::with_capacity(HEAVY_THREADS),
         writer,
         stopping,
     };
+    let (sender, reads) = mpsc::sync_channel(HEAVY_QUEUE);
+    let heavy = HeavyReads { sender, followers: Arc::default() };
+    let reads = Arc::new(Mutex::new(reads));
+    for _ in 0..HEAVY_THREADS {
+        let app = Arc::clone(&app);
+        let stopping = Arc::clone(&pool.stopping);
+        let reads = Arc::clone(&reads);
+        let followers = Arc::clone(&heavy.followers);
+        let worker = thread::Builder::new()
+            .name("zt-gui-heavy".to_string())
+            .spawn(move || {
+                loop {
+                    let read = reads.lock().unwrap_or_else(|poison| poison.into_inner()).recv();
+                    let Ok(read) = read else { break };
+                    let _ = panic::catch_unwind(AssertUnwindSafe(|| match read {
+                        HeavyJob::Request(read) => app.answer_read(read, &followers, &stopping),
+                        HeavyJob::RefreshBroken => {
+                            let _pending = ClearPending(&app.snapshots.gui_reads.broken.pending);
+                            if !stopping.load(Ordering::Relaxed) {
+                                let _ = app.broken();
+                            }
+                        }
+                    }));
+                }
+            })
+            .context("failed to start a GUI Heavy thread");
+        match worker {
+            Ok(worker) => pool.heavy.push(worker),
+            Err(error) => {
+                drop(heavy);
+                drop(writes);
+                pool.stop();
+                return Err(error);
+            }
+        }
+    }
+    drop(reads);
     for _ in 0..REQUEST_THREADS {
         let server = Arc::clone(&pool.server);
         let app = Arc::clone(&app);
         let stopping = Arc::clone(&pool.stopping);
         let worker_writes = writes.clone();
+        let worker_heavy = heavy.clone();
         let worker = thread::Builder::new()
             .name("zt-gui".to_string())
             .spawn(move || {
-                loop {
+                HEAVY_READS.with(|lane| {
+                    lane.replace(Some(worker_heavy));
+                });
+                while !stopping.load(Ordering::Relaxed) {
                     match server.recv() {
                         // A fault in one request must not take the GUI down with it.
                         Ok(request) => {
@@ -272,7 +411,7 @@ fn serve(server: &Arc<Server>, app: Arc<App>) -> Result<Pool> {
         match worker {
             Ok(worker) => pool.workers.push(worker),
             Err(error) => {
-                // Release our sender so the writer exits after the workers drop theirs.
+                drop(heavy);
                 drop(writes);
                 pool.stop();
                 return Err(error);
@@ -294,7 +433,10 @@ impl Pool {
         for worker in self.workers {
             let _ = worker.join();
         }
-        // The request threads held the writer lane's senders; it ends after the writes in hand.
+        // Last senders leave with the request threads. Heavy workers discard queued work.
+        for worker in self.heavy {
+            let _ = worker.join();
+        }
         let _ = self.writer.join();
     }
 }
@@ -342,7 +484,7 @@ fn spawn_warmup(
     warmup_interrupt: Arc<Mutex<Option<InterruptHandle>>>,
 ) -> Option<JoinHandle<()>> {
     thread::Builder::new().name("zt-gui-warmup".into()).spawn(move || {
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| app.warm_overview(&stopping, &warmup_interrupt)));
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| app.warm_catalog(&stopping, &warmup_interrupt)));
     }).ok()
 }
 
@@ -453,13 +595,174 @@ struct App {
     sky_cache: SkyCache,
 }
 
+#[derive(Default)]
+struct GuiReads {
+    generation: Mutex<ReadGeneration>,
+    catalog: Mutex<CatalogCache>,
+    search: Mutex<ops::SearchCache>,
+    broken: BrokenCache,
+    lock_faults_pending: AtomicBool,
+}
+
+#[derive(Default)]
+struct ReadGeneration {
+    probe: Option<Connection>,
+    last: Option<(ArchiveStamp, i64)>,
+    reset_gen: u64,
+}
+
+struct ReadStamp {
+    archive: ArchiveStamp,
+    reset_gen: u64,
+    cacheable: bool,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ContentGeneration {
+    archive_id: String,
+    reset_gen: u64,
+    content_revision: u64,
+}
+
+impl ReadStamp {
+    fn content_generation(&self) -> ContentGeneration {
+        ContentGeneration {
+            archive_id: self.archive.archive_id.clone(),
+            reset_gen: self.reset_gen,
+            content_revision: self.archive.content_revision_saturating(),
+        }
+    }
+}
+
+impl GuiReads {
+    fn generation(&self) -> std::sync::MutexGuard<'_, ReadGeneration> {
+        self.generation.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Serialize the short stamp observations, then let each pinned transaction proceed alone.
+    fn observe(&self, root: &Path, tx: &Connection) -> Result<ReadStamp> {
+        let mut state = self.generation();
+        let before = state.version(root)?;
+        let archive = crate::link_index::read_stamp(tx)?;
+        let after = state.probe.as_ref().and_then(|probe| data_version(probe).ok());
+        let mut cacheable = after == Some(before);
+        if after.is_none() {
+            state.invalidate_probe();
+        }
+        if let Some((old, version)) = &state.last {
+            if old.archive_id != archive.archive_id {
+                // The path can now name another file while the old probe still has it open.
+                state.invalidate_probe();
+                // This snapshot preceded the new probe's first observation.
+                cacheable = false;
+            } else if cacheable {
+                let content_delta = archive.content_revision_saturating()
+                    .checked_sub(old.content_revision_saturating());
+                let tree_delta = archive.tree_revision_writes.checked_sub(old.tree_revision_writes);
+                if content_delta.is_none() || content_delta != tree_delta
+                    || archive.revision < old.revision
+                    || archive.connection_list_writes < old.connection_list_writes
+                    || (before != *version && archive == *old)
+                {
+                    state.reset_gen += 1;
+                }
+            }
+        }
+        if cacheable {
+            state.last = Some((archive.clone(), before));
+        }
+        Ok(ReadStamp { archive, reset_gen: state.reset_gen, cacheable })
+    }
+}
+
+impl ReadGeneration {
+    fn version(&mut self, root: &Path) -> Result<i64> {
+        if let Some(probe) = &self.probe {
+            if let Ok(version) = data_version(probe) {
+                return Ok(version);
+            }
+            self.invalidate_probe();
+        }
+        let probe = open_gui_reader(root)?;
+        let version = data_version(&probe)?;
+        self.probe = Some(probe);
+        Ok(version)
+    }
+
+    fn invalidate_probe(&mut self) {
+        self.probe = None;
+        self.last = None;
+        self.reset_gen += 1;
+    }
+
+    fn can_publish(&self, read: &ReadStamp) -> bool {
+        read.cacheable && self.reset_gen == read.reset_gen
+            && self.last.as_ref().is_some_and(|(latest, _)| latest.archive_id == read.archive.archive_id)
+    }
+}
+
+#[derive(Default)]
+struct CatalogCache {
+    generation: Option<ContentGeneration>,
+    trees: CatalogTrees,
+    locks: Option<Arc<crate::tree_lock::ActiveLockSummary>>,
+    styles: Option<Arc<CatalogStyles>>,
+}
+
+type CatalogTrees = BTreeMap<String, (u64, Arc<Value>)>;
+
+struct CatalogStyles {
+    revision: u64,
+    dictionary: Value,
+    bindings: BTreeMap<String, String>,
+}
+
+struct CatalogRead {
+    stamp: ReadStamp,
+    trees: CatalogTrees,
+    locks: Arc<crate::tree_lock::ActiveLockSummary>,
+    styles: Arc<CatalogStyles>,
+}
+
+#[derive(Default)]
+struct BrokenCache {
+    current: Mutex<Option<(ContentGeneration, Arc<Value>)>>,
+    pending: AtomicBool,
+}
+
+struct ClearPending<'a>(&'a AtomicBool);
+
+impl Drop for ClearPending<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn lock_has_unrecorded_faults(lock: &Value) -> bool {
+    lock["unlocked_at"].is_null() && lock["faults"].as_array().is_some_and(|faults| {
+        faults.iter().any(|fault| {
+            !lock["latched_faults"].as_array().into_iter().flatten().any(|recorded| {
+                recorded["id"] == fault["id"]
+                    || (fault["lock_id"].is_null()
+                        && recorded["kind"] == fault["kind"] && recorded["card"] == fault["card"])
+            })
+        })
+    })
+}
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct TreeCacheKey {
     archive_id: String,
+    // The scoped tree revision. Retain the field names used by the TreeCache unit fixtures.
     content_revision: u64,
     reset_gen: u64,
     tree_key: String,
     stations: bool,
+}
+
+enum TreeQueryRead {
+    Ready(String),
+    Miss(Option<HeavyReadStamp>),
 }
 
 #[derive(Default)]
@@ -472,9 +775,10 @@ pub(crate) struct TreeCache {
 
 #[derive(Default)]
 struct TreeCacheState {
-    generation: Option<(u64, u64, String)>,
+    generation: Option<(u64, String)>,
     entries: VecDeque<(TreeCacheKey, Arc<String>)>,
-    in_flight: HashSet<TreeCacheKey>,
+    bytes: usize,
+    in_flight: HashMap<TreeCacheKey, bool>,
     #[cfg(test)]
     hits: usize,
     #[cfg(test)]
@@ -482,8 +786,9 @@ struct TreeCacheState {
 }
 
 impl TreeCacheKey {
-    fn generation(&self) -> (u64, u64, &str) {
-        (self.reset_gen, self.content_revision, &self.archive_id)
+    fn same_tree(&self, other: &Self) -> bool {
+        self.reset_gen == other.reset_gen && self.archive_id == other.archive_id
+            && self.tree_key == other.tree_key
     }
 }
 
@@ -494,26 +799,26 @@ impl TreeCache {
 
     fn get_or_build(&self, key: TreeCacheKey) -> std::result::Result<Arc<String>, TreeCacheBuild<'_>> {
         let mut state = self.lock();
-        // A request holding an older Snapshot must not replace a newer generation.
-        if state.generation.as_ref().is_none_or(|(reset, content, archive)| {
-            (key.reset_gen, key.content_revision) >= (*reset, *content)
-                && key.generation() != (*reset, *content, archive.as_str())
+        if state.generation.as_ref().is_none_or(|(reset, _)| {
+            key.reset_gen > *reset
         }) {
             state.entries.clear();
-            state.generation = Some((key.reset_gen, key.content_revision, key.archive_id.clone()));
+            state.bytes = 0;
+            state.generation = Some((key.reset_gen, key.archive_id.clone()));
         }
         loop {
-            if let Some(index) = state.entries.iter().position(|(entry, _)| *entry == key) {
-                let entry = state.entries.remove(index).expect("cached tree index");
-                let tail = Arc::clone(&entry.1);
-                state.entries.push_back(entry);
-                #[cfg(test)]
-                {
-                    state.hits += 1;
-                }
+            if let Some(tail) = state.hit(&key) {
                 return Ok(tail);
             }
-            if state.in_flight.insert(key.clone()) {
+            if !state.in_flight.contains_key(&key) {
+                let mut superseded = false;
+                for (other, older) in &mut state.in_flight {
+                    if key.same_tree(other) {
+                        *older |= other.content_revision < key.content_revision;
+                        superseded |= other.content_revision > key.content_revision;
+                    }
+                }
+                state.in_flight.insert(key.clone(), superseded);
                 return Err(TreeCacheBuild { cache: self, key });
             }
             #[cfg(test)]
@@ -529,22 +834,51 @@ impl TreeCache {
     }
 }
 
+impl TreeCacheState {
+    fn hit(&mut self, key: &TreeCacheKey) -> Option<Arc<String>> {
+        let index = self.entries.iter().position(|(entry, _)| entry == key)?;
+        let entry = self.entries.remove(index).expect("cached tree index");
+        let tail = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        #[cfg(test)]
+        { self.hits += 1; }
+        Some(tail)
+    }
+}
+
 struct TreeCacheBuild<'a> {
     cache: &'a TreeCache,
     key: TreeCacheKey,
 }
 
 impl TreeCacheBuild<'_> {
+    #[cfg(test)]
     fn finish(self, tail: String) -> Arc<String> {
+        self.publish(Arc::new(tail), true)
+    }
+
+    fn publish(self, tail: Arc<String>, current: bool) -> Arc<String> {
         const CAPACITY: usize = 6;
-        let tail = Arc::new(tail);
+        const MAX_BYTES: usize = 64 * 1024 * 1024;
+        if !current || tail.capacity() > MAX_BYTES {
+            return tail;
+        }
         let mut state = self.cache.lock();
-        if state.generation.as_ref().is_some_and(|(reset, content, archive)| {
-            self.key.generation() == (*reset, *content, archive.as_str())
-        }) {
-            if state.entries.len() == CAPACITY {
-                state.entries.pop_front();
+        if state.generation.as_ref().is_some_and(|(reset, archive)| {
+            self.key.reset_gen == *reset && self.key.archive_id == *archive
+        }) && state.in_flight.get(&self.key) == Some(&false)
+            && !state.entries.iter().map(|(key, _)| key)
+            .any(|key| key.same_tree(&self.key) && key.content_revision > self.key.content_revision)
+        {
+            state.entries.retain(|(key, _)| {
+                !(key.same_tree(&self.key) && key.content_revision < self.key.content_revision)
+            });
+            state.bytes = state.entries.iter().map(|(_, payload)| payload.capacity()).sum();
+            while state.entries.len() == CAPACITY || state.bytes + tail.capacity() > MAX_BYTES {
+                let (_, old) = state.entries.pop_front().expect("tree cache to evict");
+                state.bytes -= old.capacity();
             }
+            state.bytes += tail.capacity();
             state.entries.push_back((self.key.clone(), Arc::clone(&tail)));
         }
         tail
@@ -558,19 +892,6 @@ impl Drop for TreeCacheBuild<'_> {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct SkyCacheKey {
-    archive_id: String,
-    content_revision: u64,
-    reset_gen: u64,
-}
-
-impl SkyCacheKey {
-    fn generation(&self) -> (u64, u64) {
-        (self.reset_gen, self.content_revision)
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct SkyCache {
     state: Mutex<SkyCacheState>,
@@ -579,7 +900,7 @@ pub(crate) struct SkyCache {
 
 #[derive(Default)]
 struct SkyCacheState {
-    entry: Option<(SkyCacheKey, Arc<String>)>,
+    entry: Option<(ContentGeneration, Arc<String>)>,
     building: bool,
     #[cfg(test)]
     hits: usize,
@@ -592,9 +913,14 @@ impl SkyCache {
 
     fn get_or_build(
         &self,
-        key: SkyCacheKey,
+        reads: &GuiReads,
+        read: &ReadStamp,
         build: impl FnOnce() -> Result<String>,
     ) -> Result<Arc<String>> {
+        if !read.cacheable {
+            return build().map(Arc::new);
+        }
+        let key = read.content_generation();
         let mut state = self.lock();
         loop {
             if let Some((cached_key, tail)) = &state.entry
@@ -616,12 +942,13 @@ impl SkyCache {
         drop(state);
         let _building = SkyCacheBuild(self);
         let tail = Arc::new(build()?);
-        let mut state = self.lock();
-        // Older Snapshots can finish after a newer entry was cached.
-        if state.entry.as_ref().is_none_or(|(cached_key, _)| {
-            key.generation() >= cached_key.generation()
-        }) {
-            state.entry = Some((key, Arc::clone(&tail)));
+        let generation = reads.generation();
+        if generation.can_publish(read)
+            && generation.last.as_ref().is_some_and(|(latest, _)| {
+                latest.content_revision_saturating() == key.content_revision
+            })
+        {
+            self.lock().entry = Some((key, Arc::clone(&tail)));
         }
         Ok(tail)
     }
@@ -636,9 +963,28 @@ impl Drop for SkyCacheBuild<'_> {
     }
 }
 
+struct SkyCard {
+    row_id: i64,
+    address: String,
+    title: String,
+    tree_id: String,
+    card_id: String,
+    parent_coord_id: Option<String>,
+    edge: String,
+}
+
+#[derive(Default)]
+struct SkyEdges {
+    inbound: usize,
+    /// First use of each target, with a flag for targets that also have an ordinary Link.
+    targets: Vec<(u32, bool)>,
+    terms: Vec<u32>,
+}
+
 #[derive(Default)]
 struct ConnListCache {
     stamp: Option<(u64, u64)>,
+    archive_id: String,
     entries: BTreeMap<ConnListKey, Value>,
     #[cfg(test)]
     hits: usize,
@@ -647,12 +993,37 @@ struct ConnListCache {
 }
 
 impl ConnListCache {
-    fn use_snapshot(&mut self, cached: &Cached) {
-        let stamp = (cached.snapshot.content_revision(), cached.reset_gen);
-        if self.stamp != Some(stamp) {
+    fn matches(&self, read: &ReadStamp) -> bool {
+        self.archive_id == read.archive.archive_id
+            && self.stamp == Some((read.archive.connection_list_writes, read.reset_gen))
+    }
+
+    fn observe(&mut self, read: &ReadStamp) {
+        let key = (read.archive.connection_list_writes, read.reset_gen);
+        if !self.matches(read) && self.stamp.is_none_or(|(writes, reset)| {
+            (read.reset_gen, read.archive.connection_list_writes) >= (reset, writes)
+        }) {
             self.entries.clear();
-            self.stamp = Some(stamp);
+            self.archive_id.clone_from(&read.archive.archive_id);
+            self.stamp = Some(key);
         }
+    }
+
+    fn hit(&mut self, read: &ReadStamp, key: &ConnListKey) -> Option<Value> {
+        if !read.cacheable || !self.matches(read) {
+            return None;
+        }
+        let stamp = &read.archive;
+        let mut hit = self.entries.get(key)?.clone();
+        hit["archive_id"] = json!(stamp.archive_id);
+        hit["reset_gen"] = json!(read.reset_gen);
+        hit["archive_revision"] = json!(stamp.revision);
+        hit["content_revision"] = json!(stamp.content_revision_saturating());
+        hit["tree_revision_writes"] = json!(stamp.tree_revision_writes);
+        hit["connection_list_writes"] = json!(stamp.connection_list_writes);
+        #[cfg(test)]
+        { self.hits += 1; }
+        Some(hit)
     }
 }
 
@@ -682,11 +1053,12 @@ impl ConnListKey {
             Some("recent") => "recent",
             Some(_) => return None,
         };
+        let attached_to = crate::connection::opt_str(args, "attached_to").ok()?.unwrap_or_default();
         Some(Self {
             workspace: workspace.to_owned(),
             purpose: opt("purpose")?.unwrap_or_default().to_owned(),
             query: opt("query")?.unwrap_or_default().to_lowercase(),
-            attached_to: opt("attached_to")?.unwrap_or_default().to_owned(),
+            attached_to: attached_to.to_owned(),
             sort: sort.to_owned(),
         })
     }
@@ -1068,6 +1440,10 @@ fn run_helper(program: &Path, args: &[String], lifetime: Duration) -> HelperRun 
 struct Snapshots {
     root: PathBuf,
     state: Mutex<CacheState>,
+    gui_reads: GuiReads,
+    stopping: Arc<AtomicBool>,
+    /// Advances whenever a warm Snapshot must be reset, even across probe replacements.
+    reset_gen: AtomicU64,
     /// Signalled when a build ends, for the readers that wait for it.
     built: std::sync::Condvar,
     /// Taken by every build before it reads, so a test can hold a build open.
@@ -1088,7 +1464,6 @@ struct CacheState {
     /// The probe's version after the GUI's last write: no read is answered from an older
     /// Snapshot, so the page always reads its own change (#251/#252).
     wanted: i64,
-    /// Advances whenever a warm Snapshot must be reset, even across probe replacements.
     reset_gen: u64,
     #[cfg(test)]
     core_rebuilds: usize,
@@ -1156,6 +1531,9 @@ impl Snapshots {
         Self {
             root: root.to_path_buf(),
             state: Mutex::new(CacheState::default()),
+            gui_reads: GuiReads::default(),
+            stopping: Arc::default(),
+            reset_gen: AtomicU64::new(0),
             built: std::sync::Condvar::new(),
             #[cfg(test)]
             build_gate: Mutex::new(()),
@@ -1189,9 +1567,15 @@ impl Snapshots {
         self.lock().style_reloads
     }
 
-    #[cfg(test)]
     fn reset_gen(&self) -> u64 {
-        self.lock().reset_gen
+        self.reset_gen.load(Ordering::Acquire)
+    }
+
+    fn advance_reset_gen(&self, state: &mut CacheState, count: u64) -> u64 {
+        let previous = state.reset_gen;
+        state.reset_gen += count;
+        self.reset_gen.store(state.reset_gen, Ordering::Release);
+        previous
     }
 
     #[cfg(test)]
@@ -1209,7 +1593,7 @@ impl Snapshots {
     }
 
     fn read_cached<T>(&self, fresh: bool, take: impl FnOnce(&Cached, bool) -> T) -> Result<T> {
-        self.read_cached_cancellable(fresh, take, None, None)
+        self.read_cached_cancellable(fresh, take, Some(&self.stopping), None)
     }
 
     fn read_cached_cancellable<T>(
@@ -1353,15 +1737,11 @@ impl Snapshots {
                 // whether another unversioned write already happened under the same content
                 // revision, so give each ephemeral rebuild its own generation and advance past it.
                 let ephemeral_gen = if matches!(update, Update::Rebuild { reset: true }) {
-                    installed.reset_gen += 1;
-                    let reserved = installed.reset_gen;
-                    installed.reset_gen += 1;
+                    let reserved = self.advance_reset_gen(&mut installed, 2) + 1;
                     installed.current = None;
                     reserved
                 } else if prev.is_none() {
-                    let reserved = installed.reset_gen;
-                    installed.reset_gen += 1;
-                    reserved
+                    self.advance_reset_gen(&mut installed, 1)
                 } else {
                     installed.reset_gen
                 };
@@ -1369,7 +1749,7 @@ impl Snapshots {
                 return Ok(take(&ephemeral, true));
             }
             if matches!(update, Update::Rebuild { reset: true }) {
-                installed.reset_gen += 1;
+                self.advance_reset_gen(&mut installed, 1);
             }
             #[cfg(test)]
             match update {
@@ -1408,7 +1788,7 @@ impl Snapshots {
         state.probe = Some(probe);
         state.probe_gen += 1;
         if state.current.take().is_some() {
-            state.reset_gen += 1;
+            self.advance_reset_gen(state, 1);
         }
         state.wanted = 0;
         Ok(version)
@@ -1546,8 +1926,10 @@ fn chart_path(id: &str, card_id: Option<&str>, ordinal: usize) -> String {
 /// Locked tree, the Lock and the pinned sources instead of printing one opaque line; a Card-check
 /// refusal keeps its typed contract the same way, so the desk can show the fault lines and keep
 /// the draft (R0164, R0176).
+#[derive(Clone)]
 struct ApiError {
     message: String,
+    status: u16,
     refusal: Option<Value>,
     check: Option<Value>,
     spread_current: Option<Value>,
@@ -1558,11 +1940,16 @@ impl ApiError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            status: 400,
             refusal: None,
             check: None,
             spread_current: None,
             conflict: None,
         }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self { status: 503, ..Self::new(message) }
     }
 }
 
@@ -1571,6 +1958,7 @@ impl From<anyhow::Error> for ApiError {
         if let Some(refusal) = error.downcast_ref::<crate::tree_lock::Refusal>() {
             return Self {
                 message: refusal.to_string(),
+                status: 409,
                 refusal: Some(refusal.value()),
                 check: None,
                 spread_current: None,
@@ -1580,6 +1968,7 @@ impl From<anyhow::Error> for ApiError {
         if let Some(refusal) = error.downcast_ref::<crate::tree_lock::IndexRefusal>() {
             return Self {
                 message: refusal.to_string(),
+                status: 409,
                 refusal: Some(refusal.value()),
                 check: None,
                 spread_current: None,
@@ -1589,6 +1978,7 @@ impl From<anyhow::Error> for ApiError {
         if let Some(refusal) = error.downcast_ref::<crate::gate::Refusal>() {
             return Self {
                 message: refusal.to_string(),
+                status: 400,
                 refusal: None,
                 check: Some(refusal.value()),
                 spread_current: None,
@@ -1598,6 +1988,7 @@ impl From<anyhow::Error> for ApiError {
         if let Some(incomplete) = error.downcast_ref::<crate::gate::Incomplete>() {
             return Self {
                 message: incomplete.to_string(),
+                status: 400,
                 refusal: None,
                 check: Some(incomplete.value()),
                 spread_current: None,
@@ -1607,19 +1998,35 @@ impl From<anyhow::Error> for ApiError {
         if let Some(conflict) = error.downcast_ref::<card_style::SurfaceStyleConflict>() {
             return Self {
                 message: conflict.to_string(),
+                status: 409,
                 refusal: None,
                 check: None,
                 spread_current: None,
                 conflict: Some(conflict.value()),
             };
         }
-        Self::new(format!("{error:#}"))
+        let message = format!("{error:#}");
+        if error.is::<ops::LoadCancelled>() || error.chain().any(|cause| {
+                cause.downcast_ref::<rusqlite::Error>().is_some_and(sqlite_unavailable)
+            })
+        {
+            return Self::unavailable(message);
+        }
+        Self::new(message)
     }
+}
+
+fn sqlite_unavailable(error: &rusqlite::Error) -> bool {
+    matches!(error.sqlite_error_code(), Some(
+        ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::CannotOpen
+        | ErrorCode::SystemIoFailure | ErrorCode::FileLockingProtocolFailed
+        | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::PermissionDenied
+    ))
 }
 
 impl From<rusqlite::Error> for ApiError {
     fn from(error: rusqlite::Error) -> Self {
-        Self::new(error.to_string())
+        Self::from(anyhow::Error::new(error))
     }
 }
 
@@ -1768,20 +2175,17 @@ impl App {
                 return;
             }
             (Method::Get, path) if path.starts_with("/chart/") => {
-                match self.chart(&path["/chart/".len()..], &query) {
-                    Some(page) => {
-                        let theme = match query.get("theme").map(String::as_str) {
-                            Some("dark") => "dark",
-                            _ => "light",
-                        };
-                        respond_chart(request, self.port, serve_chart_page(&page, theme));
-                    }
-                    None => respond_text(
-                        request,
-                        404,
-                        "text/plain",
-                        "chart not found".to_string(),
-                    ),
+                let chart_path = &path["/chart/".len()..];
+                let id = chart_path.split('/').next().unwrap_or_default();
+                if let Some(page) = self.charts.get(id) {
+                    self.answer_chart(request, &query, Some(page));
+                } else if let Some(heavy) = HEAVY_READS.with(|lane| lane.borrow().clone()) {
+                    heavy.dispatch(PendingRead {
+                        request, method, path: path.to_owned(), query,
+                        body: Value::Null, coalescing_key: None,
+                    });
+                } else {
+                    self.answer_chart(request, &query, self.chart(chart_path, &query));
                 }
                 return;
             }
@@ -1843,31 +2247,157 @@ impl App {
         } else {
             Value::Null
         };
-        if method == Method::Get
-            && let Some(raw) = self.raw_get(&path, &query)
-        {
-            match raw {
-                Ok(text) => respond_text(request, 200, "application/json; charset=utf-8", text),
-                Err(error) => respond_json(request, 400, &json!({ "error": error.message })),
+        if method == Method::Post && writes_on_post(&path, &body) {
+            // The body has arrived: the write waits on the writer lane, not on this thread (#252).
+            let write = PendingWrite::Post { request, path, query, body };
+            if let Err(mpsc::SendError(PendingWrite::Post { request, .. })) = writes.send(write) {
+                respond_result(request, Err(ApiError::unavailable("GUI writer lane is unavailable")));
             }
             return;
         }
-        if method == Method::Post && writes_on_post(&path, &body) {
-            // The body has arrived: the write waits on the writer lane, not on this thread (#252).
-            let write = PendingWrite { request, path, query, body };
-            if let Err(std::sync::mpsc::SendError(write)) = writes.send(write) {
-                self.answer_pending(write);
+        if let Some(heavy) = HEAVY_READS.with(|lane| lane.borrow().clone()) {
+            let mut stamp = None;
+            let on_heavy = match (&method, path.as_str()) {
+                (Method::Get, "/api/tree") => {
+                    match self.read_tree_query(&query, false) {
+                        Ok(TreeQueryRead::Miss(observed)) => stamp = observed,
+                        Ok(TreeQueryRead::Ready(hit)) => {
+                            respond_raw(request, Ok(hit));
+                            return;
+                        }
+                        Err(error) => {
+                            respond_raw(request, Err(error));
+                            return;
+                        }
+                    }
+                    true
+                }
+                (Method::Get, "/api/sky") => {
+                    match self.sky_dispatch_stamp() {
+                        Ok(observed) => stamp = observed,
+                        Err(error) => {
+                            respond_raw(request, Err(error));
+                            return;
+                        }
+                    }
+                    true
+                }
+                (Method::Get, "/api/graph" | "/api/search"
+                    | "/api/broken" | "/api/distant")
+                | (Method::Post, "/api/ask" | "/api/export" | "/api/render"
+                    | "/api/hub/draft" | "/api/hub/check") => true,
+                (Method::Post, "/api/connection")
+                    if body["tool"].as_str() == Some("list_connection_trees") =>
+                {
+                    let empty = json!({});
+                    let args = body.get("args").unwrap_or(&empty);
+                    if let Err(error) = crate::connection::opt_str(args, "attached_to") {
+                        respond_result(request, Err(error.into()));
+                        return;
+                    }
+                    if let Some(key) = ConnListKey::from_args(args) {
+                        match self.cached_connection_list(&key) {
+                            Ok(Some(hit)) => {
+                                respond_result(request, Ok(hit));
+                                return;
+                            }
+                            Err(error) => {
+                                respond_result(request, Err(error.into()));
+                                return;
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if on_heavy {
+                // Observe the SQLite view before joining in-flight work for this URL.
+                let coalescing_key = stamp.map(|stamp| HeavyReadKey {
+                    url: request.url().to_owned(),
+                    stamp,
+                });
+                heavy.dispatch(PendingRead { request, method, path, query, body, coalescing_key });
+                return;
             }
+        }
+        if method == Method::Get && let Some(raw) = self.raw_get(&path, &query) {
+            respond_raw(request, raw);
+            return;
+        }
+        if method == Method::Get && path == "/api/locks" {
+            let result = self.locks(&query);
+            if result.as_ref().is_ok_and(|value| {
+                lock_has_unrecorded_faults(value)
+                    || value["locks"].as_array().is_some_and(|locks| locks.iter().any(lock_has_unrecorded_faults))
+            }) {
+                let pending = &self.snapshots.gui_reads.lock_faults_pending;
+                if !pending.swap(true, Ordering::AcqRel)
+                    && writes.send(PendingWrite::RecordLockFaults).is_err()
+                {
+                    pending.store(false, Ordering::Release);
+                }
+            }
+            respond_result(request, result);
             return;
         }
         let result = self.route(&method, &path, &query, &body);
         respond_result(request, result);
     }
 
-    /// Answer one POST on the writer lane.
+    fn answer_read(&self, read: PendingRead, followers: &ReadFollowers, stopping: &AtomicBool) {
+        if let Some(key) = read.coalescing_key.as_ref() {
+            let raw = panic::catch_unwind(AssertUnwindSafe(|| {
+                if stopping.load(Ordering::Relaxed) {
+                    return Err(ApiError::unavailable("GUI is stopping"));
+                }
+                self.raw_get(&read.path, &read.query).expect("coalesced raw route")
+            })).unwrap_or_else(|_| Err(ApiError {
+                status: 500, ..ApiError::new("GUI read failed")
+            }));
+            let waiting = followers.lock().unwrap_or_else(|poison| poison.into_inner())
+                .remove(key).unwrap_or_default();
+            if waiting.is_empty() {
+                respond_raw(read.request, raw);
+                return;
+            }
+            respond_raw(read.request, raw.clone());
+            for request in waiting {
+                respond_raw(request, raw.clone());
+            }
+            return;
+        }
+        if stopping.load(Ordering::Relaxed) {
+            respond_result(read.request, Err(ApiError::unavailable("GUI is stopping")));
+            return;
+        }
+        let PendingRead { request, method, path, query, body, .. } = read;
+        if method == Method::Get && let Some(chart_path) = path.strip_prefix("/chart/") {
+            self.answer_chart(request, &query, self.chart(chart_path, &query));
+        } else if method == Method::Get && let Some(raw) = self.raw_get(&path, &query) {
+            respond_raw(request, raw);
+        } else {
+            respond_result(request, self.route(&method, &path, &query, &body));
+        }
+    }
+
+    /// Answer a POST or persist an observed Lock fault on the Writer lane.
     fn answer_pending(&self, write: PendingWrite) {
-        let result = self.answer_write(&Method::Post, &write.path, &write.query, &write.body);
-        respond_result(write.request, result);
+        match write {
+            PendingWrite::Post { request, path, query, body } => {
+                let result = self.answer_write(&Method::Post, &path, &query, &body);
+                respond_result(request, result);
+            }
+            PendingWrite::RecordLockFaults => {
+                let _pending = ClearPending(&self.snapshots.gui_reads.lock_faults_pending);
+                let recorded = crate::tree_lock::check_and_record_faults(&self.root)
+                    .and_then(|changed| if changed { self.snapshots.wrote() } else { Ok(()) });
+                if let Err(error) = recorded {
+                    crate::log_event(&self.root, &format!("gui record lock faults: {error:#}")).ok();
+                }
+            }
+        }
     }
 
     /// Route one write and mark it, so no later read is answered from a Snapshot older than the
@@ -1924,14 +2454,21 @@ impl App {
                 .map_err(|error| ApiError::new(error.to_string())),
             (Method::Get, "/api/styles") => {
                 if query.get("bindings").is_some_and(|value| value == "1") {
-                    let snapshot = self.snapshots.get()?;
+                    let mut conn = open_gui_reader(&self.root)?;
+                    let tx = conn.transaction()?;
+                    let read = self.snapshots.gui_reads.observe(&self.root, &tx)?;
+                    let stamp = &read.archive;
+                    let styles = card_style::read_archive_styles(&tx)?;
+                    tx.commit()?;
                     return Ok(json!({
-                        "styles": snapshot.styles_dictionary(),
-                        "card_styles": snapshot.archive_styles().card_styles_value(),
-                        "tree_styles": snapshot.archive_styles().tree_styles_value(),
-                        "archive_revision": snapshot.revision(),
-                        "content_revision": snapshot.content_revision(),
-                        "appearance_writes": snapshot.appearance_writes(),
+                        "styles": styles.styles.iter().map(|(id, style)| (id.clone(), style.value()))
+                            .collect::<serde_json::Map<_, _>>(),
+                        "card_styles": styles.card_styles_value(),
+                        "tree_styles": styles.tree_styles_value(),
+                        "archive_revision": stamp.revision,
+                        "content_revision": stamp.content_revision_saturating(),
+                        "appearance_writes": stamp.appearance_writes,
+                        "reset_gen": read.reset_gen,
                     }));
                 }
                 let workspace = match query.get("workspace").map(String::as_str) {
@@ -2022,7 +2559,7 @@ impl App {
             (Method::Post, "/api/export") => self.export(body),
             (Method::Post, "/api/insert") => self.insert_card(body),
             (Method::Post, "/api/reply") => self.reply(body),
-            (Method::Get, "/api/locks") => self.locks(),
+            (Method::Get, "/api/locks") => self.locks(query),
             (Method::Post, "/api/lock") => self.lock(body),
             (Method::Post, "/api/unlock") => self.unlock(body),
             (Method::Post, "/api/lock/note") => self.lock_note(body),
@@ -2040,6 +2577,18 @@ impl App {
 
     fn snapshot(&self) -> Result<Arc<GuiSnapshot>> {
         self.snapshots.get()
+    }
+
+    fn answer_chart(&self, request: Request, query: &BTreeMap<String, String>, page: Option<String>) {
+        if let Some(page) = page {
+            let theme = match query.get("theme").map(String::as_str) {
+                Some("dark") => "dark",
+                _ => "light",
+            };
+            respond_chart(request, self.port, serve_chart_page(&page, theme));
+        } else {
+            respond_text(request, 404, "text/plain", "chart not found".to_string());
+        }
     }
 
     fn chart(&self, path: &str, query: &BTreeMap<String, String>) -> Option<String> {
@@ -2074,117 +2623,254 @@ impl App {
     }
 
     fn overview(&self) -> ApiResult {
-        let mut overview = self.snapshots.overview(|snapshot, locks| self.build_overview(snapshot, locks))?;
-        // The switches are read per answer, not cached with the Snapshot, so turning one off or on
-        // takes effect for the next request without a restart.
-        overview["features"] = crate::features::Features::load().json();
-        Ok(overview)
-    }
-
-    fn warm_overview(&self, stopping: &AtomicBool, interrupt_slot: &Mutex<Option<InterruptHandle>>) -> Result<Value> {
-        self.snapshots.overview_cancellable(Some(stopping), Some(interrupt_slot), |snapshot, locks| {
-            self.build_overview(snapshot, locks)
-        })
-    }
-
-    fn build_overview(&self, snapshot: &GuiSnapshot, locks: &crate::tree_lock::ActiveLockSummary) -> Result<Value> {
-        let total = snapshot.cards.len();
-        let topics = snapshot.cards.iter().filter(|card| card.is_topic).count();
-        let literature = snapshot.cards.iter().filter(|card| card.is_lit).count();
-        let workspaces = Workspace::ALL
-            .into_iter()
-            .map(|workspace| {
-                let counts = crate::workspace::counts(&snapshot.cards, workspace);
-                json!({
-                    "id": workspace.id(),
-                    "label": workspace.label(),
-                    "topic_trees": counts.topic_trees,
-                    "literature_trees": counts.literature_trees,
-                    "cards": counts.cards,
-                    "agent_writable": Access::Agent.can_write(workspace),
-                })
+        let CatalogRead { stamp: read, trees: summaries, locks, styles } = self.read_catalog(None, None)?;
+        let reads = &self.snapshots.gui_reads;
+        let key = read.content_generation();
+        let stamp = &read.archive;
+        let mut counts = [crate::workspace::WorkspaceCounts::default(); Workspace::ALL.len()];
+        let mut trees = Vec::with_capacity(summaries.len());
+        for (tree_id, (tree_rev, summary)) in summaries {
+            let mut value = (*summary).clone();
+            value["tree_rev"] = json!(tree_rev);
+            value["fingerprint"] = json!(format!("{}:{}:{tree_id}:{tree_rev}", key.archive_id, key.reset_gen));
+            value["tree_style_id"] = json!(styles.bindings.get(&tree_id));
+            let index = Workspace::ALL.iter().position(|ws| value["workspace"] == ws.id())
+                .expect("archive workspace");
+            let count = &mut counts[index];
+            count.cards += value["count"].as_u64().unwrap_or_default() as usize;
+            count.topic_trees += (value["kind"] == "topic") as usize;
+            count.literature_trees += (value["kind"] == "literature") as usize;
+            trees.push(value);
+        }
+        trees.sort_by(|a, b| a["root"].as_str().cmp(&b["root"].as_str()));
+        let (broken_count, broken_as_of) = {
+            let broken = reads.broken.current.lock().unwrap_or_else(|poison| poison.into_inner());
+            broken.as_ref().filter(|(cached, _)| {
+                cached.archive_id == key.archive_id && cached.reset_gen == key.reset_gen
+                    && cached.content_revision <= key.content_revision
+            }).map_or((0, None), |(cached, value)| {
+                (value["broken_count"].as_u64().unwrap_or_default(), Some(cached.content_revision))
             })
-            .collect::<Vec<_>>();
+        };
+        if broken_as_of != Some(key.content_revision) || !read.cacheable {
+            self.refresh_broken();
+        }
+        let total: usize = counts.iter().map(|count| count.cards).sum();
+        let topics: usize = counts.iter().map(|count| count.topic_trees).sum();
+        let literature: usize = counts.iter().map(|count| count.literature_trees).sum();
+        let workspaces: Vec<_> = Workspace::ALL.into_iter().zip(counts).map(|(workspace, count)| {
+            json!({
+                "id": workspace.id(), "label": workspace.label(), "cards": count.cards,
+                "topic_trees": count.topic_trees, "literature_trees": count.literature_trees,
+                "agent_writable": Access::Agent.can_write(workspace),
+            })
+        }).collect();
         Ok(json!({
-            "fingerprint": snapshot.fingerprint(),
-            "revision": snapshot.revision(),
+            "fingerprint": format!("{}:{}:{}", key.archive_id, key.reset_gen, key.content_revision),
+            "revision": stamp.revision, "archive_revision": stamp.revision, "archive_id": stamp.archive_id,
+            "content_revision": key.content_revision, "reset_gen": key.reset_gen,
+            "appearance_writes": stamp.appearance_writes, "spread_writes": stamp.spread_writes,
+            "tree_revision_writes": stamp.tree_revision_writes,
+            "connection_list_writes": stamp.connection_list_writes,
             "archive_root": self.root.display().to_string(),
-            "stats": {
-                "total": total,
-                "topics": topics,
-                "regular": total - topics - literature,
-                "literature": literature,
-            },
-            "broken": snapshot.broken_link_count(),
-            "workspaces": workspaces,
-            "trees": tree_prints(snapshot),
-            "styles": snapshot.styles_dictionary(),
-            "locks": locks.fingerprint,
-            "active_locks": locks.active_locks,
-            "lock_integrity": locks.integrity,
+            "stats": {"total": total, "topics": topics, "regular": total - topics - literature, "literature": literature},
+            "broken": broken_count, "broken_count": broken_count, "broken_as_of": broken_as_of,
+            "workspaces": workspaces, "trees": trees,
+            "styles": styles.dictionary,
+            "locks": locks.fingerprint, "active_locks": locks.active_locks, "lock_integrity": locks.integrity,
+            "features": crate::features::Features::load().json(),
         }))
     }
 
-    fn tree_query_raw(
+    fn warm_catalog(&self, stopping: &AtomicBool, interrupt_slot: &Mutex<Option<InterruptHandle>>) -> Result<()> {
+        self.read_catalog(Some(stopping), Some(interrupt_slot))?;
+        Ok(())
+    }
+
+    fn read_catalog(
+        &self,
+        cancel: Option<&AtomicBool>,
+        interrupt_slot: Option<&Mutex<Option<InterruptHandle>>>,
+    ) -> Result<CatalogRead> {
+        check_snapshot_cancel(cancel)?;
+        let mut conn = open_gui_reader(&self.root)?;
+        let _interrupt = interrupt_slot.map(|slot| {
+            *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(conn.get_interrupt_handle());
+            WarmupInterrupt(slot)
+        });
+        check_snapshot_cancel(cancel)?;
+        let tx = conn.transaction()?;
+        let reads = &self.snapshots.gui_reads;
+        let read = reads.observe(&self.root, &tx)?;
+        let key = read.content_generation();
+        let revision = read.archive.revision;
+        let revisions = crate::coord::tree_revs(&tx)?;
+        let (mut summaries, cached_locks, cached_styles) = {
+            let cache = reads.catalog.lock().unwrap_or_else(|poison| poison.into_inner());
+            if read.cacheable && cache.generation.as_ref().is_some_and(|cached| {
+                cached.archive_id == key.archive_id && cached.reset_gen == key.reset_gen
+            }) {
+                let locks = cache.locks.as_ref().filter(|_| cache.generation.as_ref() == Some(&key)).cloned();
+                let styles = cache.styles.as_ref().filter(|styles| styles.revision == revision).cloned();
+                (cache.trees.clone(), locks, styles)
+            } else {
+                (BTreeMap::new(), None, None)
+            }
+        };
+        let mut trees = BTreeMap::new();
+        for tree in crate::coord::all_trees(&tx)? {
+            check_snapshot_cancel(cancel)?;
+            let tree_rev = revisions.get(&tree.tree_id).copied().unwrap_or(key.content_revision);
+            let summary = match summaries.remove(&tree.tree_id) {
+                Some((previous, summary)) if previous == tree_rev => summary,
+                _ => Arc::new(crate::read::gui_tree_summary(&tx, &tree)?),
+            };
+            if !summary.is_null() {
+                trees.insert(tree.tree_id, (tree_rev, summary));
+            }
+        }
+        check_snapshot_cancel(cancel)?;
+        let styles = match cached_styles {
+            Some(styles) => styles,
+            None => {
+                let (dictionary, bindings) = crate::read::gui_catalog_styles(&tx)?;
+                Arc::new(CatalogStyles { revision, dictionary, bindings })
+            }
+        };
+        check_snapshot_cancel(cancel)?;
+        let locks = match cached_locks {
+            Some(locks) => locks,
+            None => Arc::new(crate::read::gui_lock_summary(&tx, revision)?),
+        };
+        tx.commit()?;
+        check_snapshot_cancel(cancel)?;
+        let generation = reads.generation();
+        if generation.can_publish(&read)
+            && generation.last.as_ref().is_some_and(|(latest, _)| latest.revision == revision)
+        {
+            let mut cache = reads.catalog.lock().unwrap_or_else(|poison| poison.into_inner());
+            cache.generation = Some(key);
+            cache.trees = trees.clone();
+            cache.locks = Some(Arc::clone(&locks));
+            cache.styles = Some(Arc::clone(&styles));
+        }
+        Ok(CatalogRead { stamp: read, trees, locks, styles })
+    }
+
+    fn tree_query_raw(&self, query: &BTreeMap<String, String>) -> Result<String, ApiError> {
+        match self.read_tree_query(query, true)? {
+            TreeQueryRead::Ready(raw) => Ok(raw),
+            TreeQueryRead::Miss(_) => unreachable!("Tree build requested"),
+        }
+    }
+
+    fn read_tree_query(
         &self,
         query: &BTreeMap<String, String>,
-    ) -> std::result::Result<String, ApiError> {
+        build: bool,
+    ) -> Result<TreeQueryRead, ApiError> {
         let id = query.get("id").ok_or_else(|| ApiError::new("missing `id` parameter"))?;
         let stations = match query.get("view").map(String::as_str) {
             Some("stations") => true,
-            Some(view) => return Err(ApiError::new(format!("unknown tree view `{view}`"))),
+            Some(_) => return Err(ApiError::new("view must be stations or omitted")),
             None => false,
         };
-        for _ in 0..3 {
-            let (snapshot, stamp, reset_gen) = self.snapshots.read_cached(true, |cached, _| {
-                (Arc::clone(&cached.snapshot), cached.stamp.clone(), cached.reset_gen)
-            })?;
-            let public_key = crate::coord::is_uuid(id)
-                .then(|| snapshot.tree_key_by_id(id))
-                .flatten()
-                .unwrap_or_else(|| crate::tree_id(id));
-            let root = crate::tree_root_address(public_key);
-            let tree_key = snapshot.by_address.get(&root)
-                .and_then(|card| snapshot.filing(card.row_id))
-                .map_or(public_key, |home| home.tree_id.as_str());
-            let key = TreeCacheKey {
-                archive_id: stamp.archive_id.clone(),
-                content_revision: snapshot.content_revision(),
-                reset_gen,
-                tree_key: tree_key.to_string(),
-                stations,
-            };
-            let tail = match self.tree_cache.get_or_build(key) {
+        let reads = &self.snapshots.gui_reads;
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        // Capture the candidate before the stamp pins the SQLite read view.
+        let snapshot = if build {
+            self.snapshots.state.try_lock().ok().and_then(|state| {
+                state.current.as_ref().map(|cached| Arc::clone(&cached.snapshot))
+            })
+        } else {
+            None
+        };
+        let read = reads.observe(&self.root, &tx)?;
+        let tree = crate::coord::resolve_any_tree(&tx, id)?;
+        if stations && tree.role != crate::coord::TreeRole::Connection {
+            return Err(ApiError::new(format!("tree `{id}` is not a Connection tree")));
+        }
+        let stamp = &read.archive;
+        let tree_rev = if crate::coord::schema_version(&tx)?.as_deref() == Some(crate::coord::SCHEMA_VERSION) {
+            tx.query_row("SELECT tree_rev FROM trees WHERE tree_id = ?1", [&tree.tree_id], |row| row.get(0))?
+        } else {
+            stamp.content_revision_saturating()
+        };
+        let key = TreeCacheKey {
+            archive_id: stamp.archive_id.clone(),
+            content_revision: tree_rev,
+            reset_gen: read.reset_gen,
+            tree_key: tree.tree_id.clone(),
+            stations,
+        };
+        let mut publishing = None;
+        let tail = match (read.cacheable, build) {
+            (true, false) => match self.tree_cache.lock().hit(&key) {
+                Some(tail) => tail,
+                None => return Ok(TreeQueryRead::Miss(Some(HeavyReadStamp::Tree {
+                    key,
+                    revision: stamp.revision,
+                }))),
+            },
+            (false, false) => return Ok(TreeQueryRead::Miss(None)),
+            (false, true) => Arc::new(Self::tree_in_tx(&tx, &tree, stations, stamp.revision, None)?),
+            (true, true) => match self.tree_cache.get_or_build(key) {
                 Ok(tail) => tail,
                 Err(build) => {
                     #[cfg(test)]
                     drop(self.tree_cache.build_gate.lock().unwrap_or_else(|poison| poison.into_inner()));
-                    let conn = crate::open_existing_db(&self.root)?;
-                    let read = conn.unchecked_transaction()?;
-                    let observed = crate::link_index::read_stamp(&read)?;
-                    // Spread commits affect neither the projection nor its envelope.
-                    if observed.archive_id != stamp.archive_id
-                        || observed.revision != stamp.revision
-                        || observed.appearance_writes != stamp.appearance_writes
-                    {
-                        continue;
-                    }
-                    let tail = if stations {
-                        Self::station_tree_raw(&read, &snapshot, public_key)?
-                    } else {
-                        Self::tree_raw(&read, &snapshot, public_key)?
-                    };
-                    read.finish()?;
-                    build.finish(tail)
+                    // The Snapshot probe also detects writes that left the archive stamp alone.
+                    let snapshot = snapshot.filter(|snapshot| {
+                        self.snapshots.state.try_lock().is_ok_and(|state| {
+                            state.current.as_ref().is_some_and(|cached| {
+                                Arc::ptr_eq(&cached.snapshot, snapshot)
+                                    && cached.stamp == *stamp
+                                    && state.probe.as_ref().and_then(|probe| data_version(probe).ok())
+                                        == Some(cached.version)
+                            })
+                        })
+                    });
+                    let tail = Self::tree_in_tx(&tx, &tree, stations, stamp.revision, snapshot.as_ref().map(|s| &s.snapshot))?;
+                    publishing = Some(build);
+                    Arc::new(tail)
                 }
+            },
+        };
+        tx.commit()?;
+        let tail = if let Some(build) = publishing {
+            let generation = reads.generation();
+            build.publish(tail, generation.can_publish(&read))
+        } else {
+            tail
+        };
+        Ok(TreeQueryRead::Ready(format!(
+            "{{\"archive_id\":{},\"archive_revision\":{},\"content_revision\":{},\"appearance_writes\":{},\"tree_revision_writes\":{},\"connection_list_writes\":{},\"tree_rev\":{tree_rev},\"reset_gen\":{},{tail}",
+            json!(stamp.archive_id), stamp.revision, stamp.content_revision_saturating(), stamp.appearance_writes,
+            stamp.tree_revision_writes, stamp.connection_list_writes, read.reset_gen,
+        )))
+    }
+
+    fn tree_in_tx(
+        tx: &Connection,
+        tree: &crate::coord::TreeRecord,
+        stations: bool,
+        revision: u64,
+        current: Option<&Snapshot>,
+    ) -> Result<String, ApiError> {
+        if let Some(snapshot) = current {
+            return if stations {
+                Self::station_tree_raw(tx, snapshot, tree)
+            } else {
+                Self::tree_raw(tx, snapshot, &tree.public_key, None)
             };
-            return Ok(format!(
-                "{{\"archive_revision\":{},\"content_revision\":{},\"appearance_writes\":{},{tail}",
-                snapshot.revision(), snapshot.content_revision(), snapshot.appearance_writes(),
-            ));
         }
-        let view = if stations { "stations were" } else { "tree was" };
-        Err(ApiError::new(format!("the archive kept changing while the {view} read; read it again")))
+        let (snapshot, inbound) = crate::read::gui_tree_context(tx, tree, stations, revision)?;
+        if stations {
+            Self::station_tree_raw(tx, &snapshot, tree)
+        } else {
+            Self::tree_raw(tx, &snapshot, &tree.public_key, Some(&inbound))
+        }
     }
 
     #[cfg(test)]
@@ -2195,25 +2881,18 @@ impl App {
     fn station_tree_raw(
         read: &rusqlite::Connection,
         snapshot: &Snapshot,
-        id: &str,
+        tree: &crate::coord::TreeRecord,
     ) -> std::result::Result<String, ApiError> {
-        use crate::coord::{self, TreeRole};
+        use crate::coord;
 
-        if !coord::installed(read) {
-            return Err(ApiError::new("Coordinates are not installed"));
-        }
-        let tree = coord::resolve_any_tree(read, id)?;
-        if tree.role != TreeRole::Connection {
-            return Err(ApiError::new(format!("tree `{id}` is not a Connection tree")));
-        }
-        let shape = coord::load_tree_shape(read, &tree)?;
+        let shape = coord::load_tree_shape(read, tree)?;
         let attached_to = tree.attached_tree_id.as_deref()
             .map(|id| coord::tree_by_id(read, id))
             .transpose()?
             .flatten()
             .map(|parent| parent.public_key);
         let root_card = snapshot.card_by_id(&tree.root_card_id)
-            .context("Connection tree's root Card is missing from the Snapshot")?;
+            .context("Connection tree's root Card is missing from the read")?;
         let root_title = snapshot.parsed[&root_card.address].title.as_str();
         let untitled = root_title == tree.public_key.as_str();
         let locked = crate::coord_lock::host_locked(read, &tree.tree_id)?;
@@ -2263,7 +2942,7 @@ impl App {
             handle: Option<String>,
             filing_is_root: bool,
         }
-        // Live text and Home metadata are already in this Snapshot.
+        // Live text and Home metadata are already in the scoped projection.
         let identities = {
             let mut stmt = read.prepare_cached(
                 "SELECT i.card_id, i.owner_workspace, i.filing_coord_id, i.last_address, i.last_title,
@@ -2337,6 +3016,7 @@ impl App {
         }
 
         let mut homes = TreeHomes::new();
+        let mut portal_counts = BTreeMap::new();
         record_tree_home(&mut homes, snapshot, &tree.tree_id, &tree.public_key, tree.role, tree.workspace);
         let mut coordinate_cards = serde_json::Map::new();
         let mut coordinates = Vec::with_capacity(shape.order.len());
@@ -2388,9 +3068,26 @@ impl App {
                     && !snapshot.locked(card.row_id)
                     && !locked_roots.contains(&crate::tree_root_address(&home.tree_key)));
                 if identity.filing_is_root && row.edge != EdgeKind::Root {
+                    let cards = match portal_counts.entry(home.tree_id.as_str()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let count = if stations {
+                                read.prepare_cached(
+                                    "SELECT COUNT(*) FROM coordinates f
+                                     JOIN card_identity i ON i.filing_coord_id = f.coord_id AND i.status = 'live'
+                                     WHERE f.tree_id = ?1",
+                                )?.query_row([&home.tree_id], |row| row.get(0))?
+                            } else {
+                                let host = crate::coord::tree_by_id(read, &home.tree_id)?
+                                    .context("Portal Home tree is missing")?;
+                                crate::read::gui_tree_count(read, &host)?
+                            };
+                            *entry.insert(count)
+                        }
+                    };
                     station["portal"] = json!({
                         "tree": home.tree_key, "role": home.role.id(),
-                        "cards": snapshot.cards_by_tree(&home.tree_key).len(),
+                        "cards": cards,
                     });
                 }
             } else {
@@ -2424,11 +3121,12 @@ impl App {
             .collect())
     }
 
-    /// Serialize the map's content tail at the Snapshot's own revision.
+    /// Serialize the Map payload from the scoped read transaction.
     fn tree_raw(
         read: &rusqlite::Connection,
         snapshot: &Snapshot,
         tree: &str,
+        inbound: Option<&BTreeMap<String, usize>>,
     ) -> std::result::Result<String, ApiError> {
         let root = crate::tree_root_address(tree);
         let Some(root_card) = snapshot.by_address.get(&root) else {
@@ -2436,12 +3134,29 @@ impl App {
         };
         let MapCoordinates {
             tree: record, attached_to, mut homes, can_edit_coordinate, coordinates,
-            coordinate_cards, connections, elsewhere, crossings,
+            mut coordinate_cards, connections, elsewhere, crossings,
         } = Self::map_coordinates(read, snapshot, tree)?;
         let filing_tree = snapshot.filing_tree(root_card);
-        let cards = snapshot
-            .tree_cards_gui_raw(filing_tree)
-            .unwrap_or_else(|| "[]".to_string());
+        let mut cards = String::from("[");
+        for (position, &index) in snapshot.cards_by_tree(filing_tree).iter().enumerate() {
+            if position > 0 {
+                cards.push(',');
+            }
+            let card = &snapshot.cards[index];
+            let mut value = snapshot.summary_for_gui_tree(card);
+            if let Some(inbound) = inbound {
+                value["inbound"] = json!(inbound.get(&card.address).copied().unwrap_or_default());
+            }
+            cards.push_str(&value.to_string());
+        }
+        cards.push(']');
+        if let Some(inbound) = inbound
+            && let Some(cards) = coordinate_cards.as_object_mut()
+        {
+            for (at, value) in cards {
+                value["inbound"] = json!(inbound.get(at).copied().unwrap_or_default());
+            }
+        }
         let role = record.as_ref().map(|tree| tree.role.id())
             .unwrap_or(if root_card.is_lit { "literature" } else { "topic" });
         let home = snapshot.filing(root_card.row_id);
@@ -2469,8 +3184,7 @@ impl App {
             head["subtree_num"] = json!(tree.subtree_num);
         }
         let head = head.to_string();
-        // Where the tree's Cards also stand (`elsewhere`) and the Connection trees that cross it
-        // (`crossings`), read above at this Snapshot's revision.
+        // Foreign placements and Crossings come from the same read view as the Map's Cards.
         // The cache adds the opening brace and revision envelope.
         Ok(format!(
             "{},\"elsewhere\":{elsewhere},\"crossings\":{crossings},\"cards\":{cards},\"coordinates\":{coordinates},\"coordinate_cards\":{coordinate_cards},\"connections\":{connections}}}",
@@ -2531,8 +3245,7 @@ impl App {
     }
 
     /// Every coordinate of up to 200 Cards (`ats`, comma-separated addresses), for the card views
-    /// that stamp a Card outside the open tree (the Table, the previews). One read transaction at
-    /// the Snapshot's revision; an address that names no live Card answers an empty list.
+    /// that stamp a Card outside the open tree. A target without a live Card has no Places.
     fn places(&self, query: &BTreeMap<String, String>) -> ApiResult {
         const MAX_TARGETS: usize = 200;
         let targets: Vec<&str> = query
@@ -2545,47 +3258,35 @@ impl App {
         if targets.len() > MAX_TARGETS {
             return Err(ApiError::new(format!("`ats` accepts up to {MAX_TARGETS} targets")));
         }
-        let (mut snapshot, _) = self.snapshots.read(false)?;
-        for attempt in 0..3 {
-            let conn = crate::open_existing_db(&self.root)?;
-            let read = conn.unchecked_transaction()?;
-            if crate::link_index::revision(&read)? == snapshot.revision() {
-                let styles = snapshot.archive_styles();
-                let mut places = serde_json::Map::new();
-                let mut dictionary = serde_json::Map::new();
-                for at in &targets {
-                    let rows = match snapshot.by_address.get(snapshot.canonical(at)) {
-                        Some(card) => crate::connection::card_places_lightweight_with_styles(
-                            &read,
-                            ACCESS,
-                            snapshot.card_id(card.row_id)?,
-                            styles,
-                        )?,
-                        None => Vec::new(),
-                    };
-                    for row in &rows {
-                        styles.collect_styles(&mut dictionary, row);
-                    }
-                    places.insert((*at).to_string(), json!(rows));
-                }
-                read.finish()?;
-                return Ok(json!({
-                    "archive_revision": snapshot.revision(),
-                    "places": places,
-                    "styles": dictionary,
-                }));
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let stamp = crate::link_index::read_stamp(&tx)?;
+        let styles = card_style::read_archive_styles(&tx)?;
+        let mut places = serde_json::Map::new();
+        let mut dictionary = serde_json::Map::new();
+        for at in targets {
+            let target = crate::read::resolve_card_identity_first(&tx, at)?;
+            let rows = match target.live().and_then(|(card, _)| card.card_id.as_deref()) {
+                Some(card_id) => crate::connection::card_places_lightweight_with_styles(
+                    &tx, ACCESS, card_id, &styles,
+                )?,
+                None => Vec::new(),
+            };
+            for row in &rows {
+                styles.collect_styles(&mut dictionary, row);
             }
-            drop(read);
-            if attempt < 2 {
-                snapshot = self.snapshots.fresh()?;
-            }
+            places.insert(at.to_string(), json!(rows));
         }
-        Err(ApiError::new("the archive kept changing while the places were read; read them again"))
+        tx.commit()?;
+        Ok(json!({ "archive_revision": stamp.revision, "places": places, "styles": dictionary }))
     }
 
     fn resolve(&self, query: &BTreeMap<String, String>) -> ApiResult {
-        let (mut snapshot, current) = self.snapshots.read(false)?;
-        if let Some(batch) = query.get("ats") {
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let stamp = crate::link_index::read_stamp(&tx)?;
+        let content_revision = stamp.content_revision_saturating();
+        let result = if let Some(batch) = query.get("ats") {
             const MAX_TARGETS: usize = 400;
             let targets: Vec<_> = batch
                 .split(',')
@@ -2595,123 +3296,99 @@ impl App {
             if targets.len() > MAX_TARGETS {
                 return Err(ApiError::new(format!("`ats` accepts up to {MAX_TARGETS} targets")));
             }
-            if !current && targets.iter().any(|at| !snapshot.by_address.contains_key(snapshot.canonical(at))) {
-                snapshot = self.snapshots.fresh()?;
+            let mut live = BTreeMap::new();
+            let mut resolved = serde_json::Map::new();
+            for at in targets {
+                let target = crate::read::resolve(&tx, at)?;
+                if let Some((card, _)) = target.live() {
+                    live.insert(at.to_string(), card.clone());
+                } else {
+                    resolved.insert(at.to_string(), Value::Null);
+                }
             }
-            let resolved: serde_json::Map<String, Value> = targets
-                .into_iter()
-                .map(|at| {
-                    let summary = snapshot.by_address.get(snapshot.canonical(at))
-                        .map_or(Value::Null, |card| snapshot.summary(card));
-                    (at.to_string(), summary)
-                })
-                .collect();
-            let mut styles = serde_json::Map::new();
-            for summary in resolved.values().filter(|summary| !summary.is_null()) {
-                snapshot.collect_styles(&mut styles, summary);
+            let archive_revision = stamp.revision;
+            let styles = card_style::read_archive_styles(&tx)?;
+            let (summaries, styles) = crate::read::gui_resolved_summaries(&tx, &live, stamp, styles)?;
+            resolved.extend(summaries);
+            json!({ "resolved": resolved, "styles": styles,
+                "archive_revision": archive_revision, "content_revision": content_revision })
+        } else {
+            let target = query.get("at").ok_or_else(|| ApiError::new("missing `at` parameter"))?;
+            let with_summary = query.get("summary").is_some_and(|value| value == "1");
+            Self::resolve_one(&tx, target, with_summary, stamp)?
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn resolve_one(conn: &Connection, target: &str, with_summary: bool, stamp: ArchiveStamp) -> ApiResult {
+        use crate::read::ReadTarget;
+        let content_revision = stamp.content_revision_saturating();
+        let resolved = crate::read::resolve(conn, target)?;
+        if target.starts_with("place:") {
+            let coord_id = match &resolved {
+                ReadTarget::MissingCoord { coord_id, .. } => Some(coord_id.as_str()),
+                other => other.live().and_then(|(_, coord_id)| coord_id),
+            };
+            if let Some(coord_id) = coord_id {
+                let row = crate::coord::coordinate(conn, coord_id)?.context("Coordinate is missing")?;
+                let host = crate::coord::tree_by_id(conn, &row.tree_id)?
+                    .context("Coordinate's Tree is missing")?;
+                let address = resolved.live().map(|(card, _)| card.address.as_str());
+                return Ok(json!({
+                    "exists": true, "coord_id": row.coord_id, "card_id": row.card_id,
+                    "host_tree": host.handle(), "host_tree_id": host.tree_id, "host_role": host.role.id(),
+                    "status": if address.is_some() { "live" } else { "missing" },
+                    "address": address, "archive_revision": stamp.revision, "content_revision": content_revision,
+                }));
             }
             return Ok(json!({
-                "resolved": resolved, "styles": styles, "archive_revision": snapshot.revision(),
-                "content_revision": snapshot.content_revision(),
+                "exists": false, "address": target, "ancestor": null,
+                "archive_revision": stamp.revision, "content_revision": content_revision,
             }));
         }
-
-        let target = query.get("at").ok_or_else(|| ApiError::new("missing `at` parameter"))?;
-        if let Some(id) = target.strip_prefix("place:") {
-            // The host, identity, and current Card address must come from the same revision.
-            for attempt in 0..3 {
-                let conn = crate::open_existing_db(&self.root)?;
-                let read = conn.unchecked_transaction()?;
-                let revision = snapshot.revision();
-                if crate::link_index::revision(&read)? != revision {
-                    drop(read);
-                    if attempt < 2 {
-                        snapshot = self.snapshots.fresh()?;
-                    }
-                    continue;
-                }
-
-                let coordinate = if crate::coord::installed(&read) {
-                    crate::coord::coordinate(&read, id)?
-                } else {
-                    None
-                };
-                let value = if let Some(row) = coordinate {
-                    let host = crate::coord::tree_by_id(&read, &row.tree_id)?
-                        .context("Coordinate's Tree is missing")?;
-                    let identity = crate::coord::identity(&read, &row.card_id)?
-                        .context("Coordinate names an unknown Card")?;
-                    let (status, address) = if identity.live {
-                        let card = snapshot.card_by_id(&row.card_id).with_context(|| {
-                            format!("live Card {} is missing from the Snapshot", row.card_id)
-                        })?;
-                        ("live", Some(card.address.as_str()))
-                    } else {
-                        ("missing", None)
-                    };
-                    json!({
-                        "exists": true, "coord_id": row.coord_id, "card_id": row.card_id,
-                        "host_tree": host.handle(), "host_tree_id": host.tree_id, "host_role": host.role.id(),
-                        "status": status, "address": address, "archive_revision": revision,
-                        "content_revision": snapshot.content_revision(),
-                    })
-                } else {
-                    json!({
-                        "exists": false, "address": target, "ancestor": null, "archive_revision": revision,
-                        "content_revision": snapshot.content_revision(),
-                    })
-                };
-                read.finish()?;
-                return Ok(value);
+        if let Some((live, coord_id)) = resolved.live() {
+            let card = crate::load_card(conn, &live.address)?;
+            let parsed = crate::parse_card_text(&card.text)?;
+            let summary = if with_summary {
+                let styles = card_style::read_archive_styles(conn)?;
+                let addresses = BTreeMap::from([(target.to_string(), live.clone())]);
+                let (mut summaries, _) = crate::read::gui_resolved_summaries(conn, &addresses, stamp, styles)?;
+                summaries.remove(target)
+            } else {
+                None
+            };
+            let mut value = json!({
+                "exists": true, "address": card.address, "workspace": card.workspace.id(),
+                "title": parsed.title, "kind": ops::kind(&card), "tree": live.tree,
+                "summary": summary, "content_revision": content_revision,
+            });
+            if let Some(coord_id) = coord_id {
+                value["coord_id"] = json!(coord_id);
             }
-            return Err(ApiError::new(
-                "the archive kept changing while the place was resolved; read it again",
-            ));
-        }
-        if !current && !snapshot.by_address.contains_key(snapshot.canonical(target)) {
-            snapshot = self.snapshots.fresh()?;
-        }
-        let with_summary = query.get("summary").is_some_and(|value| value == "1");
-        let resolved = |card: &crate::Card| json!({
-            "exists": true,
-            "address": card.address,
-            "workspace": card.workspace.id(),
-            "title": snapshot.parsed[&card.address].title,
-            "kind": ops::kind(card),
-            "tree": snapshot.filing_tree(card),
-            "summary": with_summary.then(|| snapshot.summary(card)),
-            "content_revision": snapshot.content_revision(),
-        });
-        if let Some(card) = snapshot.by_address.get(snapshot.canonical(target)) {
-            return Ok(resolved(card));
-        }
-
-        let conn = crate::open_existing_db(&self.root)?;
-        let read = conn.unchecked_transaction()?;
-        if crate::coord::installed(&read)
-            && let Ok(row) = crate::coord::resolve_coordinate_path(&read, target)
-        {
-            let identity = crate::coord::identity(&read, &row.card_id)?;
-            let mut value = identity.filter(|identity| identity.live)
-                .and_then(|identity| snapshot.by_address.get(&identity.last_address))
-                .filter(|card| snapshot.snapshot.card_id(card.row_id) == Some(row.card_id.as_str()))
-                .map_or_else(|| json!({
-                    "exists": true, "address": target, "content_revision": snapshot.content_revision(),
-                }), resolved);
-            value["coord_id"] = json!(row.coord_id);
             return Ok(value);
         }
-
+        if let ReadTarget::MissingCoord { coord_id, .. } = &resolved {
+            return Ok(json!({
+                "exists": true, "address": target, "coord_id": coord_id,
+                "content_revision": content_revision,
+            }));
+        }
+        if crate::coord::is_coordinate(target)
+            || (target.contains('/') && crate::coord::is_handle(crate::tree_id(target)))
+        {
+            return Err(ApiError::new(format!("Coordinate {target} does not exist")));
+        }
         let mut ancestor = crate::parent_location(target);
         while let Some(at) = ancestor.as_deref() {
-            if snapshot.by_address.contains_key(at) {
+            if crate::coord::canonical(conn, at)?.is_some() {
                 break;
             }
             ancestor = crate::parent_location(at);
         }
         Ok(json!({
             "exists": false, "address": target, "ancestor": ancestor,
-            "content_revision": snapshot.content_revision(),
+            "content_revision": content_revision,
         }))
     }
 
@@ -2719,57 +3396,29 @@ impl App {
         serde_json::from_str(&self.sky_raw()?).map_err(|error| ApiError::new(error.to_string()))
     }
 
+    fn sky_dispatch_stamp(&self) -> Result<Option<HeavyReadStamp>, ApiError> {
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let read = self.snapshots.gui_reads.observe(&self.root, &tx)?;
+        tx.commit()?;
+        Ok(read.cacheable.then(|| HeavyReadStamp::Sky {
+            key: read.content_generation(),
+            revision: read.archive.revision,
+        }))
+    }
+
     fn sky_raw(&self) -> std::result::Result<String, ApiError> {
-        let (mut snapshot, mut stamp, mut reset_gen) = self.snapshots.read_cached(false, |cached, _| {
-            (Arc::clone(&cached.snapshot), cached.stamp.clone(), cached.reset_gen)
-        })?;
-        for attempt in 0..3 {
-            let content_revision = stamp.content_revision_saturating();
-            let key = SkyCacheKey {
-                archive_id: stamp.archive_id.clone(),
-                content_revision,
-                reset_gen,
-            };
-            let mut moved = false;
-            let result = self.sky_cache.get_or_build(key, || {
-                let has_connection_native = snapshot.cards.iter().any(|card| {
-                    !crate::is_tree_root(card)
-                        && snapshot.filing(card.row_id).is_some_and(|f| f.role == crate::coord::TreeRole::Connection)
-                });
-                let parents = if has_connection_native {
-                    let conn = crate::open_existing_db(&self.root)?;
-                    let read = conn.unchecked_transaction()?;
-                    if crate::link_index::read_stamp(&read)?.content_revision_saturating() != content_revision {
-                        moved = true;
-                        bail!("sky content revision moved during coordinate read");
-                    }
-                    let parents = card_style::read_connection_coord_parents(&read)?;
-                    read.finish()?;
-                    parents
-                } else {
-                    HashMap::new()
-                };
-                Self::sky_content_tail(&snapshot, &parents)
-            });
-            match result {
-                Ok(tail) => {
-                    return Ok(format!(
-                        "{{\"archive_revision\":{},\"content_revision\":{},\"appearance_writes\":{},{tail}",
-                        snapshot.revision(), snapshot.content_revision(), snapshot.appearance_writes(),
-                    ));
-                }
-                Err(_) if moved && attempt < 2 => {
-                    let fresh = self.snapshots.read_cached(true, |cached, _| {
-                        (Arc::clone(&cached.snapshot), cached.stamp.clone(), cached.reset_gen)
-                    })?;
-                    snapshot = fresh.0;
-                    stamp = fresh.1;
-                    reset_gen = fresh.2;
-                }
-                Err(error) => return Err(ApiError::from(error)),
-            }
-        }
-        Err(ApiError::new("the archive kept changing while Constellation was read; read it again"))
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let reads = &self.snapshots.gui_reads;
+        let read = reads.observe(&self.root, &tx)?;
+        let tail = self.sky_cache.get_or_build(reads, &read, || Self::sky_content_tail(&tx))?;
+        tx.commit()?;
+        let stamp = &read.archive;
+        Ok(format!(
+            "{{\"archive_revision\":{},\"content_revision\":{},\"appearance_writes\":{},{tail}",
+            stamp.revision, stamp.content_revision_saturating(), stamp.appearance_writes,
+        ))
     }
 
     #[cfg(test)]
@@ -2777,84 +3426,146 @@ impl App {
         self.sky_cache.lock().hits
     }
 
-    fn sky_content_tail(
-        snapshot: &Snapshot,
-        connection_parents: &HashMap<String, (Option<String>, String, Option<i64>)>,
-    ) -> Result<String> {
-        let mut counts = BTreeMap::new();
-        for card in &snapshot.cards {
-            *counts.entry(snapshot.filing_tree(card)).or_insert(0usize) += 1;
+    fn sky_content_tail(conn: &Connection) -> Result<String> {
+        use crate::coord::TreeRole;
+
+        // Match Snapshot Card order (SQLite's binary address order). Titles and Link
+        // occurrences are maintained by the writer, so this read never touches Card text.
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.row_id, COALESCE(c.location, c.citation_key), c.card_title,
+                    f.tree_id, i.card_id, f.parent_coord_id, f.edge
+             FROM cards c
+             JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
+             JOIN coordinates f ON f.coord_id = i.filing_coord_id
+             ORDER BY COALESCE(c.location, c.citation_key)",
+        )?;
+        let cards: Vec<_> = stmt.query_map([], |row| {
+            let address: String = row.get(1)?;
+            Ok(SkyCard {
+                row_id: row.get(0)?,
+                title: row.get::<_, Option<String>>(2)?.unwrap_or_else(|| address.clone()),
+                address,
+                tree_id: row.get(3)?,
+                card_id: row.get(4)?,
+                parent_coord_id: row.get(5)?,
+                edge: row.get(6)?,
+            })
+        })?.collect::<rusqlite::Result<_>>()?;
+        anyhow::ensure!(u32::try_from(cards.len()).is_ok(), "too many Cards for the Sky projection");
+        let mut addresses = HashMap::with_capacity(cards.len());
+        let mut rows = HashMap::with_capacity(cards.len());
+        let mut counts = HashMap::new();
+        for (index, card) in cards.iter().enumerate() {
+            addresses.insert(card.address.as_str(), index as u32);
+            rows.insert(card.row_id, index as u32);
+            *counts.entry(card.tree_id.as_str()).or_insert(0usize) += 1;
         }
-        let mut tree_indices = BTreeMap::new();
-        let mut tree_root_indices = BTreeMap::new();
-        let mut trees = Vec::with_capacity(counts.len());
-        for (index, root) in snapshot.cards.iter().enumerate().filter(|(_, card)| crate::is_tree_root(card)) {
-            let tree = snapshot.filing_tree(root);
-            tree_indices.insert(tree, trees.len());
-            tree_root_indices.insert(tree, index);
-            trees.push(json!({
-                "tree": tree,
-                "root": root.address,
-                "workspace": root.workspace.id(),
-                "kind": ops::zone(root),
-                "title": snapshot.parsed[&root.address].title,
-                "count": counts[tree],
-            }));
+        let mut records: HashMap<_, _> = crate::coord::all_trees(conn)?.into_iter()
+            .map(|tree| (tree.root_card_id.clone(), tree)).collect();
+        let mut tree_indices = HashMap::with_capacity(records.len());
+        let mut trees = Vec::with_capacity(records.len());
+        for (index, root) in cards.iter().enumerate() {
+            if let Some(tree) = records.remove(&root.card_id) {
+                let count = counts.get(tree.tree_id.as_str())
+                    .with_context(|| format!("filing tree `{}` has no Cards", tree.public_key))?;
+                tree_indices.insert(tree.tree_id.clone(), (trees.len() as u32, index as u32, tree.role));
+                trees.push(json!({
+                    "tree": tree.public_key, "root": root.address,
+                    "workspace": tree.workspace.id(), "kind": tree.role.id(),
+                    "title": root.title, "count": count,
+                }));
+            }
         }
-        let indices: HashMap<_, _> = snapshot.cards.iter().enumerate()
-            .map(|(index, card)| (card.address.as_str(), index))
-            .collect();
-        let row_indices: HashMap<_, _> = snapshot.cards.iter().enumerate()
-            .map(|(index, card)| (card.row_id, index))
-            .collect();
+
+        let connection_parents = card_style::read_connection_coord_parents(conn)?;
+        let edges = Self::sky_edges(conn, &addresses, cards.len())?;
         let mut tail = b"\"trees\":".to_vec();
         serde_json::to_writer(&mut tail, &trees)?;
         tail.extend_from_slice(b",\"nodes\":[");
-        for (index, card) in snapshot.cards.iter().enumerate() {
-            let tree = snapshot.filing_tree(card);
-            let tree_index = tree_indices.get(tree)
-                .with_context(|| format!("filing tree `{tree}` has no root"))?;
-            let (parent, edge) = if crate::is_tree_root(card) {
-                (-1, "root")
-            } else if let Some(filing) = snapshot.filing(card.row_id)
-                && filing.role == crate::coord::TreeRole::Connection
-            {
-                let parent = snapshot.connection_filing_parent_row_with(connection_parents, card)
-                    .and_then(|row| row_indices.get(&row))
-                    .or_else(|| tree_root_indices.get(tree))
-                    .map_or(-1, |&index| index as i64);
-                (parent, filing.filing_edge.id())
+        for (index, (card, edges)) in cards.iter().zip(edges).enumerate() {
+            let &(tree, root, role) = tree_indices.get(&card.tree_id)
+                .with_context(|| format!("filing tree of `{}` has no root", card.address))?;
+            let (parent, edge) = if index as u32 == root {
+                (None, "root")
+            } else if role == TreeRole::Connection {
+                // Walk through mounts until the nearest same-tree Filing ancestor.
+                let mut parent = card.parent_coord_id.as_deref();
+                let mut visited = HashSet::new();
+                let mut filing = None;
+                while let Some(coord_id) = parent {
+                    if !visited.insert(coord_id) {
+                        break;
+                    }
+                    let Some((next, tree_id, row)) = connection_parents.get(coord_id) else { break };
+                    if *tree_id != card.tree_id {
+                        break;
+                    }
+                    if let Some(row) = row {
+                        filing = rows.get(row).copied();
+                        break;
+                    }
+                    parent = next.as_deref();
+                }
+                (filing.or(Some(root)), card.edge.as_str())
             } else {
                 let parent = crate::parent_location(&card.address)
-                    .and_then(|parent| indices.get(parent.as_str()))
-                    .map_or(-1, |&index| index as i64);
-                (parent, ops::edge(card))
+                    .and_then(|parent| addresses.get(parent.as_str()).copied());
+                let edge = if crate::valid_side_label(crate::last_segment(&card.address)) {
+                    "side"
+                } else {
+                    "direct"
+                };
+                (parent, edge)
             };
-            let inbound = snapshot.inbound.get(&card.address).map_or(0, BTreeSet::len);
-            let parsed = &snapshot.parsed[&card.address];
-            let card_links = snapshot.card_links(&card.address).expect("sky Card is in the Snapshot");
-            let target_index = |target: &String| indices.get(target.as_str()).copied();
-            let terms: Vec<_> = card_links.term_use_targets.iter().filter_map(target_index).collect();
-            let links: Vec<_> = if card_links.term_use_targets.is_empty() {
-                card_links.links.iter().filter_map(target_index).collect()
-            } else {
-                let term_set: HashSet<_> = card_links.term_use_targets.iter().map(String::as_str).collect();
-                let both_set: HashSet<_> = card_links.ordinary_and_term.iter().map(String::as_str).collect();
-                // Keep first-occurrence order when the first use of a mixed target was a Term.
-                card_links.links.iter()
-                    .filter(|target| !term_set.contains(target.as_str()) || both_set.contains(target.as_str()))
-                    .filter_map(target_index)
-                    .collect()
-            };
+            let ordinary: Vec<_> = edges.targets.into_iter()
+                .filter_map(|(target, ordinary)| ordinary.then_some(target)).collect();
             if index > 0 {
                 tail.push(b',');
             }
             serde_json::to_writer(&mut tail, &(
-                tree_index, &card.address, parent, edge, inbound, &parsed.title, links, terms,
+                tree, &card.address, parent.map_or(-1, i64::from), edge,
+                edges.inbound, &card.title, ordinary, edges.terms,
             ))?;
         }
         tail.extend_from_slice(b"]}");
         Ok(String::from_utf8(tail)?)
+    }
+
+    fn sky_edges(conn: &Connection, addresses: &HashMap<&str, u32>, len: usize) -> Result<Vec<SkyEdges>> {
+        let aliases = crate::coord::aliases(conn)?;
+        let mut edges: Vec<_> = (0..len).map(|_| SkyEdges::default()).collect();
+        let mut stmt = conn.prepare_cached("SELECT source, target, kind FROM links ORDER BY source, ord")?;
+        let mut links = stmt.query([])?;
+        let mut source = None;
+        let mut seen = HashMap::<u32, (usize, bool)>::new();
+        while let Some(row) = links.next()? {
+            let Some(&from) = addresses.get(row.get_ref(0)?.as_str()?) else { continue };
+            if source != Some(from) {
+                seen.clear();
+                source = Some(from);
+            }
+            let target = row.get_ref(1)?.as_str()?;
+            let Some(&to) = addresses.get(target).or_else(|| {
+                aliases.get(target).and_then(|address| addresses.get(address.as_str()))
+            }) else { continue };
+            let term = row.get_ref(2)? == rusqlite::types::ValueRef::Text(b"term");
+            let from = from as usize;
+            let (position, term_seen) = seen.entry(to).or_insert_with(|| {
+                edges[to as usize].inbound += 1;
+                let position = edges[from].targets.len();
+                edges[from].targets.push((to, false));
+                (position, false)
+            });
+            if term {
+                if !*term_seen {
+                    edges[from].terms.push(to);
+                    *term_seen = true;
+                }
+            } else {
+                edges[from].targets[*position].1 = true;
+            }
+        }
+        Ok(edges)
     }
 
     /// The routes whose answers the server sends as cached JSON text, with `None` for other routes.
@@ -2948,22 +3659,31 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let snapshot = self.snapshot()?;
-        let mut args = crate::entry::DistantArgs::new(at);
-        args.table = table;
-        let mut status = Value::Null;
+        let reads = &self.snapshots.gui_reads;
+        let mut conn = open_gui_reader(&self.root)?;
+        let mut report_answer = None;
         if let Some(selected) = report.map(str::trim).filter(|selected| !selected.is_empty()) {
-            let projection = self
-                .projections
-                .read(selected, at.trim(), &snapshot.fingerprint());
-            args.reports = projection.candidates.clone();
-            status = projection.json(selected);
+            let tx = conn.transaction()?;
+            let read = reads.observe(&self.root, &tx)?;
+            tx.commit()?;
+            let revision = format!("{}:{}:{}", read.archive.archive_id, read.reset_gen, read.archive.revision);
+            // Report file I/O and helper dispatch happen between the two read transactions.
+            let projection = self.projections.read(selected, at.trim(), &revision);
+            report_answer = Some((selected, read, projection));
         }
-        let mut value = crate::entry::distant(&snapshot, &args, |row| {
-            snapshot.card_id(row).map(str::to_owned)
-        })?;
-        if !status.is_null() {
-            value["report"] = status;
+        let tx = conn.transaction()?;
+        if let Some((_, before, projection)) = &mut report_answer {
+            let current = reads.observe(&self.root, &tx)?;
+            if before.reset_gen != current.reset_gen || before.archive != current.archive {
+                // The next report poll can request a projection of the new archive revision.
+                *projection = Projection::pending(&projection.hash);
+            }
+        }
+        let reports = report_answer.as_ref().map_or(&[][..], |(_, _, projection)| projection.candidates.as_slice());
+        let mut value = crate::entry::distant_in_tx(&tx, at, &table, reports)?;
+        tx.commit()?;
+        if let Some((selected, _, projection)) = report_answer {
+            value["report"] = projection.json(selected);
         }
         Ok(value)
     }
@@ -2973,85 +3693,55 @@ impl App {
     /// `all_sides` asks for every Side successor (the reorder step); the reader gets the count and
     /// the first one only (#242), so a Cited list of 1,589 works does not travel with each read.
     fn card(&self, target: &str, via: Option<&str>, parts: CardParts) -> ApiResult {
-        fn resolve_card_target<'a>(
-            snapshot: &'a GuiSnapshot,
-            target: &str,
-            identity_exists: impl FnOnce() -> Result<bool>,
-        ) -> Result<&'a crate::Card, ApiError> {
-            let missing = || ApiError::new(format!("card `{target}` does not exist"));
-            if crate::coord::is_uuid(target) {
-                if let Some(card) = snapshot.card_by_id(target) {
-                    return Ok(card);
-                }
-                // A retired identity still takes precedence over a matching citation key.
-                if identity_exists()? {
-                    return Err(missing());
-                }
-            }
-            snapshot.by_address.get(snapshot.canonical(target)).ok_or_else(missing)
-        }
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let result = self.card_in_tx(&tx, target, via, parts)?;
+        tx.commit()?;
+        Ok(result)
+    }
 
-        let (mut snapshot, current) = self.snapshots.read(false)?;
-        // Wait for newly filed Cards and resolve UUIDs against a current Snapshot (#251).
-        if !current
-            && (crate::coord::is_uuid(target)
-                || !snapshot.by_address.contains_key(snapshot.canonical(target)))
-        {
-            snapshot = self.snapshots.fresh()?;
-        }
-        let (card, places) = if parts.places {
-            // Match the Places to the Card revision, including when a filing moved its address.
-            let mut retries = 2;
-            loop {
-                let conn = crate::open_existing_db(&self.root)?;
-                let read = conn.unchecked_transaction()?;
-                if crate::link_index::revision(&read)? == snapshot.revision() {
-                    let card = resolve_card_target(&snapshot, target, || {
-                        Ok(crate::coord::identity(&read, target)?.is_some())
-                    })?;
-                    let card_id = snapshot.card_id(card.row_id)?;
-                    let places = crate::connection::card_places_lightweight_with_styles(
-                        &read, ACCESS, card_id, snapshot.archive_styles(),
-                    )?;
-                    read.finish()?;
-                    break (card, Some(places));
-                }
-                if retries == 0 {
-                    return Err(ApiError::new("the archive kept changing while the Card's places were read; read it again"));
-                }
-                drop(read);
-                snapshot = self.snapshots.fresh()?;
-                retries -= 1;
-            }
-        } else {
-            let card = resolve_card_target(&snapshot, target, || {
-                let read = crate::open_existing_db(&self.root)?;
-                Ok(crate::coord::identity(&read, target)?.is_some())
-            })?;
-            (card, None)
-        };
-        let parsed = &snapshot.parsed[&card.address];
-        let card_id = snapshot.card_id(card.row_id)?;
-        let context = if crate::is_tree_root(card) {
-            "tree-root"
-        } else {
-            "regular"
-        };
-        let (sides, sides_count) = snapshot.sides_head_and_count(card, parts.all_sides);
-        // The inbound lists come as their first fifty entries and a count unless all are asked for
-        // (#255): the reader shows fifty chips, and a root that every Card links answered 1.4 MB.
-        let (inbound, inbound_count) =
-            snapshot.inbound_head_and_count(&card.address, INBOUND_HEAD, parts.all_inbound);
-        let (reverse_links, reverse_count) =
-            snapshot.reverse_links_head_and_count(&card.address, INBOUND_HEAD, parts.all_inbound);
-        let (term_uses, term_use_count) =
-            snapshot.term_uses_head_and_count(&card.address, INBOUND_HEAD, parts.all_inbound);
+    fn card_in_tx(&self, conn: &Connection, target: &str, via: Option<&str>, parts: CardParts) -> ApiResult {
+        let read = self.snapshots.gui_reads.observe(&self.root, conn)?;
+        let stamp = read.archive;
+        let archive_id = stamp.archive_id.clone();
+        let resolved = crate::read::resolve_card_identity_first(conn, target)?;
+        let (live, _) = resolved.live()
+            .ok_or_else(|| ApiError::new(format!("card `{target}` does not exist")))?;
+        let card = crate::load_card(conn, &live.address)?;
+        let card_id = live.card_id.as_deref().context("Card has no live identity")?;
+        let parsed = crate::parse_card_text(&card.text)?;
+        let styles = card_style::read_archive_styles(conn)?;
+        let places = parts.places.then(|| {
+            crate::connection::card_places_lightweight_with_styles(conn, ACCESS, card_id, &styles)
+        }).transpose()?;
+        let (place_hrefs, chart_targets) = markdown_destinations(conn, &parsed.body)?;
+        let limit = if parts.all_inbound { usize::MAX } else { INBOUND_HEAD };
+        let (snapshot, incoming, sides_count) = crate::read::gui_card_context(
+            conn, live, card, &chart_targets, limit, parts.all_sides, via, stamp.revision,
+        )?;
+        let snapshot = snapshot.with_reloaded_styles(stamp, styles);
+        let card = &snapshot.by_address[&live.address];
+        let context = if crate::is_tree_root(card) { "tree-root" } else { "regular" };
+        let (sides, _) = snapshot.sides_head_and_count(card, parts.all_sides);
+        let inbound = incoming.all.iter().map(|at| snapshot.reference(at)).collect::<Vec<_>>();
+        let reverse_links = incoming.ordinary.iter().map(|at| snapshot.reference(at)).collect::<Vec<_>>();
+        let term_uses = incoming.terms.iter().map(|at| {
+            let mut value = snapshot.reference(at);
+            let links = LinkBody::for_rendering(&snapshot.parsed[at].body);
+            let label = links.occurrences().iter().find(|link| {
+                link.form == LinkForm::Term && snapshot.canonical(link.target) == live.address.as_str()
+            }).and_then(|link| link.label).unwrap_or_default();
+            value["label"] = json!(label);
+            value
+        }).collect::<Vec<_>>();
         let tree = snapshot.filing_tree(card);
         let mut value = json!({
             "address": card.address,
             "card_id": card_id,
+            "archive_id": archive_id,
             "archive_revision": snapshot.revision(),
             "content_revision": snapshot.content_revision(),
+            "reset_gen": read.reset_gen,
             "tree": tree,
             "workspace": card.workspace.id(),
             "can_style_card": ACCESS.can_write(card.workspace),
@@ -3076,7 +3766,9 @@ impl App {
             // fingerprint (§4.5, D086-D087): both computed from the authored text, stored nowhere.
             "restatement": crate::entry::is_restatement_entry(&parsed.body),
             "statement_fingerprint": crate::card::statement_fingerprint(&parsed.body),
-            "html": self.render_body(&parsed.body, &snapshot, Some(card_id)),
+            "html": render_card(&parsed.body, &snapshot, Target::Gui {
+                charts: &self.charts, card_id: Some(card_id), place_hrefs: &place_hrefs,
+            }),
             "bibtex": card.bibtex,
             "citation_key": card.citation_key,
             "parent": snapshot.nav(crate::parent_location(&card.address)),
@@ -3084,15 +3776,15 @@ impl App {
             "sides": sides,
             "sides_count": sides_count,
             "inbound": inbound,
-            "inbound_count": inbound_count,
+            "inbound_count": incoming.all_count,
             // The in-tree sources the Map draws arcs from, which it does for at most sixteen (#255).
-            "inbound_near": snapshot.inbound_near(card),
+            "inbound_near": incoming.near,
             // Ordinary Reverse links and Term uses are separate lists, as their generated sections
             // are (S11, #153; design 10.3). `inbound` keeps both for existing navigation.
             "reverse_links": reverse_links,
-            "reverse_count": reverse_count,
+            "reverse_count": incoming.ordinary_count,
             "term_uses": term_uses,
-            "term_use_count": term_use_count,
+            "term_use_count": incoming.term_count,
             "outbound": snapshot.outbound(&card.address),
         });
         snapshot.decorate_appearance(&mut value, card.row_id);
@@ -3150,10 +3842,31 @@ impl App {
             None => crate::entry::Mode::Plain,
             Some(value) => crate::entry::Mode::parse(value)?,
         };
-        let snapshot = self.snapshot()?;
-        if mode == crate::entry::Mode::Entry && !query.trim().is_empty() {
-            return Ok(crate::entry::search(
-                &snapshot,
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let reads = &self.snapshots.gui_reads;
+        let read = reads.observe(&self.root, &tx)?;
+        let archive_id = &read.archive.archive_id;
+        let current = |generation: &ReadGeneration| {
+            generation.can_publish(&read) && generation.last.as_ref().is_some_and(|(latest, _)| {
+                latest.content_revision_saturating() == read.archive.content_revision_saturating()
+            })
+        };
+        // Clone the Arc-backed shard map so concurrent searches keep warm shards and errors never drop them.
+        let mut cache = {
+            let generation = reads.generation();
+            if current(&generation) {
+                reads.search.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+            } else {
+                ops::SearchCache::new()
+            }
+        };
+        let value = if mode == crate::entry::Mode::Entry && !query.trim().is_empty() {
+            crate::entry::search_cached_in_tx(
+                &tx,
+                &mut cache,
+                archive_id,
+                read.reset_gen,
                 &crate::entry::SearchArgs {
                     query: query.to_string(),
                     workspace,
@@ -3161,10 +3874,18 @@ impl App {
                     form: None,
                     limit: SEARCH_LIMIT,
                 },
-            ));
+            )?
+        } else {
+            cache.find_filtered_in_tx(
+                &tx, archive_id, read.reset_gen, query, workspace, card_type, SEARCH_LIMIT,
+            )?
+        };
+        tx.commit()?;
+        let generation = reads.generation();
+        if current(&generation) {
+            let mut shared = reads.search.lock().unwrap_or_else(|poison| poison.into_inner());
+            std::mem::swap(&mut *shared, &mut cache);
         }
-        let mut value = snapshot.find(query, workspace, card_type, SEARCH_LIMIT);
-        value["mode"] = json!(crate::entry::Mode::Plain.id());
         Ok(value)
     }
 
@@ -3285,17 +4006,69 @@ impl App {
         )?)
     }
 
-    fn broken(&self) -> ApiResult {
-        let snapshot = self.snapshot()?;
-        Ok(json!({ "broken": snapshot.broken(None)? }))
+    fn refresh_broken(&self) {
+        let Some(heavy) = HEAVY_READS.with(|lane| lane.borrow().clone()) else {
+            return;
+        };
+        let pending = &self.snapshots.gui_reads.broken.pending;
+        if !pending.swap(true, Ordering::AcqRel)
+            && heavy.sender.try_send(HeavyJob::RefreshBroken).is_err()
+        {
+            pending.store(false, Ordering::Release);
+        }
     }
 
-    fn render_body(&self, body: &str, snapshot: &Snapshot, card_id: Option<&str>) -> String {
-        render_card(body, snapshot, Target::Gui {
+    fn broken(&self) -> ApiResult {
+        let reads = &self.snapshots.gui_reads;
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let read = reads.observe(&self.root, &tx)?;
+        let key = read.content_generation();
+        let hit = if read.cacheable {
+            reads.broken.current.lock().unwrap_or_else(|poison| poison.into_inner()).as_ref()
+                .filter(|(cached, _)| *cached == key)
+                .map(|(_, value)| Arc::clone(value))
+        } else {
+            None
+        };
+        if let Some(value) = hit {
+            tx.commit()?;
+            return Ok((*value).clone());
+        }
+        let mut value = crate::read::broken_in_tx(&tx, None)?;
+        tx.commit()?;
+        value["broken_count"] = json!(value["broken"].as_array().map_or(0, Vec::len));
+        value["broken_as_of"] = json!(key.content_revision);
+        if read.cacheable {
+            let payload = Arc::new(value.clone());
+            let generation = reads.generation();
+            if generation.can_publish(&read) {
+                let mut cache = reads.broken.current.lock().unwrap_or_else(|poison| poison.into_inner());
+                if cache.as_ref().is_none_or(|(previous, _)| {
+                    previous.reset_gen < key.reset_gen || previous.content_revision <= key.content_revision
+                }) {
+                    *cache = Some((key, payload));
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    fn render_preview(&self, body: &str, snapshot: &Snapshot, card_id: Option<&str>) -> Result<String> {
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let (place_hrefs, _) = markdown_destinations(&tx, body)?;
+        tx.commit()?;
+        Ok(render_card(body, snapshot, Target::Gui {
             charts: &self.charts,
-            root: Some(&self.root),
             card_id,
-        })
+            place_hrefs: &place_hrefs,
+        }))
+    }
+
+    #[cfg(test)]
+    fn render_body(&self, body: &str, snapshot: &Snapshot, card_id: Option<&str>) -> String {
+        self.render_preview(body, snapshot, card_id).unwrap()
     }
 
     fn render(&self, body: &Value) -> ApiResult {
@@ -3317,13 +4090,13 @@ impl App {
                     .map(|error| error.to_string());
                 json!({
                     "title": parsed.title,
-                    "html": self.render_body(&parsed.body, &snapshot, None),
+                    "html": self.render_preview(&parsed.body, &snapshot, None)?,
                     "error": issue,
                 })
             }
             Err(error) => json!({
                 "title": "",
-                "html": self.render_body(&text, &snapshot, None),
+                "html": self.render_preview(&text, &snapshot, None)?,
                 "error": error.to_string(),
             }),
         })
@@ -3522,24 +4295,39 @@ impl App {
         Ok(outcome.into_value())
     }
 
-    /// The Lock panel: every Lock, its retained history and the current integrity result. Opening
-    /// the panel is one of the design's integrity check points, so newly observed faults are recorded
-    /// once under the edit lock; a healthy archive is only read (R292, R027).
-    fn locks(&self) -> ApiResult {
-        let mut conn = crate::open_db(&self.root)?;
-        let integrity = crate::tree_lock::check(&conn)?;
-        if integrity.needs_recording() {
-            let _lock =
-                crate::acquire_edit_lock_within(&self.root, EDIT_PATIENCE, "locks")?;
-            let tx = conn.transaction()?;
-            let fresh = crate::tree_lock::check(&tx)?;
-            crate::tree_lock::record_faults_tx(&tx, &fresh)?;
-            tx.commit()?;
-            // Re-read so the answer carries the latch this open just recorded.
-            let recorded = crate::tree_lock::check(&conn)?;
-            return Ok(crate::tree_lock::export_with(&conn, &recorded)?);
+    /// The panel reads the current Lock state or retained history in one transaction.
+    fn locks(&self, query: &BTreeMap<String, String>) -> ApiResult {
+        let positive = |name: &str| -> Result<Option<i64>, ApiError> {
+            query.get(name).map(|value| {
+                value.parse::<i64>().ok().filter(|id| *id > 0)
+                    .ok_or_else(|| ApiError::new(format!("{name} must be a positive integer")))
+            }).transpose()
+        };
+        let id = positive("id")?;
+        let history = positive("history_next_id")?;
+        let summary = match query.get("summary").map(String::as_str) {
+            Some("1") => true,
+            Some(_) => return Err(ApiError::new("summary must be 1 or omitted")),
+            None => false,
+        };
+        if (id.is_some() as u8 + history.is_some() as u8 + summary as u8) > 1 {
+            return Err(ApiError::new("choose one of summary, id, or history_next_id"));
         }
-        Ok(crate::tree_lock::export_with(&conn, &integrity)?)
+
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let value = if let Some(id) = id {
+            crate::tree_lock::export_lock_detail(&tx, id)?
+        } else if let Some(next_id) = history {
+            crate::tree_lock::export_lock_history(&tx, next_id)?
+        } else if summary {
+            crate::tree_lock::export_summary(&tx)?
+        } else {
+            let integrity = crate::tree_lock::check(&tx)?;
+            crate::tree_lock::export_with(&tx, &integrity)?
+        };
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Plan a Lock (`{root, note?}`) and commit it only with the matching `confirm: "lock"` word,
@@ -3737,34 +4525,42 @@ impl App {
             return Err(ApiError::new(format!("unknown Connection tree tool `{tool}`")));
         }
         let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
-        if tool == "list_connection_trees"
-            && let Some(key) = ConnListKey::from_args(&args)
-        {
-            return self.list_connection_trees(&args, key);
+        if tool == "list_connection_trees" {
+            return self.list_connection_trees(&args, ConnListKey::from_args(&args));
         }
         Ok(crate::connection::run(&self.root, ACCESS, &tool, &args)?)
     }
 
-    fn list_connection_trees(&self, args: &Value, key: ConnListKey) -> ApiResult {
-        let (hit, reset_gen) = self.snapshots.read_cached(false, |cached, _| {
+    fn cached_connection_list(&self, key: &ConnListKey) -> Result<Option<Value>> {
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let read = self.snapshots.gui_reads.observe(&self.root, &tx)?;
+        let hit = self.conn_list_cache.lock().unwrap_or_else(|poison| poison.into_inner())
+            .hit(&read, key);
+        tx.commit()?;
+        Ok(hit)
+    }
+
+    fn list_connection_trees(&self, args: &Value, key: Option<ConnListKey>) -> ApiResult {
+        crate::connection::opt_str(args, "attached_to")?;
+        let reads = &self.snapshots.gui_reads;
+        let mut conn = open_gui_reader(&self.root)?;
+        let tx = conn.transaction()?;
+        let read = reads.observe(&self.root, &tx)?;
+        if read.cacheable {
             let mut cache = self.conn_list_cache.lock().unwrap_or_else(|poison| poison.into_inner());
-            cache.use_snapshot(cached);
-            let hit = cache.entries.get(&key).cloned().map(|mut value| {
-                #[cfg(test)]
-                {
-                    cache.hits += 1;
-                }
-                value["archive_revision"] = json!(cached.stamp.revision);
-                value["content_revision"] = json!(cached.stamp.content_revision_saturating());
-                value
-            });
-            (hit, cached.reset_gen)
-        })?;
-        if let Some(hit) = hit {
-            return Ok(hit);
+            cache.observe(&read);
+            if let Some(hit) = key.as_ref().and_then(|key| cache.hit(&read, key)) {
+                drop(cache);
+                tx.commit()?;
+                return Ok(hit);
+            }
         }
 
-        let value = crate::connection::run(&self.root, ACCESS, "list_connection_trees", args)?;
+        let mut value = crate::connection::read_in_tx(&tx, ACCESS, "list_connection_trees", args)?;
+        value["archive_id"] = json!(read.archive.archive_id);
+        value["reset_gen"] = json!(read.reset_gen);
+        tx.commit()?;
         #[cfg(test)]
         {
             let after_query = self.conn_list_cache.lock().unwrap().after_query.take();
@@ -3772,21 +4568,19 @@ impl App {
                 hook();
             }
         }
-        // The query has its own read transaction. Only keep its result if that transaction's
-        // revision matches the refreshed Snapshot in the same cache generation.
-        let _ = self.snapshots.read_cached(true, |cached, _| {
-            let mut cache = self.conn_list_cache.lock().unwrap_or_else(|poison| poison.into_inner());
-            cache.use_snapshot(cached);
-            if cached.reset_gen == reset_gen
-                && value["archive_revision"].as_u64() == Some(cached.stamp.revision)
-            {
-                const MAX_VARIANTS: usize = 16;
-                if cache.entries.len() == MAX_VARIANTS && !cache.entries.contains_key(&key) {
-                    cache.entries.pop_first();
+        if let Some(key) = key {
+            let generation = reads.generation();
+            if generation.can_publish(&read) {
+                let mut cache = self.conn_list_cache.lock().unwrap_or_else(|poison| poison.into_inner());
+                if cache.matches(&read) {
+                    const MAX_VARIANTS: usize = 16;
+                    if cache.entries.len() == MAX_VARIANTS && !cache.entries.contains_key(&key) {
+                        cache.entries.pop_first();
+                    }
+                    cache.entries.insert(key, value.clone());
                 }
-                cache.entries.insert(key, value.clone());
             }
-        });
+        }
         Ok(value)
     }
 
@@ -3886,7 +4680,7 @@ impl App {
 ///   (`<sub>`, `<sup>`, `<br>`, `<kbd>`, `<mark>`, …).
 #[cfg(test)]
 fn render_markdown(body: &str, snapshot: &Snapshot, charts: &Charts) -> String {
-    render_card(body, snapshot, Target::Gui { charts, root: None, card_id: None })
+    render_card(body, snapshot, Target::Gui { charts, card_id: None, place_hrefs: &BTreeMap::new() })
 }
 
 /// Who reads a rendered Card. The GUI answers routes on the service; a portable export has no
@@ -3894,7 +4688,11 @@ fn render_markdown(body: &str, snapshot: &Snapshot, charts: &Charts) -> String {
 /// Document links and the charts, and nowhere else.
 #[derive(Clone, Copy)]
 enum Target<'a> {
-    Gui { charts: &'a Charts, root: Option<&'a Path>, card_id: Option<&'a str> },
+    Gui {
+        charts: &'a Charts,
+        card_id: Option<&'a str>,
+        place_hrefs: &'a BTreeMap<String, String>,
+    },
     Portable(&'a Portable),
 }
 
@@ -4054,42 +4852,68 @@ fn chart_source_at(body: &str, ordinal: usize) -> Option<String> {
 
 /// Station bookmarks and navigation paths use the station route. Only parsed link
 /// destinations reach this function, including those supplied by reference definitions.
-fn place_href(destination: &str, target: Target<'_>) -> Option<String> {
-    let place = destination.strip_prefix("place:");
-    let path = place.unwrap_or(destination);
-    if place.is_some() && !path.is_empty() && path.bytes().all(|byte| {
+fn bookmark_href(destination: &str) -> Option<String> {
+    let id = destination.strip_prefix("place:")?;
+    (!id.is_empty() && id.bytes().all(|byte| {
         byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-    }) {
-        return Some(format!("#/place/{}", percent_encode(path)));
-    }
-    let Target::Gui { root: Some(root), .. } = target else {
-        return None;
-    };
-    let path = percent_decode(path);
+    })).then(|| format!("#/place/{}", percent_encode(id)))
+}
+
+fn place_href(conn: &Connection, destination: &str) -> Result<Option<String>> {
+    let place = destination.strip_prefix("place:");
+    let path = percent_decode(place.unwrap_or(destination));
     if !path.contains('/') || (place.is_none()
         && !crate::coord::is_coordinate(&path)
         && !crate::is_valid_location(&path))
     {
-        return None;
+        return Ok(None);
     }
-    let conn = crate::open_existing_db(root).ok()?;
-    let coord = crate::coord::resolve_coordinate_path(&conn, &path).ok()?;
-    Some(format!("#/place/{}", percent_encode(&coord.coord_id)))
+    match crate::coord::resolve_coordinate_path(conn, &path) {
+        Ok(coord) => Ok(Some(format!("#/place/{}", percent_encode(&coord.coord_id)))),
+        Err(error) if error.chain().any(|cause| {
+            cause.downcast_ref::<rusqlite::Error>().is_some()
+        }) => Err(error),
+        Err(_) => Ok(None), // Retain the authored destination if the station cannot be resolved.
+    }
+}
+
+fn markdown_destinations(
+    conn: &Connection,
+    body: &str,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    use pulldown_cmark::{CodeBlockKind, Event, Tag};
+    let source = card_markdown_source(body);
+    let mut parser = card_markdown(&source);
+    let mut destinations = BTreeSet::new();
+    let mut chart_targets = BTreeSet::new();
+    while let Some((event, _)) = parser.next() {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                destinations.insert(dest_url.to_string());
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) if is_chart_info(&info) => {
+                let source = chart_text(&mut parser);
+                let links = LinkBody::for_rendering(&source);
+                chart_targets.extend(links.occurrences().iter().map(|link| link.target.to_string()));
+                chart_targets.extend(zt_check::text::chart_attribute_target_ranges(&source)
+                    .map(|range| source[range].to_string()));
+            }
+            _ => {}
+        }
+    }
+    let mut hrefs = BTreeMap::new();
+    for destination in destinations {
+        if let Some(href) = place_href(conn, &destination)? {
+            hrefs.insert(destination, href);
+        }
+    }
+    Ok((hrefs, chart_targets))
 }
 
 fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
     use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd, html};
     let source = card_markdown_source(body);
     let mut parser = card_markdown(&source);
-    let reference_places: BTreeMap<_, _> = parser
-        .reference_definitions()
-        .iter()
-        .map(|(_, definition)| {
-            let destination = definition.dest.to_string();
-            let href = place_href(&destination, target);
-            (destination, href)
-        })
-        .collect();
     let mut events: Vec<Event> = Vec::new();
     let mut pending = String::new();
     let mut in_code_block = false;
@@ -4155,8 +4979,10 @@ fn render_card(body: &str, snapshot: &Snapshot, target: Target<'_>) -> String {
                     custom_link_close = Some(document_close(target));
                     events.push(Event::InlineHtml(document_open(dest_url, target).into()));
                 } else {
-                    let href = reference_places.get(dest_url.as_ref()).cloned()
-                        .unwrap_or_else(|| place_href(dest_url, target));
+                    let href = bookmark_href(dest_url).or_else(|| match target {
+                        Target::Gui { place_hrefs, .. } => place_hrefs.get(dest_url.as_ref()).cloned(),
+                        Target::Portable(_) => None,
+                    });
                     if let Some(href) = href {
                         let hint = if title.is_empty() {
                             String::new()
@@ -5193,32 +6019,16 @@ fn respond_chart(request: Request, port: u16, page: String) {
 }
 
 /// The overview's trees, with content fingerprints so the page can refetch changed trees (#243).
-fn tree_prints(snapshot: &Snapshot) -> Vec<Value> {
-    let prints = snapshot.tree_prints();
-    snapshot
-        .trees()
-        .into_iter()
-        .map(|mut tree| {
-            let print = tree["tree"]
-                .as_str()
-                .and_then(|id| prints.get(id));
-            tree["fingerprint"] = json!(print);
-            let home = tree["root"].as_str()
-                .and_then(|at| snapshot.by_address.get(at))
-                .and_then(|card| snapshot.filing(card.row_id));
-            tree["tree_id"] = json!(home.map(|home| &home.tree_id));
-            tree["tree_style_id"] = json!(home.and_then(|home| snapshot.tree_style(&home.tree_id))
-                .map(|style| &style.style_id));
-            tree["hue"] = json!(home.map(|home| snapshot.tree_hue(&home.tree_id, home.role)));
-            tree["can_style_tree"] = json!(home.is_some_and(|home| ACCESS.can_write(home.workspace)));
-            tree
-        })
-        .collect()
-}
-
 fn respond_result(request: Request, result: ApiResult) {
     let (status, value) = api_response(result);
     respond_json(request, status, &value);
+}
+
+fn respond_raw(request: Request, result: Result<String, ApiError>) {
+    match result {
+        Ok(text) => respond_text(request, 200, "application/json; charset=utf-8", text),
+        Err(error) => respond_result(request, Err(error)),
+    }
 }
 
 /// An API answer with its HTTP status, including structured conflict details.
@@ -5242,7 +6052,7 @@ fn api_response(result: ApiResult) -> (u16, Value) {
             if let Some(check) = error.check {
                 value["check"] = check;
             }
-            (400, value)
+            (error.status, value)
         }
     }
 }
@@ -5571,7 +6381,7 @@ mod tests {
         assert_eq!(port_val["station"]["address"], "Hart1995");
         assert_eq!(port_val["ancestor"], "Hart1995~1");
         assert_eq!(port_val["linkFacts"]["target"], "Hart1995~1#4");
-        assert_eq!(port_val["stationLink"]["target"], "Hart1995~1/2");
+        assert_eq!(port_val["stationLink"]["target"], "card-a", "a station path is not a Handle hint");
 
         // Portable v4 standalone `~7` still accepts `"7"` shorthand and rejects invalid/foreign targets.
         let Some(port_edge) = page_module_js(
@@ -5692,12 +6502,15 @@ mod tests {
                     return app.slice(start, stop);
                   }}
                   const helpers = [
+                    '  const CONN = C;',
+                    '  let archiveReadGeneration = 0;',
+                    '  const TREE_KIND_LABEL = {{ topic: "Topic", literature: "Literature", connection: "Connection" }};',
                     '  const untitledRoot = (card) => !!card && C.roleOf(card.address) === "connection" && C.treeOf(card.address) === card.address && (!card.title || card.title === card.address);',
                     '  const connMenuTree = (t) => t;',
                     // GUI-05: + opens a title dialog; this one submits it with no title or purpose.
-                    '  const newTreeDialog = (book, create) => create({{ title: "", purpose: "" }});',
+                    '  const newTreeDialog = (book, workspace, create) => create({{ title: "", purpose: "" }});',
                     slice('  async function newConnectionTree(', '  /** Clear a Connection root'),
-                    slice('  function literatureBook(', '  let subtreePicker;'),
+                    slice('  function parentTreeContext(', '  let subtreePicker;'),
                     slice('  const subtreeTabLabel =', '  async function mountInSubtree('),
                     slice('  let crossingSourceSignature;', '  function crossingExits('),
                   ].join('\n');
@@ -5715,20 +6528,24 @@ mod tests {
                   const h = (tag, attrs = {{}}, ...kids) => ({{
                     tag, ...attrs, children: kids.flat().filter(Boolean),
                   }});
+                  const parent = {{ kind: 'literature', tree_id: 'tid-b', tree: 'Smith2024', title: 'Firms' }};
+                  const child = {{
+                    tree_id: 'tid-s1', tree: 'Smtih2024~1', subtree_num: 1, attached_tree_id: 'tid-b',
+                    attached_to: 'Smith2024', title: 'Arguments', workspace: 'human', purpose: 'Compare', counts: '0',
+                  }};
                   const state = {{
-                    mode: 'map', workspace: 'human', navigation: 1, conn: null, connTreesRevision: 1,
-                    tree: {{ role: 'literature', tree_id: 'tid-b', tree: 'Smith2024', archive_revision: 1, crossings: {{}} }},
-                    connTrees: [{{
-                      tree_id: 'tid-s1', tree: 'Smtih2024~1', subtree_num: 1, attached_tree_id: 'tid-b',
-                      attached_to: 'Smith2024', title: 'Arguments', workspace: 'human', purpose: 'Compare', counts: '0',
-                    }}],
-                    overview: {{ revision: 1, trees: [{{ kind: 'literature', tree_id: 'tid-b', tree: 'Smith2024', title: 'Firms' }}] }},
-                    overviewTreesById: new Map([['Smith2024', {{ kind: 'literature', tree_id: 'tid-b', tree: 'Smith2024', title: 'Firms' }}]]),
+                    mode: 'map', workspace: 'human', navigation: 1, conn: null,
+                    tree: {{ ...parent, role: 'literature', archive_revision: 1, crossings: {{}} }},
+                    connListing: {{ connectionListWrites: 1, trees: [child] }},
+                    overview: {{ revision: 1, trees: [parent] }},
+                    overviewTreesById: new Map([['tid-b', parent]]),
+                    connectionTreesById: new Map([['tid-s1', child]]),
+                    subtreesByParentId: new Map([['tid-b', [child]]]),
                     crossSourceTreeId: 'tid-s1', crossEdges: true,
                   }};
                   const fn = new Function('PORTABLE', 'C', 'state', 'h', '$', 'connApi', 'refresh', 'toast', 'openConnTree', 'treeMenu', 'go', 'onMap', 'actionSubject', 'notInPortable', 'openSubtreePicker', 'fail', 'connWrite', 'spreads', 'setMode', 'applyTreeInk', 'treeAppearanceSignature', `
                     ${{helpers}}
-                    return {{ renderSubtreeSwitcher, renderCrossingSource, connectionTooltip }};
+                    return {{ parentTreeContext, renderSubtreeSwitcher, renderCrossingSource }};
                   `);
                   const api = fn(
                     false, C, state, h,
@@ -5738,12 +6555,10 @@ mod tests {
                     {{ wire: (el) => el }}, () => {{}}, () => true, () => ({{ kind: 'card' }}), () => false, () => {{}}, (e) => {{ throw e; }},
                     async () => ({{}}), {{ cards: () => [] }}, () => {{}}, (el) => el, () => null,
                   );
-                  api.renderSubtreeSwitcher({{ id: 'tid-b', key: 'Smith2024', revision: 1 }});
-                  // Advance revision to 2 with identical subtree list: button closure MUST update to revision 2.
-                  state.tree.archive_revision = 2;
-                  state.connTreesRevision = 2;
-                  state.overview.revision = 2;
-                  api.renderSubtreeSwitcher({{ id: 'tid-b', key: 'Smith2024', revision: 2 }});
+                  api.renderSubtreeSwitcher(api.parentTreeContext());
+                  // An unrelated archive write leaves the existing listing and switcher usable.
+                  state.overview = {{ ...state.overview, revision: 2 }};
+                  api.renderSubtreeSwitcher(api.parentTreeContext());
                   const newBtn = bar.children[bar.children.length - 1];
                   newBtn.onclick();
                   const strip = bar.children[0];
@@ -5754,9 +6569,7 @@ mod tests {
                     calls,
                     subTabTooltip,
                     sourceOptions: select.options.map((o) => [o.value, o.text]),
-                    appUsesBookIdInNew: app.includes('attached_to: book.id'),
                     appPortableHomeTree: /PORTABLE\s*\?\s*\(overview\?\.trees\?\.\[0\]\?\.tree\s*\?\?\s*card\.tree\)/.test(app),
-                    appMissingStationHostFallback: app.includes('const surviving = host.root && (prints.some('),
                   }};
                 }})()"##,
                 app = json!(APP_JS),
@@ -5768,7 +6581,7 @@ mod tests {
         assert_eq!(
             value["calls"],
             json!([["create_connection_tree", { "workspace": "human", "attached_to": "tid-b" }]]),
-            "switcher creation must send immutable book.id at revision 2: {value}"
+            "switcher creation must send the parent ID with a still-current listing: {value}"
         );
         let tip = value["subTabTooltip"].as_str().unwrap();
         assert!(tip.contains("Smtih2024~1") && tip.contains("Arguments"), "tooltip must retain issued Handle: {tip}");
@@ -5776,7 +6589,6 @@ mod tests {
             value["sourceOptions"].as_array().unwrap().iter().any(|o| o[0] == "tid-s1"),
             "zero-crossing attached child must stay selectable in #cross-source: {value}"
         );
-        assert_eq!(value["appUsesBookIdInNew"], true);
         assert_eq!(value["appPortableHomeTree"], true);
     }
 
@@ -6673,7 +7485,11 @@ return module.exports; }})();"#,
         // S04 (#127): active and ended Locks are drawn by the one entry, so both keep their history,
         // and an ended Lock counts its recorded faults and names its own id on the card.
         assert_eq!(panel.matches("history(view)").count(), 1, "one entry draws every history");
-        assert!(panel.contains("read.ended.map((lock) => entry(lock, faultsOf(lock), false))"), "an ended Lock is the same entry");
+        assert!(panel.contains("historySection(read.ended, locks.history_next_id)"));
+        assert!(panel.contains("ended.map(historyRow)"));
+        assert!(panel.contains("api('locks?id=' + enc(lock.lock_id))"));
+        assert!(panel.contains("record.lock_id !== lock.lock_id"), "history verifies the Lock id");
+        assert!(panel.contains("detail.replaceChildren(entry(record, [], false))"), "history uses the shared entry");
         assert!(panel.contains("view.ended && view.faultsRecorded"), "an ended Lock counts its recorded faults");
         assert!(LOCK_JS.contains("faultsRecorded: events.filter((event) => event && event.action === 'integrity-fault').length,"));
         assert!(panel.contains("lockId: lock.lock_id,"), "an ended Lock names its own id");
@@ -7027,14 +7843,17 @@ return module.exports; }})();"#,
     fn a_lock_only_change_repaints_through_the_existing_refresh() {
         let refresh = app_function("refresh");
         assert!(!refresh.contains("api('locks')"), "refresh does not eagerly read /api/locks");
-        assert!(refresh.contains("takeOverview(overview, prints);"));
+        assert!(refresh.contains("updateFromOverview(overview, { followRemoved })"));
+        let update = app_function("updateFromOverview");
+        assert!(update.contains("overview.locks !== state.locksPrint"));
+        assert!(update.contains("takeOverview(overview, prints);"));
+        assert!(update.contains("if (locksMoved && state.card) paintReader();"));
         let take = app_function("takeOverview");
-        assert!(take.contains("if (overview.locks !== state.locksPrint) state.locks = null;"));
+        assert!(take.contains("overview.locks !== state.locksPrint") && take.contains("state.locks = null;"));
         assert!(take.contains("state.activeLocks = overview.active_locks || [];"));
         assert!(take.contains("paintLocks();"));
         let watch = app_function("watchForChanges");
-        assert!(watch.contains("overview.locks !== state.overview?.locks")
-            && watch.contains("else if (!state.overview || locksMoved) {\n        await refresh(overview);"));
+        assert!(watch.contains("await api('overview')") && watch.contains("await updateFromOverview(overview)"));
         assert!(!watch.contains("api('locks')"), "the 4 s poll itself reads only the overview");
         assert_eq!(APP_JS.matches("setInterval(").count(), 2, "no new polling loop");
         assert!(APP_JS.contains("setInterval(watchForChanges, 4000);"));
@@ -7384,14 +8203,16 @@ return module.exports; }})();"#,
         assert_eq!(value["moved"], true);
         assert_eq!(value["search"], true);
         assert_eq!(value["reply"], true);
-        // The page takes the states on boot, on every refresh, and on every 4 s overview poll —
-        // before the fingerprint check, so a switch shows although no Card changed.
+        // Every poll and refresh takes the Overview before branching on content changes.
+        // A feature switch therefore reaches the page even when the fingerprint stays put.
         let watch = app_function("watchForChanges");
-        let applied = watch.find("applyFeatures(overview);").expect("the poll applies the switches");
-        let compared = watch.find("overviewContentMoved(overview)").expect("content/fingerprint check");
-        assert!(applied < compared, "{watch}");
+        assert!(watch.contains("await updateFromOverview(overview);"), "{watch}");
+        let update = app_function("updateFromOverview");
+        let taken = update.find("takeOverview(overview, prints);").expect("the update takes the Overview");
+        let gated = update.find("(initial || locksMoved || (changed").expect("content-dependent rendering");
+        assert!(taken < gated, "{update}");
         assert!(APP_JS.contains("setInterval(watchForChanges, 4000);"));
-        assert!(app_function("refresh").contains("takeOverview(overview, prints);"));
+        assert!(app_function("refresh").contains("return updateFromOverview(overview, { followRemoved });"));
         assert!(app_function("takeOverview").contains("applyFeatures(overview);"));
         assert!(app_function("boot").contains("await refresh(await overviewRead);"));
         let apply = app_function("applyFeatures");
@@ -10882,10 +11703,32 @@ mod render_tests {
             (Method::Get, "/api/spreads", Value::Null),
         ] {
             let (status, result) = api_response(app.route(&method, path, &BTreeMap::new(), &body));
-            assert_eq!(status, 400, "{path}: {result}");
+            assert_eq!(status, 503, "{path}: {result}");
             assert!(result["error"].as_str().unwrap().contains("failed to open"), "{path}: {result}");
             assert!(!crate::db_path(root).exists(), "{path} created the database");
         }
+    }
+
+    #[test]
+    fn gui_warmup_populates_the_catalog_without_building_a_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::initialize_database(temp.path()).unwrap();
+        ops::create_topic(temp.path(), ACCESS, Workspace::Human, "# Firms\n").unwrap();
+        let app = Arc::new(app_at(temp.path()));
+        let interrupt = Arc::new(Mutex::new(None));
+        let stopping = Arc::new(AtomicBool::new(true));
+        spawn_warmup(Arc::clone(&app), Arc::clone(&stopping), Arc::clone(&interrupt))
+            .unwrap().join().unwrap();
+        assert!(app.snapshots.gui_reads.catalog.lock().unwrap().generation.is_none());
+
+        stopping.store(false, Ordering::Relaxed);
+        spawn_warmup(Arc::clone(&app), stopping, Arc::clone(&interrupt)).unwrap().join().unwrap();
+        let catalog = app.snapshots.gui_reads.catalog.lock().unwrap();
+        assert!(catalog.generation.is_some());
+        assert!(!catalog.trees.is_empty());
+        assert!(catalog.locks.is_some());
+        assert_eq!(app.snapshots.core_rebuilds(), 0);
+        assert!(interrupt.lock().unwrap().is_none());
     }
 
     #[test]

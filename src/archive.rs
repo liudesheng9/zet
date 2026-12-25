@@ -14,6 +14,92 @@ use crate::{
     workspace,
 };
 
+#[derive(Clone, Default, Debug)]
+pub(crate) struct DirtyTrees {
+    pub(crate) ids: BTreeSet<String>,
+    pub(crate) all: bool,
+    pub(crate) connection_list: bool,
+}
+
+impl DirtyTrees {
+    pub(crate) fn mark_tree(&mut self, tree_id: impl Into<String>) {
+        self.ids.insert(tree_id.into());
+    }
+
+    pub(crate) fn mark_all(&mut self) {
+        self.all = true;
+    }
+
+    pub(crate) fn mark_connection_list(&mut self) {
+        self.connection_list = true;
+    }
+
+    pub(crate) fn collect_filing_count_change(
+        &mut self,
+        conn: &Connection,
+        home: &coord::TreeRecord,
+    ) -> Result<()> {
+        self.mark_tree(&home.tree_id);
+        if home.role == coord::TreeRole::Connection {
+            self.mark_connection_list();
+        }
+        coord::collect_portal_hosts(conn, &home.tree_id, self)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.all && self.ids.is_empty() && !self.connection_list
+    }
+
+    pub(crate) fn collect_card(&mut self, conn: &Connection, at: &str) -> Result<()> {
+        if self.all || !coord::installed(conn) {
+            return Ok(());
+        }
+        let mut lookup = conn.prepare_cached(
+            "SELECT i.card_id FROM card_identity i JOIN cards c ON c.row_id = i.card_row
+             WHERE (c.location = ?1 OR c.citation_key = ?1) AND i.status = 'live'",
+        )?;
+        let mut card_id: Option<String> = lookup.query_row([at], |row| row.get(0)).optional()?;
+        if card_id.is_none()
+            && coord::is_handle(at)
+            && let Some(address) = coord::handle_target(conn, at)?
+        {
+            card_id = lookup.query_row([address], |row| row.get(0)).optional()?;
+        }
+        if let Some(card_id) = card_id {
+            coord::collect_card_trees(conn, &card_id, self)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush(self, conn: &Connection) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if (self.all || !self.ids.is_empty())
+            && conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trees') WHERE name = 'tree_rev')",
+                )?
+                .query_row([], |row| row.get::<_, bool>(0))?
+        {
+            if self.all {
+                conn.execute("UPDATE trees SET tree_rev = tree_rev + 1", [])?;
+            } else {
+                let json_ids = serde_json::to_string(&self.ids)?;
+                conn.execute(
+                    "UPDATE trees SET tree_rev = tree_rev + 1
+                     WHERE tree_id IN (SELECT value FROM json_each(?1))",
+                    [json_ids],
+                )?;
+            }
+        }
+        if self.connection_list {
+            link_index::bump_connection_list_writes(conn)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn db_path(root: &Path) -> PathBuf {
     root.join("zt.sqlite3")
 }
@@ -65,6 +151,7 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
         Some("2") => coord::register_writer_epoch(&conn, 2)?,
         Some("3") => coord::register_writer_epoch(&conn, 3)?,
         Some("4") => coord::register_writer_epoch(&conn, 4)?,
+        Some("5") => coord::register_writer_epoch(&conn, 5)?,
         _ => {}
     }
     let integrity: String = conn
@@ -180,6 +267,11 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
     // inspects the protection catalog BEFORE repairing it, so an accidentally missing or altered
     // trigger is recorded and latched rather than silently restored (R290, R296–R298).
     ensure_title_metadata_columns(&conn, root)?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS cards_restatement_entries
+         ON cards(row_id)
+         WHERE is_restatement = 1;",
+    )?;
     literature::ensure_type_table(&conn)?;
     {
         // R051/R304 (S07-AC05): the rebuilds above dropped the triggers that belong to `cards`.
@@ -2517,11 +2609,16 @@ pub(crate) fn update_literature_metadata_tx_mapped(
         before.remap_links(old_card, mapping)?;
     }
     let (card_title, is_restatement) = card_title_meta(&text)?;
+    let mut changes = link_index::Changes::default();
+    if renaming {
+        changes
+            .dirty_trees_mut()
+            .collect_card(conn, &old_card.address)?;
+    }
     conn.execute(
         "UPDATE cards SET citation_key = ?1, bibtex = ?2, text = ?3, card_title = ?4, is_restatement = ?5 WHERE row_id = ?6",
         params![citation_key, bibtex, text, card_title, is_restatement, old_card.row_id],
     )?;
-    let mut changes = link_index::Changes::default();
     if renaming {
         apply_location_mapping_tx(conn, mapping, &mut changes)?;
     }
@@ -2790,8 +2887,7 @@ pub(crate) fn update_card_text(
 
 pub(crate) fn regenerate_reverse_links_tx(conn: &Connection) -> Result<()> {
     if link_index::ready(conn) {
-        link_index::rebuild(conn)?;
-        return link_index::bump_revision(conn);
+        return link_index::rebuild_and_finish(conn).map(|_| ());
     }
     let cards = load_cards(conn)?;
     let reverse_sections = link_lifecycle_from_cards(&cards)?
@@ -3014,7 +3110,7 @@ pub(crate) fn plan_delete(conn: &Connection, at: &str, keep_root: bool) -> Resul
         bail!("keep root takes a Tree root (a Topic like 3/0 or a Citation key); `{at}` is a Regular Card");
     }
     let tree = tree_id(&card.address);
-    if is_tree_root && !keep_root && card.is_lit {
+    if is_tree_root && !keep_root {
         coord::ensure_no_attached_subtrees(conn, tree)?;
     }
     let delete_set = if is_tree_root {
@@ -3215,7 +3311,8 @@ pub(crate) fn apply_delete_plan_into(
     plan: &DeletePlan,
     changes: &mut link_index::Changes,
 ) -> Result<()> {
-    if matches!(plan.scope, DeleteScope::Tree { .. }) {
+    let delete_tree = matches!(plan.scope, DeleteScope::Tree { .. });
+    if delete_tree {
         coord::ensure_no_attached_subtrees(tx, tree_id(&plan.confirmation))?;
     }
     // A Lock that pins a mounted target refuses its delete on every path (`pinned-delete`).
@@ -3223,6 +3320,81 @@ pub(crate) fn apply_delete_plan_into(
     let compaction = plan.compaction();
     let repoint = plan.repoint_mapping();
     scope::ensure_rewrites_allowed(tx, &repoint, &plan.delete_set)?;
+    let kept_root = plan.kept_root().map(|(root, _)| root);
+    let host = if delete_tree {
+        Some(plan.confirmation.as_str())
+    } else {
+        kept_root
+    };
+    let dirty = changes.dirty_trees_mut();
+    if coord::installed(tx) && !plan.delete_set.is_empty() {
+        let addresses = serde_json::to_string(&plan.delete_set)?;
+        let mut filings = tx.prepare_cached(
+            "SELECT f.tree_id, MAX(t.role = 'connection')
+             FROM json_each(?1) d
+             JOIN cards c ON c.location = d.value OR c.citation_key = d.value
+             JOIN card_identity i ON i.card_row = c.row_id
+             JOIN coordinates f ON f.coord_id = i.filing_coord_id
+             JOIN coordinates o ON o.card_id = i.card_id
+             JOIN trees t ON t.tree_id = o.tree_id
+             GROUP BY f.tree_id",
+        )?;
+        for filing in filings.query_map([addresses], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })? {
+            let (home, in_connection) = filing?;
+            dirty.mark_tree(&home);
+            coord::collect_portal_hosts(tx, &home, dirty)?;
+            if in_connection {
+                dirty.mark_connection_list();
+            }
+        }
+    }
+    let mut host_cards = BTreeSet::new();
+    if let Some(root) = host
+        && let Some(tree) = coord::tree_by_public_key(tx, tree_id(root))?
+    {
+        if tree.role == coord::TreeRole::Connection {
+            dirty.mark_connection_list();
+        }
+        dirty.mark_tree(tree.tree_id.clone());
+        for row in coord::coordinates_of_tree(tx, &tree.tree_id)? {
+            if kept_root.is_none() || row.edge != coord::EdgeKind::Root {
+                host_cards.insert(row.card_id);
+            }
+        }
+    } else if host.is_none() && coord::installed(tx) {
+        // Secondary descendants go with a removed Filing Coordinate. A surviving Filing
+        // Coordinate is a boundary because the compaction can relink it to a new parent.
+        let filing_addresses: Vec<_> = plan
+            .delete_set
+            .iter()
+            .filter(|at| !coord::is_handle(at))
+            .collect();
+        let mut query = tx.prepare_cached(
+            "WITH RECURSIVE removed(coord_id, tree_id, card_id) AS (
+                 SELECT f.coord_id, f.tree_id, f.card_id
+                 FROM json_each(?1) d
+                 JOIN cards c ON c.location = d.value OR c.citation_key = d.value
+                 JOIN card_identity i ON i.card_row = c.row_id
+                 JOIN coordinates f ON f.coord_id = i.filing_coord_id
+                 UNION
+                 SELECT c.coord_id, c.tree_id, c.card_id
+                 FROM removed r
+                 JOIN coordinates c ON c.tree_id = r.tree_id AND c.parent_coord_id = r.coord_id
+                 JOIN card_identity i ON i.card_id = c.card_id
+                 WHERE i.filing_coord_id IS NOT c.coord_id
+             ) SELECT DISTINCT card_id FROM removed",
+        )?;
+        let json_addresses = serde_json::to_string(&filing_addresses)?;
+        for card_id in query.query_map([json_addresses], |row| row.get::<_, String>(0))? {
+            host_cards.insert(card_id?);
+        }
+    }
+    for card_id in &host_cards {
+        coord::collect_card_trees(tx, card_id, dirty)?;
+    }
+    changes.collect_inbound_trees(tx, &plan.delete_set)?;
     // Re-point first, so a side compaction that renames `into` carries the new Links along.
     if !repoint.is_empty() {
         let cards = if link_index::ready(tx) {
@@ -3249,10 +3421,11 @@ pub(crate) fn apply_delete_plan_into(
     }
     changes.drop_sources(tx, &plan.delete_set)?;
     // Coordinate retirement and the Card trigger's filing-pointer clear share this transaction.
-    if matches!(plan.scope, DeleteScope::Tree { .. }) {
-        coord::delete_tree_hosts(tx, &plan.delete_set, &plan.confirmation)?;
+    let dirty = changes.dirty_trees_mut();
+    if delete_tree {
+        coord::delete_tree_hosts(tx, &plan.delete_set, &plan.confirmation, dirty)?;
     } else {
-        coord::delete_hosts(tx, &plan.delete_set, plan.kept_root().map(|(root, _)| root))?;
+        coord::delete_hosts(tx, &plan.delete_set, kept_root, dirty)?;
     }
     for address in &plan.delete_set {
         tx.execute(
@@ -3261,7 +3434,12 @@ pub(crate) fn apply_delete_plan_into(
         )?;
     }
     spread::follow(tx, &BTreeMap::new(), &plan.delete_set)?;
-    apply_location_mapping_tx(tx, &compaction, changes)
+    apply_location_mapping_tx(tx, &compaction, changes)?;
+    let dirty = changes.dirty_trees_mut();
+    for card_id in &host_cards {
+        coord::collect_card_trees(tx, card_id, dirty)?;
+    }
+    Ok(())
 }
 
 /// The whole-archive delete keeps today's `clear` effects on Cards, derived Links and the Topic
@@ -3288,8 +3466,9 @@ fn apply_delete_all_plan(
     coord::delete_all_hosts(&tx)?;
     let deleted_count = tx.execute("DELETE FROM cards", [])?;
     if link_index::ready(&tx) {
-        link_index::rebuild(&tx)?;
-        link_index::bump_revision(&tx)?;
+        link_index::rebuild_and_finish(&tx)?;
+    } else {
+        link_index::finish_full_rebuild(&tx)?;
     }
     tx.execute(
         "INSERT INTO metadata(key, value) VALUES('next_topic_id', '0')
@@ -3394,10 +3573,29 @@ pub(crate) fn apply_location_mapping_with_insert_tx(
     } else {
         BTreeSet::new()
     };
+    let tree_keys: BTreeSet<_> = mapping
+        .iter()
+        .flat_map(|(old, new)| [tree_id(old), tree_id(new)])
+        .collect();
+    let dirty = changes.dirty_trees_mut();
+    for address in authored.keys().chain(&sources) {
+        dirty.collect_card(conn, address)?;
+    }
+    for key in &tree_keys {
+        if let Some(tree) = coord::tree_by_public_key(conn, key)? {
+            if authored.contains_key(*key) && tree.role == coord::TreeRole::Literature {
+                for child in coord::attached_subtrees(conn, &tree.tree_id)? {
+                    dirty.mark_tree(child.tree_id);
+                    dirty.mark_connection_list();
+                }
+            }
+            dirty.mark_tree(tree.tree_id);
+        }
+    }
     if pending.is_some() {
-        coord::sync_filing_moves_with_insert_tx(conn, mapping, pending)?;
+        coord::sync_filing_moves_with_insert_tx(conn, mapping, pending, dirty)?;
     } else {
-        coord::sync_filing_moves_tx(conn, mapping)?;
+        coord::sync_filing_moves_tx(conn, mapping, dirty)?;
     }
     for old in authored.keys() {
         conn.execute(
@@ -3410,6 +3608,14 @@ pub(crate) fn apply_location_mapping_with_insert_tx(
             "UPDATE cards SET location = ?1 WHERE location = ?2",
             params![new, format!("__moving__{old}")],
         )?;
+    }
+    for key in tree_keys {
+        if let Some(tree) = coord::tree_by_public_key(conn, key)? {
+            dirty.mark_tree(tree.tree_id);
+        }
+    }
+    for address in authored.values() {
+        dirty.collect_card(conn, address)?;
     }
     let cards = if indexed {
         sources
@@ -3555,7 +3761,7 @@ mod delete_tests {
             panic!("book deletion must refuse a subtree attached after preview");
         };
         let message = error.to_string();
-        assert!(message.contains("Literature book `Book`"), "{message}");
+        assert!(message.contains("cannot delete Tree `Book` while attached subtrees exist"), "{message}");
         assert!(message.contains("`Book~1` (agent, unlocked)"), "{message}");
         assert_eq!(load_card(&conn, "Book")?.row_id, book_row);
         Ok(())

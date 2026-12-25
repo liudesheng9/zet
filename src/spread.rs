@@ -103,6 +103,7 @@ pub(crate) fn follow(
     }
     if changed {
         store(conn, &normalize(&value)?)?;
+        crate::link_index::bump_spread_writes(conn)?;
     }
     Ok(())
 }

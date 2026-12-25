@@ -1994,7 +1994,7 @@ pub(crate) fn lock_tx(conn: &Connection, plan: &LockPlan) -> Result<Lock> {
     });
     append_event(conn, lock_id, "lock", &detail)?;
     crate::coord_lock::capture(conn, lock_id, &plan.coordinates)?;
-    crate::link_index::bump_revision(conn)?;
+    bump_lock_revision(conn)?;
     load_lock(conn, lock_id)?.context("committed Lock could not be read back")
 }
 
@@ -2050,7 +2050,7 @@ pub(crate) fn unlock_tx(conn: &Connection, lock_id: i64) -> Result<Lock> {
             "pin_count": pin_count,
         }),
     )?;
-    crate::link_index::bump_revision(conn)?;
+    bump_lock_revision(conn)?;
     load_lock(conn, lock_id)?.context("unlocked Lock could not be read back")
 }
 
@@ -2075,8 +2075,18 @@ pub(crate) fn note_tx(conn: &Connection, lock_id: i64, note: Option<&str>) -> Re
         "note",
         &json!({"root": lock.root, "previous_note": lock.note, "note": note}),
     )?;
-    crate::link_index::bump_revision(conn)?;
+    bump_lock_revision(conn)?;
     load_lock(conn, lock_id)?.context("noted Lock could not be read back")
+}
+
+fn bump_lock_revision(conn: &Connection) -> Result<()> {
+    // Members and pinned targets can appear in other Trees' projections.
+    let mut dirty = crate::archive::DirtyTrees::default();
+    dirty.mark_all();
+    dirty.mark_connection_list();
+    dirty.flush(conn)?;
+    crate::link_index::bump_tree_revision_writes(conn)?;
+    crate::link_index::bump_revision(conn)
 }
 
 fn append_event(conn: &Connection, lock_id: i64, action: &str, detail: &Value) -> Result<()> {
@@ -3764,9 +3774,21 @@ pub(crate) fn record_faults_tx(conn: &Connection, integrity: &Integrity) -> Resu
         }
     }
     if recorded > 0 {
-        crate::link_index::bump_revision(conn)?;
+        bump_lock_revision(conn)?;
     }
     Ok(recorded)
+}
+
+/// Run on the GUI Writer lane. Recheck under the edit lock so delayed work cannot record a
+/// fault that was repaired or whose Lock ended after the read that queued it.
+pub(crate) fn check_and_record_faults(root: &Path) -> Result<bool> {
+    let _lock = crate::acquire_edit_lock_within(root, crate::ops::EDIT_PATIENCE, "record lock faults")?;
+    let mut conn = crate::open_existing_db(root)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let integrity = check(&tx)?;
+    let recorded = record_faults_tx(&tx, &integrity)?;
+    tx.commit()?;
+    Ok(recorded > 0)
 }
 
 /// What one guarded startup comparison did: the faults it recorded first, the protection it
@@ -3921,86 +3943,180 @@ fn active_summary_in_view(
     })
 }
 
-/// The versioned dump and panel representation: every Lock (active or ended), its retained
+/// The versioned panel representation: every Lock (active or ended), its retained
 /// snapshots, its ordered events and the current integrity result. Each active Lock also carries its
 /// own current and latched faults, so the panel can mark that tree's seal (R229, S06-AC08).
 /// The same representation for one already computed comparison, so the panel route scans once.
 pub(crate) fn export_with(conn: &Connection, integrity: &Integrity) -> Result<Value> {
-    let Some(state) = load_state(conn)? else {
-        return Ok(json!({
-            "version": 1,
-            "schema_version": Value::Null,
-            "locks": [],
-            "integrity": integrity.value(),
-        }));
-    };
     let mut locks = Vec::new();
-    for lock in state.locks.values() {
-        let (members, pins) = panel_snapshot(conn, lock)?;
-        let mut events = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT event_id, action, at, detail FROM lock_events WHERE lock_id = ?1 ORDER BY event_id",
-        )?;
-        for row in stmt.query_map([lock.lock_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })? {
-            let (event_id, action, at, detail) = row?;
-            let detail = serde_json::from_str::<Value>(&detail)
-                .unwrap_or_else(|_| Value::String(detail.clone()));
-            events.push(json!({
-                "event_id": event_id,
-                "action": action,
-                "at": at,
-                "detail": detail,
-            }));
+    let schema_version = if let Some(mut stmt) = lock_rows(conn)? {
+        for lock in stmt.query_map([], lock_from_row)? {
+            locks.push(panel_lock(conn, &lock?, Some(integrity))?);
         }
-        let mut value = lock.value();
-        let object = value.as_object_mut().expect("Lock value is an object");
-        object.insert("members".into(), Value::Array(members));
-        object.insert("pins".into(), Value::Array(pins));
-        let warnings = retained_warnings(conn, lock.lock_id)?;
-        object.insert("warnings".into(), Value::Array(warnings));
-        object.insert("events".into(), Value::Array(events));
-        // A fault and a latch are both shown beside the Lock they belong to; a fault never hides a
-        // Lock, a Card or the seal the owner reviewed.
-        if lock.unlocked_at.is_none() {
-            object.insert(
-                "faults".into(),
-                Value::Array(
-                    integrity
-                        .faults_of(lock.lock_id)
-                        .iter()
-                        .map(|fault| fault.value())
-                        .collect(),
-                ),
-            );
-            object.insert(
-                "latched_faults".into(),
-                Value::Array(
-                    integrity
-                        .latched_of(lock.lock_id)
-                        .iter()
-                        .map(|latched| latched.value())
-                        .collect(),
-                ),
-            );
-            let broken = !integrity.faults_of(lock.lock_id).is_empty()
-                || !integrity.latched_of(lock.lock_id).is_empty();
-            object.insert("seal_intact".into(), Value::Bool(!broken));
-        }
-        locks.push(value);
-    }
+        Some(SCHEMA_VERSION)
+    } else {
+        None
+    };
     Ok(json!({
         "version": 1,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": schema_version,
         "locks": locks,
         "integrity": integrity.value(),
     }))
+}
+
+/// Read the panel in one snapshot, including full active Locks and the newest ended headers.
+/// `integrity.faulted` tells the caller whether to enqueue a Writer-lane comparison.
+pub(crate) fn export_summary(conn: &Connection) -> Result<Value> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let summary = export_summary(&tx)?;
+        tx.finish()?;
+        return Ok(summary);
+    }
+
+    let integrity = check(conn)?;
+    let active = active_lock_ids(conn)?;
+    let mut locks = Vec::new();
+    for lock_id in &active {
+        let lock = load_lock(conn, *lock_id)?.context("active Lock is missing")?;
+        locks.push(panel_lock(conn, &lock, Some(&integrity))?);
+    }
+    let installed = stored_generation(conn).ok().flatten().is_some();
+    let (history, next_id) = if installed {
+        history_headers(conn, None)?
+    } else {
+        (Vec::new(), None)
+    };
+    locks.extend(history);
+    let mut value = json!({
+        "version": 1,
+        "schema_version": installed.then_some(SCHEMA_VERSION),
+        "locks": locks,
+        "integrity": integrity.value(),
+        "history_next_id": next_id,
+    });
+    if active.is_empty() && serde_json::to_vec(&value)?.len() >= 9_500 {
+        // A damaged protection schema can report many faults even without an active Lock.
+        value["integrity"] = json!({
+            "ok": integrity.ok(),
+            "faulted": integrity.needs_recording(),
+            "summary": integrity.summary(),
+            "fault_count": integrity.faults.len(),
+            "latched_count": integrity.latched.len(),
+            "faults": [],
+            "latched": [],
+        });
+    }
+    Ok(value)
+}
+
+/// Read older ended headers starting at the inclusive `history_next_id` in a panel response.
+pub(crate) fn export_lock_history(conn: &Connection, next_id: i64) -> Result<Value> {
+    let (locks, next_id) = history_headers(conn, Some(next_id))?;
+    Ok(json!({"locks": locks, "history_next_id": next_id}))
+}
+
+fn history_headers(conn: &Connection, next_id: Option<i64>) -> Result<(Vec<Value>, Option<i64>)> {
+    const MAX_HEADER_BYTES: usize = 8 * 1024;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {LOCK_COLUMNS},
+                (SELECT COUNT(*) FROM lock_events e
+                 WHERE e.lock_id = locks.lock_id AND e.action = 'integrity-fault')
+         FROM locks WHERE unlocked_at IS NOT NULL AND lock_id <= ?1 ORDER BY lock_id DESC"
+    ))?;
+    let mut rows = stmt.query([next_id.unwrap_or(i64::MAX)])?;
+    let mut locks = Vec::new();
+    let mut remaining = MAX_HEADER_BYTES;
+    let mut resume_at = None;
+    while let Some(row) = rows.next()? {
+        let lock = lock_from_row(row)?;
+        let fault_count: i64 = row.get(10)?;
+        let mut header = json!({
+            "lock_id": lock.lock_id,
+            "root": lock.root,
+            "status": "ended",
+            "locked_at": lock.locked_at,
+            "unlocked_at": lock.unlocked_at,
+            "member_count": lock.member_count,
+            "note": lock.note,
+            "fault_count": fault_count,
+        });
+        let mut size = serde_json::to_vec(&header)?.len() + 1;
+        if size > MAX_HEADER_BYTES {
+            // Very long stored addresses or legacy notes still have a reachable detail entry.
+            header["root"] = json!(lock.root.chars().take(240).collect::<String>());
+            header["note"] = json!(lock.note.as_deref().map(|note| note.chars().take(500).collect::<String>()));
+            size = serde_json::to_vec(&header)?.len() + 1;
+        }
+        if size > remaining {
+            resume_at = Some(lock.lock_id);
+            break;
+        }
+        remaining -= size;
+        locks.push(header);
+    }
+    locks.reverse();
+    Ok((locks, resume_at))
+}
+
+/// Return a single Lock object in the panel's shape. Ended Locks read only retained evidence.
+pub(crate) fn export_lock_detail(conn: &Connection, lock_id: i64) -> Result<Value> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let detail = export_lock_detail(&tx, lock_id)?;
+        tx.finish()?;
+        return Ok(detail);
+    }
+
+    let lock = load_lock(conn, lock_id)?.with_context(|| format!("lock {lock_id} does not exist"))?;
+    if lock.unlocked_at.is_none() {
+        return panel_lock(conn, &lock, Some(&check(conn)?));
+    }
+
+    let mut detail = panel_lock(conn, &lock, None)?;
+    let faults: Vec<_> = detail["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["action"] == "integrity-fault")
+        .map(|event| event["detail"].get("evidence").unwrap_or(&event["detail"]).clone())
+        .collect();
+    detail["fault_count"] = json!(faults.len());
+    detail["faults"] = Value::Array(faults);
+    Ok(detail)
+}
+
+fn panel_lock(conn: &Connection, lock: &Lock, integrity: Option<&Integrity>) -> Result<Value> {
+    let (members, pins) = panel_snapshot(conn, lock)?;
+    let mut stmt = conn.prepare(
+        "SELECT event_id, action, at, detail FROM lock_events WHERE lock_id = ?1 ORDER BY event_id",
+    )?;
+    let events = stmt
+        .query_map([lock.lock_id], |row| {
+            let detail: String = row.get(3)?;
+            Ok(json!({
+                "event_id": row.get::<_, i64>(0)?,
+                "action": row.get::<_, String>(1)?,
+                "at": row.get::<_, String>(2)?,
+                "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::String(detail)),
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut value = lock.value();
+    value["members"] = Value::Array(members);
+    value["pins"] = Value::Array(pins);
+    value["warnings"] = Value::Array(retained_warnings(conn, lock.lock_id)?);
+    value["events"] = Value::Array(events);
+    if let Some(integrity) = integrity.filter(|_| lock.unlocked_at.is_none()) {
+        let faults = integrity.faults_of(lock.lock_id);
+        let latched = integrity.latched_of(lock.lock_id);
+        value["seal_intact"] = json!(faults.is_empty() && latched.is_empty());
+        value["faults"] = Value::Array(faults.into_iter().map(Fault::value).collect());
+        value["latched_faults"] = Value::Array(latched.into_iter().map(Latched::value).collect());
+    }
+    Ok(value)
 }
 
 /// One Lock's member and pin snapshot for the panel, in one shape and one order for an active and an
@@ -6071,7 +6187,7 @@ mod tests {
 
     /// S06-AC06/R290/R293: the boot sequence keeps each check where the contract puts it — the
     /// promise comparison before a Card migration, the guarded comparison after the Card rebuilds,
-    /// and the two explicit check points reachable from the shell and the panel.
+    /// and the explicit shell check.
     #[test]
     fn the_boot_sequence_keeps_each_integrity_check_where_it_belongs() {
         let source = include_str!("archive.rs");
@@ -6130,19 +6246,6 @@ mod tests {
         assert!(
             include_str!("main.rs").contains("cmd == \"status\" && flag == \"--check-locks\""),
             "`zt status --check-locks` reaches the full comparison"
-        );
-        let gui = include_str!("gui.rs");
-        let panel = gui
-            .split("fn locks(&self)")
-            .nth(1)
-            .expect("the panel route");
-        assert!(
-            panel.contains("crate::tree_lock::check(&conn)?"),
-            "opening the panel runs the comparison"
-        );
-        assert!(
-            panel.contains("record_faults_tx"),
-            "the panel records newly observed faults once"
         );
     }
 
@@ -6333,7 +6436,7 @@ mod tests {
     /// needs the owner's explicit review; the pure scan does not re-record it.
     #[test]
     fn a_later_clean_comparison_does_not_erase_a_latched_fault() {
-        let (_temp, mut conn) = archive();
+        let (temp, mut conn) = archive();
         let (root, lock) = locked_topic(&mut conn);
         let first = first_address(&root);
         let original = crate::load_card(&conn, &first).expect("member").text;
@@ -6344,14 +6447,12 @@ mod tests {
             [&first],
         )
         .expect("tamper");
-        let integrity = check(&conn).expect("check");
-        let tx = conn.transaction().expect("transaction");
-        assert_eq!(
-            record_faults_tx(&tx, &integrity).expect("record"),
-            2,
-            "the member fault and the lost trigger"
-        );
-        tx.commit().expect("commit");
+        let summary = export_summary(&conn).expect("panel summary");
+        assert_eq!(summary["integrity"]["faulted"], true);
+        assert_eq!(summary["locks"][0]["seal_intact"], false);
+        assert_eq!(lock_events_with(&conn, lock.lock_id, "integrity-fault"), 0);
+        assert!(check_and_record_faults(temp.path()).expect("record"));
+        assert!(!check_and_record_faults(temp.path()).expect("repeat"));
         // The owner restores the authored text by hand and the next service start restores the
         // trigger: the current comparison is clean, the evidence is not.
         conn.execute("UPDATE cards SET text = ?1 WHERE location = ?2", params![original, first])
@@ -6379,6 +6480,21 @@ mod tests {
         assert_eq!(listed["seal"], json!(lock.seal));
         assert_eq!(listed["seal_intact"], false);
         assert_eq!(listed["latched_faults"].as_array().expect("latched").len(), 2);
+
+        let tx = conn.transaction().expect("transaction");
+        unlock_tx(&tx, lock.lock_id).expect("unlock");
+        tx.commit().expect("commit");
+        let summary = export_summary(&conn).expect("ended summary");
+        let header = &summary["locks"][0];
+        assert_eq!(header["fault_count"], 2);
+        for field in ["members", "pins", "events", "faults"] {
+            assert!(header.get(field).is_none(), "header carries {field}");
+        }
+        let detail = export_lock_detail(&conn, lock.lock_id).expect("ended detail");
+        assert_eq!(detail["members"], listed["members"]);
+        assert_eq!(detail["pins"], listed["pins"]);
+        assert_eq!(detail["fault_count"], 2);
+        assert_eq!(detail["faults"].as_array().expect("recorded faults").len(), 2);
     }
 
     /// An archive as Tree Lock generation 1 left it: the term-free `cards` table, the declared
@@ -7258,7 +7374,7 @@ mod tests {
         validate_indexes(&tx)?;
         validate_triggers(&tx)?;
         // R311: one revision for the whole trusted migration.
-        crate::link_index::bump_revision(&tx)?;
+        bump_lock_revision(&tx)?;
         tx.commit()?;
         resealed
             .into_iter()

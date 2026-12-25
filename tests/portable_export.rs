@@ -255,6 +255,90 @@ fn any_address_names_its_tree_and_a_topic_tree_exports_too() {
 }
 
 #[test]
+fn attached_subtree_exports_use_v4_and_a_promoted_handle_exports_its_filing_home() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    mcp.ok(
+        "create_literature",
+        json!({"bibtex": "@book{Hart1995, title={Firms, Contracts, and Financial Structure}}"}),
+    );
+    for n in 0..=1 {
+        let topic = mcp.ok("create_topic", json!({"title": format!("主题 {n}")}));
+        assert_eq!(topic["address"], format!("{n}/0"));
+    }
+    let predecessor = mcp.ok(
+        "create_successor",
+        json!({"at": "1/0", "title": "前置卡", "body": "内容。"}),
+    );
+    assert_eq!(predecessor["address"], "1/1");
+    for n in 1..=4 {
+        let tree = mcp.ok("create_connection_tree", json!({"title": format!("Map {n}")}));
+        assert_eq!(tree["tree"], format!("~{n}"));
+    }
+
+    for (parent, tree) in [
+        ("Hart1995", "Hart1995~1"),
+        ("0", "0~1"),
+        ("1", "1~1"),
+        ("~4", "~4~1"),
+    ] {
+        let attached = mcp.ok(
+            "create_connection_tree",
+            json!({"title": tree, "attached_to": parent}),
+        );
+        assert_eq!(attached["tree"], tree);
+        let native = mcp.ok(
+            "create_connection_card",
+            json!({
+                "tree": tree, "parent_coord": format!("{tree}/0"),
+                "title": "本地卡", "body": "内容。",
+            }),
+        );
+        let handle = format!("{tree}#1");
+        assert_eq!(native["address"], handle);
+
+        let folder = export(&scratch, &[tree]);
+        let name = folder.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with(&format!("{tree}-")), "{name}");
+        assert_eq!(file_names(&folder), [CARDS, VIEWER]);
+        let data = cards_json(&folder);
+        assert_eq!(data["format"], "zt-portable-export");
+        assert_eq!(data["version"], 4);
+        assert_eq!(data["tree"]["id"], tree);
+        assert_eq!(data["tree"]["root"], tree);
+        assert_eq!(data["tree"]["kind"], "connection");
+        assert_eq!(data["cards"].as_array().unwrap().len(), 2);
+        assert_eq!(data["coordinates"].as_array().unwrap().len(), 2);
+        assert_eq!(data["coordinates"][0]["address"], tree);
+        assert_eq!(data["coordinates"][1]["address"], handle);
+        assert_eq!(card(&data, &handle)["home_tree_key"], tree);
+    }
+
+    let handle = "Hart1995~1#1";
+    let plan = mcp.ok("promote_card", json!({"at": handle, "to": "1/2"}));
+    let promoted = mcp.ok(
+        "promote_card",
+        json!({
+            "at": handle, "to": "1/2", "confirm": plan["confirm"],
+            "plan_hash": plan["plan_hash"], "expected_revision": plan["expected_revision"],
+        }),
+    );
+    assert_eq!(promoted["applied"], true, "{promoted}");
+
+    // The Handle retains the issuing subtree's prefix after the Card moves to Topic 1.
+    let data = cards_json(&export(&scratch, &[handle]));
+    assert_eq!(data["version"], 4);
+    assert_eq!(data["tree"]["id"], "1");
+    assert_eq!(data["tree"]["root"], "1/0");
+    assert_eq!(data["tree"]["kind"], "topic");
+    assert_eq!(data["cards"].as_array().unwrap().len(), 3);
+    assert_eq!(card(&data, "1/2")["home_tree_key"], "1");
+    assert_eq!(data["coordinates"].as_array().unwrap().len(), 3);
+    assert_eq!(data["coordinates"][2]["address"], "1/2");
+    assert_eq!(data["coordinates"][2]["is_filing"], true);
+}
+
+#[test]
 fn cards_come_in_reading_order_with_their_edges() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);

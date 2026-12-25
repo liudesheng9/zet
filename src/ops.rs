@@ -74,7 +74,11 @@ pub(crate) fn create_topic(
     access.ensure_writable(workspace)?;
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "create_topic")?;
     let mut conn = crate::open_db(root)?;
-    crate::create_topic(&mut conn, workspace, text)
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (address, accepted) = create_topic_tx(&tx, access, workspace, text)?;
+    finish_card_creation(&tx, &address)?;
+    tx.commit()?;
+    Ok((address, accepted))
 }
 
 /// A create with no Term name, for tests.
@@ -155,7 +159,7 @@ pub(crate) fn create_successor_with_meta(
     let mut conn = crate::open_db(root)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (address, accepted) = create_successor_tx_with_meta(&tx, access, kind, at, meta, text)?;
-    crate::link_index::source_changed(&tx, &address)?;
+    finish_card_creation(&tx, &address)?;
     tx.commit()?;
     Ok((address, accepted))
 }
@@ -324,7 +328,7 @@ pub(crate) fn create_literature(
     let mut conn = crate::open_db(root)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (address, accepted) = create_literature_tx(&tx, access, workspace, bibtex, text, None)?;
-    crate::link_index::source_changed(&tx, &address)?;
+    finish_card_creation(&tx, &address)?;
     tx.commit()?;
     Ok((address, accepted))
 }
@@ -381,17 +385,51 @@ pub(crate) fn set_literature_type_scoped(
     if !card.is_lit {
         bail!("`{at}` has no Literature type: only a Literature Card has one");
     }
-    let changed = crate::literature::stored_type(&tx, card.row_id)? != literature_type;
-    if changed {
-        crate::literature::store_type(&tx, card.row_id, literature_type)?;
-        crate::link_index::bump_revision(&tx)?;
-    }
+    let changed = set_literature_type_tx(&tx, &card, literature_type)?;
     tx.commit()?;
     Ok(json!({
         "address": card.address,
         "literature_type": literature_type.id(),
         "changed": changed,
     }))
+}
+
+pub(crate) fn set_literature_type_tx(
+    conn: &Connection,
+    card: &Card,
+    literature_type: LiteratureType,
+) -> Result<bool> {
+    if crate::literature::stored_type(conn, card.row_id)? == literature_type {
+        return Ok(false);
+    }
+    let mut dirty = crate::archive::DirtyTrees::default();
+    let card_id = crate::coord::card_id_of_row(conn, card.row_id)?;
+    crate::coord::collect_card_trees(conn, &card_id, &mut dirty)?;
+    crate::literature::store_type(conn, card.row_id, literature_type)?;
+    dirty.flush(conn)?;
+    crate::link_index::bump_tree_revision_writes(conn)?;
+    crate::link_index::bump_revision(conn)?;
+    Ok(true)
+}
+
+pub(crate) fn collect_card_creation(
+    conn: &Connection,
+    address: &str,
+    changes: &mut Changes,
+) -> Result<()> {
+    let dirty = changes.dirty_trees_mut();
+    if let Some(tree) = crate::coord::home_tree_of_address(conn, address)? {
+        dirty.mark_tree(&tree.tree_id);
+    }
+    dirty.mark_connection_list();
+    Ok(())
+}
+
+pub(crate) fn finish_card_creation(conn: &Connection, address: &str) -> Result<()> {
+    let mut changes = Changes::default();
+    collect_card_creation(conn, address, &mut changes)?;
+    changes.resync(conn, address)?;
+    changes.finish(conn)
 }
 
 fn style_transaction(
@@ -762,23 +800,51 @@ pub(crate) fn edit(
     let _lock = crate::acquire_edit_lock_within(root, EDIT_PATIENCE, "edit")?;
     let mut conn = crate::open_db(root)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (address, changed, accepted) = edit_tx(&tx, access, at, text, change, base)?;
-    if changed {
-        crate::link_index::source_changed(&tx, &address)?;
-    }
+    let (address, accepted) = edit_and_finish_tx(&tx, access, at, text, change, base)?;
     tx.commit()?;
     Ok((address, accepted))
 }
 
-/// One combined candidate: the final text and the final metadata are checked together, then
-/// written (R0160). A refusal leaves the stored Card and the transaction untouched.
-pub(crate) fn edit_tx(
+pub(crate) fn edit_and_finish_tx(
     conn: &Connection,
     access: Access,
     at: &str,
     text: Option<&str>,
     change: TypeChange,
     base: Option<&str>,
+) -> Result<(String, crate::gate::Accepted)> {
+    let mut changes = Changes::default();
+    let (address, changed, accepted) =
+        edit_tx_into(conn, access, at, text, change, base, Some(&mut changes))?;
+    if changed {
+        changes.resync(conn, &address)?;
+        changes.finish(conn)?;
+    }
+    Ok((address, accepted))
+}
+
+#[cfg(test)]
+fn edit_tx(
+    conn: &Connection,
+    access: Access,
+    at: &str,
+    text: Option<&str>,
+    change: TypeChange,
+    base: Option<&str>,
+) -> Result<(String, bool, crate::gate::Accepted)> {
+    edit_tx_into(conn, access, at, text, change, base, None)
+}
+
+/// One combined candidate: the final text and the final metadata are checked together, then
+/// written (R0160). A refusal leaves the stored Card and the transaction untouched.
+fn edit_tx_into(
+    conn: &Connection,
+    access: Access,
+    at: &str,
+    text: Option<&str>,
+    change: TypeChange,
+    base: Option<&str>,
+    changes: Option<&mut Changes>,
 ) -> Result<(String, bool, crate::gate::Accepted)> {
     let card = unchanged_card(conn, at, base)?;
     access.ensure_writable(card.workspace)?;
@@ -800,6 +866,7 @@ pub(crate) fn edit_tx(
         || term_name != card.term_name;
     let old = crate::parse_card_text(&card.text)?;
     let mut final_text = card.text.clone();
+    let mut title_changed = false;
     if let Some(text) = text {
         let mut parsed = if card.is_lit {
             crate::parse_literature_edit_text(text)?
@@ -809,7 +876,8 @@ pub(crate) fn edit_tx(
         if card.is_lit {
             parsed.title = old.title.clone();
         }
-        if parsed.title != old.title || parsed.body != old.body {
+        title_changed = parsed.title != old.title;
+        if title_changed || parsed.body != old.body {
             final_text = crate::compose_card_text(&parsed.title, &parsed.body, &old.reverse).into();
             changed = true;
         }
@@ -841,6 +909,21 @@ pub(crate) fn edit_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?
     };
+    if let Some(changes) = changes {
+        let dirty = changes.dirty_trees_mut();
+        let card_id = crate::coord::card_id_of_row(conn, card.row_id)?;
+        // An authored edit keeps the Filing and all mounts in the same Trees.
+        crate::coord::collect_card_trees(conn, &card_id, dirty)?;
+        if title_changed && crate::is_tree_root(&card) {
+            dirty.mark_connection_list();
+            if let Some(tree) = crate::coord::home_tree_of_address(conn, &card.address)?
+                && tree.role == crate::coord::TreeRole::Connection
+            {
+                // Crossing projections in the mounted Cards' Homes display this host title.
+                crate::coord::collect_foreign_mounted_home_trees(conn, &tree.tree_id, dirty)?;
+            }
+        }
+    }
     conn.execute(
         "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3, card_type=?4,
             model_facet=?5, model_emphasis=?6, model_level=?7, hub_level=?8,
@@ -931,7 +1014,7 @@ pub(crate) fn edit_metadata_scoped(
     } else {
         None
     };
-    let accepted = crate::update_literature_metadata_tx_mapped(
+    let accepted = edit_literature_metadata_tx(
         &tx,
         root,
         &card,
@@ -944,6 +1027,27 @@ pub(crate) fn edit_metadata_scoped(
     let mut value = json!({ "address": metadata.citation_key });
     accepted.attach(&mut value);
     Ok(Outcome::Done(value))
+}
+
+pub(crate) fn edit_literature_metadata_tx(
+    conn: &Connection,
+    root: &Path,
+    card: &Card,
+    citation_key: &str,
+    bibtex: &str,
+    title: &str,
+    mapping: Option<&BTreeMap<String, String>>,
+) -> Result<crate::gate::Accepted> {
+    let changed_title =
+        citation_key == card.address && title != crate::parse_card_text(&card.text)?.title;
+    let accepted = crate::update_literature_metadata_tx_mapped(
+        conn, root, card, citation_key, bibtex, title, mapping,
+    )?;
+    if changed_title {
+        // The rename path marks the listing through its structural mapping.
+        crate::link_index::bump_connection_list_writes(conn)?;
+    }
+    Ok(accepted)
 }
 
 /// Delete a Card and its successors (a Tree root deletes its whole tree).
@@ -1041,7 +1145,8 @@ pub(crate) fn delete_identity_tx_into(
     };
     let card_id = args["card_id"].as_str().context("delete_card requires a card_id")?;
     let (card, identity) = crate::connection::live_card(conn, card_id)?;
-    access.ensure_writable(identity.live_owner_workspace()?)?;
+    let owner = identity.live_owner_workspace()?;
+    access.ensure_writable(owner)?;
     let filing = crate::connection::filing_row(conn, &identity)?;
     if filing.edge == crate::coord::EdgeKind::Root {
         bail!("`{}` defines a tree; pass its address as `at` to delete the tree explicitly, or empty the tree to keep its root", card.address);
@@ -1072,6 +1177,26 @@ pub(crate) fn delete_identity_tx_into(
     let retired_ids = [identity.card_id.as_str()];
     let mut lines = crate::delete_verification_lines(&plan);
     let state = crate::coord::delete_state_for(conn, &plan.delete_set, None, None)?;
+    let dirty = changes.dirty_trees_mut();
+    dirty.mark_connection_list();
+    crate::coord::collect_card_trees(conn, card_id, dirty)?;
+    // Reattaching or detaching descendants can change projections of the edited outlines.
+    let mut projection_hosts = conn.prepare_cached(
+        "WITH edited_hosts AS (
+             SELECT DISTINCT tree_id FROM coordinates WHERE card_id = ?1 AND host_workspace = ?2
+         )
+         SELECT DISTINCT occurrence.tree_id
+         FROM edited_hosts AS host
+         JOIN coordinates AS station ON station.tree_id = host.tree_id
+         JOIN coordinates AS occurrence ON occurrence.card_id = station.card_id",
+    )?;
+    let trees = projection_hosts.query_map(rusqlite::params![card_id, owner.id()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    for tree in trees {
+        dirty.mark_tree(tree?);
+    }
+    changes.collect_inbound_trees(conn, &plan.delete_set)?;
     let crate::connection::IdentityDeleteCoordinates {
         filing_moves: mapping,
         removed,
@@ -1197,6 +1322,7 @@ pub(crate) fn delete_identity_tx_into(
         ));
     }
     crate::connection::require_gloss_decisions(&missing_gloss)?;
+    crate::coord::collect_card_trees(conn, card_id, changes.dirty_trees_mut())?;
     let deleted = plan.delete_set;
     Ok((
         json!({"applied": true, "changed": true, "address": card.address, "card_id": card_id,
@@ -1535,17 +1661,7 @@ pub(crate) fn insert_card_reviewed_with_meta(
     )
 }
 
-pub(crate) fn write_card_as(
-    root: &Path,
-    conn: &Connection,
-    access: Access,
-    name: &str,
-    args: &Value,
-) -> Result<(Value, bool)> {
-    write_card_as_into(root, conn, access, name, args, None)
-}
-
-/// Use the caller's Link-index accumulator for Side placements that shift existing Cards.
+/// Collect write dependencies in the caller's Link-index accumulator.
 pub(crate) fn write_card_as_into(
     root: &Path,
     conn: &Connection,
@@ -1605,13 +1721,14 @@ pub(crate) fn write_card_as_into(
         if let Some(text) = &text {
             crate::artifact::require_present(root, text)?;
         }
-        let (address, changed, accepted) = edit_tx(
+        let (address, changed, accepted) = edit_tx_into(
             conn,
             access,
             &at,
             text.as_deref(),
             change,
             args.get("base").and_then(Value::as_str),
+            changes,
         )?;
         return Ok((accepted.value(&address), changed));
     }
@@ -1634,6 +1751,9 @@ pub(crate) fn write_card_as_into(
             &body,
             literature_type_arg(args)?,
         )?;
+        if let Some(changes) = changes {
+            collect_card_creation(conn, &address, changes)?;
+        }
         let mut value = json!({"address":address,"workspace":workspace.id()});
         accepted.attach(&mut value);
         return Ok((value, true));
@@ -1652,6 +1772,9 @@ pub(crate) fn write_card_as_into(
                 crate::scope::check_topic_title(conn, &title_arg(args)?)?;
             }
             let (address, checked) = create_topic_tx(conn, access, workspace, &text)?;
+            if let Some(changes) = changes {
+                collect_card_creation(conn, &address, changes)?;
+            }
             accepted = checked;
             json!({"address":address,"workspace":workspace.id()})
         }
@@ -1668,6 +1791,9 @@ pub(crate) fn write_card_as_into(
             let (address, checked, moved) = if before.is_empty() {
                 let (address, checked) =
                     create_successor_tx_with_meta(conn, access, kind, &at, &meta, &text)?;
+                if let Some(changes) = changes {
+                    collect_card_creation(conn, &address, changes)?;
+                }
                 (address, checked, None)
             } else {
                 let (plan, checked) = create_side_before_tx_with_meta(
@@ -2241,6 +2367,554 @@ struct Folded {
     address: String,
     title: String,
     body: String,
+    title_chars: u32,
+    root_or_hub: bool,
+}
+
+pub(crate) fn search_doc_title_chars(title: &str) -> u32 {
+    // SQLite's maximum text size is below u32::MAX bytes.
+    title.chars().count() as u32
+}
+
+struct LexicalQuery<'a> {
+    needle: &'a str,
+    terms: Vec<&'a str>,
+    compact: String,
+}
+
+struct LexicalMatch<'a> {
+    score: i64,
+    field: &'static str,
+    body_term: Option<&'a str>,
+}
+
+impl<'a> LexicalQuery<'a> {
+    fn new(needle: &'a str) -> Self {
+        let terms = needle.split_whitespace().collect::<Vec<_>>();
+        let compact = terms.concat();
+        Self {
+            needle,
+            terms,
+            compact,
+        }
+    }
+
+    fn score(
+        &self,
+        address: &str,
+        title: &str,
+        body: &str,
+        title_chars: u32,
+        root_or_hub: bool,
+    ) -> Option<LexicalMatch<'a>> {
+        let mut score = 0_i64;
+        let mut field = "body";
+        let mut body_term = None;
+        for &term in &self.terms {
+            let in_title = title.contains(term);
+            let in_address = address.contains(term);
+            let in_body = body.matches(term).take(5).count() as i64;
+            if !in_title && !in_address && in_body == 0 {
+                return None;
+            }
+            if in_title {
+                score += if title.starts_with(term) { 300 } else { 200 };
+                field = "title";
+            }
+            if in_address {
+                score += if address == term {
+                    800
+                } else if address.starts_with(term) {
+                    120
+                } else {
+                    40
+                };
+                if field == "body" {
+                    field = "address";
+                }
+            }
+            if in_body > 0 {
+                score += 20 + 2 * in_body;
+                body_term.get_or_insert(term);
+            }
+        }
+        // The whole title, written with or without the spaces between the words.
+        if title == self.needle
+            || title
+                .split_whitespace()
+                .flat_map(str::bytes)
+                .eq(self.compact.bytes())
+        {
+            score += 1000;
+        }
+        if root_or_hub {
+            score += 40;
+        }
+        score -= i64::from(title_chars) / 8;
+        Some(LexicalMatch {
+            score,
+            field,
+            body_term,
+        })
+    }
+}
+
+struct SearchDoc {
+    address_bytes: std::ops::Range<usize>,
+    title_bytes: std::ops::Range<usize>,
+    body_bytes: std::ops::Range<usize>,
+    title_chars: u32,
+    row_id: i64,
+    digest: [u8; 32],
+    address: String,
+    title: String,
+    workspace: Workspace,
+    card_type: CardType,
+    model_facet: Option<Facet>,
+    emphasis: Option<Emphasis>,
+    level: Option<&'static str>,
+    form: Option<crate::math::MathForm>,
+    kind: &'static str,
+    root_or_hub: bool,
+}
+
+struct SearchShard {
+    tree_id: String,
+    tree_rev: u64,
+    tree_key: String,
+    tree_title: String,
+    docs: Vec<SearchDoc>,
+    bytes: Box<[u8]>,
+    // Reserved for the optional filter after benchmarking the byte scan.
+    #[allow(dead_code)]
+    signatures: Option<Box<[[u64; 64]]>>,
+}
+
+fn append_search_field(bytes: &mut Vec<u8>, text: &str) -> std::ops::Range<usize> {
+    let start = bytes.len();
+    bytes.extend_from_slice(text.to_lowercase().as_bytes());
+    let end = bytes.len();
+    bytes.push(0);
+    start..end
+}
+
+impl SearchShard {
+    fn load(conn: &Connection, tree_id: String, tree_rev: u64) -> Result<Self> {
+        let tree_key: String = conn
+            .prepare_cached("SELECT public_key FROM trees WHERE tree_id = ?1")?
+            .query_row([&tree_id], |row| row.get(0))?;
+        let root_address = crate::tree_root_address(&tree_key);
+        let mut tree_title = String::new();
+        let mut docs = Vec::new();
+        let mut bytes = Vec::new();
+        // Drive the read by the tree's coordinates. A mounted Card is read only at its Filing.
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.row_id, COALESCE(c.location, c.citation_key), c.citation_key,
+                    c.is_topic, c.is_lit, c.bibtex, c.text, c.workspace, c.card_type,
+                    c.model_facet, c.model_emphasis, c.model_level, c.hub_level,
+                    c.math_form, c.term_name, lt.literature_type
+             FROM coordinates f
+             CROSS JOIN card_identity i ON i.card_id = f.card_id
+                 AND i.filing_coord_id = f.coord_id AND i.status = 'live'
+             CROSS JOIN cards c ON c.row_id = i.card_row
+             LEFT JOIN literature_types lt ON lt.row_id = c.row_id
+             WHERE f.tree_id = ?1",
+        )?;
+        let mut rows = stmt.query([&tree_id])?;
+        while let Some(row) = rows.next()? {
+            let card = crate::card_from_row(row)?;
+            let parsed = crate::parse_card_text(&card.text)?;
+            if card.address == root_address {
+                tree_title.clone_from(&parsed.title);
+            }
+            let literature_type = if card.is_lit {
+                let stored: Option<String> = row.get(15)?;
+                Some(stored.as_deref().map(LiteratureType::parse).transpose()?.unwrap_or_default().id())
+            } else {
+                None
+            };
+            docs.push(SearchDoc {
+                address_bytes: append_search_field(&mut bytes, &card.address),
+                title_bytes: append_search_field(&mut bytes, &parsed.title),
+                body_bytes: append_search_field(&mut bytes, &parsed.body),
+                title_chars: search_doc_title_chars(&parsed.title),
+                row_id: card.row_id,
+                digest: card_digest(&card, literature_type),
+                title: parsed.title,
+                workspace: card.workspace,
+                card_type: card.card_type,
+                emphasis: card.emphasis,
+                level: card.level_id(),
+                form: card.form,
+                kind: kind(&card),
+                root_or_hub: crate::is_tree_root(&card) || card.card_type == CardType::Hub,
+                model_facet: card.facet,
+                address: card.address,
+            });
+        }
+        Ok(Self {
+            tree_id,
+            tree_rev,
+            tree_key,
+            tree_title,
+            docs,
+            bytes: bytes.into_boxed_slice(),
+            signatures: None,
+        })
+    }
+
+    fn folded_text(&self) -> &str {
+        // SAFETY: The buffer is built exclusively by append_search_field, which appends UTF-8
+        // from str::to_lowercase and a NUL byte. The buffer is never mutated after construction.
+        unsafe { std::str::from_utf8_unchecked(&self.bytes) }
+    }
+
+    fn matches<'a>(
+        &'a self,
+        query: &'a LexicalQuery<'a>,
+    ) -> impl Iterator<Item = (&'a SearchDoc, LexicalMatch<'a>)> + 'a {
+        let text = self.folded_text();
+        self.docs.iter().filter_map(move |doc| {
+            // Only authored bytes within a field can match, even when the query contains NUL.
+            let found = query.score(
+                &text[doc.address_bytes.clone()],
+                &text[doc.title_bytes.clone()],
+                &text[doc.body_bytes.clone()],
+                doc.title_chars,
+                doc.root_or_hub,
+            )?;
+            Some((doc, found))
+        })
+    }
+}
+
+/// The retained plain matches and the counts computed before the page limit.
+pub(crate) struct SearchCandidates {
+    rows: Vec<(i64, Value, Option<String>)>,
+    workspaces: BTreeMap<&'static str, usize>,
+    types: BTreeMap<&'static str, usize>,
+    total: usize,
+    legacy: Option<(String, Option<Workspace>, Option<CardType>, usize)>,
+}
+
+pub(crate) struct SearchLexicalHit {
+    pub(crate) address: String,
+    pub(crate) score: i64,
+    pub(crate) field: &'static str,
+    pub(crate) body_term: Option<String>,
+}
+
+pub(crate) struct EntryLexicalMatches {
+    pub(crate) hits: Vec<SearchLexicalHit>,
+    pub(crate) model_heads: Vec<i64>,
+    pub(crate) tree_titles: BTreeMap<String, String>,
+    pub(crate) digests: Arc<[[u8; 32]]>,
+}
+
+/// Folded lexical text keyed by the stable UUID of each Card's Filing tree.
+#[derive(Clone, Default)]
+pub(crate) struct SearchCache {
+    archive_id: String,
+    reset_gen: u64,
+    shards: HashMap<String, Arc<SearchShard>>,
+    ordered_digests: Option<Arc<[[u8; 32]]>>,
+    #[cfg(test)]
+    last_rebuilt: usize,
+}
+
+impl SearchCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Refresh dirty Filing shards and return the unfiltered result rows of [`Snapshot::find`].
+    /// Revisions, rebuilt text, snippets and Locks all come from the caller's read transaction.
+    pub(crate) fn find_in_tx(
+        &mut self,
+        conn: &Connection,
+        archive_id: &str,
+        reset_gen: u64,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut found = self.find_filtered_in_tx(conn, archive_id, reset_gen, query, None, None, limit)?;
+        let rows = found["results"].as_array_mut().expect("search returns result rows");
+        Ok(std::mem::take(rows))
+    }
+
+    pub(crate) fn find_filtered_in_tx(
+        &mut self,
+        conn: &Connection,
+        archive_id: &str,
+        reset_gen: u64,
+        query: &str,
+        workspace: Option<Workspace>,
+        card_type: Option<CardType>,
+        limit: usize,
+    ) -> Result<Value> {
+        if conn.is_autocommit() {
+            let tx = conn.unchecked_transaction()?;
+            let result = self.find_filtered_in_tx(&tx, archive_id, reset_gen, query, workspace, card_type, limit)?;
+            tx.commit()?;
+            return Ok(result);
+        }
+        let candidates = self.match_filtered_in_tx(conn, archive_id, reset_gen, query, workspace, card_type, limit)?;
+        hydrate_search_results(conn, candidates)
+    }
+
+    fn refresh_in_tx(&mut self, conn: &Connection, archive_id: &str, reset_gen: u64) -> Result<bool> {
+        if self.archive_id != archive_id || self.reset_gen != reset_gen {
+            self.clear();
+            self.archive_id = archive_id.to_string();
+            self.reset_gen = reset_gen;
+        }
+        #[cfg(test)]
+        {
+            self.last_rebuilt = 0;
+        }
+        let revisions = crate::coord::tree_revs(conn)?;
+        let old_len = self.shards.len();
+        self.shards
+            .retain(|_, shard| revisions.contains_key(&shard.tree_id));
+        if self.shards.len() != old_len {
+            self.ordered_digests = None;
+        }
+        if revisions.is_empty()
+            && crate::coord::schema_version(conn)?.as_deref() != Some(crate::coord::SCHEMA_VERSION)
+        {
+            return Ok(false);
+        }
+        for (tree_id, tree_rev) in revisions {
+            if self
+                .shards
+                .get(&tree_id)
+                .is_some_and(|shard| shard.tree_rev == tree_rev)
+            {
+                continue;
+            }
+            let shard = Arc::new(SearchShard::load(conn, tree_id.clone(), tree_rev)?);
+            self.shards.insert(tree_id, shard);
+            self.ordered_digests = None;
+            #[cfg(test)]
+            {
+                self.last_rebuilt += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Count and select cached hits. The caller can release the cache lock before hydration
+    /// while keeping the same read transaction open.
+    pub(crate) fn match_filtered_in_tx(
+        &mut self,
+        conn: &Connection,
+        archive_id: &str,
+        reset_gen: u64,
+        query: &str,
+        workspace: Option<Workspace>,
+        card_type: Option<CardType>,
+        limit: usize,
+    ) -> Result<SearchCandidates> {
+        let mut candidates = SearchCandidates {
+            rows: Vec::new(),
+            workspaces: BTreeMap::new(),
+            types: BTreeMap::new(),
+            total: 0,
+            legacy: None,
+        };
+        let needle = query.trim().to_lowercase();
+        let lexical = LexicalQuery::new(&needle);
+        if lexical.terms.is_empty() {
+            #[cfg(test)]
+            {
+                self.last_rebuilt = 0;
+            }
+            return Ok(candidates);
+        }
+        if !self.refresh_in_tx(conn, archive_id, reset_gen)? {
+            // Unmigrated archives have no per-tree revisions to cache against.
+            candidates.legacy = Some((query.to_string(), workspace, card_type, limit));
+            return Ok(candidates);
+        }
+        let mut matches = Vec::new();
+        for shard in self.shards.values() {
+            for (doc, found) in shard.matches(&lexical) {
+                let workspace_matches = workspace.is_none_or(|workspace| workspace == doc.workspace);
+                let type_matches = card_type.is_none_or(|card_type| card_type == doc.card_type);
+                if type_matches {
+                    *candidates.workspaces.entry(doc.workspace.id()).or_default() += 1;
+                }
+                if workspace_matches {
+                    *candidates.types.entry(doc.card_type.id()).or_default() += 1;
+                }
+                if workspace_matches && type_matches {
+                    matches.push((shard, doc, found));
+                }
+            }
+        }
+        candidates.total = matches.len();
+        // Ties use the binary address order of Snapshot::find.
+        matches.sort_unstable_by(|(_, a, left), (_, b, right)| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| a.address.cmp(&b.address))
+        });
+        matches.truncate(limit);
+        candidates.rows = matches.into_iter()
+            .map(|(shard, doc, found)| {
+                let row = json!({
+                    "address": doc.address,
+                    "title": doc.title,
+                    "kind": doc.kind,
+                    "type": doc.card_type.id(),
+                    "facet": doc.model_facet.as_ref().map(Facet::id),
+                    "emphasis": doc.emphasis.map(Emphasis::id),
+                    "level": doc.level,
+                    "form": doc.form.map(crate::math::MathForm::id),
+                    "workspace": doc.workspace.id(),
+                    "tree": shard.tree_key,
+                    "tree_title": shard.tree_title,
+                    "field": found.field,
+                    "score": found.score,
+                });
+                (doc.row_id, row, found.body_term.map(str::to_string))
+            })
+            .collect();
+        Ok(candidates)
+    }
+
+    pub(crate) fn match_entry_in_tx(
+        &mut self,
+        conn: &Connection,
+        archive_id: &str,
+        reset_gen: u64,
+        query: &str,
+        model_title_matches: impl Fn(&str) -> bool,
+    ) -> Result<Option<EntryLexicalMatches>> {
+        if !self.refresh_in_tx(conn, archive_id, reset_gen)? {
+            return Ok(None);
+        }
+        let needle = query.trim().to_lowercase();
+        let lexical = LexicalQuery::new(&needle);
+        let mut hits = Vec::new();
+        let mut model_heads = Vec::new();
+        if !lexical.terms.is_empty() {
+            for shard in self.shards.values() {
+                hits.extend(shard.matches(&lexical).map(|(doc, found)| SearchLexicalHit {
+                    address: doc.address.clone(),
+                    score: found.score,
+                    field: found.field,
+                    body_term: found.body_term.map(str::to_string),
+                }));
+                model_heads.extend(shard.docs.iter().filter(|doc| {
+                    doc.card_type == CardType::Model && doc.model_facet.is_none()
+                        && model_title_matches(&doc.title)
+                }).map(|doc| doc.row_id));
+            }
+        }
+        let shards = &self.shards;
+        let digests = self.ordered_digests.get_or_insert_with(|| {
+            let mut docs = shards.values().flat_map(|shard| &shard.docs).collect::<Vec<_>>();
+            docs.sort_unstable_by(|a, b| a.address.cmp(&b.address));
+            docs.into_iter().map(|doc| doc.digest).collect::<Vec<_>>().into()
+        });
+        let tree_titles = shards.values()
+            .map(|shard| (shard.tree_key.clone(), shard.tree_title.clone()))
+            .collect();
+        Ok(Some(EntryLexicalMatches { hits, model_heads, tree_titles, digests: Arc::clone(digests) }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        (self.shards.len(), self.last_rebuilt)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Read original prose and active Locks for retained cached results, in the matching read view.
+pub(crate) fn hydrate_search_results(conn: &Connection, candidates: SearchCandidates) -> Result<Value> {
+    if let Some((query, workspace, card_type, limit)) = candidates.legacy {
+        let mut found = Snapshot::load(conn)?.find(&query, workspace, card_type, limit);
+        found["mode"] = json!(crate::entry::Mode::Plain.id());
+        return Ok(found);
+    }
+    let mut results = Vec::with_capacity(candidates.rows.len());
+    if !candidates.rows.is_empty() {
+        let row_ids: Vec<_> = candidates.rows.iter().map(|(row_id, _, _)| *row_id).collect();
+        let locks = crate::tree_lock::LockView::read(conn, Some(&row_ids))?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.row_id, c.text FROM json_each(?1) hit
+             CROSS JOIN cards c ON c.row_id = hit.value",
+        )?;
+        let mut texts = stmt.query_map([serde_json::to_string(&row_ids)?], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?.collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        for (row_id, mut row, body_term) in candidates.rows {
+            let text = texts.remove(&row_id).context("search hit missing from read transaction")?;
+            let parsed = crate::parse_card_text(&text)?;
+            row["snippet"] = json!(search_snippet(&parsed.body, body_term.as_deref()));
+            crate::tree_lock::decorate_card(&mut row, row_id, &locks);
+            results.push(row);
+        }
+    }
+    Ok(json!({
+        "mode": crate::entry::Mode::Plain.id(), "results": results, "total": candidates.total,
+        "workspaces": candidates.workspaces, "types": candidates.types,
+    }))
+}
+
+fn card_digest(card: &Card, literature_type: Option<&str>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for field in [
+        Some(card.address.as_str()),
+        Some(card.text.as_ref()),
+        card.bibtex.as_deref(),
+        Some(card.workspace.id()),
+        Some(card.card_type.id()),
+        card.facet.as_ref().map(Facet::id),
+        card.emphasis.map(Emphasis::id),
+        card.level_id(),
+        card.form.map(crate::math::MathForm::id),
+        card.term_name.as_deref(),
+        literature_type,
+    ] {
+        Snapshot::hash_field(&mut hasher, field);
+    }
+    hasher.finalize().into()
+}
+
+fn styles_dictionary(styles: &ArchiveStyles) -> Value {
+    Value::Object(styles.styles.iter().map(|(id, style)| (id.clone(), style.value())).collect())
+}
+
+fn archive_fingerprint(revision: u64, styles: &ArchiveStyles, digests: &[[u8; 32]]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(revision.to_le_bytes());
+    hasher.update([0]);
+    let appearance = json!({
+        "styles": styles_dictionary(styles),
+        "card_styles": styles.card_styles,
+        "tree_styles": styles.tree_styles,
+    });
+    hasher.update(appearance.to_string().as_bytes());
+    hasher.update([0]);
+    for digest in digests {
+        hasher.update(digest);
+    }
+    hasher.finalize().iter().take(12).map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn search_archive_fingerprint(conn: &Connection, digests: &[[u8; 32]]) -> Result<String> {
+    let revision = crate::link_index::revision(conn)?;
+    let styles = card_style::read_archive_styles(conn)?;
+    Ok(archive_fingerprint(revision, &styles, digests))
 }
 
 /// One Card the plain lexical search matches: its position in [`SnapshotCore::cards`], its score,
@@ -2837,9 +3511,7 @@ impl Snapshot {
     }
 
     pub(crate) fn styles_dictionary(&self) -> Value {
-        Value::Object(
-            self.styles.styles.iter().map(|(id, style)| (id.clone(), style.value())).collect(),
-        )
+        styles_dictionary(&self.styles)
     }
 
     fn hash_field(hasher: &mut Sha256, field: Option<&str>) {
@@ -2854,25 +3526,7 @@ impl Snapshot {
         self.card_digests.get_or_init(|| {
             self.cards
                 .iter()
-                .map(|card| {
-                    let mut hasher = Sha256::new();
-                    for field in [
-                        Some(card.address.as_str()),
-                        Some(card.text.as_ref()),
-                        card.bibtex.as_deref(),
-                        Some(card.workspace.id()),
-                        Some(card.card_type.id()),
-                        card.facet.as_ref().map(Facet::id),
-                        card.emphasis.map(Emphasis::id),
-                        card.level_id(),
-                        card.form.map(crate::math::MathForm::id),
-                        card.term_name.as_deref(),
-                        self.literature_type(card),
-                    ] {
-                        Self::hash_field(&mut hasher, field);
-                    }
-                    hasher.finalize().into()
-                })
+                .map(|card| card_digest(card, self.literature_type(card)))
                 .collect()
         })
     }
@@ -2882,27 +3536,7 @@ impl Snapshot {
     /// shell, a Session, the MCP server or another browser. Made once per Snapshot and kept.
     pub(crate) fn fingerprint(&self) -> String {
         self.fingerprint
-            .get_or_init(|| {
-                let mut hasher = Sha256::new();
-                hasher.update(self.revision().to_le_bytes());
-                hasher.update([0]);
-                let appearance = json!({
-                    "styles": self.styles_dictionary(),
-                    "card_styles": self.styles.card_styles,
-                    "tree_styles": self.styles.tree_styles,
-                });
-                hasher.update(appearance.to_string().as_bytes());
-                hasher.update([0]);
-                for digest in self.card_digests() {
-                    hasher.update(digest);
-                }
-                hasher
-                    .finalize()
-                    .iter()
-                    .take(12)
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect()
-            })
+            .get_or_init(|| archive_fingerprint(self.revision(), &self.styles, self.card_digests()))
             .clone()
     }
 
@@ -3674,6 +4308,8 @@ impl Snapshot {
                         address: card.address.to_lowercase(),
                         title: parsed.title.to_lowercase(),
                         body: parsed.body.to_lowercase(),
+                        title_chars: search_doc_title_chars(&parsed.title),
+                        root_or_hub: crate::is_tree_root(card) || card.card_type == CardType::Hub,
                     }
                 })
                 .collect()
@@ -3686,69 +4322,26 @@ impl Snapshot {
     /// keep one lexical computation (D048, D206). An empty query matches nothing.
     pub(crate) fn lexical(&self, query: &str) -> Vec<Lexical> {
         let needle = query.trim().to_lowercase();
-        let terms = needle.split_whitespace().collect::<Vec<_>>();
+        let query = LexicalQuery::new(&needle);
         let mut matches = Vec::new();
-        if terms.is_empty() {
+        if query.terms.is_empty() {
             return matches;
         }
-        for (order, (card, folded)) in self.cards.iter().zip(self.folded()).enumerate() {
-            let parsed = &self.parsed[&card.address];
-            let Folded {
-                address,
-                title,
-                body,
-            } = folded;
-            let mut score = 0_i64;
-            let mut field = "body";
-            let mut body_term = None;
-            let mut all = true;
-            for term in &terms {
-                let in_title = title.contains(term);
-                let in_address = address.contains(term);
-                let in_body = body.matches(term).take(5).count() as i64;
-                if !in_title && !in_address && in_body == 0 {
-                    all = false;
-                    break;
-                }
-                if in_title {
-                    score += if title.starts_with(term) { 300 } else { 200 };
-                    field = "title";
-                }
-                if in_address {
-                    score += if address == *term {
-                        800
-                    } else if address.starts_with(term) {
-                        120
-                    } else {
-                        40
-                    };
-                    if field == "body" {
-                        field = "address";
-                    }
-                }
-                if in_body > 0 {
-                    score += 20 + 2 * in_body;
-                    body_term.get_or_insert((*term).to_string());
-                }
+        for (order, folded) in self.folded().iter().enumerate() {
+            if let Some(found) = query.score(
+                &folded.address,
+                &folded.title,
+                &folded.body,
+                folded.title_chars,
+                folded.root_or_hub,
+            ) {
+                matches.push(Lexical {
+                    order,
+                    score: found.score,
+                    field: found.field,
+                    body_term: found.body_term.map(str::to_string),
+                });
             }
-            if !all {
-                continue;
-            }
-            // The whole title, written with or without the spaces between the words.
-            if *title == needle || title.split_whitespace().collect::<String>() == terms.concat() {
-                score += 1000;
-            }
-            if crate::is_tree_root(card) || card.card_type == CardType::Hub {
-                score += 40;
-            }
-            // A short title that holds the words says more about them than a long one.
-            score -= parsed.title.chars().count() as i64 / 8;
-            matches.push(Lexical {
-                order,
-                score,
-                field,
-                body_term,
-            });
         }
         matches.sort_by(|a, b| b.score.cmp(&a.score).then(a.order.cmp(&b.order)));
         matches
@@ -3761,9 +4354,7 @@ impl Snapshot {
             .parsed
             .get(address)
             .map_or("", |parsed| parsed.body.as_ref());
-        body_term
-            .and_then(|term| context_snippet(body, term))
-            .unwrap_or_else(|| excerpt(body))
+        search_snippet(body, body_term)
     }
 
     /// The GUI's plain search. Every word of the query must occur in the address, title, or
@@ -3987,6 +4578,12 @@ pub(crate) fn excerpt(body: &str) -> String {
         }
     }
     String::new()
+}
+
+fn search_snippet(body: &str, body_term: Option<&str>) -> String {
+    body_term
+        .and_then(|term| context_snippet(body, term))
+        .unwrap_or_else(|| excerpt(body))
 }
 
 /// The body line that holds `term` (already lower case), cleaned of Markdown

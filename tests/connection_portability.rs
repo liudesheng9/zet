@@ -20,8 +20,8 @@ use std::fs;
 use std::io::Read;
 
 const COORDINATE_DUMP_VERSION: u64 = 3;
-const COORDINATE_SCHEMA_VERSION: &str = "5";
-const WRITER_EPOCH: i64 = 5;
+const COORDINATE_SCHEMA_VERSION: &str = "6";
+const WRITER_EPOCH: i64 = 6;
 
 struct Dump {
     mapping: BTreeMap<String, String>,
@@ -123,6 +123,14 @@ fn install(target: &ScratchBox, source: &ScratchBox, dump: &Dump) {
     for table in ["trees", "card_identity", "card_handles", "coordinates", "coordinate_edges", "retired_coordinates"] {
         copy_table(table);
     }
+    for name in ["trees_attachment_insert", "trees_attachment_update"] {
+        let sql: String = source_db.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            [name],
+            |row| row.get(0),
+        ).unwrap();
+        tx.execute_batch(&sql).unwrap();
+    }
     let c = &dump.coordinates;
     assert_eq!(c["version"], COORDINATE_DUMP_VERSION);
     let insert_all = |table: &str, rows: &Value| {
@@ -168,6 +176,7 @@ fn install(target: &ScratchBox, source: &ScratchBox, dump: &Dump) {
         )
         .unwrap();
     }
+    // Replay the emitted order with attachment validation active.
     insert_all("trees", &c["trees"]);
     insert_all("card_handles", &c["card_handles"]);
     insert_all("coordinates", &c["coordinates"]);
@@ -214,6 +223,9 @@ fn a_dump_rebuilds_an_archive_where_handles_bookmarks_and_connections_resolve() 
     mcp.ok("create_topic", json!({"title": "Home topic", "body": "topic"}));
     mcp.ok("create_successor", json!({"at": "0/0", "title": "First", "body": "first"}));
     mcp.ok("create_connection_tree", json!({"title": "Portable map", "purpose": "literature-group"}));
+    let attached: Vec<_> = ["Hart1995", "0", "~1"].into_iter().map(|parent| {
+        mcp.ok("create_connection_tree", json!({"title": "Attached map", "attached_to": parent}))
+    }).collect();
     let hart = mcp.ok("place_card", json!({"host": "~1", "parent_coord": "~1/0", "target_at": "Hart1995", "gloss": "The book."}));
     let native = mcp.ok("create_connection_card", json!({"tree": "~1", "parent_coord": "~1/1", "title": "要提升的论断", "body": "论断。"}));
     let stay = mcp.ok("create_connection_card", json!({"tree": "~1", "parent_coord": "~1/2", "title": "留在树里的卡", "body": format!("见 [[~1#1]] 与 [[Hart1995]]。")}));
@@ -258,13 +270,19 @@ fn a_dump_rebuilds_an_archive_where_handles_bookmarks_and_connections_resolve() 
     let tree_assignments = c["appearance"]["tree_styles"].as_array().unwrap();
     assert_eq!(tree_assignments.len(), 2);
     assert!(tree_assignments.iter().all(|assignment| assignment["style_id"] == style_id));
-    assert_eq!(c["card_handles"].as_array().unwrap().len(), 3, "~1, ~1#1, ~1#2: {c}");
+    assert_eq!(c["card_handles"].as_array().unwrap().len(), 3 + attached.len(), "{c}");
     assert_eq!(c["coordinate_edges"][0]["connection_id"], edge["connection_id"]);
     assert!(d.mapping.contains_key("0/2") && d.mapping.contains_key("~1#2") && d.mapping.contains_key("~1"), "{:?}", d.mapping.keys());
 
     let target = ScratchBox::up();
     install(&target, &source, &d);
     let mut mcp = target.mcp(&[]);
+    for original in attached {
+        let replayed = mcp.ok("get_tree_coordinates", json!({"tree": original["tree"]}));
+        for field in ["tree_id", "attached_tree_id", "attached_to", "subtree_num"] {
+            assert_eq!(replayed[field], original[field], "{}: {field}", original["tree"]);
+        }
+    }
     assert_eq!(mcp.ok("get_card", json!({"at": "~1#1"}))["address"], "0/2", "the promoted handle resolves");
     let mounted = mcp.ok("get_card", json!({"at": &bookmark}));
     assert_eq!(mounted["address"], "Hart1995", "the bookmark resolves");

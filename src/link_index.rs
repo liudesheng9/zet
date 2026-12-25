@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use crate::archive::DirtyTrees;
 use crate::link::{LinkBody, LinkForm};
 use crate::model::RelationKind;
 
@@ -113,6 +114,8 @@ pub(crate) struct ArchiveStamp {
     pub(crate) revision: u64,
     pub(crate) appearance_writes: u64,
     pub(crate) spread_writes: u64,
+    pub(crate) tree_revision_writes: u64,
+    pub(crate) connection_list_writes: u64,
 }
 
 impl ArchiveStamp {
@@ -127,7 +130,7 @@ impl ArchiveStamp {
 
 pub(crate) fn read_stamp(conn: &Connection) -> Result<ArchiveStamp> {
     let mut stmt = conn.prepare_cached(
-        "SELECT key, value FROM metadata WHERE key IN ('archive_id', 'archive_revision', 'appearance_writes', 'spread_writes')",
+        "SELECT key, value FROM metadata WHERE key IN ('archive_id', 'archive_revision', 'appearance_writes', 'spread_writes', 'tree_revision_writes', 'connection_list_writes')",
     )?;
     let mut rows = stmt.query([])?;
     let mut stamp = ArchiveStamp::default();
@@ -145,6 +148,13 @@ pub(crate) fn read_stamp(conn: &Connection) -> Result<ArchiveStamp> {
             "spread_writes" => {
                 stamp.spread_writes = value.parse().context("invalid spread_writes")?;
             }
+            "tree_revision_writes" => {
+                stamp.tree_revision_writes = value.parse().context("invalid tree_revision_writes")?;
+            }
+            "connection_list_writes" => {
+                stamp.connection_list_writes =
+                    value.parse().context("invalid connection_list_writes")?;
+            }
             _ => {}
         }
     }
@@ -159,6 +169,29 @@ pub(crate) fn bump_appearance_writes(conn: &Connection) -> Result<()> {
 pub(crate) fn bump_spread_writes(conn: &Connection) -> Result<()> {
     conn.execute("INSERT INTO metadata(key,value) VALUES('spread_writes','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)", [])?;
     Ok(())
+}
+
+pub(crate) fn bump_tree_revision_writes(conn: &Connection) -> Result<()> {
+    conn.execute("INSERT INTO metadata(key,value) VALUES('tree_revision_writes','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)", [])?;
+    Ok(())
+}
+
+pub(crate) fn bump_connection_list_writes(conn: &Connection) -> Result<()> {
+    conn.execute("INSERT INTO metadata(key,value) VALUES('connection_list_writes','1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)", [])?;
+    Ok(())
+}
+
+fn finish_content_write(conn: &Connection, dirty_trees: DirtyTrees) -> Result<()> {
+    dirty_trees.flush(conn)?;
+    bump_tree_revision_writes(conn)?;
+    bump_revision(conn)
+}
+
+pub(crate) fn finish_full_rebuild(conn: &Connection) -> Result<()> {
+    let mut dirty_trees = DirtyTrees::default();
+    dirty_trees.mark_all();
+    dirty_trees.mark_connection_list();
+    finish_content_write(conn, dirty_trees)
 }
 
 fn indexed_kind(kind: RelationKind, form: LinkForm) -> Option<&'static str> {
@@ -236,7 +269,7 @@ pub(crate) fn ensure_on_conn(root: &Path, conn: &mut Connection) -> Result<()> {
     // A migration that repairs a stored generated section changes Cards, so the
     // read view a reader already holds must change with it.
     if repaired > 0 {
-        bump_revision(&tx)?;
+        finish_full_rebuild(&tx)?;
     }
     tx.execute(
         "INSERT INTO metadata(key,value) VALUES('links_index_version',?1)",
@@ -250,9 +283,29 @@ pub(crate) fn ensure_on_conn(root: &Path, conn: &mut Connection) -> Result<()> {
     ensure_charts(conn)
 }
 
-/// Full rebuild for migrations and structural operations, within their transaction.
-/// Only changed stored sections are written. Never parse generated sections.
+/// Full rebuild. A caller with an open transaction owns its revision boundary.
 pub(crate) fn rebuild(conn: &Connection) -> Result<usize> {
+    if conn.is_autocommit() {
+        return rebuild_and_finish(conn);
+    }
+    rebuild_rows(conn)
+}
+
+pub(crate) fn rebuild_and_finish(conn: &Connection) -> Result<usize> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let changed = rebuild_rows(&tx)?;
+        finish_full_rebuild(&tx)?;
+        tx.commit()?;
+        return Ok(changed);
+    }
+    let changed = rebuild_rows(conn)?;
+    finish_full_rebuild(conn)?;
+    Ok(changed)
+}
+
+/// Only changed stored sections are written. Never parse generated sections.
+fn rebuild_rows(conn: &Connection) -> Result<usize> {
     let cards = crate::load_cards(conn)?;
     let expected = cards
         .iter()
@@ -285,15 +338,15 @@ fn write_stats(conn: &Connection, indexed: usize, refreshed: usize, changed: usi
 
 /// Finalize a single authored source inside its caller's transaction.
 pub(crate) fn source_changed(conn: &Connection, at: &str) -> Result<()> {
-    sync_source(conn, at)?;
+    let dirty_trees = sync_source(conn, at)?;
     if ready(conn) {
-        bump_revision(conn)?;
+        finish_content_write(conn, dirty_trees)?;
     }
     Ok(())
 }
 
-/// A batch/edit owns the revision boundary and calls this before its commit.
-pub(crate) fn sync_source(conn: &Connection, at: &str) -> Result<()> {
+/// Sync a source and return its invalidations to the owner of the revision boundary.
+pub(crate) fn sync_source(conn: &Connection, at: &str) -> Result<DirtyTrees> {
     sync_sources(conn, &BTreeSet::from([at.to_string()]))
 }
 
@@ -327,16 +380,21 @@ fn rekey(conn: &Connection, mapping: &BTreeMap<String, String>) -> Result<()> {
 }
 
 /// Refresh the union of old/new targets once for one transaction's sources.
-pub(crate) fn sync_sources(conn: &Connection, sources: &BTreeSet<String>) -> Result<()> {
+pub(crate) fn sync_sources(conn: &Connection, sources: &BTreeSet<String>) -> Result<DirtyTrees> {
     if !ready(conn) {
-        return crate::regenerate_reverse_links_tx(conn);
+        crate::regenerate_reverse_links_tx(conn)?;
+        let mut dirty_trees = DirtyTrees::default();
+        dirty_trees.mark_all();
+        dirty_trees.mark_connection_list();
+        return Ok(dirty_trees);
     }
     let mut changes = Changes::default();
     for at in sources {
         changes.resync(conn, at)?;
     }
     let changed = refresh_reverse(conn, &changes.affected)?;
-    write_stats(conn, sources.len(), changes.affected.len(), changed)
+    write_stats(conn, sources.len(), changes.affected.len(), changed)?;
+    Ok(changes.dirty_trees)
 }
 
 /// The Cards one structural write (move, insert, Side placement, delete, Citation key rename) changes,
@@ -346,6 +404,7 @@ pub(crate) fn sync_sources(conn: &Connection, sources: &BTreeSet<String>) -> Res
 /// the full regeneration.
 #[derive(Clone, Default)]
 pub(crate) struct Changes {
+    pub(crate) dirty_trees: DirtyTrees,
     /// Cards whose generated Reverse link or Term use sections may change.
     affected: BTreeSet<String>,
     /// Sources whose index rows were re-read, re-keyed or dropped.
@@ -355,6 +414,10 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
+    pub(crate) fn dirty_trees_mut(&mut self) -> &mut DirtyTrees {
+        &mut self.dirty_trees
+    }
+
     /// Re-read the index rows of the Card at `at` from its stored body; the Cards it linked before
     /// and links now need a refresh.
     pub(crate) fn resync(&mut self, conn: &Connection, at: &str) -> Result<()> {
@@ -362,10 +425,15 @@ impl Changes {
             return Ok(());
         }
         let card = crate::load_card(conn, at)?;
+        let at = card.address.as_str();
         let old = source_rows(conn, at)?;
         let new = rows(&card)?;
-        self.affected
-            .extend(old.iter().chain(&new).map(|r| r.2.clone()));
+        let targets: BTreeSet<_> = old.iter().chain(&new).map(|r| r.2.as_str()).collect();
+        self.dirty_trees.collect_card(conn, at)?;
+        for target in targets {
+            self.dirty_trees.collect_card(conn, target)?;
+            self.affected.insert(target.to_string());
+        }
         self.affected.insert(at.to_string());
         self.sources.insert(at.to_string());
         if old != new {
@@ -390,14 +458,39 @@ impl Changes {
         self.rewritten_chart_sources.insert(at.to_string());
     }
 
+    /// The Cards that cite a retiring Card may display a Broken Link after the delete.
+    pub(crate) fn collect_inbound_trees(
+        &mut self,
+        conn: &Connection,
+        deleted: &BTreeSet<String>,
+    ) -> Result<()> {
+        if !ready(conn) {
+            return Ok(());
+        }
+        let mut spellings = BTreeSet::new();
+        for at in deleted {
+            spellings.extend(crate::coord::spellings(conn, at)?);
+        }
+        if !spellings.is_empty() {
+            let sources = rewrite_sources(conn, &spellings)?;
+            for source in sources.difference(deleted) {
+                self.dirty_trees.collect_card(conn, source)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Drop the rows of the Cards about to be deleted; the Cards they linked need a refresh.
     pub(crate) fn drop_sources(&mut self, conn: &Connection, deleted: &BTreeSet<String>) -> Result<()> {
         if !ready(conn) {
             return Ok(());
         }
         for at in deleted {
-            self.affected
-                .extend(source_rows(conn, at)?.into_iter().map(|r| r.2));
+            self.dirty_trees.collect_card(conn, at)?;
+            for (_, _, target, _) in source_rows(conn, at)? {
+                self.dirty_trees.collect_card(conn, &target)?;
+                self.affected.insert(target);
+            }
             conn.execute("DELETE FROM links WHERE source=?1", [at])?;
             if charts_ready(conn) {
                 conn.execute("DELETE FROM chart_links WHERE source=?1", [at])?;
@@ -450,10 +543,15 @@ impl Changes {
     }
 
     /// Refresh the gathered Cards once and advance the archive revision.
-    pub(crate) fn finish(self, conn: &Connection) -> Result<()> {
+    pub(crate) fn finish(mut self, conn: &Connection) -> Result<()> {
         if !ready(conn) {
             crate::regenerate_reverse_links_tx(conn)?;
-            return bump_revision(conn);
+            self.dirty_trees.mark_all();
+            self.dirty_trees.mark_connection_list();
+            return finish_content_write(conn, self.dirty_trees);
+        }
+        for at in &self.affected {
+            self.dirty_trees.collect_card(conn, at)?;
         }
         if charts_ready(conn) {
             for at in &self.rewritten_chart_sources {
@@ -471,7 +569,7 @@ impl Changes {
             crate::CARD_TEXT_READS.with(|count| count.set(reads));
             assert_eq!(report["ok"], true, "Link index after a structural write: {report}");
         }
-        bump_revision(conn)
+        finish_content_write(conn, self.dirty_trees)
     }
 }
 
@@ -771,10 +869,8 @@ pub(crate) fn command(reindex: bool) -> Result<()> {
             bail!("Link index is not initialized; run `zt up` first");
         }
         let tx = conn.transaction()?;
-        let before = check(&tx)?;
-        rebuild(&tx)?;
-        if before["ok"] != true {
-            bump_revision(&tx)?;
+        if check(&tx)?["ok"] != true {
+            rebuild_and_finish(&tx)?;
         }
         tx.commit()?;
     }

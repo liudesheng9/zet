@@ -351,11 +351,12 @@ function mapBookRows(book = 'B') {
 }
 
 function attachMapSubtree(state) {
-  state.connTreesRevision = state.revision;
-  state.connTrees = [{ tree: 'B~1', tree_id: 'tid-s1', title: 'First subtree', subtree_num: 1,
+  const trees = [{ tree: 'B~1', tree_id: 'tid-s1', title: 'First subtree', subtree_num: 1,
     attached_tree_id: 'tid-b', attached_to: 'B', workspace: 'human' }];
-  state.subtreesByBookId.set('tid-b', state.connTrees);
-  state.subtreeCountsByBookId.set('tid-b', 1);
+  state.connListing = { archiveId: state.archiveId, resetGen: state.resetGen, connectionListWrites: 1, trees };
+  state.connectionTreesById.set(trees[0].tree_id, trees[0]);
+  state.subtreesByParentId.set('tid-b', trees);
+  state.subtreeCountsByParentId.set('tid-b', 1);
 }
 
 function deferredResponse() {
@@ -436,6 +437,23 @@ function connectionStation(id, coord, parent, edge, fields = {}) {
 
 function asLegacyConnection(tree) {
   return { ...tree, root: tree.tree + '/0', placements: tree.coordinates };
+}
+
+function m6ConnectionTree(key, parent = null, subtreeNum = null, workspace = 'human', extraStations = []) {
+  const rootId = 'root-' + key;
+  const root = connectionStation(rootId, key + '/0', null, 'root', {
+    home_address: key, card_id: rootId, origin: 'native',
+    tree: key, tree_id: 'tid-' + key, host: key, host_workspace: workspace,
+  });
+  return integrationTree(key, 1, [root, ...extraStations], {
+    root_coord_id: rootId, tree_rev: 1, workspace, attached_tree_id: parent?.tree_id,
+    attached_to: parent?.tree, subtree_num: subtreeNum, mounted: extraStations.length, native: 0, connections: [],
+  });
+}
+
+function m6Place(tree, row) {
+  return { ...row, tree: tree.tree, tree_id: tree.tree_id, tree_role: tree.role,
+    host_workspace: tree.workspace, host_tree_rev: tree.tree_rev };
 }
 
 function constellationFixture(extraCards = 0) {
@@ -1412,7 +1430,7 @@ fn card_read_cache_prevents_rejection_race_and_reuses_places_superset() {
   let serverTitle = 'Before refresh';
   let treeReads = 0;
   const page = loadApp('state, route, refresh, readSelection, cardAt, cardWith, stepCard, preparedTrees, cardCache', {
-    AbortController, location,
+    AbortController, clearTimeout, location,
     history: { replaceState(_state, _title, hash) { if (hash) location.hash = hash; } },
     reportFailure: (message) => failures.push(message),
     async fetch(path) {
@@ -1445,12 +1463,13 @@ fn card_read_cache_prevents_rejection_race_and_reuses_places_superset() {
       return response;
     },
   }, `nav.arrive = nav.remember = showPending = renderAll = () => {};
-      renderTopbar = renderRail = renderStage = paintReader = paintLocks = () => {};
+      renderTopbar = renderRail = renderStage = paintReader = paintReaderMapDetails = paintLocks = () => {};
       toast = reportFailure;`);
   const { state, route, refresh, readSelection, cardAt, cardWith, stepCard, preparedTrees, cardCache } = page;
   const revision = (n) => {
-    Object.assign(state, { revision: n, overview: { revision: n }, card: null });
+    Object.assign(state, { revision: n, contentRevision: n, overview: { revision: n }, card: null });
     preparedTrees.set('bk', { generation: 0, archive_revision: n, byAddress: new Map(),
+      treeId: 'bk', rawTree: { archive_revision: n }, byCoord: new Map(), byCoordId: new Map(),
       preparedTree: { archive_revision: n } });
   };
   const select = () => readSelection({ kind: 'card', value: at }, new AbortController().signal);
@@ -1529,20 +1548,23 @@ fn card_read_cache_prevents_rejection_race_and_reuses_places_superset() {
   preparedTrees.delete('bk');
   serverRevision = 2;
   const beforeMove = count(at);
+  state.navigation = { pending: false };
+  await refresh({ revision: 2, trees: [{ tree: 'bk', root: 'bk', fingerprint: 'tree' }] });
   await route();
-  checks['navigation retries a cached old Card against the new archive'] = !failures.length && treeReads > 0
+  checks['navigation after the catalog moves reads the Card and Map at the new content revision'] = !failures.length && treeReads > 0
     && count(at) === beforeMove + 1 && state.card?.archive_revision === 2 && state.tree?.archive_revision === 2;
 
   serverRevision = undefined;
   revision(2);
-  // Keep the tree stamp and revision unchanged. Only the catalog fingerprint moves.
+  // Reconcile the selected reader when the catalog reports a new content revision.
   location.hash = '#/card/' + encodeURIComponent(at);
   preparedTrees.delete('bk');
   await route();
   const beforeRefresh = count(at);
   serverTitle = 'After refresh';
-  await refresh({ revision: 2, fingerprint: 'moved', trees: [{ tree: 'bk', root: 'bk', fingerprint: 'tree' }] });
-  checks['a fingerprint change reloads a Card at the same revision'] = count(at) === beforeRefresh + 1
+  serverRevision = 3;
+  await refresh({ revision: 3, content_revision: 3, fingerprint: 'moved', trees: [{ tree: 'bk', root: 'bk', fingerprint: 'tree' }] });
+  checks['a content revision change reloads the selected Card on a legacy catalog'] = count(at) === beforeRefresh + 1
     && state.card?.title === 'After refresh';
 
   revision(5);
@@ -1795,11 +1817,20 @@ fn archive_with_two_trees() -> tempfile::TempDir {
 }
 
 fn prints(app: &App) -> BTreeMap<String, String> {
-    get(app, "/api/overview", &[])["trees"]
+    let overview = get(app, "/api/overview", &[]);
+    let archive_id = overview["archive_id"].as_str().unwrap();
+    let reset_gen = overview["reset_gen"].as_u64().unwrap();
+    overview["trees"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|tree| (tree["tree"].as_str().unwrap().to_string(), tree["fingerprint"].as_str().unwrap_or_default().to_string()))
+        .map(|tree| {
+            let id = tree["tree_id"].as_str().unwrap();
+            let rev = tree["tree_rev"].as_u64().unwrap();
+            let fingerprint = tree["fingerprint"].as_str().unwrap();
+            assert_eq!(fingerprint, format!("{archive_id}:{reset_gen}:{id}:{rev}"));
+            (tree["tree"].as_str().unwrap().to_string(), fingerprint.to_string())
+        })
         .collect()
 }
 
@@ -1865,7 +1896,6 @@ fn a_tree_fingerprint_moves_only_with_its_own_summaries() {
     let app = app_at(root);
     let first = prints(&app);
     assert_eq!(first.len(), 2);
-    assert!(first.values().all(|print| print.len() == 24), "{first:?}");
     let edit = |at: &str, text: &str| {
         ops::edit(root, crate::Access::Owner, at, Some(text), TypeChange::default(), None).unwrap();
     };
@@ -1904,22 +1934,22 @@ fn the_page_refetches_only_the_trees_whose_fingerprint_moved() {
     assert_eq!(out["older"], json!({ "graph": true, "fetch": [], "drop": [] }));
 }
 
-/// S5 (#243): `refresh()` reads the overview first and asks for the graph only when the rule says
-/// so; otherwise it fetches the changed trees and splices them in, and keeps the open tree unless
-/// its fingerprint moved.
+/// Refresh and polling share the scoped catalog update.
 #[test]
 fn refresh_splices_changed_trees_into_the_page() {
-    let refresh = &APP_JS[APP_JS.find("  function refresh(").unwrap()..];
+    let refresh = &APP_JS[APP_JS.find("  async function refresh(").unwrap()..];
     let refresh = &refresh[..refresh.find("\n  }\n").unwrap()];
+    let update = &APP_JS[APP_JS.find("  async function updateFromOverview(").unwrap()..];
+    let update = &update[..update.find("\n  }\n").unwrap()];
+    assert!(refresh.contains("updateFromOverview(overview, { followRemoved })"));
     for part in [
         "prunePreparedTrees(overview, prints);",
         "takeOverview(overview, prints);",
-        "state.prints = prints;",
+        "reconcileSelection({ changed, reset, followRemoved })",
     ] {
-        assert!(APP_JS.contains(part), "{part}");
+        assert!(update.contains(part), "{part}");
     }
-    assert!(refresh.contains("prunePreparedTrees(overview, prints);"), "{refresh}");
-    assert!(!refresh.contains("api('graph')"), "the graph is never fetched in refresh");
+    assert!(APP_JS.contains("state.prints = prints;"));
     assert!(!APP_JS.contains("api('graph')"), "the graph is never fetched on boot or refresh");
 }
 
@@ -2121,6 +2151,55 @@ fn topbar_bounds_breadcrumbs_for_a_deep_direct_chain() {
       && entries.map((node) => node.textContent).join() === 'B,…,/98,/99,/100'
       && entries.at(-1).classList.contains('cur'),
   };
+})()"#);
+}
+
+#[test]
+fn p0_07_literature_rename_to_longer_and_shorter_key_keeps_breadcrumb_abbrev() {
+    check_frontend(r#"(() => {
+  const checks = {};
+  for (const [before, after] of [['Old', 'LongerNewName'], ['LongName', 'S']]) {
+    const { page, element, nextFrame } = mapPage({
+      bindings: ', renderTopbar, prepareTree, setMapTree, stationSelection',
+    });
+    const { state, map, mapProbe } = page;
+    const parent = integrationTree(before, 1, mapBookRows(before));
+    const child = m6ConnectionTree(before + '~1', parent, 1);
+    const root = child.coordinates[0];
+    const card = integrationCard(root.home_address, child.tree, 1, {
+      card_id: root.card_id, places: [m6Place(child, root)],
+    });
+    const prepared = page.prepareTree(child);
+    state.overview = integrationOverview(1, parent, child);
+    state.overviewTreesById.set(parent.tree_id, parent);
+    page.setMapTree(prepared);
+    Object.assign(state, page.stationSelection(prepared, prepared.byCoordId.get(root.coord_id), card));
+
+    const breadcrumb = () => element('#trail').querySelector('.cur')?.textContent;
+    const mapLabel = () => mapProbe.els.get(root.coord_id)?.querySelector(`[data-address="${root.coord}"]`)
+      ?.querySelector('.addr-text')?.textContent;
+    page.renderTopbar();
+    map.render();
+    nextFrame();
+    assert.equal(breadcrumb(), '~1/0');
+    assert.equal(mapLabel(), '~1/0');
+
+    // The catalog takes the new Citation key under the same UUID. The child keeps its issued Handle.
+    const renamed = { ...parent, tree: after, root: after, archive_revision: 2 };
+    state.overview = integrationOverview(2, renamed, child);
+    state.overviewTreesById.set(parent.tree_id, renamed);
+    page.renderTopbar();
+    map.reset();
+    map.render();
+    nextFrame();
+    const crumbs = element('#trail').children;
+    checks[before + ' → ' + after + ' shows the renamed parent and the permanent ~1/0 root label'] =
+      crumbs.some((crumb) => crumb.textContent === after && crumb.getAttribute('href') === '#/card/' + after)
+      && breadcrumb() === '~1/0' && element('#trail').querySelector('.cur').getAttribute('title') === root.coord;
+    checks[before + ' → ' + after + ' keeps the ~1/0 Map stamp with its permanent copy address'] =
+      mapLabel() === '~1/0';
+  }
+  return checks;
 })()"#);
 }
 
@@ -2964,13 +3043,160 @@ fn m3_repeated_foreign_mount_uses_the_host_inbound_index_past_reader_cap() {
 }
 
 #[test]
+fn m5_api_propagates_abort_error_during_json_decode() {
+    check_frontend(r#"await (async () => {
+  const controller = new AbortController();
+  const aborted = new DOMException('Body read aborted', 'AbortError');
+  const { api } = loadApp('api', {
+    fetch: async (_path, { signal }) => ({
+      ok: true, status: 200,
+      json: async () => {
+        if (!signal) throw new SyntaxError('Malformed JSON');
+        controller.abort(aborted);
+        throw signal.reason;
+      },
+    }),
+  });
+  const path = 'card?at=B%2F1&places=1';
+  return {
+    'api preserves an AbortError from JSON decoding':
+      await api(path, undefined, controller.signal).then(() => false, (error) => error === aborted),
+    'api rejects malformed JSON on HTTP 200': await api(path).then(() => false, () => true),
+  };
+})()"#);
+}
+
+#[test]
+fn m5_reader_renders_immediately_without_waiting_for_tree_map() {
+    check_frontend(r#"await (async () => {
+  const book = integrationTree('B', 1, mapBookRows(), { reset_gen: 0, tree_rev: 1 });
+  const filing = { ...book.coordinates[1], tree: book.tree, tree_id: book.tree_id,
+    tree_role: book.role, host_tree_rev: book.tree_rev };
+  const at = filing.home_address, hash = '#/card/' + encodeURIComponent(at);
+  const title = 'Card from the fast read';
+  const card = integrationCard(at, book.tree, book.archive_revision, {
+    card_id: filing.card_id, kind: 'regular', context: 'regular', title, body: '',
+    reset_gen: book.reset_gen, places: [filing],
+  });
+  const cardReply = deferredResponse(), treeReply = deferredResponse();
+  const dom = integrationPage(({ endpoint }) => {
+    if (endpoint === 'card') return cardReply.promise;
+    if (endpoint === 'tree') return treeReply.promise;
+    throw new Error('Unexpected navigation request: ' + endpoint);
+  }, {
+    globals: {
+      ZtLock: { activeLock: () => null, refusalText: () => null, writeGate: () => ({ allowed: true }), cardState: () => null },
+    },
+    setup: `
+      paintReader = renderReader;
+      wireMarkdown = paintDistant = requestDistant = () => {};
+    `,
+  });
+  dom.catalog({ ...integrationOverview(book.archive_revision, book), reset_gen: book.reset_gen });
+  const { state } = dom.page;
+  const reader = dom.element('#reader');
+  const showsTitle = () => reader.querySelector('h1.title')?.children.includes(title) === true;
+  const navigation = dom.go(hash);
+  await new Promise(setImmediate);
+  const requested = (path) => dom.requests.some((request) => request.path === path);
+  const parallelReads = requested('/api/card?at=' + encodeURIComponent(at) + '&places=1')
+    && requested('/api/tree?id=' + book.tree);
+
+  cardReply.resolve(frontendResponse(card));
+  // Drain the Card continuation while the Tree response is still held.
+  await new Promise(setImmediate);
+  const earlyCommit = state.card?.address === at && state.routeHash === hash;
+  const earlyRender = showsTitle();
+
+  treeReply.resolve(frontendResponse(book));
+  await navigation;
+  await new Promise(setImmediate);
+  return {
+    'the Card with Places and speculative Tree requests overlap': parallelReads,
+    'the Reader commits the Card while the Map Tree is pending': earlyCommit,
+    'the Reader renders the Card title while the Map Tree is pending': earlyRender,
+    'the late Tree attaches its outline and keeps the selected Card visible': state.tree?.tree_id === book.tree_id
+      && state.outline?.card.has(filing.coord_id) && state.card?.address === at && showsTitle()
+      && dom.element('#toasts').children.length === 0,
+  };
+})()"#);
+}
+
+#[test]
+fn p0_06_failed_deferred_map_clears_station_pending() {
+    check_frontend(r#"await (async () => {
+  const book = integrationTree('B', 1, mapBookRows());
+  const filing = m6Place(book, book.coordinates[1]);
+  const mount = connectionStation('mount', 'B~1/1', 'root-B~1', 'direct', {
+    home_address: filing.home_address, card_id: filing.card_id, is_filing: false, can_edit_card: true,
+  });
+  const host = m6ConnectionTree('B~1', book, 1, 'human', [mount]);
+  const card = integrationCard(filing.home_address, book.tree, 1, {
+    card_id: filing.card_id, kind: 'regular', context: 'regular', title: 'Mounted Card', body: '',
+    places: [filing, m6Place(host, mount)],
+  });
+  const mapReplies = [deferredResponse(), deferredResponse()];
+  const warnings = [];
+  let attempts = 0;
+  const dom = integrationPage(({ endpoint, query }) => {
+    if (endpoint === 'resolve') return frontendResponse({
+      exists: true, coord_id: mount.coord_id, card_id: mount.card_id, status: 'live', address: mount.home_address,
+      host_tree: host.tree, host_tree_id: host.tree_id, host_role: host.role, archive_revision: 1,
+    });
+    if (endpoint === 'card') return frontendResponse(card);
+    if (endpoint === 'tree') {
+      assert.equal(query.get('id'), host.tree);
+      assert.equal(query.get('view'), 'stations');
+      return mapReplies[attempts++].promise;
+    }
+    throw new Error('Unexpected navigation request: ' + endpoint);
+  }, {
+    bindings: ', actionSubject, available',
+    globals: {
+      console: { warn: (...args) => warnings.push(args) },
+      ZtLock: { activeLock: () => null, refusalText: () => null, writeGate: () => ({ allowed: true }), cardState: () => null },
+    },
+    setup: `
+      paintReader = renderReader;
+      wireMarkdown = paintDistant = requestDistant = () => {};
+    `,
+  });
+  dom.catalog(integrationOverview(1, book, host));
+  const { state, actionSubject, available, CONN } = dom.page;
+  const reader = dom.element('#reader');
+  const showsCard = () => reader.querySelector('h1.title')?.children.includes(card.title);
+  const editButton = () => reader.querySelectorAll('button').find((button) => button.children.includes('Edit'));
+  const hash = CONN.stationHash(mount.coord_id);
+  const navigation = dom.go(hash);
+  await new Promise(setImmediate);
+  const renderedCard = state.card, body = reader.querySelector('.md');
+  const waitedWithCard = attempts === 1 && state.stationPending === true && showsCard() && editButton()?.hasAttribute('disabled');
+  mapReplies[0].resolve(frontendResponse({ error: 'Unavailable' }, 503));
+  await new Promise(setImmediate);
+  const retriedWithCard = attempts === 2 && state.stationPending === true && showsCard();
+  mapReplies[1].resolve(frontendResponse({ error: 'Still unavailable' }, 503));
+  await navigation;
+  return {
+    'the Reader shows the Card during the speculative read and the single retry': waitedWithCard && retriedWithCard,
+    'both 503s leave the same Reader Card and body visible and clear the pending flag':
+      attempts === 2 && state.stationPending === false && state.card === renderedCard && showsCard()
+      && !!body && reader.querySelector('.md') === body && state.routeHash === hash,
+    'Card actions resume at the selected coordinate and the Map failure is reported without an error toast':
+      actionSubject().station?.coord_id === mount.coord_id && available('card') && editButton()?.hasAttribute('disabled') === false
+      && reader.querySelector('p[role="status"]')?.textContent === 'The Map could not load for this coordinate.'
+      && warnings.length === 1 && warnings[0][1].status === 503 && dom.element('#toasts').children.length === 0,
+  };
+})()"#);
+}
+
+#[test]
 fn integration_generation_guards_block_late_reads_across_caches_and_refresh() {
     check_frontend(r#"await (async () => {
   const checks = {};
   const book = integrationTree('bk', 1, mapBookRows('bk'));
-  const overview = integrationOverview(1, book);
-  const staleOverview = { ...overview, fingerprint: 'held overview' };
-  const staleListing = { archive_revision: 1, trees: [integrationTree('bk~1', 1)] };
+  const overview = { ...integrationOverview(1, book), content_revision: 1, connection_list_writes: 0 };
+  const staleOverview = { ...overview, fingerprint: 'held overview', connection_list_writes: 1 };
+  const staleListing = { archive_revision: 1, connection_list_writes: 1, trees: [integrationTree('bk~1', 1)] };
   const cardReply = deferredResponse();
   const withPlacesReply = deferredResponse();
   const treeReply = deferredResponse();
@@ -3024,8 +3250,9 @@ fn integration_generation_guards_block_late_reads_across_caches_and_refresh() {
     cardCache, state, spanMark, actionSubject } = dom.page;
   dom.catalog(overview);
   const savedOverview = state.overview;
-  const savedListing = [], savedCard = integrationCard('bk/3', 'bk', 1);
-  Object.assign(state, { connTrees: savedListing, card: savedCard });
+  const savedListing = { archiveId: null, resetGen: 0, connectionListWrites: 0, trees: [] };
+  const savedCard = integrationCard('bk/3', 'bk', 1);
+  Object.assign(state, { connListing: savedListing, card: savedCard });
   await readTree('warm', 1);
   await cardAt('bk/3');
   askPlaces('warm/1');
@@ -3077,26 +3304,26 @@ fn integration_generation_guards_block_late_reads_across_caches_and_refresh() {
   overviewReply.resolve(frontendResponse(staleOverview));
   await oldRefresh;
   checks['a pre-write overview cannot publish a catalog or change the reader'] =
-    state.overview === savedOverview && state.connTrees === savedListing && state.card === savedCard;
+    state.overview === savedOverview && state.connListing === savedListing && state.card === savedCard;
 
-  // Hold the second refresh after it has started the listing and reread the selected Card.
+  // Hold the listing after refresh has accepted the new overview.
   dom.catalog(overview);
   await dom.go('#/card/bk%2F3');
-  const currentOverview = state.overview, currentCard = state.card, currentListing = state.connTrees;
+  const currentCard = state.card, currentListing = state.connListing;
   const beforeRefresh = dom.requests.length;
   cardTitle = 'Stale refresh Card';
   holdListing = true;
   const lateRefresh = refresh(staleOverview);
   await new Promise(setImmediate);
   const refreshRequests = dom.requests.slice(beforeRefresh);
-  assert.ok(refreshRequests.some((req) => req.body?.tool === 'list_connection_trees')
-    && refreshRequests.some((req) => req.endpoint === 'card' && req.query.get('at') === 'bk/3'),
-    'the listing is held while refresh rereads the selected Card');
+  assert.ok(state.overview === staleOverview && refreshRequests.some((req) => req.body?.tool === 'list_connection_trees')
+    && !refreshRequests.some((req) => req.endpoint === 'card'),
+    'the catalog publishes independently of the listing and keeps the selected Card');
   await edit();
   listingReply.resolve(frontendResponse(staleListing));
   await lateRefresh.catch(() => {});
-  checks['a late listing cannot publish the refresh catalog or its reread Card'] =
-    state.overview === currentOverview && state.connTrees === currentListing && state.card === currentCard;
+  checks['a pre-write listing cannot replace the warm listing or the selected Card after the write'] =
+    state.overview === staleOverview && state.connListing === currentListing && state.card === currentCard;
 
   routing = true;
   const reader = dom.element('#reader');
@@ -3150,24 +3377,27 @@ fn integration_generation_guards_block_late_reads_across_caches_and_refresh() {
 }
 
 #[test]
-fn integration_refresh_retries_archive_moved_with_a_fresh_prepared_tree() {
+fn integration_refresh_retries_a_map_from_before_the_selected_tree_edit() {
     check_frontend(r#"await (async () => {
-  const book = integrationTree('B', 1, mapBookRows());
+  const book = integrationTree('B', 1, mapBookRows(), { tree_rev: 1 });
+  const edited = { ...book, archive_revision: 2, tree_rev: 2, title: 'Fresh tree' };
   const overview = integrationOverview(1, book);
-  const changed = { ...overview, fingerprint: 'changed overview' };
+  const changed = integrationOverview(2, edited);
   let refreshing = false;
-  let placeReads = 0;
+  let mapReads = 0;
   const dom = integrationPage(({ endpoint, body }) => {
     switch (endpoint) {
-      case 'overview': return frontendResponse(changed);
-      case 'tree': return frontendResponse(refreshing ? { ...book, title: 'Fresh tree' } : book);
-      case 'card': return frontendResponse(integrationCard('B/2', 'B', 1, {
-        card_id: 'c2', places: refreshing ? undefined : [],
-      }));
+      case 'tree': return frontendResponse(refreshing && ++mapReads > 1 ? edited : book);
+      case 'card': {
+        const tree = refreshing ? edited : book;
+        return frontendResponse(integrationCard('B/2', 'B', tree.archive_revision, {
+          card_id: 'c2', places: [{ ...book.coordinates[2], tree: 'B', tree_id: book.tree_id,
+            tree_role: book.role, host_tree_rev: tree.tree_rev }],
+        }));
+      }
       case 'connection':
-        if (body.tool === 'list_connection_trees') return frontendResponse({ trees: [], archive_revision: 1 });
-        assert.equal(body.tool, 'list_coordinates');
-        return frontendResponse({ coordinates: [], archive_revision: ++placeReads === 1 ? 0 : 1 });
+        assert.equal(body.tool, 'list_connection_trees');
+        return frontendResponse({ trees: [], archive_revision: 2 });
       case 'spreads': return frontendResponse(null);
       default: throw new Error('Unexpected refresh request: ' + endpoint);
     }
@@ -3180,14 +3410,13 @@ fn integration_refresh_retries_archive_moved_with_a_fresh_prepared_tree() {
   dom.requests.length = 0;
   refreshing = true;
   await refresh(changed);
-  const reads = dom.requests.filter((req) => ['overview', 'tree', 'card'].includes(req.endpoint)
-    || req.body?.tool === 'list_coordinates');
+  const reads = dom.requests.filter((req) => ['overview', 'tree', 'card'].includes(req.endpoint));
   const fresh = preparedTrees.get('B');
   return {
-    'refresh uses the warm tree on attempt zero and fetches it on retry':
-      reads.map((req) => req.body?.tool ?? req.endpoint).join() === 'card,list_coordinates,overview,card,tree,list_coordinates',
-    'the retry replaces the same-revision prepared tree and commits a coherent reader':
-      fresh !== warm && fresh?.archive_revision === 1 && fresh.rawTree.title === 'Fresh tree'
+    'refresh rereads the Card once and retries the Map when its tree revision is older':
+      reads.map((req) => req.endpoint).join() === 'card,tree,tree',
+    'the retry caches the edited tree and attaches it to the reader':
+      fresh !== warm && fresh?.rawTree.tree_rev === 2 && fresh.rawTree.title === 'Fresh tree'
       && state.tree?.title === 'Fresh tree' && state.overview?.fingerprint === changed.fingerprint
       && state.card?.address === 'B/2' && state.routeHash === '#/card/B%2F2'
       && state.navigation.pending === false && dom.element('#toasts').children.length === 0,
@@ -3220,7 +3449,7 @@ fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
   const book = (rev) => integrationTree('B', rev, mapBookRows());
   const topic = (rev) => integrationTree('0', rev, [mapCoordinate('topic-root', '0/0', null, 'root'), promoted]);
   const host = (rev) => integrationTree('B~1', rev, rows(rev), {
-    ...attachment, root_coord_id: 's-root', mounted: rev === 1 ? 2 : 5, native: 1, connections: edges,
+    ...attachment, tree_rev: rev, root_coord_id: 's-root', mounted: rev === 1 ? 2 : 5, native: 1, connections: edges,
   });
   // The station view sends the flat rows and edge endpoints and leaves the compatibility aliases to the client.
   const projection = (rev) => {
@@ -3235,7 +3464,8 @@ fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
   const cardAtAddress = (at, rev) => {
     if (at === 'B~1#2' || at === '0/1') return integrationCard('0/1', '0', rev, { places: [promoted] });
     const tree = at.startsWith('B~1') ? 'B~1' : 'B';
-    const places = [...book(rev).coordinates, ...rows(rev)].filter((row) => row.home_address === at);
+    const places = [...book(rev).coordinates, ...rows(rev).map((row) => ({ ...row, host_tree_rev: rev }))]
+      .filter((row) => row.home_address === at);
     return integrationCard(at, tree, rev, { card_id: places[0]?.card_id ?? at, places });
   };
   let revision = 1;
@@ -3261,7 +3491,9 @@ fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
       }
       case 'connection':
         if (body.tool === 'get_connection_tree') return frontendResponse(legacyHost(revision));
-        if (body.tool === 'list_connection_trees') return frontendResponse({ trees: [host(revision)], archive_revision: revision });
+        if (body.tool === 'list_connection_trees') return frontendResponse({
+          trees: [host(revision)], archive_revision: revision, connection_list_writes: revision,
+        });
         assert.equal(body.tool, 'list_coordinates');
         if (body.args.at?.startsWith('place:')) return frontendResponse({ coordinates: rows(revision), archive_revision: revision });
         {
@@ -3287,7 +3519,8 @@ fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
   const cardLoads = () => requests.filter((req) => req.endpoint === 'card');
   const usesTool = (tool) => requests.some((req) => req.body?.tool === tool);
   const reset = () => { requests.length = 0; builds.length = 0; };
-  const catalog = () => integrationOverview(revision, book(revision), host(revision), topic(revision));
+  const catalog = () => ({ ...integrationOverview(revision, book(revision), host(revision), topic(revision)),
+    connection_list_writes: revision });
   dom.catalog(catalog());
   await dom.go('#/card/B');
   assert.equal(state.card?.address, 'B', 'warm the book through its ordinary route');
@@ -3335,9 +3568,9 @@ fn integration_unified_prepared_trees_and_routes_abc_warm_and_cold() {
   const missed = !cachedTree('B~1', revision);
   reset();
   await dom.go('#/conn/B~1');
-  checks['unchanged filing fingerprints cannot promote a Connection entry across revisions'] =
+  checks['a changed Connection tree revision invalidates its entry even when the filing fingerprint is unchanged'] =
     missed && treeLoads().some((req) => req.path === '/api/tree?id=B~1&view=stations')
-    && preparedTrees.get('B~1')?.archive_revision === revision;
+    && preparedTrees.get('B~1')?.rawTree.tree_rev === revision;
   reset();
   await dom.go('#/place/s-miss');
   checks['a warm Missing station needs no Card, host, outline, or coordinate lookup'] =
@@ -3587,23 +3820,23 @@ fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
   checks['an explicit root filing cannot authorize refiling'] = !refileOffered();
 
   let revision = 1;
-  const attachment = { attached_tree_id: 'tid-B', attached_to: 'B' };
   const subtree = (n, workspace) => integrationTree('B~' + n, revision, [
     connectionStation('s' + n + '-root', 'B~' + n + '/0', null, 'root', {
       home_address: 'B~' + n, card_id: 'B~' + n, origin: 'native', tree: 'B~' + n, tree_id: 'tid-B~' + n,
       host: 'B~' + n, host_workspace: workspace,
     }),
-  ], { ...attachment, workspace, subtree_num: n, root_coord_id: 's' + n + '-root', mounted: 0, native: 0, connections: [] });
+  ], { attached_tree_id: 'tid-B', attached_to: revision === 1 ? 'B' : 'Renamed', tree_rev: 1,
+    workspace, subtree_num: n, root_coord_id: 's' + n + '-root', mounted: 0, native: 0, connections: [] });
   const catalog = () => {
-    const name = revision < 3 ? 'B' : 'Renamed';
+    const name = revision === 1 ? 'B' : 'Renamed';
     const fields = { tree_id: 'tid-B', crossings: revision === 1 ? { 'tid-B~2': subtree(2, 'agent') } : {} };
     const book = integrationTree(name, revision, mapBookRows(name), fields);
-    const trees = revision < 3 ? [book] : [book, integrationTree('B', revision, mapBookRows(), { tree_id: 'decoy-book' })];
-    return integrationOverview(revision, ...trees);
+    const trees = revision === 1 ? [book] : [book, integrationTree('B', revision, mapBookRows(), { tree_id: 'decoy-book' })];
+    return { ...integrationOverview(revision, ...trees, ...listing().trees), connection_list_writes: revision };
   };
   const listing = () => {
     const trees = revision === 1 ? [subtree(1, 'human'), subtree(2, 'agent')] : revision === 2 ? [subtree(1, 'human')] : [];
-    return { archive_revision: revision, trees };
+    return { archive_revision: revision, connection_list_writes: revision, trees };
   };
   const appearances = [], newBooks = [];
   const staleListing = deferredResponse(), coherentListing = deferredResponse();
@@ -3666,12 +3899,12 @@ fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
     bindings: ', setMapTree, deleteTree',
     globals: {
       registerAppearance: (tree) => appearances.push(tree.tree),
-      recordNewBook: (book, workspace) => newBooks.push([book.id, book.key, book.revision, workspace]),
+      recordNewBook: (parent, workspace) => newBooks.push([parent.id, parent.key, parent.root, parent.role, workspace]),
     },
     setup: `
       const registerTree = rememberTreeResponse;
       rememberTreeResponse = (tree) => { registerAppearance(tree); return registerTree(tree); };
-      renderStage = () => { renderSubtreeSwitcher(literatureContext()); renderCrossingSource(); };
+      renderStage = () => { renderSubtreeSwitcher(parentTreeContext()); renderCrossingSource(); };
       confirmPlan = async () => true;
       newConnectionTree = async (book) => recordNewBook(book, state.workspace);
     `,
@@ -3742,40 +3975,43 @@ fn integration_known_places_permissions_switcher_cabinet_and_appearance_once() {
     sameTabs() && active() === 'B~2' && state.workspace === 'agent'
     && state.conn?.stationId === 's2-root' && !siblingTab.classList.contains('pending-target')
     && dom.element('#workspace-switch').querySelector('button.agent[aria-selected="true"]') != null
-    && !drawers.querySelector('[data-subtree="B~2"]') && !drawers.querySelector('[data-subtree="B~1"]');
+    && !drawers.querySelector('[data-subtree="B~2"]') && !drawers.querySelector('[data-subtree="B~1"]')
+    && !!dom.element('#connection-drawers').querySelector('[data-tree="B~2"].on');
   const add = switcher.querySelector('button.add');
-  const currentHost = state.conn?.tree;
-  if (currentHost && add) {
+  const currentParent = state.overviewTreesById.get('tid-B');
+  if (currentParent && add) {
     // The click observes a newer attachment context before a render can replace the button.
-    state.conn.tree = { ...currentHost, attached_to: 'Renamed', archive_revision: 2 };
+    state.overviewTreesById.set('tid-B', { ...currentParent, tree: 'Renamed', root: 'Renamed' });
     add.emit('click');
-    state.conn.tree = currentHost;
+    state.overviewTreesById.set('tid-B', currentParent);
   }
-  checks['New subtree reads the latest book identity, name, revision, and workspace on click'] =
-    JSON.stringify(newBooks) === JSON.stringify([['tid-B', 'Renamed', 2, 'agent']]);
+  checks['New subtree reads the latest parent identity, key, root, role, and workspace on click'] =
+    JSON.stringify(newBooks) === JSON.stringify([['tid-B', 'Renamed', 'Renamed', 'literature', 'agent']]);
 
   await dom.go('#/conn/B~1');
   assert.equal(state.conn?.tree.tree, 'B~1');
   const sibling = { ...subtree(2, 'agent'), root: 'B~2' };
   state.crossSourceTreeId = sibling.tree_id;
-  const beforeDeletion = state.connTrees;
+  const beforeDeletion = state.connListing;
+  const survivingHost = state.conn?.tree;
   const deletingSibling = deleteTree(sibling);
   await new Promise(setImmediate);
   renderCrossingSource();
   checks['a sibling delete acknowledgment retains the crossing source until listing confirmation'] =
-    revision === 2 && deletionListings === 1 && state.connTrees === beforeDeletion && state.crossSourceTreeId === sibling.tree_id;
-  // This listing omits the sibling, but it belongs to the revision before the delete.
-  staleListing.resolve(frontendResponse({ ...listing(), archive_revision: 1 }));
-  await new Promise(setImmediate);
-  renderCrossingSource();
-  checks['a mismatched listing cannot clear the selected crossing source'] =
-    deletionListings === 2 && state.connTreesRevision === 1 && state.connTrees === beforeDeletion
-    && state.crossSourceTreeId === sibling.tree_id;
-  coherentListing.resolve(frontendResponse(listing()));
+    revision === 2 && deletionListings === 1 && state.connListing === beforeDeletion && state.crossSourceTreeId === sibling.tree_id;
+  // A response older than the warm listing cannot replace it.
+  staleListing.resolve(frontendResponse({ ...listing(), connection_list_writes: 0 }));
   await deletingSibling;
-  checks['the coherent listing clears the deleted crossing source and keeps the surviving subtree selected'] =
-    state.connTreesRevision === 2 && state.connTrees.every((tree) => tree.tree_id !== sibling.tree_id)
-    && state.crossSourceTreeId === null && state.conn?.tree.tree === 'B~1' && state.conn.tree.archive_revision === 2
+  renderCrossingSource();
+  checks['an older listing counter cannot clear the selected crossing source'] =
+    state.connListing === beforeDeletion && state.crossSourceTreeId === sibling.tree_id;
+  const retry = refresh(catalog());
+  assert.equal(deletionListings, 2);
+  coherentListing.resolve(frontendResponse(listing()));
+  await retry;
+  checks['the newer listing clears the deleted crossing source and keeps the unchanged host selected'] =
+    state.connListing.connectionListWrites === 2 && state.connListing.trees.every((tree) => tree.tree_id !== sibling.tree_id)
+    && state.crossSourceTreeId === null && state.conn?.tree === survivingHost
     && state.card?.address === 'B~1' && active() === 'B~1';
 
   const deletingActive = state.conn?.tree.tree_id === 'tid-B~1';
@@ -3877,7 +4113,7 @@ fn integration_appearance_clicks_patch_mounted_cards_and_keep_warm_books() {
     },
     setup: `
       paintReader = renderReader;
-      renderStage = () => { if (state.mode === 'map') map.render(); renderSubtreeSwitcher(literatureContext()); };
+      renderStage = () => { if (state.mode === 'map') map.render(); renderSubtreeSwitcher(parentTreeContext()); };
       buildSafeSvg = (markup) => markup ? svg('svg', {}) : null;
       const paintFace = applyCardAppearance;
       applyCardAppearance = (el, ...args) => {
@@ -4074,7 +4310,7 @@ fn integration_poll_uses_lightweight_appearance_and_spread_reads_until_reset() {
   const star = { style_id: 'star', name: 'Star', svg: '<svg/>' };
   const styles = () => appearanceWrites && !resetGen ? { star } : {};
   const book = () => ({ ...integrationTree('B', revision, mapBookRows()), content_revision: 1 });
-  const overview = () => ({ ...integrationOverview(revision, book()), content_revision: 1,
+  const overview = () => ({ ...integrationOverview(revision, book()), content_revision: 1, connection_list_writes: 0,
     appearance_writes: appearanceWrites, spread_writes: spreadWrites, reset_gen: resetGen, locks: 'unchanged', styles: styles(),
     features: { search: !appearanceWrites, ask: true, reply: true } });
   const dom = integrationPage(({ endpoint, body, query }) => {
@@ -4084,11 +4320,11 @@ fn integration_poll_uses_lightweight_appearance_and_spread_reads_until_reset() {
       case 'styles':
         assert.equal(query.get('bindings'), '1');
         return frontendResponse({ styles: styles(), card_styles: activeBindings, tree_styles: {},
-          archive_revision: revision, content_revision: 1, appearance_writes: appearanceWrites });
+          archive_revision: revision, reset_gen: resetGen, appearance_writes: appearanceWrites });
       case 'spreads': return frontendResponse({ current: 'open', spreads: [{ id: 'open', name: 'Spread ' + spreadWrites, cards: [] }] });
       case 'connection':
         assert.equal(body.tool, 'list_connection_trees');
-        return frontendResponse({ trees: [], archive_revision: revision, content_revision: 1 });
+        return frontendResponse({ trees: [], archive_revision: revision, connection_list_writes: 0, reset_gen: resetGen });
       default: throw new Error('Unexpected poll request: ' + endpoint);
     }
   }, {
@@ -4116,7 +4352,7 @@ fn integration_poll_uses_lightweight_appearance_and_spread_reads_until_reset() {
   const poll = async (paths) => {
     const from = dom.requests.length;
     await watchForChanges();
-    assert.equal(dom.requests.slice(from).map((request) => request.path).join(), paths);
+    assert.deepEqual(dom.requests.slice(from).map((request) => request.path).sort(), paths.split(',').sort());
   };
   revision++; appearanceWrites++;
   await poll('/api/overview,/api/styles?bindings=1');
@@ -4137,9 +4373,11 @@ fn integration_poll_uses_lightweight_appearance_and_spread_reads_until_reset() {
   appearance.deleted.add('obsolete');
   resetGen++;
   // Raw SQL recovery can bump reset_gen with all other stamps unchanged.
-  await poll('/api/overview,/api/connection,/api/spreads,/api/styles?bindings=1');
+  await poll('/api/overview,/api/connection,/api/styles?bindings=1,/api/spreads');
   checks['a reset clears appearance, prepared Trees, and rendered Markdown even at the same revision'] =
-    state.resetGen === 1 && appearance.revision === revision && appearance.appearanceWrites === appearanceWrites
+    state.resetGen === 1 && appearance.bindingsComplete && appearance.bindingResetGen === 1
+    && appearance.revision === revision && appearance.appearanceWrites === appearanceWrites
+    && state.connListing?.resetGen === 1
     && appearance.definitions.size === 0 && appearance.cardBindings.size === 0 && appearance.treeBindings.size === 0
     && appearance.deleted.size === 0 && preparedTrees.size === 0 && renderedCards.size === 0;
   return checks;
@@ -4163,6 +4401,7 @@ fn integration_delayed_appearance_post_cannot_overwrite_newer_poll() {
   let bindingReads = 0;
   const dom = integrationPage(({ path }) => {
     if (path === '/api/overview') return frontendResponse(overview(12, 3));
+    if (path === '/api/connection') return frontendResponse({ trees: [], archive_revision: 12 });
     assert.equal(path, '/api/styles?bindings=1');
     if (++bindingReads === 1) return frontendResponse(bindings(10, 1, ['paper']));
     if (bindingReads === 2) return failed.promise;
@@ -4173,6 +4412,7 @@ fn integration_delayed_appearance_post_cannot_overwrite_newer_poll() {
   assert.equal(await syncAppearanceBindings(), true);
   state.card = { card_id: 'original', style_ids: ['paper'] };
   state.navigation = { pending: false };
+  state.spreadWrites = 0;
   state.spreadsNeedsSync = false;
 
   const poll = watchForChanges();
@@ -4194,6 +4434,7 @@ fn integration_delayed_appearance_post_cannot_overwrite_newer_poll() {
     'delayed card and create replies leave the newer poll and current binding intact': pollSurvived,
     'the next poll retries the failed snapshot and applies the newer bindings':
       dom.requests.slice(from).map(({ path }) => path).join() === '/api/overview,/api/styles?bindings=1'
+      && appearance.bindingsComplete && appearance.bindingResetGen === 0
       && appearance.revision === 12 && appearance.appearanceWrites === 3 && state.appearanceWrites === 3
       && state.overview.appearance_writes === 3 && appearance.cardBindings.get('original')?.length === 0
       && state.card.style_ids.length === 0,
@@ -4317,7 +4558,8 @@ fn integration_late_bindings_cannot_undo_a_newer_style_library() {
   return {
     'an R11 binding, update, or create cannot undo an R12 library deletion or lower the baseline': deletionSurvived,
     'bindings from the previous archive cannot cross a reset at the same content revision':
-      await fromOldArchive === false && appearance.definitions.size === 0 && appearance.definitionBaseline === 9,
+      await fromOldArchive === false && !appearance.bindingsComplete && appearance.bindingResetGen === null
+      && appearance.definitions.size === 0 && appearance.definitionBaseline === 9,
   };
 })()"#);
 }
@@ -4338,6 +4580,8 @@ fn integration_spreads_retry_failed_loads_and_drop_previous_archive_edits() {
     switch (endpoint) {
       case 'overview': return frontendResponse(overview());
       case 'connection': return frontendResponse({ trees: [], archive_revision: 1, content_revision: 1 });
+      case 'styles': return frontendResponse({ styles: {}, card_styles: {}, tree_styles: {},
+        archive_revision: 1, appearance_writes: 0, reset_gen: resetGen });
       case 'spreads':
         if (body) return oldSave.promise;
         return failRead ? frontendResponse({ error: 'Disconnected' }, 503) : frontendResponse(documentAt());
@@ -4404,12 +4648,15 @@ fn integration_tree_and_resolve_reads_follow_content_revision() {
       case 'overview': return laterCatalog.promise;
       case 'tree': return frontendResponse(tree(2));
       case 'connection': return frontendResponse({ trees: [], archive_revision: 2, content_revision: 2 });
+      case 'styles': return frontendResponse({ styles: {}, card_styles: {}, tree_styles: {},
+        archive_revision: 2, appearance_writes: 0, reset_gen: 0 });
       case 'spreads': return frontendResponse({ current: null, spreads: [] });
       case 'resolve': return query.get('ats') === 'Other/1' ? resolveBatch.promise : obsoleteBatch.promise;
       default: throw new Error('Unexpected content request: ' + endpoint);
     }
-  }, { bindings: ', appearance, commitAppearance, hydrateNodes, lookupNode, localNodes, prepareTree' });
-  const { state, preparedTrees, readTree, lookupNode, localNodes, prepareTree, hydrateNodes, commitAppearance } = dom.page;
+  }, { bindings: ', appearance, commitAppearance, hydrateNodes, lookupNode, localNodes, prepareTree, watchForChanges' });
+  const { state, preparedTrees, readTree, lookupNode, localNodes, prepareTree, hydrateNodes, commitAppearance,
+    watchForChanges } = dom.page;
   dom.catalog(overview(1));
   state.navigation = { pending: true };
   state.prepared = prepareTree(tree(2));
@@ -4417,10 +4664,11 @@ fn integration_tree_and_resolve_reads_follow_content_revision() {
   state.prepared = null;
   const fromNewerTree = assert.rejects(readTree('B', 1), { code: 'archive_moved' });
   await new Promise(setImmediate);
+  const poll = watchForChanges();
   const waitingForCatalog = state.contentRevision === 1 && !preparedTrees.has('B')
     && dom.requests.some(({ endpoint }) => endpoint === 'overview');
   laterCatalog.resolve(frontendResponse(overview(2)));
-  await fromNewerTree;
+  await Promise.all([fromNewerTree, poll]);
   await readTree('B', 2);
   const warm = preparedTrees.get('B');
 
@@ -4448,18 +4696,17 @@ fn integration_tree_and_resolve_reads_follow_content_revision() {
 }
 
 #[test]
-fn integration_crossing_source_uses_the_listing_content_revision() {
+fn integration_crossing_source_uses_the_connection_listing_counter() {
     check_frontend(r#"await (async () => {
   const book = integrationTree('B', 6, mapBookRows(), { content_revision: 6 });
-  const overview = (revision) => ({
+  const overview = (revision, connectionListWrites) => ({
     ...integrationOverview(revision, book), content_revision: 6, appearance_writes: revision - 6,
-    spread_writes: 0, reset_gen: 0, styles: {},
+    connection_list_writes: connectionListWrites, spread_writes: 0, reset_gen: 0, styles: {},
   });
-  let listingContent = 5;
+  const source = integrationTree('B~1', 6, [], { attached_tree_id: book.tree_id, attached_to: 'B', subtree_num: 1 });
+  const reply = deferredResponse();
   const dom = integrationPage(({ endpoint }) => {
-    if (endpoint === 'connection') return frontendResponse({
-      trees: [], archive_revision: 7, content_revision: listingContent,
-    });
+    if (endpoint === 'connection') return reply.promise;
     if (endpoint === 'spreads') return frontendResponse({ current: null, spreads: [] });
     if (endpoint === 'styles') return frontendResponse({
       archive_revision: 7, content_revision: 6, appearance_writes: 1, styles: {}, card_styles: {}, tree_styles: {},
@@ -4470,21 +4717,352 @@ fn integration_crossing_source_uses_the_listing_content_revision() {
     setup: 'renderStage = renderCrossingSource;',
   });
   const { state, prepareTree, setMapTree, commitAppearance, refresh, renderCrossingSource } = dom.page;
-  dom.catalog(overview(6));
+  dom.catalog(overview(6, 5));
+  state.navigation = { pending: false };
   setMapTree(prepareTree(book));
-  state.crossSourceTreeId = 'deleted';
+  dom.page.takeConnectionListing({ trees: [source], archive_revision: 6, connection_list_writes: 5 });
+  state.crossSourceTreeId = source.tree_id;
   await commitAppearance('card', {
     archive_revision: 7, content_revision: 6, appearance_writes: 1, card_id: 'r0', style_ids: [],
   });
-  dom.page.takeConnectionListing({ trees: [], archive_revision: 5, content_revision: listingContent });
+  const update = refresh(overview(7, 6));
   renderCrossingSource();
-  const unconfirmed = state.crossSourceTreeId === 'deleted';
-  listingContent = 6;
-  await refresh(overview(7));
+  const unconfirmed = state.crossSourceTreeId === source.tree_id && state.connListing.connectionListWrites === 5;
+  reply.resolve(frontendResponse({ trees: [], archive_revision: 6, content_revision: 5, connection_list_writes: 6 }));
+  await update;
   return {
-    'a confirmed C6 listing clears a deleted source from the R6 host after an R7 appearance write':
-      unconfirmed && state.connTreesRevision === 7 && state.connTreesContentRevision === 6
+    'the new listing counter confirms source removal independently of the content and appearance stamps':
+      unconfirmed && state.connListing.connectionListWrites === 6
       && state.tree.archive_revision === 6 && state.crossSourceTreeId === null,
+  };
+})()"#);
+}
+
+#[test]
+fn m6_parent_tree_context_unifies_all_three_roles_and_topic_zero() {
+    check_frontend(r#"await (async () => {
+  const topic = (key) => integrationTree(key, 1, [mapCoordinate('root-' + key, key + '/0', null, 'root')],
+    { kind: 'topic', role: 'topic', root: key + '/0', tree_rev: 1 });
+  const zero = topic('0'), one = topic('1');
+  const book = integrationTree('Hart1995', 1, mapBookRows('Hart1995'), { tree_rev: 1 });
+  const parent = m6ConnectionTree('~4');
+  const mounted = mapCoordinate('foreign-mount', '~4~1/1', 'root-~4~1', 'direct', {
+    home_address: book.root, card_id: book.coordinates[0].card_id, is_filing: false,
+  });
+  const child = m6ConnectionTree('~4~1', parent, 1, 'human', [mounted]);
+  const sibling = m6ConnectionTree('~4~2', parent, 2);
+  const zeroChild = m6ConnectionTree('0~1', zero, 1);
+  const oneChild = m6ConnectionTree('1~1', one, 1), oneSibling = m6ConnectionTree('1~2', one, 2);
+  const bookChild = m6ConnectionTree('Hart1995~1', book, 1), bookSibling = m6ConnectionTree('Hart1995~2', book, 2);
+  const trees = [zero, one, book, parent, zeroChild, oneChild, oneSibling, bookChild, bookSibling];
+  let revision = 1;
+  const stamp = () => ({ archive_id: 'm6-families', archive_revision: revision,
+    content_revision: revision, reset_gen: 0, connection_list_writes: revision });
+  const overview = () => ({ ...integrationOverview(revision, ...trees), ...stamp() });
+  const dom = integrationPage(({ endpoint, query, body }) => {
+    switch (endpoint) {
+      case 'overview': return frontendResponse(overview());
+      case 'connection':
+        assert.equal(body.tool, 'list_connection_trees');
+        return frontendResponse({ ...stamp(), trees: trees.filter((tree) => tree.role === 'connection') });
+      case 'spreads': return frontendResponse({ current: null, spreads: [] });
+      case 'tree': {
+        const tree = trees.find((entry) => entry.tree === query.get('id'));
+        assert.ok(tree);
+        return frontendResponse({ ...tree, ...stamp() });
+      }
+      case 'card': {
+        const at = query.get('at');
+        const home = trees.find((tree) => tree.coordinates.some((row) => row.is_filing && row.home_address === at));
+        assert.ok(home);
+        const places = trees.flatMap((tree) => tree.coordinates.filter((row) => row.home_address === at)
+          .map((row) => m6Place(tree, row)));
+        return frontendResponse(integrationCard(at, home.tree, revision, { ...stamp(),
+          card_id: places.find((row) => row.is_filing).card_id, places,
+        }));
+      }
+      case 'delete':
+        if (!body.confirm) return frontendResponse({ confirm: 'del', lines: [], plan_hash: body.at });
+        assert.equal(body.plan_hash, body.at);
+        const index = trees.findIndex((tree) => tree.root === body.at);
+        assert.ok(index >= 0);
+        trees.splice(index, 1);
+        revision++;
+        return frontendResponse({ deleted: 1 });
+      default: throw new Error('Unexpected family request: ' + endpoint);
+    }
+  }, {
+    bindings: ', deleteTree, parentTreeContext',
+    setup: 'renderStage = () => renderSubtreeSwitcher(parentTreeContext()); confirmPlan = async () => true;',
+  });
+  const { state, refresh, deleteTree, parentTreeContext, CONN } = dom.page;
+  dom.catalog(overview());
+  await dom.go(CONN.treeHash(parent.tree));
+  await refresh();
+  const switcher = dom.element('#subtree-switcher');
+  const active = () => switcher.querySelector('.subtree-tab[aria-current="location"]')?.dataset.tree;
+  const parentTab = () => switcher.querySelector('.subtree-tab.parent');
+  const checkFamily = (tree, key, label) => !switcher.hidden && active() === key
+    && parentTab()?.dataset.treeId === tree.tree_id
+    && parentTab()?.querySelector('.subtree-title')?.textContent === label;
+  const checks = {
+    'an empty standalone Connection hides the switcher': state.conn?.tree.tree === '~4' && switcher.hidden,
+  };
+  trees.push(child, sibling);
+  revision++;
+  await refresh();
+  const add = switcher.querySelector('button.add');
+  checks['a standalone Connection with children shows a named parent tab, numbered children and an enabled plus'] =
+    checkFamily(parent, '~4', 'Connection ~4') && add?.disabled === false
+    && add?.getAttribute('aria-label') === 'New subtree of ~4'
+    && switcher.querySelectorAll('.subtree-tab').map((tab) => tab.dataset.tree).join() === '~4,~4~1,~4~2'
+    && switcher.querySelector('[data-tree="~4~1"]').querySelector('.st-num').textContent === '~1';
+  await dom.go(CONN.treeHash(child.tree));
+  await dom.go(CONN.stationHash(mounted.coord_id));
+  checks['a foreign Card mounted in ~4~1 keeps the switcher on the ~4 family'] =
+    state.card?.address === book.root && state.conn?.stationId === mounted.coord_id
+    && parentTreeContext()?.key === '~4' && checkFamily(parent, child.tree, 'Connection ~4');
+
+  const cardHash = (tree) => '#/card/' + encodeURIComponent(tree.root);
+  await dom.go(cardHash(zero));
+  checks['Topic zero has a parent tab at 0/0'] =
+    parentTreeContext()?.root === '0/0' && checkFamily(zero, '0', 'Topic 0');
+  await dom.go(CONN.treeHash(zeroChild.tree));
+  checks['0~1 keeps its Topic zero parent'] = checkFamily(zero, '0~1', 'Topic 0')
+    && parentTreeContext()?.key === '0' && parentTreeContext()?.root === '0/0';
+  await dom.go(cardHash(book));
+  checks['the Literature root has its own parent tab'] = checkFamily(book, 'Hart1995', 'Literature Hart1995');
+
+  for (const [tree, selected, other, fallback, label] of [
+    [parent, child, sibling, CONN.treeHash('~4'), 'Connection ~4'],
+    [one, oneChild, oneSibling, cardHash(one), 'Topic 1'],
+    [book, bookChild, bookSibling, cardHash(book), 'Literature Hart1995'],
+  ]) {
+    await dom.go(CONN.treeHash(selected.tree));
+    assert.ok(checkFamily(tree, selected.tree, label));
+    const hash = dom.location.hash;
+    await deleteTree(other);
+    checks[label + ' keeps its selected child when a sibling is deleted'] =
+      dom.location.hash === hash && state.conn?.tree.tree_id === selected.tree_id
+      && checkFamily(tree, selected.tree, label) && !switcher.querySelector('[data-tree="' + other.tree + '"]');
+    await deleteTree(selected);
+    await new Promise(setImmediate);
+    const fallbackHash = dom.location.hash;
+    if (fallbackHash === fallback) await dom.page.route();
+    checks[label + ' returns to its parent root when the selected child is deleted'] =
+      fallbackHash === fallback && state.tree?.tree_id === tree.tree_id
+      && state.card?.address === tree.root && switcher.hidden;
+  }
+  return checks;
+})()"#);
+}
+
+#[test]
+fn m6_cabinet_nests_same_workspace_and_shows_cross_workspace_child() {
+    check_frontend(r#"await (async () => {
+  const topic = integrationTree('0', 1);
+  const book = integrationTree('Hart1995', 1);
+  const parent = m6ConnectionTree('~4');
+  const agentTopic = integrationTree('1', 1, [], { kind: 'topic', role: 'topic', root: '1/0', workspace: 'agent' });
+  const trees = [parent, m6ConnectionTree('0~1', topic, 1), m6ConnectionTree('Hart1995~1', book, 1),
+    m6ConnectionTree('~4~1', parent, 1), m6ConnectionTree('~4~2', parent, 2, 'agent'),
+    m6ConnectionTree('1~1', agentTopic, 1, 'agent'), m6ConnectionTree('1~2', agentTopic, 2)];
+  const overview = { ...integrationOverview(1, topic, book, agentTopic, ...trees), connection_list_writes: 1 };
+  const dom = integrationPage(({ endpoint, body }) => {
+    if (endpoint === 'connection') {
+      assert.equal(body.tool, 'list_connection_trees');
+      return frontendResponse({ trees, connection_list_writes: 1 });
+    }
+    if (endpoint === 'spreads') return frontendResponse({ current: null, spreads: [] });
+    throw new Error('Unexpected Cabinet request: ' + endpoint);
+  }, { cabinet: true, bindings: ', renderRail, setWorkspace' });
+  const { state, refresh, renderRail, setWorkspace } = dom.page;
+  state.navigation = { pending: false };
+  await refresh(overview);
+  const drawers = (zone) => dom.element('#' + zone + '-drawers');
+  const row = (zone, root) => drawers(zone).querySelector('[data-shelved="drawer:' + root + '"]');
+  const pill = (node) => node?.querySelector('.subtree-count')?.textContent;
+  const nests = (zone, root, key) => {
+    const box = drawers(zone);
+    const parentRow = row(zone, root);
+    const childRow = box.querySelector('.subdrawer[data-subtree="' + key + '"]');
+    return !!parentRow && !!childRow && box.children.indexOf(childRow) === box.children.indexOf(parentRow) + 1;
+  };
+  const checks = {
+    'human Topic and Literature drawers put their same-workspace children below the parent':
+      nests('topic', '0/0', '0~1') && pill(row('topic', '0/0')) === '1 sub'
+      && nests('literature', 'Hart1995', 'Hart1995~1') && pill(row('literature', 'Hart1995')) === '1 sub',
+    'the human Connection drawer nests its human child and counts both children':
+      nests('connection', '~4', '~4~1') && pill(row('connection', '~4')) === '2 sub'
+      && !drawers('connection').querySelector('[data-subtree="~4~2"],[data-tree="~4~2"]'),
+    'a human child of the agent Topic is a flat human Connection drawer':
+      row('connection', '1~2')?.parentElement === drawers('connection')
+      && !drawers('topic').querySelector('[data-subtree="1~2"]'),
+  };
+  setWorkspace('agent');
+  renderRail();
+  checks['the agent Cabinet shows the cross-workspace child as a flat Connection drawer'] =
+    row('connection', '~4~2')?.parentElement === drawers('connection')
+    && !row('connection', '~4') && !drawers('connection').querySelector('.subdrawer[data-subtree="~4~2"]');
+  checks['the agent Topic counts its child in each Workspace and nests only its own'] =
+    pill(row('topic', '1/0')) === '2 sub' && nests('topic', '1/0', '1~1')
+    && !drawers('topic').querySelector('[data-subtree="1~2"]') && !row('connection', '1~2');
+  return checks;
+})()"#);
+}
+
+#[test]
+fn m6_switcher_stays_visible_and_interactive_during_listing_refresh() {
+    check_frontend(r#"await (async () => {
+  const parent = m6ConnectionTree('~4');
+  const child = m6ConnectionTree('~4~1', parent, 1), sibling = m6ConnectionTree('~4~2', parent, 2);
+  const trees = [parent, child];
+  let connectionListWrites = 1, resetGen = 0;
+  const stamp = () => ({ archive_id: 'm6-switcher', reset_gen: resetGen,
+    connection_list_writes: connectionListWrites });
+  const overview = () => ({ ...integrationOverview(10, ...trees), content_revision: 10, ...stamp() });
+  const opened = [];
+  let reply = deferredResponse();
+  const dom = integrationPage(({ endpoint, body }) => {
+    if (endpoint === 'overview') return frontendResponse(overview());
+    if (endpoint === 'connection') {
+      assert.equal(body.tool, 'list_connection_trees');
+      return reply.promise;
+    }
+    if (endpoint === 'spreads') return frontendResponse({ current: null, spreads: [] });
+    throw new Error('Unexpected switcher request: ' + endpoint);
+  }, {
+    bindings: ', prepareTree, setMapTree, watchForChanges, forgetConnectionTree',
+    globals: { recordDialog: (key, workspace) => opened.push([key, workspace]) },
+    setup: 'renderStage = () => renderSubtreeSwitcher(parentTreeContext()); '
+      + 'newTreeDialog = async (parent, workspace) => { recordDialog(parent.key, workspace); return null; };',
+  });
+  const { state, refresh, prepareTree, setMapTree, renderStage, watchForChanges, forgetConnectionTree } = dom.page;
+  dom.catalog(overview());
+  state.navigation = { pending: false };
+  setMapTree(prepareTree(child));
+  const switcher = dom.element('#subtree-switcher');
+  const add = () => switcher.querySelector('button.add');
+  const strip = () => switcher.querySelector('.subtree-tabs');
+  const tabs = () => switcher.querySelectorAll('.subtree-tab').map((tab) => tab.dataset.tree).join();
+  const read = refresh(overview());
+  renderStage();
+  const incompleteBoot = !switcher.hidden && add()?.disabled === true && state.connListing === null;
+  add()?.emit('click');
+  const bootBlocksDialog = opened.length === 0;
+  reply.resolve(frontendResponse({ ...stamp(), trees }));
+  await read;
+  const warm = state.connListing, warmStrip = strip(), warmAdd = add();
+  assert.ok(warm && warmStrip && warmAdd && !warmAdd.disabled);
+
+  reply = deferredResponse();
+  trees.push(sibling);
+  connectionListWrites++;
+  const before = dom.requests.length;
+  const poll = watchForChanges();
+  await new Promise(setImmediate);
+  renderStage();
+  const heldRefresh = dom.requests.slice(before).some(({ body }) => body?.tool === 'list_connection_trees')
+    && state.overview.connection_list_writes === 2 && state.connListing === warm
+    && !switcher.hidden && strip() === warmStrip && add() === warmAdd
+    && tabs() === '~4,~4~1' && !warmAdd.disabled;
+  warmAdd.emit('click');
+  const interactive = opened.length === 1 && opened[0].join() === '~4,human';
+  reply.resolve(frontendResponse({ ...stamp(), trees }));
+  await poll;
+  const fresh = state.connListing?.connectionListWrites === 2 && tabs() === '~4,~4~1,~4~2' && add()?.disabled === false;
+
+  reply = deferredResponse();
+  resetGen++;
+  const reset = watchForChanges();
+  await new Promise(setImmediate);
+  setMapTree(prepareTree(child));
+  renderStage();
+  const resetBlocks = state.connListing === null && !switcher.hidden && add()?.disabled === true;
+  add()?.emit('click');
+  const resetBlocksDialog = opened.length === 1;
+  reply.resolve(frontendResponse({ ...stamp(), trees }));
+  await reset;
+  const resetRestores = state.connListing?.resetGen === 1 && add()?.disabled === false;
+  forgetConnectionTree(parent.tree_id);
+  const removedParentBlocks = !switcher.hidden && add()?.disabled === true;
+  add()?.emit('click');
+  return {
+    'incomplete boot disables the new subtree action until the initial listing arrives': incompleteBoot && bootBlocksDialog,
+    'same-generation refresh preserves the previous tabs and the plus opens the dialog': heldRefresh && interactive,
+    'the completed refresh shows the new child and keeps the plus enabled': fresh,
+    'archive reset disables the plus until the new generation has a complete listing':
+      resetBlocks && resetBlocksDialog && resetRestores,
+    'a deleted parent disables the plus even with a complete listing': removedParentBlocks && opened.length === 1,
+  };
+})()"#);
+}
+
+#[test]
+fn m6_selective_watch_for_changes_avoids_unrelated_refetches() {
+    check_frontend(r#"await (async () => {
+  const selected = integrationTree('B', 1, mapBookRows(), { tree_rev: 1 });
+  const unrelated = integrationTree('Other', 1, [mapCoordinate('other-root', 'Other', null, 'root')], { tree_rev: 1 });
+  const child = m6ConnectionTree('B~1', selected, 1);
+  const archiveStamp = { archive_id: 'm6-poll', reset_gen: 0, connection_list_writes: 1,
+    appearance_writes: 2, spread_writes: 3 };
+  let revision = 1;
+  const stamp = () => ({ ...archiveStamp, archive_revision: revision, content_revision: revision });
+  const overview = () => ({ ...integrationOverview(revision, selected, unrelated, child), ...stamp(), styles: {} });
+  const dom = integrationPage(({ endpoint, body, query }) => {
+    switch (endpoint) {
+      case 'overview': return frontendResponse(overview());
+      case 'connection':
+        assert.equal(body.tool, 'list_connection_trees');
+        return frontendResponse({ ...stamp(), trees: [child] });
+      case 'styles':
+        assert.equal(query.get('bindings'), '1');
+        return frontendResponse({ ...stamp(), styles: {}, card_styles: {}, tree_styles: {} });
+      case 'spreads': return frontendResponse({ current: 'kept', spreads: [{ id: 'kept', name: 'Kept', cards: [] }] });
+      case 'tree':
+        assert.equal(query.get('id'), selected.tree);
+        return frontendResponse({ ...selected, ...stamp() });
+      case 'card': {
+        assert.equal(query.get('at'), selected.root);
+        const row = selected.coordinates[0];
+        return frontendResponse(integrationCard(selected.root, selected.tree, revision, { ...stamp(),
+          title: selected.title, card_id: row.card_id, places: [m6Place(selected, row)],
+        }));
+      }
+      default: throw new Error('Unexpected selective poll request: ' + endpoint);
+    }
+  }, { bindings: ', appearance, spreads, watchForChanges' });
+  const { state, refresh, appearance, spreads, watchForChanges } = dom.page;
+  dom.catalog(overview());
+  await dom.go('#/card/B');
+  await refresh();
+  const { connListing, tree, card } = state;
+  const bindings = appearance.cardBindings, spread = spreads.now();
+  assert.ok(connListing?.trees.length === 1 && tree?.tree_id === selected.tree_id && card?.address === selected.root
+    && appearance.bindingsComplete && appearance.bindingResetGen === 0 && appearance.appearanceWrites === 2
+    && state.spreadWrites === 3 && spread?.name === 'Kept');
+
+  let before = dom.requests.length;
+  revision++;
+  unrelated.tree_rev++;
+  await watchForChanges();
+  const pollReads = dom.requests.slice(before).map(({ path }) => path);
+  const keptWarm = state.contentRevision === 2 && state.overviewTreesById.get(unrelated.tree_id)?.tree_rev === 2
+    && state.connListing === connListing && state.tree === tree && state.card === card
+    && appearance.bindingsComplete && appearance.cardBindings === bindings && appearance.appearanceWrites === 2
+    && state.spreadWrites === 3 && spreads.now() === spread;
+
+  before = dom.requests.length;
+  revision++;
+  selected.tree_rev++;
+  selected.title = 'Updated book';
+  await watchForChanges();
+  return {
+    'an unrelated content edit polls only the overview': pollReads.join() === '/api/overview',
+    'the poll accepts the unrelated tree revision and keeps the listing, reader, bindings and Spread warm': keptWarm,
+    'a selected tree edit rereads its Card and Tree using the same warm listing':
+      dom.requests.slice(before).map(({ path }) => path).join() === '/api/overview,/api/card?at=B&places=1,/api/tree?id=B'
+      && state.tree?.tree_rev === 2 && state.card?.title === 'Updated book' && state.connListing === connListing,
   };
 })()"#);
 }

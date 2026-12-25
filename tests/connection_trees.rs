@@ -199,8 +199,14 @@ fn m2_list_connection_trees_grouped_sql_preserves_counts_locks_filters_and_order
         number["archive_revision"],
         get_tree(&mut mcp, "~2")["archive_revision"]
     );
+    let db = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+    let tree_rev = |key: &str| -> i64 {
+        db.query_row("SELECT tree_rev FROM trees WHERE public_key = ?1", [key], |row| row.get(0))
+            .unwrap()
+    };
     assert_eq!(number["trees"][0], json!({
         "tree": "~1", "tree_id": untitled["tree_id"], "title": "", "untitled": true,
+        "tree_rev": tree_rev("~1"),
         "role": "connection", "workspace": "agent", "purpose": null,
         "attached_tree_id": null, "attached_to": null, "subtree_num": null,
         "root_card_id": untitled["card_id"], "mounted": 0, "native": 0, "missing": 0,
@@ -210,6 +216,7 @@ fn m2_list_connection_trees_grouped_sql_preserves_counts_locks_filters_and_order
     }));
     assert_eq!(number["trees"][1], json!({
         "tree": "~2", "tree_id": rich["tree_id"], "title": "Über Besitz", "untitled": false,
+        "tree_rev": tree_rev("~2"),
         "role": "connection", "workspace": "human", "purpose": "ÉTUDES",
         "attached_tree_id": null, "attached_to": null, "subtree_num": null,
         "root_card_id": rich["card_id"], "mounted": 3, "native": 1, "missing": 1,
@@ -249,7 +256,7 @@ fn m2_list_connection_trees_grouped_sql_preserves_counts_locks_filters_and_order
     );
     let unknown = mcp.refused("list_connection_trees", json!({"attached_to": "UnknownBook"}));
     assert!(
-        unknown.to_string().contains("attached_to must name an existing Literature tree: `UnknownBook`"),
+        unknown.to_string().contains("attached_to must name an existing top-level tree: `UnknownBook`"),
         "{unknown}"
     );
 

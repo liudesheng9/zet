@@ -270,7 +270,7 @@ fn promoted_targets(zt: &mut Zt, full: &[Value], graph: &[&Value], revision: u64
     let mut handles = std::collections::BTreeSet::new();
     for card in full {
         for target in card["links"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if target.starts_with('~') && !addresses.contains(target) {
+            if target.contains('~') && !addresses.contains(target) {
                 handles.insert(target.to_owned());
             }
         }

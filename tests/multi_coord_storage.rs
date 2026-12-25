@@ -7,11 +7,16 @@ mod mcp_client;
 mod writer;
 
 use mcp_client::ScratchBox;
-use rusqlite::Connection;
+use rusqlite::{Connection, functions::FunctionFlags};
 use serde_json::json;
 
+fn register_epoch(conn: &Connection, epoch: i64) {
+    conn.create_scalar_function("zt_writer_epoch", 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(epoch))
+        .expect("register writer epoch");
+}
+
 #[test]
-fn fresh_archive_installs_schema_v5_epoch_5_and_enforces_filing_floor_at_commit() {
+fn fresh_archive_installs_schema_v6_epoch_6_and_enforces_filing_floor_at_commit() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
 
@@ -30,14 +35,14 @@ fn fresh_archive_installs_schema_v5_epoch_5_and_enforces_filing_floor_at_commit(
     );
     assert_eq!(lit["address"], "Smith2024");
 
-    // Verify generation 5 metadata, tables, and writer epoch 5.
+    // Verify generation 6 metadata, tables, and writer epoch 6.
     let db_path = scratch.archive_root.join("zt.sqlite3");
     let conn = writer::open(&db_path).expect("open db");
     conn.pragma_update(None, "foreign_keys", "ON").expect("fk on");
     let version: String = conn
         .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
         .expect("schema version");
-    assert_eq!(version, "5", "fresh archive must install coordinates_schema_version = 5");
+    assert_eq!(version, "6", "fresh archive must install coordinates_schema_version = 6");
 
     // Both Topic and Literature trees exist in unified `trees` and `coordinates`.
     let tree_count: i64 = conn
@@ -65,21 +70,15 @@ fn fresh_archive_installs_schema_v5_epoch_5_and_enforces_filing_floor_at_commit(
     let _ = conn.execute_batch("ROLLBACK;");
     drop(conn);
 
-    // Epoch-2 through epoch-4 writers are refused on both metadata and Card Styles.
-    for epoch in [2_i64, 3, 4] {
+    // Epoch-2 through epoch-5 writers are refused on both metadata and Card Styles.
+    for epoch in 2..=5 {
         let old = Connection::open(&db_path).expect("open old writer");
-        old.create_scalar_function(
-            "zt_writer_epoch",
-            0,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-            move |_| Ok(epoch),
-        )
-        .expect("register old writer epoch");
+        register_epoch(&old, epoch);
         for sql in [
             "UPDATE metadata SET value = '2' WHERE key = 'coordinates_schema_version'",
             "INSERT INTO card_styles (style_id, workspace, name, fill) VALUES ('old', 'agent', 'Old', '#112233')",
         ] {
-            let error = old.execute(sql, []).expect_err("epoch-5 fence must refuse old writers");
+            let error = old.execute(sql, []).expect_err("epoch-6 fence must refuse old writers");
             assert!(
                 error.to_string().contains("this archive needs a newer zt writer"),
                 "writer epoch {epoch}, statement {sql}: {error}"
@@ -100,22 +99,22 @@ fn fresh_archive_installs_schema_v5_epoch_5_and_enforces_filing_floor_at_commit(
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(stdout.contains("coordinates: ok"), "expected coordinates: ok, got:\n{stdout}");
 
-    // Unknown future schema version ('6') is refused without modifying the database.
+    // Unknown future schema version ('7') is refused without modifying the database.
     drop(mcp);
     scratch.cmd().arg("down").assert().success();
     let conn = writer::open(&db_path).expect("open db");
-    conn.execute("UPDATE metadata SET value = '6' WHERE key = 'coordinates_schema_version'", [])
+    conn.execute("UPDATE metadata SET value = '7' WHERE key = 'coordinates_schema_version'", [])
         .expect("set future version");
     drop(conn);
-    let refused = scratch.cmd().arg("up").output().expect("zt up on v6");
-    assert!(!refused.status.success(), "future schema version 6 must be refused on startup");
+    let refused = scratch.cmd().arg("up").output().expect("zt up on v7");
+    assert!(!refused.status.success(), "future schema version 7 must be refused on startup");
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("unsupported coordinate storage generation 6"), "{stderr}");
+    assert!(stderr.contains("unsupported coordinate storage generation 7"), "{stderr}");
     let conn = writer::open(&db_path).expect("reopen db");
     let version: String = conn
         .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
         .expect("schema version after refusal");
-    assert_eq!(version, "6");
+    assert_eq!(version, "7");
 }
 
 #[test]
@@ -184,4 +183,150 @@ fn current_binary_refuses_legacy_v1_generation_and_preserves_sparse_side_slots()
         .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ver, "1", "refused generation-1 DB must remain unmodified");
+}
+
+#[test]
+fn fenced_v5_archive_migrates_to_v6_with_its_literature_attachment() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    mcp.ok("create_literature", json!({"bibtex": "@book{Hart1995, title={Firms}}"}));
+    let child = mcp.ok("create_connection_tree", json!({"title": "Notes", "attached_to": "Hart1995"}));
+    let native = mcp.ok("create_connection_card", json!({
+        "tree": "Hart1995~1", "parent_coord": "Hart1995~1/0", "title": "Claim", "body": "Evidence."
+    }));
+    drop(mcp);
+    scratch.cmd().arg("down").assert().success();
+
+    {
+        let conn = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'writer_epoch_*'",
+        ).unwrap();
+        let fences: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TEMP TABLE v5_rows AS SELECT tree_id, role, workspace, public_key, display_num,
+                 root_card_id, purpose, next_local_seq, created_at, attached_tree_id, subtree_num,
+                 next_subtree_seq FROM trees;
+             DROP TABLE trees;
+             CREATE TABLE trees (
+                 tree_id TEXT NOT NULL PRIMARY KEY,
+                 role TEXT NOT NULL CHECK(role IN ('literature', 'topic', 'connection')),
+                 workspace TEXT NOT NULL CHECK(workspace IN ('human', 'agent')),
+                 public_key TEXT NOT NULL UNIQUE,
+                 display_num INTEGER,
+                 root_card_id TEXT NOT NULL UNIQUE REFERENCES card_identity(card_id) DEFERRABLE INITIALLY DEFERRED,
+                 purpose TEXT CHECK(purpose IS NULL OR (length(purpose) BETWEEN 1 AND 32
+                     AND instr(purpose, char(10)) = 0 AND instr(purpose, char(13)) = 0)),
+                 next_local_seq INTEGER NOT NULL DEFAULT 1 CHECK(next_local_seq >= 1),
+                 created_at TEXT NOT NULL,
+                 attached_tree_id TEXT REFERENCES trees(tree_id) DEFERRABLE INITIALLY DEFERRED,
+                 subtree_num INTEGER,
+                 next_subtree_seq INTEGER NOT NULL DEFAULT 1
+                     CHECK(typeof(next_subtree_seq) = 'integer' AND next_subtree_seq >= 1),
+                 UNIQUE(tree_id, workspace),
+                 CHECK((role = 'literature' AND display_num IS NULL AND attached_tree_id IS NULL AND subtree_num IS NULL)
+                    OR (role = 'topic' AND display_num IS NOT NULL AND display_num >= 0
+                        AND attached_tree_id IS NULL AND subtree_num IS NULL AND next_subtree_seq = 1)
+                    OR (role = 'connection' AND attached_tree_id IS NULL AND display_num IS NOT NULL AND display_num >= 1
+                        AND subtree_num IS NULL AND next_subtree_seq = 1)
+                    OR (role = 'connection' AND attached_tree_id IS NOT NULL AND display_num IS NULL
+                        AND subtree_num IS NOT NULL AND typeof(subtree_num) = 'integer' AND subtree_num >= 1
+                        AND next_subtree_seq = 1))
+             );
+             INSERT INTO trees SELECT * FROM v5_rows;
+             DROP TABLE v5_rows;
+             CREATE UNIQUE INDEX trees_role_num ON trees(role, display_num) WHERE display_num IS NOT NULL;
+             CREATE UNIQUE INDEX trees_attached_num ON trees(attached_tree_id, subtree_num) WHERE attached_tree_id IS NOT NULL;",
+        ).unwrap();
+        for (name, sql) in fences {
+            let old_sql = sql.replace("zt_writer_epoch() IS NOT 6", "zt_writer_epoch() IS NOT 5");
+            assert_ne!(old_sql, sql, "{name}");
+            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}; {old_sql};")).unwrap();
+        }
+        let mark_v5 = "UPDATE metadata SET value = '5' WHERE key = 'coordinates_schema_version'";
+        let refused = conn.execute(mark_v5, []).expect_err("v5 metadata fence must be active");
+        assert!(refused.to_string().contains("newer zt writer"), "{refused}");
+        register_epoch(&conn, 5);
+        assert_eq!(conn.execute(mark_v5, []).unwrap(), 1);
+        // Startup rebuilds the chart index under the v5 fence before migrating coordinates.
+        assert_eq!(conn.execute("DELETE FROM metadata WHERE key = 'chart_index_version'", []).unwrap(), 1);
+        conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    scratch.cmd().arg("up").assert().success();
+    let conn = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+    let version: String = conn.query_row(
+        "SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(version, "6");
+    let tree_rev: i64 = conn.query_row(
+        "SELECT tree_rev FROM trees WHERE public_key = 'Hart1995~1'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(tree_rev, 0);
+    register_epoch(&conn, 5);
+    let refused = conn.execute(
+        "UPDATE metadata SET value = value WHERE key = 'coordinates_schema_version'", [],
+    ).expect_err("migration must install the v6 writer fence");
+    assert!(refused.to_string().contains("newer zt writer"), "{refused}");
+    drop(conn);
+
+    let mut mcp = scratch.mcp(&[]);
+    let migrated = mcp.ok("get_tree_coordinates", json!({"tree": "Hart1995~1"}));
+    assert_eq!(migrated["tree_id"], child["tree_id"]);
+    assert_eq!(migrated["attached_tree_id"], child["attached_tree_id"]);
+    assert_eq!(migrated["subtree_num"], 1);
+    assert_eq!(mcp.ok("get_card", json!({"at": "Hart1995~1#1"}))["card_id"], native["card_id"]);
+    let next = mcp.ok("create_connection_tree", json!({"title": "More notes", "attached_to": "Hart1995"}));
+    assert_eq!(next["tree"], "Hart1995~2");
+    scratch.cmd().args(["status", "--check-coords"]).assert().success();
+}
+
+#[test]
+fn coordinate_check_reports_attachment_ordinal_parent_depth_and_counter_faults() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    for title in ["Zero", "One"] {
+        mcp.ok("create_topic", json!({"title": title, "body": "Root."}));
+    }
+    for parent in ["0", "1", "1", "1"] {
+        mcp.ok("create_connection_tree", json!({"title": "Notes", "attached_to": parent}));
+    }
+    scratch.cmd().args(["status", "--check-coords"]).assert().success();
+
+    let conn = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    // Bypass the SQL backstops to check detection of damage in an existing archive.
+    conn.execute_batch(
+        "BEGIN;
+         DROP TRIGGER trees_attachment_update;
+         DROP TRIGGER card_handles_permanent_update;
+         UPDATE trees SET public_key = '1~8' WHERE public_key = '1~1';
+         UPDATE card_handles SET handle = '1~8' WHERE handle = '1~1';
+         UPDATE cards SET location = '1~8' WHERE location = '1~1';
+         UPDATE trees SET attached_tree_id = 'missing-parent' WHERE public_key = '1~2';
+         UPDATE trees SET attached_tree_id = (SELECT tree_id FROM trees WHERE public_key = '1~8')
+             WHERE public_key = '1~3';
+         UPDATE trees SET next_subtree_seq = 1 WHERE public_key = '0';
+         COMMIT;",
+    ).unwrap();
+    drop(conn);
+
+    let out = scratch.cmd().args(["status", "--check-coords"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    let faults: Vec<serde_json::Value> = stdout.lines()
+        .filter_map(|line| line.strip_prefix("coordinate fault: "))
+        .map(|line| serde_json::from_str(line).expect("coordinate fault JSON"))
+        .collect();
+    for (kind, tree) in [
+        ("attachment_root_handle", "1~8"),
+        ("attachment_parent", "1~2"),
+        ("attachment_parent", "1~3"),
+        ("attachment_counter", "0~1"),
+    ] {
+        assert!(faults.iter().any(|f| f["kind"] == kind && f["tree"] == tree), "{kind} for {tree}:\n{stdout}");
+    }
 }

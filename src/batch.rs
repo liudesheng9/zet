@@ -576,6 +576,7 @@ fn owned_paragraph(
     access: crate::Access,
     args: &Value,
     current: &str,
+    changes: &mut crate::link_index::Changes,
 ) -> Result<(Value, bool)> {
     for key in args
         .as_object()
@@ -741,6 +742,8 @@ fn owned_paragraph(
             ),
         )?;
         let (card_title, is_restatement) = crate::card_title_meta(&written)?;
+        let card_id = crate::coord::card_id_of_row(conn, card.row_id)?;
+        crate::coord::collect_card_trees(conn, &card_id, changes.dirty_trees_mut())?;
         conn.execute(
             "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3 WHERE row_id=?4",
             rusqlite::params![written, card_title, is_restatement, card.row_id],
@@ -1955,6 +1958,7 @@ fn apply_item(
                 access,
                 &arguments,
                 before.as_deref().expect("edit base"),
+                changes,
             )?
         } else {
             if tool == "edit_card" {
@@ -1964,18 +1968,7 @@ fn apply_item(
                 fields.remove("base_fingerprint");
                 fields.remove("base_receipt");
             }
-            if tool == "create_successor" && side_before(&arguments) {
-                crate::ops::write_card_as_into(
-                    root,
-                    conn,
-                    access,
-                    tool,
-                    &arguments,
-                    Some(&mut *changes),
-                )?
-            } else {
-                crate::ops::write_card_as(root, conn, access, tool, &arguments)?
-            }
+            crate::ops::write_card_as_into(root, conn, access, tool, &arguments, Some(&mut *changes))?
         };
         if wrote && track_moves && result.get("moved").is_none() {
             let at = result["address"]

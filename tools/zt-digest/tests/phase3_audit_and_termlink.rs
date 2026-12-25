@@ -457,6 +457,69 @@ fn real_book_audits_alternate_at_one_revision_then_refresh_after_an_edit() {
 }
 
 #[test]
+fn real_audit_resolves_promoted_attached_subtree_handles() {
+    let archive = RealArchive::new();
+    let book = archive.mcp("create_literature", json!({
+        "bibtex": "@book{Hart1995, title={Firms, Contracts, and Financial Structure}}",
+    }));
+    assert_eq!(book["address"], "Hart1995");
+    let destination = archive.mcp("create_topic", json!({"title": "Promoted claims"}));
+    assert_eq!(destination["address"], "0/0");
+    let topic = archive.mcp("create_topic", json!({"title": "Topic with a subtree"}));
+    assert_eq!(topic["address"], "1/0");
+    for number in 1..=4 {
+        let tree = archive.mcp("create_connection_tree", json!({"title": format!("Connection {number}")}));
+        assert_eq!(tree["tree"], format!("~{number}"));
+    }
+
+    let cases = [
+        ("Hart1995", "Hart1995~1#4", "0/1"),
+        ("1", "1~1#4", "0/2"),
+        ("~4", "~4~1#4", "0/3"),
+    ];
+    for (host, alias, home) in cases {
+        let subtree = archive.mcp("create_connection_tree", json!({"attached_to": host}));
+        let mut parent = subtree["coord"].as_str().unwrap().to_owned();
+        for number in 1..=4 {
+            let native = archive.mcp("create_connection_card", json!({
+                "tree": subtree["tree"], "parent_coord": parent, "edge": "direct",
+                "title": format!("Claim {number} from {host}"),
+            }));
+            parent = native["coord"].as_str().unwrap().to_owned();
+            if number == 4 {
+                assert_eq!(native["address"], alias);
+            }
+        }
+        let plan = archive.mcp("promote_card", json!({"at": alias, "to": home}));
+        let promoted = archive.mcp("promote_card", json!({
+            "at": alias, "to": home, "confirm": plan["confirm"], "plan_hash": plan["plan_hash"],
+            "expected_revision": plan["expected_revision"],
+        }));
+        assert_eq!(promoted["applied"], true, "{promoted}");
+        assert_eq!(promoted["address"], home);
+    }
+
+    let aliases = cases.map(|(_, alias, _)| alias);
+    let source = archive.successor(json!({
+        "at": "Hart1995", "kind": "direct", "title": "Claims about ownership",
+        "body": format!("See [[{}]], [[{}]], and [[{}]].", aliases[0], aliases[1], aliases[2]),
+    }));
+    let mut batch = archive.batch();
+    let out = batch.path("promoted-handles");
+    // A workspace audit builds inbound edges from the authored Link spellings.
+    let reply = batch.dispatch("audit", &["-Out", out.to_str().unwrap(), "-SkipModels"]);
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    let cards = read_json(&out.join("audit-cards.json"));
+    let card_at = |at: &str| cards.as_array().unwrap().iter()
+        .find(|card| card["address"] == at).unwrap_or_else(|| panic!("audit omitted {at}"));
+    assert_eq!(card_at(&source)["links"], json!(aliases));
+    for (_, alias, home) in cases {
+        assert_eq!(card_at(home)["inbound"], json!([source]), "{alias} should resolve to {home}");
+    }
+}
+
+#[test]
 fn real_underscore_key_term_link_applies_the_frozen_bodies_and_converges() {
     let archive = RealArchive::new();
     let key = "Audit_Key";

@@ -11,11 +11,11 @@ use std::path::Path;
 use crate::Workspace;
 
 /// The coordinate storage generation this binary installs and understands.
-pub(crate) const SCHEMA_VERSION: &str = "5";
+pub(crate) const SCHEMA_VERSION: &str = "6";
 const SCHEMA_KEY: &str = "coordinates_schema_version";
 /// The writer capability an upgraded archive requires of every writing connection. A connection
 /// of an older `zt` lacks the SQL function, so every guarded write it attempts fails.
-pub(crate) const WRITER_EPOCH: i64 = 5;
+pub(crate) const WRITER_EPOCH: i64 = 6;
 pub(crate) const DUMP_VERSION: u64 = 3;
 
 /// The longest positional gloss, placement note and connection label, in Unicode scalar values.
@@ -93,7 +93,7 @@ fn positive(value: &str) -> Option<u64> {
     value.parse::<u64>().ok()
 }
 
-/// A permanent Connection handle issued by a standalone or Literature-attached tree.
+/// A permanent Connection handle issued by a standalone or attached tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Handle<'a> {
     tree_key: &'a str,
@@ -106,10 +106,16 @@ impl<'a> Handle<'a> {
             Some((tree, local)) => (tree, Some(handle_number(local)?)),
             None => (text, None),
         };
-        let (citation_key, number) = tree_key.split_once('~')?;
+        let (prefix, number) = tree_key.rsplit_once('~')?;
         handle_number(number)?;
-        if !citation_key.is_empty() {
-            crate::literature::validate_citation_key(citation_key).ok()?;
+        if prefix.is_empty() {
+            // Standalone Connection.
+        } else if let Some(n) = prefix.strip_prefix('~') {
+            handle_number(n)?;
+        } else if crate::valid_topic_id(prefix) {
+            prefix.parse::<i64>().ok()?;
+        } else {
+            crate::literature::validate_citation_key(prefix).ok()?;
         }
         Some(Self { tree_key, local })
     }
@@ -275,12 +281,13 @@ CREATE TABLE trees (
     subtree_num INTEGER,
     next_subtree_seq INTEGER NOT NULL DEFAULT 1
         CHECK(typeof(next_subtree_seq) = 'integer' AND next_subtree_seq >= 1),
+    tree_rev INTEGER NOT NULL DEFAULT 0 CHECK(tree_rev >= 0),
     UNIQUE(tree_id, workspace),
     CHECK((role = 'literature' AND display_num IS NULL AND attached_tree_id IS NULL AND subtree_num IS NULL)
-       OR (role = 'topic' AND display_num IS NOT NULL AND display_num >= 0
-           AND attached_tree_id IS NULL AND subtree_num IS NULL AND next_subtree_seq = 1)
-       OR (role = 'connection' AND attached_tree_id IS NULL AND display_num IS NOT NULL AND display_num >= 1
-           AND subtree_num IS NULL AND next_subtree_seq = 1)
+       OR (role = 'topic' AND typeof(display_num) = 'integer' AND display_num >= 0
+           AND attached_tree_id IS NULL AND subtree_num IS NULL)
+       OR (role = 'connection' AND attached_tree_id IS NULL AND typeof(display_num) = 'integer'
+           AND display_num >= 1 AND subtree_num IS NULL)
        OR (role = 'connection' AND attached_tree_id IS NOT NULL AND display_num IS NULL
            AND subtree_num IS NOT NULL AND typeof(subtree_num) = 'integer' AND subtree_num >= 1
            AND next_subtree_seq = 1))
@@ -450,27 +457,22 @@ BEGIN SELECT RAISE(ABORT, 'zt: an issued handle is permanent'); END;
 const TREE_ATTACHMENT_TRIGGERS_SQL: &str = "
 CREATE TRIGGER IF NOT EXISTS trees_attachment_insert BEFORE INSERT ON trees
 BEGIN
-    SELECT RAISE(ABORT, 'zt: an attached tree requires a Literature parent')
+    SELECT RAISE(ABORT, 'zt: an attached tree requires a top-level parent')
     WHERE NEW.attached_tree_id IS NOT NULL AND (
         NEW.attached_tree_id = NEW.tree_id OR NOT EXISTS (
-            SELECT 1 FROM trees WHERE tree_id = NEW.attached_tree_id AND role = 'literature'
+            SELECT 1 FROM trees WHERE tree_id = NEW.attached_tree_id AND attached_tree_id IS NULL
         )
     );
 END;
 CREATE TRIGGER IF NOT EXISTS trees_attachment_update BEFORE UPDATE ON trees
 BEGIN
-    SELECT RAISE(ABORT, 'zt: a tree attachment and its number are immutable')
-    WHERE NEW.attached_tree_id IS NOT OLD.attached_tree_id OR NEW.subtree_num IS NOT OLD.subtree_num;
-    SELECT RAISE(ABORT, 'zt: an attached tree requires a Literature parent')
-    WHERE (NEW.attached_tree_id IS NOT NULL AND (
-        NEW.attached_tree_id = NEW.tree_id OR NOT EXISTS (
-            SELECT 1 FROM trees WHERE tree_id = NEW.attached_tree_id AND role = 'literature'
-        )
-    )) OR (OLD.role = 'literature' AND NEW.role <> 'literature' AND EXISTS (
-        SELECT 1 FROM trees WHERE attached_tree_id = OLD.tree_id
-    ));
-    SELECT RAISE(ABORT, 'zt: a tree subtree counter must be an integer and cannot decrease')
-    WHERE NOT (typeof(NEW.next_subtree_seq) = 'integer' AND NEW.next_subtree_seq >= OLD.next_subtree_seq);
+    SELECT RAISE(ABORT, 'zt: tree identity, role, attachment and subtree number are immutable')
+    WHERE NEW.tree_id IS NOT OLD.tree_id OR NEW.role IS NOT OLD.role
+       OR NEW.attached_tree_id IS NOT OLD.attached_tree_id OR NEW.subtree_num IS NOT OLD.subtree_num;
+    SELECT RAISE(ABORT, 'zt: a non-Literature tree public key is immutable')
+    WHERE OLD.role <> 'literature' AND NEW.public_key IS NOT OLD.public_key;
+    SELECT RAISE(ABORT, 'zt: tree counters cannot decrease')
+    WHERE NEW.next_subtree_seq < OLD.next_subtree_seq OR NEW.tree_rev < OLD.tree_rev;
 END;
 ";
 
@@ -559,10 +561,10 @@ pub(crate) fn schema_version(conn: &Connection) -> Result<Option<String>> {
 
 pub(crate) fn check_generation(conn: &Connection) -> Result<()> {
     match schema_version(conn)?.as_deref() {
-        None | Some("2" | "3" | "4" | SCHEMA_VERSION) => Ok(()),
+        None | Some("2" | "3" | "4" | "5" | SCHEMA_VERSION) => Ok(()),
         Some(other) => {
             bail!(
-                "unsupported coordinate storage generation {other}; this binary supports generations 2, 3, 4, and 5 only; database was not modified"
+                "unsupported coordinate storage generation {other}; this binary supports generations 2 through 6 only; database was not modified"
             )
         }
     }
@@ -585,7 +587,8 @@ pub(crate) fn has_topic_allocation_evidence(conn: &Connection) -> Result<bool> {
     let retired_root: bool = conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM card_identity
-             WHERE status = 'retired' AND last_address LIKE '%/0' AND last_address NOT GLOB '~*'
+             WHERE status = 'retired' AND (last_address = '0/0' OR last_address GLOB '[1-9]*/0')
+               AND substr(last_address, 1, instr(last_address, '/') - 1) NOT GLOB '*[^0-9]*'
          )",
         [],
         |row| row.get(0),
@@ -782,7 +785,7 @@ pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
             crate::card_style::verify_tables_and_keys(conn)?;
             install_current_schema(conn)
         }),
-        Some(generation @ ("2" | "3" | "4")) => migrate_to_v5(conn, root, generation),
+        Some(generation @ ("2" | "3" | "4" | "5")) => migrate_to_v6(conn, root, generation),
         None => {
             if installed(conn) {
                 bail!("coordinate storage is incomplete; no generation was recorded");
@@ -825,18 +828,18 @@ pub(crate) fn ensure_schema(conn: &Connection, root: &Path) -> Result<()> {
     }
 }
 
-fn migrate_to_v5(conn: &Connection, root: &Path, generation: &str) -> Result<()> {
+fn migrate_to_v6(conn: &Connection, root: &Path, generation: &str) -> Result<()> {
     let backup_label = match generation {
         "2" => "pre-styles-v4",
         "3" => {
             crate::card_style::verify_tables_exist(conn)?;
             "pre-multi-styles-v4"
         }
-        "4" => {
+        "4" | "5" => {
             crate::card_style::verify_tables_and_keys(conn)?;
-            "pre-attached-subtrees-v5"
+            "pre-unified-attached-subtrees-v6"
         }
-        _ => unreachable!("the startup migration accepts generations 2 through 4"),
+        _ => unreachable!("the startup migration accepts generations 2 through 5"),
     };
     backup_archive(conn, root, backup_label)?;
     let foreign_keys: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
@@ -938,7 +941,7 @@ fn migrate_card_style_bindings(conn: &Connection) -> Result<()> {
 fn install_current_schema(conn: &Connection) -> Result<()> {
     let added_column = !has_handle_aliased_column(conn)?;
     if added_column {
-        // Generation 5 can already be fenced. Startup has registered its writer epoch;
+        // Generation 6 can already be fenced. Startup has registered its writer epoch;
         // the older generation migrations reach here after removing their old fences.
         conn.execute_batch(
             "ALTER TABLE card_identity ADD COLUMN is_handle_aliased INTEGER NOT NULL DEFAULT 0
@@ -1175,13 +1178,19 @@ pub(crate) fn check(conn: &Connection) -> Result<Value> {
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut literature_homes = conn.prepare_cached(
+        "SELECT DISTINCT f.tree_id FROM coordinates c
+         JOIN card_identity i ON i.card_id = c.card_id AND i.status = 'live'
+         JOIN coordinates f ON f.coord_id = i.filing_coord_id
+         WHERE c.tree_id = ?1 AND f.tree_id <> c.tree_id",
+    )?;
     for tree in all_trees(conn)? {
         if let Some(parent_id) = &tree.attached_tree_id {
             let parent = tree_by_id(conn, parent_id)?;
             if tree.role != TreeRole::Connection || tree.display_num.is_some() {
                 faults.push(json!({"kind": "attachment_tree_kind", "tree": tree.public_key}));
             }
-            if !parent.as_ref().is_some_and(|parent| parent.role == TreeRole::Literature) {
+            if !parent.as_ref().is_some_and(|parent| parent.attached_tree_id.is_none()) {
                 faults.push(json!({"kind": "attachment_parent", "tree": tree.public_key, "attached_tree_id": parent_id}));
             }
             if let Some(number) = tree.subtree_num.filter(|&number| number >= 1) {
@@ -1197,8 +1206,21 @@ pub(crate) fn check(conn: &Connection) -> Result<Value> {
                 params![tree.public_key, tree.root_card_id, tree.tree_id],
                 |r| r.get(0),
             )?;
-            if !root_handle {
+            let ordinal = Handle::parse(&tree.public_key)
+                .filter(|handle| handle.local.is_none())
+                .and_then(|handle| handle.tree_key().rsplit_once('~'))
+                .filter(|(prefix, _)| !prefix.is_empty())
+                .and_then(|(_, ordinal)| ordinal.parse::<i64>().ok());
+            if !root_handle || ordinal.is_none() || ordinal != tree.subtree_num {
                 faults.push(json!({"kind": "attachment_root_handle", "tree": tree.public_key}));
+            }
+        }
+        if tree.role == TreeRole::Literature {
+            for home in literature_homes.query_map([&tree.tree_id], |r| r.get::<_, String>(0))? {
+                let home = home?;
+                if !crate::connection::literature_owns(conn, &tree, &home)? {
+                    faults.push(json!({"kind": "literature_admission", "tree": tree.public_key, "filing_tree_id": home}));
+                }
             }
         }
         let shape = match load_tree_shape(conn, &tree) {
@@ -1550,6 +1572,18 @@ pub(crate) fn all_trees(conn: &Connection) -> Result<Vec<TreeRecord>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Read the v6 revision counters independently of the legacy-compatible tree records.
+/// Older archives have no recorded per-tree revisions.
+pub(crate) fn tree_revs(conn: &Connection) -> Result<BTreeMap<String, u64>> {
+    if schema_version(conn)?.as_deref() != Some(SCHEMA_VERSION) {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = conn.prepare_cached("SELECT tree_id, tree_rev FROM trees")?;
+    Ok(stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub(crate) fn trees(
     conn: &Connection,
     attached_to: Option<&str>,
@@ -1613,9 +1647,7 @@ pub(crate) fn tree_by_public_key(conn: &Connection, key: &str) -> Result<Option<
 }
 
 pub(crate) fn ensure_no_attached_subtrees(conn: &Connection, tree_public_key: &str) -> Result<()> {
-    let Some(tree) = tree_by_public_key(conn, tree_public_key)?
-        .filter(|tree| tree.role == TreeRole::Literature)
-    else {
+    let Some(tree) = tree_by_public_key(conn, tree_public_key)? else {
         return Ok(());
     };
     let children = attached_subtrees(conn, &tree.tree_id)?;
@@ -1633,7 +1665,7 @@ pub(crate) fn ensure_no_attached_subtrees(conn: &Connection, tree_public_key: &s
         blockers.push(format!("  `{}` ({}, {lock_state})", child.public_key, child.workspace));
     }
     bail!(
-        "cannot delete Literature book `{tree_public_key}` while attached subtrees exist\n{}",
+        "cannot delete Tree `{tree_public_key}` while attached subtrees exist\n{}",
         blockers.join("\n")
     );
 }
@@ -1764,6 +1796,61 @@ pub(crate) fn coordinates_of_card(conn: &Connection, card_id: &str) -> Result<Ve
     Ok(stmt
         .query_map([card_id], coordinate_from_row)?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn collect_card_trees(
+    conn: &Connection,
+    card_id: &str,
+    dirty: &mut crate::archive::DirtyTrees,
+) -> Result<()> {
+    if !table_exists(conn, "coordinates")? {
+        return Ok(());
+    }
+    let mut stmt =
+        conn.prepare_cached("SELECT DISTINCT tree_id FROM coordinates WHERE card_id = ?1")?;
+    for tree in stmt.query_map([card_id], |r| r.get::<_, String>(0))? {
+        dirty.mark_tree(tree?);
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_portal_hosts(
+    conn: &Connection,
+    home_tree_id: &str,
+    dirty: &mut crate::archive::DirtyTrees,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT c.tree_id, t.role = 'connection'
+         FROM coordinates c JOIN trees t ON t.tree_id = c.tree_id
+         WHERE c.card_id = (SELECT root_card_id FROM trees WHERE tree_id = ?1)
+           AND c.tree_id <> ?1",
+    )?;
+    for host in stmt.query_map([home_tree_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })? {
+        let (tree_id, is_connection) = host?;
+        dirty.mark_tree(tree_id);
+        if is_connection {
+            dirty.mark_connection_list();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collect_foreign_mounted_home_trees(
+    conn: &Connection,
+    conn_tree_id: &str,
+    dirty: &mut crate::archive::DirtyTrees,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT f.tree_id FROM coordinates c
+         JOIN coordinates f ON f.card_id = c.card_id
+         WHERE c.tree_id = ?1 AND f.tree_id <> ?1",
+    )?;
+    for tree in stmt.query_map([conn_tree_id], |r| r.get::<_, String>(0))? {
+        dirty.mark_tree(tree?);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -2271,6 +2358,10 @@ pub(crate) fn register_regular_card_at_tx(
                 Option::<&str>::None
             ],
         )?;
+        // Both ordinary successors and reserved-slot inserts register here.
+        let mut dirty = crate::archive::DirtyTrees::default();
+        collect_portal_hosts(conn, &tree.tree_id, &mut dirty)?;
+        dirty.flush(conn)?;
         Ok((card_id, coord_id.to_string()))
     })
 }
@@ -2337,7 +2428,11 @@ pub(crate) fn secondary_coordinate_at(
     conn: &Connection,
     path: &str,
 ) -> Result<Option<(String, String)>> {
-    if !path.contains('/') || path.starts_with('~') || path.contains('+') {
+    if !path.contains('/') || path.contains('+') {
+        return Ok(None);
+    }
+    let tree_key = crate::tree_id(path);
+    if is_handle(tree_key) {
         return Ok(None);
     }
     // The great majority of authored targets identify a live filing Card. Avoid a topology
@@ -2345,7 +2440,7 @@ pub(crate) fn secondary_coordinate_at(
     if canonical(conn, path)?.is_some() {
         return Ok(None);
     }
-    let Some(tree) = tree_by_public_key(conn, crate::tree_id(path))? else {
+    let Some(tree) = tree_by_public_key(conn, tree_key)? else {
         return Ok(None);
     };
     let Some(row) = coordinate_at(conn, &tree, path)? else {
@@ -2417,14 +2512,16 @@ pub(crate) fn check_model_term_splice_guard(
 pub(crate) fn sync_filing_moves_tx(
     conn: &Connection,
     mapping: &BTreeMap<String, String>,
+    dirty: &mut crate::archive::DirtyTrees,
 ) -> Result<()> {
-    sync_filing_moves_with_insert_tx(conn, mapping, None)
+    sync_filing_moves_with_insert_tx(conn, mapping, None, dirty)
 }
 
 pub(crate) fn sync_filing_moves_with_insert_tx(
     conn: &Connection,
     mapping: &BTreeMap<String, String>,
     pending: Option<(&str, &str)>,
+    dirty: &mut crate::archive::DirtyTrees,
 ) -> Result<()> {
     if mapping.is_empty() || !table_exists(conn, "trees")? {
         return Ok(());
@@ -2497,12 +2594,17 @@ pub(crate) fn sync_filing_moves_with_insert_tx(
              WHERE c.tree_id = ?1 AND i.status = 'live'",
         )?;
         let mut unmoved_filings = BTreeMap::new();
+        let mut moved_filings = BTreeSet::new();
         for tree in affected.values() {
             for filing in filings.query_map([&tree.tree_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })? {
                 let (id, previous) = filing?;
-                if moved.contains_key(&id) || rows[&id].edge == EdgeKind::Root {
+                if moved.contains_key(&id) {
+                    moved_filings.insert(id);
+                    continue;
+                }
+                if rows[&id].edge == EdgeKind::Root {
                     continue;
                 }
                 let target = match renamed_prefixes.get(tree.public_key.as_str()) {
@@ -2611,6 +2713,17 @@ pub(crate) fn sync_filing_moves_with_insert_tx(
             {
                 changes.push((id, to, tree, parent, edge, slot));
             }
+        }
+
+        let mut changed_homes = BTreeSet::new();
+        for &(id, _, tree, _, _, _) in &changes {
+            let old_home = &rows[id].tree_id;
+            if old_home != &tree.tree_id && moved_filings.contains(id) {
+                changed_homes.extend([old_home, &tree.tree_id]);
+            }
+        }
+        for home in changed_homes {
+            collect_portal_hosts(conn, home, dirty)?;
         }
 
         // Park under each Coordinate's own ID at its first free Side slot. Both Direct and
@@ -2770,11 +2883,16 @@ fn classify_tree_filings(
         "SELECT c.coord_id, t.tree_id
          FROM coordinates c JOIN trees t ON t.tree_id = c.tree_id
          WHERE c.card_id = ?1 AND c.tree_id <> ?2 AND c.host_workspace = ?3
-         ORDER BY (t.role = 'connection') DESC, c.coord_id LIMIT 1",
+         ORDER BY (t.role = 'connection') DESC, c.coord_id",
+    )?;
+    let mut literature_hosts = tree_select(
+        conn,
+        "WHERE role = 'literature' AND tree_id IN (SELECT tree_id FROM coordinates WHERE card_id = ?1)
+         ORDER BY public_key",
     )?;
     let mut delete_set = BTreeSet::new();
     let mut reanchor = Vec::new();
-    for row in rows {
+    'filing: for row in rows {
         let (card_id, address, workspace, old_filing_coord_id) = row?;
         // Deleting a Topic/Literature tree deletes its filed Cards (turning external mounts into
         // Missing coordinates); deleting a Connection tree always retires its own defining root.
@@ -2782,33 +2900,52 @@ fn classify_tree_filings(
             delete_set.insert(address);
             continue;
         }
-        let survivor = lookup
-            .query_row(params![card_id, tree.tree_id, workspace], |r| {
+        let books = literature_hosts
+            .query_map([&card_id], tree_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut blocked_by = None;
+        'survivor: for candidate in lookup
+            .query_map(params![card_id, tree.tree_id, workspace], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()?;
-        let Some((new_filing_coord_id, tree_id)) = survivor else {
-            delete_set.insert(address);
-            continue;
-        };
-        let new_home_tree = tree_by_id(conn, &tree_id)?.context("surviving Tree is missing")?;
-        let key = &new_home_tree.public_key;
-        if new_home_tree.role != TreeRole::Connection {
+            })?
+        {
+            let (new_filing_coord_id, tree_id) = candidate?;
+            let new_home_tree = tree_by_id(conn, &tree_id)?.context("surviving Tree is missing")?;
+            if new_home_tree.role != TreeRole::Connection {
+                if blocked_by.is_some() {
+                    break;
+                }
+                bail!(
+                    "Card `{address}` survives in Tree `{}`; use refile_card with place:{new_filing_coord_id} or unplace the surviving mount(s) before deleting Connection tree `{}`",
+                    new_home_tree.public_key,
+                    tree.public_key
+                );
+            }
+            for book in &books {
+                if !crate::connection::literature_owns(conn, book, &tree_id)? {
+                    blocked_by = Some(book.public_key.as_str());
+                    continue 'survivor;
+                }
+            }
+            reanchor.push((
+                FilingChange {
+                    card_id,
+                    old_filing_coord_id,
+                    new_filing_coord_id,
+                    old_home_tree: tree.clone(),
+                    new_home_tree,
+                },
+                address,
+            ));
+            continue 'filing;
+        }
+        if let Some(book) = blocked_by {
             bail!(
-                "Card `{address}` survives in Tree `{key}`; use refile_card with place:{new_filing_coord_id} before deleting Connection tree `{}`",
+                "MC3: Card `{address}` has a mount in Literature tree `{book}`; use refile_card to give it a home owned by that book or unplace it from that book before deleting Connection tree `{}`",
                 tree.public_key
             );
         }
-        reanchor.push((
-            FilingChange {
-                card_id,
-                old_filing_coord_id,
-                new_filing_coord_id,
-                old_home_tree: tree.clone(),
-                new_home_tree,
-            },
-            address,
-        ));
+        delete_set.insert(address);
     }
     ensure_reanchors_unlocked(conn, &reanchor)?;
     Ok((delete_set, reanchor))
@@ -3004,19 +3141,33 @@ pub(crate) fn delete_hosts(
     conn: &Connection,
     delete_set: &BTreeSet<String>,
     keep_root: Option<&str>,
+    dirty: &mut crate::archive::DirtyTrees,
 ) -> Result<()> {
-    apply_host_delete(conn, classify_delete(conn, delete_set, keep_root, None)?)
+    apply_host_delete(
+        conn,
+        classify_delete(conn, delete_set, keep_root, None)?,
+        dirty,
+    )
 }
 
 pub(crate) fn delete_tree_hosts(
     conn: &Connection,
     delete_set: &BTreeSet<String>,
     root: &str,
+    dirty: &mut crate::archive::DirtyTrees,
 ) -> Result<()> {
-    apply_host_delete(conn, classify_delete(conn, delete_set, None, Some(root))?)
+    apply_host_delete(
+        conn,
+        classify_delete(conn, delete_set, None, Some(root))?,
+        dirty,
+    )
 }
 
-fn apply_host_delete(conn: &Connection, plan: DeleteCoordinates) -> Result<()> {
+fn apply_host_delete(
+    conn: &Connection,
+    plan: DeleteCoordinates,
+    dirty: &mut crate::archive::DirtyTrees,
+) -> Result<()> {
     if plan.removed.is_empty() && plan.trees.is_empty() {
         return Ok(());
     }
@@ -3026,6 +3177,8 @@ fn apply_host_delete(conn: &Connection, plan: DeleteCoordinates) -> Result<()> {
     }
     for (change, address) in &plan.reanchor {
         ensure_same_tree_kind_boundary(&change.old_home_tree, &change.new_home_tree)?;
+        dirty.collect_filing_count_change(conn, &change.old_home_tree)?;
+        dirty.collect_filing_count_change(conn, &change.new_home_tree)?;
         let updated = conn.execute(
             "UPDATE card_identity SET filing_coord_id = ?2
              WHERE card_id = ?1 AND status = 'live' AND filing_coord_id = ?3",
@@ -3224,23 +3377,21 @@ fn delete_impact_lines_in(
         return Ok(lines);
     }
     let mut home_station = conn.prepare_cached(
-        "SELECT p.coord_id FROM card_identity i
+        "SELECT p.coord_id, t.public_key FROM card_identity i
          JOIN coordinates p ON p.coord_id = i.filing_coord_id
          JOIN trees t ON t.tree_id = p.tree_id
-         WHERE i.status = 'live' AND i.last_address = ?1 AND t.public_key = ?2",
+         WHERE i.status = 'live' AND i.last_address = ?1",
     )?;
     for address in delete_set {
-        let Some(handle) = Handle::parse(address).filter(|handle| handle.local.is_some()) else {
-            continue;
-        };
-        let root = handle.tree_key();
-        if delete_set.contains(root) || keep_root == Some(root) {
+        if !Handle::parse(address).is_some_and(|handle| handle.local.is_some()) {
             continue;
         }
-        let id: Option<String> = home_station
-            .query_row(params![address, root], |r| r.get(0))
+        let home: Option<(String, String)> = home_station
+            .query_row([address], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        if id.is_some_and(|id| missing.remove(&id)) {
+        if let Some((id, root)) = home
+            && missing.remove(&id)
+        {
             lines.push(format!(
                 "{address} leaves its home station in {root} as a Missing mount (unplace or rebind it there)",
             ));
@@ -3360,6 +3511,11 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
             );
         }
     }
+    let tree_order = if has_tree_attachment_columns(conn)? {
+        "attached_tree_id IS NOT NULL, role, public_key, tree_id"
+    } else {
+        "role <> 'literature', role, public_key"
+    };
     Ok(json!({
         "version": DUMP_VERSION,
         "installed": true,
@@ -3371,7 +3527,7 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
             "SELECT card_id, card_row, owner_workspace, status, filing_coord_id,
                     last_address, last_title, retired_at_rev FROM card_identity ORDER BY card_id")?,
         "card_handles": table_rows(conn, "SELECT * FROM card_handles ORDER BY handle")?,
-        "trees": table_rows(conn, "SELECT * FROM trees ORDER BY role <> 'literature', role, public_key")?,
+        "trees": table_rows(conn, &format!("SELECT * FROM trees ORDER BY {tree_order}"))?,
         "coordinates": table_rows(conn, "SELECT * FROM coordinates ORDER BY tree_id, coord_id")?,
         "coordinate_edges": table_rows(conn, "SELECT * FROM coordinate_edges ORDER BY tree_id, connection_id")?,
         "retired_coordinates": table_rows(conn, "SELECT * FROM retired_coordinates ORDER BY coord_id")?,
@@ -3383,7 +3539,7 @@ pub(crate) fn dump_export(conn: &Connection) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Coordinate, Handle, SCHEMA_VERSION, TREE_COLUMNS, TreeRole, apply_host_delete,
+        Coordinate, Handle, SCHEMA_VERSION, TREE_COLUMNS, TreeRole, WRITER_EPOCH, apply_host_delete,
         classify_delete, identity, is_card_address, resolve_coord, schema_version,
         tree_by_public_key, verify_deferred_fks_for_new_cards, verify_deferred_fks_in_preview,
         writer_fence_sql,
@@ -3457,19 +3613,35 @@ mod tests {
 
     #[test]
     fn attached_connection_addresses_keep_navigation_out_of_citations() {
-        for at in ["~7", "~7#4", "Hart1995~1", "Hart1995~1#4"] {
+        for at in [
+            "~7", "~7#4", "Hart1995~1", "Hart1995~1#4", "0~1", "12~1#4", "~4~1#4",
+        ] {
             assert!(is_card_address(at), "{at}");
             assert_eq!(TreeRole::of_address(at), TreeRole::Connection);
         }
-        for at in ["~7/0", "Hart1995~1/0", "Hart1995~1/2|a"] {
+        for at in [
+            "~7/0", "Hart1995~1/0", "Hart1995~1/2|a", "0~1/0", "12~1/2|a|1", "~4~1/0",
+        ] {
             assert!(Coordinate::parse(at).is_some(), "{at}");
             assert_eq!(TreeRole::of_address(at), TreeRole::Connection);
             assert!(!is_card_address(at), "{at}");
         }
         for at in [
+            "~",
             "~0",
             "~01",
+            "00~1",
+            "01~1",
+            "~0~1",
+            "1~0",
+            "1~~1",
+            "1/2~1",
+            "1~1~2",
+            "~4~1~2",
             "Hart1995~1~2",
+            "~4#1~1",
+            "1~1#0",
+            "1~1#4/1",
             "Hart1995~1#4#5",
             "Hart1995~1#4/1",
             "CON~1",
@@ -3519,8 +3691,9 @@ mod tests {
              DROP TABLE saved_trees;
              UPDATE metadata SET value = '4' WHERE key = 'coordinates_schema_version';"
         ))?;
+        let current_fence = format!("zt_writer_epoch() IS NOT {WRITER_EPOCH}");
         let legacy_fences = writer_fence_sql(&conn)?
-            .replace("zt_writer_epoch() IS NOT 5", "zt_writer_epoch() IS NOT 4");
+            .replace(current_fence.as_str(), "zt_writer_epoch() IS NOT 4");
         conn.execute_batch(&legacy_fences)?;
         drop(conn);
 
@@ -3690,7 +3863,8 @@ mod tests {
             panic!("delete planning must refuse the Link-pinned survivor");
         };
         let tx = conn.transaction().expect("delete transaction");
-        let apply_error = apply_host_delete(&tx, plan).expect_err("pinned reanchor");
+        let apply_error = apply_host_delete(&tx, plan, &mut crate::archive::DirtyTrees::default())
+            .expect_err("pinned reanchor");
         for error in [plan_error, apply_error] {
             let refusal = error.downcast::<tree_lock::Refusal>().expect("typed refusal");
             assert_eq!(refusal.reason, tree_lock::Reason::PinnedMove);

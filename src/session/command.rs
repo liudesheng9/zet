@@ -972,8 +972,8 @@ pub(super) fn execute_edit(
         {
             bail!("the Citation key rename changed during confirmation; reopen the Card to edit");
         }
-        let accepted = crate::update_literature_metadata_tx(
-            &tx, &current, &metadata.citation_key, &bibtex, &metadata.title,
+        let accepted = crate::ops::edit_literature_metadata_tx(
+            &tx, root, &current, &metadata.citation_key, &bibtex, &metadata.title, None,
         )?;
         let mut updated = state.current.clone();
         if matches!(updated.pointer, Pointer::Card(_)) {
@@ -1295,7 +1295,7 @@ fn execute_command(
                     return Ok(());
                 }
                 let shown = crate::insert_literature_card_tx(&tx, &citation_key, workspace, &bibtex, &text)?;
-                crate::link_index::source_changed(&tx, &citation_key)?;
+                crate::ops::finish_card_creation(&tx, &citation_key)?;
                 let mut visit = Visit::new(Pointer::Card(citation_key.clone()), workspace);
                 visit.capture(&tx)?;
                 tx.commit()?;
@@ -1475,7 +1475,7 @@ fn execute_command(
                 emphasis: Some(emphasis),
                 ..crate::ops::TypeChange::default()
             };
-            let (address, changed, accepted) = crate::ops::edit_tx(
+            let (_, accepted) = crate::ops::edit_and_finish_tx(
                 &tx,
                 crate::Access::Owner,
                 &at,
@@ -1483,9 +1483,6 @@ fn execute_command(
                 change,
                 None,
             )?;
-            if changed {
-                crate::link_index::source_changed(&tx, &address)?;
-            }
             tx.commit()?;
             interaction.check(&accepted);
             Ok(Execution::Continue(CommandResult::Changed))
@@ -1517,11 +1514,8 @@ fn execute_command(
                     ..crate::ops::TypeChange::default()
                 }
             };
-            let (address, changed, accepted) =
-                crate::ops::edit_tx(&tx, crate::Access::Owner, &at, None, change, None)?;
-            if changed {
-                crate::link_index::source_changed(&tx, &address)?;
-            }
+            let (_, accepted) =
+                crate::ops::edit_and_finish_tx(&tx, crate::Access::Owner, &at, None, change, None)?;
             tx.commit()?;
             interaction.check(&accepted);
             Ok(Execution::Continue(CommandResult::Changed))
@@ -1540,10 +1534,7 @@ fn execute_command(
             if !card.is_lit {
                 bail!("`{at}` has no Literature type: only a Literature Card has one");
             }
-            if crate::literature::stored_type(&tx, card.row_id)? != literature_type {
-                crate::literature::store_type(&tx, card.row_id, literature_type)?;
-                crate::link_index::bump_revision(&tx)?;
-            }
+            crate::ops::set_literature_type_tx(&tx, &card, literature_type)?;
             tx.commit()?;
             Ok(Execution::Continue(CommandResult::Changed))
         }
@@ -1561,11 +1552,8 @@ fn execute_command(
             if let Some(canceled) = cancel_if_visit_changed(&tx, state)? {
                 return Ok(canceled);
             }
-            let (address, changed, accepted) =
-                crate::ops::edit_tx(&tx, crate::Access::Owner, &at, None, change, None)?;
-            if changed {
-                crate::link_index::source_changed(&tx, &address)?;
-            }
+            let (_, accepted) =
+                crate::ops::edit_and_finish_tx(&tx, crate::Access::Owner, &at, None, change, None)?;
             tx.commit()?;
             interaction.check(&accepted);
             Ok(Execution::Continue(CommandResult::Changed))

@@ -103,6 +103,9 @@ pub(crate) fn change_stage(conn: &mut Connection, value: &str) -> Result<(Stage,
         } else {
             tx.execute("DELETE FROM metadata WHERE key = ?1", [STAGE_KEY])?;
         }
+        // The stage changes the write policy without changing any tree projection.
+        crate::archive::DirtyTrees::default().flush(&tx)?;
+        link_index::bump_tree_revision_writes(&tx)?;
         link_index::bump_revision(&tx)?;
         tx.commit()?;
     }
@@ -194,6 +197,8 @@ pub(crate) fn change(conn: &mut Connection, key: &str, value: &str) -> Result<Ou
                 tx.execute("DELETE FROM metadata WHERE key = ?1", [key])?;
             }
         }
+        crate::archive::DirtyTrees::default().flush(&tx)?;
+        link_index::bump_tree_revision_writes(&tx)?;
         link_index::bump_revision(&tx)?;
         tx.commit()?;
     }

@@ -294,14 +294,20 @@ struct Scope<'a> {
 }
 impl<'a> Scope<'a> {
     fn new(conn: &'a Connection) -> Result<Self> {
-        Ok(Self {
+        let mut scope = Self::empty(conn);
+        scope.aliases = crate::coord::aliases(conn)?;
+        Ok(scope)
+    }
+
+    fn empty(conn: &'a Connection) -> Self {
+        Self {
             conn,
             cards: BTreeMap::new(),
-            aliases: crate::coord::aliases(conn)?,
+            aliases: BTreeMap::new(),
             inbound: BTreeMap::new(),
             owners_done: BTreeSet::new(),
             parts: BTreeMap::new(),
-        })
+        }
     }
     fn add(&mut self, at: &str) -> Result<bool> {
         if self.cards.contains_key(at) {
@@ -748,69 +754,84 @@ fn context_with_cards(
                 scope.add(&parent)?;
             }
         }
-        if models {
-            if let Some(head) = scope.heads(at)?.first().cloned() {
-                report_heads.insert(head.clone());
-                report_members.extend(scope.members(&head)?);
-                // Only a requested Theory report needs all of its units' parts.
-                if scope.cards[&head].form == Some(crate::math::MathForm::Theory) {
-                    for unit in scope.outgoing(&head)? {
-                        if scope
-                            .cards
-                            .get(&unit)
-                            .is_some_and(crate::math::is_unit_head)
-                        {
-                            report_heads.insert(unit.clone());
-                            report_members.extend(scope.members(&unit)?);
-                        }
-                    }
-                }
-            }
+        if models && let Some(head) = scope.heads(at)?.first().cloned() {
+            scope.load_model_report(&head, &mut report_heads, &mut report_members)?;
         }
     }
-    for member in &report_members {
-        scope.boundary(member)?;
-        scope.owners(member)?;
-    }
-    let known = scope.cards.keys().cloned().collect::<Vec<_>>();
-    for at in known {
-        scope.owners(&at)?;
-    }
-    // Unit load, used_by and study need incoming users and the incoming users
-    // of each citer, including plain Cards. They do not need those users' parts.
-    for head in &report_heads {
-        if !crate::math::is_unit_head(&scope.cards[head]) {
-            continue;
-        }
-        let mut citers = BTreeSet::new();
-        for source in scope.incoming(head)? {
-            if !scope.cards.contains_key(&source) {
-                continue;
-            }
-            let owners = scope.heads(&source)?;
-            citers.insert(owners.first().cloned().unwrap_or(source));
-        }
-        for citer in citers {
-            for source in scope.incoming(&citer)? {
-                scope.owners(&source)?;
-            }
-        }
-    }
-    let units = scope
-        .cards
-        .values()
-        .filter(|c| crate::math::is_unit_head(c))
-        .map(|c| c.address.clone())
-        .collect::<Vec<_>>();
-    for unit in units {
-        scope.theories(&unit)?;
-    }
+    scope.finish_model_reports(&report_heads, &report_members)?;
     // BTreeMap order preserves the existing navigation/Reverse presentation;
     // the tree endpoint sorts its selected output in ZET address order itself.
     // The selected rows' Lock facts and the archive revision come from the same read, so a scoped
     // view answers the full view's annotations at one revision (R207, S03-AC07).
     let revision = crate::link_index::revision(conn)?;
     Ok(scope.snapshot(revision)?.with_literature_types(crate::literature::stored_types(conn)?))
+}
+
+impl Scope<'_> {
+    fn load_model_report(
+        &mut self,
+        head: &str,
+        heads: &mut BTreeSet<String>,
+        members: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        heads.insert(head.to_string());
+        members.extend(self.members(head)?);
+        // A Theory report also needs its units' parts.
+        if self.cards[head].form == Some(crate::math::MathForm::Theory) {
+            for unit in self.outgoing(head)? {
+                if self.cards.get(&unit).is_some_and(crate::math::is_unit_head) {
+                    heads.insert(unit.clone());
+                    members.extend(self.members(&unit)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_model_reports(
+        &mut self,
+        report_heads: &BTreeSet<String>,
+        report_members: &BTreeSet<String>,
+    ) -> Result<()> {
+        for member in report_members {
+            self.boundary(member)?;
+            self.owners(member)?;
+        }
+        let known = self.cards.keys().cloned().collect::<Vec<_>>();
+        for at in known {
+            self.owners(&at)?;
+        }
+        // Unit load, used_by and study need incoming users and the incoming users
+        // of each citer, including plain Cards. They do not need those users' parts.
+        for head in report_heads {
+            if !crate::math::is_unit_head(&self.cards[head]) {
+                continue;
+            }
+            let mut citers = BTreeSet::new();
+            for source in self.incoming(head)? {
+                if !self.cards.contains_key(&source) {
+                    continue;
+                }
+                let owners = self.heads(&source)?;
+                citers.insert(owners.first().cloned().unwrap_or(source));
+            }
+            for citer in citers {
+                for source in self.incoming(&citer)? {
+                    self.owners(&source)?;
+                }
+            }
+        }
+        let units = self
+            .cards
+            .values()
+            .filter(|c| crate::math::is_unit_head(c))
+            .map(|c| c.address.clone())
+            .collect::<Vec<_>>();
+        for unit in units {
+            self.theories(&unit)?;
+        }
+        Ok(())
+    }
 }
 
 fn log_large_context(
@@ -1097,7 +1118,7 @@ pub(crate) fn tree_models(
 }
 
 /// The identity and Home Tree needed to select a live Card without fetching its authored text.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LiveCard {
     pub(crate) row_id: i64,
     pub(crate) address: String,
@@ -1186,6 +1207,24 @@ pub(crate) fn resolve(conn: &Connection, spelling: &str) -> Result<ReadTarget> {
     Ok(ReadTarget::Missing { removed_coord_id: None })
 }
 
+/// The GUI Card reader treats a Card UUID as identity before interpreting its spelling.
+pub(crate) fn resolve_card_identity_first(conn: &Connection, spelling: &str) -> Result<ReadTarget> {
+    if crate::coord::is_uuid(spelling)
+        && let Some(identity) = crate::coord::identity(conn, spelling)?
+    {
+        return match identity.card_row.filter(|_| identity.live) {
+            Some(row) => {
+                let (card, _) = conn.prepare_cached(&format!(
+                    "{LIVE_CARD_SELECTION} WHERE c.row_id = ?1",
+                ))?.query_row([row], live_card_selection)?;
+                Ok(ReadTarget::LiveCard { card, coord_id: None })
+            }
+            None => Ok(ReadTarget::Missing { removed_coord_id: None }),
+        };
+    }
+    resolve(conn, spelling)
+}
+
 fn resolve_bookmark(conn: &Connection, id: &str) -> Result<ReadTarget> {
     if let Some(row) = crate::coord::coordinate(conn, id)? {
         return resolve_placement(conn, row);
@@ -1219,7 +1258,7 @@ fn resolve_placement(conn: &Connection, row: crate::coord::Placement) -> Result<
 }
 
 impl ReadTarget {
-    fn live(&self) -> Option<(&LiveCard, Option<&str>)> {
+    pub(crate) fn live(&self) -> Option<(&LiveCard, Option<&str>)> {
         match self {
             Self::LiveCard { card, coord_id } => Some((card, coord_id.as_deref())),
             Self::SecondaryCoord { card, coord_id } => Some((card, Some(coord_id))),
@@ -1253,6 +1292,243 @@ impl ReadTarget {
             }
         }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct GuiInbound {
+    pub(crate) all: Vec<String>,
+    pub(crate) ordinary: Vec<String>,
+    pub(crate) terms: Vec<String>,
+    pub(crate) all_count: usize,
+    pub(crate) ordinary_count: usize,
+    pub(crate) term_count: usize,
+    pub(crate) near: Option<Vec<String>>,
+}
+
+/// Select the navigation heads through the target index. Counts don't require loading source text.
+fn gui_inbound(
+    conn: &Connection,
+    card: &LiveCard,
+    limit: usize,
+) -> Result<(GuiInbound, BTreeSet<String>)> {
+    let mut statement = conn.prepare_cached(&format!(
+        "WITH sources AS (
+            SELECT l.source, MAX(l.kind IS NULL OR l.kind <> 'term') AS ordinary,
+                   MAX(l.kind IS 'term') AS term
+            FROM links l INDEXED BY links_by_target
+            WHERE l.target IN ({LINK_TARGET_SPELLINGS}) GROUP BY l.source
+         )
+         SELECT s.source, s.ordinary, s.term, COALESCE(t.public_key, '') = ?2,
+                c.card_type = 'hub' OR EXISTS (
+                    SELECT 1 FROM coordinates p
+                    JOIN card_identity pi ON pi.filing_coord_id = p.coord_id AND pi.status = 'live'
+                    JOIN cards pc ON pc.row_id = pi.card_row
+                    WHERE p.coord_id = f.parent_coord_id AND pc.hub_level = 'register'
+                )
+         FROM sources s
+         JOIN cards c ON c.location = s.source OR c.citation_key = s.source
+         LEFT JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
+         LEFT JOIN coordinates f ON f.coord_id = i.filing_coord_id
+         LEFT JOIN trees t ON t.tree_id = f.tree_id
+         ORDER BY s.source"
+    ))?;
+    let mut rows = statement.query(rusqlite::params![card.address, card.tree])?;
+    let mut inbound = GuiInbound::default();
+    let mut near = Vec::new();
+    let mut hubs = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let source: String = row.get(0)?;
+        inbound.all_count += 1;
+        if inbound.all.len() < limit {
+            inbound.all.push(source.clone());
+        }
+        if row.get::<_, bool>(1)? {
+            inbound.ordinary_count += 1;
+            if inbound.ordinary.len() < limit {
+                inbound.ordinary.push(source.clone());
+            }
+        }
+        if row.get::<_, bool>(2)? {
+            inbound.term_count += 1;
+            if inbound.terms.len() < limit {
+                inbound.terms.push(source.clone());
+            }
+        }
+        if near.len() <= 16 && row.get::<_, bool>(3)? {
+            near.push(source.clone());
+        }
+        if row.get::<_, bool>(4)? {
+            hubs.insert(source);
+        }
+    }
+    inbound.near = (near.len() <= 16).then_some(near);
+    Ok((inbound, hubs))
+}
+
+impl Scope<'_> {
+    fn add_authored_targets(&mut self, address: &str) -> Result<()> {
+        let parsed = crate::parse_card_text(&self.cards[address].text)?;
+        let links = crate::link::LinkBody::parse(&parsed.body)?;
+        for target in links.occurrences().iter().map(|link| link.target).collect::<BTreeSet<_>>() {
+            self.add_spelling(target)?;
+        }
+        Ok(())
+    }
+
+    fn add_spelling(&mut self, spelling: &str) -> Result<()> {
+        if let Some(address) = crate::coord::canonical(self.conn, spelling)? {
+            self.add(&address)?;
+            if address != spelling {
+                self.aliases.insert(spelling.to_string(), address);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_term_ancestors(&mut self) -> Result<()> {
+        let terms = self.cards.values()
+            .filter(|card| card.card_type == crate::CardType::Term && card.term_name.is_some())
+            .map(|card| card.address.clone()).collect::<Vec<_>>();
+        for term in terms {
+            let mut current = crate::parent_location(&term);
+            while let Some(at) = current {
+                if !self.add(&at)? {
+                    break;
+                }
+                let parent = &self.cards[&at];
+                if parent.card_type != crate::CardType::Term || parent.term_name.is_none() {
+                    break;
+                }
+                current = crate::parent_location(&at);
+            }
+        }
+        Ok(())
+    }
+
+    fn gui_projection(mut self, revision: u64) -> Result<Snapshot> {
+        self.add_term_ancestors()?;
+        let rows = self.cards.values().map(|card| card.row_id).collect::<Vec<_>>();
+        let mut query = self.conn.prepare_cached(
+            "SELECT h.handle, COALESCE(c.location, c.citation_key) FROM json_each(?1) r
+             CROSS JOIN cards c ON c.row_id = r.value
+             JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
+             JOIN card_handles h ON h.card_id = i.card_id",
+        )?;
+        for alias in query.query_map([json!(rows).to_string()], |row| Ok((row.get(0)?, row.get(1)?)))? {
+            let (handle, address) = alias?;
+            self.aliases.insert(handle, address);
+        }
+        drop(query);
+        let mut types = BTreeMap::new();
+        for book in self.cards.values().filter(|card| card.is_lit) {
+            types.insert(book.row_id, crate::literature::stored_type(self.conn, book.row_id)?);
+        }
+        Ok(self.snapshot(revision)?.with_literature_types(types))
+    }
+}
+
+/// A local projection for the Card renderer. The shared formatting code only sees rows
+/// selected in this request's transaction.
+pub(crate) fn gui_card_context(
+    conn: &Connection,
+    live: &LiveCard,
+    card: Card,
+    extra_targets: &BTreeSet<String>,
+    inbound_limit: usize,
+    all_sides: bool,
+    via: Option<&str>,
+    revision: u64,
+) -> Result<(Snapshot, GuiInbound, usize)> {
+    let mut scope = Scope::empty(conn);
+    let at = live.address.as_str();
+    let mut sides_count = 0;
+    if !crate::is_tree_root(&card) {
+        let prefix = format!("{at}|");
+        let mut sides = conn.prepare_cached(
+            "SELECT location FROM cards WHERE location >= ?1 AND location < ?2 ORDER BY location",
+        )?;
+        for side in sides.query_map(rusqlite::params![prefix, format!("{at}}}")], |row| row.get::<_, String>(0))? {
+            let side = side?;
+            if side.strip_prefix(&prefix).is_some_and(crate::valid_side_label) {
+                if all_sides || sides_count == 0 {
+                    scope.add(&side)?;
+                }
+                sides_count += 1;
+            }
+        }
+    }
+    let model = card.card_type == crate::CardType::Model && !crate::coord::is_handle(at);
+    scope.cards.insert(at.to_string(), card);
+    for address in crate::parent_location(at).into_iter().chain(crate::direct_successor(at).ok()) {
+        scope.add(&address)?;
+    }
+    scope.add_authored_targets(at)?;
+    for target in extra_targets {
+        scope.add_spelling(target)?;
+    }
+    let (inbound, hubs) = gui_inbound(conn, live, inbound_limit)?;
+    for source in inbound.all.iter().chain(&inbound.ordinary).chain(&inbound.terms) {
+        scope.add(source)?;
+    }
+    for source in hubs {
+        scope.add(&source)?;
+        scope.add_authored_targets(&source)?;
+        if let Some(parent) = crate::parent_location(&source)
+            && scope.add(&parent)?
+            && scope.cards[&parent].card_type == crate::CardType::Hub
+        {
+            scope.add_authored_targets(&parent)?;
+        }
+    }
+    if model {
+        if let Some(via) = via {
+            scope.add_spelling(via)?;
+        }
+        let mut report_heads = BTreeSet::new();
+        let mut report_members = BTreeSet::new();
+        for head in scope.heads(at)? {
+            scope.load_model_report(&head, &mut report_heads, &mut report_members)?;
+        }
+        scope.finish_model_reports(&report_heads, &report_members)?;
+    }
+    Ok((scope.gui_projection(revision)?, inbound, sides_count))
+}
+
+/// Keep the GUI's summary shape for a batch of SQL-resolved identities.
+pub(crate) fn gui_resolved_summaries(
+    conn: &Connection,
+    addresses: &BTreeMap<String, LiveCard>,
+    stamp: crate::link_index::ArchiveStamp,
+    styles: crate::card_style::ArchiveStyles,
+) -> Result<(BTreeMap<String, Value>, serde_json::Map<String, Value>)> {
+    if addresses.is_empty() {
+        return Ok((BTreeMap::new(), serde_json::Map::new()));
+    }
+    let mut scope = Scope::empty(conn);
+    let mut inbound = BTreeMap::new();
+    let mut count = conn.prepare_cached(&format!(
+        "SELECT COUNT(DISTINCT source) FROM links INDEXED BY links_by_target
+         WHERE target IN ({LINK_TARGET_SPELLINGS})"
+    ))?;
+    for live in addresses.values() {
+        let at = &live.address;
+        if inbound.contains_key(at) {
+            continue;
+        }
+        scope.add(at)?;
+        scope.add_authored_targets(at)?;
+        scope.owners(at)?;
+        inbound.insert(at.clone(), count.query_row([at], |row| row.get::<_, usize>(0))?);
+    }
+    let projection = scope.gui_projection(stamp.revision)?.with_reloaded_styles(stamp, styles);
+    let mut dictionary = serde_json::Map::new();
+    let summaries = addresses.iter().map(|(requested, live)| {
+        let mut summary = projection.summary(&projection.by_address[&live.address]);
+        summary["inbound"] = json!(inbound[&live.address]);
+        projection.collect_styles(&mut dictionary, &summary);
+        (requested.clone(), summary)
+    }).collect();
+    Ok((summaries, dictionary))
 }
 
 fn add_read_identity(value: &mut Value, requested: &str, card: &LiveCard, coord_id: Option<&str>) {
@@ -1558,24 +1834,221 @@ pub(crate) fn tree(root: &Path, tree: &str, bodies: bool, term_links: TermLinks)
 fn tree_card_selection(conn: &Connection, tree: &str) -> Result<(&'static str, &'static str, Vec<String>)> {
     if crate::coord::installed(conn) {
         let tree = crate::coord::resolve_any_tree(conn, tree)?;
-        return Ok((
-            "FROM coordinates f
-             CROSS JOIN card_identity filing ON filing.filing_coord_id = f.coord_id AND filing.status = 'live'
-             CROSS JOIN cards c ON c.row_id = filing.card_row",
-            "f.tree_id = ?1",
-            vec![tree.tree_id],
-        ));
+        return Ok(filing_tree_selection(tree.tree_id));
     }
     let tree = crate::tree_id(tree);
     let root = crate::tree_root_address(tree);
     if !existing(conn, &root)? {
         bail!("tree `{tree}` does not exist");
     }
-    Ok((
+    Ok(address_tree_selection(tree, root))
+}
+
+fn address_tree_selection(tree: &str, root: String) -> (&'static str, &'static str, Vec<String>) {
+    (
         "FROM cards c",
         "(c.citation_key = ?1 OR c.location = ?1 OR (c.location >= ?2 AND c.location < ?3))",
         vec![root, format!("{tree}/"), format!("{tree}0")],
-    ))
+    )
+}
+
+fn filing_tree_selection(id: String) -> (&'static str, &'static str, Vec<String>) {
+    (
+        "FROM coordinates f
+         CROSS JOIN card_identity filing ON filing.filing_coord_id = f.coord_id AND filing.status = 'live'
+         CROSS JOIN cards c ON c.row_id = filing.card_row",
+        "f.tree_id = ?1",
+        vec![id],
+    )
+}
+
+fn gui_tree_card_selection(tree: &crate::coord::TreeRecord) -> (&'static str, &'static str, Vec<String>) {
+    if tree.role == crate::coord::TreeRole::Connection {
+        filing_tree_selection(tree.tree_id.clone())
+    } else {
+        address_tree_selection(&tree.public_key, tree.root_address())
+    }
+}
+
+impl Scope<'_> {
+    fn load_tree_members(
+        &mut self,
+        (from, predicate, params): (&str, &str, Vec<String>),
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SCOPED_CARD_COLUMNS} {from} WHERE {predicate}"
+        ))?;
+        for card in stmt.query_map(rusqlite::params_from_iter(&params), crate::card_from_row)? {
+            let card = card?;
+            self.cards.insert(card.address.clone(), card);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn gui_tree_count(conn: &Connection, tree: &crate::coord::TreeRecord) -> Result<usize> {
+    let (from, predicate, params) = gui_tree_card_selection(tree);
+    Ok(conn.query_row(
+        &format!("SELECT COUNT(*) {from} WHERE {predicate}"),
+        rusqlite::params_from_iter(&params),
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn gui_tree_summary(conn: &Connection, tree: &crate::coord::TreeRecord) -> Result<Value> {
+    let (from, predicate, params) = gui_tree_card_selection(tree);
+    let (count, events, findings, models, terms): (usize, usize, usize, usize, usize) = conn.query_row(
+        &format!(
+            "SELECT COUNT(*),
+                    COUNT(CASE WHEN c.card_type = 'event' AND c.model_facet IS NULL THEN 1 END),
+                    COUNT(CASE WHEN c.card_type = 'finding' AND c.model_facet IS NULL THEN 1 END),
+                    COUNT(CASE WHEN c.card_type = 'model' AND c.model_facet IS NULL THEN 1 END),
+                    COUNT(CASE WHEN c.card_type = 'term' AND c.model_facet IS NULL THEN 1 END)
+             {from} WHERE {predicate}"
+        ),
+        rusqlite::params_from_iter(&params),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    )?;
+    let root_addr = tree.root_address();
+    let root_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE location = ?1 OR citation_key = ?1)",
+        [&root_addr],
+        |row| row.get(0),
+    )?;
+    if !root_exists && count == 0 {
+        return Ok(Value::Null);
+    }
+    let (root_out, literature_type, title, excerpt) = if root_exists {
+        let root = crate::load_card(conn, &root_addr)?;
+        let parsed = crate::parse_card_text(&root.text)?;
+        let literature_type = root.is_lit.then(|| crate::literature::stored_type(conn, root.row_id))
+            .transpose()?.map(crate::literature::LiteratureType::id);
+        (root.address, literature_type, parsed.title, crate::ops::excerpt(&parsed.body))
+    } else {
+        (root_addr, None, tree.public_key.clone(), String::new())
+    };
+    Ok(json!({
+        "tree": tree.public_key, "tree_id": tree.tree_id, "root": root_out,
+        "workspace": tree.workspace.id(), "kind": tree.role.id(), "role": tree.role.id(),
+        "attached_tree_id": tree.attached_tree_id, "subtree_num": tree.subtree_num,
+        "literature_type": literature_type, "title": title,
+        "excerpt": excerpt,
+        "count": count, "events": events, "findings": findings, "models": models, "terms": terms,
+        "locked": crate::coord_lock::host_locked(conn, &tree.tree_id)?,
+        "hue": crate::card_style::tree_hue(&tree.tree_id, tree.role),
+        "can_style_tree": crate::Access::Owner.can_write(tree.workspace),
+    }))
+}
+
+pub(crate) fn gui_catalog_styles(conn: &Connection) -> Result<(Value, BTreeMap<String, String>)> {
+    let mut styles = serde_json::Map::new();
+    for summary in crate::card_style::list_styles(conn, None)? {
+        let mut value = summary.value();
+        let id = value["style_id"].as_str().context("style has no ID")?.to_owned();
+        let fields = value.as_object_mut().expect("style summary is an object");
+        fields.remove("card_count");
+        fields.remove("tree_count");
+        styles.insert(id, value);
+    }
+    let mut trees = BTreeMap::new();
+    if !styles.is_empty() {
+        let mut stmt = conn.prepare_cached("SELECT tree_id, style_id FROM tree_style_assignments")?;
+        trees = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    Ok((Value::Object(styles), trees))
+}
+
+/// Select just the Cards displayed by this host and the context their Map summaries need.
+/// Station summaries only need the host's own placements, including its mounted Cards.
+pub(crate) fn gui_tree_context(
+    conn: &Connection,
+    tree: &crate::coord::TreeRecord,
+    stations: bool,
+    revision: u64,
+) -> Result<(Snapshot, BTreeMap<String, usize>)> {
+    let mut scope = Scope::empty(conn);
+    if !stations {
+        scope.load_tree_members(gui_tree_card_selection(tree))?;
+    }
+    let mounts = {
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT p.card_id FROM coordinates p WHERE p.tree_id = ?1",
+        )?;
+        stmt.query_map([&tree.tree_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {SCOPED_CARD_COLUMNS} FROM json_each(?1) p
+         CROSS JOIN card_identity i ON i.card_id = p.value AND i.status = 'live'
+         CROSS JOIN cards c ON c.row_id = i.card_row"
+    ))?;
+    for card in stmt.query_map([serde_json::to_string(&mounts)?], crate::card_from_row)? {
+        let card = card?;
+        scope.cards.entry(card.address.clone()).or_insert(card);
+    }
+    if stations {
+        return Ok((scope.snapshot(revision)?, BTreeMap::new()));
+    }
+    let visible = scope.cards.keys().cloned().collect::<BTreeSet<_>>();
+    let parts = scope.cards.values().filter(|c| c.card_type == crate::CardType::Model && c.facet.is_some())
+        .map(|c| c.address.clone()).collect::<BTreeSet<_>>();
+    scope.outgoing_many(&visible)?;
+    scope.incoming_many(&parts, "WHERE c.card_type = 'model' AND c.model_facet IS NULL")?;
+    // A mounted part may need its filing ancestors to identify the owning Model.
+    scope.model_ancestors(&parts)?;
+    let mut stmt = conn.prepare_cached(
+        "WITH spellings(address, target) AS (
+             SELECT value, value FROM json_each(?1)
+             UNION
+             SELECT r.value, h.handle FROM json_each(?1) r
+             CROSS JOIN cards c ON c.location = r.value OR c.citation_key = r.value
+             JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
+             JOIN card_handles h ON h.card_id = i.card_id
+         )
+         SELECT s.address, COUNT(DISTINCT l.source) FROM spellings s
+         CROSS JOIN links l INDEXED BY links_by_target ON l.target = s.target
+         GROUP BY s.address",
+    )?;
+    let inbound = stmt.query_map([serde_json::to_string(&visible)?], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    Ok((scope.gui_projection(revision)?, inbound))
+}
+
+/// Supply the integrity checker with the locked Trees, retained member addresses and their
+/// Link targets, so a Catalog refresh does not load all authored bodies when a Lock is active.
+pub(crate) fn gui_lock_summary(conn: &Connection, revision: u64) -> Result<crate::tree_lock::ActiveLockSummary> {
+    fn context(conn: &Connection, revision: u64) -> Result<Option<Snapshot>> {
+        let mut stmt = conn.prepare_cached("SELECT tree, root_address FROM locks WHERE unlocked_at IS NULL")?;
+        let roots = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if roots.is_empty() {
+            return Ok(None);
+        }
+        let mut scope = Scope::empty(conn);
+        for (key, root) in roots {
+            let selection = match crate::coord::tree_by_public_key(conn, &key)? {
+                Some(tree) => gui_tree_card_selection(&tree),
+                None => address_tree_selection(&key, root),
+            };
+            scope.load_tree_members(selection)?;
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.address FROM locks l JOIN lock_members m ON m.lock_id = l.lock_id
+             WHERE l.unlocked_at IS NULL",
+        )?;
+        let members = stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        scope.load_many(&members)?;
+        scope.outgoing_many(&members)?;
+        Ok(Some(scope.gui_projection(revision)?))
+    }
+
+    match context(conn, revision) {
+        Ok(Some(snapshot)) => crate::tree_lock::active_summary_with_snapshot(conn, &snapshot),
+        // The checker itself diagnoses missing schema or undecodable Lock members.
+        Ok(None) | Err(_) => crate::tree_lock::active_summary(conn),
+    }
 }
 
 pub(crate) fn titles(
@@ -2216,8 +2689,14 @@ pub(crate) fn links(
 pub(crate) fn broken(root: &Path, workspace: Option<crate::Workspace>) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
+    let value = broken_in_tx(&tx, workspace)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+pub(crate) fn broken_in_tx(tx: &Connection, workspace: Option<crate::Workspace>) -> Result<Value> {
     // Resolve each spelling once. The distinct-target scan reads only the target index.
-    let (joins, canonical, target_workspace) = if crate::coord::installed(&tx) {
+    let (joins, canonical, target_workspace) = if crate::coord::installed(tx) {
         (LINK_TARGET_JOINS, "COALESCE(t.location, t.citation_key, i.last_address)",
             "COALESCE(t.workspace, i.owner_workspace)")
     } else {
@@ -2295,7 +2774,7 @@ pub(crate) fn broken(root: &Path, workspace: Option<crate::Workspace>) -> Result
     let mut broken = Vec::new();
     // Broken Links keep every occurrence, even when a source names the same target twice.
     for group in rows.chunk_by(|a, b| a.0 == b.0) {
-        let card = crate::load_card(&tx, &group[0].0)?;
+        let card = crate::load_card(tx, &group[0].0)?;
         let parsed = crate::parse_card_text(&card.text)?;
         let body = crate::link::LinkBody::parse(&parsed.body)?;
         for (source, ord, target, reason) in group {
@@ -2311,8 +2790,7 @@ pub(crate) fn broken(root: &Path, workspace: Option<crate::Workspace>) -> Result
     }
     // Missing mounts are their own typed category: a station whose Card was deleted at its home,
     // never a Broken textual Link.
-    let missing_mounts = crate::coord::missing_mounts(&tx, workspace)?;
-    tx.commit()?;
+    let missing_mounts = crate::coord::missing_mounts(tx, workspace)?;
     let mut value = json!({"broken":broken});
     if !missing_mounts.is_empty() {
         value["missing_mounts"] = json!(missing_mounts);
@@ -2520,6 +2998,154 @@ pub(crate) fn hubs(
     Ok(value)
 }
 
+fn register_addresses(conn: &Connection, workspace: crate::Workspace) -> Result<Vec<String>> {
+    let mut query = conn.prepare_cached(
+        "SELECT COALESCE(location,citation_key) FROM cards
+         WHERE workspace=?1 AND card_type='hub' AND hub_level='register'
+         ORDER BY COALESCE(location,citation_key)",
+    )?;
+    let rows = query.query_map([workspace.id()], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The Cards needed by the shared Distant selection before it looks for matching Model heads.
+pub(crate) fn distant_context(
+    conn: &Connection,
+    at: &str,
+    reports: &[crate::entry::ReportTarget],
+    revision: u64,
+) -> Result<(Snapshot, Vec<String>)> {
+    let mut scope = Scope::empty(conn);
+    let focus = crate::load_card(conn, at)?;
+    let mut registers = register_addresses(conn, focus.workspace)?;
+    registers.sort_by(|left, right| crate::model::address_order(left, right));
+    if !crate::is_tree_root(&focus) {
+        scope.load_distant_sides(at)?;
+    }
+    scope.cards.insert(at.to_string(), focus);
+    if let Ok(direct) = crate::direct_successor(at) {
+        scope.add(&direct)?;
+    }
+    scope.add_authored_targets(at)?;
+    scope.incoming(at)?;
+
+    let mut evidence = BTreeSet::from([at.to_string()]);
+    if let [register] = registers.as_slice() {
+        evidence.extend(scope.load_distant_register(register)?);
+    }
+    for report in reports.iter().take(crate::entry::DISTANT_REPORT_MAX) {
+        let target = report.target.trim();
+        if scope.add(target)? {
+            evidence.insert(target.to_string());
+        }
+    }
+    for address in evidence {
+        scope.load_distant_evidence(&address)?;
+    }
+    Ok((scope.gui_projection(revision)?, registers))
+}
+
+/// Read the bounded Model head candidates only after the selection has accepted search terms.
+pub(crate) fn distant_models(conn: &Connection, revision: u64) -> Result<Snapshot> {
+    let mut query = conn.prepare_cached(
+        "SELECT COALESCE(location, citation_key) FROM cards
+         WHERE card_type = 'model' AND model_facet IS NULL",
+    )?;
+    let mut heads = query.query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    heads.sort_by(|left, right| crate::model::address_order(left, right));
+    heads.truncate(crate::entry::DISTANT_MODEL_MAX);
+    let mut scope = Scope::empty(conn);
+    scope.load_many(&heads.iter().cloned().collect())?;
+    for head in &heads {
+        scope.load_distant_evidence(head)?;
+    }
+    scope.snapshot(revision)
+}
+
+impl Scope<'_> {
+    fn load_distant_sides(&mut self, at: &str) -> Result<()> {
+        let prefix = format!("{at}|");
+        let mut query = self.conn.prepare_cached(
+            "SELECT location FROM cards WHERE location >= ?1 AND location < ?2",
+        )?;
+        let sides = query.query_map(rusqlite::params![prefix, format!("{at}}}")], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for side in sides {
+            let side = side?;
+            if side.strip_prefix(&prefix).is_some_and(crate::valid_side_label) {
+                self.add(&side)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_distant_register(&mut self, at: &str) -> Result<BTreeSet<String>> {
+        self.add(at)?;
+        self.load_distant_sides(at)?;
+        let register = &self.cards[at];
+        let workspace = register.workspace;
+        let body = crate::parse_card_text(&register.text)?.body;
+        let mut targets = crate::hub::register_rows(&body).into_iter()
+            .flat_map(|row| row.targets).collect::<BTreeSet<_>>();
+        for part in crate::hub::register_part_rows(&body).into_iter().filter_map(|row| row.address) {
+            self.add_spelling(&part)?;
+            let Some(card) = self.cards.get(&self.canonical_link(&part)) else {
+                continue;
+            };
+            if card.card_type == crate::CardType::Idea && card.workspace == workspace
+                && card.address.strip_prefix(at).and_then(|suffix| suffix.strip_prefix('|'))
+                    .is_some_and(crate::valid_side_label)
+            {
+                let body = crate::parse_card_text(&card.text)?.body;
+                targets.extend(crate::hub::register_rows(&body).into_iter().flat_map(|row| row.targets));
+            }
+        }
+        let mut evidence = BTreeSet::new();
+        for target in targets {
+            self.add_spelling(&target)?;
+            let target = self.canonical_link(&target);
+            if self.cards.contains_key(&target) {
+                evidence.insert(target);
+            }
+        }
+        Ok(evidence)
+    }
+
+    fn load_distant_evidence(&mut self, at: &str) -> Result<()> {
+        let card = &self.cards[at];
+        let body = crate::parse_card_text(&card.text)?.body;
+        let tree = filing_tree_key(self.conn, card.row_id)?;
+        if let Some(tree) = tree {
+            self.add(&crate::tree_root_address(&tree))?;
+        }
+        if let [target] = crate::entry::restatement_links(&body).as_slice() {
+            self.add(target)?;
+        }
+        self.load_source_roots(at, &body)?;
+        if self.is_model_part(at) {
+            for head in self.heads(at)? {
+                let body = crate::parse_card_text(&self.cards[&head].text)?.body;
+                self.load_source_roots(&head, &body)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_source_roots(&mut self, at: &str, body: &str) -> Result<()> {
+        let mut roots = BTreeSet::from([crate::tree_root_address(crate::tree_id(at))]);
+        for line in body.lines().filter(|line| crate::hub::is_source_line(line.trim())) {
+            let links = crate::link::LinkBody::for_rendering(line.trim());
+            roots.extend(links.occurrences().iter().map(|link| {
+                crate::tree_root_address(crate::tree_id(link.target))
+            }));
+        }
+        self.load_many(&roots)
+    }
+}
+
 /// The register of one Workspace as a flattened entry view (§4.1, §8.5, D276, D296). An absent
 /// register is an honest empty answer with `register_missing`; two registers are reported, never
 /// chosen between. `terms_for` names one Card whose accepted terms the answer carries (`terms_at`
@@ -2533,15 +3159,7 @@ pub(crate) fn register(
 ) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    let registers = {
-        let mut query = tx.prepare(
-            "SELECT COALESCE(location,citation_key) FROM cards
-             WHERE workspace=?1 AND card_type='hub' AND hub_level='register'
-             ORDER BY COALESCE(location,citation_key)",
-        )?;
-        query.query_map([workspace.id()], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
+    let registers = register_addresses(&tx, workspace)?;
     let revision = crate::link_index::revision(&tx)?;
     let identity = archive_identity(&tx, root)?;
     let mut value = json!({
@@ -2616,7 +3234,7 @@ pub(crate) fn register(
 /// The flattened projection of one register: its rows and its declared parts with the bounded
 /// authored bodies of their targets. Read in the same transaction as the hub graph (§8.5, D049).
 /// `terms_for` names one Card whose accepted terms the projection carries (§9.1, D196); its own
-/// authored body is read here, so no other body enters this read.
+/// authored body is loaded alongside the entry bodies and indexed restatement sections.
 fn register_view(
     conn: &Connection,
     read: &HubRead,
@@ -2626,21 +3244,8 @@ fn register_view(
     terms_for: Option<&str>,
 ) -> Result<Value> {
     let inputs = crate::hub::RegisterInputs::new(&read.snapshot, at);
-    // The confirmed restatement references (§4.5): Cards of the register's Workspace whose body
-    // has a 同述入口 section. The section is rare, so one scan is cheaper than reading every body.
-    let workspace = read
-        .snapshot
-        .by_address
-        .get(at)
-        .map_or("agent", |card| card.workspace.id());
-    let mut restatement_sections = BTreeMap::new();
-    let mut query = conn.prepare(
-        "SELECT COALESCE(location,citation_key) FROM cards WHERE workspace=?1 AND text LIKE '%同述入口%' ORDER BY COALESCE(location,citation_key)",
-    )?;
-    let candidates = query
-        .query_map([workspace], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(query);
+    let workspace = read.snapshot.by_address[at].workspace;
+    let restatement_sections = crate::entry::restatement_sections_in_tx(conn, Some(workspace))?;
     let terms_address = terms_for
         .map(|at| crate::coord::canonical(conn, at))
         .transpose()?
@@ -2650,19 +3255,10 @@ fn register_view(
     let mut bodies = crate::hub::load_bodies_batch(
         conn,
         inputs.body_addresses().into_iter()
-            .chain(candidates.iter().cloned())
             .chain(terms_address.iter().cloned()),
     )?;
     let part_targets = inputs.part_target_addresses(&bodies);
     bodies.extend(crate::hub::load_bodies_batch(conn, part_targets)?);
-    for address in candidates {
-        if let Some(body) = bodies.get(&address) {
-            let links = crate::entry::restatement_links(body);
-            if !links.is_empty() {
-                restatement_sections.insert(address, links);
-            }
-        }
-    }
     let view = crate::entry::View::read(&read.snapshot, at, &bodies, &restatement_sections);
     let mut value = view.json(*entries, read.revision, &identity);
     if let Some(address) = terms_for {
@@ -3288,9 +3884,10 @@ mod tests {
         let conn = crate::open_db(root).unwrap();
         let lock_plan = crate::tree_lock::plan(&conn, &lit_addr, Some("test lock")).unwrap();
         crate::tree_lock::lock_tx(&conn, &lock_plan).unwrap();
-        // Drop the new columns while the tree lock is active to simulate a pre-migration DB.
+        // Drop the new index and columns while the tree lock is active to simulate a pre-migration DB.
         conn.execute_batch(
-            "ALTER TABLE cards DROP COLUMN card_title;
+            "DROP INDEX IF EXISTS cards_restatement_entries;
+             ALTER TABLE cards DROP COLUMN card_title;
              ALTER TABLE cards DROP COLUMN is_restatement;",
         )
         .unwrap();
@@ -3325,7 +3922,11 @@ mod tests {
         // Simulate an interrupted 1-column migration (`card_title` present, `is_restatement` absent,
         // and stale/NULL values) and ensure `initialize_database` resumes and completes cleanly.
         let conn = crate::open_db(root).unwrap();
-        conn.execute_batch("ALTER TABLE cards DROP COLUMN is_restatement;").unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS cards_restatement_entries;
+             ALTER TABLE cards DROP COLUMN is_restatement;",
+        )
+        .unwrap();
         conn.execute("UPDATE cards SET card_title = NULL WHERE location = ?1", [&restate_addr])
             .unwrap();
         drop(conn);

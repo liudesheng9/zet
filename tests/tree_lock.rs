@@ -19,7 +19,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 struct TestHome {
@@ -2083,7 +2083,7 @@ fn the_panel_records_a_new_integrity_fault_once() {
     )
     .expect("tamper");
 
-    let panel = gui.panel();
+    let panel = panel_with_fault_events(&gui, lock_id, 2);
     assert_eq!(panel["integrity"]["ok"], false);
     let faults = panel["integrity"]["faults"].as_array().unwrap();
     let kinds = faults
@@ -2150,6 +2150,7 @@ fn the_panel_records_a_new_integrity_fault_once() {
     assert!(ended["unlocked_at"].is_string());
     assert!(gui.active_lock().is_null());
     let panel = gui.panel();
+    assert_eq!(fault_events(&panel, lock_id).len(), 2, "the second scan added no event");
     assert_eq!(panel["integrity"]["ok"], false, "{panel}");
     assert_eq!(
         panel["integrity"]["latched"],
@@ -3886,6 +3887,20 @@ fn fault_events(panel: &Value, lock_id: i64) -> Vec<Value> {
         .collect()
 }
 
+/// The panel queues recording on the Writer lane, then returns its current snapshot.
+fn panel_with_fault_events(gui: &Gui, lock_id: i64, minimum: usize) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let panel = gui.panel();
+        if fault_events(&panel, lock_id).len() >= minimum {
+            return panel;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for {minimum} fault events: {panel}");
+        thread::sleep(Duration::from_millis(20).min(remaining));
+    }
+}
+
 fn fault_kinds(panel: &Value) -> Vec<String> {
     panel["integrity"]["faults"]
         .as_array()
@@ -3965,7 +3980,7 @@ fn an_orphaned_faulted_lock_is_reported_and_released_from_the_panel() {
     raw.execute("DELETE FROM cards WHERE location = ?1", [&root])
         .expect("delete the root");
 
-    let panel = gui.panel();
+    let panel = panel_with_fault_events(&gui, lock_id, 2);
     assert_eq!(panel["integrity"]["ok"], false);
     let facts = panel["integrity"]["faults"].as_array().expect("faults");
     let root_missing = facts

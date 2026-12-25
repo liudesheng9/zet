@@ -30,6 +30,7 @@
 //! `View`; they do not parse the register again.
 
 use anyhow::{Context, Result, bail};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 
@@ -37,8 +38,8 @@ use crate::hub::{
     RegisterInputs, RegisterPartFault, RegisterRow, register_entry_key, register_part_targets,
     register_row_faults, register_rows,
 };
-use crate::ops::Snapshot;
-use crate::{CardType, Workspace};
+use crate::ops::{EntryLexicalMatches, SearchCache, SearchLexicalHit, Snapshot};
+use crate::{Card, CardType, Workspace};
 
 /// The default page of flattened entries (D276, §8.5).
 pub(crate) const ENTRY_LIMIT_DEFAULT: usize = 200;
@@ -1108,8 +1109,7 @@ fn register_parts(snapshot: &Snapshot) -> BTreeSet<String> {
 }
 
 /// The `## 同述入口` sections of the whole archive, entry Card → its Links in natural address order,
-/// from one pass over the Cards the caller already read. The section is rare, so the cheap substring
-/// test is the filter, as it is in the storage read.
+/// from the in-memory Snapshot used by the CLI and differential reads.
 pub(crate) fn restatement_sections(snapshot: &Snapshot) -> BTreeMap<String, Vec<String>> {
     let mut sections = BTreeMap::new();
     for (address, parsed) in &snapshot.parsed {
@@ -1122,6 +1122,27 @@ pub(crate) fn restatement_sections(snapshot: &Snapshot) -> BTreeMap<String, Vec<
         }
     }
     sections
+}
+
+/// Load authored sections via the partial index, with an optional Workspace filter for a register.
+pub(crate) fn restatement_sections_in_tx(
+    conn: &Connection,
+    workspace: Option<Workspace>,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut query = conn.prepare_cached(
+        "SELECT COALESCE(location, citation_key), text FROM cards
+         WHERE is_restatement = 1 AND (?1 IS NULL OR workspace = ?1)",
+    )?;
+    let mut rows = query.query([workspace.map(Workspace::id)])?;
+    let mut sections = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let text: String = row.get(1)?;
+        let links = restatement_links(&crate::parse_card_text(&text)?.body);
+        if !links.is_empty() {
+            sections.insert(row.get(0)?, links);
+        }
+    }
+    Ok(sections)
 }
 
 /// The confirmed restatement groups of one search read (§4.5, §9.2 D209): the connected components
@@ -1374,43 +1395,314 @@ fn fold_reason(fold: &Fold, carrier: &Candidate) -> String {
 /// `scanned`. An empty query has no ranking; callers keep the plain listing path for it.
 pub(crate) fn search(snapshot: &Snapshot, args: &SearchArgs) -> Value {
     let query = Query::new(&args.query);
-    let limit = args.limit.clamp(1, SEARCH_LIMIT_MAX);
     let sections = if query.is_empty() {
         BTreeMap::new()
     } else {
         restatement_sections(snapshot)
     };
-    let registers = registers(snapshot, &sections);
-    let lexical = snapshot.lexical(&args.query);
-    let mut lexical_at = BTreeMap::new();
-    for (index, found) in lexical.iter().enumerate() {
-        lexical_at.insert(snapshot.cards[found.order].address.as_str(), index);
-    }
-    let score = |address: &str| {
-        lexical_at
-            .get(address)
-            .map_or(0, |index| lexical[*index].score)
+    search_ranked(snapshot, args, &query, &sections)
+}
+
+/// Rank entry search with indexed restatement sections from the transaction that supplied the Snapshot.
+pub(crate) fn search_in_tx(
+    conn: &Connection,
+    snapshot: &Snapshot,
+    args: &SearchArgs,
+) -> Result<Value> {
+    let query = Query::new(&args.query);
+    let sections = if query.is_empty() {
+        BTreeMap::new()
+    } else {
+        restatement_sections_in_tx(conn, None)?
     };
+    Ok(search_ranked(snapshot, args, &query, &sections))
+}
+
+/// The cached lexical pass owns its results, so the GUI can release its cache mutex before SQL
+/// reads for navigation evidence, snippets, and Locks in the same transaction.
+pub(crate) struct EntrySearchCandidates(Option<EntryLexicalMatches>);
+
+pub(crate) fn match_entry_search_in_tx(
+    conn: &Connection,
+    cache: &mut SearchCache,
+    archive_id: &str,
+    reset_gen: u64,
+    args: &SearchArgs,
+) -> Result<EntrySearchCandidates> {
+    let query = Query::new(&args.query);
+    Ok(EntrySearchCandidates(cache.match_entry_in_tx(
+        conn, archive_id, reset_gen, &args.query, |title| query.quality(title).is_some(),
+    )?))
+}
+
+pub(crate) fn search_cached_in_tx(
+    conn: &Connection,
+    cache: &mut SearchCache,
+    archive_id: &str,
+    reset_gen: u64,
+    args: &SearchArgs,
+) -> Result<Value> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let value = search_cached_in_tx(&tx, cache, archive_id, reset_gen, args)?;
+        tx.commit()?;
+        return Ok(value);
+    }
+    let candidates = match_entry_search_in_tx(conn, cache, archive_id, reset_gen, args)?;
+    finish_entry_search_in_tx(conn, args, candidates)
+}
+
+pub(crate) fn finish_entry_search_in_tx(
+    conn: &Connection,
+    args: &SearchArgs,
+    candidates: EntrySearchCandidates,
+) -> Result<Value> {
+    let query = Query::new(&args.query);
+    let sections = if query.is_empty() {
+        BTreeMap::new()
+    } else {
+        restatement_sections_in_tx(conn, None)?
+    };
+    let Some(cached) = candidates.0 else {
+        // Pre-revision archives cannot validate Filing shards between reads.
+        let snapshot = Snapshot::from_cards_aliased(
+            crate::load_cards(conn)?,
+            crate::tree_lock::LockView::read(conn, None)?,
+            crate::link_index::revision(conn)?,
+            crate::coord::aliases(conn)?,
+        )?.with_literature_types(crate::literature::stored_types(conn)?)
+            .with_filings(conn, None)?.with_card_styles(conn)?;
+        return Ok(search_ranked(&snapshot, args, &query, &sections));
+    };
+    let mut scope = EntrySearchScope {
+        conn,
+        cards: BTreeMap::new(),
+        aliases: crate::coord::aliases(conn)?,
+    };
+    scope.load_navigation(&query, &sections)?;
+    scope.load_addresses(cached.hits.iter().map(|hit| hit.address.clone()).collect())?;
+    scope.load_rows(&cached.model_heads)?;
+    let snapshot = scope.snapshot()?;
+    let fingerprint = crate::ops::search_archive_fingerprint(conn, &cached.digests)?;
+    let mut value = search_ranked_matches(
+        &snapshot, args, &query, &sections, &cached.hits, fingerprint,
+    );
+    let results = value["results"].as_array_mut().expect("entry search returns result rows");
+    if !results.is_empty() {
+        let rows = results.iter().map(|row| {
+            let address = row["address"].as_str().expect("search row has an address");
+            snapshot.by_address[address].row_id
+        }).collect::<Vec<_>>();
+        let locks = crate::tree_lock::LockView::read(conn, Some(&rows))?;
+        for (row, row_id) in results.iter_mut().zip(rows) {
+            if let Some(title) = row["tree"].as_str().and_then(|tree| cached.tree_titles.get(tree)) {
+                row["tree_title"] = json!(title);
+            }
+            crate::tree_lock::decorate_card(row, row_id, &locks);
+        }
+    }
+    Ok(value)
+}
+
+/// The Cards entry ranking inspects, gathered from indexed address and row-ID lookups.
+struct EntrySearchScope<'a> {
+    conn: &'a Connection,
+    cards: BTreeMap<String, Card>,
+    aliases: BTreeMap<String, String>,
+}
+
+// Keep this column order in sync with archive::card_from_row.
+const ENTRY_CARD_COLUMNS: &str = "c.row_id, COALESCE(c.location, c.citation_key), c.citation_key,
+    c.is_topic, c.is_lit, c.bibtex, c.text, c.workspace, c.card_type, c.model_facet,
+    c.model_emphasis, c.model_level, c.hub_level, c.math_form, c.term_name";
+
+impl EntrySearchScope<'_> {
+    fn load_addresses(&mut self, mut addresses: BTreeSet<String>) -> Result<()> {
+        let aliases = addresses.iter().filter_map(|at| self.aliases.get(at).cloned()).collect::<Vec<_>>();
+        addresses.extend(aliases);
+        addresses.retain(|at| !self.cards.contains_key(at));
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ENTRY_CARD_COLUMNS} FROM json_each(?1) a
+             CROSS JOIN cards c ON c.location = a.value OR c.citation_key = a.value"
+        ))?;
+        for card in stmt.query_map([json!(addresses).to_string()], crate::card_from_row)? {
+            let card = card?;
+            self.cards.insert(card.address.clone(), card);
+        }
+        Ok(())
+    }
+
+    fn load_rows(&mut self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ENTRY_CARD_COLUMNS} FROM json_each(?1) a
+             CROSS JOIN cards c ON c.row_id = a.value"
+        ))?;
+        for card in stmt.query_map([json!(ids).to_string()], crate::card_from_row)? {
+            let card = card?;
+            self.cards.insert(card.address.clone(), card);
+        }
+        Ok(())
+    }
+
+    fn load_navigation(&mut self, query: &Query, sections: &BTreeMap<String, Vec<String>>) -> Result<()> {
+        let conn = self.conn;
+        let mut stmt = conn.prepare_cached(
+            "SELECT row_id, COALESCE(location, citation_key), hub_level FROM cards WHERE card_type = 'hub'",
+        )?;
+        let mut hubs = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        hubs.sort_by(|left, right| crate::model::address_order(&left.1, &right.1));
+        let scan_limit = if query.is_empty() { 0 } else { SEARCH_HUB_MAX };
+        // Keep one extra Hub to preserve the truncation indicator in the shared ranking.
+        let ids = hubs.iter().enumerate().filter(|(index, (_, _, level))| {
+            (!query.is_empty() && *index <= scan_limit) || level.as_deref() == Some("register")
+        }).map(|(_, (id, _, _))| *id).collect::<Vec<_>>();
+        self.load_rows(&ids)?;
+
+        let mut members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (_, address, level) in hubs.iter().take(scan_limit) {
+            let body = crate::parse_card_text(&self.cards[address].text)?.body;
+            for line in crate::hub::parse_body(&body).lines {
+                if level.as_deref() != Some("register") || !register_navigation(line.group.as_deref()) {
+                    members.entry(line.target).or_default().push(line.text);
+                }
+            }
+        }
+        let mut wanted = self.match_member_titles(query, &members)?;
+        wanted.extend(sections.keys().cloned());
+        wanted.extend(sections.values().flatten().cloned());
+
+        let mut declared = Vec::new();
+        let mut sides = conn.prepare_cached(
+            "SELECT location FROM cards WHERE location >= ?1 AND location < ?2
+             AND card_type = 'idea' AND workspace = ?3",
+        )?;
+        for card in self.cards.values().filter(|card| card.hub_level == Some(crate::hub::HubLevel::Register)) {
+            let body = crate::parse_card_text(&card.text)?.body;
+            wanted.extend(register_rows(&body).into_iter().flat_map(|row| row.targets));
+            for address in crate::hub::register_part_rows(&body).into_iter().filter_map(|row| row.address) {
+                wanted.insert(address.clone());
+                declared.push((card.address.clone(), card.workspace, address));
+            }
+            let prefix = format!("{}|", card.address);
+            let end = format!("{}{}", card.address, '}');
+            for address in sides.query_map((&prefix, &end, card.workspace.id()), |row| row.get::<_, String>(0))? {
+                let address = address?;
+                if address.strip_prefix(&prefix).is_some_and(crate::valid_side_label) {
+                    wanted.insert(address);
+                }
+            }
+        }
+        drop(sides);
+        self.load_addresses(wanted)?;
+        let mut targets = BTreeSet::new();
+        for (register, workspace, address) in declared {
+            let part = self.cards.get(&address)
+                .or_else(|| self.aliases.get(&address).and_then(|at| self.cards.get(at)));
+            if let Some(part) = part
+                && part.workspace == workspace && part.card_type == CardType::Idea
+                && part.address.strip_prefix(&register).and_then(|suffix| suffix.strip_prefix('|'))
+                    .is_some_and(crate::valid_side_label)
+            {
+                let body = crate::parse_card_text(&part.text)?.body;
+                targets.extend(register_rows(&body).into_iter().flat_map(|row| row.targets));
+            }
+        }
+        self.load_addresses(targets)
+    }
+
+    fn match_member_titles(
+        &self, query: &Query, members: &BTreeMap<String, Vec<String>>,
+    ) -> Result<BTreeSet<String>> {
+        if members.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT a.value, c.card_title, CASE WHEN c.card_title IS NULL THEN c.text END
+             FROM json_each(?1) a CROSS JOIN cards c ON c.location = a.value OR c.citation_key = a.value",
+        )?;
+        let mut rows = stmt.query([json!(members.keys().collect::<Vec<_>>()).to_string()])?;
+        let mut wanted = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            let address: String = row.get(0)?;
+            let title = match row.get::<_, Option<String>>(1)? {
+                Some(title) => title,
+                None => crate::parse_card_text(&row.get::<_, String>(2)?)?.title,
+            };
+            if members[&address].iter().any(|text| query.quality(&format!("{text} {title}")).is_some()) {
+                wanted.insert(address);
+            }
+        }
+        Ok(wanted)
+    }
+
+    fn snapshot(self) -> Result<Snapshot> {
+        let rows = self.cards.values().map(|card| card.row_id).collect::<Vec<_>>();
+        Snapshot::from_cards_aliased(
+            self.cards.into_values().collect(),
+            crate::tree_lock::LockView::default(),
+            0,
+            self.aliases,
+        )?.with_filings(self.conn, Some(&rows))
+    }
+}
+
+fn search_ranked(
+    snapshot: &Snapshot,
+    args: &SearchArgs,
+    query: &Query,
+    sections: &BTreeMap<String, Vec<String>>,
+) -> Value {
+    let lexical = snapshot.lexical(&args.query).into_iter().map(|found| SearchLexicalHit {
+        address: snapshot.cards[found.order].address.clone(),
+        score: found.score,
+        field: found.field,
+        body_term: found.body_term,
+    }).collect::<Vec<_>>();
+    search_ranked_matches(snapshot, args, query, sections, &lexical, snapshot.fingerprint())
+}
+
+fn search_ranked_matches(
+    snapshot: &Snapshot,
+    args: &SearchArgs,
+    query: &Query,
+    sections: &BTreeMap<String, Vec<String>>,
+    lexical: &[SearchLexicalHit],
+    fingerprint: String,
+) -> Value {
+    let limit = args.limit.clamp(1, SEARCH_LIMIT_MAX);
+    let registers = registers(snapshot, sections);
+    let lexical_at: HashMap<_, _> = lexical.iter().map(|found| (found.address.as_str(), found.score)).collect();
+    let score = |address: &str| lexical_at.get(address).copied().unwrap_or(0);
     let mut candidates = Vec::new();
     let mut terms = Scan::default();
     let mut hubs = Scan::default();
     if !query.is_empty() {
-        address_candidate(snapshot, &query, &score, &mut candidates);
-        terms = term_candidates(&registers, &query, &score, &mut candidates);
-        hubs = member_candidates(snapshot, &query, &score, &mut candidates);
-        model_candidates(snapshot, &query, &score, &mut candidates);
-        lexical_candidates(&lexical, snapshot, &query, &mut candidates);
+        address_candidate(snapshot, query, &score, &mut candidates);
+        terms = term_candidates(&registers, query, &score, &mut candidates);
+        hubs = member_candidates(snapshot, query, &score, &mut candidates);
+        model_candidates(snapshot, query, &score, &mut candidates);
+        lexical_candidates(lexical, snapshot, query, &mut candidates);
     }
     ranked(
         snapshot,
         args,
-        &query,
+        query,
         registers,
-        &sections,
+        sections,
         candidates,
         terms,
         hubs,
         limit,
+        fingerprint,
     )
 }
 
@@ -1425,6 +1717,7 @@ fn ranked(
     terms: Scan,
     hubs: Scan,
     limit: usize,
+    fingerprint: String,
 ) -> Value {
     // The lexicographic tier order, then exact/prefix/partial, then the current lexical score,
     // then natural address order as the final tie-break (§9.2, D206).
@@ -1550,7 +1843,7 @@ fn ranked(
             "restatements": sections.len(),
             "statements": folds.statements,
         },
-        "archive_fingerprint": snapshot.fingerprint(),
+        "archive_fingerprint": fingerprint,
     })
 }
 
@@ -1565,7 +1858,7 @@ fn row(snapshot: &Snapshot, args: &SearchArgs, query: &Query, plan: &Planned) ->
         .as_ref()
         .map_or(candidate.address.as_str(), |fold| fold.address.as_str());
     let card = snapshot.by_address.get(address)?;
-    let tree = crate::tree_id(address);
+    let tree = snapshot.filing_tree(card);
     let body = snapshot
         .parsed
         .get(address)
@@ -1854,14 +2147,13 @@ fn model_candidates(
 /// lexical match set and its current score. A title that holds every query word is a title hit;
 /// anything else the plain search found is an ordinary hit on its address or body.
 fn lexical_candidates(
-    lexical: &[crate::ops::Lexical],
+    lexical: &[SearchLexicalHit],
     snapshot: &Snapshot,
     query: &Query,
     candidates: &mut Vec<Candidate>,
 ) {
     for found in lexical {
-        let card = &snapshot.cards[found.order];
-        let (tier, quality) = match query.quality(&snapshot.title(&card.address)) {
+        let (tier, quality) = match query.quality(&snapshot.title(&found.address)) {
             Some(quality) => (TIER_TITLE, quality),
             None => (TIER_BODY, Quality::Partial),
         };
@@ -1875,7 +2167,7 @@ fn lexical_candidates(
             tier,
             quality,
             score: found.score,
-            address: card.address.clone(),
+            address: found.address.clone(),
             role: "hit",
             field: found.field,
             matched_term: None,
@@ -2068,6 +2360,46 @@ pub(crate) fn distant(
         .by_address
         .get(args.at.trim())
         .with_context(|| format!("card `{}` does not exist", args.at.trim()))?;
+    distant_from_read(
+        snapshot, focus, &args.table, &args.reports, register_addresses(snapshot, focus.workspace),
+        || Ok(None), card_id_of_row, || snapshot.fingerprint(),
+    )
+}
+
+/// Project the Distant slot in the caller's transaction. The GUI supplies validated Bridge
+/// proposals from outside the transaction and adds the report status to the response.
+pub(crate) fn distant_in_tx(
+    conn: &Connection,
+    at: &str,
+    table: &[String],
+    reports: &[ReportTarget],
+) -> Result<Value> {
+    let stamp = crate::link_index::read_stamp(conn)?;
+    let at = at.trim();
+    let target = crate::read::resolve_card_identity_first(conn, at)?;
+    let (live, _) = target.live().with_context(|| format!("card `{at}` does not exist"))?;
+    let (snapshot, registers) =
+        crate::read::distant_context(conn, &live.address, reports, stamp.revision)?;
+    let focus = &snapshot.by_address[&live.address];
+    distant_from_read(
+        &snapshot, focus, table, reports, registers,
+        || crate::read::distant_models(conn, stamp.revision).map(Some),
+        |row| crate::coord::card_id_of_row(conn, row),
+        || format!("{}:{}", stamp.archive_id, stamp.revision),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distant_from_read(
+    snapshot: &Snapshot,
+    focus: &crate::Card,
+    table_addresses: &[String],
+    report_targets: &[ReportTarget],
+    registers: Vec<String>,
+    load_models: impl FnOnce() -> Result<Option<Snapshot>>,
+    card_id_of_row: impl FnOnce(i64) -> Result<String>,
+    fingerprint: impl FnOnce() -> String,
+) -> Result<Value> {
     let address = focus.address.clone();
     let body = snapshot
         .parsed
@@ -2075,7 +2407,6 @@ pub(crate) fn distant(
         .map(|parsed| parsed.body.clone())
         .unwrap_or_default();
     let workspace = focus.workspace;
-    let registers = register_addresses(snapshot, workspace);
     // One Workspace, one register: two are reported and neither is evidence (D299). Restatement
     // entries are search's own evidence (`fold_groups`), not part of this read.
     let sections = BTreeMap::new();
@@ -2112,7 +2443,7 @@ pub(crate) fn distant(
     excluded.add(Some(address.clone()), "focus");
     let mut table_truncated = false;
     let mut table = Vec::new();
-    for at in &args.table {
+    for at in table_addresses {
         let at = at.trim();
         if at.is_empty() || at.chars().count() > 512 {
             continue;
@@ -2163,7 +2494,7 @@ pub(crate) fn distant(
     // compiler (#112), which is why a report target needs no source check of this read. The
     // proposals are tried in report order, so the first one the exclusions leave answers.
     let mut reports = 0usize;
-    for (n, report) in args.reports.iter().take(DISTANT_REPORT_MAX).enumerate() {
+    for (n, report) in report_targets.iter().take(DISTANT_REPORT_MAX).enumerate() {
         reports += 1;
         let target = report.target.trim().to_string();
         if !snapshot.by_address.contains_key(&target) {
@@ -2225,7 +2556,10 @@ pub(crate) fn distant(
     // Another book's model head with the same scoped model name (§10.2, D253): an accepted label
     // the focus carries, matched whole against the head's own name.
     let mut models = 0usize;
+    let mut model_context = None;
     if !terms.is_empty() {
+        model_context = load_models()?;
+        let model_snapshot = model_context.as_ref().unwrap_or(snapshot);
         let labels = terms.iter().map(String::as_str).collect::<Vec<_>>();
         let index = TermIndex::new(&labels);
         // The register row that declared each accepted label: the slot names it as the term's
@@ -2243,7 +2577,7 @@ pub(crate) fn distant(
                 }),
             None => BTreeMap::new(),
         };
-        let mut heads = snapshot
+        let mut heads = model_snapshot
             .cards
             .iter()
             .filter(|card| card.card_type == CardType::Model && card.facet.is_none())
@@ -2257,11 +2591,11 @@ pub(crate) fn distant(
             if excluded.has(&head.address) {
                 continue;
             }
-            let found = index.occurrences(&snapshot.title(&head.address), "");
+            let found = index.occurrences(&model_snapshot.title(&head.address), "");
             let Some(position) = found.first() else {
                 continue;
             };
-            if statement_noun(snapshot, &head.address) == statement {
+            if statement_noun(model_snapshot, &head.address) == statement {
                 excluded.skip("restatement");
                 continue;
             }
@@ -2269,7 +2603,7 @@ pub(crate) fn distant(
             offers.push(Offer {
                 rank: RANK_MODEL,
                 seq: models,
-                sources: crate::hub::source_evidence(snapshot, &head.address).0,
+                sources: crate::hub::source_evidence(model_snapshot, &head.address).0,
                 address: head.address.clone(),
                 term: Some(term.clone()),
                 origin: origins.get(term).cloned(),
@@ -2281,10 +2615,14 @@ pub(crate) fn distant(
     let scanned_offers = offers.len();
 
     let chosen = choose(offers, &focus_sources, &mut excluded);
-    let candidate = match &chosen {
-        Some(offer) => Some(candidate_json(snapshot, offer, &focus_sources, card_id_of_row)?),
-        None => None,
-    };
+    let candidate = chosen.as_ref().map(|offer| {
+        let context = if offer.rank == RANK_MODEL {
+            model_context.as_ref().unwrap_or(snapshot)
+        } else {
+            snapshot
+        };
+        candidate_json(context, offer, &focus_sources, card_id_of_row)
+    }).transpose()?;
     let register = match (&view, registers.as_slice()) {
         (Some(view), [at]) => json!({
             "workspace": workspace.id(),
@@ -2333,7 +2671,7 @@ pub(crate) fn distant(
             "models": models,
             "reports": reports,
         },
-        "archive_fingerprint": snapshot.fingerprint(),
+        "archive_fingerprint": fingerprint(),
     }))
 }
 
@@ -2427,7 +2765,7 @@ fn candidate_json(
         .by_address
         .get(&offer.address)
         .with_context(|| format!("card `{}` is gone", offer.address))?;
-    let tree = crate::tree_id(&offer.address);
+    let tree = snapshot.filing_tree(card);
     Ok(json!({
         "address": card.address,
         "card_id": card_id_of_row(card.row_id)?,
@@ -2737,8 +3075,8 @@ impl TermIndex {
 }
 
 /// Whether one authored body holds a `## 同述入口` section (D086): the derived navigation role of a
-/// restatement entry. It is derived from the written text on every read, never stored as Card
-/// metadata; a heading inside a code fence or a chart is not a section.
+/// restatement entry. Its authored heading also supplies the stored flag used by the sparse index.
+/// A heading inside a code fence or a chart is not a section.
 pub(crate) fn is_restatement_entry(body: &str) -> bool {
     let mut fenced = false;
     for raw in body.lines() {
@@ -3597,7 +3935,7 @@ fn select(snapshot: &Snapshot, reached: &[Reached], limit: usize) -> Vec<usize> 
                   statements: &mut BTreeSet<String>| {
         let card = &reached[index];
         sources.extend(crate::hub::source_evidence(snapshot, &card.address).0);
-        trees.insert(crate::tree_id(&card.address).to_string());
+        trees.insert(ask_filing_tree(snapshot, &card.address).to_string());
         if let Some(kind) = card.path.last().and_then(|step| step["kind"].as_str()) {
             kinds.insert(kind.to_string());
         }
@@ -3626,7 +3964,7 @@ fn select(snapshot: &Snapshot, reached: &[Reached], limit: usize) -> Vec<usize> 
             {
                 novelty += 1;
             }
-            if !trees.contains(crate::tree_id(&card.address)) {
+            if !trees.contains(ask_filing_tree(snapshot, &card.address)) {
                 novelty += 1;
             }
             if card
@@ -3667,6 +4005,11 @@ fn select(snapshot: &Snapshot, reached: &[Reached], limit: usize) -> Vec<usize> 
         absorb(index, &mut sources, &mut trees, &mut kinds, &mut statements);
     }
     selected
+}
+
+fn ask_filing_tree<'a>(snapshot: &'a Snapshot, address: &'a str) -> &'a str {
+    snapshot.by_address.get(address)
+        .map_or_else(|| crate::tree_id(address), |card| snapshot.filing_tree(card))
 }
 
 /// The unsaved Spread a question proposes (§9.3-§9.5, D211-D231): the question's accepted terms,
@@ -3809,7 +4152,7 @@ pub(crate) fn gather(snapshot: &Snapshot, args: &AskArgs, revision: u64, identit
             "held": held.as_deref() == Some(at.as_str()),
             "title": snapshot.title(at),
             "workspace": snapshot.workspace(at).map(Workspace::id),
-            "tree": crate::tree_id(at),
+            "tree": ask_filing_tree(snapshot, at),
             "type": snapshot.by_address.get(at).map(|card| card.card_type.id()),
             "term": reached.term,
             "origin": reached.origin,

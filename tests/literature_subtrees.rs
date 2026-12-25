@@ -13,8 +13,9 @@ mod writer;
 use gui_client::Gui;
 use mcp_client::{Mcp, ScratchBox};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command as StdCommand, Stdio};
 use std::{fs, path::Path};
-use std::process::Command as StdCommand;
 
 fn create_book(mcp: &mut Mcp, key: &str, title: &str) -> String {
     let bib = format!("@book{{{key},\n  author = {{Author}},\n  title = {{{title}}},\n  year = {{2024}}\n}}");
@@ -34,6 +35,175 @@ fn confirm_mcp(mcp: &mut Mcp, tool: &str, mut args: Value) -> Value {
     } else {
         plan
     }
+}
+
+fn assert_delete_apply_rechecks_attachments(scratch: &ScratchBox, root: &str, child: &Value) {
+    let db = writer::open(scratch.archive_root.join("zt.sqlite3")).unwrap();
+    let child_id = child["tree_id"].as_str().unwrap();
+    // Stage a real subtree row while the CLI holds the edit lock at confirmation. Its Cards,
+    // Handles and Coordinates stay in place while the fixture hides and restores the Tree.
+    db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    db.execute("CREATE TEMP TABLE pending_attachment AS SELECT * FROM trees WHERE tree_id = ?1", [child_id]).unwrap();
+    assert_eq!(db.execute("DELETE FROM trees WHERE tree_id = ?1", [child_id]).unwrap(), 1);
+
+    let mut deleting = StdCommand::new(assert_cmd::cargo::cargo_bin("zt"))
+        .args(["del", "--at", root])
+        .env("ZT_CONFIG_DIR", &scratch.config_dir)
+        .env("ZT_GUI_PORT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().expect("spawn CLI delete");
+    let (ready, prompt) = std::sync::mpsc::channel();
+    let stdout = deleting.stdout.take().unwrap();
+    let expected = format!("type `{root}` to confirm:");
+    let reader = std::thread::spawn(move || {
+        let mut ready = Some(ready);
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line == expected && let Some(ready) = ready.take() {
+                let _ = ready.send(());
+            }
+        }
+    });
+    let at_confirmation = prompt.recv_timeout(std::time::Duration::from_secs(15)).is_ok();
+    assert_eq!(db.execute("INSERT INTO trees SELECT * FROM pending_attachment", []).unwrap(), 1);
+    if at_confirmation {
+        writeln!(deleting.stdin.take().unwrap(), "{root}").expect("confirm CLI delete");
+    } else {
+        let _ = deleting.kill();
+    }
+    let out = deleting.wait_with_output().unwrap();
+    reader.join().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(at_confirmation, "{root} did not reach delete confirmation: {err}");
+    assert!(!out.status.success(), "{root} was deleted after an attachment appeared");
+    assert!(err.contains("while attached subtrees exist") && err.contains(child["tree"].as_str().unwrap()), "{root}: {err}");
+}
+
+#[test]
+fn attached_subtrees_follow_the_same_lifecycle_under_every_parent_role() {
+    let scratch = ScratchBox::up();
+    let mut mcp = scratch.mcp(&[]);
+    create_book(&mut mcp, "Hart1995", "Firms");
+    for n in 0..=13 {
+        let topic = mcp.ok("create_topic", json!({"title": format!("Topic {n}"), "body": "Root."}));
+        assert_eq!(topic["address"], format!("{n}/0"));
+    }
+    for n in 1..=4 {
+        let tree = mcp.ok("create_connection_tree", json!({"title": format!("Map {n}")}));
+        assert_eq!(tree["tree"], format!("~{n}"));
+    }
+    mcp.ok("create_connection_card", json!({
+        "tree": "~1", "parent_coord": "~1/0", "title": "Refile anchor", "body": "Root of the filing branches."
+    }));
+
+    let cases = [("Hart1995", "Hart1995"), ("0", "0/0"), ("1", "1/0"), ("12", "12/0"), ("~4", "~4")];
+    for (case, (parent, root)) in cases.into_iter().enumerate() {
+        let parent_view = mcp.ok("get_tree_coordinates", json!({"tree": parent}));
+        let parent_id = parent_view["tree_id"].as_str().unwrap();
+        let groups: Vec<_> = parent_id.split('-').map(str::len).collect();
+        assert_eq!(groups, [8, 4, 4, 4, 12], "{parent}: {parent_id}");
+        assert!(parent_id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()), "{parent}: {parent_id}");
+        let parent_member = if parent == "~4" {
+            mcp.ok("create_connection_card", json!({"tree": parent, "parent_coord": "~4/0", "title": "Member", "body": "Delete me."}))
+        } else {
+            mcp.ok("create_successor", json!({"at": root, "title": "Member", "body": "Delete me."}))
+        };
+
+        let child_keys: Vec<_> = (1..=12).map(|n| format!("{parent}~{n}")).collect();
+        let mut children = Vec::new();
+        for (index, key) in child_keys.iter().enumerate() {
+            let selector = if index % 2 == 0 { parent } else { parent_id };
+            let child = mcp.ok("create_connection_tree", json!({"title": key, "attached_to": selector}));
+            assert_eq!(child["tree"], key.as_str());
+            assert_eq!(child["attached_to"], parent);
+            assert_eq!(child["attached_tree_id"], parent_id);
+            assert_eq!(child["subtree_num"], index + 1);
+            assert_eq!(child["coord"], format!("{key}/0"));
+            if index == 0 {
+                assert_delete_apply_rechecks_attachments(&scratch, root, &child);
+            }
+            children.push(child);
+        }
+
+        let first = &child_keys[0];
+        let nested = format!("{first}~1");
+        for invalid in [first.as_str(), nested.as_str(), children[0]["tree_id"].as_str().unwrap()] {
+            let err = mcp.refused("create_connection_tree", json!({"title": "Nested", "attached_to": invalid}));
+            assert!(err.to_string().contains("top-level tree"), "{invalid}: {err}");
+        }
+        for selector in [parent, parent_id] {
+            let list = mcp.ok("list_connection_trees", json!({"attached_to": selector}));
+            let actual: Vec<_> = list["trees"].as_array().unwrap().iter()
+                .map(|tree| tree["tree"].as_str().unwrap()).collect();
+            assert_eq!(actual, child_keys.iter().map(String::as_str).collect::<Vec<_>>(), "{parent}");
+        }
+
+        let native = |mcp: &mut Mcp, suffix: &str, edge: &str| {
+            mcp.ok("create_connection_card", json!({
+                "tree": first, "parent_coord": format!("{first}/{suffix}"), "edge": edge,
+                "title": "Native claim", "body": "Evidence."
+            }))
+        };
+        let promoted = native(&mut mcp, "0", "direct");
+        assert_eq!(promoted["address"], format!("{first}#1"));
+        let refiled = native(&mut mcp, "1", "direct");
+        assert_eq!(refiled["coord"], format!("{first}/2"));
+        let side = native(&mut mcp, "2", "side");
+        assert_eq!(side["coord"], format!("{first}/2|a"));
+        let after_side = native(&mut mcp, "2|a", "direct");
+        let after_side_path = format!("{first}/2|a|1");
+        assert_eq!(after_side["coord"], after_side_path);
+        let outline = mcp.ok("get_tree_coordinates", json!({"tree": first}));
+        assert!(outline["coordinates"].as_array().unwrap().iter().any(|coord| {
+            coord["coord"] == after_side_path && coord["card_id"] == after_side["card_id"]
+        }), "{first}: {outline}");
+
+        let refused = mcp.refused("delete_card", json!({"at": root})).to_string();
+        assert!(refused.contains("while attached subtrees exist"), "{refused}");
+        for key in &child_keys {
+            assert!(refused.contains(&format!("`{key}`")), "{key} missing from refusal: {refused}");
+        }
+        let out = scratch.cmd().args(["del", "--at", root, "--keep-root"])
+            .write_stdin(format!("{root}\n")).output().unwrap();
+        assert!(out.status.success(), "{root}: {}", String::from_utf8_lossy(&out.stderr));
+        let kept = mcp.ok("get_tree_coordinates", json!({"tree": parent}));
+        assert_eq!(kept["tree_id"], parent_id);
+        assert_eq!(kept["root_coord_id"], parent_view["root_coord_id"]);
+        assert_eq!(kept["total_coordinates"], 1);
+        assert_eq!(mcp.ok("get_card", json!({"at": root}))["card_id"], parent_view["root_card_id"]);
+        mcp.refused("get_card", json!({"at": parent_member["address"]}));
+        let kept_children = mcp.ok("list_connection_trees", json!({"attached_to": parent_id}));
+        let kept_ids: Vec<_> = kept_children["trees"].as_array().unwrap().iter().map(|row| &row["tree_id"]).collect();
+        assert_eq!(kept_ids, children.iter().map(|child| &child["tree_id"]).collect::<Vec<_>>());
+        let next = mcp.ok("create_connection_tree", json!({"title": "After keep-root", "attached_to": parent_id}));
+        assert_eq!(next["tree"], format!("{parent}~13"));
+
+        let destination = format!("13/{}", case + 1);
+        let result = confirm_mcp(&mut mcp, "promote_card", json!({"at": promoted["address"], "to": destination}));
+        assert_eq!(result["applied"], true, "{result}");
+        let mount = mcp.ok("add_coordinate", json!({
+            "tree": "~1", "parent": "~1/1", "edge": "side", "target_at": refiled["address"]
+        }));
+        let result = confirm_mcp(&mut mcp, "refile_card", json!({"card_id": refiled["card_id"], "to_coord_id": mount["coord_id"]}));
+        assert_eq!(result["applied"], true, "{result}");
+        let deleted = confirm_mcp(&mut mcp, "delete_card", json!({"at": first}));
+        assert_eq!(deleted["applied"], true, "{deleted}");
+        let promoted_after = mcp.ok("get_card", json!({"at": promoted["address"]}));
+        assert_eq!(promoted_after["card_id"], promoted["card_id"]);
+        assert_eq!(promoted_after["address"], destination);
+        let refiled_after = mcp.ok("get_card", json!({"at": refiled["address"]}));
+        assert_eq!(refiled_after["card_id"], refiled["card_id"]);
+        let filing = mcp.ok("list_coordinates", json!({"at": refiled["address"]}));
+        assert_eq!(filing["coordinates"].as_array().unwrap().len(), 1);
+        assert_eq!(filing["coordinates"][0]["coord_id"], mount["coord_id"]);
+    }
+
+    for blank in ["", " \t "] {
+        let err = mcp.refused("create_connection_tree", json!({"title": "Blank parent", "attached_to": blank}));
+        assert!(err.to_string().contains("non-blank"), "{err}");
+    }
+    scratch.cmd().args(["status", "--check-coords"]).assert().success();
 }
 
 #[test]
@@ -184,7 +354,7 @@ fn slice1_create_seed_allocate_and_grammar() {
         );
     }
 
-    // 9. Schema v5, coord::check, link check, and parent-first dump ordering.
+    // 9. Coordinate and link integrity, and parent-first dump ordering.
     let status = scratch
         .cmd()
         .args(["status", "--check-coords"])
@@ -246,7 +416,7 @@ fn slice1_create_seed_allocate_and_grammar() {
 }
 
 #[test]
-fn slice1_v4_locked_and_styled_archive_migrates_to_v5_and_checks_counter_types() {
+fn slice1_v4_locked_and_styled_archive_migrates_to_v6_and_checks_counter_types() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
     let gui = Gui::connect(scratch.cmd());
@@ -269,7 +439,7 @@ fn slice1_v4_locked_and_styled_archive_migrates_to_v5_and_checks_counter_types()
         let ver: String = conn
             .query_row("SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, "5");
+        assert_eq!(ver, "6");
 
         // SQLite counter type discipline: non-integer `next_subtree_seq` must fail.
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
@@ -309,7 +479,11 @@ fn slice1_v4_locked_and_styled_archive_migrates_to_v5_and_checks_counter_types()
             conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{}\";", name.replace('"', "\"\""))).unwrap();
         }
         conn.execute_batch(
-            "CREATE TABLE trees_v4 (
+            "CREATE TEMP TABLE trees_v4_rows AS
+                SELECT tree_id, role, workspace, public_key, display_num, root_card_id,
+                    purpose, next_local_seq, created_at FROM trees;
+            DROP TABLE trees;
+            CREATE TABLE trees (
                 tree_id TEXT NOT NULL PRIMARY KEY,
                 role TEXT NOT NULL CHECK(role IN ('literature', 'topic', 'connection')),
                 workspace TEXT NOT NULL CHECK(workspace IN ('human', 'agent')),
@@ -324,10 +498,8 @@ fn slice1_v4_locked_and_styled_archive_migrates_to_v5_and_checks_counter_types()
                 CHECK((role = 'literature' AND display_num IS NULL)
                    OR (role IN ('topic', 'connection') AND display_num IS NOT NULL AND display_num >= 0))
             );
-            INSERT INTO trees_v4 (tree_id, role, workspace, public_key, display_num, root_card_id, purpose, next_local_seq, created_at)
-                SELECT tree_id, role, workspace, public_key, display_num, root_card_id, purpose, next_local_seq, created_at FROM trees;
-            DROP TABLE trees;
-            ALTER TABLE trees_v4 RENAME TO trees;
+            INSERT INTO trees SELECT * FROM trees_v4_rows;
+            DROP TABLE trees_v4_rows;
             CREATE UNIQUE INDEX trees_role_num ON trees(role, display_num) WHERE display_num IS NOT NULL;",
         )
         .unwrap();
@@ -345,7 +517,7 @@ fn slice1_v4_locked_and_styled_archive_migrates_to_v5_and_checks_counter_types()
             conn.execute_batch(&format!("{v4_sql};")).unwrap();
         }
         for (name, sql) in fences {
-            let v4_sql = sql.replace("zt_writer_epoch() IS NOT 5", "zt_writer_epoch() IS NOT 4");
+            let v4_sql = sql.replace("zt_writer_epoch() IS NOT 6", "zt_writer_epoch() IS NOT 4");
             conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{}\";\n{v4_sql};", name.replace('"', "\"\""))).unwrap();
         }
         // Re-register writer epoch 4 for this connection so metadata update succeeds.
@@ -353,18 +525,24 @@ fn slice1_v4_locked_and_styled_archive_migrates_to_v5_and_checks_counter_types()
         conn.execute("UPDATE metadata SET value = '4' WHERE key = 'coordinates_schema_version'", []).unwrap();
     }
 
-    // Boot `zt up` against the locked+styled v4 archive -> must migrate cleanly to v5!
+    // Boot the locked and styled v4 archive and verify migration to v6.
     scratch.cmd().arg("up").assert().success();
+    let conn = writer::open(&db_path).unwrap();
+    let version: String = conn.query_row(
+        "SELECT value FROM metadata WHERE key = 'coordinates_schema_version'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(version, "6");
+    drop(conn);
     let check_locks = scratch.cmd().args(["status", "--check-locks"]).output().unwrap();
     assert!(
         check_locks.status.success(),
-        "lock check after v4->v5 migration failed: {}",
+        "lock check after v4->v6 migration failed: {}",
         String::from_utf8_lossy(&check_locks.stdout)
     );
 
     let mut mcp2 = scratch.mcp(&[]);
     let tree_after = mcp2.ok("get_tree_coordinates", json!({"tree": "LockBook"}));
-    assert_eq!(tree_after["tree_style_id"], style_id, "tree style must survive v4->v5 rebuild");
+    assert_eq!(tree_after["tree_style_id"], style_id, "tree style must survive v4->v6 rebuild");
 
     // Creating an attached subtree on the locked book succeeds.
     let sub = mcp2.ok("create_connection_tree", json!({"title": "Notes on Locked Book", "attached_to": "LockBook"}));
@@ -441,6 +619,9 @@ fn slice2_citation_rename_refile_and_handle_permanence() {
     assert_eq!(keys, vec!["Smtih2024~1", "Smtih2024~2"]);
     assert_eq!(listed["trees"][0]["attached_to"], "Smith2024");
     assert_eq!(listed["trees"][0]["attached_tree_id"], smtih_id);
+    assert_eq!(listed["trees"][0]["tree_id"], sub1["tree_id"]);
+    assert_eq!(listed["trees"][1]["tree_id"], human_child["tree_id"]);
+    assert_eq!(mcp.ok("get_card", json!({"at": &native_handle}))["card_id"], native_card_id);
     let sub3 = mcp.ok("create_connection_tree", json!({"title": "Post-rename", "attached_to": "Smith2024"}));
     assert_eq!(sub3["tree"], "Smith2024~3");
 
@@ -1185,4 +1366,32 @@ fn mc3_a_book_admits_repeated_coordinates_of_its_own_subtree_cards_only() {
             .to_string();
         assert!(err.contains("MC3"), "got: {err}");
     }
+
+    let foreign_mount = mcp.ok("add_coordinate", json!({
+        "tree": "~1", "parent": "~1/1", "edge": "side", "target_at": &own_card
+    }));
+    let err = mcp.refused("delete_card", json!({"at": "Hart1995~1"})).to_string();
+    assert!(err.contains("MC3") && err.contains(&own_card), "{err}");
+    assert!(err.contains("refile_card") && err.contains("unplace"), "{err}");
+    let unchanged = mcp.ok("list_coordinates", json!({"at": &own_card}));
+    assert!(unchanged["coordinates"].as_array().unwrap().iter().any(|coord| {
+        coord["tree"] == "Hart1995~1" && coord["is_filing"] == true
+    }), "{unchanged}");
+
+    let sibling = mcp.ok("create_connection_tree", json!({"title": "More original text", "attached_to": "Hart1995"}));
+    assert_eq!(sibling["tree"], "Hart1995~2");
+    let admissible = mcp.ok("add_coordinate", json!({
+        "tree": sibling["tree"], "parent_coord_id": sibling["root_coord_id"], "edge": "direct", "target_at": &own_card
+    }));
+    let deleted = confirm_mcp(&mut mcp, "delete_card", json!({"at": "Hart1995~1"}));
+    assert_eq!(deleted["applied"], true, "{deleted}");
+    let surviving = mcp.ok("list_coordinates", json!({"at": &own_card}));
+    let coords = surviving["coordinates"].as_array().unwrap();
+    let filing = coords.iter().find(|coord| coord["is_filing"] == true).unwrap();
+    assert_eq!(filing["coord_id"], admissible["coord_id"]);
+    assert_eq!(filing["home_tree_key"], "Hart1995~2");
+    for id in [&placed["coord_id"], &foreign_mount["coord_id"]] {
+        assert!(coords.iter().any(|coord| &coord["coord_id"] == id && coord["is_filing"] == false), "{surviving}");
+    }
+    scratch.cmd().args(["status", "--check-coords"]).assert().success();
 }
