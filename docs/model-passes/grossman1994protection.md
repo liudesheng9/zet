@@ -56,3 +56,17 @@ Final top line (Card count of each top Card's own branch):
 - Figures: 8. The Model Card has three parts: the two-stage menu auction with each player's problem and the backward solution, causal structure, comparative statics. The settings `|a`, `|a|b`, `|a|c`, `|a|d`, `|a|e` and the assumptions `|a|f`, `|a|e|a` have one figure each. The formal axis charts are Proposition 2 itself, t/(1+t) = (I_i − α_L)/(a + α_L)·(z/e), plotted against α_L for organized and unorganized sectors with sliders for a, z/e and α_L (the slider ranges are the figure's own; the paper gives no numbers), the consumer-surplus plot of `|a|b` (示意), and a = (a2/a1)/(1 − a2/a1) for assumption 2. The artifact images of figures 1–3 in the Model Card were left as they were.
 - 直觉: the existing digest sections were kept (right and complete), including the 定义 part `|a|1|c`. No new section was written.
 - Gates: `zt-check --model --charts` 8 charts, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉; `verify.mjs --model` 0 lint faults, 0 render failures; `qa-box.mjs --key` 0/8 charts faulty; term-link relink and `-PlanOnly` complete true, cards_changed 0, cards_refused 0; `check-settings.mjs` all in the setting part (pre-existing advice lines only). A rerun of the module prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b` | formal | `3\|b\|d` | 11 | 2 |
+
+14 cards in all. Gate: `explain-model.mjs check` 1 models, 14 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|b|a|e`: the **直觉** line 是什么 said the government trades one dollar of contributions for a dollars of gross welfare; by eq. (5) G = ΣC_i + aW, one dollar of gross welfare is worth a dollars of contributions, and the paper (Section III comparative statics) calls a the weight the government attaches to a dollar of aggregate welfare relative to a dollar of campaign funds. The line now says the government counts one dollar of gross welfare as a dollars of contributions, so one dollar of contributions is worth only 1/a dollars of welfare. No other card of the tree repeats the error; check-settings reports the setting part clean (its two balance notes on H|a and H|a|c were there before and concern other cards).

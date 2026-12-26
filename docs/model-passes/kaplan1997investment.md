@@ -57,3 +57,28 @@ Backup: `D:\zt\backups\zt-before-econ40-illustrate-20261226.sqlite3`. One formal
 **直觉.** The three owned setting Cards (`|a`, `|a|b` 定义, `|a|c` 假设 1) already had full digest **直觉** sections. They were read, judged right and complete, and kept unchanged. The module writes no 直觉 and no 解读 Card.
 
 **Gates.** `zt-check --model kaplan1997investment/2|b|b --charts`: 4 charts in 17 Cards, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉. `verify.mjs --model`: 0 lint faults, 0 render failures, light and dark clean. `qa-box.mjs --key kaplan1997investment`: 0 of 4 charts with a fault. A rerun of `apply.mjs` prints `same` for every Card. Term relink: `cards_changed` 0, `complete` true, `cards_refused` 0, and `-PlanOnly` gives the same. `check-settings.mjs 2|b|b`: `settings: all in the setting part, as a dependency tree`. Three advice lines name the 额外假设 clauses in the result Cards `|1|a`, `|1|b` and `|1|c`. Those lines are digest text that this pass did not touch.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b\|b` | formal | `2\|b\|b\|c` | 5 | 0 |
+| `4\|a\|c` | concept | `4\|a\|c\|b` | 0 | 1 |
+| `4\|b\|4\|a` | empirical | `4\|b\|4\|a\|c` | 1 | 3 |
+| `5\|a\|a` | empirical | `5\|a\|a\|c` | 1 | 5 |
+| `6\|b\|a` | empirical | `6\|b\|a\|c` | 1 | 2 |
+| `6\|d\|b` | empirical | `6\|d\|b\|c` | 1 | 2 |
+| `7\|h\|1\|a` | concept | `7\|h\|1\|a\|b` | 0 | 1 |
+| `8\|a\|a` | concept | `8\|a\|a\|b` | 0 | 1 |
+
+32 cards in all. Gate: `explain-model.mjs check` 8 models, 32 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `5|a|a|a|7|b`: the estimand line named Table X column 5 and the cash-stock-only row; −0.174 [0.064] is column (3), row [Cash_{t-1}+CF_t]/K_{t-1} × LFC. Corrected in the card and in the Model Card `5|a|a` result table.
+- **Corrected:** `4|b|4|a|a|4|c`, `4|b|4|a|a|4|d`, `4|b|4|a|a|4|e`, `4|b|4|a|a|4|f`: the column label “表 IV -0.886[0.230]” (a table cell) now reads Table IV column (1); `4|f` now names one estimand, β7 (cash/capital, −1.704), with the other three given in its 量级. The same label was corrected in the Model Card `4|b|4|a` result table.
+- **The paper’s own statement, note added:** `4|b|4|a|a|4|b`: the text after Table IV says all coefficients are significant at 1%; column (4) Unused line of credit > 0 is −0.511 [0.206], |z| ≈ 2.48, significant only at 5%. Note added.
+- **Left as it is:** `5|a|a|a|5|d`: the paper says 0.779 exceeds every group in Tables VI and VII, while Table VII’s NFC-every-year columns are 0.783 and 0.800; the card already attributes this to the paper and states the check.
+- **Left as it is:** standard errors (notgiven list) in `6|d|b|a|4|b`, `6|d|b|a|4|c`, `6|d|b|a|4|d`: Table XII reports medians and prints no standard error. scan2 entries: all |value/se| above 1, numbers are bracketed standard errors.

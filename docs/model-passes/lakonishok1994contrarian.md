@@ -42,3 +42,25 @@
 - Gates: `zt-check --model 3|e --charts`: 5 charts in 15 Cards, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉. `verify.mjs --model`: 0 lint faults, 0 render failures, light and dark clean. `qa-box.mjs --key`: the five new charts are clean. One older non-kit chart at `6|b|a|4|b|a` (empirical model `6|b`, outside this stage) shows 2 `line-through-text` faults and 3 `svg-only` lint faults. It was left as it is. `check-settings.mjs`: "settings: all in the setting part, as a dependency tree" (advice lines only). `check-premises.mjs`: none used before their card. `term-link -Step relink` then `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0.
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest chart of `lakonishok1994contrarian/6|b|a|4|b|a` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) was rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\lakonishok1994contrarian.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. The year-by-year bar chart is a kit plot with outlined bars on numeric d3 axes; the 22 values are the 1-Year column of Panel 2 of the paper's year table (book.zh.md), with the R/D marks of the source figure. Gates: `qa-box.mjs --key lakonishok1994contrarian`: 6 charts, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree lakonishok1994contrarian`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|d` | concept | `1\|d\|b` | 0 | 1 |
+| `3\|e` | formal | `3\|e\|c` | 4 | 1 |
+| `3\|f` | empirical | `3\|f\|c` | 1 | 4 |
+| `4\|c\|b` | empirical | `4\|c\|b\|c` | 1 | 3 |
+| `5\|c` | empirical | `5\|c\|c` | 2 | 2 |
+| `6\|b` | empirical | `6\|b\|c` | 1 | 4 |
+
+30 cards in all. Gate: `explain-model.mjs check` 6 models, 30 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|f|a|4|c`, `3|f|a|4|e`, `3|f|a|5|c`, `3|f|a|5|e`, `3|f|a|5|f`, `3|f|a|6|b` and the Model Card `3|f` result table: the estimand is a value-minus-glamour difference but 值 gave the value portfolio's level. 值 now gives the difference with its two terms: B/M 0.105 (0.198 − 0.093, Table I Panel A AR); E/P 0.076 (0.190 − 0.114, Panel C) and GS 0.068 (0.195 − 0.127, Panel D); (C/P, GS) 0.107 (0.221 − 0.114, Table II Panel A); high-B/M low-GS minus high-GS 0.044 (0.212 − 0.168, Table II Panel C); (B/M, C/P) 0.100 (0.203 − 0.103, Table II Panel E; the column locator now reads 第 9 列减第 1 列 instead of 第 7 列, which held the (3,1) cell 0.189); large-firm (C/P, GS) SAAR 0.087 (0.048 − (−0.039), Table III Panel A).
+- **Corrected:** `6|b|a|6|b` and the Model Card `6|b` result table: 值 gave the value portfolio's beta 1.322 while the title states the difference; it now reads 0.073 (1.322 − 1.249), and the locator 「表 VIII 3」 now reads 表 VIII Panel 2 (Panel 3 is the B/M sort).
+- **Corrected:** `5|c`: the Link to `6|b` was explained as 「该卡展开戈登公式的隐含增速写法」; `6|b` is the risk test of section 五 (the Gordon formula is `3|e`, already linked on the line above). The reason now reads 「该卡检验价值策略是否风险更高（第五节）」; the Link target is unchanged.
+- **Corrected:** standard errors filled in 2 cards: `4|c|b|a|4|c` (Table IV prints a t statistic, −2.200, under the GS coefficient) and `6|b|a|5|e` (Table VII Panel 2A prints t = 2.485 beside the 0.050 difference) now say the table gives the t statistic; the `6|b` result table cell adds the t statistic. The other 'not given' cards (`3|f|a|4|c`, `4|e`, `5|c`, `5|e`, `5|f`, `6|b`, `5|c|a|4|b`, `5|c|a|5|a`, `5|c|a|5|b`, `5|c|a|5|c`, `6|b|a|6|b`) rest on Tables I–III, V and VIII, which print portfolio means, betas and standard deviations with no standard error or t statistic: left as they are.

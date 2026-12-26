@@ -53,3 +53,28 @@ Backup: `D:\zt\backups\zt-before-econ40-illustrate-20261226.sqlite3`. Heads: `bl
 **直觉: 0 new.** Every setting, assumption and criterion card of both models already had a full digest **直觉**; all were kept. No digest chart existed.
 
 **Gates.** `zt-check --model … --charts`: `2|b` 7 charts in 24 Cards, `3|b` 4 charts in 13 Cards, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉. `verify.mjs --model`: both 0 lint faults, 0 render failures. `qa-box.mjs --key`: 0/11 charts faulty. `check-settings.mjs`: both all in the setting part, as a dependency tree. `term-link relink`, then `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 7 | 2 |
+| `3\|b` | formal | `3\|b\|c` | 4 | 1 |
+| `4\|b` | empirical | `4\|b\|d` | 1 | 5 |
+
+23 cards in all. Gate: `explain-model.mjs check` 3 models, 23 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a|b`: 长期零约束与正交性已在识别判据、恰好识别与 直觉 卡中逐条解读
+- `3|b|a|c`: 冲击正交与序列不相关已在正交与传导的解读卡及随机游走解读卡中说明
+- `4|b|a|3|a`: 无断点含趋势设定的作用已在基准规格与 97.9% 解读卡中比较（四种设定）
+- `4|b|a|3|b`: 有断点无趋势设定的作用已在基准规格与 97.9% 解读卡中比较（四种设定）
+- `4|b|a|3|c`: 无断点无趋势设定 (c) 的 38.9% 已在 97.9% 解读卡与 直觉 卡中写出
+- `4|b|a|3|d`: 十二阶滞后复核已在基准规格解读卡与 直觉 卡中说明
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Left as it is:** standard errors in 3 cards (`4|b|a|5|b`–`5|d`): Table 1 prints only the estimated demand and supply innovations in percent (-1.8 for 1974-3 demand, -3.2 for 1980-2 demand, -1.7 for 1979-2 supply), with no standard error or t statistic, so the cards are right.

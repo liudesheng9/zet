@@ -56,3 +56,21 @@ Final top line (Card count of each top Card's own branch):
 - Gates: `zt-check --model glaeser1992growth/2|b --charts` → 6 charts, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉; `verify.mjs` → 0 lint, 0 render failures; `qa-box.mjs --key glaeser1992growth` → 0/7 charts faulty; `check-settings.mjs` → settings all in the setting part; `term-link -Step relink` → cards_changed 0, complete true, cards_refused 0, then `-PlanOnly` → cards_changed 0, complete true, cards_refused 0.
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest chart of `glaeser1992growth/1|f|a|1` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) was rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\glaeser1992growth.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. The four-mechanism comparison is now a kit table. Gates: `qa-box.mjs --key glaeser1992growth`: 7 charts, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree glaeser1992growth`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|f` | concept | `1\|f\|b` | 0 | 1 |
+| `2\|b` | formal | `2\|b\|c` | 5 | 1 |
+| `3\|c` | empirical | `3\|c\|d` | 1 | 4 |
+| `5\|b\|a` | empirical | `5\|b\|a\|c` | 1 | 2 |
+
+19 cards in all. Gate: `explain-model.mjs check` 4 models, 19 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Left as it is:** `5|b|a|a|4|b|a` (notgiven list): its 未报告 refers to a comparison regression without 1956 wages, not to a standard error; Table 5 gives .458 (.033) and the card says so.
+- **Left as it is:** scan2 entry `3|c|a|5|b` (.00053, .0007, ratio 0.76): the card says the effect is not significant, which agrees with Table 4; the other entries are standard errors (Table notes: standard errors in parentheses).

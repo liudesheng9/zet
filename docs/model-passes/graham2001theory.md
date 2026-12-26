@@ -55,3 +55,25 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3` (made by the 
 **Gates.** `check.mjs`: top line as above, only "542 Cards before, 545 now" (the three demotes). `zt-check --tree graham2001theory`: no fault. Term relink: `cards_changed` 0, `complete` true, `cards_refused` 0; `-PlanOnly` the same.
 
 **Cited Links (2026-12-26).** The `第 n 行` numbers count lines of the bilingual source (scholar file 5759, 1,356 lines). `map.json` has 41 entries (every heading down to 5.x.x). 217 place lines retargeted in 75 Cards. 6 lines kept, because their Link already named a Card inside the right section. In this book the retarget script (`retarget-C.mjs`) no longer keeps a Link that names the lead of the section: such Links (42 lines that named the old group Cards 5|b, 5|c, now the §5.2/§5.3 leads) were moved to the subsection Card. addlink found no place line without a Link, and no place line has "另见" in its own text. After the edits: term relink `cards_changed` 0, `complete` true, `cards_refused` 0 (PlanOnly the same). `zt-check --tree`: no fault.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a\|a` | empirical | `2\|a\|a\|c` | 1 | 3 |
+| `3\|b\|2\|b` | concept | `3\|b\|2\|b\|b` | 0 | 1 |
+| `3\|b\|b` | empirical | `3\|b\|b\|c` | 1 | 3 |
+| `4\|a\|b` | empirical | `4\|a\|b\|c` | 1 | 4 |
+| `5\|a\|a\|c` | concept | `5\|a\|a\|c\|b` | 0 | 1 |
+| `5\|a\|a\|d` | empirical | `5\|a\|a\|d\|c` | 1 | 4 |
+| `5\|b\|b` | concept | `5\|b\|b\|b` | 0 | 1 |
+| `5\|c\|n\|b` | concept | `5\|c\|n\|b\|b` | 0 | 1 |
+| `5\|d\|a` | concept | `5\|d\|a\|b` | 0 | 1 |
+
+32 cards in all. Gate: `explain-model.mjs check` 9 models, 32 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Left as it is:** standard errors in 18 cards (`2|a|a|a|3|d`, `3|b|b|a|4|c`–`4|g`, `4|a|b|a|3|b`, `3|c`, `4|c`, `4|d`, `5|b`, `5|c`, `5|a|a|d|a|4|c`–`4|e`, `5|d`, `5|e`, `6|c`): the paper is a survey; Table 1 prints correlations with stars, and Tables 2 onward print response percentages and mean scores with stars for group differences. No table prints a standard error or a t statistic, so the cards are right.

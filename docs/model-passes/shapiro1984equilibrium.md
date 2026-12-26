@@ -56,3 +56,13 @@ Final top line (Card count of each top Card's own branch):
 - 直觉: all 8 owned 设定/假设 Cards already had a correct three-line 直觉; all kept. No 解读 card written.
 - A first write of `|a|b|a` named V_u in the caption, which check-settings reported (`first`: V_u is first met in H|a|c); the caption was reworded and rewritten.
 - Gates: `zt-check --model shapiro1984equilibrium/2|a --charts` → 9 charts in 45 Cards, 0 lint faults, 0 without a figure, 0 without a full 直觉. `verify.mjs --model` → 0 lint faults, 0 render failures. `qa-box.mjs --key shapiro1984equilibrium` → 0/9 charts faulty. `term-link -Step relink` then `-PlanOnly` → cards_changed 0, complete true, cards_refused 0. `check-settings.mjs` → `settings: all in the setting part, as a dependency tree`. A second dry run prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | formal | `2\|a\|c` | 9 | 10 |
+
+20 cards in all. Gate: `explain-model.mjs check` 1 models, 20 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

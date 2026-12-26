@@ -50,3 +50,24 @@ Backup: `D:\zt\backups\zt-before-econ40-illustrate-20261226.sqlite3`. Writes und
 **直觉.** No new section: the digest's 直觉 in all ten setting and assumption Cards was read and kept.
 
 **Gates.** `zt-check --model blundell1998initial/2|b --charts`: 11 charts in 54 Cards, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉. `verify.mjs --model`: 0 lint faults, 0 render failures, light and dark. `qa-box.mjs --key blundell1998initial`: 0/11 charts faulty. `term-link relink`, then `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `check-settings.mjs`: `settings: all in the setting part`. `check-premises.mjs`: hits only in text outside the charts, unchanged by this pass.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 25 | 0 |
+| `7\|e` | empirical | `7\|e\|d` | 2 | 3 |
+
+32 cards in all. Gate: `explain-model.mjs check` 2 models, 32 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `7|e|a|3|a`: variant spec: the system GMM columns are read in the 解读 cards on the short- and full-sample estimates and on the level moment conditions
+- `7|e|a|3|a|a`: variant spec: same equations as the short-sample system GMM, only the sample period changes
+- `7|e|a|3|b`: variant spec: same equation as the baseline, only the sample period changes
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Claude's card checked:** draft 021 (解读 of `2|b|a|2|d`) says the levels first-stage limit printed as (1/2)(1-α)/(1-α²) (PDF p. 125, the print, and Fig. 4 plots that curve, 0.5 to 0.25) is 1/2 under stationarity. Right: with y_it = η_i/(1-α)+u_it and stationary u, Cov(y_i2, Δy_i2) = γ0-γ1 = σ_v²/(1+α) and Var(Δy_i2) = 2σ_v²/(1+α), so plim π̂ = 1/2 for every |α|<1; the printed expression equals 1/(2(1+α)) = π²Var(Δy_i2)/σ_v². The draft's displayed equation is a verbatim copy of the source card (which already carries the 误印 note) and its worked numbers (0.263, 0.0026, ratio about 100) recompute correctly. Left as it is.

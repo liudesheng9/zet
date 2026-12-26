@@ -52,3 +52,31 @@ Backup: `D:\zt\backups\zt-before-econ40-illustrate-20261226.sqlite3`. Writes und
 **直觉.** No new section: the digest's 直觉 in every setting, assumption and 定义 Card (3 in `2|b`; 7 settings and 4 定义 in `3|d`) was read and kept.
 
 **Gates.** `zt-check --model <head> --charts`: `2|b` 4 charts in 12 Cards, `3|d` 9 charts in 37 Cards; 0 lint faults, 0 Cards without a figure, 0 without a full 直觉 in both. `verify.mjs --model`: 0 lint faults, 0 render failures, light and dark, for both heads. `qa-box.mjs --key angrist1996identification`: 0/13 charts faulty. `term-link relink`, then `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `check-settings.mjs`: `settings: all in the setting part` for both heads (`3|d` keeps its earlier balance advice on `H|a`). `check-premises.mjs`: hits only in text outside the charts, unchanged by this pass.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 5 | 0 |
+| `3\|d` | formal | `3\|d\|c` | 12 | 1 |
+| `4\|e` | concept | `4\|e\|b` | 0 | 2 |
+| `6\|f` | empirical | `6\|f\|c` | 1 | 4 |
+
+29 cards in all. Gate: `explain-model.mjs check` 4 models, 29 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `6|f|a|3|a`: 变体规格只把结果换成自杀率，方法与基准规格相同，在基准规格的解读卡中说明
+- `6|f|a|3|b`: 变体规格只把队列换成 1951 年，方法与基准规格相同，在基准规格的解读卡中说明
+- `6|f|a|3|c`: 变体规格只换结果与队列，方法与基准规格相同，在基准规格的解读卡中说明
+- `3|d|a`: 设定总卡只列记号与四类人群，没有展示式；各条假设另有解读卡
+- `3|d|a|b`: SUTVA 没有展示式，其作用在直觉卡与定义 3 的解读卡中说明
+- `4|e|a`: 设定卡只列两套表述与四类人群，没有展示式；两张机制卡另有解读卡
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `6|f|a|4|d`: the text says .56% is about a 25% rise in the death probability "given average mortality rates around 7%"; the log called 7% an OCR misreading of 2%, but the printed PDF page 453 reads 7%. With Table 2 death probabilities near .02, .0056/.02 is about 28%, so 2% is the consistent base. The card keeps the paper's wording and its note now reads that the base should be about 2% and that the print says 7% (原文如此). The same point in `6|c|a` (it called 7% a possible print or scan error) now says the print reads 7% (p. 453), probably the authors' slip; Claude's 解读 of `6|f|a|4|d` (draft 027), which called it a text-recognition error, now calls it the paper's own slip.
+- **Left as it is:** `3|d|a|2` (stale.json): the chapter card names 假设 5 for the monotonicity assumption; 假设 5 is the model's monotonicity card `3|d|a|h`, so the number is right; the scan matched the card's links to 假设 3 and 假设 6, which name other assumptions in the same card.
+- **Left as it is:** scan2 ratio entries `6|f|a|4|b`, `6|f|a|4|c`, `6|f|a|4|d`, `6|f|a|4|e`, `6|f|a|4|f`, `6|f|a|4|i`, `6|f|a|4|k`: every value and standard error matches Table 2 (PDF p. 453, standard errors in parentheses); the word 显著 occurs only in 显著性：表中没有标星 or 未达常规显著性水平, so no card calls an estimate significant.

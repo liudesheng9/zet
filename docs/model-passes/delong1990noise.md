@@ -49,3 +49,21 @@ Backup before the stage (made by the main session): `D:\zt\backups\zt-before-eco
 **Figures: 8 Cards.** Model Card `2|e` (三部分: 两期与求解顺序; 因果结构; 收益差 (18) against $\rho^*$ and share dynamics (22) against $\mu_t$, computed from the equations with sliders; the paper gives no calibration, so the axes are 示意 with named ticks only); settings `|a`, `|a|b`, `|a|c`, `|a|d`, `|a|f`, `|a|f|a`, `|a|g`. **直觉:** 0 added; every owned setting card already had a full 直觉.
 
 **Gates.** `zt-check --model --charts`: "8 chart(s) in 59 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉". `verify.mjs`: same, "0 render failure(s)", light and dark. `qa-box.mjs --key delong1990noise`: 8 charts, 0 faults. Term relink and `-PlanOnly`: `complete true, cards_changed 0, cards_refused 0`. `check-settings.mjs`: "settings: all in the setting part, as a dependency tree".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|e` | formal | `2\|e\|d` | 15 | 4 |
+| `5\|g` | concept | `5\|g\|b` | 0 | 1 |
+
+22 cards in all. Gate: `explain-model.mjs check` 2 models, 22 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note already present:** `2|e|a|3|b` equation (27): the PDF (p. 721) prints μ² inside the bracket while the other terms and equation (21) use μ_t; the card copies the equation and already notes that μ_t² is meant.
+- **The paper's own statement, note already present:** `2|e|a|3|b` equation (30): the PDF (p. 722) prints (ρ* + σ_ρ²)² in the numerator; setting the discriminant of (28)·μ to zero gives (ρ*² + σ_ρ²)² (recomputed). The card copies the equation and already notes the missing square.
+- **The paper's own statement, note already present:** `2|e|a|4|c` equation (33): the PDF (p. 730) prints 2γμσ_ρ² in the numerator; the expectation of (12) gives 2γμ²σ_ρ² (recomputed). The card copies the equation and already notes μ².
+- **The paper's own statement, note already present:** `2|e|a|2|b`: the paper says noise traders get the same average realized utility at ρ* = x and ρ* = −x. Recomputed with the card's example (r = 1, 2γ = 1, μ = 1, σ_ρ = 1, x = 1): the noise traders' mean certainty equivalent is 0.125 − ρ*, so −0.875 at +x and 1.125 at −x; only the compensation (19) is symmetric. The card already states this and marks it as its own addition; no change.

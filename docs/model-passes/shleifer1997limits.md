@@ -51,3 +51,20 @@ Backup before the stage (made by the main session): `D:\zt\backups\zt-before-eco
 **Gates.** `zt-check --model --charts`: "9 chart(s) in 32 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉". `verify.mjs`: same, "0 render failure(s)", light and dark. `qa-box.mjs --key shleifer1997limits`: 11 charts, 0 faults. Term relink and `-PlanOnly`: `complete true, cards_changed 0, cards_refused 0`. `check-settings.mjs`: "settings: all in the setting part, as a dependency tree" (advice lines only).
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest charts of `shleifer1997limits/5|d|a`, `shleifer1997limits/5|d|a|2` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) were rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\shleifer1997limits.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. Both comparisons are kit tables; the old bar lengths in `5|d|a` carried no numbers, so the cells keep the words and their tones. Gates: `qa-box.mjs --key shleifer1997limits`: 11 charts, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree shleifer1997limits`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|d` | 6 | 5 |
+| `5\|d` | concept | `5\|d\|b` | 0 | 1 |
+
+14 cards in all. Gate: `explain-model.mjs check` 2 models, 14 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a`: 设定根卡没有显示式；三期结构与三类角色已在直觉卡的核心机制中说明
+- `2|b|a|c|b`: 假设 1 没有显示式；资金小于冲击、反应函数性质与排除分离合约已在直觉卡的“结论靠什么成立”与式 (4) 的解读中说明
+- `5|d|a`: 设定卡没有显示式；专业化、撤资与长期风险已在框架的直觉卡中说明

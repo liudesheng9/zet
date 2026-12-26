@@ -70,3 +70,32 @@ Figures: 8. The Model Card has three parts: the order of the model with each sid
 直觉: 6 setting Cards rewritten (`|a`, `|a|b`, `|a|c`, `|a|d`, `|a|e`, `|a|g`). The digest's sections were kept in content; the `|a|b` line that stated a later result now names the chapter only. No 定义 part in this model.
 
 Gates: `zt-check --model --charts`: "8 chart(s) in 51 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉". `verify.mjs --model`: 0 lint faults, 0 render failures, light and dark. `qa-box.mjs --key`: 0 of 8 charts faulty. Term-link relink: 4 Cards, 5 Links added; plan: `complete` true, `cards_changed` 0, `cards_refused` 0. `check-settings.mjs`: "settings: all in the setting part, as a dependency tree" (three earlier advice lines, unchanged). A rerun of `apply.mjs` prints `same` for all 8 Cards.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 17 | 1 |
+| `3\|b` | empirical | `3\|b\|c` | 1 | 5 |
+
+26 cards in all. Gate: `explain-model.mjs check` 2 models, 26 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a|b`: 冰山壁垒与三角不等式已在到岸价 (1) 与归一化份额 (12) 两张解读卡中说明（无套利上限 1）
+- `3|b|a|3|a`: 零截距矩估计已在 θ=8.28 的解读卡中写出公式并解释
+- `3|b|a|3|b`: 含常数项价格回归的衰减（−4.57）已在 θ=8.28 解读卡中比较
+- `3|b|a|3|b|a`: 零截距 OLS（−8.03）已在 θ=8.28 解读卡中比较
+- `3|b|a|3|b|b`: 分项回归只是符号检验，θ=8.28 解读卡已说明三种估计的来源
+- `3|b|a|3|c`: 竞争力方程 OLS 是 2SLS 的对照，θ=8.28 解读卡已比较 3.60 与工资变异
+- `3|b|a|3|c|a`: 竞争力方程 2SLS 的 θ=3.60 已在 θ=8.28 解读卡与 直觉 卡中比较
+- `3|b|a|3|d`: 价格指标贸易回归 OLS（2.44）是 2SLS 的对照，衰减原因已在 θ=8.28 解读卡说明
+- `3|b|a|3|d|a`: 价格 2SLS 的 θ=12.86 已在 θ=8.28 解读卡与 直觉 卡中比较
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** standard errors filled in 7 cards: `3|b|a|5|d` (1.02) and `3|b|a|5|e` (1.21) from Table V; `3|b|a|6|b` (0.16), `3|b|a|6|c` (0.10), `3|b|a|6|d` (0.15), `3|b|a|6|e` (0.13), `3|b|a|6|f` (0.11) from Table III. Each **估计** said 表中没有给出. The same fault was corrected in the Model Card `3|b` result table (rows for `3|b|a|5|e` and `3|b|a|6|c`).
+- **Left as it is:** `3|b|a|5|f`, `3|b|a|5|g` (notgiven list) already give the standard errors 0.49 and 1.64 from §5.3; `3|b|a|7|e`–`3|b|a|7|h` are computed Table VI/VII values, and the tables print no standard error.
+- **Left as it is:** scan2 entries `3|b|a|6|g`, `3|b|a|6|h`, `3|b|a|6|i`: |value/se| is above 1 and the numbers are Table III standard errors.

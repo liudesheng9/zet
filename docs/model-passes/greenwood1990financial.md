@@ -54,3 +54,17 @@ Final top line (Card count of each top Card's own branch):
 - Figures: 7 (Model Card in three parts; settings `|a`, `|a|b`, `|a|c`, assumptions `|a|b|a`, `|a|c|a`, `|a|c|b`). The paper gives no numbers: r(θ) = γ max(δ, θ) of (1) with δ = 1.1 and a γ slider; fn 17's two-point example (θ ∈ {0.8δ, 1.3δ} equally likely, ε = 0, β = 0.95, c = 5/6) for the start and limit of the growth mean and variance (Prop. 4) over the γ range where assumptions C and D hold; assumptions C and D drawn with θ uniform on [0.8, 1.6]. Axes without numbers except probability 0/1 and the bound 1.
 - 直觉: 9 sections written (6 setting cards and 定义 `|a|2|a`, `|a|3|a`, `|a|4|a`); digest text kept except where it stated a result or named another assumption bare.
 - Gates: `zt-check --model greenwood1990financial/2|b --charts` → 7 charts, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉; `verify.mjs` → 0 lint, 0 render failures; `qa-box.mjs --key greenwood1990financial` → 0/7 charts faulty; `check-settings.mjs` → settings all in the setting part; `term-link -Step relink` → cards_changed 2, links_added 3, cards_refused 0, then `-PlanOnly` → cards_changed 0, complete true, cards_refused 0.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|d` | 19 | 3 |
+
+23 cards in all. Gate: `explain-model.mjs check` 1 models, 23 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `2|b|a|b|a` Assumption A: the paper (section II, checked in the English text) writes the strict inequality E[ln(φθ+(1−φ)δ)] > ln δ 'for all φ ∈ [0,1]'; at φ = 0 the left side equals ln δ, so it can hold only for φ ∈ (0,1]. The card keeps the paper's statement and now carries the note 「φ=0 时左边恰等于 ln δ，严格不等式只能对 φ∈(0,1] 成立；原文写作 φ∈[0,1]，原文如此」.

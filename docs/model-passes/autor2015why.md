@@ -57,3 +57,25 @@ Corrections: the 来源 Links of 18 Findings named the old group Card; they now 
 Gates: `check.mjs` reports no fault, only "204 Cards before, 208 now". `zt-check --tree` says "no fault". `term-link` relink and plan: `complete` true, `cards_changed` 0, `cards_refused` 0. No broken Link names this key.
 
 **Cited Links (2026-12-26).** The `第 n 行` numbers count lines of the bilingual source (scholar file 5287), not `book.zh.md`. `map.json` maps each heading and the footnotes with their own Cards (fn 5, 6, 7, 8, 9, 11). 114 place lines retargeted, 50 already right, 0 without a line number, in 46 Cards. Place lines without a `另见` Link: 0. Gates afterwards: relink and plan `complete` true, `cards_changed` 0, `cards_refused` 0; `zt-check --tree` "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | concept | `2\|b\|b` | 0 | 1 |
+| `2\|c` | concept | `2\|c\|b` | 0 | 1 |
+| `4\|b` | empirical | `4\|b\|e` | 1 | 3 |
+| `6\|b` | concept | `6\|b\|b` | 0 | 1 |
+
+11 cards in all. Gate: `explain-model.mjs check` 4 models, 11 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a`: 概念设定没有显示式；任务三分法与波兰尼悖论已在 2|b 的直觉卡与 O 型环解读卡中说明
+- `2|c|a`: 概念设定没有显示式；两种经济环境与三方主体已在 2|c 的直觉卡与代际受损解读卡中说明
+- `6|b|a`: 概念设定没有显示式；双路径分类已在 6|b 的直觉卡与两条路径的解读卡中说明
+- `4|b|a|3|a`: 变体规格只把 1999—2007 年的变化乘以 1.25；折算已在基准规格与 1999—2007 年工资估计的解读卡中算出
+- `4|b|a|3|b`: 变体规格只把因变量换成就业份额；读法已在 2000 年后就业斜坡的解读卡中说明
+- `4|b|a|3|c`: 变体规格是单一宏观比值 r_t；其用途已在假设 4 的解读卡中说明

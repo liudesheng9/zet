@@ -38,3 +38,34 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3`. Work folder 
 **Cited Links (2026-12-26).** Line numbers match the bilingual source of `cited/plan.json` (scholar file 5733). Map: 摘要 and §1→`1`, §2→`2`, §3→`3`, §4→`4`, §5 and 致谢→`5`, 附录 A→`6`, 附录 B→`7`. 14 place lines retargeted (12 §2 lines from `1` to `2`, 2 附录 A lines from `5` to `6`), 62 already right, 0 without a line number, 5 Cards edited. No place line lacked a `另见` Link. Relink and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree`: no fault.
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest chart of `coe1995international/2|b|a|1` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) was rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\coe1995international.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. The R&D transmission diagram is now a kit graph with two kit panels for the trade extremes; the import share is typeset as $m_i$. Gates: `qa-box.mjs --key coe1995international`: 1 chart, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree coe1995international`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | concept | `2\|b\|b` | 1 | 1 |
+| `4\|b` | empirical | `4\|b\|c` | 1 | 7 |
+
+12 cards in all. Gate: `explain-model.mjs check` 2 models, 12 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `4|b|a|3|a`: Uniform-slope variant of the same pooled design; its coefficients are compared in the baseline-spec card.
+- `4|b|a|3|b`: Adds the G7 slope only; its 0.134 increment is compared in the card on 4|b|a|5|c.
+- `4|b|a|3|c`: Same design with 15% depreciation; the robustness is summarised in the model's 直觉 card and the card on 4|b|a|5|d.
+- `4|b|a|3|d`: Same design with 15% depreciation; no new source of variation.
+- `4|b|a|3|e`: Baseline with 15% depreciation; its 0.197 coefficient is read in the cards on 4|b|a|5|d and 4|b|a|8|h.
+- `4|b|a|3|f`: Adds year dummies to the baseline; its 0.122 coefficient is read in the card on 4|b|a|7|d.
+- `4|b|a|3|g`: Time-trend interactions on the baseline; its path is explained in the card on 4|b|a|7|d.
+- `4|b|a|3|h`: 1981 break on the baseline; its 0.050 post-break coefficient is read in the card on 4|b|a|7|d.
+- `4|b|a|3|i`: Output specification with free K and L slopes; its returns-to-scale result is cited in the TFP-definition card.
+- `4|b|a|3|j`: Output specification variant; no new source of variation.
+- `4|b|a|3|k`: Output specification variant; no new source of variation.
+- `4|b|a|3|l`: Output specification variant; no new source of variation.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `4|b|a|7|d`, `4|b|a|7|e`, `7|a|2`: Appendix B (English text and Table B.1 agree) says the G7 domestic R&D elasticity falls from 0.179 to 0.103 under eq. (v) and falls in the 1980s under eq. (vi); these are the G7 difference terms alone. Recomputed totals: eq. (v) (0.041+0.183)+(0.005-0.004)T rises from 0.225 (1971) to 0.244 (1990); eq. (vi) 0.060+0.162=0.222 rises to 0.291 after 1981. The statements stay attributed to the paper; each card now carries the short check with these totals (原文如此).
+- **Left as it is:** standard errors in 11 cards (`4|b|a|5|b`-`5|g`, `7|b`, `7|c`, `8|b`, `8|d`, `8|e`): footnote 8 says the coefficient standard errors are not reported, by the convention for cointegrating equations; the tables' "Standard error" row is the regression's standard error, not a coefficient's, so 表中没有给出 is correct.

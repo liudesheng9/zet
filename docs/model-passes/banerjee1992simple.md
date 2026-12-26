@@ -55,3 +55,14 @@ Final top line (Card count of each top Card's own branch):
 - Figures: 6. The Model Card has three parts: order of moves with each agent's problem and the forward solution, causal structure with the history feedback, comparative statics. The settings `|a`, `|a|f` and the assumptions `|a|b`, `|a|c`, `|a|d` have one figure each. The formal axis charts are Π(α, β) = (1−α)(1−β)/[1−α(1−β)] against β with α and β sliders (the paper's check point is α = β = 0.5 and Π = 1/3), prob[X ≥ 2] under rule D* against n with the dashed 1 − Π bound, and the payoff bars of the first-prize setting (named ticks z1, z2).
 - 直觉: the existing digest sections were kept (right and complete), including the 定义 part `|a|3|a`. No new section was written.
 - Gates: `zt-check --model --charts` 6 charts, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉; `verify.mjs --model` 0 lint faults, 0 render failures; `qa-box.mjs --key` 0/6 charts faulty; term-link relink and `-PlanOnly` complete true, cards_changed 0, cards_refused 0; `check-settings.mjs` all in the setting part (pre-existing advice lines only). A rerun of the module prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 4 | 9 |
+| `4\|a\|2\|a` | concept | `4\|a\|2\|a\|b` | 0 | 1 |
+
+16 cards in all. Gate: `explain-model.mjs check` 2 models, 16 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

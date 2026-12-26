@@ -38,3 +38,36 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3`. Work folder 
 **Cited Links (2026-12-26).** Line numbers match the bilingual source of `cited/plan.json` (scholar file 155). Map: cover, 摘要 and §1→`1`, §2→`2`, §3→`3`, §4→`4`, §5→`5`, §6→`6`, §7 and its tables→`7`, §8→`8`. 0 place lines retargeted (all 62 already right, since the section Cards kept their old group Cards), 0 without a line number, no Card edited. No place line lacked a `另见` Link. Relink and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree`: no fault.
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest chart of `chevalier2003word/1|c|a|1` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) was rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\chevalier2003word.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. The two causal paths are now one kit graph with two group frames. Gates: `qa-box.mjs --key chevalier2003word`: 1 chart, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree chevalier2003word`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|c` | concept | `1\|c\|b` | 0 | 1 |
+| `4\|b` | empirical | `4\|b\|e` | 2 | 6 |
+
+11 cards in all. Gate: `explain-model.mjs check` 2 models, 11 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `1|c|a`: No display equation; the two-stage setting and its four actors are read in the model's 直觉 card and the mechanism card.
+- `4|b|a|4|a`: Price-only column of the same design; the price coefficients are read in the (3) card.
+- `4|b|a|4|a|a`: Adds review counts to the same cross-site design; the count effect is read in the empirical 直觉 card (327th-rank example) and the DD count card.
+- `4|b|a|4|a|a|a`: Adds average stars to the same design; its estimate is explained in the card on 4|b|a|5|f.
+- `4|b|a|4|a|a|a|a`: Same design on the subsample with reviews on both sites; its effect is read in the cards on 4|b|a|5|f and 4|b|a|6|c.
+- `4|b|a|4|a|a|a|a|a`: Adds review length to the same design; its estimate is explained in the card on 4|b|a|7|e.
+- `4|b|a|4|a|a|b`: Star-share variant of the same design; its estimate is explained in the card on 4|b|a|5|h.
+- `4|b|a|4|a|a|b|a`: Subsample version of the star-share variant; its coefficients are compared in the card on 4|b|a|5|h.
+- `4|b|a|4|a|a|b|a|a`: Adds review length to the star-share variant; its 0.580 coefficient is read in the card on 4|b|a|7|e.
+- `4|b|a|4|a|a|c`: Subsample with count only; no new source of variation.
+- `4|b|a|4|a|b`: Subsample price-only column; no new source of variation.
+- `4|b|a|4|b|a`: A column of the two-period design (7), explained in the (7) card; its count estimate is explained in the card on 4|b|a|8|b.
+- `4|b|a|4|b|a|a`: Subsample column of the two-period design (7); no new source of variation.
+- `4|b|a|4|b|b`: Star-share column of the two-period design (7); no new source of variation.
+- `4|b|a|4|b|b|a`: Subsample star-share column of the two-period design (7); its BN coefficient is discussed in the card on 4|b|a|8|b.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Left as it is:** scan2 ratio entries below 1 (`4|b|a|5|k` -0.127 (0.149), `4|b|a|7|f` -0.0351 (0.0917)): both cards call the estimate not significant, and the values match column (4) of the unnamed Table 9 and column (1) of Table 11 in the English source. The Chinese translation drops the two review-length rows of Table 11 (book.zh.md line 366); the card follows the English.

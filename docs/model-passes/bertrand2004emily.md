@@ -36,3 +36,23 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3`. Work folder 
 **Gates.** `check.mjs`: top line as above, "284 Cards before, 287 now", no fault. `zt-check --tree bertrand2004emily`: no fault (under the lock). `term-link relink`, then `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0.
 
 **Cited Links (2026-12-26).** Line numbers match the bilingual source of `cited/plan.json` (scholar file 5313). Map: introduction→`1`, §I→`2`, §II→`3` with §II.A–E→`3|a`–`3|e`, §III→`4` with §III.A–D→`4|a`, `4|r`, `4|s`, `4|t`, §IV→`5` with §IV.A–C→`5|a`, `5|o`, `5|p`, §V→`6`. 34 place lines retargeted (all §I lines, from `1` to `2`), 18 already right, 0 without a line number, 13 Cards edited. 28 place lines had no `另见` Link and got one (20 to `5|p`, 4 to `5|o`, 2 to `4|a`, 2 to `5|a`), 13 Cards edited. Relink and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree`: no fault.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|f` | empirical | `3\|f\|e` | 1 | 6 |
+| `5\|a\|a` | concept | `5\|a\|a\|b` | 0 | 1 |
+| `5\|p\|b` | concept | `5\|p\|b\|b` | 0 | 1 |
+
+12 cards in all. Gate: `explain-model.mjs check` 3 models, 12 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `3|f|a|4|c`, `3|f|a|4|d`, `3|f|a|4|e`, `3|f|a|4|f`, `3|f|a|4|g`, `3|f|a|4|h`, `3|f|a|4|i`, `3|f|a|5|m` and the Model Card `3|f` result table: the 标准误 line held the p-value printed in brackets (Table 1 'Percent difference (p-value)'; Table 5 chi-square row '(p-value)'). Each now reads '标准误：表中没有给出，括号内是 $p$ 值 …' and the table cell reads '标准误未给出；$p$ 值 0.0000'; in `3|f|a|5|m` the sentence on the bracketed 0.0080 now names it the p-value of the chi-square test. Paper: Table 1 and Table 5 with their notes (section III.A, III.B).
+- **The paper's own statement, note already present:** `3|f|a|4|e` Boston difference 4.05: Table 1 prints 4.05 although 11.63 − 7.76 = 3.87 (checked). The card title, its 量级 section and the Table 1 card `3|f|a|4|a` already say the printed value disagrees with the two rates; no further change.
+- **Corrected:** `5|a|a` and `5|p|b`: the concept models cited 「原论文第五节 A/C 小节」; the hiring-rules discussion and the relation to theories are section IV.A and IV.C (section V is the conclusion). Both now read 第 IV 节.
+- **Left as it is:** standard errors 'not given' in `3|f|a|5|k` and `3|f|a|5|l` (standard deviation of predicted callback 0.062 / 0.037): Table 5 prints these values with no standard error, t statistic or p-value, so the cards are right.
+- **Left as it is:** the |value/se| list (`3|f|a|4|d`–`4|i`, `5|g`–`5|j`, `5|m`, `6|c`–`6|q`): the Table 1/5 entries were p-values (corrected above); every other card calls an estimate significant only where the ratio supports it (`6|c` and `6|k` marginal at 10%, `6|n` 'marginally significant' as the paper says, `6|q` 'only Chicago significant' as the paper says in section III.D) and the ratio-below-1 cards (`5|i`, `6|f`, `6|g`, `6|h`, `6|j`, `6|l`, `6|o`) say 不显著 or near zero. The bracketed numbers in Tables 5–7 are clustered standard errors.

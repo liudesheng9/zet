@@ -58,3 +58,23 @@ Final top line (Card count of each top Card's own branch):
 - `7|c`: 3 figures. Model Card (sequence; causal graph of the marginal bet; bars of U_0 = 70, 70, 66⅔ from §7). `|a`: joint distribution table and conditional-probability bars (1/3, 2/3). `|a|b`: risk-neutral utility against a concave one (示意) and the range of payments (x_i < 0 allowed, then x_i ≥ 0).
 - 直觉: every owned 设定/假设/定义 Card already had a correct three-line 直觉 from the digest; all were kept (2|b: 5 setting Cards and 3 定义 parts; 7|c: 2 setting Cards). No 解读 card written.
 - Gates: `zt-check --model … --charts` → 2|b: 8 charts in 41 Cards, 0 lint faults, 0 without a figure, 0 without a full 直觉; 7|c: 3 charts in 16 Cards, 0/0/0. `verify.mjs --model` → both 0 lint faults, 0 render failures, light and dark. `qa-box.mjs --key myerson1981optimal` → 0/11 charts faulty. `term-link -Step relink` then `-PlanOnly` → cards_changed 0, complete true, cards_refused 0. `check-settings.mjs` → both `settings: all in the setting part` (advice lines only, unchanged). A second dry run of both modules prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|d` | 13 | 2 |
+| `7\|c` | formal | `7\|c\|c` | 3 | 1 |
+
+21 cards in all. Gate: `explain-model.mjs check` 2 models, 21 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a`: bookkeeping: (2.1)-(2.4) only name the bidder set, the cumulative distribution and the product type spaces; a reader sees them at sight
+- `7|c|a|b`: risk neutrality and unbounded negative payments are read in the 直觉 card of 7|c (结论靠什么成立) and in the 解读 card on the non-negative second best
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Claude's card checked:** draft 019 (解读 of `7|c|a|1|a`) says the paper's side-bet expectation for a lying high bidder, printed (2/3)(-30)+(1/3)(10) = -50/3 (PDF p. 71, the print, not OCR), should be -15. Right: the paper's own bet is "pay 30 if the other is 100, get 15 if the other is 10", so (2/3)(-30)+(1/3)(15) = -15, which exactly offsets the liar's purchase gain (1/3)(1/2)(100-10) = 15; -50/3 would not. Claim kept. The check found one other error in the same draft: it read x(10,10) as one bidder buying the object for 5; the paper gives that bidder the object plus 5 units of money (expected payment (-5-15)/2 = -10). Corrected in the draft, applied, check 0 faults.

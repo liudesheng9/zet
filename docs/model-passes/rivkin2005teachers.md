@@ -54,3 +54,59 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3`. Scratch: `D:
 - Figures: 6 (Model Card in three parts: order of estimation (2)→(3)→(4)→(5)→(7)→regression; structure of the differences and threats; identification line of (7) (示意) and the Appendix A attrition bias computed exactly from Table A1, estimate 0.25 + s/2 with Table A2 (0.5) and Table A3 (0.75) marked; settings `|a`, `|a|b`, assumptions `|a|b|a`, `|a|b|b`, `|a|b|c`).
 - 直觉: `|a|b|b` rewritten (the old 怎样进入模型 stated the result of chapter 2); the others kept. The notation card `|a|a` rows for $e_s$, $E$, $\sigma_{\theta_s}^2$, $\sigma_{\theta_s^c\theta_s^{c'}}$ now point to `|a|c`, where a reader first meets them (check-settings `first`).
 - Gates: `zt-check --model rivkin2005teachers/3|e --charts` 0 lint faults, 0 Cards without a figure, 0 without a full 直觉; `verify.mjs --model` 0 lint faults, 0 render failures; `qa-box.mjs --key rivkin2005teachers` 0/6 charts faulty; term-link relink and `-PlanOnly`: complete true, cards_changed 0, cards_refused 0; `check-settings.mjs`: all in the setting part, as a dependency tree. A rerun of the module prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | empirical | `2\|b\|d` | 1 | 3 |
+| `3\|e` | formal | `3\|e\|d` | 6 | 2 |
+| `5\|d` | empirical | `5\|d\|d` | 1 | 5 |
+| `6\|d` | empirical | `6\|d\|d` | 1 | 4 |
+
+27 cards in all. Gate: `explain-model.mjs check` 4 models, 27 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a|3`: 表 II 的 R² 变体规格：无独立估计式，结果已由第 1 章的估计卡解读
+- `2|b|a|3|a`: 表 II 变体规格，各项与基准相同，只加教师特征
+- `2|b|a|3|b`: 表 II 变体规格，以教师固定效应替换特征
+- `2|b|a|3|c`: 表 II 变体规格，以学校固定效应替换，其 R² 已在 2|b|a|5|c 的解读卡读
+- `2|b|a|3|d`: 表 II 阅读变体规格，与数学同形
+- `2|b|a|3|d|a`: 表 II 阅读变体规格，与数学同形
+- `2|b|a|3|d|b`: 表 II 阅读变体规格，与数学同形
+- `2|b|a|3|d|c`: 表 II 阅读变体规格，与数学同形
+- `3|e|a|b|a`: 假设卡无公式，内容已在式 (2) 与直觉卡读
+- `3|e|a|b|b`: 假设卡无公式，共同分布假设已在式 (7) 的解读卡读
+- `3|e|a|b|c`: 假设卡无公式，流动外生性已在识别判据与实证假设卡读
+- `5|d|a|3|a`: 变体规格 (a)，与基准同形，只去掉跨年级差分
+- `5|d|a|3|a|a`: 单教师校变体规格，结果已在 5|d|a|7|b 的解读卡读
+- `5|d|a|3|b`: 变体规格 (c)，只加学校固定效应，结果已在 5|d|a|4|b 的解读卡读
+- `5|d|a|3|b|a`: 变体规格，(c) 加初任比例变化，已在 5|d|a|4|b 的解读卡提及
+- `5|d|a|3|b|b`: 分科样本变体规格，表 IV 已在假设 1 的解读卡读
+- `5|d|a|3|b|b|a`: 分科样本变体规格，表 IV 已在假设 1 的解读卡读
+- `5|d|a|3|b|b|a|a`: 分科样本变体规格，表 IV 已在假设 1 的解读卡读
+- `5|d|a|3|b|c`: 年级交互变体规格，结果已在 5|d|a|6|b 的解读卡读
+- `5|d|a|3|b|c|a`: 年级交互变体规格（含初任），与 5|d|a|3|b|c 同形
+- `5|d|a|3|b|d`: 单教师校变体规格，结果已在 5|d|a|7|b 的解读卡读
+- `5|d|a|3|c`: 变体规格，(b) 加初任比例变化，与基准同形
+- `5|d|a|3|d`: 分科样本变体规格，表 IV 已在假设 1 的解读卡读
+- `5|d|a|3|d|a`: 分科样本变体规格，表 IV 已在假设 1 的解读卡读
+- `5|d|a|3|d|a|a`: 分科样本变体规格，表 IV 已在假设 1 的解读卡读
+- `5|d|a|3|e`: 年级交互变体规格，结果已在 5|d|a|6|b 的解读卡读
+- `5|d|a|3|e|a`: 年级交互变体规格（含初任），与 5|d|a|3|e 同形
+- `5|d|a|3|f`: 单教师校变体规格，结果已在 5|d|a|7|b 的解读卡读
+- `6|d|a|2|a`: 表 VII 第 1 列变体规格，与式 (8) 同形，只去掉固定效应
+- `6|d|a|2|b`: 表 VII 第 2 列变体规格，与式 (8) 同形
+- `6|d|a|2|b|a`: 表 IX 样本限制变体，结果已在 6|d|a|5|d 的解读卡读
+- `6|d|a|2|b|b`: 表 IX 样本限制变体，结果已在 6|d|a|5|d 的解读卡读
+- `6|d|a|2|b|c`: 表 IX 全样本对照，结果已在 6|d|a|5|d 的解读卡读
+- `6|d|a|2|c`: 表 VII 第 3 列变体规格，与式 (8) 同形，结果已在 6|d|a|3|b 的解读卡读
+- `6|d|a|2|c|a`: 表 VIII 按收入交互变体，与式 (8) 同形
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Left as it is:** standard errors in 11 cards (`2|b|a|4|b`–`4|e`, `2|b|a|5|b`–`5|g`, `5|d|a|5|g`): Table I prints only Pearson correlations with stars (* 10%, ** 1%), Table II only R squared values, and Table C1 only simulated sigma values; none prints a standard error or a t statistic, so the cards' statement that no standard error is given is right.
+- **Left as it is:** scan2 ratio entries (14). The only one with |value/se| below 1, `5|d|a|5|d` (-0.001, 0.021, Table IV column 5 reading), says 不显著, which is right. All 14 standard errors match the parenthesized standard errors of Tables III, IV, V, VII, VIII, IX and C2 (each titled or noted 'standard errors in parentheses'); none is a t statistic, p-value, standard deviation or mean. `5|d|a|5|c` (0.034, 0.021) calls the estimate significant at 10% and attributes this to the paper, which says so in Section 5.2.

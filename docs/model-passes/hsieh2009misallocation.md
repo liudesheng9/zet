@@ -60,3 +60,26 @@ Final top line (Card count of each top Card's own branch):
 - Figures: 12 (2|b: 6, 9|a: 3, 10|a: 3). Each Model Card figure has three parts (order and problems, causal structure, comparative statics). Formal axis charts computed from the model's formulas: the loss term of (16) at the Table II S.D.s with a σ slider; the Property 2 elasticity 1/(1−Σα_sθ_s), which reproduces 30%→67% (China) and 59%→153% (India); the σ and φ sensitivity bars (numbers of `2|b|a|4|d`); the mapping γ = 1 − 1/(σ−1) with σ=3↔γ=0.5 and γ=0.8↔σ=6; the two-firm Lucas/CES example of `9|a|a|1|b|a` (0.857 and 0.763 at σ=3, 1−τ₂=1/4) with a σ slider; the variety multiplier N_i^{1/(σ−1)} with a σ slider. Setting figures: two-tier aggregation and profit (5); common vs varying objects (Assumption 1); the 1-s.d. ellipse of (log A, log TFPR) at the Table I/II S.D.s with ρ on a slider (ρ is not given); the two-sector CES isoquant with a φ slider (示意); the absolute-wedge profit and its mapping; the decreasing-returns production curve with a γ slider (示意) and profit; the split of fixed L; the CES aggregate with quality and symmetric varieties; symmetric varieties (示意).
 - 直觉: 0 written. All 12 owned setting, assumption and 定义 Cards already carried a full **直觉** from the digest; they were read, found right and complete, and kept.
 - Gates: `zt-check --model … --charts` → 2|b `6 chart(s) in 41 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉`, 9|a and 10|a `3 chart(s) in 12 card(s); 0 lint fault(s); 0 … ; 0 …`; `verify.mjs --model` → 0 lint faults, 0 render failures, light and dark, for all three; `qa-box.mjs --key hsieh2009misallocation` → `0/12 charts faulty, 0 faults`; `term-link -Step relink` → cards_changed 0, complete true, cards_refused 0, and `-PlanOnly` the same; `check-settings.mjs` → `settings: all in the setting part, as a dependency tree` for all three heads (advice lines only, in Cards this stage did not change); a rerun of `apply.mjs` prints `same` for all 12 Cards.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 13 | 2 |
+| `3\|c` | empirical | `3\|c\|c` | 1 | 4 |
+| `5\|b` | empirical | `5\|b\|c` | 1 | 3 |
+| `6\|c` | empirical | `6\|c\|c` | 1 | 3 |
+| `7\|c\|a` | empirical | `7\|c\|a\|c` | 1 | 2 |
+| `9\|a` | formal | `9\|a\|c` | 2 | 1 |
+| `10\|a` | formal | `10\|a\|c` | 4 | 0 |
+
+45 cards in all. Gate: `explain-model.mjs check` 7 models, 45 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `5|b|a|3|e`: the estimand line cited Table VIII −0.011 (0.003), the China/US value. It now cites the India column of Table VIII (Exit on TFPR); value −0.019 (0.005) was already right.
+- **The paper’s own statement, note added:** `7|c|a|a|3|b`: §VII.B says the TFPR standard deviations in Table II are over 50% higher for China and India than for the US. Table II gives 64–66% (China) and 53–63% (India) for the first two year pairs, but only 29% and 37% for the latest years. The card now attributes the claim to the paper and adds this check; `7|c|a|a|3|b|a` and `7|c|a|a|3|c` now attribute the claim to the paper too.
+- **Left as it is:** standard errors (notgiven list) in `3|c|a|3|c`, `3|c|a|3|f`, `3|c|a|3|h`, `3|c|a|4|b`, `3|c|a|4|e`, `3|c|a|4|g`, `5|b|a|4|b`: Tables I–VI and IX are descriptive or computed and print no standard error or t statistic.
+- **Left as it is:** scan2 entries (`5|b|a|3|b`, `5|b|a|3|c`, `5|b|a|3|e`, `6|c|a|3|c`, `6|c|a|4|b`, `6|c|a|4|c`): |value/se| above 1, numbers are the tables’ standard errors.

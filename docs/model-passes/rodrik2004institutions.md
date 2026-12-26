@@ -55,3 +55,24 @@ Final top line (Card count of each top Card's own branch):
 - 直觉: 0 written; the 5 digest-written 直觉 sections (`3|b|a|a`, `3|b|a|a|b`, `4|c|a|a`, `4|c|a|a|b`, and the 定义 card `4|c|a|a|c`) were read and kept. The 判据 card `3|b|a|a|c` and the 均衡定义 card `4|c|a|a|d` got no figure (optional).
 - Fix during the pass: the first `3|b|a` Model Card figure linked a note to `3|b|a|a|a|c` (a module address slip); zt-check reported `dead-target`; the note now opens the 判据 card `3|b|a|a|c`.
 - Gates: `zt-check --model <head> --charts` → `3|b|a`: 3 chart(s) in 11 card(s), `4|c|a`: 4 chart(s) in 16 card(s); each 0 lint fault(s), 0 card(s) without a figure, 0 card(s) without a full 直觉. `verify.mjs --model <head>` → 0 lint fault(s), 0 render failure(s) (light and dark) for each. `qa-box.mjs --key rodrik2004institutions` → 0/7 charts faulty. `check-settings.mjs` → settings: all in the setting part, as a dependency tree, for each head. `term-link -Step relink` → cards_changed 0, complete true, cards_refused 0; `-PlanOnly` → the same.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|d` | concept | `1\|d\|b` | 0 | 1 |
+| `2\|a` | empirical | `2\|a\|c` | 1 | 8 |
+| `3\|a\|a` | concept | `3\|a\|a\|b` | 0 | 1 |
+| `3\|b\|a` | formal | `3\|b\|a\|c` | 4 | 0 |
+| `3\|b\|b` | empirical | `3\|b\|b\|c` | 1 | 3 |
+| `4\|c\|a` | formal | `4\|c\|a\|c` | 4 | 1 |
+| `4\|d\|a` | empirical | `4\|d\|a\|c` | 1 | 3 |
+
+35 cards in all. Gate: `explain-model.mjs check` 7 models, 35 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **The paper's own statement, note added:** `2|a|a|4|c`, `1|d|a|3` and the introduction note `1|c|6`: 'a two log-points rise in per capita incomes, or a 6.4-fold difference' is the paper's sentence (section 1; checked in the PDF). exp(2) ≈ 7.4 and 6.4-fold is about 1.86 log points. `2|a|a|4|c` now attributes the sentence to the paper; all three cards carry the note 「按 e^2≈7.4 计算，2 个对数点约合 7.4 倍，6.4 倍约对应 1.86 个对数点；原文如此」.
+- **Left as it is:** `3|b|b|a|4|c`: the 1990s first-stage coefficient 0.86 is printed without a minus sign in the English text and in the PDF ('declines from −1.14 … −1.04 … and 0.86'), so it is the paper's own; the card already says 原文如此 and explains the likely missing minus sign.

@@ -85,3 +85,46 @@ Gates:
 - `qa-box.mjs --key autor2013china`: 14 charts, 0 faulty.
 - `check-settings.mjs`: "settings: all in the setting part, as a dependency tree" for all three heads. One fault was found and fixed: the first `8|b|a|1|b` chart named $\alpha$ before its notation row's Card (`first`); the chart now writes $w_0'/w_0$.
 - `zt-digest term-link -Step relink` and `-PlanOnly`: `complete` true, `cards_changed` 0, `cards_refused` 0.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|c` | formal | `2\|c\|c` | 5 | 1 |
+| `2\|d` | empirical | `2\|d\|e` | 1 | 7 |
+| `8\|b` | formal | `8\|b\|c` | 4 | 0 |
+| `8\|c` | empirical | `8\|c\|d` | 1 | 3 |
+| `10\|c\|b` | formal | `10\|c\|b\|c` | 5 | 0 |
+
+32 cards in all. Gate: `explain-model.mjs check` 5 models, 32 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|c|a`: No display equation; the setting's two shocks and the gravity choice are read in the model's 直觉 card and in the (1) card.
+- `2|c|a|b`: No display equation; its five restrictions (mobility, no migration, nominal wage, unit elasticity) are read in the 直觉 card's 结论靠什么成立 and the equilibrium-definition card.
+- `2|c|a|c`: No display equation; the three simplifications are read step by step in the (2) card, including where the share approximation can be biased.
+- `2|c|a|d`: No display equation; the no-trend assumption is read in the (B5) card, where it turns the residual change into China's relative gain.
+- `2|d|a|3|a`: Adds no new source of variation: the baseline without controls; its coefficient -0.746 is compared in the baseline-spec card.
+- `2|d|a|3|b`: Adds controls only; the control ladder is read in the baseline-spec card.
+- `2|d|a|3|c`: Same variation estimated by OLS; the OLS-2SLS gap is explained in the card on 2|d|a|6|d.
+- `2|d|a|3|d`: Pre-period falsification; its role is read in the model's 直觉 card (识别思路 step 4) and the assumption card.
+- `2|d|a|3|e`: Same right-hand side as the baseline, only the outcome changes; the outcomes are explained in the NILF and household-wage estimate cards.
+- `2|d|a|3|f`: Alternative exposure measure with the same design; the robustness pattern is summarised in the gravity-OLS estimate card.
+- `2|d|a|3|g`: Alternative exposure measure with the same design; not a new source of variation.
+- `2|d|a|3|h`: Alternative exposure measure; its coefficient -0.45 is the comparison point in the gravity-OLS estimate card.
+- `2|d|a|3|i`: Its variation (gravity residuals) is explained in the (B6) card and its estimate in the card on 2|d|a|8|b.
+- `2|d|a|3|j`: Alternative exposure measure with the same design; not a new source of variation.
+- `2|d|a|3|k`: Alternative exporter groups with the same design; not a new source of variation.
+- `8|b|a`: No display equation; the two-state comparison is read in the model's 直觉 card.
+- `8|b|a|b`: No display equation; constant u_c is read in the (6) and slope cards, where it makes the loss a lower bound.
+- `8|b|a|c`: No display equation; constant elasticity and the exclusion of pecuniary loss are read in the (7) and (8) cards.
+- `8|c|a|3|a`: Its formula is (8) applied to the calibration; the chain is computed step by step in the card on 8|c|a|5|b and the (8) card.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `8|c|a|4|c`: the **估计** gave the Panel A log-transfers coefficient 1.01 (0.33). It now gives the calibration input, Table 8 Panel B column (1), 57.73 (18.41) dollars per capita, and the **为什么** says the log coefficient is not the input (Table 8; §VII, fn 53).
+- **Corrected:** `8|c|a|4|d`: 0.99 under 标准误 is the cross-CZ standard deviation of the exposure change in Appendix Table 2. The line now says no standard error is given and that 0.99 is a standard deviation.
+- **Corrected:** `8|c|a|4|e`: the **估计** gave only the manufacturing column −0.596 (0.099). It now gives the calibration value −0.77, the sum of Table 5 Panel B columns (1) and (2) (−0.596 + −0.178), says the table prints no standard error for the sum (0.099 and 0.137 for the parts), and cites the table note that the sum is significant at p ≤ 0.01 (§VII, fn 58).
+- **Left as it is:** scan2 entries (`2|d|a|5|d`, `2|d|a|7|d`, `2|d|a|7|f`, `2|d|a|7|i`, `2|d|a|7|k`, `2|d|a|8|b`): all |value/se| are above 1 and the numbers are the tables’ standard errors.

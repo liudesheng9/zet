@@ -45,3 +45,22 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3`. Scratch: `D:
 - Figures: 9 (7|b: Model Card in three parts, setting `|a`, assumptions `|a|b`, `|a|c`; 7|c: Model Card in three parts, settings `|a`, `|a|d`, assumption `|a|b`, definition `|a|c`). Formal axis charts: Table 3 bars (per-capita GDP; investment, industry, marketable services, illiterates), the J=3 weight simplex, the weight-recursion plot with an R_t slider, and the two-stock weight drift over the 747 daily returns (computed from the recursion; return values stated as examples).
 - 直觉: the existing digest sections were kept (all right and complete); no new section written.
 - Gates: `zt-check --model <head> --charts` 0 lint faults, 0 Cards without a figure, 0 without a full 直觉 (both heads); `verify.mjs --model` 0 lint faults, 0 render failures (both heads); `qa-box.mjs --key abadie2003economic` 0/9 charts faulty; term-link relink and `-PlanOnly`: complete true, cards_changed 0, cards_refused 0; `check-settings.mjs`: all in the setting part (advice lines only, pre-existing). A rerun of each module prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|d` | empirical | `3\|d\|c` | 1 | 4 |
+| `3\|e` | empirical | `3\|e\|c` | 1 | 3 |
+| `4\|d` | empirical | `4\|d\|c` | 1 | 3 |
+| `7\|b` | formal | `7\|b\|c` | 5 | 1 |
+| `7\|c` | formal | `7\|c\|c` | 6 | 0 |
+
+30 cards in all. Gate: `explain-model.mjs check` 5 models, 30 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Left as it is:** standard errors (notgiven list) in `3|d|a|3|b`, `3|d|a|3|c`, `3|d|a|4|b`, `3|d|a|4|d`, `3|e|a|3|e`: Tables 2 and 3 are descriptive and the R² of Table B1 has no standard error.
+- **Left as it is:** scan2 entries `4|d|a|3|g` (0.0005, 0.0009) and `4|d|a|3|h` (0.0001, 0.0004) with |value/se| below 1: both cards say 不显著, which agrees with Table 6 and the text; the other entries are robust standard errors above the ratio 1.

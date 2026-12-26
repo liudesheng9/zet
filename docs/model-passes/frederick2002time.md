@@ -49,3 +49,71 @@
 - Gates: `zt-check --model <head> --charts` for all 8 heads: 0 lint fault(s), 0 card(s) without a figure, 0 card(s) without a full 直觉. `verify.mjs --model <head>`: 0 lint fault(s), 0 render failure(s) for all 8. `check-settings.mjs <head>`: "settings: all in the setting part, as a dependency tree" for all 8 (advice lines only, in chapter text, unchanged). `qa-box.mjs --key frederick2002time`: 50 charts, 2 faulty, both digest charts outside these models (`4|b|b|a|1`, `6|c|d|a|2`: `line-through-text`, non-kit `svg-only`). `term-link -Step relink`: `cards_changed` 1; then `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0.
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest charts of `frederick2002time/2|b|a|1`, `frederick2002time/4|b|b|a|1`, `frederick2002time/4|c|g|a|2`, `frederick2002time/5|e|b|b|a|2`, `frederick2002time/5|e|c|a|a|2`, `frederick2002time/5|e|d|a|a|1`, `frederick2002time/5|e|e|a|a|1`, `frederick2002time/6|c|d|a|2`, `frederick2002time/6|d|a|a|2`, `frederick2002time/5|b|a|2` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) were rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\frederick2002time.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. The indifference-curve sketch and the voucher timeline are kit plots on schematic or numeric d3 axes, the dinner shares a kit bar chart (11/89/49/51 %), the interval split a kit split, and the other figures kit graphs, tables, chains and panels. In `5|b|a|2` the boxes keep their ten `data-zt` targets; the stale address prefixes in the old box labels (such as "5|b", "7|e") were dropped. Gates: `qa-box.mjs --key frederick2002time`: 50 charts, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree frederick2002time`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | concept | `2\|b\|b` | 0 | 1 |
+| `3\|b` | formal | `3\|b\|c` | 6 | 2 |
+| `4\|b\|a` | empirical | `4\|b\|a\|c` | 1 | 3 |
+| `4\|b\|b` | concept | `4\|b\|b\|b` | 0 | 1 |
+| `4\|c\|g` | concept | `4\|c\|g\|b` | 0 | 1 |
+| `5\|b` | concept | `5\|b\|b` | 0 | 1 |
+| `5\|c\|c` | formal | `5\|c\|c\|c` | 2 | 3 |
+| `5\|d\|b\|a` | formal | `5\|d\|b\|a\|c` | 1 | 2 |
+| `5\|d\|c\|b` | formal | `5\|d\|c\|b\|c` | 0 | 3 |
+| `5\|d\|d\|a` | formal | `5\|d\|d\|a\|c` | 3 | 3 |
+| `5\|d\|e\|a` | formal | `5\|d\|e\|a\|c` | 0 | 3 |
+| `5\|e\|a\|a` | formal | `5\|e\|a\|a\|c` | 2 | 1 |
+| `5\|e\|b\|b` | concept | `5\|e\|b\|b\|b` | 0 | 1 |
+| `5\|e\|c\|a` | concept | `5\|e\|c\|a\|b` | 0 | 1 |
+| `5\|e\|d\|a` | concept | `5\|e\|d\|a\|b` | 0 | 1 |
+| `5\|e\|e\|a` | concept | `5\|e\|e\|a\|b` | 0 | 1 |
+| `6\|b\|j` | formal | `6\|b\|j\|c` | 1 | 6 |
+| `6\|c\|d` | concept | `6\|c\|d\|b` | 0 | 1 |
+| `6\|d\|a` | concept | `6\|d\|a\|b` | 0 | 1 |
+
+71 cards in all. Gate: `explain-model.mjs check` 19 models, 71 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a`: Concept setting without display; its content is read in the 直觉 card of 2|b and the 解读 of 2|b|a|1.
+- `3|b|a|c`: Assumption without display; read in the 直觉 card of 3|b (结论靠什么成立) and the 解读 of 3|b|a|i.
+- `3|b|a|d`: Assumption without display; read in the 直觉 card of 3|b and the 解读 of 3|b|a|i.
+- `3|b|a|e`: Assumption without display; read in the 直觉 card of 3|b and the 解读 of 3|b|a|i.
+- `3|b|a|f`: Assumption without display; read in the 直觉 card of 3|b and the 解读 of 3|b|a|i.
+- `3|b|a|g`: Assumption without display; read in the 直觉 card of 3|b and the 解读 of 3|b|a|i.
+- `4|b|a|a|3|a`: Variant 规格 of the baseline 4|b|a|a|3, which has its own 解读 card.
+- `4|b|a|a|3|a|a`: Variant 规格 (correlation) of the baseline 4|b|a|a|3, read in that card's 解读.
+- `4|b|b|a`: Concept setting without display; read in the 直觉 card of 4|b|b and the 解读 of 4|b|b|a|1.
+- `4|c|g|a`: Concept setting without display; read in the 直觉 card of 4|c|g and the 解读 of 4|c|g|a|1.
+- `5|b|a`: Concept setting without display; read in the 直觉 card of 5|b and the 解读 of 5|b|a|1.
+- `5|c|c|a|b`: Setting without display (three hyperbolic families); compared in the 解读 of 5|c|c|a.
+- `5|c|c|a|c`: Assumption without display (self-knowledge types); read in the 直觉 card of 5|c|c and the 解读 of 5|c|c|a|2|b.
+- `5|d|b|a|a`: Setting without display; its habit stock is read in the 直觉 card of 5|d|b|a and the 解读 of 5|d|b|a|a|1|a.
+- `5|d|b|a|a|b`: Assumption without display; its cross-partial is the subject of the 解读 of 5|d|b|a|a|1|a.
+- `5|d|c|b|a`: Setting without display; read in the 直觉 card of 5|d|c|b and the 解读 of 5|d|c|b|a|1|a.
+- `5|d|c|b|a|b`: Footnote extension without display; mentioned only as a variant, not used by the results.
+- `5|d|c|b|a|c`: Assumption without display (prospect-theory features); read in the 直觉 card of 5|d|c|b and the 解读 of 5|d|c|b|a|1|b.
+- `5|d|e|a|a`: Setting without display; read in the 直觉 card of 5|d|e|a and the 解读 of 5|d|e|a|a|1|a.
+- `5|d|e|a|a|b`: Assumption without display (cue activation); read in the 解读 of 5|d|e|a|a|1|a and 5|d|e|a|a|1|b.
+- `5|e|a|a|a`: Setting without display; its three utilities are read in the 解读 of 5|e|a|a|a|d.
+- `5|e|a|a|a|b`: Assumption without display (state-dependent utility); read in the 直觉 card of 5|e|a|a and the 解读 of 5|e|a|a|a|d.
+- `5|e|a|a|a|c`: Assumption without display (underestimated change); it is what the 解读 of 5|e|a|a|a|d explains.
+- `5|e|b|b|a`: Concept setting without display; read in the 直觉 card of 5|e|b|b and the 解读 of 5|e|b|b|a|1.
+- `5|e|c|a|a`: Concept setting without display; read in the 直觉 card of 5|e|c|a and the 解读 of 5|e|c|a|a|1.
+- `5|e|d|a|a`: Concept setting without display; read in the 直觉 card of 5|e|d|a and the 解读 of 5|e|d|a|a|1.
+- `5|e|e|a|a`: Concept setting without display; read in the 直觉 card of 5|e|e|a and the 解读 of 5|e|e|a|a|1.
+- `6|b|j|a`: Setting without display; its NPV equation is read in the 解读 of 6|b|j|a|1|a.
+- `6|b|j|a|c`: Assumption without display; one of the seven read together in the 解读 of the criterion 6|b|j|a|b and of 6|b|j|a|2|a.
+- `6|b|j|a|d`: Assumption without display; read in the 解读 of 6|b|j|a|b and 6|b|j|a|2|a.
+- `6|b|j|a|e`: Assumption without display; read in the 解读 of 6|b|j|a|b and 6|b|j|a|2|b.
+- `6|b|j|a|f`: Assumption without display; read in the 解读 of 6|b|j|a|b and 6|b|j|a|2|c.
+- `6|b|j|a|g`: Assumption without display; read in the 解读 of 6|b|j|a|b and 6|b|j|a|3|a.
+- `6|b|j|a|h`: Assumption without display; read in the 解读 of 6|b|j|a|b and 6|b|j|a|3|a.
+- `6|b|j|a|i`: Assumption without display; read in the 解读 of 6|b|j|a|b and 6|b|j|a|3|b.
+- `6|c|d|a`: Concept setting without display; read in the 直觉 card of 6|c|d and the 解读 of 6|c|d|a|1.
+- `6|d|a|a`: Concept setting without display; read in the 直觉 card of 6|d|a and the 解读 of 6|d|a|a|1.

@@ -54,3 +54,13 @@ Final top line (Card count of each top Card's own branch):
 - The five digest artifact images (图 II–VI) are pictures, not charts, and were left alone.
 - 直觉: all 8 owned 设定/假设 Cards and the 定义 Card `|a|4|a` already had a correct three-line 直觉; all kept. No 解读 card written.
 - Gates: `zt-check --model rothschild1976equilibrium/2|a --charts` → 9 charts in 52 Cards, 0 lint faults, 0 without a figure, 0 without a full 直觉. `verify.mjs --model` → 0 lint faults, 0 render failures. `qa-box.mjs --key rothschild1976equilibrium` → 0/9 charts faulty. `term-link -Step relink` then `-PlanOnly` → cards_changed 0, complete true, cards_refused 0. `check-settings.mjs` → `settings: all in the setting part, as a dependency tree`. A second dry run prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | formal | `2\|a\|c` | 8 | 12 |
+
+21 cards in all. Gate: `explain-model.mjs check` 1 models, 21 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

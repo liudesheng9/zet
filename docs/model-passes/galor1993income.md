@@ -56,3 +56,13 @@ Final top line (Card count of each top Card's own branch):
 - Figures: 10 (Model Card in three parts; settings `|a`, `|a|b`, `|a|b|a`, `|a|c`, `|a|c|a`, `|a|d`, `|a|e`, `|a|g`; 定义 `|a|2|a`). The paper gives no numbers: curves are computed from (19), (21), (22), (30), (32) with one stated illustrative parameter set (α = 0.5, r = 0.5, β = 2 so i = 2, w_n = 1, h = 12, w_s = 28, slider 25–30), axes without numbers (示意), named ticks x̄_n, f, g, h, x̄_s, w_g, w_s/(1+r) − h.
 - 直觉: 9 sections written (8 setting cards and `|a|2|a`); the digest's text kept except where it stated a result (`|a|b|a`, `|a|c|a`, `|a|2|a`).
 - Gates: `zt-check --model galor1993income/2|b --charts` → 10 charts, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉; `verify.mjs` → 0 lint, 0 render failures (light and dark); `qa-box.mjs --key galor1993income` → 0/10 charts faulty; `check-settings.mjs` → settings all in the setting part (advice lines only, pre-existing); `term-link -Step relink` → cards_changed 2, links_added 4, cards_refused 0, then `-PlanOnly` → cards_changed 0, complete true, cards_refused 0.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 13 | 3 |
+
+17 cards in all. Gate: `explain-model.mjs check` 1 models, 17 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

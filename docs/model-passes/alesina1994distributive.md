@@ -57,3 +57,38 @@ Final top line (Card count of each top Card's own branch):
 - 直觉: 0 written; the 5 digest-written 直觉 sections of the setting and assumption cards were read and kept. No 定义 part; the 均衡定义, 判据 and 解概念 cards (`|a|d`, `|a|e`, `|a|f`) got no figure (optional).
 - Fix during the pass: the first `|a|b|b` figure wrote $w$, which the notation card first places in `|a|d`; check-settings reported `first`. The figure now says 工资 without the symbol.
 - Gates: `zt-check --model alesina1994distributive/2|e --charts` → 6 chart(s) in 38 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉. `verify.mjs --model` → 0 lint fault(s); 0 render failure(s) (light and dark). `qa-box.mjs --key alesina1994distributive` → 0/6 charts faulty. `check-settings.mjs` → settings: all in the setting part, as a dependency tree. `term-link -Step relink` → cards_changed 0, complete true, cards_refused 0; `-PlanOnly` → the same.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|e` | formal | `2\|e\|d` | 11 | 2 |
+| `3\|c` | empirical | `3\|c\|e` | 1 | 4 |
+
+20 cards in all. Gate: `explain-model.mjs check` 2 models, 20 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|e|a`: 总设定卡只作文字概述，没有式子；其内容由 直觉 卡与 解读 (1)、(7) 读出
+- `2|e|a|b|a`: 假设 1 不含式子；它对税制的限制在 直觉 卡“结论靠什么成立”中读出
+- `2|e|a|b|b`: 假设 2 不含式子；边际产出定价与 l=1 在 解读 (3) 中读出
+- `3|c|a|3|a`: 只把基准改为 TSLS；工具的含义与 2.8 倍的系数差在假设 1 的解读卡中讲明
+- `3|c|a|3|b`: 只把样本扩大到 70 国，变异来源与问题不变
+- `3|c|a|3|c`: 扩大样本加 TSLS，工具同表 I (2)，已由假设 1 的解读卡读出
+- `3|c|a|3|d`: 只把收入基尼换成土地基尼，同一回归形式；其估计由 解读 −5.50 读出
+- `3|c|a|3|e`: 两基尼同时放入，回归形式不变；其估计在 解读 −5.50 与 解读 −6.41 中读出
+- `3|c|a|3|f`: 只加民主交互项；其估计由 解读 0.12 读出
+- `3|c|a|3|g`: 只加民主虚拟变量；其估计在 解读 0.12 中读出
+- `3|c|a|3|h`: 同一回归，窗口改为 1970–1985；窗口后移的理由由 解读 −6.41 与 −5.71 读出
+- `3|c|a|3|h|a`: 1970–1985 窗口的扩大样本，只换样本
+- `3|c|a|3|h|b`: 1970–1985 窗口的土地基尼单列，只换指标
+- `3|c|a|3|h|c`: 1970–1985 窗口两基尼联合；其估计由 解读 −6.41 与 −5.71 读出
+- `3|c|a|3|h|d`: 1970–1985 窗口加民主交互项，与表 I (7) 同理
+- `3|c|a|3|h|e`: 1970–1985 窗口加民主虚拟变量，与表 I (8) 同理
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** t statistics labelled 标准误 in 16 estimate cards (`3|c|a|4|b` to `3|c|a|4|h`, `3|c|a|5|a`, `3|c|a|5|b`, `3|c|a|6|b` to `3|c|a|6|h`): Tables I and II print t statistics in parentheses (table notes, book.zh.md lines 373 and 409). Each field now reads "- 标准误：表中没有给出，括号内是t 统计量 <n>。", and the result table of the Model Card `3|c` labels its five values "t 统计量" instead of "标准误". The significance statements were already right (the low-ratio entries `3|c|a|5|a`, `3|c|a|5|b`, `3|c|a|6|g`, `3|c|a|6|h` say 不显著).
+- **Left as it is:** `3|c|a|4|d` keeps the printed coefficient 3.58 with t = -1.81 and its note that the minus sign is missing. The English source prints the same 3.58(-1.81), and the text says the income Gini of column (3) has the expected negative sign at the 10 percent level. The PDF page was not checked.

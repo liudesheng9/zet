@@ -60,3 +60,25 @@ Final top line (Card count of each top Card's own branch):
 - 直觉: 0 written; the 12 digest-written 直觉 sections of the setting, assumption and 定义 cards (9 in `2|a`, 3 in `6|b`) were read and kept. The 判据 `2|a|a|d`, 均衡定义 `2|a|a|e|c` and `6|b|a|d` got no figure (optional).
 - Fix during the pass: the first `2|a|a|b` figure wrote $p^k$ and the first `6|b|a` caption wrote $p_i^k$; check-settings reported `first` for $p$ in both models. The figures now name the side ($p^B$, $p_i^B$, $p_i^S$).
 - Gates: `zt-check --model rochet2003platform/2|a --charts` → 10 chart(s) in 45 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉. `zt-check --model rochet2003platform/6|b --charts` → 4 chart(s) in 16 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉. `verify.mjs --model` → 0 lint fault(s); 0 render failure(s) for both (light and dark). `qa-box.mjs --key rochet2003platform` → 0/14 charts faulty. `check-settings.mjs` → settings: all in the setting part, as a dependency tree (both heads). `term-link -Step relink` → cards_changed 0, complete true, cards_refused 0; `-PlanOnly` → the same.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|a` | formal | `2\|a\|c` | 14 | 1 |
+| `6\|b` | formal | `6\|b\|c` | 6 | 0 |
+| `7\|c\|b` | concept | `7\|c\|b\|b` | 0 | 1 |
+| `8\|b` | concept | `8\|b\|b` | 0 | 1 |
+
+27 cards in all. Gate: `explain-model.mjs check` 4 models, 27 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|a|a|b`: 假设 1 没有展示式，其内容（无固定费、独立匹配、对数凹）在直觉卡与准需求、命题 1 的解读卡中说明
+- `2|a|a|e|a`: 假设 2 没有展示式，其内容（买方选平台、对称分布）在两种准需求与引导阈值的解读卡中说明
+- `2|a|a|e|b|a`: 假设 3 没有展示式，恒定加价在接入费 (19) 与命题 4 的解读卡中说明
+- `6|b|a|b`: 假设 1 没有展示式，买方单归属与对称均衡在直觉卡与利润式的解读卡中说明
+- `7|c|b|a`: 设定卡只列骨干网与用户类型，没有展示式；机制卡另有解读卡
+- `8|b|a`: 设定卡只给定性判据，没有展示式；判据在直觉卡与摩擦机制的解读卡中说明

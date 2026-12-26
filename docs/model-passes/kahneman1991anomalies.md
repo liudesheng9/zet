@@ -32,3 +32,25 @@
 - Gates: `check.mjs` prints the top line and "no fault" (no Card-count difference); `zt-check --tree kahneman1991anomalies` prints "no fault"; `term-link -Step relink` then `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0.
 
 **Cited Links (2026-12-26).** The `第 n 行` numbers count lines of the bilingual source (scholar file 5389, named in `cited/plan.json`), not `book.zh.md`. With a 33-line `map.json` (`D:\zt-digest\_post\econ40\cited\kahneman1991anomalies\`), 62 `另见` Links in 22 Cited Cards were retargeted from the old group Cards to the note that holds each passage, 0 kept, 0 lines without a line number. Then 4 place lines without a `另见` Link (评论, lines 311–317) got one, in 2 Cards. Gates afterwards: relink and `-PlanOnly` `cards_changed` 0, `complete` true, `cards_refused` 0; `zt-check --tree` "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|d` | concept | `1\|d\|b` | 0 | 1 |
+| `2\|c` | empirical | `2\|c\|d` | 1 | 3 |
+| `4\|b` | concept | `4\|b\|b` | 0 | 1 |
+
+9 cards in all. Gate: `explain-model.mjs check` 3 models, 9 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `1|d|a`: 概念设定没有显示式；价值函数与 2:1 斜率已在 1|d 的直觉卡与四条机制的解读卡中说明
+- `4|b|a`: 概念设定没有显示式；两类风险变化与事前事后时点已在 4|b 的直觉卡与作为不作为的解读卡中说明
+- `2|c|a|3|a`: 变体规格只把杯子换成圆珠笔；同一缺口读法已在基准规格的解读卡中说明
+- `2|c|a|3|b`: 比值规格的计算已在杯子买卖价的解读卡中写出
+- `2|c|a|3|c`: 圆珠笔比值约为 2，已在杯子买卖价的解读卡中对照
+- `2|c|a|3|d`: 代币校准规格是机制检验；其作用已在 2|c 的直觉卡识别思路中说明
+- `2|c|a|3|e`: 三组价差规格的计算已在 SFU 三组中位数与假设 4 的解读卡中写出

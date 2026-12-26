@@ -36,3 +36,19 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3` (made by the 
 **Gates.** `check.mjs`: top line as above, only "476 Cards before, 480 now" (the four demotes). `zt-check --tree graham2005economic`: no fault. Term relink: `cards_changed` 0, `complete` true, `cards_refused` 0; `-PlanOnly` the same.
 
 **Cited Links (2026-12-26).** The `第 n 行` numbers count lines of the bilingual source (scholar file 5757, 1,665 lines). `map.json` has 46 entries (every heading down to 3.3.x and 6.x.x). 118 place lines retargeted in 46 Cards, 0 kept. The script left 3 lines alone (`noline` 3): one prose paragraph of Card 10|bz with no line number, kept as it is, and that Card's 第 993/995 行 lines, fixed by hand below. 204 place lines without any 另见 Link got one (addlink, 81 Cards). 2 more place lines (第 993/995 行, Card 10|bz) whose text itself contains "另见" got ` 另见 [[graham2005economic/5|j]]` by hand. After the edits: term relink `cards_changed` 0, `complete` true, `cards_refused` 0 (PlanOnly the same); `zt-check --tree`: no fault (run under the lock after repeated "changing read view").
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b\|a` | empirical | `2\|b\|a\|d` | 1 | 7 |
+| `3\|l\|a` | concept | `3\|l\|a\|b` | 0 | 1 |
+
+11 cards in all. Gate: `explain-model.mjs check` 2 models, 11 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `2|b|a|a|8|h`: the 估计量 named Table 13 "Average rating" for the value 76.8; 76.8 is the "% agree or strongly agree" of Table 13 Panel B row (1) (its Average rating is 0.93***). The 估计量 now names Panel B % agree or strongly agree, and the 量级 sentence that explained the misaligned column header is removed.
+- **Left as it is:** standard errors in 15 cards (`2|b|a|a|5|c`, `5|e`, `5|f`, `5|i`, `5|j`, `5|m`, `6|c`, `6|g`, `7|c`, `7|f`, `7|i`, `8|c`, `8|f`, `8|h`, `9|a`): the survey tables report only percentages, average points or ratings with significance stars, with no standard error and no t statistic, so 表中没有给出 is correct.

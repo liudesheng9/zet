@@ -59,3 +59,53 @@ Totals: 32 figures (8 Model Card figures of three parts each, 18 setting and ass
 **Gates.** `zt-check --model <head> --charts`: 0 lint faults, 0 Cards without a figure, 0 without a full 直觉 for all eight heads. `verify.mjs --model <head>`: 0 lint faults, 0 render failures, light and dark, all eight. `qa-box.mjs --key barberis2003survey`: 47 charts, 5 with faults (12: `line-through-text` 10, `text-cuts-box` 2), all five are older hand-drawn charts outside the eight heads (`3|n|4|b|a|1`, `3|o|a|4|a|a|1`, `5|g|2|a|a|1`, `5|g|5|a|a|1`, `5|h|1|a|a|1`); the 32 new charts have none. Term relink: `cards_changed 0, complete true, cards_refused 0`; `-PlanOnly` the same. `check-settings.mjs`: seven heads `settings: all in the setting part`; `4|m|b|a` reports `format: H|a (设定): a 依赖 line outside **起点**`, from the sentence "依赖 [[barberis2003survey/3|o|a|2|a|a|d]]" inside its **设定** text, which was there before this stage (figures only: left unchanged).
 
 **Digest charts redrawn with the kit (2026-12-26).** The 14 hand-made digest charts (HTML-wrapped `<svg>`, bare axes) in concept-model Cards were rebuilt with the chart kit and replaced in place; every other character of each body is unchanged, and every old `data-zt` target is kept. Cards: `2|b|6|a|a|1` (graph: three-period causal flow), `3|n|2|a|a|1` (graph: representativeness branch tree), `3|n|4|b|a|1` (plot 示意: representativeness strength against sample-weight deviation), `3|o|a|a|a|1` (graph: VNM to quasi-normative and descriptive routes), `3|o|a|4|a|a|1` (two plots 示意: smooth concave u(W) and kinked v(x)), `3|o|b|a|a|1` (table: Ellsberg two-urn payoffs), `3|o|b|2|a|a|1` (chain and number line: competence spectrum), `4|m|c|a|a|1` (graph: maxmin EU and robust control lines), `4|n|b|a|a|1` (graph: three belief-bias channels with the interest-rate feedback), `4|n|b|3|a|a|1` (table: real/nominal discounting 2×2), `5|g|a|a|1` (two chains: the two BSV regimes), `5|g|2|a|a|1` (plot 示意: DHS three-stage price path), `5|g|5|a|a|1` (graph and plot 示意: Hong–Stein groups and price path), `5|h|1|a|a|1` (plot 示意: Miller opinion distribution cut by short-sale limits). Module: `D:\zt-digest\_post\econ40\redraw-R1\build.mjs`. Gates: `preview.mjs` 14 figures, 0 faults (light and dark); `qa-box.mjs --key barberis2003survey`: 47 charts, 0 faulty, none of the 14 Cards listed with a lint or a fault; term relink `cards_changed 0, complete true, cards_refused 0`, `-PlanOnly` the same; `zt-check --tree barberis2003survey`: no fault.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|c\|2\|b` | concept | `1\|c\|2\|b\|b` | 0 | 1 |
+| `2\|b\|6\|a` | concept | `2\|b\|6\|a\|b` | 0 | 1 |
+| `2\|d` | concept | `2\|d\|b` | 1 | 1 |
+| `3\|n\|2\|a` | concept | `3\|n\|2\|a\|b` | 1 | 1 |
+| `3\|n\|4\|b` | concept | `3\|n\|4\|b\|b` | 0 | 1 |
+| `3\|o\|a\|2\|a` | formal | `3\|o\|a\|2\|a\|b` | 5 | 1 |
+| `3\|o\|a\|4\|a` | concept | `3\|o\|a\|4\|a\|b` | 1 | 0 |
+| `3\|o\|a\|a` | concept | `3\|o\|a\|a\|b` | 0 | 1 |
+| `3\|o\|b\|2\|a` | concept | `3\|o\|b\|2\|a\|b` | 0 | 1 |
+| `3\|o\|b\|a` | concept | `3\|o\|b\|a\|b` | 0 | 1 |
+| `4\|l\|1\|a` | formal | `4\|l\|1\|a\|b` | 4 | 1 |
+| `4\|m\|b\|1\|b` | formal | `4\|m\|b\|1\|b\|b` | 2 | 3 |
+| `4\|m\|b\|a` | formal | `4\|m\|b\|a\|c` | 3 | 0 |
+| `4\|m\|c\|a` | concept | `4\|m\|c\|a\|b` | 0 | 1 |
+| `4\|n\|a\|a` | formal | `4\|n\|a\|a\|b` | 4 | 0 |
+| `4\|n\|b\|3\|a` | concept | `4\|n\|b\|3\|a\|b` | 0 | 1 |
+| `4\|n\|b\|a` | concept | `4\|n\|b\|a\|b` | 0 | 1 |
+| `5\|f\|9\|a` | formal | `5\|f\|9\|a\|b` | 3 | 0 |
+| `5\|g\|2\|a` | concept | `5\|g\|2\|a\|b` | 0 | 1 |
+| `5\|g\|5\|a` | concept | `5\|g\|5\|a\|b` | 0 | 1 |
+| `5\|g\|a` | concept | `5\|g\|a\|b` | 0 | 1 |
+| `5\|h\|1\|a` | concept | `5\|h\|1\|a\|b` | 0 | 1 |
+| `5\|h\|2\|a` | concept | `5\|h\|2\|a\|b` | 0 | 1 |
+| `5\|h\|4\|a` | concept | `5\|h\|4\|a\|b` | 0 | 1 |
+| `5\|i\|a` | concept | `5\|i\|a\|b` | 0 | 1 |
+| `6\|y\|1\|b` | concept | `6\|y\|1\|b\|b` | 0 | 1 |
+| `6\|z\|4\|a` | concept | `6\|z\|4\|a\|b` | 0 | 1 |
+| `7\|r\|2\|b` | concept | `7\|r\|2\|b\|b` | 0 | 1 |
+| `7\|s\|a` | concept | `7\|s\|a\|b` | 0 | 0 |
+| `7\|t\|1\|a` | concept | `7\|t\|1\|a\|b` | 0 | 1 |
+| `7\|u\|1\|b` | formal | `7\|u\|1\|b\|b` | 1 | 0 |
+| `7\|v\|a` | concept | `7\|v\|a\|b` | 0 | 1 |
+| `8\|x\|6\|b` | concept | `8\|x\|6\|b\|b` | 0 | 0 |
+| `8\|x\|a` | concept | `8\|x\|a\|b` | 0 | 1 |
+| `8\|y\|1\|a` | formal | `8\|y\|1\|a\|b` | 1 | 1 |
+| `8\|y\|4\|a` | concept | `8\|y\|4\|a\|b` | 0 | 1 |
+| `8\|y\|5\|a` | concept | `8\|y\|5\|a\|b` | 0 | 1 |
+| `8\|z\|1\|a` | concept | `8\|z\|1\|a\|b` | 0 | 1 |
+| `8\|z\|2\|b` | concept | `8\|z\|2\|b\|b` | 0 | 1 |
+| `8\|z\|2\|c` | concept | `8\|z\|2\|c\|b` | 0 | 1 |
+| `11\|b` | concept | `11\|b\|b` | 0 | 1 |
+
+103 cards in all. Gate: `explain-model.mjs check` 41 models, 103 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.

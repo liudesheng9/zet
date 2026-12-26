@@ -54,3 +54,27 @@ Final top line (Card count of each top Card's own branch):
 - Figures: 6. The Model Card has three parts: pricing order with each party's problem, causal structure, comparative statics. The settings `|a`, `|a|c`, `|a|d` and the assumptions `|a|b`, `|a|d|a` have one figure each. The formal axis charts are the single-good MR=MC plot with a slider for the official price p (示意 linear demand, no numbers on the axes), the plot of total price, bundle sales and total bribe revenue against the number n of independent agencies (from P_n = n/(n+1)·a/b in `2|b|a|2|b`; n = 1 is joint monopoly), the uniform-price plot of `|a|b` and the x1–x2 complementarity plot of `|a|d|a`.
 - 直觉: the existing digest sections were kept (right and complete). No new section was written.
 - Gates: `zt-check --model --charts` 6 charts, 0 lint faults, 0 Cards without a figure, 0 without a full 直觉; `verify.mjs --model` 0 lint faults, 0 render failures; `qa-box.mjs --key` 0/6 charts faulty; term-link relink and `-PlanOnly` complete true, cards_changed 0, cards_refused 0; `check-settings.mjs` all in the setting part (pre-existing advice lines only). A rerun of the module prints `same` for every Card.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `2\|b` | formal | `2\|b\|c` | 2 | 6 |
+| `4\|b` | concept | `4\|b\|b` | 0 | 1 |
+
+11 cards in all. Gate: `explain-model.mjs check` 2 models, 11 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `2|b|a`: 设定根卡没有显示式；官员垄断与零个人成本已在模型的直觉卡“核心机制”中说明
+- `2|b|a|b`: 假设 1 没有显示式；无惩罚与统一定价在基准卡和惩罚斜率卡中逐项读出
+- `2|b|a|c`: 设定没有显示式；MC=p 与 MC=0 两种成本在无盗窃基准卡与两类腐败对比卡中算出
+- `2|b|a|d`: 设定没有显示式；三种供给结构在联合垄断目标 Π 的解读卡与三种结构排序卡中读出
+- `2|b|a|d|a`: 假设 2 没有显示式；互补性与独立机构删去交叉项在式 (1) 与独立垄断两张解读卡中说明
+- `4|b|a`: 设定没有显示式；三种结构下的税收类比在 4|b 的直觉卡与保密机制解读卡中说明
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `2|b|a|2|a|b`: the card gave MR_1 + (MR_2 - MC_2) dx_2/dx_1 = MC_1 as the one complete first-order condition, beside sibling cards that derive the coefficient (p_2 - MC_2), and did not name the different frameworks. It now says that (MR_2 - MC_2) holds when quantities are the choice variables and the paper's MR_2 notation is kept, that fixing p_2 and varying p_1 (the derivation in `2|b|a|2|a|a`) gives (p_2 - MC_2), that both contain the cost term that Eq. (1) omits, and that the sign condition is MR_2 > MC_2 or p_2 > MC_2 respectively. Eq. (1) of the paper (Section III, sections/s03.md) writes MR_1 + MR_2 dx_2/dx_1 = MC_1; the cards already attribute that form to the paper.

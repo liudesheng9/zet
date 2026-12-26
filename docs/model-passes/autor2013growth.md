@@ -68,3 +68,23 @@ Figures: 9. The Model Card has three parts: the order of the model with each sid
 直觉: 7 setting Cards rewritten (`|a`, `|a|b`, `|a|c`, `|a|d`, `|a|e`, `|a|g`, `|a|g|a`). The digest's sections carried "（补：书中未写）" notes, and `|a|g` had a Link inside 直觉; both are gone. No 定义 part in this model.
 
 Gates: `zt-check --model --charts`: "9 chart(s) in 28 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉". `verify.mjs --model`: 0 lint faults, 0 render failures, light and dark. `qa-box.mjs --key`: 0 of 9 charts faulty. Term-link relink: 4 Cards, 8 Links added; plan: `complete` true, `cards_changed` 0, `cards_refused` 0. `check-settings.mjs`: "settings: all in the setting part, as a dependency tree" (balance advice on `|a` and `|a|b` and three assumption advice lines, all in text this pass did not change). A rerun of `apply.mjs` prints `same` for all 9 Cards.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|d` | concept | `1\|d\|b` | 0 | 1 |
+| `1\|e` | empirical | `1\|e\|d` | 1 | 3 |
+| `2\|b` | formal | `2\|b\|c` | 10 | 1 |
+| `3\|c` | empirical | `3\|c\|e` | 2 | 4 |
+
+26 cards in all. Gate: `explain-model.mjs check` 4 models, 26 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `1|e|a|4|b`: the card listed 11.9 as the standard error of the 30% growth in the service-occupation share; 11.9 is the growth per ten years printed in parentheses in Table 1, column 1980-2005 ("Percent growth/(growth per 10 yrs)"). The 标准误 line now says the table gives no standard error and that 11.9 is the growth per ten years; the Model Card `1|e` result table now reads 未给出标准误 instead of 标准误 11.9.
+- **Corrected:** `3|c|a|5|j`: the 估计 section gave 0.105 (0.032), which is Table 5 Panel A OLS column (1); it now gives the baseline 2SLS value of Panel B column (1), 0.192 (0.035), and the 量级 paragraph about the misaligned row now states the 2SLS value and names 0.105 (0.032) as the same column's OLS estimate. The Model Card `3|c` result table row is corrected to 0.192 / 0.035.
+- **Corrected:** `3|c|a|5|k`: the 估计 section gave 0.111 (0.034), which is Table 5 Panel A OLS column (7); it now gives the full-control 2SLS value of Panel B column (7), 0.149 (0.056), and the 量级 paragraph names 0.111 (0.034) as the same column's OLS. The Model Card `3|c` result table row is corrected to 0.149 / 0.056.
+- **Left as it is:** scan2 ratio list: no entry has |value/se| below 1; the other twelve listed standard errors (`3|c|a|4|e`, `3|c|a|5|d`, `5|e`, `5|i`, `6|c`-`6|e`, `7|d`, `7|f`, `7|g`) match the parenthesised standard errors of Tables 3-7 and none is a t statistic, p-value, standard deviation or mean.

@@ -34,3 +34,20 @@
 **Cited Links (2026-12-26).** The `第 n 行` numbers count lines of the bilingual source (scholar file 5387, named in `cited/plan.json`), not `book.zh.md`. With a 43-line `map.json` (`D:\zt-digest\_post\econ40\cited\kahneman1990experimental\`), 88 `另见` Links in 31 Cited Cards were retargeted from the old group Cards to the note that holds each passage, 0 kept, 0 lines without a line number. No place line lacked a `另见` Link (`addlink.mjs plan`: 0 lines). Gates afterwards: relink and `-PlanOnly` `cards_changed` 0, `complete` true, `cards_refused` 0; `zt-check --tree` "no fault".
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest charts of `kahneman1990experimental/1|d|a|1`, `kahneman1990experimental/1|d|a|2` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) were rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\kahneman1990experimental.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. The four-comparison matrix is a kit table with a kit chain for $WTA-WTP$ = 惜卖 + 惜买; the indifference curves are two schematic kit plots, one part each. Gates: `qa-box.mjs --key kahneman1990experimental`: 2 charts, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree kahneman1990experimental`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|d` | concept | `1\|d\|b` | 0 | 1 |
+| `2\|b` | empirical | `2\|b\|d` | 1 | 6 |
+| `5\|b` | empirical | `5\|b\|d` | 1 | 4 |
+
+16 cards in all. Gate: `explain-model.mjs check` 3 models, 16 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Corrected:** `2|b|a|7|a` (stale.json, assumption number): "均值比由假设 77 降至…" read as a reference to an assumption 77, but the 77 is the WTA/WTP mean ratio in the initial hypothetical survey answers of Brookshire and Coursey (1987). It now reads "均值比由最初假设性调查回答中的 77 降至首次可能约束拍卖 6.1" (book.zh.md line 170, end of Section II).
+- **Left as it is:** standard errors in `2|b|a|4|d`, `2|b|a|5|e`, `2|b|a|5|f`, `2|b|a|5|g`, `2|b|a|5|h` (notgiven.json): Tables 2-4 print trade counts, prices and median ratios only, with no standard error and no t statistic, so "表中没有给出" is right.

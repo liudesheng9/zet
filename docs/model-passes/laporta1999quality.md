@@ -36,3 +36,18 @@ Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3` (made by the 
 **Gates.** `check.mjs`: top line as above, no fault, no Card-count change. `zt-check --tree laporta1999quality`: no fault. Term relink: `cards_changed` 0, `complete` true, `cards_refused` 0; `-PlanOnly` the same.
 
 **Cited Links (2026-12-26).** The `第 n 行` numbers count lines of the bilingual source (scholar file 5399, 1,187 lines). `map.json` has 38 entries (sections, 表 1/3/4/5/6, footnotes 9–12). 75 place lines retargeted in 40 Cards (43 of them from the old §1+§2 group Card to §1), 0 kept, 0 without a line number. 207 place lines without any 另见 Link got one (addlink, 56 Cards: §2.1 → 2|a, §2.2 → 2|b, §2.3 → 2|c, §4.3–4.5). 6 more place lines whose text itself contains the word "另见" (Putnam lines 181/183 and the absolutism line 143/145, Cards 9|r, 9|ac, 9|ao) were skipped by the scripts and got ` 另见 [[laporta1999quality/2|b]]` by hand. After the edits: term relink `cards_changed` 0, `complete` true, `cards_refused` 0 (PlanOnly the same); `zt-check --tree`: no fault.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `1\|a\|1\|a` | concept | `1\|a\|1\|a\|b` | 0 | 1 |
+| `3\|a\|a` | empirical | `3\|a\|a\|e` | 1 | 6 |
+
+10 cards in all. Gate: `explain-model.mjs check` 2 models, 10 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Statements of the digest's own cards found wrong or doubtful while writing, checked against the paper:
+
+- **Left as it is:** scan2 ratio entry `3|a|a|a|7|d`: Table 6, property rights index, Catholic 0.0041 (0.0066) and 0.0062 (0.0044) with controls, both unstarred; the card already says 不显著 and the number under 标准误 is the printed standard error.

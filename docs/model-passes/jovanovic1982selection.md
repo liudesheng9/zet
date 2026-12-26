@@ -56,3 +56,18 @@ Final top line (Card count of each top Card's own branch):
 - Figures: 7. Model Card `3|b` (three parts: the order of one period with steps and the problems of the incumbent, the entrant and the planner, with the solution order; the causal structure from θ, ε_t, D, k and W through (x_t*, n) to q, γ, y, Q_t and p_t, with perfect foresight as feedback; the comparative statics: growth by age, Theorem 4, and four chapter panels). `|a` a firm's life (enter, choose q_t or exit, observe the noisy cost, update) and the market, information and time panels. `|a|b` total cost c(q_t)x_t, the signal η_t = θ + ε_t, and ξ(η) between α₁ and α₂. `|a|b|a` the prior N(θ̄, σ_θ²) and the payments k, one period at least, W. `|a|c` price against expected marginal cost c'(q)x_t* under an x_t* slider, and the sufficient statistic chain. `|a|d` the Bellman equation (3.2) as a sum and the stay-or-exit choice with the threshold (3.3). `|a|e` γ → Ψ (4.1) → φ (4.2) → Q_t (4.3) and the sum over cohorts.
 - 直觉: 0 written; the 6 digest-written 直觉 sections of the setting and assumption cards were read and kept. No 定义 part; the 均衡定义 `|a|f` and 判据 `|a|3|a` got no figure (optional). The image 图 1 in `3|b` and `|a` is kept unchanged.
 - Gates: `zt-check --model jovanovic1982selection/3|b --charts` → 7 chart(s) in 48 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉. `verify.mjs --model` → 0 lint fault(s); 0 render failure(s) (light and dark). `qa-box.mjs --key jovanovic1982selection` → 0/7 charts faulty. `check-settings.mjs` → settings: all in the setting part, as a dependency tree. `term-link -Step relink` → cards_changed 0, complete true, cards_refused 0; `-PlanOnly` → the same.
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b` | formal | `3\|b\|c` | 18 | 3 |
+
+22 cards in all. Gate: `explain-model.mjs check` 1 models, 22 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `3|b|a`: No display equation; the setting's structure is read in the model's 直觉 card.
+- `3|b|a|b|a`: No display equation; the normal prior, W and beta are read in the signal, expected-cost and (3.2) cards with worked numbers.

@@ -51,3 +51,21 @@ Backup before the stage (made by the main session): `D:\zt\backups\zt-before-eco
 **Gates.** `zt-check --model --charts`: "9 chart(s) in 40 card(s); 0 lint fault(s); 0 card(s) without a figure; 0 card(s) without a full 直觉". `verify.mjs`: same, "0 render failure(s)", light and dark. `qa-box.mjs --key barberis1998sentiment`: 10 charts, 1 fault, a text overlap in `barberis1998sentiment/3|b|a|2|a`, a digest chart outside the model (not a kit chart, not changed by this stage). Term relink and `-PlanOnly`: `complete true, cards_changed 0, cards_refused 0`. `check-settings.mjs`: "settings: all in the setting part, as a dependency tree".
 
 **Digest charts redrawn with the kit (2026-12-26).** The hand-made digest chart of `barberis1998sentiment/3|b|a|2|a` (HTML-wrapped svg, flagged `svg-only` and other lint or geometry faults in `qa/bad.txt`) was rebuilt with the chart kit of zt-model-illustrate (module `D:\zt-digest\_post\econ40\redraw-R2\mods\barberis1998sentiment.mjs`, previewed with 0 faults in light and dark) and written under the econ40 write lock (tag `redraw-R2`). Only the ```chart fence changed in each Card. The 2×2 strength × weight matrix is now a kit table. Gates: `qa-box.mjs --key barberis1998sentiment`: 10 charts, 0 faults, every redrawn Card a kit chart with no lint. `term-link -Step relink` and `-PlanOnly`: `cards_changed` 0, `complete` true, `cards_refused` 0. `zt-check --tree barberis1998sentiment`: "no fault".
+
+## Claude's explanation cards (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-explain-20261226.sqlite3`. Skill `zt-model-setting-explain`, `references/whole-model.md`. Every card is an Idea Card filed as the last Side successor of the part it explains, bound to the card styles `Claude 解读` (lightbulb seal) and `Claude 解读 · 纸面`, and closed by a line that says it is Claude's reading.
+
+| Model | Level | 直觉 | 解读, equation | 解读, statement or estimate |
+| --- | --- | --- | --- | --- |
+| `3\|b` | concept | `3\|b\|b` | 0 | 1 |
+| `4\|c` | formal | `4\|c\|d` | 7 | 1 |
+
+11 cards in all. Gate: `explain-model.mjs check` 2 models, 11 explanation cards, 0 faults; tree, settings, network, model and chart checks the same as before the pass (tree: no fault); term links converged: yes.
+
+Parts without a card, with the reason:
+
+- `3|b|a`: No display equation; the strength–weight split is read in the model's 直觉 card and the mechanism card.
+- `4|c|a`: No display equation; risk neutrality and the random-walk earnings are read in the rational-benchmark card and the equilibrium card.
+- `4|c|a|b`: No display equation; limited arbitrage and consensus beliefs are read in the equilibrium-definition card.
+- `4|c|a|c`: No display equation; the two misspecified regimes and their parameter ranges are read in the model's 直觉 card and the filter card.
