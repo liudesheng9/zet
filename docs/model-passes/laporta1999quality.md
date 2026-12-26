@@ -18,3 +18,21 @@
 - Creative `zt-literature-organize`: run separately on Neon/Opus if bespoke section/crosser layout is needed.
 - `zt-model-illustrate`: run separately on Neon/Opus after Stage 6 final addresses.
 - `zt-term-sync`: run independently; afterward re-run standalone `post-dialogue` for incremental cross-book pairs.
+
+## Post-digest Stage 1: literature organize (2026-12-26)
+
+Backup: `D:\zt\backups\zt-before-econ40-organize-20261226.sqlite3` (made by the main session before the batch). Scratch: `D:\zt-digest\_post\econ40\laporta1999quality\`.
+
+**Source divisions** (`book.zh.md`): 摘要 and 1. 引言与概述; 2. 制度发展理论 (2.1 政府绩效的衡量, 2.2 制度理论, 2.3 提出假说); 3. 数据 (no subsections; 表 1–3, 图 1–2); 4. 回归结果 (引子, 4.1 民族语言碎片化, 4.2 法律起源, 4.3 宗教信仰, 4.4 法律还是宗教？, 4.5 其他因素; 表 4–6 printed inside 4.1); 5. 结论; 附录 A; 附录 B.
+
+**Final top line** (Cards per branch): 1 引言与概述 (10) · 2 制度发展理论 (18) · 3 数据 (86) · 4 回归结果 (51) · 5 结论 (4) · 6 附录 A (2) · 7 附录 B (2) · 8 术语表 (71) · 9 参考文献 (82). 327 Cards, unchanged.
+
+**Crossers and how they were settled.** Group 1 held 摘要, §1 and §2 in one Direct chain: the abstract-and-§1 head (old 1|c) became top Card 1 with its §1 chain as a Side chain and the structure Card beside it; the old group Card became the §2 head (rewrite) with 2.1, 2.2, 2.3 as Side chains. Group 2 (§3) kept its head; its footnote 9 Card (§2 text carried across a page) moved to §2.3 beside the religion note (2|c|4|a), and the head's sentence about that footnote was dropped. Group 3 (§4) was split into its preamble and 4.1–4.5 Side chains. Group 4 held §5, 附录 A and 附录 B: the 附录 A and 附录 B Cards became top Cards 6 and 7. All 54 Findings stand beside the note that reports them (表 2/3 correlations under §3 notes, 表 4–6 coefficients under the 4.1–4.4 notes). Models (whole, unedited): `1|a|1|a` concept, three theories of institutions (level 4, filed under §1 where its source span starts, s01:31-41); `3|a|a` empirical cross-country OLS and horse race (level 3, filed under §3 where its span starts, s03:1; it runs through §4 and §5).
+
+**Leads.** rewrite: 2 (§2), 4 (§4), 5 (§5, from the group summary), the structure Card 1|b, the root index. No demote. Clean titles: 1 → "1. 引言与概述：…", 6 → "附录 A：…", 7 → "附录 B：…". 3 (§3): one false sentence dropped, one link sentence corrected. 40 Findings whose source line linked a digest group Card now link the key.
+
+**Source corrections.** None found in the Cards read.
+
+**Gates.** `check.mjs`: top line as above, no fault, no Card-count change. `zt-check --tree laporta1999quality`: no fault. Term relink: `cards_changed` 0, `complete` true, `cards_refused` 0; `-PlanOnly` the same.
+
+**Cited Links (2026-12-26).** The `第 n 行` numbers count lines of the bilingual source (scholar file 5399, 1,187 lines). `map.json` has 38 entries (sections, 表 1/3/4/5/6, footnotes 9–12). 75 place lines retargeted in 40 Cards (43 of them from the old §1+§2 group Card to §1), 0 kept, 0 without a line number. 207 place lines without any 另见 Link got one (addlink, 56 Cards: §2.1 → 2|a, §2.2 → 2|b, §2.3 → 2|c, §4.3–4.5). 6 more place lines whose text itself contains the word "另见" (Putnam lines 181/183 and the absolutism line 143/145, Cards 9|r, 9|ac, 9|ao) were skipped by the scripts and got ` 另见 [[laporta1999quality/2|b]]` by hand. After the edits: term relink `cards_changed` 0, `complete` true, `cards_refused` 0 (PlanOnly the same); `zt-check --tree`: no fault.
