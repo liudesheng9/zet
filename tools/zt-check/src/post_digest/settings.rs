@@ -1110,6 +1110,7 @@ pub fn audit_formal(
     let mut unused = Vec::new();
     let mut first = Vec::new();
     for r in &rows_all {
+        let mut first_uses = Vec::new();
         for sym in &r.symbols {
             let meet = reading.iter().find(|c| uses_symbol(&c.body, sym, &all_syms));
             let Some(meet) = meet else {
@@ -1119,21 +1120,34 @@ pub fn audit_formal(
                 }));
                 continue;
             };
-            if is_formal_v2 && r.link.is_none() {
+            first_uses.push((sym, meet.address.as_str()));
+        }
+        let split_row = first_uses.first().is_some_and(|(_, first_reads)| {
+            first_uses.iter().any(|(_, reads)| reads != first_reads)
+        });
+        for (sym, reads) in first_uses {
+            if split_row {
+                first.push(json!({
+                    "symbol": sym,
+                    "listed": r.link,
+                    "reads": reads,
+                    "fix": format!("the symbols in this notation row have different first-use Cards: split the row and point the row for ${sym}$ to [[{reads}]]"),
+                }));
+            } else if is_formal_v2 && r.link.is_none() {
                 first.push(json!({
                     "symbol": sym,
                     "listed": null,
-                    "reads": meet.address,
-                    "fix": format!("the notation row for ${sym}$ lacks a 首次出现 Card Link in column 3: point it to [[{}]]", meet.address),
+                    "reads": reads,
+                    "fix": format!("the notation row for ${sym}$ lacks a 首次出现 Card Link in column 3: point it to [[{reads}]]"),
                 }));
             } else if let Some(link) = &r.link
-                && link != &meet.address
+                && link.as_str() != reads
             {
                 first.push(json!({
                     "symbol": sym,
                     "listed": link,
-                    "reads": meet.address,
-                    "fix": format!("the notation card says ${sym}$ is first met in {link}, but a reader meets it first in {}: define it there and point the row to it", meet.address),
+                    "reads": reads,
+                    "fix": format!("the notation card says ${sym}$ is first met in {link}, but a reader meets it first in {reads}: define it there and point the row to it"),
                 }));
             }
         }
@@ -2057,6 +2071,72 @@ mod tests {
             facet: facet.into(),
             title: title.into(),
             body: body.into(),
+        }
+    }
+
+    const FIRST_CHAPTER: &str = "K/1|a|2";
+    const SECOND_CHAPTER: &str = "K/1|a|3";
+
+    fn audit_grouped_notation(listed: &str, first_body: &str, second_body: &str) -> Value {
+        let setting = "K/1|a";
+        let notation = "K/1|a|a";
+        let model = json!({
+            "head": { "address": "K/1" },
+            "level": "formal",
+            "build": { "setting": setting, "order": [
+                { "address": setting, "line": "main" },
+                { "address": notation, "line": "side" },
+                { "address": FIRST_CHAPTER, "line": "main" },
+                { "address": SECOND_CHAPTER, "line": "main" },
+            ] },
+        });
+        let note = format!(
+            "| 符号 | 含义 | 首次出现 |\n| --- | --- | --- |\n| $P(q), q^*, z$ | 价格、最优产量与需求冲击 | [[{listed}]] |"
+        );
+        let cards = HashMap::from([
+            (setting.into(), card("设定", "设定", "**起点**\n- 原始设定：市场。")),
+            (notation.into(), card("符号表与读法", "符号表与读法", &note)),
+            (FIRST_CHAPTER.into(), card("第 2 章：价格", "第 2 章：价格", first_body)),
+            (SECOND_CHAPTER.into(), card("第 3 章：产量", "第 3 章：产量", second_body)),
+        ]);
+        let parents = HashMap::from([(notation.into(), setting.into())]);
+        audit_formal(&model, &cards, &parents)
+    }
+
+    #[test]
+    fn grouped_notation_accepts_the_shared_first_use_and_still_reports_unused_symbols() {
+        let audit = audit_grouped_notation(
+            FIRST_CHAPTER,
+            "价格 $P(q)$ 与最优产量 $q^*$。",
+            "产量 $q^*$。",
+        );
+        assert_eq!(audit["first"], json!([]), "{audit}");
+        let unused = audit["unused"].as_array().unwrap();
+        assert_eq!(unused.len(), 1, "{audit}");
+        assert_eq!(unused[0]["symbol"], "z", "{audit}");
+    }
+
+    #[test]
+    fn grouped_notation_with_distinct_first_uses_names_both_cards_and_requests_a_split() {
+        for listed in [FIRST_CHAPTER, SECOND_CHAPTER] {
+            let audit = audit_grouped_notation(listed, "价格 $P(q)$。", "最优产量 $q^*$。");
+            let unused = audit["unused"].as_array().unwrap();
+            assert_eq!(unused.len(), 1, "{audit}");
+            assert_eq!(unused[0]["symbol"], "z", "{audit}");
+
+            let first = audit["first"].as_array().unwrap();
+            let fixes = first
+                .iter()
+                .filter_map(|entry| entry["fix"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                fixes.to_lowercase().contains("split") || fixes.contains('拆'),
+                "{audit}"
+            );
+            for detail in ["P(q)", "q^*", FIRST_CHAPTER, SECOND_CHAPTER] {
+                assert!(fixes.contains(detail), "missing {detail} in {fixes:?}");
+            }
         }
     }
 

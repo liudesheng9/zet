@@ -27,20 +27,28 @@ static ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr[^>]*>(.*?)<
 static CELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<t([dh])([^>]*)>(.*?)</t[dh]>"#).unwrap());
 static COLSPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)colspan\s*=\s*"?(\d+)"#).unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+const NUMBER_MAGNITUDE: &str =
+    r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?";
 static VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*([-−–]?\s*(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?)\s*(%?)\s*(\\?[*†‡](?:\\?[*†‡])*)?\s*(?:[\(\[]\s*([-−–]?\s*(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?)\s*[\)\]])?\s*(\\?[*†‡](?:\\?[*†‡])*)?\s*$").unwrap()
+    Regex::new(&format!(
+        r"^\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*(%?)\s*(\\?[*†‡](?:\\?[*†‡])*)?\s*(?:[\(\[]\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]])?\s*(\\?[*†‡](?:\\?[*†‡])*)?\s*$"
+    )).unwrap()
 });
 static PAREN_ONLY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*[\(\[]\s*([-−–]?\s*(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?)\s*[\)\]]\s*$").unwrap()
+    Regex::new(&format!(r"^\s*[\(\[]\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]]\s*$")).unwrap()
 });
 static BARE_SE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*[\(\[]?\s*([-−–]?\s*(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?)\s*[\)\]]?\s*$").unwrap()
+    Regex::new(&format!(r"^\s*[\(\[]?\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]]?\s*$")).unwrap()
 });
 static SE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:(?:bootstrap(?:ped)?|robust|clustered|asymptotic)\s+)?(?:standard\s+errors?|std\.?\s*err\.?s?|s\.?e\.?s?|标准误|自助法标准误|稳健标准误|t[- ]?stat(?:istic)?s?|t\s*统计量|z[- ]?stat(?:istic)?s?|z\s*统计量)(?:\s*[\(（][^\)）]*[\)）])?\s*$").unwrap()
 });
+// Scan the entire digit run before deciding whether its commas group thousands.
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[-−–]?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?").unwrap()
+    Regex::new(r"[-−–]?(?:\d+(?:,\d+)*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?").unwrap()
+});
+static GROUPED_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^[-−–]?{NUMBER_MAGNITUDE}$")).unwrap()
 });
 static OBSERVATIONS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(observations|obs\.?|n|no\. of obs|number of observations|样本量|观测值|观测数|观测值数|样本数)\s*$").unwrap()
@@ -165,7 +173,42 @@ pub(crate) fn canonical(number: &str) -> String {
 
 /// The numbers of a text, in canonical form.
 pub(crate) fn numbers(text: &str) -> Vec<String> {
-    NUMBER.find_iter(text).map(|m| canonical(m.as_str())).collect()
+    let is_year = |number: &str| number.len() == 4 && number.bytes().all(|byte| byte.is_ascii_digit());
+    let mut math = zt_check::text::math_ranges(text).into_iter().peekable();
+    let mut previous_year_end = None;
+    let mut numbers = Vec::new();
+    for number in NUMBER.find_iter(text) {
+        while math.peek().is_some_and(|range| range.end <= number.start()) {
+            math.next();
+        }
+        let in_math = math.peek().is_some_and(|range| range.contains(&number.start()));
+        let raw = number.as_str();
+        let mut push_token = |tok: &str, tok_start: usize, tok_end: usize| {
+            // Only adjacent four-digit prose years turn a sign into a range separator.
+            let value = if !in_math
+                && previous_year_end == Some(tok_start)
+                && let Some(year) = tok.strip_prefix(['-', '–']).filter(|year| is_year(year))
+            {
+                year
+            } else {
+                tok
+            };
+            previous_year_end = (!in_math && is_year(tok)).then_some(tok_end);
+            numbers.push(canonical(value));
+        };
+
+        if raw.contains(',') && !GROUPED_NUMBER.is_match(raw) {
+            let mut tok_start = number.start();
+            for tok in raw.split(',') {
+                let tok_end = tok_start + tok.len();
+                push_token(tok, tok_start, tok_end);
+                tok_start = tok_end + 1;
+            }
+        } else {
+            push_token(raw, number.start(), number.end());
+        }
+    }
+    numbers
 }
 
 /// Every table in one section file. `file` is how a source reference names it (`sections/s12.md`).
@@ -433,6 +476,50 @@ pub(crate) fn table_numbers(tables: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_keep_valid_thousands_groups_and_split_comma_lists() {
+        assert_eq!(numbers("1,234.50"), ["1234.5"]);
+        assert_eq!(numbers("12,345,678"), ["12345678"]);
+        assert_eq!(numbers("1,2,3"), ["1", "2", "3"]);
+        assert_eq!(numbers("12,34"), ["12", "34"]);
+    }
+
+    #[test]
+    fn numbers_validate_the_entire_comma_run_before_grouping_thousands() {
+        assert_eq!(numbers("1,2345"), ["1", "2345"]);
+        assert_eq!(numbers("1,234,56"), ["1", "234", "56"]);
+        assert_eq!(numbers("12,3456.5"), ["12", "3456.5"]);
+        assert_eq!(numbers("1,234,567.50"), ["1234567.5"]);
+        assert_eq!(numbers("1,234e-3"), ["1.234"]);
+        assert_eq!(numbers("1,2345e-3"), ["1", "2.345"]);
+    }
+
+    #[test]
+    fn numbers_read_four_digit_prose_year_ranges_as_two_positive_years() {
+        assert_eq!(numbers("1975-1990"), ["1975", "1990"]);
+        assert_eq!(numbers("1980–1988"), ["1980", "1988"]);
+        assert_eq!(numbers("样本覆盖1975-1990年"), ["1975", "1990"]);
+    }
+
+    #[test]
+    fn numbers_normalize_prose_year_ranges_on_both_sides_of_commas() {
+        assert_eq!(numbers("1975-1990,2000"), ["1975", "1990", "2000"]);
+        assert_eq!(numbers("1975,1980-1990"), ["1975", "1980", "1990"]);
+        assert_eq!(numbers("1975–1990,1995–2005"), ["1975", "1990", "1995", "2005"]);
+    }
+
+    #[test]
+    fn numbers_preserve_math_subtraction_signed_values_and_exponents() {
+        assert_eq!(numbers("$x=1-0.34$"), ["1", "-.34"]);
+        assert_eq!(numbers("0.3−0.6"), [".3", "-.6"]);
+        assert_eq!(numbers("1.2e-3"), [".0012"]);
+        assert_eq!(numbers("$-1990$"), ["-1990"]);
+        assert_eq!(numbers("$-1990,2000$"), ["-1990", "2000"]);
+        assert_eq!(numbers("1975-1990 $1975-1990$ $$1980–1988$$"), [
+            "1975", "1990", "1975", "-1990", "1980", "-1988",
+        ]);
+    }
 
     const HANSEN: &str = "表 2 展示了社交技能与这些代理变量之间的横截面关系。\n\n表 2：社交集群与企业特征\n\n<table><tr><td colspan=\"6\">Dependent Variable: Social Skill Cluster</td></tr><tr><td></td><td>(1)</td><td>(2)</td><td>(3)</td><td>(4)</td><td>(5)</td></tr><tr><td>Log(Employment)</td><td>0.014***(0.003)</td><td>0.012***(0.003)</td><td>0.015***(0.003)</td><td>0.012***(0.003)</td><td>0.012***(0.003)</td></tr><tr><td>MNE</td><td></td><td>0.047***(0.017)</td><td></td><td></td><td></td></tr><tr><td>Diversified</td><td></td><td></td><td>-0.004(0.017)</td><td></td><td></td></tr><tr><td>M&amp;A activity</td><td></td><td></td><td></td><td>0.030*(0.016)</td><td></td></tr><tr><td>Observations</td><td>4,618</td><td>4,618</td><td>4,618</td><td>4,618</td><td>4,618</td></tr></table>\n\n注：\\* p<0.1，\\*\\* p<0.05，\\*\\*\\* p<0.01。所有列均以 OLS 估计。\n\n我们先看第 (1) 列。";
 

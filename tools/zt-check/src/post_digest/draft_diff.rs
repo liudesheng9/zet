@@ -286,7 +286,9 @@ pub fn check_drafts(
             }
         }
 
-        if d_body.contains("本模型") || d_body.contains("该模型") {
+        if d_body.matches("本模型").count() > o_body.matches("本模型").count()
+            || d_body.matches("该模型").count() > o_body.matches("该模型").count()
+        {
             f.push("says 本模型/该模型".to_string());
         }
         let is_model = !effective_facet.trim().is_empty()
@@ -451,6 +453,67 @@ pub fn run_live(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn check_self_reference_edit(original: &str, draft: &str) -> DraftDiffReport {
+        check_drafts(
+            &[json!({ "address": "K/1", "title": "摘要", "body": original })],
+            &[json!({ "address": "K/1", "title": "摘要", "body": draft })],
+            &[],
+            &HashSet::from(["K/1".into(), "K/2".into(), "K/3".into()]),
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+    }
+
+    #[test]
+    fn retains_inherited_self_reference_when_editing_a_link_in_the_same_sentence() {
+        for phrase in ["本模型", "该模型"] {
+            let report = check_self_reference_edit(
+                &format!("{phrase}沿用[[K/2]]的假设。"),
+                &format!("{phrase}沿用[[K/3]]的假设！"),
+            );
+            assert!(report.ok, "{phrase}: {:?}", report.findings);
+            assert!(report.findings.is_empty(), "{:?}", report.findings);
+        }
+    }
+
+    #[test]
+    fn allows_reducing_an_inherited_self_reference_count() {
+        for phrase in ["本模型", "该模型"] {
+            let report = check_self_reference_edit(
+                &format!("{phrase}包含两个部门。{phrase}采用固定价格。"),
+                &format!("{phrase}包含两个部门，价格固定。"),
+            );
+            assert!(report.ok, "{phrase}: {:?}", report.findings);
+        }
+    }
+
+    #[test]
+    fn rejects_new_or_additional_self_references() {
+        for phrase in ["本模型", "该模型"] {
+            let one = format!("{phrase}包含两个部门。");
+            let two = format!("{one}{phrase}采用固定价格。");
+            for (original, draft) in [("包含两个部门。", one.as_str()), (&one, &two)] {
+                let report = check_self_reference_edit(original, draft);
+                assert!(!report.ok, "accepted {original:?} -> {draft:?}");
+                assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+                assert_eq!(report.findings[0].issues, ["says 本模型/该模型"]);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_swapping_one_self_reference_phrase_for_the_other() {
+        for (original, draft) in [
+            ("本模型采用固定价格。", "该模型采用固定价格。"),
+            ("该模型采用固定价格。", "本模型采用固定价格。"),
+        ] {
+            let report = check_self_reference_edit(original, draft);
+            assert!(!report.ok, "accepted {original:?} -> {draft:?}");
+            assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+            assert_eq!(report.findings[0].issues, ["says 本模型/该模型"]);
+        }
+    }
 
     #[test]
     fn detects_dropped_formula_forward_chapter_premise_bad_link_term_not_head_and_missing_role_sections() {

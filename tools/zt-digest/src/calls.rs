@@ -298,8 +298,83 @@ fn reference_address<'a>(tool: &str, result: &'a Value) -> Option<&'a str> {
     single_call_reference_address(tool, result)
 }
 
+
+/// Finds decoded control characters that can result from under-escaped TeX in authored text.
+pub(crate) fn control_char_faults(text: &str) -> Vec<String> {
+    let mut faults = Vec::new();
+    let mut math_ranges = None;
+    for (at, ch) in text.char_indices() {
+        let fault = match ch {
+            '\u{0008}' => "U+0008 backspace",
+            '\u{000C}' => "U+000C form feed",
+            '\t' => {
+                let tail = &text[at + 1..];
+                let stem_end = tail.find(|ch: char| !ch.is_ascii_alphabetic()).unwrap_or(tail.len());
+                let stem = &tail[..stem_end];
+                if !matches!(
+                    stem,
+                    "ext" | "extbf" | "extit" | "extrm" | "exttt" | "extsf" | "extnormal"
+                        | "ag" | "heta" | "imes" | "ilde" | "o" | "op" | "au"
+                        | "riangle" | "riangleleft" | "riangleright" | "an" | "anh" | "frac"
+                ) {
+                    continue;
+                }
+
+                let in_math = math_ranges
+                    .get_or_insert_with(|| zt_check::text::math_ranges(text))
+                    .iter()
+                    .any(|range| range.contains(&at));
+                let before = text[..at].rsplit('\n').next().unwrap_or_default().trim_end();
+                let after_stem = &tail[stem_end..];
+                let after = after_stem.trim_start_matches([' ', '\t']);
+                let adjacent_tex = before.ends_with(['$', '\\', '^', '_', '{', '=', '+', '-'])
+                    || after.starts_with(['$', '\\', '^', '_', '{', '}', '=', '+', '-']);
+                let bare_arrow = stem == "o" && after_stem.starts_with(' ');
+                let distinctive = !matches!(stem, "o" | "op" | "au" | "an" | "ag");
+                // Outside math, a leading tab in a Markdown line is indentation.
+                if !in_math && (before.is_empty() || !(adjacent_tex || bare_arrow || distinctive)) {
+                    continue;
+                }
+                "U+0009 tab in a damaged TeX escape"
+            }
+            _ => continue,
+        };
+        faults.push(format!("{fault} at byte {at}"));
+    }
+    faults
+}
+
+/// Validate the decoded authored input before any call in the list can commit.
+fn preflight_call_text(calls: &[Value]) -> Result<()> {
+    for (index, call) in calls.iter().enumerate() {
+        let args = &call["arguments"];
+        let fields = ["title", "body", "text", "bibtex", "facet", "term"]
+            .into_iter()
+            .map(|field| (field, &args[field]))
+            .chain([("owned_paragraph.text", &args["owned_paragraph"]["text"])]);
+        for (field, value) in fields {
+            if let Some(text) = value.as_str() {
+                let faults = control_char_faults(text);
+                if !faults.is_empty() {
+                    bail!("call {index} {field}: {}", faults.join(", "));
+                }
+            }
+        }
+
+        if call["tool"] == "apply_batch" {
+            for field in ["items", "preview_items"] {
+                if let Some(items) = args[field].as_array() {
+                    preflight_call_text(items).with_context(|| format!("call {index} {field}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Runs the calls in order, then records the confirmed creates even if a later call failed.
 pub fn run(zt: &mut Zt, calls: &[Value], options: &mut Options) -> Result<(Vec<Done>, Option<Failure>)> {
+    preflight_call_text(calls)?;
     let mut log_lines = Vec::new();
     let mut src_log_lines = Vec::new();
     let outcome = run_calls(zt, calls, options, &mut log_lines, &mut src_log_lines);
@@ -663,6 +738,7 @@ fn execute_identified_with_keys(
     verify: bool,
     mut on_chunk: Option<&mut dyn FnMut(usize, &[Value]) -> Result<()>>,
 ) -> Result<(Vec<Value>, Option<Value>)> {
+    preflight_call_text(calls)?;
     if let Some(keys) = custom_keys {
         if keys.len() != calls.len() {
             bail!("identified custom_keys length ({}) != calls length ({})", keys.len(), calls.len());
@@ -1289,6 +1365,132 @@ pub fn cli(argv: &[String], open: bool) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn decoded_call_preflight_rejects_corruption_before_any_edit() {
+        const ROOT: &str = "ZT_DIGEST_PREFLIGHT_TEST_ROOT";
+        const TEST: &str = "calls::tests::decoded_call_preflight_rejects_corruption_before_any_edit";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = std::path::PathBuf::from(root);
+            if std::env::var_os("ZT_DIGEST_PREFLIGHT_TEST_MCP").is_some() {
+                record_preflight_test_edits(&root.join("edits.jsonl"));
+            } else {
+                check_decoded_write_batches(&root);
+            }
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        #[cfg(windows)]
+        let (name, script) = ("preflight-mcp.cmd", format!(
+            "@echo off\r\nset \"ZT_DIGEST_PREFLIGHT_TEST_MCP=1\"\r\n\"%ZT_DIGEST_PREFLIGHT_TEST_EXE%\" --exact {TEST} --nocapture\r\n"
+        ));
+        #[cfg(unix)]
+        let (name, script) = ("preflight-mcp", format!(
+            "#!/bin/sh\nexport ZT_DIGEST_PREFLIGHT_TEST_MCP=1\nexec \"$ZT_DIGEST_PREFLIGHT_TEST_EXE\" --exact {TEST} --nocapture\n"
+        ));
+        let shim = root.path().join(name);
+        std::fs::write(&shim, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Set the MCP executable only in the subprocess. The rest of the test suite keeps its own environment.
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ROOT, root.path())
+            .env("ZT_DIGEST_PREFLIGHT_TEST_EXE", &exe)
+            .env_remove("ZT_DIGEST_PREFLIGHT_TEST_MCP")
+            .env("ZT_CHECK_ZT", shim)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    fn check_decoded_write_batches(root: &std::path::Path) {
+        let file = root.join("calls.json");
+        let log = root.join("edits.jsonl");
+        let argv = ["-File".to_string(), file.to_str().unwrap().to_string()];
+        let first = r#"{"at":"K/1","body":"First edit."}"#;
+        let run_batch = |second: &str| {
+            std::fs::write(&log, "").unwrap();
+            let batch = format!(
+                "[\n\t{{\"tool\":\"edit_card\",\"arguments\":{first}}},\n\t{{\"tool\":\"edit_card\",\"arguments\":{second}}}\n]\n"
+            );
+            std::fs::write(&file, batch).unwrap();
+            let outcome = cli(&argv, false);
+            let edits = std::fs::read_to_string(&log).unwrap();
+            let edits: Vec<Value> = edits.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            (outcome, edits)
+        };
+
+        let clean = r#"{"at":"K/2","body":"\tIndented Markdown\n\n$$\\text{case}=\\beta+\\frac{1}{2}\\tag{1}$$"}"#;
+        let (outcome, edits) = run_batch(clean);
+        assert!(matches!(&outcome, Ok(0)), "clean batch returned {outcome:?}");
+        let expected: Vec<Value> = [first, clean].iter().map(|args| serde_json::from_str(args).unwrap()).collect();
+        assert_eq!(edits, expected);
+
+        let mut failures = Vec::new();
+        for bad in [
+            r#"{"at":"K/2","body":"$\beta$"}"#,
+            r#"{"at":"K/2","body":"$\frac{1}{2}$"}"#,
+            r#"{"at":"K/2","title":"Broken\btitle"}"#,
+            r#"{"at":"K/2","owned_paragraph":{"text":"Broken\fparagraph"}}"#,
+            r#"{"at":"K/2","body":"$\text{case}$"}"#,
+            r#"{"at":"K/2","body":"$$x=1\tag{1}$$"}"#,
+            r#"{"at":"K/2","body":"$\theta=1$"}"#,
+            r#"{"at":"K/2","body":"$a\times b$"}"#,
+            r#"{"at":"K/2","body":"$\tilde{x}$"}"#,
+            r#"{"at":"K/2","body":"$x\to y$"}"#,
+            r#"{"at":"K/2","body":"$x^\top$"}"#,
+            r#"{"at":"K/2","body":"$\tau=1$"}"#,
+            r#"{"at":"K/2","body":"$\triangle ABC$"}"#,
+        ] {
+            let (outcome, edits) = run_batch(bad);
+            if matches!(&outcome, Ok(0)) || !edits.is_empty() {
+                failures.push(format!("{bad}: returned {outcome:?}, committed {edits:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "corrupt batches reached the archive:\n{}", failures.join("\n"));
+    }
+
+    #[cfg(any(unix, windows))]
+    fn record_preflight_test_edits(log: &std::path::Path) {
+        use std::io::{self, BufRead, Write};
+        let mut edits = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout).unwrap();
+        for line in io::stdin().lock().lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let Some(id) = request.get("id") else { continue };
+            let result = match request["method"].as_str() {
+                Some("initialize") => json!({"serverInfo": {"version": "test"}}),
+                Some("tools/call") => {
+                    assert_eq!(request["params"]["name"], "edit_card");
+                    let arguments = &request["params"]["arguments"];
+                    writeln!(edits, "{arguments}").unwrap();
+                    json!({
+                        "structuredContent": {"address": arguments["at"]},
+                        "content": [{"type": "text", "text": "edited"}]
+                    })
+                }
+                method => panic!("unexpected MCP method {method:?}"),
+            };
+            let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+            writeln!(stdout, "{reply}").unwrap();
+            stdout.flush().unwrap();
+        }
+    }
 
     #[test]
     fn merge_cleanup_requires_both_recorded_ids_for_a_fresh_delete() {

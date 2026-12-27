@@ -1483,6 +1483,45 @@ fn link_book_facts(
     link_gap::Facts::new(&book.key, cards, archive, revision)
 }
 
+/// Replace the Link start's read-only candidate appendix while preserving the prepared gap text.
+pub(crate) fn write_link_candidate_appendix(path: &Path, cards: &[Value]) -> Result<()> {
+    let original = std::fs::read_to_string(path)
+        .with_context(|| format!("read prepared Link document {}", path.display()))?;
+    let marker = format!("{NL}{NL}<!-- zt-digest: link candidate appendix -->{NL}");
+    let base = original.rsplit_once(marker.as_str()).map_or(original.as_str(), |(base, _)| base);
+    let mut text = format!("{base}{marker}## 候选目标正文{NL}");
+    // Share the excerpt budget across the group while keeping short sets compact too.
+    let excerpt_chars = (24_000 / cards.len().max(1)).clamp(1, 600);
+    let mut truncated = false;
+    for card in cards {
+        let address = card["address"].as_str().context("Link candidate lacks an address")?;
+        let title = card["title"].as_str().unwrap_or_default();
+        let kind = card["type"].as_str().unwrap_or_default();
+        let facet = card["facet"].as_str().unwrap_or_default();
+        let label = if facet.is_empty() { kind.to_owned() } else { format!("{kind} · {facet}") };
+        text.push_str(&format!("{NL}### `{address}` {title} [{label}]{NL}"));
+        let body = card["body"].as_str().unwrap_or_default().trim();
+        let cutoff = body.char_indices().nth(excerpt_chars).map(|(offset, _)| offset);
+        for line in body[..cutoff.unwrap_or(body.len())].lines() {
+            text.push_str(&format!("> {line}{NL}"));
+        }
+        if cutoff.is_some() {
+            text.push_str(&format!("> …{NL}"));
+            truncated = true;
+        }
+    }
+    if truncated {
+        let args = json!({"addresses":["<候选地址>"],"view":"text"});
+        text.push_str(&format!(
+            "{NL}带省略号的正文为节选。要读全文，用只读 `get_cards`，参数为 `{args}`。把占位符替换成所需卡片在本节列出的准确地址，每批最多 200 个，并检查 `complete` 和 `missing`。{NL}"
+        ));
+    }
+    if text != original {
+        util::write_atomic(path, &text)?;
+    }
+    Ok(())
+}
+
 fn write_link_book(
     book: &LinkBook,
     gap_cards: &BTreeMap<String, Value>,
@@ -1761,6 +1800,60 @@ mod tests {
             let (own, other) = if book.key == "A" { ("A/1|a", "B/1|a") } else { ("B/1|a", "A/1|a") };
             assert_eq!(gap["candidates"][own], json!([other]));
         }
+    }
+
+    #[test]
+    fn prepare_link_keeps_shared_candidates_outside_the_write_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut labels = ByAddress::new();
+        let owned = ["K/1", "K/1|a", "K/1|b"];
+        let gaps = ["K/1|a", "K/1|b"];
+        let candidate = "T/2|a";
+        for address in owned.into_iter().chain([candidate]) {
+            labels.set(address, " Financing incentives".to_string());
+        }
+        std::fs::write(dir.path().join("owned-g01.txt"), format!("{}\n", owned.join("\n"))).unwrap();
+        let manifest = json!({"citation_key":"K","groups":[{
+            "n":1,"id":"g01","anchor":"K/1","headings":[],"sections":[],
+        }]});
+        let book = link_book(dir.path().to_string_lossy().into_owned(), manifest, &labels).unwrap();
+        let mut builder = CompactRelatednessBuilder::default();
+        let mut bodies = BTreeMap::new();
+        for address in gaps.into_iter().chain([candidate]) {
+            let tree = address.split('/').next().unwrap();
+            index_link_card(&mut builder, &mut bodies, &book.owned_keys, LinkRankInput {
+                address: address.into(), title: "Financing incentives".into(), use_body: true,
+            }, json!({
+                "address": address, "title": "Financing incentives", "body": "financing incentives",
+                "type": "idea", "kind": "regular", "tree": tree,
+            }));
+        }
+        index_link_card(&mut builder, &mut bodies, &book.owned_keys, LinkRankInput {
+            address: "Z/1|a".into(), title: "Weather".into(), use_body: true,
+        }, json!({
+            "address": "Z/1|a", "title": "Weather", "body": "weather snowfall",
+            "type": "idea", "kind": "regular", "tree": "Z",
+        }));
+        let card_model = builder.finish(80);
+        let scope = link_gap::GroupGaps {
+            n: 1, id: "g01".into(), anchor: "K/1".into(),
+            owned: owned.into_iter().map(str::to_owned).collect(),
+            gaps: gaps.into_iter().map(|at| link_gap::Gap {
+                at: at.into(), reasons: vec![link_gap::NO_SEMANTIC_LINK.into()],
+            }).collect(),
+            skipped: vec!["K/1".into()], position: "linked".into(),
+        };
+        write_link_book(
+            &book, &bodies, 42, &[scope], Some(&card_model), &mut CompactScratch::default(),
+            &labels, "cards-all.md", 1, true,
+        ).unwrap();
+
+        let gap = util::read_json(dir.path().join("link-gap-g01.json")).unwrap();
+        assert_eq!(gap["archive_revision"], 42);
+        assert_eq!(gap["candidates"], json!({"K/1|a":[candidate],"K/1|b":[candidate]}));
+        assert_eq!(gap["group"]["owned"], json!(owned));
+        let allow = std::fs::read_to_string(dir.path().join("allow-g01.txt")).unwrap();
+        assert_eq!(allow.lines().collect::<Vec<_>>(), gaps);
     }
 
     #[test]

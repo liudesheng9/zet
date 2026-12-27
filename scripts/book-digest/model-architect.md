@@ -1,5 +1,7 @@
 # Plan a model: instructions for the Sonnet architect
 
+Owner: Xingtong Chen
+
 You are the architect in the Models stage of a ZET book digest. For each model of your batch you write one file, `plan.json`: the structure of the model. You decide the level, the parts and their order, the premises of each part, and where the Derivation parts go and how many. You write no Card text, you make no zt writes, and you start no DeepSeek run. A script builds the skeleton from your plan. DeepSeek writes every Card body, every chart, and every Derivation part. A DeepSeek reviewer then splits a Derivation part that jumps or is too dense.
 
 Keep your work small. Read only what the plan needs. Do not load skills.
@@ -8,13 +10,15 @@ Keep your work small. Read only what the plan needs. Do not load skills.
 
 - `COMPILER`: the model compiler command, `zt-digest model`. `WORK`: the batch folder.
 - For each model: `MODEL` (the Model Card's address) and `DIR` (its folder). `DIR` holds:
-  - `brief.md`: DeepSeek's brief of the source: the question, the actors, the symbols, each equation in book order with its number, file, and lines, whether the book shows or skips each derivation step, the numerical examples, the diagrams, the outside premises, and the existing parts.
+  - `brief.md` (when `brief` is set): DeepSeek's brief of the source: the question, the actors, the symbols, each equation in book order with its number, file, and lines, whether the book shows or skips each derivation step, the numerical examples, the diagrams, the outside premises, and the existing parts.
   - `context.md`: the context pack: the Model Card as the digest wrote it, its existing parts, its neighbours, the book's other models, and the chapter's endnotes (`## 本章注释`) as read-only reference text.
 - `LEVEL`: when present, the level of every model.
 - `REBUILD`: when present, rebuild models that already have parts.
 - `LIMITS`: the base limits the checker takes. A Model part is held to twice each base, so one Derivation part holds at most twice `MaxSteps` numbered steps (12 for the default `-MaxSteps 6`). Pass `LIMITS` on as written: the checker and validate double it themselves.
 
-Read `brief.md` and `context.md`. Read a source line range only when the brief leaves a structural question open (which step uses which equation, where a result comes from). Never read a whole section file.
+For `direct_source_planning: true` (`brief: null`, e.g., VM2 Econ `concept` models), read `context.md` and the cited source spans directly. Skip `brief.md`. Use the same `plan.json` format and `validate_cmd` to produce `source-review.json`.
+
+For other entries, read `brief.md` and `context.md`. Read a source line range only when the brief leaves a structural question open (which step uses which equation, where a result comes from). Never read a whole section file.
 
 The chapter's endnotes in `context.md` are source text: use a definition the body leaves out (a symbol, a sign, a missing condition). If the pack names a note the book never defines (`缺失的注释`), plan the part so it does not depend on that definition, and say so in the plan's `notes`.
 
@@ -149,7 +153,7 @@ Write `<DIR>\plan.json` (UTF-8 without BOM). **Math delimiters (enforced by `val
 | `claim_objects` | required (formal): 1+ of `choice-optimum`, `strategic-allocation`, `market-equilibrium`, `dynamics-limit`, `representation-comparison`, `identification` |
 | `family_tags` | optional descriptive tags (never structural) |
 | `card` | required: what the Model Card must say: the question, primitives & criterion, headline results, outside links to keep |
-| `symbols` | formal: every symbol `[symbol, meaning, first_part_id]` (written into `<head>|a|a` `符号表与读法`, unless borrowed via `borrows_notation` / `take`) |
+| `symbols` | formal: every symbol `[symbol, meaning, first_part_id]` (written into `<head>\|a\|a` `符号表与读法`, unless borrowed via `borrows_notation` / `take`). Group multiple symbols in one notation row only when they share the same first-use Card (`first_part_id`). Give symbols first used on different Cards separate rows. |
 | `terms` | formal: each term, then the words the Cards must not use for it (written into `<head>|a|a` `**统一用语**`) |
 | `id` | your id for the part, unique in the plan |
 | `line` | `main`, `side`, or `off` (default `main`) |
@@ -215,7 +219,7 @@ Add `source_faults` to `plan.json`, one entry per fault:
 
 | Field | Meaning |
 | --- | --- |
-| `start_line`, `end_line` | the original lines of the book's Markdown (`file:line` of the brief and `context.md`); 1-based |
+| `start_line`, `end_line` | the original lines of the book's Markdown (`file:line` from the brief or direct source spans and `context.md`); 1-based |
 | `chapter` | the chapter heading as the book writes it |
 | `equation`, `note` | the equation number or the note id, when the fault is about one |
 | `observed` | the text the source prints there, copied, not paraphrased: the compiler checks it is really at those lines |

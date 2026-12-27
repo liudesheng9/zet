@@ -200,13 +200,60 @@ pub(crate) fn side_placement_order(parts: &[Value]) -> std::result::Result<Vec<u
     }
 }
 
+/// Locate decoded control characters in plan text, including nested fields and table cells.
+pub(crate) fn plan_control_char_faults(plan: &Value) -> Vec<String> {
+    fn collect(value: &Value, path: &str, equation: bool, faults: &mut Vec<String>) {
+        match value {
+            Value::String(text) => {
+                let (location, found) = if equation {
+                    // The compiler renders bare equation text in a display block.
+                    (
+                        " in the rendered display",
+                        crate::calls::control_char_faults(&format!("$$ {text} $$")),
+                    )
+                } else {
+                    ("", crate::calls::control_char_faults(text))
+                };
+                faults.extend(found.into_iter().map(|fault| format!("{path}{location}: {fault}")));
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    collect(item, &format!("{path}[{index}]"), equation, faults);
+                }
+            }
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    collect(item, &format!("{path}.{key}"), key == "equation", faults);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut faults = Vec::new();
+    for (key, value) in plan.as_object().into_iter().flatten() {
+        if key == "parts" && let Some(parts) = value.as_array() {
+            for (index, part) in parts.iter().enumerate() {
+                let path = match part["id"].as_str().filter(|id| !id.is_empty()) {
+                    Some(id) => format!("part {}", id.escape_debug()),
+                    None => format!("plan.parts[{index}]"),
+                };
+                collect(part, &path, false, &mut faults);
+            }
+        } else {
+            collect(value, &format!("plan.{key}"), key == "equation", &mut faults);
+        }
+    }
+    faults
+}
+
 /// Validate a Level 2 formal `plan.json` (proposal §5.1–§5.5, §8.4–§8.5).
 pub(crate) fn plan_faults(
     plan: &Value,
     inv: Option<&Value>,
     staging: Option<&str>,
 ) -> Vec<String> {
-    let mut faults = Vec::new();
+    let mut faults = plan_control_char_faults(plan);
 
     // 1. claim_objects (non-empty, all valid)
     let claim_objects: Vec<String> = pipe(&plan["claim_objects"])
@@ -1191,15 +1238,69 @@ pub(crate) fn role_entries(model: &str, build: &Value) -> Vec<(String, String)> 
 
 /// Close-round `FM1`–`FM6` card-format checks and pinned `inventory.json` equation fidelity checks
 /// for a Level 2 formal model. Each card tuple is `(address, facet, body, src_files)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn formal_entries_scoped(
     model: &str,
     head_body: &str,
     cards: &[(String, String, String, Vec<String>)],
     inv: Option<&Value>,
 ) -> Vec<(String, String)> {
-    let keep = "不要增删其余内容，不要移动卡片。改完照常运行 CHECK。";
-    let mut out = Vec::new();
+    formal_faults_scoped(model, head_body, cards, inv)
+        .into_iter()
+        .map(|(address, _, text)| (address, text))
+        .collect()
+}
 
+pub(crate) fn formal_fault_kind(d: &zt_check::core::Diagnostic) -> &'static str {
+    if !d.blocking() {
+        return "format";
+    }
+    match (d.rule.as_str(), d.fault.as_str()) {
+        ("FM3", "no_logical_force") => "logical_force",
+        ("FM3", "no_scope") => "conditions",
+        ("FM3", "no_justification" | "local_proof_unlinked" | "local_justification_unlinked") => "justification",
+        _ => "format",
+    }
+}
+
+pub(crate) fn formal_faults_scoped(
+    model: &str,
+    head_body: &str,
+    cards: &[(String, String, String, Vec<String>)],
+    inv: Option<&Value>,
+) -> Vec<(String, Vec<&'static str>, String)> {
+    let keep = "不要增删其余内容，不要移动卡片。改完照常运行 CHECK。";
+    formal_diagnostics_scoped(model, head_body, cards, inv)
+        .into_iter()
+        .map(|(address, diagnostics)| {
+            let mut kinds = Vec::new();
+            let mut bullets = Vec::new();
+            for (kind, message) in diagnostics {
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+                bullets.push(format!("- {message}"));
+            }
+            let heading = if address == model {
+                format!("形式模型卡格式检查（FM1，模型 [[{model}]]）")
+            } else {
+                format!("形式检查（模型 [[{model}]]）")
+            };
+            let text = format!("## 修正：[[{address}]]\n\n{heading}：\n{}\n{keep}\n", bullets.join("\n"));
+            (address, kinds, text)
+        })
+        .collect()
+}
+
+/// The job validator reports each diagnostic separately. Close groups the same findings by card.
+pub(crate) fn formal_diagnostics_scoped(
+    model: &str,
+    head_body: &str,
+    cards: &[(String, String, String, Vec<String>)],
+    inv: Option<&Value>,
+) -> Vec<(String, Vec<(&'static str, String)>)> {
+    let check = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "");
+    let mut out = Vec::new();
     // Check head with FM1.
     let head_entry = json!({
         "address": model,
@@ -1211,27 +1312,17 @@ pub(crate) fn formal_entries_scoped(
         "title": "",
         "body": head_body,
     });
-    let head_fm: Vec<String> = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "")
-        .run(&[head_entry])
+    let head_fm: Vec<_> = check.report(&[head_entry])
         .into_iter()
-        .filter(|line| line.contains(" FM"))
+        .filter(|d| d.rule.starts_with("FM"))
+        .map(|d| (formal_fault_kind(&d), format!("{} {}", d.rule, d.message)))
         .collect();
     if !head_fm.is_empty() {
-        out.push((
-            model.to_string(),
-            format!(
-                "## 修正：[[{model}]]\n\n形式模型卡格式检查（FM1，模型 [[{model}]]）：\n{}\n{keep}\n",
-                head_fm
-                    .iter()
-                    .map(|l| format!("- {}", l.split_once(' ').map(|(_, r)| r).unwrap_or(l)))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ),
-        ));
+        out.push((model.to_string(), head_fm));
     }
 
     for (address, facet, body, src_files) in cards {
-        let mut lines = Vec::new();
+        let mut diagnostics = Vec::new();
         let entry = json!({
             "address": address,
             "type": "model",
@@ -1241,32 +1332,17 @@ pub(crate) fn formal_entries_scoped(
             "title": "",
             "body": body,
         });
-        let fm: Vec<String> = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "")
-            .run(&[entry])
-            .into_iter()
-            .filter(|line| line.contains(" FM"))
-            .collect();
-        for line in fm {
-            let text = line.split_once(' ').map(|(_, rest)| rest).unwrap_or(&line);
-            lines.push(format!("卡片格式：{text}"));
+        for d in check.report(&[entry]).into_iter().filter(|d| d.rule.starts_with("FM")) {
+            let kind = formal_fault_kind(&d);
+            diagnostics.push((kind, format!("卡片格式：{} {}", d.rule, d.message)));
         }
         if let Some(inv) = inv {
             for mismatch in inventory::card_printed_mismatches_scoped(body, inv, src_files) {
-                lines.push(format!("公式核对：{mismatch}"));
+                diagnostics.push(("printed_mismatch", format!("公式核对：{mismatch}")));
             }
         }
-        if !lines.is_empty() {
-            out.push((
-                address.clone(),
-                format!(
-                    "## 修正：[[{address}]]\n\n形式检查（模型 [[{model}]]）：\n{}\n{keep}\n",
-                    lines
-                        .iter()
-                        .map(|l| format!("- {l}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ),
-            ));
+        if !diagnostics.is_empty() {
+            out.push((address.clone(), diagnostics));
         }
     }
     out
@@ -1315,6 +1391,103 @@ mod tests {
                 {"id": "D3", "line": "side", "after": "W2", "derive": true, "facet": "推导：国内块缩放", "title": "推导三", "rests": [["W2", "排除爆炸解后"]], "to": "$$\\pi=\\nu x$$", "steps": 4, "src": ["sections/s02.md:1-10"]}
             ]
         })
+    }
+
+    #[test]
+    fn formal_plan_validators_reject_decoded_controls_in_derivation_and_part_text() {
+        use crate::model::compiler::plan_math_faults;
+
+        let equation = r"$$y = \frac{\beta}{2} \times \theta \text{ if } x > 0 \tag{1}$$";
+        let mut clean = arro_plan();
+        clean["parts"][5]["from"] = json!(equation);
+        clean["parts"][5]["to"] = json!(equation);
+        clean["parts"][5]["title"] = json!(r"推导：当 $\theta > 0$ 时");
+        assert_eq!(plan_faults(&clean, None, None), Vec::<String>::new());
+        assert_eq!(plan_math_faults(&clean), Vec::<String>::new());
+
+        let mut missed = Vec::new();
+        for (command, decoded) in [
+            (r"\beta", "\u{0008}eta"),
+            (r"\frac", "\u{000C}rac"),
+            (r"\text", "\u{0009}ext"),
+            (r"\tag", "\u{0009}ag"),
+            (r"\theta", "\u{0009}heta"),
+            (r"\times", "\u{0009}imes"),
+        ] {
+            for field in ["from", "to", "title"] {
+                let original = clean["parts"][5][field].as_str().unwrap();
+                if !original.contains(command) {
+                    continue;
+                }
+                let mut damaged = clean.clone();
+                damaged["parts"][5][field] = json!(original.replace(command, decoded));
+                if plan_faults(&damaged, None, None).is_empty() {
+                    missed.push(format!("plan_faults accepted D1.{field} with {decoded:?}"));
+                }
+                if plan_math_faults(&damaged).is_empty() {
+                    missed.push(format!("plan_math_faults accepted D1.{field} with {decoded:?}"));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+    }
+
+    #[test]
+    fn formal_result_checks_distinguish_missing_attribution_from_missing_justification() {
+        let model = "K/3|e";
+        let no_attribution = "K/3|e|a|1|a";
+        let no_justification = "K/3|e|a|1|b";
+        let build = json!({
+            "result_unbound": [
+                {
+                    "address": no_attribution,
+                    "fix": "a result part without source attribution (来源：)",
+                },
+                {
+                    "address": no_justification,
+                    "fix": "a result part without a declared justification disposition in **依据**",
+                },
+            ],
+        });
+        let entries = role_entries(model, &build);
+        for (address, wanted, other) in [
+            (no_attribution, "来源：", "依据"),
+            (no_justification, "依据", "来源："),
+        ] {
+            assert!(
+                entries.iter().any(|(at, note)| {
+                    at.as_str() == address && note.contains(wanted) && !note.contains(other)
+                }),
+                "{entries:?}"
+            );
+        }
+
+        let statement = "**陈述**\n- 出处与力度：定理 1（原文 §4）；力度：iff。\n- 条件与作用域：依赖 [[K/3|e|a]]。\n\n**为什么**\n单交叉保证高能力者选择更高收入。";
+        let cards = [
+            (
+                no_attribution.to_owned(),
+                "结果：定理 1".to_owned(),
+                format!("{statement}\n\n**依据**\n- 外部证明：见原文引证 [4]。"),
+            ),
+            (
+                no_justification.to_owned(),
+                "结果：定理 1".to_owned(),
+                format!("{statement}\n\n来源：[[K]] §4"),
+            ),
+        ];
+        let format_entries = formal_entries(model, "", &cards, None);
+        assert!(
+            format_entries.iter().any(|(at, note)| {
+                at.as_str() == no_justification && note.contains("FM3") && note.contains("依据")
+            }),
+            "{format_entries:?}"
+        );
+        assert!(
+            format_entries
+                .iter()
+                .all(|(at, note)| at.as_str() != no_attribution || !note.contains("依据")),
+            "{format_entries:?}"
+        );
     }
 
     #[test]

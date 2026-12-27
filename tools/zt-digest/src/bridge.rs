@@ -796,7 +796,7 @@ impl Bridge {
     }
 
     /// `Ensure-PlanFiles`: the folders, the instructions, the empty allow-list, and every job file
-    /// that is missing (a process can stop after saving plan.json but before rendering its inputs).
+    /// that is missing or still uses the legacy snapshot-reading command.
     fn ensure_plan_files(&self, plan: &Value) -> Result<()> {
         let job_work = self.job_directory();
         for dir in [self.work.clone(), ps::join_path(job_work, "jobs"), ps::join_path(job_work, "out"), ps::join_path(&self.work, "tmp")] {
@@ -817,10 +817,14 @@ impl Bridge {
         for entry in ps_items(get(plan, "jobs")) {
             let id = field_of(&entry, "id");
             let path = self.job_path("jobs", &id, "md");
-            if ps::exists(&path) {
+            if ps::exists(&path)
+                && !util::read_text(&path)?.lines().any(|line| {
+                    line == "Read only this job's frozen candidate bodies (never relocate by title):"
+                })
+            {
                 continue;
             }
-            util::write_text(&path, &self.job_text(plan, &entry))?;
+            util::write_atomic(&path, &self.job_text(plan, &entry))?;
         }
         Ok(())
     }
@@ -836,7 +840,8 @@ impl Bridge {
             ps_literal(&self.plan_file),
             ps_literal(&self.job_path("out", &id, "json"))
         );
-        let mut targets: Vec<String> = Vec::new();
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
         for address in ps_items(get(entry, "sources")) {
             let address = s(&address);
             let source = cards.get(&address).cloned().unwrap_or(Value::Null);
@@ -849,30 +854,37 @@ impl Bridge {
                 field_of(&source, "body")
             ));
             for candidate in ps_items(&candidates) {
-                let c = cards.get(field_of(&candidate, "address")).cloned().unwrap_or(Value::Null);
-                let at = field_of(&c, "address");
-                if !targets.contains(&at) {
-                    targets.push(at.clone());
+                let at = field_of(&candidate, "address");
+                let Some(c) = cards.get(&at).filter(|card| card.is_object()) else { continue };
+                if seen.insert(at.clone()) {
+                    targets.push((at.clone(), c));
                 }
                 let via: Vec<String> = ps_items(get(&candidate, "via")).iter().map(s).collect();
                 text.push_str(&format!(
                     "- {at} — {}; type={}; form={}; facet={}; workspace={}; book={}; via={}\n",
-                    field_of(&c, "title"),
-                    field_of(&c, "type"),
-                    field_of(&c, "form"),
-                    field_of(&c, "facet"),
-                    field_of(&c, "workspace"),
-                    field_of(&c, "book"),
+                    field_of(c, "title"),
+                    field_of(c, "type"),
+                    field_of(c, "form"),
+                    field_of(c, "facet"),
+                    field_of(c, "workspace"),
+                    field_of(c, "book"),
                     via.join(",")
                 ));
             }
         }
-        let literals: Vec<String> = targets.iter().map(|t| ps_literal(t)).collect();
-        text.push_str(&format!(
-            "\nRead only this job's frozen candidate bodies (never relocate by title):\n```powershell\n$snapshot = Get-Content -LiteralPath {} -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String\n@({}) | ForEach-Object {{ $c = $snapshot.cards[$_]; @{{address=$c.address;workspace=$c.workspace;book=$c.book;type=$c.type;form=$c.form;facet=$c.facet;title=$c.title;body=$c.body}} | ConvertTo-Json -Depth 5 }}\n```\n",
-            ps_literal(&self.plan_file),
-            literals.join(",")
-        ));
+        text.push_str("\n## 冻结候选卡片\n");
+        for (address, card) in targets {
+            text.push_str(&format!(
+                "\n### {address} — {}\n\nworkspace={}; book={}; type={}; form={}; facet={}\n\n{}\n",
+                field_of(card, "title"),
+                field_of(card, "workspace"),
+                field_of(card, "book"),
+                field_of(card, "type"),
+                field_of(card, "form"),
+                field_of(card, "facet"),
+                field_of(card, "body")
+            ));
+        }
         text.push_str(&format!(
             "\nSELF-CHECK: zt-digest bridge -Step precheck -Staging {} -CitationKey {} -Work {} -Job {id}\n",
             ps_literal(&self.staging),
@@ -1771,7 +1783,7 @@ mod tests {
     }
 
     #[test]
-    fn job_files_name_the_tool_as_their_self_check() {
+    fn job_files_include_distinct_frozen_candidates_and_name_the_self_check() {
         let bridge = Bridge {
             step: "plan".into(),
             staging: "D:\\s".into(),
@@ -1791,14 +1803,43 @@ mod tests {
             plan_file: "D:\\s\\bridge\\plan.json".into(),
             ..Bridge::default()
         };
-        let plan = json!({ "plan_id": "p-1", "profile": "book",
-            "cards": { "0/1": { "address": "0/1", "title": "源", "type": "idea", "form": null, "body": "正文" },
-                       "Old/1|a": { "address": "Old/1|a", "title": "候选", "type": "idea", "workspace": "agent", "book": "Old" } },
-            "sources": [{ "address": "0/1", "candidates": [{ "address": "Old/1|a", "via": ["relatedness", "term"] }] }] });
-        let text = bridge.job_text(&plan, &json!({ "id": "br-001", "sources": ["0/1"] }));
+        let plan = json!({
+            "plan_id": "p-1", "profile": "book",
+            "cards": {
+                "0/1": { "address": "0/1", "title": "源", "type": "idea", "form": null, "body": "正文" },
+                "0/2": { "address": "0/2", "title": "另一来源", "type": "idea", "body": "另一段正文" },
+                "Old/1|a": { "address": "Old/1|a", "title": "候选", "type": "model", "form": "formal",
+                    "facet": "推导", "workspace": "agent", "book": "Old",
+                    "body": "冻结正文第一段。\n\n- 冻结正文末行 [[North/1]]。" },
+                "Old/1|b": { "address": "Old/1|b", "title": "第二候选", "type": "finding",
+                    "workspace": "agent", "book": "Old", "body": "第二候选的冻结正文。" },
+                "Old/1|c": { "address": "Old/1|c", "title": "候选", "body": "未选中卡片的正文。" }
+            },
+            "sources": [
+                { "address": "0/1", "candidates": [{ "address": "Old/1|a", "via": ["relatedness", "term"],
+                    "title": "候选列表中的标题", "body": "候选列表中的正文。" }] },
+                { "address": "0/2", "candidates": [{ "address": "Old/1|a", "via": ["relation"] },
+                    { "address": "Old/1|b", "via": ["term"] }] }
+            ]
+        });
+        let text = bridge.job_text(&plan, &json!({ "id": "br-001", "sources": ["0/1", "0/2"] }));
         assert!(text.starts_with("# Bridge job br-001\n\nPlan: p-1\nProfile: book\nSnapshot: 'D:\\s\\bridge\\plan.json'\nOutput: 'D:\\s\\bridge\\out\\br-001.json'\n"));
-        assert!(text.contains("\n## Source 0/1 — 源 (idea, )\n正文\n\nCandidates:\n- Old/1|a — 候选; type=idea; form=; facet=; workspace=agent; book=Old; via=relatedness,term\n"));
-        assert!(text.contains("```powershell\n$snapshot = Get-Content -LiteralPath 'D:\\s\\bridge\\plan.json' -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String\n@('Old/1|a') | ForEach-Object { $c = $snapshot.cards[$_];"));
+        assert!(text.contains("\n## Source 0/1 — 源 (idea, )\n正文\n\nCandidates:\n- Old/1|a — 候选; type=model; form=formal; facet=推导; workspace=agent; book=Old; via=relatedness,term\n"));
+        assert!(text.contains("## Source 0/2 — 另一来源"));
+        assert!(!text.contains("ConvertFrom-Json -AsHashtable"), "{text}");
+        let (_, appendix) = text.split_once("\n## 冻结候选卡片").expect("inline candidate appendix");
+        assert!(appendix.starts_with('\n'), "{appendix}");
+        let blocks: Vec<&str> = appendix.split("\n### ").skip(1).collect();
+        assert_eq!(blocks.len(), 2, "{appendix}");
+        let first = blocks.iter().find(|block| block.starts_with("Old/1|a — 候选\n")).expect("one block for the shared candidate");
+        for value in ["agent", "Old", "model", "formal", "推导", "冻结正文第一段。\n\n- 冻结正文末行 [[North/1]]。"] {
+            assert!(first.split_once('\n').unwrap().1.contains(value), "missing {value} in {first}");
+        }
+        let second = blocks.iter().find(|block| block.starts_with("Old/1|b — 第二候选\n")).expect("the second distinct candidate");
+        assert!(second.contains("第二候选的冻结正文。"), "{second}");
+        for unexpected in ["候选列表中的标题", "候选列表中的正文。", "未选中卡片的正文。"] {
+            assert!(!appendix.contains(unexpected), "{appendix}");
+        }
         assert!(text.ends_with("\nSELF-CHECK: zt-digest bridge -Step precheck -Staging 'D:\\s' -CitationKey 'New2026' -Work 'D:\\s\\bridge' -Job br-001\n"));
     }
 

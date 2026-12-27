@@ -139,7 +139,6 @@ pattern!(MARKER, r"^([-*+]|\d+[.、)])\s*");
 
 // The term table.
 pattern!(TABLE_RULE, r"^-+$|^:?-+:?$");
-pattern!(AVOID_SPLIT, r"[、,，/]");
 pattern!(AVOID_NONE, r"^[-—无]+$");
 
 // A book is a Citation key. Topic addresses start with a digit, and Connection addresses
@@ -656,6 +655,36 @@ pub(crate) type Terms = Vec<(String, Vec<String>)>;
 /// The cells of one term-table row: `(术语, 不用, 意思, 首次定义)`. `None` for the header, the
 /// rule, or a line that is not a row. `不用` keeps R6's split (`、,，/`), its trim of the marks
 /// the table allows, and its drop of the words that mean "none" (`—`, `无`).
+/// Split a rejected-term cell on `、`, `,`, `，`, and `/`. Keep an unspaced slash
+/// between ASCII alphanumeric characters, as in `1/n` or `GDP/GNP`.
+fn split_avoid_cell(cell: &str) -> Vec<String> {
+    let chars: Vec<(usize, char)> = cell.char_indices().collect();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, &(byte_pos, ch)) in chars.iter().enumerate() {
+        let is_sep = match ch {
+            '、' | ',' | '，' => true,
+            '/' => {
+                let prev_alnum = idx > 0 && chars[idx - 1].1.is_ascii_alphanumeric();
+                let next_alnum = idx + 1 < chars.len() && chars[idx + 1].1.is_ascii_alphanumeric();
+                !(prev_alnum && next_alnum)
+            }
+            _ => false,
+        };
+        if is_sep {
+            parts.push(&cell[start..byte_pos]);
+            start = byte_pos + ch.len_utf8();
+        }
+    }
+    parts.push(&cell[start..]);
+    parts
+        .into_iter()
+        .map(|word| word.trim_matches(&[' ', '`', '“', '”'][..]))
+        .filter(|word| !word.is_empty() && !AVOID_NONE.is_match(word))
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn term_cells(t: &str) -> Option<(String, Vec<String>, String, String)> {
     let cells = t
         .trim_matches('|')
@@ -665,12 +694,7 @@ pub(crate) fn term_cells(t: &str) -> Option<(String, Vec<String>, String, String
     if cells.len() < 2 || TABLE_RULE.is_match(cells[0]) || ps_eq(cells[0], "术语") {
         return None;
     }
-    let avoid = AVOID_SPLIT
-        .split(cells[1])
-        .map(|word| word.trim_matches(&[' ', '`', '“', '”'][..]))
-        .filter(|word| !word.is_empty() && !AVOID_NONE.is_match(word))
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let avoid = split_avoid_cell(cells[1]);
     Some((
         cells[0].to_string(),
         avoid,
@@ -1834,6 +1858,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn avoid_cell_keeps_unspaced_ascii_ratios_and_splits_other_slashes() {
+        assert_eq!(
+            split_avoid_cell("1/n 启发法、B/M 比率,GDP/GNP，10/20、市账比/账市比、A / B"),
+            ["1/n 启发法", "B/M 比率", "GDP/GNP", "10/20", "市账比", "账市比", "A", "B"]
+        );
+    }
+
+    #[test]
     fn image_projection_preserves_surrounding_prose_in_utf16_form() {
         let image = crate::markdown_images::figure_markdown("说明🖼", &"a".repeat(64)).unwrap();
         let prose = "实际陈述🖼。";
@@ -2257,6 +2289,14 @@ mod tests {
         assert_eq!(rows[3].defined, "§1");
         assert!(rows[3].avoid.is_empty());
         // R6 keeps only the rows with a rejected word, and the same two occurrences of 学习.
+        assert_eq!(
+            split_avoid_cell("1/n 启发法、均分启发法"),
+            vec!["1/n 启发法".to_string(), "均分启发法".to_string()]
+        );
+        assert_eq!(
+            split_avoid_cell("B/M 比率、市账比/账市比"),
+            vec!["B/M 比率".to_string(), "市账比".to_string(), "账市比".to_string()]
+        );
         assert_eq!(
             read_terms(body),
             vec![

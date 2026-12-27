@@ -363,6 +363,22 @@ fn norm_file_path(path: &str) -> String {
     path.replace('\\', "/").trim().to_lowercase()
 }
 
+fn scoped_equations<'a>(equations: &[&'a Value], src_files: &[String]) -> Vec<&'a Value> {
+    if src_files.is_empty() {
+        return equations.to_vec();
+    }
+    let scope: BTreeSet<String> = src_files
+        .iter()
+        .map(|file| norm_file_path(file))
+        .filter(|file| !file.is_empty())
+        .collect();
+    equations
+        .iter()
+        .copied()
+        .filter(|equation| scope.contains(&norm_file_path(&s(&equation["file"]))))
+        .collect()
+}
+
 /// Merge reader-curated obligations from an optional `obligations.json` file (either an array of
 /// obligation objects or `{"obligations": [...]}`) into `inventory["obligations"]` without duplicating IDs.
 pub(crate) fn merge_obligations_file(inventory: &mut Value, path: &str) -> std::result::Result<(), String> {
@@ -511,7 +527,8 @@ pub(crate) fn validate_plan(
 
     // Index inventory items & equations by id.
     let mut known_refs: BTreeMap<String, &Value> = BTreeMap::new();
-    for eq in list(&inventory["equations"]) {
+    let equations = list(&inventory["equations"]);
+    for &eq in &equations {
         let id = s(&eq["id"]);
         if !id.is_empty() {
             known_refs.insert(id, eq);
@@ -619,24 +636,13 @@ pub(crate) fn validate_plan(
             }
         }
 
-        // Printed `\tag{n}` + TeX fidelity check on `to` against pinned equations when `inventory` has equations.
-        // Scope to the part's pinned `src` file(s) when supplied to prevent restarted `(1)` collisions across sections (Astra H4).
+        // Check the printed tag and TeX in the part's pinned source files.
         let to_tex = s(&part["to"]);
         if let Some(tag) = extract_tag(&to_tex) {
-            let eqs = list(&inventory["equations"]);
-            if !eqs.is_empty() {
-                let part_spans: Vec<String> = pipe(&part["src"]).into_iter().map(s).filter(|x| !x.is_empty()).collect();
-                let part_files = src_files_of_spans(&part_spans);
-                let scoped: Vec<&Value> = if !part_files.is_empty() {
-                    eqs.iter()
-                        .copied()
-                        .filter(|e| part_files.contains(&norm_file_path(&s(&e["file"]))))
-                        .collect()
-                } else {
-                    eqs.clone()
-                };
-                let pool = if !scoped.is_empty() { scoped } else { eqs };
-                let matching: Vec<&Value> = pool
+            let part_spans: Vec<String> = pipe(&part["src"]).into_iter().map(s).filter(|x| !x.is_empty()).collect();
+            let part_files = src_files_of_spans(&part_spans);
+            if !equations.is_empty() || !part_files.is_empty() {
+                let matching: Vec<&Value> = scoped_equations(&equations, &part_files)
                     .into_iter()
                     .filter(|e| s(&e["tag"]).eq_ignore_ascii_case(&tag))
                     .collect();
@@ -687,17 +693,44 @@ pub(crate) fn validate_plan(
     faults
 }
 
-/// Normalize a display TeX formula for printed-equation fidelity comparison (strips `$$`, `\tag{...}`,
-/// `\label{...}`, trailing `(n)`, spacing commands like `\quad`/`\,`, and whitespace, while keeping
-/// every mathematical symbol, sign, operator, and subscript intact).
+static COMPARE_TEX_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\[A-Za-z]+|\\[^\r\n]|\s+|(?s:.)").unwrap());
+
+/// Normalize display TeX for fidelity comparison, ignoring display wrappers, tags,
+/// printed equation numbers, spacing, and one outer terminal prose punctuation mark.
 fn normalize_tex_for_compare(tex: &str) -> String {
-    let mut s = tex.trim().trim_matches('$').to_string();
-    s = TAG_CMD.replace_all(&s, "").into_owned();
-    s = TRAILING_EQ_NUM.replace(&s, "").into_owned();
-    for cmd in ["\\qquad", "\\quad", "\\displaystyle", "\\,", "\\;", "\\:", "\\!", "\\ "] {
-        s = s.replace(cmd, "");
+    let tex = tex.trim().trim_matches('$');
+    let tex = TAG_CMD.replace_all(tex, "");
+    let tex = TRAILING_EQ_NUM.replace(&tex, "");
+    let mut tokens = COMPARE_TEX_TOKEN
+        .find_iter(&tex)
+        .map(|m| m.as_str())
+        .filter(|token| {
+            !token.trim().is_empty()
+                && !matches!(*token, r"\qquad" | r"\quad" | r"\displaystyle" | r"\:" | r"\!" | r"\ ")
+        })
+        .peekable();
+
+    let mut normalized = String::new();
+    let mut depth = 0usize;
+    let mut previous = "";
+    while let Some(token) = tokens.next() {
+        match token {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && tokens.peek().is_none() && matches!(token, "," | ";" | ".") {
+            let tex_dot = token == "."
+                && (matches!(previous, r"\left" | r"\right") || normalized.ends_with(".."));
+            if !tex_dot {
+                break;
+            }
+        }
+        normalized.push_str(token);
+        previous = token;
     }
-    s.chars().filter(|c| !c.is_whitespace()).collect()
+    normalized
 }
 
 /// Check copied display equations with `\tag{n}` in a written Card body against pinned `inventory.json`
@@ -705,20 +738,11 @@ fn normalize_tex_for_compare(tex: &str) -> String {
 /// When `src_files` is non-empty, scopes lookup to those pinned source files to prevent restarted `(1)`
 /// collisions across chapters/appendices (Astra H4).
 pub(crate) fn card_printed_mismatches_scoped(body: &str, inventory: &Value, src_files: &[String]) -> Vec<String> {
-    let eqs = list(&inventory["equations"]);
-    if eqs.is_empty() {
+    let equations = list(&inventory["equations"]);
+    if equations.is_empty() && src_files.is_empty() {
         return Vec::new();
     }
-    let norm_scope: Vec<String> = src_files.iter().map(|f| norm_file_path(f)).filter(|f| !f.is_empty()).collect();
-    let scoped: Vec<&Value> = if !norm_scope.is_empty() {
-        eqs.iter()
-            .copied()
-            .filter(|e| norm_scope.contains(&norm_file_path(&s(&e["file"]))))
-            .collect()
-    } else {
-        eqs.clone()
-    };
-    let pool = if !scoped.is_empty() { scoped } else { eqs };
+    let pool = scoped_equations(&equations, src_files);
     let mut out = Vec::new();
     for formula in zt_check::formal::display_formulas(body) {
         if let Some(tag) = extract_tag(&formula) {
@@ -814,6 +838,77 @@ fn labels_compatible(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inventory_with_equations_in_a_different_section() -> Value {
+        build_inventory(
+            "K/1",
+            None,
+            None,
+            None,
+            &[
+                ("sections/prose.md".into(), "This section contains only prose.\n".into()),
+                ("sections/math.md".into(), "$$ y = x + 1 \\tag{1} $$\n".into()),
+            ],
+        )
+    }
+
+    #[test]
+    fn card_equations_use_global_inventory_only_without_source_scope() {
+        let inventory = inventory_with_equations_in_a_different_section();
+        let body = r"$$ y = x + 1 \tag{1} $$";
+        assert!(card_printed_mismatches_scoped(body, &inventory, &[]).is_empty());
+        let scope = ["sections/prose.md".to_string()];
+
+        for inventory in [inventory.clone(), json!({"equations": []})] {
+            let faults = card_printed_mismatches_scoped(body, &inventory, &scope);
+            assert_eq!(faults.len(), 1, "{faults:?}");
+            assert!(faults[0].starts_with("printed_mismatch:"), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn plan_equations_use_global_inventory_only_without_part_source() {
+        let inventory = inventory_with_equations_in_a_different_section();
+        let mut plan = json!({"parts": [{"id": "R1", "to": r"y = x + 1 \tag{1}"}]});
+        assert!(validate_plan(&plan, &inventory, None).is_empty());
+
+        plan["parts"][0]["src"] = json!(["sections/prose.md:1-1"]);
+        let mut empty_inventory = inventory.clone();
+        empty_inventory["equations"] = json!([]);
+        for inventory in [&inventory, &empty_inventory] {
+            let faults = validate_plan(&plan, inventory, None);
+            assert_eq!(faults.len(), 1, "{faults:?}");
+            assert!(faults[0].starts_with("printed_mismatch: R1:"), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn equation_comparison_strips_one_outer_prose_punctuation_mark() {
+        for (punctuated, plain) in [
+            (r"$$ y = x + 1, \tag{1} $$", r"y = x + 1 \tag{1}"),
+            ("a = b.", "a = b"),
+            ("c = d;", "c = d"),
+            (r"$$ c = d; \qquad (2) $$", "c = d"),
+        ] {
+            assert_eq!(
+                normalize_tex_for_compare(punctuated),
+                normalize_tex_for_compare(plain),
+                "{punctuated:?}"
+            );
+        }
+        assert_eq!(normalize_tex_for_compare("a = b,;"), "a=b,");
+    }
+
+    #[test]
+    fn equation_comparison_preserves_tex_punctuation_and_symbols() {
+        for tex in [
+            r"\left(x\right.", r"\left.", r"x\.", r"x\,", "0.25", ".5",
+            r"\text{a,b;.}", "{a,b;.}", "x...", "x+y", "-x", r"x^{\prime}", "x'",
+        ] {
+            assert_eq!(normalize_tex_for_compare(tex), tex, "{tex:?}");
+        }
+        assert_ne!(normalize_tex_for_compare(r"x^{\prime}"), normalize_tex_for_compare("x'"));
+    }
 
     #[test]
     fn extracts_equations_tags_and_named_items_with_section_paths() {

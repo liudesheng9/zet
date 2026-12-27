@@ -204,11 +204,13 @@ fn topic_survey(p: &Params) -> Result<i32> {
     let mut sb = Sb::new();
     sb.line("# 主题调查").blank();
     sb.line(format!("调查的主题：{} 个；代理工作区共有 {} 个主题。", topics.len(), trees.len())).blank();
-    sb.line("## 1. 调查的主题").blank();
-    sb.line("| 主题 | 名称 | 卡数 |").line("| --- | --- | --- |");
-    for t in &topics {
-        let locked = if ps::truthy(&t["locked"]) { "（已锁定）" } else { "" };
-        sb.line(format!("| `{}` | {}{locked} | {} |", field(t, "root"), field(t, "title"), field(t, "size")));
+    if !topics.is_empty() {
+        sb.line("## 1. 调查的主题").blank();
+        sb.line("| 主题 | 名称 | 卡数 |").line("| --- | --- | --- |");
+        for t in &topics {
+            let locked = if ps::truthy(&t["locked"]) { "（已锁定）" } else { "" };
+            sb.line(format!("| `{}` | {}{locked} | {} |", field(t, "root"), field(t, "title"), field(t, "size")));
+        }
     }
     if let Some(map) = locks.as_object().filter(|m| !m.is_empty()) {
         sb.blank().line("## 1b. 已锁定的主题（只读：不能合并，卡不能移出或移入）").blank();
@@ -217,10 +219,8 @@ fn topic_survey(p: &Params) -> Result<i32> {
             sb.line(format!("- `{}` {}（Lock {}）", pstr(t, "root"), pstr(t, "title"), ps::s(&entry["lock_id"])));
         }
     }
-    sb.blank().line("## 2. 可能重复的主题").blank();
-    if pairs.is_empty() {
-        sb.line("没有。");
-    } else {
+    if !pairs.is_empty() {
+        sb.blank().line("## 2. 可能重复的主题").blank();
         sb.line("| 主题 A | 主题 B | 标题相似度 | 一个名称包含另一个 | 两者之间的链接 |").line("| --- | --- | --- | --- | --- |");
         for x in &pairs {
             sb.line(format!(
@@ -237,18 +237,14 @@ fn topic_survey(p: &Params) -> Result<i32> {
             ));
         }
     }
-    sb.blank().line(format!("## 3. 小主题（不超过 {} 张卡）", p.small)).blank();
-    if small.is_empty() {
-        sb.line("没有。");
-    } else {
+    if !small.is_empty() {
+        sb.blank().line(format!("## 3. 小主题（不超过 {} 张卡）", p.small)).blank();
         for t in &small {
             sb.line(format!("- `{}` {}（{} 张）", field(t, "root"), field(t, "title"), field(t, "size")));
         }
     }
-    sb.blank().line("## 4. 可能放错主题的卡（链接更多地指向另一个主题）").blank();
-    if moves.is_empty() {
-        sb.line("没有。");
-    } else {
+    if !moves.is_empty() {
+        sb.blank().line("## 4. 可能放错主题的卡（链接更多地指向另一个主题）").blank();
         for x in &moves {
             sb.line(format!(
                 "- `{}` {}：在主题 {}，链接主题 {} {} 次、本主题 {} 次",
@@ -376,6 +372,55 @@ fn duplicate_pairs(p: &Params, topics: &[Value], trees: &[Value], mine: &CiMap<V
     Ok(pairs)
 }
 
+/// The book context and open audit evidence the decision job can read directly from the survey.
+fn book_context(sb: &mut Sb, manifest: &Value, cards: &[Value], faults: &[String]) {
+    let groups = ps::each(prop(manifest, "groups"));
+    if groups.iter().any(|g| !ps::each(&g["headings"]).is_empty()) {
+        sb.line("## Sections").blank();
+        for group in groups {
+            let anchor = pstr(group, "anchor");
+            for heading in ps::each(&group["headings"]) {
+                sb.line(format!("- `{anchor}` {}", ps::s(heading)));
+            }
+        }
+        sb.blank();
+    }
+
+    let principal: Vec<&Value> = ["finding", "argument", "idea"].into_iter()
+        .flat_map(|category| {
+            cards.iter().filter(move |card| {
+                field(card, "category") == category && !pstr(card, "title").is_empty()
+            }).take(12)
+        })
+        .collect();
+    if !principal.is_empty() {
+        sb.line("## Principal Findings and arguments").blank();
+        for card in principal {
+            sb.line(format!("- `{}` {}", field(card, "address"), pstr(card, "title")));
+        }
+        sb.blank();
+    }
+
+    let issues = faults.iter().filter_map(|fault| fault.split_once(' '))
+        .filter(|(address, issue)| !address.is_empty() && !issue.contains("(advisory)"));
+    for (index, (address, issue)) in issues.take(16).enumerate() {
+        if index == 0 {
+            sb.line("## Unresolved audit issues").blank();
+        }
+        let mut chars = issue.chars();
+        let mut excerpt: String = chars.by_ref().take(200).collect();
+        if chars.next().is_some() {
+            excerpt.push('…');
+        }
+        let source = cards.iter().find(|card| card["address"].as_str() == Some(address))
+            .and_then(|card| card["body"].as_str())
+            .and_then(|body| body.lines().rev().find(|line| line.starts_with("来源：")));
+        let locator = source.filter(|_| !excerpt.contains("来源："))
+            .map(|line| format!(" · {}", line.chars().take(120).collect::<String>())).unwrap_or_default();
+        sb.line(format!("- `{address}` {excerpt}{locator}"));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn survey(
     p: &Params,
@@ -464,12 +509,15 @@ fn survey(
         pairs_of(&book["cards_by_category"])
     ))
     .blank();
-    sb.line("## 1. The book's Topics").blank();
-    sb.line("| Topic | Title | Cards | of the book |").line("| --- | --- | --- | --- |");
-    let mut by_cards = topics.clone();
-    ps::ps_sort(&mut by_cards, |x, y| (-x["book_cards"].as_i64().unwrap_or(0)).cmp(&-y["book_cards"].as_i64().unwrap_or(0)));
-    for t in &by_cards {
-        sb.line(format!("| `{}` | {} | {} | {} |", field(t, "root"), field(t, "title"), field(t, "size"), field(t, "book_cards")));
+    book_context(&mut sb, manifest, cards, faults);
+    if !topics.is_empty() {
+        sb.blank().line("## 1. The book's Topics").blank();
+        sb.line("| Topic | Title | Cards | of the book |").line("| --- | --- | --- | --- |");
+        let mut by_cards = topics.clone();
+        ps::ps_sort(&mut by_cards, |x, y| (-x["book_cards"].as_i64().unwrap_or(0)).cmp(&-y["book_cards"].as_i64().unwrap_or(0)));
+        for t in &by_cards {
+            sb.line(format!("| `{}` | {} | {} | {} |", field(t, "root"), field(t, "title"), field(t, "size"), field(t, "book_cards")));
+        }
     }
     // A Locked tree stays readable and its Cards may be linked, but no organize plan changes it
     // (R332): name it before the decisions are written.
@@ -486,8 +534,8 @@ fn survey(
             ));
         }
     }
-    sb.blank().line("## 2. Duplicate candidates").blank();
     if !pairs.is_empty() {
+        sb.blank().line("## 2. Duplicate candidates").blank();
         sb.line("| Topic A | Topic B | similarity | one inside the other | Links between |").line("| --- | --- | --- | --- | --- |");
         for x in &pairs {
             sb.line(format!(
@@ -503,16 +551,12 @@ fn survey(
                 field(x, "links")
             ));
         }
-    } else {
-        sb.line("None.");
     }
-    sb.blank().line(format!("## 3. Small Topics (≤ {} Cards)", p.small)).blank();
     if !small_topics.is_empty() {
+        sb.blank().line(format!("## 3. Small Topics (≤ {} Cards)", p.small)).blank();
         for t in &small_topics {
             sb.line(format!("- `{}` {} ({} Cards)", field(t, "root"), field(t, "title"), field(t, "size")));
         }
-    } else {
-        sb.line("None.");
     }
     sb.blank().line("## 4. Card merge proposals").blank();
     if !proposals.is_empty() {
@@ -638,6 +682,105 @@ mod tests {
             "Key/1|a I3 no source line: no Link to [[Key]] or one of its anchors".to_string(),
         ];
         assert!(audit_merge_proposals(&faults).is_empty(), "{:?}", audit_merge_proposals(&faults));
+    }
+
+    #[cfg(windows)]
+    fn render_book_survey(
+        manifest: &Value,
+        book: &Value,
+        cards: &[Value],
+        faults: &[String],
+        trees: &[Value],
+        locks: Value,
+    ) -> (String, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().to_str().unwrap().to_string();
+        let params = Params {
+            staging: work.clone(),
+            topics: String::new(),
+            work,
+            notes: String::new(),
+            similar: 0.5,
+            cross_links: 4,
+            small: 3,
+        };
+        let audit = json!({ "workspace": { "broken_links": 1, "hubs": { "missing": 2 } } });
+        let status = survey(&params, manifest, "paper2026", &audit, book, cards, faults, trees, locks).unwrap();
+        assert_eq!(status, 0);
+        let text = std::fs::read_to_string(dir.path().join("survey.md")).unwrap();
+        let data = common::read_json(&ps::join(&params.work, "survey.json")).unwrap();
+        (text, data)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn book_survey_renders_the_ordered_outline_principal_cards_and_located_issues() {
+        let manifest = json!({
+            "citation_key": "paper2026",
+            "book_title": "Evidence on Market Entry",
+            "groups": [
+                { "n": 1, "anchor": "paper2026/1", "headings": ["Z. Research question", "Z.1 Sample frame"] },
+                { "n": 2, "anchor": "paper2026/2", "headings": ["A. Identification", "A.1 Robustness"] }
+            ]
+        });
+        let book = json!({
+            "cards": 2, "cards_by_category": { "finding": 1, "idea": 1 },
+            "topics": { "list": [] }, "style": { "faults": 1 }, "broken_links": 0
+        });
+        let cards = [
+            json!({
+                "address": "paper2026/1|a", "tree": "paper2026", "book": "paper2026",
+                "category": "idea", "type": "idea", "title": "Entry costs explain regional differences",
+                "body": "较高的进入成本限制了竞争。\n\n来源：[[paper2026/1]] §1"
+            }),
+            json!({
+                "address": "paper2026/2|a", "tree": "paper2026", "book": "paper2026",
+                "category": "finding", "type": "finding", "title": "The entry effect persists after matching",
+                "body": "结果：配对后仍可观测到进入效应。\n局限：尚未核实样本流失率。\n来源：[[paper2026/2]] §2.3"
+            }),
+        ];
+        let faults = [format!(
+            "paper2026/2|a C3 尚未核实样本流失率（来源：§2.3） {} Fault detail beyond the excerpt.",
+            "Supplemental audit detail. ".repeat(40)
+        )];
+        let (markdown, _) = render_book_survey(&manifest, &book, &cards, &faults, &[], json!({}));
+        let mut previous = 0;
+        for heading in ["Evidence on Market Entry", "Z. Research question", "Z.1 Sample frame", "A. Identification", "A.1 Robustness"] {
+            let index = markdown.find(heading).unwrap_or_else(|| panic!("missing {heading}:\n{markdown}"));
+            assert!(index > previous, "out-of-order title or section {heading}:\n{markdown}");
+            previous = index;
+        }
+        for title in ["Entry costs explain regional differences", "The entry effect persists after matching"] {
+            assert!(markdown.contains(title), "missing principal card {title}:\n{markdown}");
+        }
+        assert!(markdown.lines().any(|line| {
+            line.contains("尚未核实样本流失率") && line.contains("paper2026/2|a") && line.contains("§2.3")
+        }), "the unresolved issue needs its card address and source locator:\n{markdown}");
+        assert!(!markdown.contains("Fault detail beyond the excerpt."), "{markdown}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn book_survey_omits_empty_topic_sections_and_preserves_lock_notices_and_json() {
+        let manifest = json!({ "citation_key": "paper2026", "book_title": "Evidence on Market Entry", "groups": [] });
+        let book = json!({ "cards": 0, "topics": { "list": [] }, "broken_links": 0 });
+        let trees = [json!({ "tree": "9", "root": "9/0", "title": "另一个主题", "count": 5, "locked": true })];
+        let locks = json!({ "9": { "tree": "9", "lock_id": "lock-9", "since": "2026-12-20" } });
+        let (markdown, data) = render_book_survey(&manifest, &book, &[], &[], &trees, locks.clone());
+        assert!(markdown.lines().any(|line| {
+            line.contains("9/0") && line.contains("另一个主题") && line.contains("lock-9")
+        }), "the locked Topic notice must still name the Topic and its lock:\n{markdown}");
+        let expected = json!({
+            "key": "paper2026", "title": "Evidence on Market Entry",
+            "topics": [], "pairs": [], "small": [], "proposals": [], "models": [], "notes": [],
+            "broken_links": 0, "hubs_missing": 2, "locks": locks
+        });
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(data.get(field), Some(value), "survey.json field {field}");
+        }
+        for empty_section in ["The book's Topics", "| Topic | Title |", "Duplicate candidates", "Small Topics"] {
+            assert!(!markdown.contains(empty_section), "unexpected empty Topic section {empty_section}:\n{markdown}");
+        }
     }
 
     #[test]

@@ -344,11 +344,14 @@ switch ($Step) {
         $report = $r.json.report
         # Not `$models`: the `-Models` parameter's type constraint also holds for a local of the same name.
         $reportRows = @($report.models | Where-Object { $_ })
-        Reply @{
+        $closeReply = @{
             ok = $true; step = 'close'; jobs = @($r.json.jobs).Count; faults = [int]$r.json.faults
             unowned = @($r.json.unowned | Where-Object { $_ }).Count; report_models = $reportRows.Count
             statuses = (Status-List $reportRows); file = $file
-        } @{ report = $report; close = $r.json }
+        }
+        if ($r.json.rereview -and [int]$r.json.rereview -gt 0) { $closeReply.rereview = [int]$r.json.rereview }
+        if ($r.json.pending_reviews -and [int]$r.json.pending_reviews -gt 0) { $closeReply.pending_reviews = [int]$r.json.pending_reviews }
+        Reply $closeReply @{ report = $report; close = $r.json }
     }
     'report' {
         Renew

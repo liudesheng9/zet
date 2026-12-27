@@ -336,7 +336,7 @@ fn an_empirical_model_is_briefed_planned_built_reviewed_and_checked() {
     let setting = std::fs::read_to_string(work.join(&slug).join("setting.md")).unwrap();
     assert!(setting.contains("# 本模型（实证模型）") && setting.contains("| Log(Employment) | 0.014***(0.003) | 0.012***(0.003) |"), "{setting}");
 
-    // 4. Review: one evidence review job in the model's conversation, each card with its source lines.
+    // 4. Review: one independent evidence review job, each card with its source lines.
     let review = ok_json(&zt.digest(&["model", "-Step", "review", "-Work", w, "-Staging", st]), "review");
     let jobs = review["jobs"].as_array().expect("review jobs");
     assert_eq!(jobs.len(), 1, "{review}");
@@ -347,6 +347,9 @@ fn an_empirical_model_is_briefed_planned_built_reviewed_and_checked() {
     assert!(jobs[0]["then"].is_null(), "ten cards fit one message");
     let review_text = job_text(&work, jobs[0]["id"].as_str().unwrap());
     assert_eq!(review_text.matches("## [[").count(), 10, "{review_text}");
+    let receipt = json!({"checked": 10, "fixed": 0, "open": 0, "notes": ""});
+    std::fs::write(jobs[0]["output"].as_str().expect("empirical receipt path"), receipt.to_string()).unwrap();
+    ok_json(&zt.digest(&["model", "-Step", "review-audit", "-Work", w, "-Staging", st]), "review-audit");
 
     // 5. Close: a number the source does not hold goes back to the writer as a 修正 note.
     let wrong = body.replace("- 标准误：0.003。", "- 标准误：0.009。").replace("待写\n\n**量级**", "规模大的企业更常要求社交技能。\n\n**量级**");
@@ -364,14 +367,7 @@ fn an_empirical_model_is_briefed_planned_built_reviewed_and_checked() {
     assert!(notes.contains("数字核对：这张卡的数字 .009"), "{close}\n{notes}");
 }
 
-/// An empirical model with more than twelve cards reviews in messages of twelve (`then`).
-#[test]
-fn an_evidence_review_of_many_cards_sends_messages_of_twelve() {
-    let Some(program) = zt_program() else {
-        eprintln!("skipped: no zt binary");
-        return;
-    };
-    let zt = Zt::new(program);
+fn build_empirical_model_with_fifteen_parts(zt: &Zt) -> (PathBuf, PathBuf, String) {
     let staged = staging(zt._dir.path(), "Key");
     let mut mcp = zt.mcp();
     mcp.call("create_literature", json!({"bibtex": "@book{Key, title={Test Book}}", "body": "一本测试书。"}));
@@ -393,6 +389,20 @@ fn an_evidence_review_of_many_cards_sends_messages_of_twelve() {
     }
     std::fs::write(work.join(&slug).join("plan.json"), serde_json::to_string_pretty(&p).unwrap()).unwrap();
     ok_json(&zt.digest(&["model", "-Step", "apply", "-Work", w, "-Staging", st]), "apply");
+    (staged, work, model)
+}
+
+/// An empirical model with more than twelve cards gets independent jobs of at most twelve.
+#[test]
+fn an_evidence_review_of_many_cards_sends_messages_of_twelve() {
+    let Some(program) = zt_program() else {
+        eprintln!("skipped: no zt binary");
+        return;
+    };
+    let zt = Zt::new(program);
+    let (staged, work, _) = build_empirical_model_with_fifteen_parts(&zt);
+    let w = work.to_str().unwrap();
+    let st = staged.to_str().unwrap();
     let review = ok_json(&zt.digest(&["model", "-Step", "review", "-Work", w, "-Staging", st]), "review");
     // Pilot 2026-11-09: six sequential messages took 19 of the model's 35 minutes, and each later message
     // re-read the whole conversation. Every twelve cards are now a job of their own, run side by side.
@@ -405,4 +415,85 @@ fn an_evidence_review_of_many_cards_sends_messages_of_twelve() {
     assert_eq!(allow(&jobs[1]).lines().count(), 3);
     let second = job_text(&work, jobs[1]["id"].as_str().unwrap());
     assert!(second.contains("第 2 组，共 2 组"), "{second}");
+}
+
+#[test]
+fn empirical_review_jobs_register_receipts_before_the_model_is_reviewed() {
+    let Some(program) = zt_program() else {
+        eprintln!("skipped: no zt binary");
+        return;
+    };
+    let zt = Zt::new(program);
+    let (staged, work, model) = build_empirical_model_with_fifteen_parts(&zt);
+    let w = work.to_str().unwrap();
+    let st = staged.to_str().unwrap();
+    let state_path = work.join("state.json");
+    let review = ok_json(&zt.digest(&["model", "-Step", "review", "-Work", w, "-Staging", st]), "review");
+    let jobs = review["jobs"].as_array().expect("review jobs");
+    assert_eq!(jobs.len(), 2, "{review}");
+    let scheduled = read_json(&state_path);
+    assert_ne!(scheduled["models"][&model]["status"], "reviewed", "{scheduled}");
+    let pending = scheduled["pending_reviews"].as_array().expect("pending empirical receipts");
+    assert_eq!(pending.len(), jobs.len(), "{scheduled}");
+
+    let mut assigned = std::collections::BTreeSet::new();
+    for (job, size) in jobs.iter().zip([12, 3]) {
+        let id = job["id"].as_str().unwrap();
+        let packet = pending.iter().find(|p| p["id"] == id).expect("saved assignment");
+        assert_eq!(job["review_kind"], "empirical");
+        assert_eq!(job["model"], model.as_str());
+        for field in ["model", "review_kind", "output", "addresses", "allow"] {
+            assert_eq!(job[field], packet[field], "{field}: {packet}");
+        }
+        assert!(!packet["round"].is_null(), "{packet}");
+        assert_eq!(packet["changed"], false, "{packet}");
+
+        let file = job["files"].as_array().unwrap().last().unwrap().as_str().unwrap();
+        assert_eq!(packet["file"], file);
+        let output = job["output"].as_str().expect("receipt path");
+        assert_eq!(Path::new(output), Path::new(file).with_extension("json").as_path());
+        let stem = Path::new(output).file_stem().unwrap().to_str().unwrap();
+        let sequence = stem.strip_prefix("job-e").expect("empirical receipt filename");
+        assert!(sequence.len() >= 2 && sequence.bytes().all(|b| b.is_ascii_digit()), "{output}");
+        assert!(
+            std::fs::read_to_string(file).unwrap().lines().any(|line| line.strip_prefix("结果文件: ") == Some(output)),
+            "{file} must identify its receipt output",
+        );
+
+        let addresses: Vec<&str> = job["addresses"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        let ids = packet["ids"].as_array().unwrap();
+        assert_eq!(addresses.len(), size);
+        assert_eq!(ids.len(), size);
+        let allow = std::fs::read_to_string(job["allow"].as_str().unwrap()).unwrap();
+        assert_eq!(allow.lines().collect::<Vec<_>>(), addresses);
+        for (plan_id, address) in ids.iter().zip(addresses) {
+            let plan_id = plan_id.as_str().unwrap();
+            assert_eq!(scheduled["models"][&model]["ids"][plan_id], address);
+            assert!(assigned.insert(address), "address assigned twice: {address}");
+        }
+    }
+
+    let audit = || zt.digest(&["model", "-Step", "review-audit", "-Work", w, "-Staging", st]);
+    let missing = audit();
+    assert!(!missing.status.success(), "audit accepted missing receipts");
+    assert_eq!(last_json(&missing)["ok"], false);
+    let failed = read_json(&state_path);
+    assert_eq!(failed["pending_reviews"], scheduled["pending_reviews"]);
+    assert_eq!(failed["reviews"], scheduled["reviews"]);
+    assert_ne!(failed["models"][&model]["status"], "reviewed");
+
+    for job in jobs {
+        let checked = job["addresses"].as_array().unwrap().len();
+        let receipt = json!({"checked": checked, "fixed": 0, "open": 0, "notes": ""});
+        std::fs::write(job["output"].as_str().unwrap(), receipt.to_string()).unwrap();
+    }
+    let audited = ok_json(&audit(), "review-audit");
+    assert_eq!(audited["ok"], true);
+    let accepted = read_json(&state_path);
+    assert_eq!(accepted["pending_reviews"], json!([]));
+    assert_eq!(accepted["models"][&model]["status"], "reviewed");
+    assert_eq!(
+        accepted["reviews"],
+        json!(jobs.iter().map(|job| &job["output"]).collect::<Vec<_>>()),
+    );
 }

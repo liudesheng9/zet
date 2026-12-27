@@ -87,7 +87,7 @@ fn defined(plan: &Value) -> BTreeSet<String> {
 /// The empirical plan faults (proposal §8.3). `tables` is the model's `tables.json`, when the
 /// brief wrote one; a cell is then checked against it.
 pub(crate) fn plan_faults(plan: &Value, tables: Option<&Value>) -> Vec<String> {
-    let mut faults = Vec::new();
+    let mut faults = super::formal::plan_control_char_faults(plan);
     let named = designs(plan);
     if named.is_empty() {
         faults.push(format!("design is missing: one of {}", DESIGNS.join(", ")));
@@ -747,6 +747,40 @@ mod tests {
     #[test]
     fn a_well_formed_empirical_plan_has_no_fault() {
         assert_eq!(plan_faults(&plan(), Some(&tables())), Vec::<String>::new());
+    }
+
+    #[test]
+    fn empirical_plan_reports_each_decoded_tex_control_as_an_equation_fault() {
+        let equation = r"Social_{ft} = \frac{\beta}{2} \times X_{ft} + \theta + \varepsilon_{ft} \text{ if } X_{ft} > 0 \tag{1}";
+        let mut clean = plan();
+        clean["variables"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([r"$\theta$", "阈值", "", "", "S0"]));
+        clean["parts"][4]["equation"] = json!(equation);
+        let tables = tables();
+        assert_eq!(plan_faults(&clean, Some(&tables)), Vec::<String>::new());
+
+        let mut missed = Vec::new();
+        for (command, decoded) in [
+            (r"\beta", "\u{0008}eta"),
+            (r"\frac", "\u{000C}rac"),
+            (r"\text", "\u{0009}ext"),
+            (r"\tag", "\u{0009}ag"),
+            (r"\theta", "\u{0009}heta"),
+            (r"\times", "\u{0009}imes"),
+        ] {
+            let mut damaged = clean.clone();
+            damaged["parts"][4]["equation"] = json!(equation.replace(command, decoded));
+            let faults = plan_faults(&damaged, Some(&tables));
+            if !faults
+                .iter()
+                .any(|fault| fault.contains("S0") && fault.contains("equation"))
+            {
+                missed.push(format!("{command} decoded to {decoded:?}: {faults:?}"));
+            }
+        }
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
     }
 
     #[test]

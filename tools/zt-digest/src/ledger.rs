@@ -1988,7 +1988,8 @@ pub(crate) fn register_term_cards(tx: &Transaction, plan: &Value) -> Result<Valu
     // superseded under its owner: a new revision waits for it to settle.
     let older: Vec<(String, String)> = {
         let mut statement = tx.prepare(
-            "SELECT id,state FROM units WHERE layer='termcards' AND revision<?1 AND state NOT IN ('done','failed') ORDER BY revision,id",
+            "SELECT id,state FROM units WHERE layer='termcards' AND revision<?1 AND state != 'done'
+               AND (state != 'failed' OR json_extract(fault_json,'$.code') = 'plan_stale') ORDER BY revision,id",
         )?;
         statement
             .query_map([revision], |row| {
@@ -2119,7 +2120,8 @@ pub(crate) fn cited_cards_register(p: &Prepared, plan: &Value) -> Result<Value> 
     // claim that is still running is not superseded under its owner.
     let older: Vec<(String, String)> = {
         let mut statement = tx.prepare(
-            "SELECT id,state FROM units WHERE layer='citedcards' AND revision<?1 AND state NOT IN ('done','failed') ORDER BY revision,id",
+            "SELECT id,state FROM units WHERE layer='citedcards' AND revision<?1 AND state != 'done'
+               AND (state != 'failed' OR json_extract(fault_json,'$.code') = 'plan_stale') ORDER BY revision,id",
         )?;
         statement
             .query_map([revision], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
@@ -8349,9 +8351,43 @@ fn dependency_ready(condition: &str, state: &str) -> bool {
 }
 
 /// Dependency waiting consumes no attempt. Aggregates wait for their explicit enumeration barrier.
+fn supersede_stale_failed_plan_units(tx: &Transaction) -> Result<()> {
+    // Older failed termcards/citedcards units replaced by a newer plan revision (e.g. after
+    // plan_stale failed book@1 before revision 2 registered) are superseded history, not open
+    // run failures.
+    let stale_failed: Vec<(String, String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT u.id, b.id, b.revision
+             FROM units u
+             JOIN units b ON b.layer = u.layer AND b.logical_key = 'book'
+              AND b.revision = (SELECT MAX(revision) FROM units WHERE layer = u.layer AND logical_key = 'book')
+             WHERE u.layer IN ('termcards', 'citedcards')
+               AND u.state = 'failed'
+               AND u.revision < b.revision
+               AND json_extract(u.fault_json, '$.code') = 'plan_stale'
+             ORDER BY u.revision, u.id",
+        )?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (unit, successor, rev) in stale_failed {
+        tx.execute(
+            "UPDATE units SET state='failed',owner=NULL,lease_until=NULL,retry_after=NULL,fault_class='operator',fault_json=?2 WHERE id=?1",
+            params![unit, canon::canonical_json(&json!({
+                "code": "superseded",
+                "by": successor,
+                "cause": "a newer plan revision replaced this older failed revision",
+            }))],
+        )?;
+        event(tx, &unit, None, None, "superseded", &json!({"by": successor, "plan_revision": rev}))?;
+    }
+    Ok(())
+}
+
 fn reconcile(tx: &Transaction, now: i64) -> Result<()> {
     check_dependency_cycles(tx)?;
     close_enumerations(tx)?;
+    supersede_stale_failed_plan_units(tx)?;
     let mut current = tx.prepare(
         "SELECT id FROM units WHERE state IN ('registered','ready','blocked','retry') ORDER BY id",
     )?.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
@@ -14340,7 +14376,10 @@ fn link_start(p: &Prepared, zt: &mut Zt, number: u64, token: i64) -> Result<Valu
     } else {
         None
     };
-    let cards = zt.cards(&owned, "text")?;
+    let (cards, owned_identity) = zt.cards_with_identity(&owned, "text")?;
+    if owned_identity.as_ref() != Some(&p.contract["archive_identity"]) {
+        bail!("archive_identity_mismatch: Link start owned Cards differ from the prepared archive");
+    }
     let mut fingerprints: BTreeMap<String, String> = BTreeMap::new();
     for card in &cards.cards {
         fingerprints.insert(
@@ -14348,12 +14387,40 @@ fn link_start(p: &Prepared, zt: &mut Zt, number: u64, token: i64) -> Result<Valu
             crate::calls::authored_fingerprint(card),
         );
     }
+    let mut candidate_addresses = Vec::new();
+    if !empty && let Some(by_gap) = gap_value["candidates"].as_object() {
+        let mut seen: BTreeSet<_> = owned.iter().map(|at| ps::key(at)).collect();
+        for addresses in by_gap.values() {
+            for address in addresses.as_array().context("Link gap candidates must be an array")? {
+                let address = address.as_str().filter(|at| !at.trim().is_empty())
+                    .context("Link gap candidate has no address")?;
+                if seen.insert(ps::key(address)) {
+                    candidate_addresses.push(address.to_owned());
+                }
+            }
+        }
+    }
+    let candidate_cards = if candidate_addresses.is_empty() {
+        Vec::new()
+    } else {
+        let (candidates, identity) = zt.cards_with_identity(&candidate_addresses, "text")?;
+        if identity != owned_identity {
+            bail!("archive_identity_mismatch: Link candidates differ from the owned Cards");
+        }
+        if candidates.archive_revision != cards.archive_revision {
+            bail!("read_view_changed: Link candidates differ from the owned Cards");
+        }
+        candidates.cards
+    };
     let view = zt.archive_view()?;
     if view["archive_identity"] != p.contract["archive_identity"] {
         bail!("archive_identity_mismatch: Link start archive identity changed");
     }
     if view["archive_revision"].as_u64() != Some(cards.archive_revision) {
         bail!("read_view_changed: Link start facts");
+    }
+    if !candidate_cards.is_empty() {
+        crate::prepare::write_link_candidate_appendix(&gap_doc, &candidate_cards)?;
     }
     let self_check = format!(
         "zt-digest link-finish -Out \"{}\" -Group {number} -Token {token} -Draft \"{}\" -CheckOnly",
@@ -16361,16 +16428,17 @@ fn structure_lines(body: &str) -> Vec<String> {
     out
 }
 
-/// Validates any unconsumed formal review artifact recorded in `compiler["pending_reviews"]`
-/// for `header`: missing/malformed files, omitted/unexpected addresses, or non-`ok` verdicts refuse
-/// (`require_files: false` skips absent files for backward compatibility with test fixtures, while
-/// always validating any review artifact that exists on disk).
+/// Empirical assignments must already be consumed, with their accepted receipts still on disk.
+/// Formal review keeps its verdict-array checks and allows missing files when `require_files` is false.
 fn validate_pending_reviews(compiler: &Value, header: &str, require_files: bool) -> Result<()> {
     for pending in list(&compiler["pending_reviews"]) {
         if !ps::eq(&s(&pending["model"]), header) {
             continue;
         }
         let output = s(&pending["output"]);
+        if pending["review_kind"] == "empirical" {
+            bail!("unconsumed empirical review assignment for `{header}`: {output}; run review-audit");
+        }
         let expected: Vec<String> = list(&pending["addresses"])
             .into_iter()
             .map(s)
@@ -16414,6 +16482,76 @@ fn validate_pending_reviews(compiler: &Value, header: &str, require_files: bool)
                 bail!("pending formal review omitted assigned address `{exp}` in {output}");
             }
         }
+    }
+    let entry = &compiler["models"][header];
+    if ps::eq(&s(&entry["level"]), "empirical")
+        || entry["steps"]["review"].get("empirical_packets").is_some()
+    {
+        validate_empirical_review_packets(entry, header)?;
+    }
+    Ok(())
+}
+
+fn validate_empirical_review_packets(entry: &Value, header: &str) -> Result<()> {
+    let packets = entry["steps"]["review"]["empirical_packets"].as_array()
+        .with_context(|| format!("missing accepted empirical review packets for `{header}`"))?;
+    let ids = entry["ids"].as_object()
+        .with_context(|| format!("missing empirical part map for `{header}`"))?;
+    let owned: BTreeSet<_> = ids.values().filter_map(Value::as_str)
+        .filter(|address| own_part(header, address)).collect();
+    let mut initial = BTreeSet::new();
+    let mut outputs = BTreeSet::new();
+
+    for packet in packets {
+        let output = field(packet, "output")?;
+        if !outputs.insert(output) {
+            bail!("duplicate accepted empirical receipt for `{header}`: {output}");
+        }
+        let changed = packet["changed"].as_bool()
+            .with_context(|| format!("empirical packet has no boolean changed flag: {output}"))?;
+        let (Some(part_ids), Some(addresses)) = (packet["ids"].as_array(), packet["addresses"].as_array()) else {
+            bail!("empirical packet must record ids and addresses: {output}");
+        };
+        if part_ids.is_empty() || part_ids.len() != addresses.len() {
+            bail!("empirical packet has inconsistent ids and addresses: {output}");
+        }
+        let mut assigned = BTreeSet::new();
+        let mut assigned_ids = BTreeSet::new();
+        for (id, address) in part_ids.iter().zip(addresses) {
+            let (Some(id), Some(address)) = (id.as_str(), address.as_str()) else {
+                bail!("empirical packet has an invalid id or address: {output}");
+            };
+            if !assigned_ids.insert(id) || !owned.contains(address)
+                || ids.get(id).and_then(Value::as_str) != Some(address)
+            {
+                bail!("empirical packet has a duplicate id or invalid part binding `{id}` at `{address}`: {output}");
+            }
+            assigned.insert(address);
+        }
+
+        let receipt = util::read_json(output)
+            .with_context(|| format!("invalid accepted empirical review receipt for `{header}`: {output}"))?;
+        if receipt.get("notes").and_then(Value::as_str).is_none() {
+            bail!("empirical review receipt notes must be a string: {output}");
+        }
+        let (Some(checked), Some(fixed), Some(open)) = (
+            receipt["checked"].as_u64(), receipt["fixed"].as_u64(), receipt["open"].as_u64(),
+        ) else {
+            bail!("empirical review counts must be nonnegative integers: {output}");
+        };
+        if checked != assigned.len() as u64 || open != 0 || fixed > checked {
+            bail!("empirical review receipt does not close all {} assigned Cards: {output}", assigned.len());
+        }
+        if !changed {
+            for address in assigned {
+                if !initial.insert(address) {
+                    bail!("duplicate initial empirical review coverage of `{address}` for `{header}`");
+                }
+            }
+        }
+    }
+    if let Some(address) = owned.difference(&initial).next() {
+        bail!("initial empirical review omitted owned part `{address}` for `{header}`");
     }
     Ok(())
 }
@@ -16585,6 +16723,7 @@ fn model_evidence_with_cache(
         bail!("the last report names unwritten parts; report again after the fill");
     }
     let formal_model_from_state = crate::model::formal::is_formal_model(&plan, truthy(&entry["math_unit"]));
+    let empirical = ps::eq(&s(&plan["level"]), "empirical");
     let derived = plan_parts.iter().any(|part| truthy(&part["derive"]));
     let derive_evidence = entry["steps"]["derive"].is_object()
         || (entry["steps"]["resume"]["round"] == json!("derive"));
@@ -16593,6 +16732,15 @@ fn model_evidence_with_cache(
     }
     if (derived || formal_model_from_state) && !entry["steps"]["review"].is_object() {
         bail!("missing review evidence: the plan has Derivation parts or is a Level 2 formal model, but review was not commanded");
+    }
+    if empirical {
+        let review = &entry["steps"]["review"];
+        if !review.is_object() {
+            bail!("missing review evidence: empirical model `{header}` requires a review step");
+        }
+        if !review["empirical_packets"].is_array() {
+            bail!("missing accepted empirical review packets for `{header}`");
+        }
     }
     validate_pending_reviews(&compiler, header, strict_review)?;
     validate_rereview(&compiler, header)?;
@@ -25517,6 +25665,157 @@ mod term_completion_tests {
     }
 
     #[test]
+    fn a_new_plan_revision_and_reconcile_supersede_prior_failed_plan_stale_book_unit() {
+        let old = |id: &str| json!({"schema_version":1,"kind":"cited_cards_job","book":"K","plan_revision":1,"plan_hash":"h1","job":{"id":id,"rows":[1]}});
+        let old_book = json!({"schema_version":1,"kind":"cited_cards_book","book":"K","plan_revision":1,"plan_hash":"h1","rows":1});
+        let fixture = fixture(&[("citedcards/t001@1", old("t001")), ("citedcards/book@1", old_book)]);
+        let conn = connect(&fixture.out.join("ledger.sqlite3"), true).unwrap();
+        conn.execute(
+            "UPDATE units SET state='failed',owner=NULL,lease_until=NULL,fault_class='content',fault_json=?1 WHERE id='citedcards/book@1'",
+            [r#"{"code":"plan_stale","cause":"plan_stale"}"#],
+        ).unwrap();
+        conn.execute(
+            "UPDATE units SET state='done',owner=NULL,lease_until=NULL WHERE id='citedcards/t001@1'",
+            [],
+        ).unwrap();
+        drop(conn);
+        let plan = json!({"schema_version":1,"kind":"cited_cards_plan","book":"K","revision":2,"plan_hash":"h2",
+            "jobs":[{"id":"t001","rows":[1]}],"rows":[{"row":1}]});
+        let registered = cited_cards_register(&fixture.prepared(), &plan).unwrap();
+        assert_eq!(registered["superseded"], json!(["citedcards/book@1"]), "{registered}");
+        // Also verify reconcile backfills an already-registered revision 2 whose book@1 stayed failed.
+        let mut conn = connect(&fixture.out.join("ledger.sqlite3"), true).unwrap();
+        conn.execute(
+            "UPDATE units SET fault_class='content',fault_json=?1 WHERE id='citedcards/book@1'",
+            [r#"{"code":"plan_stale","cause":"plan_stale"}"#],
+        ).unwrap();
+        let tx = conn.transaction().unwrap();
+        supersede_stale_failed_plan_units(&tx).unwrap();
+        tx.commit().unwrap();
+        let fault: String = conn.query_row("SELECT fault_json FROM units WHERE id='citedcards/book@1'", [], |r| r.get(0)).unwrap();
+        assert!(fault.contains(r#""code":"superseded""#), "{fault}");
+    }
+
+    #[test]
+    fn term_card_registration_preserves_non_stale_failures() {
+        let fixture = fixture(&[
+            ("termcards/book@1", json!({})),
+            ("termcards/t001@1", json!({})),
+            ("termcards/t002@1", json!({})),
+        ]);
+        let mut conn = connect(&fixture.out.join("ledger.sqlite3"), true).unwrap();
+        let plan = json!({
+            "schema_version":1,"kind":"term_cards_plan","book":{"citation_key":"K"},"revision":2,
+            "plan_hash":"h2","jobs":[{"id":"t001"}],"rows":[],
+        });
+        let tx = conn.transaction().unwrap();
+        let claimed = register_term_cards(&tx, &plan).unwrap_err().to_string();
+        assert!(claimed.contains("still claimed"), "{claimed}");
+        tx.rollback().unwrap();
+        seed_older_plan_failures(&conn, "termcards");
+        for _ in 0..2 {
+            let tx = conn.transaction().unwrap();
+            register_term_cards(&tx, &plan).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_only_stale_plan_failure_was_superseded(&conn, "termcards");
+    }
+
+    #[test]
+    fn cited_card_registration_preserves_non_stale_failures() {
+        let fixture = fixture(&[
+            ("citedcards/book@1", json!({})),
+            ("citedcards/t001@1", json!({})),
+            ("citedcards/t002@1", json!({})),
+        ]);
+        let conn = connect(&fixture.out.join("ledger.sqlite3"), true).unwrap();
+        seed_older_plan_failures(&conn, "citedcards");
+        let plan = json!({
+            "schema_version":1,"kind":"cited_cards_plan","book":"K","revision":2,
+            "plan_hash":"h2","jobs":[{"id":"t001","rows":[1]}],"rows":[{"row":1}],
+        });
+        cited_cards_register(&fixture.prepared(), &plan).unwrap();
+        cited_cards_register(&fixture.prepared(), &plan).unwrap();
+        assert_only_stale_plan_failure_was_superseded(&conn, "citedcards");
+    }
+
+    #[test]
+    fn stale_plan_reconciliation_preserves_other_failures_and_active_claims() {
+        let fixture = fixture(&[
+            ("termcards/book@1", json!({})),
+            ("termcards/t001@1", json!({})),
+            ("termcards/t002@1", json!({})),
+            ("termcards/t003@1", json!({})),
+            ("termcards/book@2", json!({})),
+            ("citedcards/book@1", json!({})),
+            ("citedcards/t001@1", json!({})),
+            ("citedcards/t002@1", json!({})),
+            ("citedcards/t003@1", json!({})),
+            ("citedcards/book@2", json!({})),
+        ]);
+        let mut conn = connect(&fixture.out.join("ledger.sqlite3"), true).unwrap();
+        for layer in ["termcards", "citedcards"] {
+            seed_older_plan_failures(&conn, layer);
+        }
+        for _ in 0..2 {
+            let tx = conn.transaction().unwrap();
+            supersede_stale_failed_plan_units(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+        for layer in ["termcards", "citedcards"] {
+            let claimed: (String, String, i64, bool) = conn.query_row(
+                "SELECT state,owner,claim_token,lease_until>?2 FROM units WHERE id=?1",
+                params![format!("{layer}/t003@1"), now_seconds()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+            assert_eq!(claimed, ("claimed".into(), "writer".into(), 3, true));
+            assert_only_stale_plan_failure_was_superseded(&conn, layer);
+        }
+    }
+
+    const OLDER_PLAN_FAILURES: [(&str, &str, &str); 3] = [
+        ("book", "content", r#"{"code":"plan_stale","cause":"old source list"}"#),
+        ("t001", "content", r#"{"code":"content_error","cause":"unusable draft"}"#),
+        ("t002", "operator", r#"{"code":"apply_failed","cause":"publication refused"}"#),
+    ];
+
+    fn seed_older_plan_failures(conn: &Connection, layer: &str) {
+        for (key, class, fault) in OLDER_PLAN_FAILURES {
+            assert_eq!(conn.execute(
+                "UPDATE units SET state='failed',owner=NULL,lease_until=NULL,fault_class=?2,fault_json=?3 WHERE id=?1",
+                params![format!("{layer}/{key}@1"), class, fault],
+            ).unwrap(), 1);
+        }
+    }
+
+    fn assert_only_stale_plan_failure_was_superseded(conn: &Connection, layer: &str) {
+        for (key, expected_class, expected_fault) in OLDER_PLAN_FAILURES {
+            let unit = format!("{layer}/{key}@1");
+            let (state, class, raw): (String, String, String) = conn.query_row(
+                "SELECT state,fault_class,fault_json FROM units WHERE id=?1",
+                [&unit],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            let events: i64 = conn.query_row(
+                "SELECT count(*) FROM events WHERE unit_id=?1 AND event='superseded'",
+                [&unit],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(state, "failed", "{unit}");
+            if key == "book" {
+                let fault: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(fault["code"], "superseded", "{unit}");
+                assert_eq!(fault["by"], format!("{layer}/book@2"), "{unit}");
+                assert_eq!(events, 1, "{unit}");
+            } else {
+                assert_eq!(raw, expected_fault, "{unit}");
+                assert_eq!(class, expected_class, "{unit}");
+                assert_eq!(events, 0, "{unit}");
+            }
+        }
+    }
+
+    #[test]
     fn a_cited_card_job_completes_from_ready_rows_and_the_book_only_when_complete() {
         let job = json!({"schema_version":1,"kind":"cited_cards_job","book":"K","plan_revision":2,"plan_hash":"h","job":{"id":"t001","rows":[1,2]}});
         let book = json!({"schema_version":1,"kind":"cited_cards_book","book":"K","plan_revision":2,"plan_hash":"h","rows":2});
@@ -26143,6 +26442,10 @@ mod p1_p2_acceleration_tests {
     use super::*;
 
     fn test_prepared() -> (tempfile::TempDir, Prepared) {
+        prepared_with_groups(json!([{"n":1,"anchor":"K/1"}]))
+    }
+
+    fn prepared_with_groups(groups: Value) -> (tempfile::TempDir, Prepared) {
         let dir = tempfile::tempdir().unwrap();
         let out = std::fs::canonicalize(dir.path()).unwrap();
         let contract = json!({
@@ -26153,12 +26456,310 @@ mod p1_p2_acceleration_tests {
             "group_manifest_hash": "def",
             "options": {"no_figures": false},
             "contracts": {},
-            "groups": [{"n": 1, "anchor": "K/1"}],
+            "groups": groups,
         });
         let hash = canon::hash_value(&contract);
         let p = Prepared { out, contract, hash };
         initialize(&p, true).unwrap();
         (dir, p)
+    }
+
+    // As in the Zt pool tests, isolate the child-process environment from other Rust tests.
+    fn with_archive_fixture(name: &str, run: impl FnOnce(&Path, &mut Zt)) {
+        const FIXTURE_ENV: &str = "ZT_DIGEST_W7_ARCHIVE_FIXTURE";
+        if let Some(root) = std::env::var_os(FIXTURE_ENV) {
+            let mut zt = crate::zt::start().unwrap();
+            run(Path::new(&root), &mut zt);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        #[cfg(windows)]
+        let (script, contents) = ("w7-archive.cmd", concat!(
+            "@echo off\r\n",
+            "\"%ZT_DIGEST_W7_TEST_EXE%\" --exact ledger::p1_p2_acceleration_tests::w7_archive_fixture --ignored --nocapture\r\n",
+        ));
+        #[cfg(unix)]
+        let (script, contents) = ("w7-archive", concat!(
+            "#!/bin/sh\n",
+            "exec \"$ZT_DIGEST_W7_TEST_EXE\" --exact ledger::p1_p2_acceleration_tests::w7_archive_fixture --ignored --nocapture\n",
+        ));
+        let shim = dir.path().join(script);
+        std::fs::write(&shim, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let test = format!("ledger::p1_p2_acceleration_tests::{name}");
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", &test, "--nocapture"])
+            .env(FIXTURE_ENV, dir.path())
+            .env("ZT_DIGEST_W7_TEST_EXE", &exe)
+            .env("ZT_CHECK_ZT", &shim)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+
+    #[test]
+    #[ignore = "MCP subprocess fixture"]
+    fn w7_archive_fixture() {
+        use std::io::{self, BufRead, Write};
+        let Some(root) = std::env::var_os("ZT_DIGEST_W7_ARCHIVE_FIXTURE").map(PathBuf::from) else {
+            return;
+        };
+        let mut stdout = io::stdout().lock();
+        for line in io::stdin().lock().lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let Some(id) = request.get("id") else { continue };
+            let result = if request["method"] == "initialize" {
+                json!({"serverInfo":{"version":"w7-fixture"}})
+            } else {
+                let tool = request["params"]["name"].as_str().unwrap();
+                match tool {
+                    "get_cards" => {
+                        let data = util::read_json(&root.join("archive.json")).unwrap();
+                        let addresses = request["params"]["arguments"]["addresses"].as_array().unwrap();
+                        let mut log = std::fs::OpenOptions::new().create(true).append(true)
+                            .open(root.join("reads.jsonl")).unwrap();
+                        writeln!(log, "{}", json!(addresses)).unwrap();
+                        let mut cards = Vec::new();
+                        let mut missing = Vec::new();
+                        let mut view = &data["view"];
+                        for address in addresses {
+                            let at = address.as_str().unwrap();
+                            if at.starts_with("T/") && data["candidate_view"].is_object() {
+                                view = &data["candidate_view"];
+                            }
+                            if let Some(card) = data["cards"].get(at) {
+                                cards.push(card);
+                            } else {
+                                missing.push(at);
+                            }
+                        }
+                        let value = json!({
+                            "archive_revision":view["archive_revision"],
+                            "archive_identity":view["archive_identity"],
+                            "complete":missing.is_empty(),"missing":missing,"cards":cards,
+                        });
+                        json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
+                    }
+                    "get_model" => json!({
+                        "isError":true,"content":[{"type":"text","text":"fixture reached model report"}],
+                    }),
+                    _ => panic!("unexpected archive tool: {tool}"),
+                }
+            };
+            writeln!(stdout, "{}", json!({"jsonrpc":"2.0","id":id,"result":result})).unwrap();
+            stdout.flush().unwrap();
+        }
+    }
+
+    fn fixture_card(address: &str, title: &str, kind: &str, facet: &str, body: &str) -> Value {
+        json!({"address":address,"card_id":address,"title":title,"type":kind,
+            "kind":"regular","workspace":"agent","facet":facet,"body":body})
+    }
+
+    fn write_fixture_json(root: &Path, path: &str, value: &Value) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn empirical_model_evidence_requires_review_step_without_derivations() {
+        with_archive_fixture("empirical_model_evidence_requires_review_step_without_derivations", |root, zt| {
+            let (_dir, p) = test_prepared();
+            let model = "K/1|a";
+            let part = "K/1|a|a|1";
+            let input = json!({"header":model,"producer":{
+                "producer":"prepare/book@1","producer_input_hash":canon::hash_value(&json!({"preparation_hash":p.hash})),
+            }});
+            let plan = json!({"model":model,"level":"empirical","parts":[{"id":"E1","facet":"估计"}]});
+            let model_dir = p.out.join("models/b1/K_1_a");
+            write_fixture_json(&model_dir, "plan.json", &plan);
+            let plan_hash = canon::sha256_hex(&std::fs::read(model_dir.join("plan.json")).unwrap());
+            let context = model_dir.join("context.md");
+            let source = b"The reported estimate is 0.2.";
+            std::fs::write(&context, source).unwrap();
+            let context_hash = canon::sha256_hex(source);
+            write_fixture_json(&model_dir, "source-review.json", &json!({
+                "schema_version":1,"kind":"model_source_review","model":model,"complete":true,
+                "plan":{"sha256":plan_hash},"context":{"sha256":context_hash},
+            }));
+            let mut compiler = json!({"models":{(model):{
+                "level":"empirical","status":"reviewed","ids":{"E1":part},"plan_hash":plan_hash,
+                "steps":{
+                    "brief":{"context":context,"context_hash":context_hash},
+                    "plan":{"plan_hash":plan_hash,"faults":0},
+                    "apply":{"plan_hash":plan_hash,"faults":0},"report":{"todo":0},
+                },
+            }}});
+            write_fixture_json(root, "archive.json", &json!({
+                "view":{"archive_revision":42,"archive_identity":p.contract["archive_identity"]},
+                "cards":{
+                    (model):fixture_card(model,"Investment estimates","model","","Evidence summary."),
+                    (part):fixture_card(part,"Investment estimate","model-part","估计","The estimate is 0.2."),
+                },
+            }));
+            let run = |zt: &mut Zt| model_evidence(&p, zt, "models/g001@1", 3, &input, true)
+                .unwrap_err().to_string();
+            write_fixture_json(&p.out, "models/b1/state.json", &compiler);
+            let without_review = run(zt);
+
+            let output = model_dir.join("empirical-receipt.json");
+            write_fixture_json(&model_dir, "empirical-receipt.json", &json!({"checked":1,"fixed":0,"open":0,"notes":""}));
+            compiler["models"][model]["steps"]["review"] = json!({"empirical_packets":[{
+                "output":output,"ids":["E1"],"addresses":[part],"changed":false,
+            }]});
+            write_fixture_json(&p.out, "models/b1/state.json", &compiler);
+            let with_review = run(zt);
+
+            assert!(with_review.contains("fixture reached model report"), "{with_review}");
+            assert!(without_review.contains("missing review evidence"), "{without_review}");
+        });
+    }
+
+    fn claimed_link_fixture(owned: &[String], candidates: &Value) -> (tempfile::TempDir, Prepared) {
+        let (dir, p) = prepared_with_groups(json!([{"n":1,"id":"g01","anchor":"K/1"}]));
+        let text = format!("{}\n", owned.join("\n"));
+        let manifest = p.out.join("owned-g01.txt");
+        std::fs::write(&manifest, &text).unwrap();
+        let inputs = json!({
+            "producer":"digest/g001@1",
+            "owned":{"path":manifest,"sha256":canon::sha256_hex(text.as_bytes())},
+        });
+        let mut conn = writer(&p).unwrap();
+        let tx = conn.transaction().unwrap();
+        let unit = register(&tx, "link", "g001", 1, &inputs, None, false).unwrap();
+        tx.execute(
+            "UPDATE units SET state='claimed',owner='writer',claim_token=3,attempts=1,lease_until=?2 WHERE id=?1",
+            params![unit, now_seconds()+600],
+        ).unwrap();
+        tx.commit().unwrap();
+
+        let gaps: Vec<_> = owned.iter().map(|at| json!({"at":at,"reasons":["no_cross_part_link"]})).collect();
+        write_fixture_json(&p.out, "link-gap-g01.json", &json!({
+            "schema_version":1,"book":"K","archive_revision":42,"candidates":candidates,
+            "group":{"n":1,"id":"g01","anchor":"K/1","owned":owned,"gaps":gaps,"skipped":[],"position":"missing"},
+        }));
+        std::fs::write(p.out.join("allow-g01.txt"), text).unwrap();
+        std::fs::write(p.out.join("link-g01.md"), "# 准备好的连接缺口\n\n原有缺口正文。\n").unwrap();
+        (dir, p)
+    }
+
+    #[test]
+    fn link_start_batches_distinct_candidates_and_keeps_the_appendix_idempotent() {
+        with_archive_fixture("link_start_batches_distinct_candidates_and_keeps_the_appendix_idempotent", |root, zt| {
+            let owned = ["K/1".to_string(), "K/1|a".to_string()];
+            let (_dir, p) = claimed_link_fixture(&owned, &json!({"K/1":["T/2|a","T/3|a"],"K/1|a":["T/2|a"]}));
+            write_fixture_json(root, "archive.json", &json!({
+                "view":{"archive_revision":42,"archive_identity":p.contract["archive_identity"]},
+                "cards":{
+                    "K/1":fixture_card("K/1","Anchor","idea","","Anchor text."),
+                    "K/1|a":fixture_card("K/1|a","Owned note","idea","","Owned note text."),
+                    "T/2|a":fixture_card("T/2|a","候选融资估计","model","估计：外部融资","独立样本中，贷款期限影响融资成本。"),
+                    "T/3|a":fixture_card("T/3|a","候选信贷传导","event","","信贷冲击通过抵押品价格传导。"),
+                },
+            }));
+            let gap_doc = p.out.join("link-g01.md");
+            let allow = p.out.join("allow-g01.txt");
+            let original_fence = std::fs::read(&allow).unwrap();
+            let first = link_start(&p, zt, 1, 3).unwrap();
+            assert_eq!(first["expected_jobs"], 1);
+            let first_doc = std::fs::read_to_string(&gap_doc).unwrap();
+            let reads = std::fs::read_to_string(root.join("reads.jsonl")).unwrap();
+            link_start(&p, zt, 1, 3).unwrap();
+            let second_doc = std::fs::read_to_string(&gap_doc).unwrap();
+
+            assert_eq!(std::fs::read(allow).unwrap(), original_fence, "the prepared ALLOW changed");
+            assert_eq!(first_doc, second_doc);
+            let heading = "## 候选目标正文";
+            assert_eq!(second_doc.lines().filter(|line| *line == heading).count(), 1, "{second_doc}");
+            let (gaps, appendix) = second_doc.split_once(heading).unwrap();
+            assert!(gaps.contains("原有缺口正文。"));
+            for expected in ["T/2|a", "候选融资估计", "估计：外部融资", "独立样本中，贷款期限影响融资成本。",
+                "T/3|a", "候选信贷传导", "信贷冲击通过抵押品价格传导。"] {
+                assert_eq!(appendix.matches(expected).count(), 1, "missing or repeated {expected}: {appendix}");
+            }
+            assert!(appendix.contains("事件") || appendix.contains("event"), "{appendix}");
+            let candidate_reads: Vec<Vec<String>> = reads.lines()
+                .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap())
+                .map(|batch| batch.into_iter().filter(|at| at.starts_with("T/")).collect::<Vec<_>>())
+                .filter(|batch| !batch.is_empty())
+                .collect();
+            assert_eq!(candidate_reads.len(), 1, "{reads}");
+            let mut addresses = candidate_reads.into_iter().next().unwrap();
+            addresses.sort();
+            assert_eq!(addresses, ["T/2|a", "T/3|a"]);
+        });
+    }
+
+    #[test]
+    fn link_start_rejects_candidate_revision_and_archive_identity_drift() {
+        with_archive_fixture("link_start_rejects_candidate_revision_and_archive_identity_drift", |root, zt| {
+            let owned = ["K/1".to_string()];
+            let candidates = json!({"K/1":["T/2|a"]});
+            let mut results = Vec::new();
+            for drift in ["revision", "identity"] {
+                let (_dir, p) = claimed_link_fixture(&owned, &candidates);
+                let view = json!({"archive_revision":42,"archive_identity":p.contract["archive_identity"]});
+                let mut candidate_view = view.clone();
+                if drift == "revision" {
+                    candidate_view["archive_revision"] = json!(43);
+                } else {
+                    candidate_view["archive_identity"]["id"] = json!("abcdef0123456789abcdef0123456789");
+                }
+                write_fixture_json(root, "archive.json", &json!({
+                    "view":view,"candidate_view":candidate_view,
+                    "cards":{
+                        "K/1":fixture_card("K/1","Anchor","idea","","Anchor text."),
+                        "T/2|a":fixture_card("T/2|a","Candidate","idea","","Candidate from a changed view."),
+                    },
+                }));
+                let path = p.out.join("link-g01.md");
+                let prepared_doc = std::fs::read(&path).unwrap();
+                let result = link_start(&p, zt, 1, 3);
+                assert_eq!(std::fs::read(&path).unwrap(), prepared_doc, "{drift}");
+                results.push((drift, result));
+            }
+            for (drift, result) in results {
+                assert!(result.is_err(), "candidate {drift} mismatch passed Link start: {result:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn link_start_bounds_large_candidate_bodies_and_keeps_full_body_lookup() {
+        with_archive_fixture("link_start_bounds_large_candidate_bodies_and_keeps_full_body_lookup", |root, zt| {
+            let owned: Vec<_> = (1..=24).map(|n| format!("K/{n}")).collect();
+            let mut candidates = serde_json::Map::new();
+            let mut cards = serde_json::Map::new();
+            let body = format!("候选正文开头。{}候选正文末尾。", "长正文。".repeat(2_500));
+            for (group, at) in owned.iter().enumerate() {
+                cards.insert(at.clone(), fixture_card(at, "Owned", "idea", "", "Owned note."));
+                let targets: Vec<_> = (1..=5).map(|offset| format!("T/{}|a", group * 5 + offset)).collect();
+                for target in &targets {
+                    cards.insert(target.clone(), fixture_card(target, "Candidate", "idea", "", &body));
+                }
+                candidates.insert(at.clone(), json!(targets));
+            }
+            let (_dir, p) = claimed_link_fixture(&owned, &json!(candidates));
+            write_fixture_json(root, "archive.json", &json!({
+                "view":{"archive_revision":42,"archive_identity":p.contract["archive_identity"]},"cards":cards,
+            }));
+            link_start(&p, zt, 1, 3).unwrap();
+            let doc = std::fs::read_to_string(p.out.join("link-g01.md")).unwrap();
+            assert!(doc.contains("## 候选目标正文"), "missing appendix for 120 candidates");
+            let appendix = doc.split_once("## 候选目标正文").unwrap().1;
+            assert!(appendix.contains("候选正文开头。"), "missing candidate excerpts");
+            assert!(!appendix.contains(body.as_str()), "a candidate body was copied in full");
+            assert!(appendix.len() < body.len() * 12, "candidate appendix is {} bytes", appendix.len());
+            assert!(appendix.contains("get_card") || appendix.contains("-Addresses"), "missing full-body lookup instructions");
+            assert!(appendix.contains("T/120|a"), "the last candidate needs an exact lookup address");
+        });
     }
 
     #[test]
@@ -26277,6 +26878,153 @@ mod p1_p2_acceleration_tests {
         ok_bytes.extend_from_slice(br#"[{"address":"K/1|a|a|1","verdict":"ok"},{"address":"K/1|a|a|2","verdict":"ok"}]"#);
         std::fs::write(&rev, ok_bytes).unwrap();
         assert!(validate_pending_reviews(&compiler, "K/1|a", true).is_ok());
+    }
+
+    #[test]
+    fn pending_empirical_assignments_block_completion_even_with_valid_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("empirical-pending.json");
+        let initial = dir.path().join("empirical-initial.json");
+        let changed_output = dir.path().join("empirical-changed.json");
+        std::fs::write(&initial, r#"{"checked":2,"fixed":0,"open":0,"notes":""}"#).unwrap();
+        std::fs::write(&changed_output, r#"{"checked":1,"fixed":0,"open":0,"notes":""}"#).unwrap();
+        let mut compiler = accepted_empirical_review(&initial, &changed_output);
+        compiler["pending_reviews"] = json!([{
+            "model":"K/1|a","review_kind":"empirical","output":output,
+            "ids":["E1"],"addresses":["K/1|a|a|1"],"changed":false,
+        }]);
+        let mut admitted = Vec::new();
+        for changed in [false, true] {
+            compiler["pending_reviews"][0]["changed"] = json!(changed);
+            for receipt in [None, Some(r#"{"checked":1,"fixed":0,"open":0,"notes":""}"#)] {
+                if let Some(receipt) = receipt {
+                    std::fs::write(&output, receipt).unwrap();
+                } else if output.exists() {
+                    std::fs::remove_file(&output).unwrap();
+                }
+                for require_files in [false, true] {
+                    assert!(validate_pending_reviews(&compiler, "K/1|b", require_files).is_ok());
+                    if validate_pending_reviews(&compiler, "K/1|a", require_files).is_ok() {
+                        admitted.push((changed, receipt.is_some(), require_files));
+                    }
+                }
+            }
+        }
+        assert!(admitted.is_empty(), "unconsumed assignments passed (changed, has receipt, require_files): {admitted:?}");
+    }
+
+    fn accepted_empirical_review(initial: &Path, changed: &Path) -> Value {
+        json!({
+            "models":{"K/1|a":{
+                "level":"empirical","status":"reviewed",
+                "ids":{"E1":"K/1|a|a|1","E2":"K/1|a|a|2"},
+                "steps":{"review":{"empirical_packets":[
+                    {"output":initial,"ids":["E1","E2"],
+                        "addresses":["K/1|a|a|1","K/1|a|a|2"],"changed":false},
+                    {"output":changed,"ids":["E1"],"addresses":["K/1|a|a|1"],"changed":true},
+                ]}},
+            }},
+            "pending_reviews":[],
+        })
+    }
+
+    #[test]
+    fn accepted_empirical_packets_require_valid_receipts_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = dir.path().join("empirical-initial.json");
+        let changed = dir.path().join("empirical-changed.json");
+        let compiler = accepted_empirical_review(&initial, &changed);
+        let validate = || validate_pending_reviews(&compiler, "K/1|a", false);
+        std::fs::write(&initial, r#"{"checked":2,"fixed":1,"open":0,"notes":""}"#).unwrap();
+        std::fs::write(&changed, r#"{"checked":1,"fixed":0,"open":0,"notes":""}"#).unwrap();
+        assert!(validate().is_ok(), "valid initial and changed receipts should pass");
+
+        let mut admitted = Vec::new();
+        for (path, valid, invalid) in [
+            (&initial, r#"{"checked":2,"fixed":1,"open":0,"notes":""}"#, [
+                "{",
+                "[]",
+                r#"{"checked":1,"fixed":0,"open":0,"notes":""}"#,
+                r#"{"checked":3,"fixed":0,"open":0,"notes":""}"#,
+                r#"{"checked":2,"fixed":0,"open":1,"notes":"source missing"}"#,
+                r#"{"checked":2,"fixed":3,"open":0,"notes":""}"#,
+                r#"{"checked":true,"fixed":0,"open":0,"notes":""}"#,
+                r#"{"checked":2,"fixed":true,"open":0,"notes":""}"#,
+                r#"{"checked":2,"fixed":0,"open":false,"notes":""}"#,
+            ].as_slice()),
+            (&changed, r#"{"checked":1,"fixed":0,"open":0,"notes":""}"#, [
+                r#"{"checked":1,"fixed":0,"open":1,"notes":"source missing"}"#,
+            ].as_slice()),
+        ] {
+            std::fs::remove_file(path).unwrap();
+            if validate().is_ok() {
+                admitted.push((path, "missing"));
+            }
+            for receipt in invalid {
+                std::fs::write(path, receipt.as_bytes()).unwrap();
+                if validate().is_ok() {
+                    admitted.push((path, *receipt));
+                }
+            }
+            std::fs::write(path, valid).unwrap();
+        }
+        assert!(admitted.is_empty(), "missing or invalid accepted receipts passed: {admitted:?}");
+    }
+
+    #[test]
+    fn empirical_receipts_require_string_notes_for_initial_and_changed_packets() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = dir.path().join("empirical-initial.json");
+        let changed = dir.path().join("empirical-changed.json");
+        let compiler = accepted_empirical_review(&initial, &changed);
+        let receipts = [
+            (&initial, json!({"checked":2,"fixed":0,"open":0,"notes":""})),
+            (&changed, json!({"checked":1,"fixed":0,"open":0,"notes":""})),
+        ];
+        for (path, valid) in &receipts {
+            std::fs::write(path, valid.to_string()).unwrap();
+        }
+        for (path, valid) in receipts {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove("notes");
+            let mut numeric = valid.clone();
+            numeric["notes"] = json!(123);
+            for receipt in [missing, numeric] {
+                std::fs::write(path, receipt.to_string()).unwrap();
+                for require_files in [false, true] {
+                    let error = validate_pending_reviews(&compiler, "K/1|a", require_files)
+                        .unwrap_err().to_string();
+                    assert!(error.contains("notes must be a string"), "{path:?}: {receipt}: {error}");
+                }
+            }
+            std::fs::write(path, valid.to_string()).unwrap();
+        }
+    }
+
+    #[test]
+    fn initial_empirical_packets_cover_each_owned_part_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = dir.path().join("empirical-initial.json");
+        let changed = dir.path().join("empirical-changed.json");
+        let mut compiler = accepted_empirical_review(&initial, &changed);
+        std::fs::write(&initial, r#"{"checked":2,"fixed":0,"open":0,"notes":""}"#).unwrap();
+        std::fs::write(&changed, r#"{"checked":1,"fixed":0,"open":0,"notes":""}"#).unwrap();
+        assert!(validate_pending_reviews(&compiler, "K/1|a", true).is_ok());
+
+        let packets = "/models/K~11|a/steps/review/empirical_packets";
+        compiler.pointer_mut(packets).unwrap()[1]["changed"] = json!(false);
+        let duplicated = validate_pending_reviews(&compiler, "K/1|a", true);
+
+        // A changed packet covering E1 cannot replace its missing initial review.
+        let packets = compiler.pointer_mut(packets).unwrap();
+        packets[0]["ids"] = json!(["E2"]);
+        packets[0]["addresses"] = json!(["K/1|a|a|2"]);
+        packets[1]["changed"] = json!(true);
+        std::fs::write(&initial, r#"{"checked":1,"fixed":0,"open":0,"notes":""}"#).unwrap();
+        let omitted = validate_pending_reviews(&compiler, "K/1|a", true);
+
+        assert!(duplicated.is_err(), "two initial packets reviewed E1");
+        assert!(omitted.is_err(), "E1 has a changed receipt but no initial review");
     }
 
     #[test]

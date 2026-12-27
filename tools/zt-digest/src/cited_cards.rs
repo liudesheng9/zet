@@ -20,7 +20,7 @@
 //!             {"ok","rows","committed","complete"}.
 
 use crate::args::Args;
-use crate::cited;
+use crate::cited::{self, leading_bracket_ref, names_bracket_ref};
 use crate::organize::common::{self, pstr};
 use crate::ps;
 use crate::util;
@@ -28,13 +28,13 @@ use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 const INSTRUCTION: &str = "dsh-cited-card-instructions.zh.md";
-const PROMPT: &str = "按以上说明，先在全书原文里查清每篇文献被怎样使用，再写出 JSON 文件并运行自查。最后只回复一行 JSON。";
+const PROMPT: &str = "按以上说明，先读各条的候选窗口。只有候选为空、被截断或有歧义时，才检索全书原文中的该条文献。再写出 JSON 文件并运行自查。最后只回复一行 JSON。";
 /// The prompt of a later message of a writer conversation (`then`).
-const NEXT_PROMPT: &str = "继续：按第一条消息的说明处理本条任务文件里的文献，先在全书原文里查清每篇被怎样使用，再写出本条指定的 JSON 文件并运行它的自查。最后只回复一行 JSON。";
+const NEXT_PROMPT: &str = "继续：按第一条消息的说明处理本条任务文件里的文献，先读各条的候选窗口。只有候选为空、被截断或有歧义时，才检索全书原文中的该条文献。再写出本条指定的 JSON 文件并运行它的自查。最后只回复一行 JSON。";
 /// Works of one job, and one job is one message of a writer conversation. The owner's order of 2026-11-08
 /// (docs/digest-job-messages-proposal.md): 12 works a message, 4 messages a conversation, so one DeepSeek
 /// subagent writes 48 works (6 a message cost 17% more a work than one message of 12; 12 cost 4% more).
@@ -383,7 +383,56 @@ fn next_file(book: &Book, id: &str) -> String {
     ps::join(&ps::join(&book.work, "jobs"), &format!("{id}.next.md"))
 }
 
-/// One writer job's file: the works, the whole source, the candidate lines, the Term spellings. A
+fn reference_number(book: &Book, row: &Value) -> Option<String> {
+    leading_bracket_ref(&pstr(row, "entry")).or_else(|| {
+        let frozen = cited_row(book, row["row"].as_u64()?)?;
+        leading_bracket_ref(&pstr(frozen, "entry")).or_else(|| leading_bracket_ref(&pstr(frozen, "raw")))
+    })
+}
+
+/// Render overlapping source windows once per row. A surname-only hit still needs disambiguation.
+fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, candidates: &[Value]) {
+    let mut missing_line = false;
+    let hits: BTreeSet<usize> = candidates.iter()
+        .filter_map(|hit| {
+            let number = hit["line"].as_u64().and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0 && n <= book.lines.len());
+            missing_line |= number.is_none();
+            number
+        })
+        .collect();
+    if hits.is_empty() {
+        text.push_str("没有找到候选行。请在全书原文中检索本条文献。\n\n");
+        return;
+    }
+
+    let year = pstr(row, "year");
+    let reference = reference_number(book, row);
+    let ambiguous = candidates.iter().any(|hit| hit["match"] == "surname")
+        || (!year.is_empty() && hits.iter().any(|&n| {
+            let line = &book.lines[n - 1].1;
+            !cited::cites_year(line, &year)
+                && !reference.as_deref().is_some_and(|num| names_bracket_ref(line, num))
+        }));
+    if candidates.len() >= cited::MAX_CANDIDATES || missing_line {
+        text.push_str("候选行已截断或部分行号无法读取。请在全书原文中补查本条文献。\n");
+    }
+    if ambiguous {
+        text.push_str("候选行有歧义。请在全书原文中核实本条文献的指代。\n");
+    }
+
+    text.push_str("候选行与前后两行原文：\n");
+    let context: BTreeSet<usize> = hits.iter()
+        .flat_map(|&n| n.saturating_sub(2).max(1)..=n.saturating_add(2).min(book.lines.len()))
+        .collect();
+    for number in context {
+        let label = if hits.contains(&number) { "（候选）" } else { "" };
+        text.push_str(&format!("- 第 {number} 行{label}：{}\n", book.lines[number - 1].1));
+    }
+    text.push('\n');
+}
+
+/// One writer job's file: the works, the source path, the candidate windows, the Term spellings. A
 /// follow-up (a later message of a writer conversation) leaves out the Term spellings and the relation
 /// words, which the conversation's first message already holds.
 fn job_file(p: &Params, book: &Book, plan: &Value, job: &Value, terms: Option<&str>, follow_up: bool) -> String {
@@ -414,16 +463,8 @@ fn job_file(p: &Params, book: &Book, plan: &Value, job: &Value, terms: Option<&s
         if let Some(key) = row["box"].as_str() {
             text.push_str(&format!("本库中已有这篇文献：[[{key}]]\n"));
         }
-        let candidates = cited_row(book, n).and_then(|r| r["candidates"].as_array().cloned()).unwrap_or_default();
-        if candidates.is_empty() {
-            text.push_str("脚本没有找到候选行。请自己在全书原文里搜索。\n\n");
-        } else {
-            text.push_str("脚本找到的候选行（只是起点，不是全部）：\n");
-            for c in candidates {
-                text.push_str(&format!("- 第 {} 行（{}）：{}\n", c["line"], pstr(&c, "heading"), pstr(&c, "text")));
-            }
-            text.push('\n');
-        }
+        let candidates = cited_row(book, n).and_then(|r| r["candidates"].as_array()).map(Vec::as_slice).unwrap_or_default();
+        write_candidate_windows(&mut text, book, &row, candidates);
     }
     let first = job["rows"][0].as_u64().unwrap_or(1);
     text.push_str(&format!(
@@ -584,6 +625,11 @@ fn render(book: &Book, row: &Value, item: &Value) -> (String, String) {
     (title, body)
 }
 
+fn is_letter_label(word: &str) -> bool {
+    let letter = word.strip_suffix('.').unwrap_or(word);
+    letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic()
+}
+
 /// Whether an R6 hit (`uses `X` for `Y`: <line>`) stands only in a section title the tool rendered: the
 /// `引用处：` line is all titles and counts, and a location line is `<title>（第 N 行）：<the writer's use>`.
 /// The book's own titles are never reworded (atkinson2015lectures: `公司税的影响`, `资本课税的归宿`, where the
@@ -605,12 +651,30 @@ fn only_in_section_title(message: &str, titles: &[String]) -> bool {
     if line.starts_with("引用处：") {
         return true;
     }
+    if let Some((heading, rest)) = line.strip_prefix("- ").and_then(|line| line.split_once("（第 "))
+        && let Some((number, written)) = rest.split_once(" 行）：")
+        && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+        && titles.iter().any(|title| title == heading)
+    {
+        return !written.contains(word);
+    }
+    if is_letter_label(word) {
+        return false;
+    }
     if let Some((_, written)) = line.split_once("行）：") {
         return !written.contains(word);
     }
     fn heading_body(t: &str) -> &str {
         t.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | ' ' | '-' | '—' | '–'))
             .trim()
+    }
+    let trimmed = line.trim();
+    if trimmed.starts_with(|c: char| c.is_ascii_digit()) && trimmed.ends_with('.')
+        && titles.iter().any(|t| {
+            t.starts_with(trimmed) && t.as_bytes().get(trimmed.len()).is_none_or(|b| *b == b' ')
+        })
+    {
+        return true;
     }
     let all_pieces: Vec<&str> = line
         .split('、')
@@ -640,40 +704,40 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
     if pstr(item, "short_title").trim().is_empty() {
         faults.push((format!("{tag} C1 the short_title is empty"), true));
     }
-    // Names are compared folded, so `Jaszi` in the text names `Jászi` in the list (live backfill, 2026-10-31).
-    let surname = cited::fold(&pstr(row, "surname"));
-    // An Arabic surname listed with its article is cited without it (`al-Sharaf` in the list, `Sharaf` in the
-    // notes; scheiner2022baghdad, live backfill 2026-11-07).
-    let bare = {
-        let raw = pstr(row, "surname");
-        let lower = raw.to_lowercase();
-        ["al-", "el-", "ad-", "an-", "ar-", "as-", "at-", "az-", "ash-", "al ", "el "]
-            .iter()
-            .find_map(|article| lower.starts_with(article).then(|| cited::fold(&raw[article.len()..])))
-            .filter(|b| b.len() >= 4)
+    let raw_surname = pstr(row, "surname");
+    let surname = cited::fold(&raw_surname);
+    let surname_tokens = cited::surname_tokens(&raw_surname);
+    // Some references record an Arabic article or append initials that the source omits.
+    let lower_surname = raw_surname.to_lowercase();
+    let bare = ["al-", "el-", "ad-", "an-", "ar-", "as-", "at-", "az-", "ash-", "al ", "el "]
+        .iter()
+        .find_map(|article| lower_surname.starts_with(article).then(|| &raw_surname[article.len()..]))
+        .filter(|name| cited::fold(name).len() >= 4)
+        .map(cited::surname_tokens)
+        .unwrap_or_default();
+    let first: &[String] = if surname_tokens.len() > 1 && surname_tokens[0].len() >= 4 {
+        &surname_tokens[..1]
+    } else {
+        &[]
     };
+    // Ibn Yūnus al-Miṣrī may appear as Ibn Yūnus in an endnote.
+    let lead: &[String] = if surname_tokens.len() >= 3
+        && ["ibn", "abu", "umm", "bint"].contains(&surname_tokens[0].as_str())
+        && surname_tokens[1].len() >= 3
+    {
+        &surname_tokens[..2]
+    } else {
+        &[]
+    };
+    let names = [surname_tokens.as_slice(), bare.as_slice(), first, lead];
     let words: Vec<String> = pstr(row, "title")
         .split(|c: char| !c.is_alphanumeric())
         .map(cited::fold)
-        // A number of three digits counts as a title word: an anonymous work is named by it (`Chronicle of 741`,
-        // hoyland2015path, live backfill 2026-11-07).
+        // A number of three digits counts as a title word: an anonymous work is named by it (`Chronicle of 741`).
         .filter(|w| w.len() >= 4 || (w.len() == 3 && w.chars().all(|c| c.is_ascii_digit())))
         .collect();
-    let year: String = pstr(row, "year").chars().take(4).collect();
-    // A surname written without a comma before the initials (`Salter W. E. G. 1966.`, the JPE list of
-    // acemoglu2010labor) parses whole; its first word of four letters or more names the work too.
-    let first_name = pstr(row, "surname")
-        .split_whitespace()
-        .next()
-        .map(cited::fold)
-        .filter(|name| name.len() >= 4 && *name != surname);
-    // An Arabic name of three words or more that opens on Ibn or Abū is cited by its first two words
-    // (`Ibn Yūnus al-Miṣrī` in the list, `Ibn Yūnus, Ta'rīkh` in the notes; sijpesteijn2013shaping, 2026-11-08).
-    let lead = {
-        let parts: Vec<String> = pstr(row, "surname").split_whitespace().map(cited::fold).collect();
-        (parts.len() >= 3 && ["ibn", "abu", "umm", "bint"].contains(&parts[0].as_str()) && parts[1].len() >= 3)
-            .then(|| format!("{}{}", parts[0], parts[1]))
-    };
+    let year = pstr(row, "year");
+    let ref_num = reference_number(book, row);
     let raw = item["locations"].as_array().cloned().unwrap_or_default();
     if raw.len() > MAX_LOCATIONS {
         faults.push((format!("{tag} C3 {} locations; list at most {MAX_LOCATIONS}", raw.len()), true));
@@ -688,15 +752,14 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
             faults.push((format!("{tag} C3 line {line} is the reference list itself, not a use"), true));
             continue;
         }
-        let near: Vec<String> = (line.saturating_sub(1)..=line + 1)
-            .filter_map(|i| i.checked_sub(1).and_then(|i| book.lines.get(i)))
-            .map(|(_, text, _)| cited::fold(text))
+        let near_raw: Vec<&str> = book.lines[line.saturating_sub(2)..(line + 1).min(book.lines.len())]
+            .iter()
+            .filter(|(_, _, inside)| !inside)
+            .map(|(_, text, _)| text.as_str())
             .collect();
-        let near = near.join(" ");
-        // `fold` drops spaces, so the words of the nearby lines are split before folding.
-        let near_words: Vec<String> = (line.saturating_sub(1)..=line + 1)
-            .filter_map(|i| i.checked_sub(1).and_then(|i| book.lines.get(i)))
-            .flat_map(|(_, text, _)| text.split(|c: char| !c.is_alphanumeric()).map(cited::fold).collect::<Vec<_>>())
+        let near = near_raw.iter().map(|text| cited::fold(text)).collect::<Vec<_>>().join(" ");
+        let near_words: Vec<String> = near_raw.iter()
+            .flat_map(|text| text.split(|c: char| !c.is_alphanumeric()).map(cited::fold))
             .filter(|w| w.len() >= 6)
             .collect();
         let alias = pstr(l, "as");
@@ -706,36 +769,28 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
             let own = &book.lines[line - 1].1;
             let shaped = (2..=8).contains(&alias.chars().count()) && alias.chars().all(|c| c.is_ascii_uppercase());
             let starts = cited::fold(&alias).chars().next() == surname.chars().next();
-            if !(shaped && starts && own.contains(&alias) && (year.is_empty() || own.contains(&year))) {
+            if !(shaped && starts && own.contains(&alias) && (year.is_empty() || cited::cites_year(own, &year))) {
                 faults.push((format!("{tag} C3 line {line} does not hold the initials `{alias}` and the year {year} of the work"), true));
             }
             continue;
         }
-        // The book may spell a name one letter apart from its list (`Boycko` in the text, `Boyco` in the list
-        // of hart1995firms): that counts when the line itself gives the work's year.
+        // A dated citation can spell a name one letter apart or double a different consonant.
         let own_line = &book.lines[line - 1].1;
         let near_spelling = surname.len() >= 5
-            && !year.is_empty()
-            && own_line.contains(&year)
-            && own_line
-                .split(|c: char| !c.is_alphanumeric())
-                .map(cited::fold)
-                .any(|word| one_edit(&word, &surname));
-        let names = (!surname.is_empty() && cited::squeeze(&near).contains(&cited::squeeze(&surname)))
-            || bare.as_ref().is_some_and(|b| cited::squeeze(&near).contains(&cited::squeeze(b)))
-            || near_spelling
-            || first_name.as_ref().is_some_and(|name| near.contains(name.as_str()))
-            || lead.as_ref().is_some_and(|l| cited::squeeze(&near).contains(&cited::squeeze(l)))
-            // A work without a surname whose title has one long word (an author index's `Kharāj`, morony2005iraq,
-            // live backfill 2026-11-07) is named by that word alone. A title word of seven letters or more also
-            // counts when the line spells it one letter apart (`Eutychios` in the list, `Eutychius` in the notes;
-            // sijpesteijn2013shaping, 2026-11-08).
-            || words
-                .iter()
+            && !surname_tokens.is_empty()
+            && cited::cites_year(own_line, &year)
+            && own_line.split(|c: char| !c.is_alphanumeric()).map(cited::fold)
+                .any(|word| one_edit(&word, &surname) || cited::squeeze(&word) == cited::squeeze(&surname));
+        let named = near_spelling || near_raw.iter().any(|text| {
+            ref_num.as_deref().is_some_and(|num| names_bracket_ref(text, num))
+                || names.iter().any(|tokens| cited::surname_citation(text, tokens, &year).is_some())
+        })
+            // An anonymous work may be named by one title word. Preserve the spelling allowance for long words.
+            || words.iter()
                 .filter(|w| near.contains(w.as_str()) || (w.chars().count() >= 7 && near_words.iter().any(|x| one_edit(x, w.as_str()))))
                 .count()
                 >= if surname.is_empty() { words.len().clamp(1, 2) } else { 2 };
-        if !names {
+        if !named {
             faults.push((format!("{tag} C3 line {line} does not name the work (its surname or two title words)"), true));
         }
     }
@@ -753,14 +808,28 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
         "body": body,
         "cited_entry": pstr(row, "entry"),
     });
-    let report = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "")
-        .with_terms(terms)
-        .report(&[entry]);
+    let check = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "").with_terms(terms);
+    let mut report = check.report(std::slice::from_ref(&entry));
+    let letter_hit = |d: &zt_check::core::Diagnostic| {
+        d.rule == "R6" && d.message.split('`').nth(1)
+            .is_some_and(is_letter_label)
+    };
+    if report.iter().any(letter_hit) {
+        // R6 splits a lettered heading at the period. Recheck the draft fields so a short
+        // sentence like "B." is attributed to its actual origin even when both texts contain it.
+        let prose = ["why", "role", "relationship"].into_iter().map(|key| pstr(item, key))
+            .chain(locations(book, item).into_iter().map(|location| format!("- {}", location.use_text)))
+            .collect::<Vec<_>>().join("\n\n");
+        let mut authored = entry;
+        authored["body"] = json!(prose);
+        report.retain(|d| !letter_hit(d));
+        report.extend(check.report(&[authored]).into_iter().filter(letter_hit));
+    }
     let titles: Vec<String> = book.headings.iter().filter_map(|(h, _)| h.clone()).collect();
     for d in report {
         // The `文献：` line quotes the reference verbatim; it is never reworded, so R6 does not count there
         // (ebrill2001modern: `CVAT, VIVAT, and All That`, where the Term list avoids CVAT).
-        if d.rule == "R6" && (d.message.contains(": 文献：") || cited::quotes_the_reference(&d.message, &pstr(row, "entry")) || only_in_section_title(&d.message, &titles)) {
+        if d.rule == "R6" && !letter_hit(&d) && (d.message.contains(": 文献：") || cited::quotes_the_reference(&d.message, &pstr(row, "entry")) || only_in_section_title(&d.message, &titles)) {
             continue;
         }
         // R6 counts here: a Cited Card keeps the book's Term spellings.
@@ -1169,5 +1238,162 @@ mod tests {
         assert!(only_in_section_title("uses `债券契约` for `债务契约`: 债券契约（共 4 处）", &titles));
         assert!(!only_in_section_title("uses `股价驱动动机` for `股价动机`: 作者检验股价驱动动机。", &titles));
         assert!(!only_in_section_title("uses `债券契约` for `债务契约`: 债券契约与股权激励。", &titles));
+    }
+
+    fn cited_job_book(source: &str, rows: Value) -> Book {
+        let lines = cited::reference_lines(source, "");
+        let headings = cited::line_headings(&lines, &json!([]));
+        Book {
+            key: "paper2026".into(),
+            title: "A Short Paper".into(),
+            source_path: "book.md".into(),
+            lines,
+            headings,
+            cited: json!({ "rows": rows }),
+            work: "cited-cards".into(),
+            live: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn cited_job_params() -> Params {
+        Params {
+            step: "plan".into(),
+            staging: "staging".into(),
+            per_job: DEFAULT_PER_JOB,
+            tokens: String::new(),
+            draft: String::new(),
+            token: String::new(),
+            apply: false,
+        }
+    }
+
+    #[test]
+    fn writer_job_files_include_numbered_two_line_context_without_duplicates() {
+        let source = "Out of window before.\nTwo lines before the first hit.\nOne line before the first hit.\nSmith (1999) provides evidence.\nContext between the two hits.\nSmith (1999) repeats the argument.\nOne line after the second hit.\nTwo lines after the second hit.\nOut of window after.\n";
+        let rows = json!([{
+            "row": 1, "id": "smith1999", "entry": "Smith (1999). Bargaining.", "surname": "Smith", "year": "1999",
+            "candidates": [
+                { "line": 4, "heading": null, "anchor": null, "text": "Smith (1999) provides evidence." },
+                { "line": 6, "heading": null, "anchor": null, "text": "Smith (1999) repeats the argument." }
+            ]
+        }]);
+        let plan = json!({ "list": "paper2026/1|a", "rows": rows });
+        let book = cited_job_book(source, plan["rows"].clone());
+        let job = json!({ "id": "t001", "rows": [1] });
+        for follow_up in [false, true] {
+            let text = job_file(&cited_job_params(), &book, &plan, &job, None, follow_up);
+            let mut previous = 0;
+            for (index, line) in source.lines().enumerate().skip(1).take(7) {
+                let number = index + 1;
+                assert_eq!(text.matches(line).count(), 1, "source line {number} must appear once:\n{text}");
+                let position = text.find(line).unwrap();
+                assert!(position > previous, "source lines must appear in order:\n{text}");
+                let prefix = text[..position].rsplit('\n').next().unwrap();
+                let numbered = Regex::new(&format!(r"(?:^|[^0-9]){number}(?:[^0-9]|$)")).unwrap();
+                assert!(numbered.is_match(prefix), "missing source line number {number}:\n{text}");
+                previous = position;
+            }
+            assert!(!text.contains("Out of window"), "{text}");
+            assert!(!text.contains("不是全部"), "an ordinary row should not direct the writer to scan the whole source:\n{text}");
+        }
+    }
+
+    #[test]
+    fn writer_job_files_mark_empty_truncated_and_ambiguous_discovery_rows() {
+        let source = (1..=61)
+            .map(|line| format!("Jones (2000) supplies observation {line}.\n"))
+            .collect::<Vec<_>>()
+            .concat()
+            + "Smith makes this argument without a date.\n";
+        let capped: Vec<Value> = source.lines().take(60).enumerate()
+            .map(|(index, text)| json!({ "line": index + 1, "heading": null, "anchor": null, "text": text }))
+            .collect();
+        let weak = json!({ "line": 62, "heading": null, "anchor": null, "text": "Smith makes this argument without a date." });
+        let rows = json!([
+            { "row": 1, "id": "lee2001", "entry": "Lee (2001). Prices.", "surname": "Lee", "year": "2001", "candidates": [] },
+            { "row": 2, "id": "jones2000", "entry": "Jones (2000). Wages.", "surname": "Jones", "year": "2000", "candidates": capped },
+            { "row": 3, "id": "smith1999a", "entry": "Smith (1999a). Bargaining.", "surname": "Smith", "year": "1999a", "candidates": [weak.clone()] },
+            { "row": 4, "id": "smith1999b", "entry": "Smith (1999b). Prices.", "surname": "Smith", "year": "1999b", "candidates": [weak] }
+        ]);
+        let plan = json!({ "list": "paper2026/1|a", "rows": rows });
+        let book = cited_job_book(&source, plan["rows"].clone());
+        let job = json!({ "id": "t001", "rows": [1, 2, 3, 4] });
+        let text = job_file(&cited_job_params(), &book, &plan, &job, None, false);
+        for (row, labels) in [
+            (1, &["没有找到候选", "无候选", "为空", "空缺"][..]),
+            (2, &["截断", "达到上限"][..]),
+            (3, &["歧义", "不确定", "待消歧"][..]),
+            (4, &["歧义", "不确定", "待消歧"][..]),
+        ] {
+            let start = format!("### 第 {row} 条");
+            let (_, rest) = text.split_once(start.as_str()).expect("job row");
+            let row_text = rest.split("\n### ").next().unwrap().split("\n## ").next().unwrap();
+            assert!(labels.iter().any(|label| row_text.contains(*label)), "missing discovery status in row {row}:\n{row_text}");
+        }
+    }
+
+    #[test]
+    fn first_and_follow_up_prompts_limit_full_source_scans_to_flagged_rows() {
+        for prompt in [PROMPT, NEXT_PROMPT] {
+            assert!(["候选", "行窗", "原文窗口"].iter().any(|word| prompt.contains(*word)), "{prompt}");
+            assert!(["仅", "只有", "只在", "只对"].iter().any(|word| prompt.contains(*word)), "{prompt}");
+            for labels in [&["空", "没有", "无候选"][..], &["截断", "上限"][..], &["歧义", "不确定"][..]] {
+                assert!(labels.iter().any(|label| prompt.contains(*label)), "{prompt}");
+            }
+            assert!(["全书原文", "全文", "完整原文"].iter().any(|word| prompt.contains(*word)), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn precheck_uses_numbered_ranges_and_exact_year_free_surnames() {
+        let source = "See [1–3].\n\n\nSee [[2]] and [9, pp. 2–3].\n\n\nSmith proposes a different explanation.\n\n\nSmithsonian collections illustrate the point.\n";
+        let book = cited_job_book(source, json!([]));
+        let plan = json!({ "list": "paper2026/1|a", "rows": [
+            { "row": 1, "entry": "[2] Jones (2000). Collective Bargaining.", "surname": "Jones", "year": "2000", "title": "Collective Bargaining" },
+            { "row": 2, "entry": "Smith (1999). Wage Adjustment.", "surname": "Smith", "year": "1999", "title": "Wage Adjustment" }
+        ]});
+        for (row, line, should_pass) in [(1, 1, true), (1, 4, false), (2, 7, true), (2, 10, false)] {
+            let item = json!({
+                "row": row, "short_title": "文献的用法",
+                "why": "本书引用这项研究。", "role": "它提供了分析的起点。", "relationship": "本书沿用其论证。",
+                "relations": ["依赖"], "locations": [{ "line": line, "use": "本书在此引用这项研究。" }]
+            });
+            let faults = item_faults(&book, &plan, &item, None);
+            let has_c3 = faults.iter().any(|(fault, _)| fault.contains(" C3 "));
+            assert_eq!(!has_c3, should_pass, "row {row}, line {line}: {faults:?}");
+        }
+    }
+
+    #[test]
+    fn r6_letter_prefix_exemption_is_limited_to_generated_locations() {
+        let titles = vec!["B. Do These Results Apply As Well to Large Stocks?".to_string()];
+        let message = |line: &str| format!("uses `B` for `账面市值比`: {line}");
+        for generated in [
+            "引用处：B. Do These Results Apply As Well to Large Stocks?（共 1 处）",
+            "- B. Do These Results Apply As Well to Large Stocks?（第 7 行）：作者比较了大股票。",
+        ] {
+            assert!(only_in_section_title(&message(generated), &titles), "{generated}");
+        }
+        for written in [
+            "B.",
+            "B. 比率上升。",
+            "B. 比率见第 7 行）：作者比较了大股票。",
+            "- B. Do These Results Apply As Well to Large Stocks?（第 7 行）：B. 比率上升。",
+        ] {
+            assert!(!only_in_section_title(&message(written), &titles), "{written}");
+        }
+    }
+
+    #[test]
+    fn numbered_bracket_citations_match_without_matching_pages() {
+        assert_eq!(leading_bracket_ref("[1] BERGE, C.: Topological Spaces."), Some("1".into()));
+        assert_eq!(leading_bracket_ref("Smith (1999)."), None);
+        assert!(names_bracket_ref(r"compact \[1, p. 69].", "1"));
+        assert!(!names_bracket_ref(r"compact \[1, p. 69].", "69"));
+        assert!(names_bracket_ref(r"measure \[9, p. 870; 19, p. 52]", "19"));
+        assert!(!names_bracket_ref(r"measure \[9, p. 870; 19, p. 52]", "52"));
+        assert!(names_bracket_ref(r"studies \[6,8,13]", "8"));
+        assert!(names_bracket_ref(r"samples \[14 and 16]", "16"));
+        assert!(!names_bracket_ref(r"see [[book/1|a]]", "1"));
     }
 }

@@ -345,7 +345,31 @@ fn every_content_job_of_a_model_continues_its_brief() {
     let jobs = split["jobs"].as_array().expect("split jobs");
     assert_eq!(jobs.len(), 1, "split lists the model's one follow-up: {split}");
     assert_eq!(jobs[0]["continue"], json!(format!("{slug}:brief")), "a split follow-up continues the model's conversation");
-    assert_eq!(jobs[0]["fallback"].as_array().map(Vec::len), Some(4));
+    let repair = &jobs[0];
+    let files = repair["files"].as_array().expect("split repair files");
+    assert_eq!(files.len(), 1, "{split}");
+    let file = Path::new(files[0].as_str().unwrap());
+    assert!(repair["fallback"].as_array().is_none_or(|fallback| {
+        fallback.iter().all(|f| !f.as_str().unwrap().contains("job-"))
+            && fallback.contains(&files[0])
+    }), "{split}");
+    let note = std::fs::read_to_string(file).unwrap();
+    for heading in ["HELPER:", "CHECK:", "ALLOW:", "LIMITS:", "### 当前正文", "### 拆分要求"] {
+        assert!(note.contains(heading), "missing {heading}: {note}");
+    }
+    let allow = note.lines().find_map(|line| line.strip_prefix("ALLOW: ")).expect("split ALLOW");
+    assert_eq!(Path::new(allow), file.with_extension("allow.txt").as_path());
+    let allowed = std::fs::read_to_string(allow).unwrap();
+    let after_split = state_of(&work);
+    let ids = &after_split["models"][&model]["ids"];
+    let expected = [ids["F3"].as_str().unwrap(), ids["F3~2"].as_str().unwrap()];
+    assert_eq!(allowed.lines().count(), expected.len(), "{allowed}");
+    assert!(allowed.lines().all(|at| expected.contains(&at)), "{allowed}");
+    for writer in state["jobs"].as_object().unwrap().values() {
+        let Some(path) = writer["allow"].as_str() else { continue };
+        let original = std::fs::read_to_string(path).unwrap();
+        assert!(!original.lines().any(|at| at == expected[1]), "{path}: {original}");
+    }
 
     // The writer re-writes the Model Card without the compiler's 结构 list before the close (see step 6).
     let mut mcp = zt.mcp();
@@ -355,19 +379,32 @@ fn every_content_job_of_a_model_continues_its_brief() {
     // 5. Close: the unanchored part goes back to the model's conversation, never to `unowned`. No fill or derive
     //    job ran here, so every part is still 待写 and goes back too (rotunno2026industrial/4|a part O, 2026-11-13):
     //    the notes fall into the fill job and the derive job, yet close lists ONE follow-up for the model's one
-    //    conversation, its ALLOW file naming the Cards of both jobs and its fallback both job files.
+    //    conversation, with a fresh ALLOW naming the cards that need repair.
     let close = ok_json(&zt.digest(&["model", "-Step", "close", "-Work", work.to_str().unwrap(), "-Staging", staged.to_str().unwrap()]), "close");
     assert!(close["faults"].as_u64().unwrap_or(0) > 0, "the close round sees the unanchored part: {close}");
     assert_eq!(close["unowned"], json!([]), "a Card of a model of this batch is never unowned: {close}");
     let jobs = close["jobs"].as_array().expect("close jobs");
     assert_eq!(jobs.len(), 1, "close lists one follow-up per model conversation: {close}");
     assert_eq!(jobs[0]["continue"], json!(format!("{slug}:brief")));
-    assert_eq!(jobs[0]["fallback"].as_array().map(Vec::len), Some(5), "the fill doc, setting.md, both job files and the follow-up: {close}");
-    let note = std::fs::read_to_string(jobs[0]["files"][0].as_str().expect("follow-up file")).expect("read follow-up");
+    let files = jobs[0]["files"].as_array().expect("close repair files");
+    assert_eq!(files.len(), 1, "{close}");
+    assert!(jobs[0]["fallback"].as_array().is_none_or(|fallback| {
+        fallback.iter().all(|f| !f.as_str().unwrap().contains("job-"))
+            && fallback.contains(&files[0])
+    }), "{close}");
+    let file = Path::new(files[0].as_str().expect("follow-up file"));
+    let note = std::fs::read_to_string(file).expect("read follow-up");
     assert!(note.contains("构建检查（未写）") && note.contains("构建检查（未接上）"), "both kinds of note go back together: {note}");
-    let allow = note.lines().find_map(|l| l.strip_prefix("ALLOW 已更新：")).expect("the ALLOW line").to_string();
-    let allowed = std::fs::read_to_string(&allow).expect("read merged allow");
+    let allow = note.lines().find_map(|l| l.strip_prefix("ALLOW: ")).expect("the ALLOW line");
+    assert_eq!(Path::new(allow), file.with_extension("allow.txt").as_path());
+    let allowed = std::fs::read_to_string(allow).expect("read scoped allow");
     let state = state_of(&work);
+    let targets: std::collections::BTreeSet<_> = note.lines()
+        .filter_map(|line| line.strip_prefix("## 修正：[["))
+        .filter_map(|line| line.split_once("]]").map(|(at, _)| at))
+        .collect();
+    assert_eq!(allowed.lines().count(), targets.len(), "{allowed}");
+    assert_eq!(allowed.lines().collect::<std::collections::BTreeSet<_>>(), targets);
     for id in ["F1", "D1", "D2"] {
         let at = state["models"][&model]["ids"][id].as_str().expect("part address");
         assert!(allowed.lines().any(|l| l.trim() == at), "the ALLOW file names {id} {at}: {allowed}");

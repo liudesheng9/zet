@@ -27,7 +27,7 @@ pub(crate) enum Protection {
     MarkdownLink,
     /// A raw HTML block, comment or inline tag.
     Html,
-    /// An ATX or setext heading line.
+    /// An ATX, setext or standalone bold template heading line.
     Heading,
     /// A table row (header, delimiter or data).
     Table,
@@ -624,7 +624,7 @@ fn tag_end(body: &str, start: usize) -> Option<usize> {
     Some(body.len() - inner.len() + end + 1)
 }
 
-/// An ATX heading line.
+/// An ATX heading, a standalone bold heading, or a setext underline.
 fn is_heading_line(body: &str, lines: &[Range<usize>], index: usize, text: &str) -> bool {
     let trimmed = text.trim_start();
     let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
@@ -633,6 +633,15 @@ fn is_heading_line(body: &str, lines: &[Range<usize>], index: usize, text: &str)
         if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
             return true;
         }
+    }
+    if let Some(heading) = trimmed
+        .trim_end()
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**"))
+        && !heading.trim().is_empty()
+        && !heading.contains("**")
+    {
+        return true;
     }
     // A setext underline protects itself and the nonblank line above it.
     if index > 0 && is_setext_underline(text) {
@@ -946,6 +955,25 @@ mod tests {
         assert_ne!(at(body, &prose, "自动链接：否"), Some(Protection::Metadata));
     }
 
+    #[test]
+    fn standalone_bold_headings_are_excluded_but_inline_bold_is_linkable() {
+        for term in ["识别假设", "参数与出处", "主要结果", "直觉", "步骤"] {
+            let body = format!("  **{term}**  \n\n这里讨论 **{term}** 在识别中的作用。\n");
+            let layout = lay(&body, &Profile::default());
+            let eligible: Vec<usize> = body
+                .match_indices(term)
+                .filter_map(|(start, _)| {
+                    layout
+                        .runs
+                        .iter()
+                        .any(|run| run.start <= start && start + term.len() <= run.end)
+                        .then_some(start)
+                })
+                .collect();
+            assert_eq!(eligible, vec![body.rfind(term).unwrap()], "{body:?}");
+        }
+    }
+
     /// R0383: a Term Card never links its own term, and a Latin own term needs the same ASCII
     /// word boundaries as a link word.
     #[test]
@@ -1005,7 +1033,6 @@ mod tests {
     }
 
     /// R0385: an unclosed delimiter protects its uncertain tail instead of relinking it.
-    #[test]
     // scheiner2022baghdad: a quotation's `\[…]` read as display math and protected the rest of the Card.
     #[test]
     fn an_unclosed_bracket_opener_ends_with_its_paragraph() {

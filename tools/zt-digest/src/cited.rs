@@ -73,7 +73,12 @@ const REFERENCE_HEADINGS: &[&str] = &[
 ];
 
 /// The most candidate lines one work keeps.
-const MAX_CANDIDATES: usize = 60;
+pub(crate) const MAX_CANDIDATES: usize = 60;
+static BRACKET_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^([0-9]{1,4})(?:\s*[-–]\s*([0-9]{1,4}))?(?:\s+(pp?\..*))?$").unwrap());
+static NAME_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\p{Latin}0-9][\p{Latin}\p{M}0-9]*|[\p{L}--\p{Latin}]+").unwrap());
+
 /// The most characters of one candidate line the plan keeps.
 const CANDIDATE_CHARS: usize = 240;
 
@@ -374,47 +379,149 @@ pub fn ids(entries: &[Entry]) -> Vec<String> {
         .collect()
 }
 
-/// The candidate lines of one work: every line outside the reference lists that names its surname and its
-/// year (with the year's own letter, when it has one); a work without a year (an author index) needs its
-/// surname and the first long word of its title. `folded_lines` holds each line lower-cased and folded, computed once.
+/// Leading reference number on a numbered bibliography entry.
+pub(crate) fn leading_bracket_ref(entry: &str) -> Option<String> {
+    let entry = entry.trim_start();
+    let (digits, _) = entry.strip_prefix('\\').unwrap_or(entry).strip_prefix('[')?.split_once(']')?;
+    let digits = digits.trim_end_matches('\\');
+    ((1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.to_string())
+}
+
+fn page_label(word: &str) -> bool {
+    word.get(..2).is_some_and(|start| start.eq_ignore_ascii_case("p."))
+        || word.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("pp."))
+}
+
+/// Numbered citations can list references or inclusive ranges. A page label starts a page list
+/// within its semicolon-delimited clause. A ZET Link is skipped as one unit.
+pub(crate) fn names_bracket_ref(mut text: &str, num: &str) -> bool {
+    let Ok(number) = num.parse::<u16>() else { return false };
+    while let Some(open) = text.find('[') {
+        let (before, rest) = text.split_at(open);
+        let rest = &rest[1..];
+        if let Some(link) = rest.strip_prefix('[') {
+            let Some((_, after)) = link.split_once("]]") else { return false };
+            text = after;
+            continue;
+        }
+        let Some((inner, after)) = rest.split_once(']') else { return false };
+        if inner.contains('[') {
+            text = rest;
+            continue;
+        }
+        text = after;
+        if before.trim_end_matches('\\').split_whitespace().next_back().is_some_and(page_label) {
+            continue;
+        }
+        let inner = inner.trim_end_matches('\\');
+        for clause in inner.split(';') {
+            for part in clause.split(',').flat_map(|item| item.split(" and ")) {
+                let part = part.trim();
+                if part.split_whitespace().next().is_some_and(page_label) {
+                    break;
+                }
+                let Some(captures) = BRACKET_ITEM.captures(part) else { continue };
+                let Ok(first) = captures[1].parse::<u16>() else { continue };
+                let last = captures.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(first);
+                if (first..=last).contains(&number) {
+                    return true;
+                }
+                if captures.get(3).is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn name_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    NAME_TOKEN.find_iter(text).map(|token| {
+        let token = token.as_str();
+        let folded = fold(token);
+        if folded.is_empty() { token.to_lowercase() } else { folded }
+    })
+}
+
+/// Normalize the whole surname before looking for exact tokens. A missing or malformed name is
+/// never a match, even if the source gives the year.
+pub(crate) fn surname_tokens(name: &str) -> Vec<String> {
+    if !name.chars().any(char::is_alphabetic) || name.chars().any(char::is_numeric) {
+        return Vec::new();
+    }
+    name_tokens(name).collect()
+}
+
+/// Returns whether an exact surname mention gives the expected year. A different year or suffix
+/// is not a year-free mention.
+pub(crate) fn surname_citation(line: &str, surname: &[String], year: &str) -> Option<bool> {
+    let names = match surname {
+        [] => false,
+        [one] => name_tokens(line).any(|word| word == *one),
+        _ => name_tokens(line).collect::<Vec<_>>().windows(surname.len()).any(|words| words == surname),
+    };
+    if !names {
+        return None;
+    }
+    if !year.is_empty() && cites_year(line, year) {
+        return Some(true);
+    }
+    (year.is_empty() || !ANY_YEAR.is_match(line)).then_some(false)
+}
+
+/// Strong matches come first, with source order preserved within each group.
 fn candidates(
     lines: &[(usize, String, bool)],
     headings: &[(Option<String>, Option<String>)],
     folded_lines: &[(String, String)],
     entry: &Entry,
 ) -> Vec<Value> {
-    if !entry.parsed {
+    let reference = leading_bracket_ref(&entry.entry).or_else(|| leading_bracket_ref(&entry.raw));
+    if !entry.parsed && reference.is_none() {
         return Vec::new();
     }
-    let surname = entry.surname.to_lowercase();
-    let folded = fold(&entry.surname);
-    let year = entry.year.clone();
-    let word = entry.title.split(|c: char| !c.is_alphanumeric()).map(fold).find(|w| w.len() >= 5);
-    let mut found = Vec::new();
+    let surname = surname_tokens(&entry.surname);
+    let title_word = entry.title.split(|c: char| !c.is_alphanumeric()).map(fold).find(|w| w.len() >= 5);
+    let mut strong = Vec::new();
+    let mut weak = Vec::new();
     for (index, (number, line, inside)) in lines.iter().enumerate() {
         if *inside || line.trim_start().starts_with('#') {
             continue;
         }
-        let (lower, flat) = &folded_lines[index];
-        let names = lower.contains(&surname) || (folded.len() > 3 && flat.contains(&folded));
-        let dated = if year.is_empty() { word.as_ref().is_some_and(|w| flat.contains(w.as_str())) } else { cites_year(line, &year) };
-        if !names || !dated {
+        let (_, flat) = &folded_lines[index];
+        let numbered = reference.as_deref().is_some_and(|num| names_bracket_ref(line, num));
+        let author = surname.first().filter(|token| !token.is_ascii() || flat.contains(token.as_str()))
+            .and_then(|_| surname_citation(line, &surname, &entry.year));
+        let title = entry.year.is_empty() && title_word.as_ref().is_some_and(|word| flat.contains(word.as_str()));
+        let strong_hit = numbered || author == Some(true) || (author.is_some() && title);
+        if !strong_hit && (author.is_none() || weak.len() == MAX_CANDIDATES) {
             continue;
         }
         let (heading, anchor) = &headings[index];
         let text: String = line.trim().chars().take(CANDIDATE_CHARS).collect();
-        found.push(json!({ "line": number, "heading": heading, "anchor": anchor, "text": text }));
-        if found.len() >= MAX_CANDIDATES {
-            break;
+        let mut hit = json!({ "line": number, "heading": heading, "anchor": anchor, "text": text });
+        if strong_hit {
+            strong.push(hit);
+            if strong.len() == MAX_CANDIDATES {
+                break;
+            }
+        } else {
+            hit["match"] = json!("surname");
+            weak.push(hit);
         }
     }
-    found
+    let remaining = MAX_CANDIDATES - strong.len();
+    strong.extend(weak.into_iter().take(remaining));
+    strong
 }
 
 /// Whether a line cites `year`: the four digits, followed by the year's own letter when it has
 /// one, and not by another letter when it has none.
-fn cites_year(line: &str, year: &str) -> bool {
+pub(crate) fn cites_year(line: &str, year: &str) -> bool {
     let digits: String = year.chars().take(4).collect();
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
     let letter = year.chars().nth(4);
     let mut start = 0;
     while let Some(at) = line[start..].find(&digits) {
@@ -423,7 +530,8 @@ fn cites_year(line: &str, year: &str) -> bool {
         let after = line[at + digits.len()..].chars().next();
         let bounded = !before.is_some_and(|c| c.is_ascii_digit());
         let matches = match letter {
-            Some(letter) => after == Some(letter),
+            Some(letter) => after == Some(letter)
+                && !line[at + digits.len() + letter.len_utf8()..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()),
             None => !after.is_some_and(|c| c.is_ascii_alphanumeric()),
         };
         if bounded && matches {
@@ -1110,6 +1218,75 @@ mod tests {
         let entry = "Messina, V., L'area di al-Madā'in. Dal declino di Seleucia alla Fondazione di Veh Ardashir, in: Genito, B. and Caterina, L. (eds.), Naples 2015.";
         assert!(quotes_the_reference("uses `Veh Ardashir` for `韦赫·阿尔达希尔`: Dal declino di Seleucia alla Fondazione di Veh Ardashir, in: Genito, B.", entry));
         assert!(!quotes_the_reference("uses `Veh Ardashir` for `韦赫·阿尔达希尔`: 本书在这里写 Veh Ardashir。", entry));
+    }
+
+    fn discovered_citation_lines(source: &str, entry: &Entry) -> Vec<u64> {
+        let lines = reference_lines(source, "");
+        let headings = line_headings(&lines, &json!([]));
+        let folded: Vec<(String, String)> = lines.iter().map(|(_, line, _)| (line.to_lowercase(), fold(line))).collect();
+        candidates(&lines, &headings, &folded, entry)
+            .iter()
+            .map(|candidate| candidate["line"].as_u64().expect("source line number"))
+            .collect()
+    }
+
+    #[test]
+    fn discovery_indexes_numbered_citations_but_ignores_pages_and_zet_links() {
+        let source = r"# Opening [3]
+See [3].
+See [1, 3].
+See [1; 3].
+See [1-3].
+See [1–3].
+See \[3\].
+See [9, pp. 3–4].
+See pp. 3–4.
+See [[3]] and [[3|a]].
+See [13].
+# References
+[3] Smith, J. (1999). Bargaining.
+";
+        for (number, expected) in [(3, vec![2_u64, 3, 4, 5, 6, 7]), (2, vec![5_u64, 6])] {
+            let entry = Entry {
+                entry: format!("[{number}] Smith, J. (1999). Bargaining."),
+                surname: "Smith".into(),
+                year: "1999".into(),
+                title: "Bargaining".into(),
+                parsed: true,
+                ..Entry::default()
+            };
+            assert_eq!(discovered_citation_lines(source, &entry), expected, "reference [{number}]");
+        }
+    }
+
+    #[test]
+    fn discovery_orders_strong_matches_before_exact_year_free_surname_tokens() {
+        let source = "# Evidence\nSmith objects to that account.\nSmithsonian records differ.\nSmith's (1999a) explanation is the starting point.\nSmith (1999b) makes another argument.\nSmith (1999) is a different entry.\nGoldsmith supplies another account.\nThe review follows SMITH closely.\n# References\nSmith (1999a). Bargaining.\n";
+        let entry = Entry {
+            entry: "Smith (1999a). Bargaining.".into(),
+            surname: "Smith".into(),
+            year: "1999a".into(),
+            title: "Bargaining".into(),
+            parsed: true,
+            ..Entry::default()
+        };
+        assert_eq!(discovered_citation_lines(source, &entry), vec![4, 2, 8]);
+    }
+
+    #[test]
+    fn discovery_rejects_false_positives_from_empty_and_malformed_surnames() {
+        let source = "# Evidence\nA survey in 1999 notes ... several limitations.\nA second survey in 1999 has another result.\n";
+        for surname in ["", "..."] {
+            let entry = Entry {
+                entry: "An unattributed paper (1999). Bargaining.".into(),
+                surname: surname.into(),
+                year: "1999".into(),
+                title: "Bargaining".into(),
+                parsed: true,
+                ..Entry::default()
+            };
+            assert!(discovered_citation_lines(source, &entry).is_empty(), "surname {surname:?}");
+        }
     }
 
     #[test]

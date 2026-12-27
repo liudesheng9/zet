@@ -258,7 +258,32 @@ Return plans: one entry per model, in this order.`,
     }
     // 7. Close: the build faults the compiler still sees go back once, as 修正 notes, to the conversations that
     // wrote those Cards; the round that sends nothing back also writes the batch report (-Report). At most
-    // CLOSE_ROUNDS rounds: a writer can answer a note and leave the fault in place.
+    // CLOSE_ROUNDS rounds: a writer can answer a note and leave the fault in place. Substantive close repairs
+    // can enqueue post-close changed reviews; drain them before the next close round or report.
+    const drainCloseReviews = async (closeRound, pendingReviews) => {
+      // A final verification pass follows the last permitted split repair.
+      for (let rr = 0; rr <= REVIEW_ROUNDS; rr++) {
+        const review = await step(`close ${closeRound + 1} review ${rr + 1}`, 'review', { changed: true, independentReview: !!profile.independentReview })
+        if (!review.ok) return failed(`close review failed: ${review.error}`)
+        const hasJobs = n(review.jobs) > 0
+        if (!hasJobs && !pendingReviews) return null
+        const revOut = hasJobs
+          ? await content(`close ${closeRound + 1} review ${rr + 1}`, review.file, review.jobs, REVIEW_EFFORT)
+          : []
+        const verdicts = answerLines({ results: revOut })
+          .reduce((s, l) => ({ split: s.split + (Number(l.split) || 0), fix: s.fix + (Number(l.fix) || 0) }), { split: 0, fix: 0 })
+        const audited = await step(`close ${closeRound + 1} review-audit ${rr + 1}`, 'review-audit')
+        if (!audited.ok) return failed(`close review-audit failed: ${audited.error}`)
+        const needSplit = !!audited.needs_split || !!verdicts.split || !!verdicts.fix
+        if (!needSplit) return null
+        if (rr === REVIEW_ROUNDS) return failed('close review still requires repair after the final review round')
+        const split = await step(`close ${closeRound + 1} split ${rr + 1}`, 'split')
+        if (!split.ok) return failed(`close split failed: ${split.error}`)
+        if (Number(split.jobs || 0)) await content(`close ${closeRound + 1} split ${rr + 1}`, split.file, split.jobs, DERIVE_EFFORT)
+        pendingReviews = 0
+      }
+      return failed('close review exhausted its review rounds')
+    }
     const CLOSE_ROUNDS = 3
     let reported = null
     for (let round = 0; round < CLOSE_ROUNDS; round++) {
@@ -266,10 +291,27 @@ Return plans: one entry per model, in this order.`,
       if (!close.ok) return failed(`close failed: ${close.error}`)
       // #180: the close round's report is its models' packed statuses, never their rows.
       if (Number(close.report_models || 0)) reported = new Map(fullPairs(close.statuses))
-      if (!close.faults) break
-      log(`close ${round + 1} ${tag}: ${close.faults} build fault(s) sent back in ${Number(close.jobs || 0)} follow-up(s)${Number(close.unowned || 0) ? `, ${close.unowned} in Cards no job of this batch wrote` : ''}`)
-      if (!Number(close.jobs || 0)) break
-      await content(`close ${round + 1}`, close.file, close.jobs, DERIVE_EFFORT)
+      const pendingReviews = n(close.pending_reviews)
+      const awaitingReview = n(close.rereview) > 0 || pendingReviews > 0
+      if (!close.faults && !awaitingReview) break
+      if (Number(close.jobs || 0)) {
+        log(`close ${round + 1} ${tag}: ${close.faults} build fault(s) sent back in ${Number(close.jobs || 0)} follow-up(s)${Number(close.unowned || 0) ? `, ${close.unowned} in Cards no job of this batch wrote` : ''}`)
+        await content(`close ${round + 1}`, close.file, close.jobs, DERIVE_EFFORT)
+      }
+      if (awaitingReview || Number(close.jobs || 0)) {
+        const drainErr = await drainCloseReviews(round, pendingReviews)
+        if (drainErr) return drainErr
+      }
+      if (round === CLOSE_ROUNDS - 1 && awaitingReview) {
+        const post = await step('close post-drain', 'close')
+        if (!post.ok) return failed(`close post-drain failed: ${post.error}`)
+        if (Number(post.report_models || 0)) reported = new Map(fullPairs(post.statuses))
+        if (n(post.rereview) > 0 || n(post.pending_reviews) > 0) {
+          return failed(`close exhausted ${CLOSE_ROUNDS} rounds with ${n(post.rereview)} rereview targets and ${n(post.pending_reviews)} pending reviews`)
+        }
+        break
+      }
+      if (!Number(close.jobs || 0) && !awaitingReview) break
     }
     // 7.5 Explain (#195, §3.7): after the close rounds the batch's models write 思路, 说明 and 解读 in
     // their own conversations, from the architect's explain design. A refused part goes back to the
