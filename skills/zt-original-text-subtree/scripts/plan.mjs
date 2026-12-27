@@ -165,7 +165,9 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
     const noteHosts = {} // mark -> [{ text, host }]: a note the source prints twice goes where its first print went
     let lastNote = null
     const forward = []  // figures on a fallback host, waiting for a later paragraph that cites them
-    let noteTarget = null // in a notes division: the division whose paragraphs carry the current section's marks
+    // in a notes division: the division (or list of divisions) whose paragraphs carry the current section's marks.
+    // A notes list under one heading (`NOTES` / `注释`, a paper's endnotes) is mapped by that heading, which opens the division.
+    let noteTarget = d.kind === 'notes' ? (d.sections?.[plain(head.body.split('\n')[0].replace(/^\*\*|\*\*$/g, '')).trim()] ?? null) : null
 
     const chainAdd = (n) => {
       if (chainTail) { n.parent = chainTail.id; n.edge = 'direct' }
@@ -485,7 +487,7 @@ export function buildPlan(pairs, spec, ART, ORN = new Set(), SIZE = {}) {
         // an endnote: the paragraph of its chapter that carries its mark, else a heading that does; a mark found
         // nowhere leaves the note under its own notes section
         const inZone = noteTarget != null
-        const endHost = inZone ? [...((noteTarget === d.key ? chain : chains[noteTarget]) || []), ...(heads[noteTarget] || [])].find((n) => markRe(p.mark, !!p.bare).test(n.body)) || section || head : null
+        const endHost = inZone ? [].concat(noteTarget).flatMap((t) => [...((t === d.key ? chain : chains[t]) || []), ...(heads[t] || [])]).find((n) => markRe(p.mark, !!p.bare).test(n.body)) || section || head : null
         // `*`: the author's note, marked on the chapter Card's author line (`Wadād al-Qāḍī, The Oriental Institute\*`)
         const authorNote = p.mark === '*' && d.n != null && /(^|[^*])\*\s*$/m.test(head.body) && !usedMarks.has('*') ? head : null
         const key = plain(p.en || p.zhText || '').replace(/\s+/g, '').slice(0, 60)

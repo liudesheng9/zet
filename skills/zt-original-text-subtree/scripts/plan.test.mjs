@@ -378,3 +378,22 @@ test('a heading printed twice in a row with the same text is one section, not tw
   assert.equal(secs.length, 1)
   assert.equal(plan.filter((n) => n.kind === 'p')[0].parent, secs[0].id)
 })
+
+test("a paper's endnotes under one NOTES heading hang on the marked paragraphs of several sections", () => {
+  const src = ['## Introduction', '', '## 引言', '', 'First claim.$^{1}$', '', '第一个论点。$^{1}$', '',
+    '## Method', '', '## 方法', '', 'Second claim.$^{2}$', '', '第二个论点。$^{2}$', '',
+    '## NOTES', '', '## 注释', '', '1. Note one.', '', '1. 注一。', '', '2. Note two.', '', '2. 注二。', ''].join('\n')
+  const lines = src.split('\n')
+  const at = (s) => lines.indexOf(s) + 1
+  const spec3 = { title: { en: 'P', zh: '文' }, titlePageEnd: 0, divisions: [
+    { key: 's1', kind: 'back', from: 1, to: at('## Method') - 1, label: '§1' },
+    { key: 's2', kind: 'back', from: at('## Method'), to: at('## NOTES') - 1, label: '§2' },
+    { key: 'notes', kind: 'notes', from: at('## NOTES'), to: 1e9, label: '注释', sections: { NOTES: ['s1', 's2'] } }] }
+  const ps = parseSource(src)
+  const plan = buildPlan(ps, spec3, {})
+  const paras = plan.filter((n) => n.kind === 'p' || n.kind === 'list') // short lines are a list Card
+  const notes = plan.filter((n) => n.kind === 'note')
+  assert.equal(notes.length, 2)
+  assert.deepEqual(notes.map((n) => n.parent), paras.map((p) => p.id))
+  assert.deepEqual(unplaced(ps, plan), [])
+})

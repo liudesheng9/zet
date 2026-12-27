@@ -51,3 +51,10 @@ test('a paragraph glued after a run of notes is body text, and pairs with its gl
   assert.ok(pairs.every((p) => p.en && p.zhText))
   assert.doesNotMatch(pairs[1].en, /Afterward/)
 })
+
+test('page marks of the OCR pipeline are no blocks, and a paragraph cut by one still pairs', () => {
+  const src = ['<!-- PDF page 3 -->', '', 'A paragraph of the source.', '', '源文的一段。', '', '<!-- PDF page 4 -->', '', 'Next paragraph.', '', '下一段。', ''].join('\n')
+  const pairs = parseSource(src)
+  assert.deepEqual(pairs.map((p) => p.t), ['p', 'p'])
+  assert.ok(pairs.every((p) => !/PDF page/.test(`${p.en}${p.zhText}`)))
+})

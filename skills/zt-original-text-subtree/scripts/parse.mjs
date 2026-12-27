@@ -19,7 +19,8 @@ function noteMark(t) {
 }
 
 export function parseSource(source) {
-  const lines = source.split(/\r?\n/)
+  // page marks of the OCR pipeline (`<!-- PDF page 3 -->`) are no text of the source: read them as blank lines
+  const lines = source.split(/\r?\n/).map((l) => (/^\s*<!--.*-->\s*$/.test(l) ? '' : l))
   // ---------- 1. blocks (MinerU's <details> image descriptions are blocks of their own) ----------
   const blocks = []
   for (let i = 0; i < lines.length; i++) {

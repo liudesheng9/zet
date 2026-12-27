@@ -21,7 +21,7 @@ console.log(JSON.stringify({ images: imgs.length, known: imgs.length - missing.l
 if (missing.length && flags.has('--import')) {
   const z = await connect()
   for (const p of missing) {
-    const r = await z.call('scholar_archive_artifact', { file_id: config.sourceId, path: `${config.archiveDir}/${p}` })
+    const r = await z.call('scholar_archive_artifact', { file_id: config.sourceId, path: path.posix.normalize(`${config.archiveDir}/${p}`) }) // `Aligned/../Assets/…` is refused unless normalized
     if (r.value?.sha256) map[p.split('/').pop()] = r.value.sha256
     else console.log('import failed', p, JSON.stringify(r).slice(0, 200))
   }
