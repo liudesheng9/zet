@@ -628,16 +628,31 @@ pub(crate) fn split_sentences(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// A `被` that names no actor: not 被告, 被保险, 被动, 被子, or a party (被收购方).
+/// A `被` that names no actor: not 被告, 被保险, 被动, 被子, fixed mathematical/econometric nouns
+/// (被估计量, 被解释变量, 被排除工具变量, 被积函数, 被乘数, 被除数, 被减数, 被开方数),
+/// or a party (被收购方).
 pub(crate) fn passive(plain: &str) -> bool {
     let is_cjk = |ch: char| {
         ('\u{3400}'..='\u{9FFF}').contains(&ch) || ('\u{F900}'..='\u{FAFF}').contains(&ch)
     };
     plain.match_indices('被').any(|(at, _)| {
         let rest = &plain[at + '被'.len_utf8()..];
-        if ["告", "保险", "动", "子"]
-            .iter()
-            .any(|word| rest.starts_with(word))
+        if [
+            "告",
+            "保险",
+            "动",
+            "子",
+            "估计量",
+            "解释变量",
+            "排除工具变量",
+            "积函数",
+            "乘数",
+            "除数",
+            "减数",
+            "开方数",
+        ]
+        .iter()
+        .any(|word| rest.starts_with(word))
         {
             return false;
         }
@@ -2388,6 +2403,17 @@ mod tests {
             split_sentences("甲。乙！ 丙 $a. b$ 丁. Next one? [[x.y]] end"),
             ["甲。", "乙！", "丙 $a. b$ 丁.", "Next one?", "[[x.y]] end"]
         );
+    }
+
+    #[test]
+    fn passive_exempts_fixed_nouns_and_parties_but_flags_passive_voice() {
+        assert!(!passive("目标被估计量由研究者预先指定。"));
+        assert!(!passive("该工具变量回归以指示变量作被排除工具变量。"));
+        assert!(!passive("模型把产出增长率作为被解释变量。"));
+        assert!(!passive("积分号内的被积函数在闭区间上连续。"));
+        assert!(!passive("被收购方同意该报价。"));
+        assert!(passive("样本被重新加权处理。"));
+        assert!(passive("目标被估计量被直接代入公式。"));
     }
 
     #[test]
