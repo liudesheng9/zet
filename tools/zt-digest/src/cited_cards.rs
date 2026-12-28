@@ -897,7 +897,7 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
     faults
 }
 
-/// Whether two words differ by at most one inserted, removed or changed letter.
+/// Whether two words differ by at most one inserted, removed, changed, or adjacently transposed letter.
 fn one_edit(a: &str, b: &str) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     if a == b {
@@ -905,7 +905,19 @@ fn one_edit(a: &str, b: &str) -> bool {
     }
     let (short, long) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
     match long.len() - short.len() {
-        0 => short.iter().zip(long.iter()).filter(|(x, y)| x != y).count() == 1,
+        0 => {
+            let diffs: Vec<usize> = short
+                .iter()
+                .zip(long.iter())
+                .enumerate()
+                .filter_map(|(i, (x, y))| (x != y).then_some(i))
+                .collect();
+            diffs.len() == 1
+                || (diffs.len() == 2
+                    && diffs[0] + 1 == diffs[1]
+                    && short[diffs[0]] == long[diffs[1]]
+                    && short[diffs[1]] == long[diffs[0]])
+        }
         1 => {
             let at = short.iter().zip(long.iter()).position(|(x, y)| x != y).unwrap_or(short.len());
             short[at..] == long[at + 1..]
@@ -1527,6 +1539,8 @@ mod tests {
     #[test]
     fn numbered_bracket_citations_match_without_matching_pages() {
         assert_eq!(leading_bracket_ref("[1] BERGE, C.: Topological Spaces."), Some("1".into()));
+        assert_eq!(leading_bracket_ref("1. BESSLER, S. A.: Theory."), Some("1".into()));
+        assert_eq!(leading_bracket_ref("1970. Not a ref number."), None);
         assert_eq!(leading_bracket_ref("Smith (1999)."), None);
         assert!(names_bracket_ref(r"compact \[1, p. 69].", "1"));
         assert!(!names_bracket_ref(r"compact \[1, p. 69].", "69"));
@@ -1535,5 +1549,10 @@ mod tests {
         assert!(names_bracket_ref(r"studies \[6,8,13]", "8"));
         assert!(names_bracket_ref(r"samples \[14 and 16]", "16"));
         assert!(!names_bracket_ref(r"see [[book/1|a]]", "1"));
+        assert!(cited::cites_year("Hall (1999a, b) shows", "1999b"));
+        assert!(cited::cites_year("Barro (1983a,b) finds", "1983b"));
+        assert!(!cited::cites_year("Hall (1999a, c) shows", "1999b"));
+        assert!(one_edit("gormely", "gormley"));
+        assert!(!one_edit("gormely", "grmoley"));
     }
 }

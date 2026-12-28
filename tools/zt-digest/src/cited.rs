@@ -380,12 +380,25 @@ pub fn ids(entries: &[Entry]) -> Vec<String> {
         .collect()
 }
 
-/// Leading reference number on a numbered bibliography entry.
+/// Leading reference number on a numbered bibliography entry (`[1] ...` or `1. ...`).
 pub(crate) fn leading_bracket_ref(entry: &str) -> Option<String> {
     let entry = entry.trim_start();
-    let (digits, _) = entry.strip_prefix('\\').unwrap_or(entry).strip_prefix('[')?.split_once(']')?;
-    let digits = digits.trim_end_matches('\\');
-    ((1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.to_string())
+    let stripped = entry.strip_prefix('\\').unwrap_or(entry);
+    if let Some(after_open) = stripped.strip_prefix('[')
+        && let Some((digits, _)) = after_open.split_once(']')
+    {
+        let digits = digits.trim_end_matches('\\');
+        return ((1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| digits.to_string());
+    }
+    if let Some((digits, rest)) = stripped.split_once('.')
+        && (1..=3).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && rest.starts_with(char::is_whitespace)
+    {
+        return Some(digits.to_string());
+    }
+    None
 }
 
 fn page_label(word: &str) -> bool {
@@ -578,15 +591,46 @@ pub(crate) fn cited_year_span(line: &str, year: &str) -> Option<Range<usize>> {
         let before = line[..at].chars().next_back();
         let digits_end = at + digits.len();
         let after = line[digits_end..].chars().next();
-        let end = digits_end + letter.map_or(0, char::len_utf8);
         let bounded = !before.is_some_and(|c| c.is_ascii_digit());
-        let matches = match letter {
-            Some(letter) => after == Some(letter)
-                && !line[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()),
-            None => !after.is_some_and(|c| c.is_ascii_alphanumeric()),
-        };
-        if bounded && matches {
-            return Some(at..end);
+        if bounded {
+            match letter {
+                Some(target) => {
+                    // Match `1999b` as well as compact multi-letter lists like `1999a, b`, `1999a,b`, `1999a/b`, `1999a and b`.
+                    let mut pos = digits_end;
+                    loop {
+                        let Some(ch) = line[pos..].chars().next().filter(|c| c.is_ascii_lowercase()) else {
+                            break;
+                        };
+                        let next_pos = pos + ch.len_utf8();
+                        if line[next_pos..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                            break;
+                        }
+                        if ch == target {
+                            return Some(at..next_pos);
+                        }
+                        let tail = &line[next_pos..];
+                        let sep_len = if let Some(rest) = tail.trim_start_matches(' ').strip_prefix(',')
+                            .or_else(|| tail.trim_start_matches(' ').strip_prefix('、'))
+                            .or_else(|| tail.trim_start_matches(' ').strip_prefix('/'))
+                            .or_else(|| tail.trim_start_matches(' ').strip_prefix('&'))
+                        {
+                            let after_sep = rest.trim_start_matches(' ');
+                            tail.len() - after_sep.len()
+                        } else if let Some(rest) = tail.strip_prefix(" and ") {
+                            let after_sep = rest.trim_start_matches(' ');
+                            tail.len() - after_sep.len()
+                        } else {
+                            break;
+                        };
+                        pos = next_pos + sep_len;
+                    }
+                }
+                None => {
+                    if !after.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                        return Some(at..digits_end);
+                    }
+                }
+            }
         }
         start = digits_end;
     }
