@@ -513,7 +513,27 @@ fn attribution_only(fix: &str) -> bool {
         && !fix.contains("justification") && !fix.contains("依据") && !fix.contains("证明")
 }
 
-fn role_faults(model: &str, build: &Value, empirical: bool) -> Vec<CloseFault> {
+fn extract_backtick_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let rest = text.split_once(marker)?.1;
+    let end = rest.find('`')?;
+    let value = rest[..end].trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn companion_role_target<'a>(name: &str, fix: &'a str) -> Option<&'a str> {
+    match name {
+        "proof_unbound" => extract_backtick_after(fix, "is filed under Result `"),
+        "symbol_uncovered" => extract_backtick_after(fix, "has no row in `"),
+        _ => None,
+    }
+}
+
+fn role_faults(
+    model: &str,
+    build: &Value,
+    empirical: bool,
+    own_addrs: &BTreeSet<String>,
+) -> Vec<CloseFault> {
     let keys: &[&str] = if empirical {
         &["estimate_unbound", "spec_unbound", "test_unbound", "variable_uncovered", "beyond_level"]
     } else {
@@ -537,7 +557,16 @@ fn role_faults(model: &str, build: &Value, empirical: bool) -> Vec<CloseFault> {
             let text = format!(
                 "## 修正：[[{address}]]\n\n构建检查（{label} [[{model}]]）：\n- {fix}\n不要增删其余内容，不要移动卡片。改完照常运行 CHECK。\n"
             );
-            entries.push(CloseFault { address, kinds: vec![kind], text });
+            entries.push(CloseFault { address: address.clone(), kinds: vec![kind], text });
+            if let Some(companion) = companion_role_target(name, &fix)
+                && !ps::eq(companion, &address)
+                && let Some(owned) = own_addrs.iter().find(|o| ps::eq(o, companion))
+            {
+                let ctext = format!(
+                    "## 修正：[[{owned}]]\n\n构建检查（{label} [[{model}]]）：\n- {fix}\n不要增删其余内容，不要移动卡片。改完照常运行 CHECK。\n"
+                );
+                entries.push(CloseFault { address: owned.clone(), kinds: vec![kind], text: ctext });
+            }
         }
     }
     entries
@@ -2420,7 +2449,18 @@ fn settings_close_entries(
             } else {
                 resolve_owned(&root_target)
             };
-            by_card.entry(target).or_default().push(kind, format!("{k}: {fix}"));
+            let line = format!("{k}: {fix}");
+            by_card.entry(target.clone()).or_default().push(kind, line.clone());
+            if *k == "uncovered"
+                && !notation_target.is_empty()
+                && !ps::eq(&target, &notation_target)
+                && let Some(owned_notation) = own_addrs.iter().find(|o| ps::eq(o, &notation_target))
+            {
+                let notes = by_card.entry(owned_notation.clone()).or_default();
+                if !notes.lines.contains(&line) {
+                    notes.push(kind, line);
+                }
+            }
         }
     }
     // Fail-closed: if `ok == false` even when detailed fix entries were absent, route a blocking note to head.
@@ -7647,7 +7687,7 @@ impl Compiler {
             // Level 3: the role faults of the build report and the evidence check.
             let mut ran_evidence = false;
             if is_empirical {
-                entries.extend(role_faults(&model, &st["build"], true));
+                entries.extend(role_faults(&model, &st["build"], true, &own_addrs));
                 if ps::exists(&ps::join(&self.dir(&model), "plan.json")) {
                     entries.extend(self.evidence_check(&model, &st)?);
                     ran_evidence = true;
@@ -7655,7 +7695,7 @@ impl Compiler {
             }
             // Level 2 formal economic model: Layer 1 role/graph faults + FM1–FM6 + inventory fidelity.
             if is_formal_econ {
-                entries.extend(role_faults(&model, &st["build"], false));
+                entries.extend(role_faults(&model, &st["build"], false, &own_addrs));
                 if ps::exists(&ps::join(&self.dir(&model), "plan.json")) {
                     entries.extend(self.formal_check(&model, &st)?);
                 }
@@ -10710,7 +10750,7 @@ mod tests {
         live.borrow_mut()["parts"][1]["body"] = json!("把参数分成两种情况。（补：书中未写）");
         let mut archive = live.borrow_mut();
         archive["build"]["proof_unbound"] = json!([{"address": target, "fix": "证明缺少边界条件。"}]);
-        let proof = super::role_faults(BUILD_HEAD, &archive["build"], false);
+        let proof = super::role_faults(BUILD_HEAD, &archive["build"], false, &std::collections::BTreeSet::new());
         assert_eq!(proof.len(), 1);
         assert!(proof[0].substantive());
         drop(archive);
@@ -10725,6 +10765,41 @@ mod tests {
             assert!(proof_text.contains(evidence), "missing substantive evidence {evidence}: {proof_text}");
             assert!(!marker_text.contains(evidence), "unrelated evidence {evidence}: {marker_text}");
         }
+    }
+
+    #[test]
+    fn close_routes_proof_unbound_and_uncovered_to_companion_owned_cards() {
+        let own: std::collections::BTreeSet<String> = [
+            "K/1|d|a", "K/1|d|a|a", "K/1|d|a|1|c", "K/1|d|a|1|c|a",
+        ].into_iter().map(String::from).collect();
+        let build = json!({
+            "proof_unbound": [{
+                "address": "K/1|d|a|1|c|a",
+                "fix": "`K/1|d|a|1|c|a` is filed under Result `K/1|d|a|1|c` but is not on any local proof route declared in `K/1|d|a|1|c`'s `**依据**`"
+            }],
+            "symbol_uncovered": [{
+                "address": "K/1|d|a",
+                "fix": "symbol `p` in a display equation of `K/1|d|a` has no row in `K/1|d|a|a` (`符号表与读法`): add `p` with its meaning and first-use Link"
+            }, {
+                "address": "K/1|d|a",
+                "fix": "symbol `q` in a display equation of `K/1|d|a` has no row in `K/0|a|a` (`符号表与读法`): add `q` with its meaning and first-use Link"
+            }]
+        });
+        let faults = super::role_faults("K/1|d", &build, false, &own);
+        let addrs: Vec<&str> = faults.iter().map(|f| f.address.as_str()).collect();
+        assert!(addrs.contains(&"K/1|d|a|1|c|a") && addrs.contains(&"K/1|d|a|1|c"), "{addrs:?}");
+        assert!(addrs.contains(&"K/1|d|a") && addrs.contains(&"K/1|d|a|a"), "{addrs:?}");
+        assert!(!addrs.contains(&"K/0|a|a"), "borrowed notation must not become unowned: {addrs:?}");
+
+        let settings = super::settings_close_entries("K/1|d", &own, &json!({
+            "ok": false,
+            "level": "formal",
+            "setting": "K/1|d|a",
+            "notation_card": "K/1|d|a|a",
+            "uncovered": [{"card": "K/1|d|a", "fix": "`p` has no row in `K/1|d|a|a`"}]
+        }));
+        let saddrs: Vec<&str> = settings.iter().map(|f| f.address.as_str()).collect();
+        assert_eq!(saddrs, vec!["K/1|d|a", "K/1|d|a|a"]);
     }
 
     #[test]

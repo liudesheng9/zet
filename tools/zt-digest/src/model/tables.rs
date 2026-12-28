@@ -50,6 +50,10 @@ static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 static GROUPED_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^[-−–]?{NUMBER_MAGNITUDE}$")).unwrap()
 });
+// MinerU OCR sometimes inserts ASCII spaces inside decimal literals in LaTeX math (e.g. `- 0. 5 6`, `0. 0 2 5`).
+static MATH_SPACED_DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([-−–][ ]*)?(\d+(?:[ ]+\d+)*)?[ ]*\.[ ]*(\d(?:[ ]+\d)*)(?:[eE][+\-−–]?\d+)?").unwrap()
+});
 static OBSERVATIONS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(observations|obs\.?|n|no\. of obs|number of observations|样本量|观测值|观测数|观测值数|样本数)\s*$").unwrap()
 });
@@ -174,7 +178,8 @@ pub(crate) fn canonical(number: &str) -> String {
 /// The numbers of a text, in canonical form.
 pub(crate) fn numbers(text: &str) -> Vec<String> {
     let is_year = |number: &str| number.len() == 4 && number.bytes().all(|byte| byte.is_ascii_digit());
-    let mut math = zt_check::text::math_ranges(text).into_iter().peekable();
+    let math_spans = zt_check::text::math_ranges(text);
+    let mut math = math_spans.iter().peekable();
     let mut previous_year_end = None;
     let mut numbers = Vec::new();
     for number in NUMBER.find_iter(text) {
@@ -206,6 +211,27 @@ pub(crate) fn numbers(text: &str) -> Vec<String> {
             }
         } else {
             push_token(raw, number.start(), number.end());
+        }
+    }
+    for range in &math_spans {
+        let slice = &text[range.clone()];
+        for cap in MATH_SPACED_DECIMAL.captures_iter(slice) {
+            let m = cap.get(0).unwrap();
+            let raw = m.as_str();
+            if !raw.contains(' ') {
+                continue;
+            }
+            if cap.get(1).is_none()
+                && cap.get(2).is_none()
+                && slice.as_bytes().get(m.start().wrapping_sub(1)).is_some_and(u8::is_ascii_alphabetic)
+            {
+                continue;
+            }
+            let compact: String = raw.chars().filter(|c| *c != ' ').collect();
+            let value = canonical(&compact);
+            if !numbers.contains(&value) {
+                numbers.push(value);
+            }
         }
     }
     numbers
@@ -691,5 +717,17 @@ mod tests {
         assert_eq!(c["text"], "0.12 to 0.34");
         assert_eq!(c["unresolved"], true);
         assert!(c["value"].is_null(), "{c}");
+    }
+
+    /// MinerU OCR can emit ASCII spaces inside decimal literals in display math (e.g. acemoglu2002technical).
+    #[test]
+    fn numbers_collapse_ocr_spaced_decimals_inside_math() {
+        let text = "$$\\begin{array}{r l} \\ln \\omega = 0. 0 2 5 \\cdot t & - 0. 5 6 \\cdot \\ln \\left(\\frac {H}{L}\\right), \\\\ (0. 0 1) & (0. 2 0) \\end{array}$$\n$$\\ln \\omega = 0. 0 3 3 \\cdot t \\quad - 0. 7 1 \\cdot \\ln \\left(\\frac {H}{L}\\right) \\tag {0.15}$$";
+        let got = numbers(text);
+        for expected in [".025", "-.56", ".01", ".2", ".033", "-.71", ".15"] {
+            assert!(got.contains(&expected.to_string()), "missing {expected} in {got:?}");
+        }
+        // `\left. 1` must not fabricate `.1` from a LaTeX delimiter period.
+        assert!(!numbers("$\\left. 1 \\right|$").contains(&".1".to_string()));
     }
 }
