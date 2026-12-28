@@ -1723,8 +1723,8 @@ impl Check {
         }
     }
 
-    /// T4 (advice): every formula identifier is covered by the head's symbol table. The LaTeX
-    /// scan is approximate, so the fault never blocks a write (R0294).
+    /// T4: every formula identifier is covered by the head's symbol table. The approximate
+    /// scan is advisory by default (R0294) and follows the configured policy.
     fn term_symbols(&self, address: &str, template: &crate::term::Template, faults: &mut Faults) {
         let Some(line) = template.line("类别") else {
             return;
@@ -1753,7 +1753,7 @@ impl Check {
                 if known.contains(&identifier) || !reported.insert(identifier.clone()) {
                     continue;
                 }
-                faults.advise(
+                faults.add(
                     address,
                     "T4",
                     "symbol_uncovered",
@@ -4699,6 +4699,64 @@ mod tests {
                 .all(|diagnostic| diagnostic.severity == Severity::Advise),
             "{report:#?}"
         );
+    }
+
+    #[test]
+    fn t4_symbol_diagnostics_follow_the_configured_policy() {
+        use crate::policy::{Change, PolicySet, Setting, Workspace};
+
+        let rendered = render_math();
+        let body = rendered.head.body.replace(
+            r"u(x^*)\ge u(x)",
+            r"\zeta(x^*)\ge u(x)+\beta",
+        );
+        let entry = term_entry(&rendered.head.title, &body);
+        for (setting, severity) in [
+            (None, Some(Severity::Advise)),
+            (Some(Setting::Block), Some(Severity::Block)),
+            (Some(Setting::Off), None),
+        ] {
+            let mut policies = PolicySet::new();
+            if let Some(setting) = setting {
+                policies.change(Workspace::Agent, "T4", Change::Set(setting)).unwrap();
+            }
+            let report = CheckReport::of(
+                Check::new(Limits::default(), false, "")
+                    .with_policies(policies)
+                    .report(std::slice::from_ref(&entry))
+                    .into_iter()
+                    .filter(|diagnostic| diagnostic.rule == "T4")
+                    .collect(),
+            );
+            let expected_keys = ["u", r"\zeta", r"\beta"];
+            if let Some(severity) = severity {
+                for key in expected_keys {
+                    assert!(
+                        report.diagnostics.iter().any(|diagnostic| {
+                            diagnostic.key == key && diagnostic.severity == severity
+                        }),
+                        "{setting:?} must give {key} severity {severity:?}: {:?}",
+                        report.diagnostics
+                    );
+                }
+                assert_eq!(report.diagnostics.len(), expected_keys.len());
+            } else {
+                assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+            }
+            if severity == Some(Severity::Block) {
+                assert_eq!(report.blockers, expected_keys.len());
+                let lines = report.lines();
+                assert_eq!(lines.len(), expected_keys.len());
+                for key in expected_keys {
+                    assert!(lines.iter().any(|line| {
+                        line.starts_with("Test2026/1|a|a T4 the formula symbol ")
+                            && line.contains(&format!("`{key}`"))
+                    }), "{lines:#?}");
+                }
+            } else {
+                assert_eq!(report.blockers, 0);
+            }
+        }
     }
 
     #[test]

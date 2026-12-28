@@ -72,6 +72,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use zt_check::policy::{Change, Setting, Workspace};
 
 // --- the command surface -------------------------------------------------------------------------
 
@@ -113,17 +114,66 @@ const PER_JOB_RANGE: (i64, i64) = (1, 12);
 pub(crate) const SOURCE_LINES: usize = 10;
 /// Characters kept on each side of the term in a long source line.
 pub(crate) const SOURCE_CONTEXT: usize = 150;
+const MAX_CLASSIFICATION_EVIDENCE: usize = 12;
+/// Verbatim source budget per math row. Longer spans keep their exact line pointers.
+const MATH_SOURCE_CHARS: usize = 1_600;
 const HISTORY: &str = "history";
 /// Sentences of a Card that must name where in the book they stand.
 const MIN_CITED: usize = 2;
 /// A complete concept term: the instructions point to this sample.
 const SAMPLE: &str = r#"{"term":"牧首","category":"concept","link":true,"first_defined":"§普世一神教的传播","explanation":["牧首是基督教大城市的最高主教，地位在一般主教之上。","他领导所在城市及其周边的教会，负责任命主教和裁断教义争端。","他的权力来自教会等级，也来自帝国的支持，所以他常常同时参与政治。","城市受到围攻时，牧首可以代表居民与进攻者谈判。","不同的教义派别各立牧首，因此一座城市的基督徒可能不只承认一位牧首。"],"book_definition":{"section":"§普世一神教的传播","text":["§普世一神教的传播 说教会等级体系与政治权力结盟。","同一小节说牧首可以借助帝国的支持推行其意志。"],"quote":"牧首、主教和修士"},"distinctions":[{"term":"主教","text":"主教管理一个教区。牧首是大城市的最高主教，地位在主教之上。"},{"term":"哈里发","text":"哈里发是穆斯林共同体的统治者。牧首是基督教会的领袖，不统治穆斯林。"},{"term":"迦克墩派","text":"迦克墩派是一个教义派别。牧首是一个教职，不同派别各有牧首。"},{"term":"教皇","text":"教皇是罗马的主教。牧首指东方大城市的最高主教。"}],"misreadings":["把牧首当成世俗官员是误读。§普世一神教的传播 说他是教会领袖，只是借助帝国的支持。","以为每座城市都有牧首是误读。§普世一神教的传播 只把牧首用于大城市。","把牧首的谈判当成教会的统一立场是误读。§埃及 说亚历山大里亚的民众起来反对牧首。"],"role_in_book":["§埃及 用牧首的谈判说明城市如何归顺。","§进攻君士坦丁堡的尝试 用牧首的书信给封锁断代。"]}"#;
+/// A complete math draft for a toy source and its neighbouring term.
+const MATH_SAMPLE: &str = r#"{
+  "terms": [{
+    "term": "相对变化率",
+    "original": "relative change",
+    "category": "math",
+    "first_defined": "§1",
+    "explanation": [
+      "相对变化率用初值衡量一个量的增减。",
+      "初值大于零时，变化率和变化量同号。",
+      "同样的正增量遇到更大的初值时，变化率更小。"
+    ],
+    "book_definition": {"section": "§1", "text": ["本节用变化量与正初值的比定义相对变化率。"]},
+    "hypotheses": [
+      {"id": "H1", "text": "初值 $x$ 是正实数。"},
+      {"id": "H2", "text": "终值 $y$ 是实数。"},
+      {"id": "H3", "text": "初值和终值采用同一单位。"}
+    ],
+    "definition": {
+      "formula": "r=\\frac{y-x}{x}\\tag{T1}",
+      "reading": ["用终值减去初值，再除以初值。"]
+    },
+    "symbols": [
+      {"symbol": "$x$", "meaning": "初值", "type": "正实数", "auxiliary": false},
+      {"symbol": "$y$", "meaning": "终值", "type": "实数", "auxiliary": false},
+      {"symbol": "$r$", "meaning": "相对变化率", "type": "无量纲实数", "auxiliary": false}
+    ],
+    "equivalent_forms": [{"formula": "r=\\frac{y}{x}-1", "reason": "把定义的分子拆成两项。"}],
+    "derivations": [{
+      "claim": "用初值和相对变化率还原终值",
+      "steps": [
+        {"text": "两边乘以初值。", "basis": "定义 (T1) 和 H1", "formula": "xr=y-x"},
+        {"text": "两边加上初值。", "basis": "等式两边加同一个数", "formula": "y=x+xr"},
+        {"text": "提取公因子。", "basis": "分配律", "formula": "y=x(1+r)"}
+      ],
+      "result": "用初值和相对变化率还原终值"
+    }],
+    "limits": [{"case": "终值等于初值", "text": "变化量为零，所以相对变化率为零。", "formula": "y=x\\Longrightarrow r=0"}],
+    "example": ["初值为 $4$，终值为 $5$。", "变化量为 $5-4=1$。", "相对变化率为 $1/4$，即百分之二十五。"],
+    "intuition": ["变化率表示变化量占初值的比例。", "相同的变化率可以对应不同的变化量。"],
+    "distinctions": [{"term": "绝对变化量", "text": "绝对变化量保留原单位。相对变化率再除以初值。"}],
+    "misreadings": ["若误用终值作分母，例中的比值会变成 $1/5$。"],
+    "role_in_book": ["§1 用相对变化率比较不同初值下的增减。"]
+  }]
+}"#;
+
 /// The shape of a concept job. All its material is in the message, so it reads no file.
-const WORKING_RULES: &str = "## 工作方式\n\n判断要用的材料全在本条消息里：共享说明、本组术语，以及每个术语在书中的原文。\n\n- 不读取、不列出、不搜索任何文件，不写脚本。不打开小节文件夹。\n- 写之前想两遍，都在推理里做，不用工具：第一遍逐个术语写内容；第二遍逐个术语核对，每句话都要有下面的原文支持，区别只比下面列出的术语。\n- `explanation` 是教读者学会这个术语的讲解：第一句下定义，后面每句回答它怎样运作、由谁做、为什么这样、带来什么结果。每句都和上一句有因果、条件、对比或先后关系，帮不上读者懂这个术语的事实不写。这一栏不写小节号和章号，不提“本书”“作者”，不按出处逐条罗列书中的记述。\n- 书中怎么说放进别的字段：`book_definition`、`misreadings` 和 `role_in_book` 里的事实句按原文前的【§小节名】写成“§小节名 说……”。不要写“本书说”这类不标小节的句子。\n- 写够内容，不要照样例的条数减少：`explanation` 4–8 句，`distinctions` 写 4–6 条相近术语，`misreadings` 写 3–5 条，`role_in_book` 2–4 句。原文实在不够时可以少写，不要编造。\n- 然后一次写完答案文件，运行一次 SELF-CHECK。只有 faults 不是 0 才改答案再运行。faults 是 0 就结束，不再复查。";
+const WORKING_RULES: &str = "## 工作方式\n\n判断要用的材料全在本条消息里：共享说明、本组术语，以及每个术语在书中的原文。\n\n- 写作时不读取、不列出、不搜索文件，不写脚本。不打开小节文件夹。\n- 写之前想两遍，都在推理里做，不用工具：第一遍逐个术语写内容；第二遍逐个术语核对，每句话都要有下面的原文支持，区别只比下面列出的术语。\n- `explanation` 是教读者学会这个术语的讲解：第一句下定义，后面每句回答它怎样运作、由谁做、为什么这样、带来什么结果。每句都和上一句有因果、条件、对比或先后关系，帮不上读者懂这个术语的事实不写。这一栏不写小节号和章号，不提“本书”“作者”，不按出处逐条罗列书中的记述。\n- 书中怎么说放进别的字段：`book_definition`、`misreadings` 和 `role_in_book` 里的事实句按原文前的【§小节名】写成“§小节名 说……”。不要写“本书说”这类不标小节的句子。\n- 写够内容，不要照样例的条数减少：`explanation` 4–8 句，`distinctions` 写 4–6 条相近术语，`misreadings` 写 3–5 条，`role_in_book` 2–4 句。原文实在不够时可以少写，不要编造。\n- 然后一次写完答案文件，运行一次 SELF-CHECK。按报告改正错误。概念术语通过自查后结束。提升为数学术语的行通过自查后，继续完成该任务指定的审查。";
 /// The rules of a later message of a writer conversation: the shared material is in the first one.
 const FOLLOW_UP_RULES: &str = "## 写法
 
-这是同一次对话里的下一条消息。共享说明、样例、本书其他术语和本书符号表都在第一条消息里，照第一条消息的工作方式写。本条消息给出本组术语和它们在书中的原文：判断只用这些材料和第一条消息的材料，不读取、不列出、不搜索任何文件。
+这是同一次对话里的下一条消息。共享说明、样例、本书其他术语和本书符号表都在第一条消息里，照第一条消息的工作方式写。本条消息给出本组术语和它们在书中的原文。写作只用这些材料和第一条消息的材料。
 
 要写得和只有这一组时一样细，不因为前面写过别的术语而压缩：`explanation` 4–8 句，`distinctions` 写 4–6 条相近术语，`misreadings` 写 3–5 条，`role_in_book` 2–4 句。`book_definition`、`misreadings` 和 `role_in_book` 的事实句按原文前的【§小节名】写成“§小节名 说……”；`explanation` 不写小节号，不提“本书”“作者”。";
 const MATH_PER_JOB_RANGE: (i64, i64) = (1, 8);
@@ -164,6 +214,9 @@ static BOOK_NARRATION: LazyLock<Regex> = LazyLock::new(|| {
 });
 static FORMULA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\$[^$]*\$\$|\$[^$\n]+\$").unwrap());
+static SENTENCE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"{}|[。；！？]|[.;]\s", FORMULA.as_str())).unwrap()
+});
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 /// The legacy term table's title prefix (`术语表：《…》的 N 个术语`).
 static LEGACY_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^术语表").unwrap());
@@ -581,6 +634,8 @@ pub(crate) struct PlanInputs<'a> {
     pub(crate) planning_artifact: Option<PlanningArtifact>,
     pub(crate) notation: NotationRead,
     pub(crate) settings: Vec<SettingSymbols>,
+    /// The agent's T4 override, frozen so the writer can check without an archive.
+    t4_override: Option<Setting>,
     pub(crate) limits: Limits,
 }
 
@@ -744,7 +799,7 @@ pub(crate) fn build_plan(
     // The shared instruction is part of the compiler contract: a changed instruction is a new
     // frozen plan, never a silent rewrite of the same revision.
     let instruction_source = instruction_source()?;
-    let frozen = json!({
+    let mut frozen = json!({
         "schema_version": 1,
         "kind": "term_cards_plan",
         "book": {
@@ -781,6 +836,9 @@ pub(crate) fn build_plan(
             },
         },
     });
+    if let Some(setting) = inputs.t4_override {
+        frozen["t4_setting"] = json!(setting.as_str());
+    }
     let plan_hash = plan_hash_of(&frozen);
     let (revision, revisions) = revision_of(existing_plan, existing_state, &frozen, &plan_hash);
     let mut plan = frozen.clone();
@@ -1008,6 +1066,7 @@ fn job_text(
 ) -> Result<String> {
     let work = inputs.work();
     let id = pstr(job, "id");
+    let math_job = pstr(job, "kind") == "math";
     let rows: Vec<usize> = job["rows"]
         .as_array()
         .context("incomplete plan job rows")?
@@ -1029,7 +1088,7 @@ fn job_text(
         "- 只写一个 JSON 文件：`{}`",
         pstr(job, "output")
     ));
-    if pstr(job, "kind") == "math" {
+    if math_job {
         sb.line(format!("- 共享说明（先读它）：`{}`", ps::join(&work, INSTRUCTION)));
         sb.line(format!("- 本书原文小节：`{}`", ps::join(inputs.staging, "sections")));
         sb.line(format!("- 冻结计划（只读，核对行号与指纹）：`{}`", ps::join(&work, "plan.json")));
@@ -1041,7 +1100,7 @@ fn job_text(
         rows.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
     ))
     .blank();
-    if pstr(job, "kind") == "math" {
+    if math_job {
         sb.line("本任务含数学概念：按共享说明写全数学部分，定义公式、符号、推导、极限和数值例子都不能省略。")
             .blank();
     } else {
@@ -1123,18 +1182,22 @@ fn job_text(
             ));
         }
         sb.line(format!("- 初始分类：{kind}（依据：{why}）"));
-        if item.snippets.is_empty() {
-            sb.line("- 定义句：（没有找到；读下面的出现小节）");
-        } else {
-            sb.line("- 定义句：");
-            for snippet in &item.snippets {
-                sb.line(format!("  - 【§{}】 {}", snippet.section, snippet.text));
+        if !math_job
+            || !write_math_evidence(&mut sb, &inputs.sections, &item.row.term, classification)
+        {
+            if item.snippets.is_empty() {
+                sb.line("- 定义句：（没有找到；读下面的出现小节）");
+            } else {
+                sb.line("- 定义句：");
+                for snippet in &item.snippets {
+                    sb.line(format!("  - 【§{}】 {}", snippet.section, snippet.text));
+                }
             }
-        }
-        if !item.sources.is_empty() {
-            sb.line("- 书中原文：");
-            for line in &item.sources {
-                sb.line(format!("  - 【§{}】 {}", line.section, line.text));
+            if !item.sources.is_empty() {
+                sb.line("- 书中原文：");
+                for line in &item.sources {
+                    sb.line(format!("  - 【§{}】 {}", line.section, line.text));
+                }
             }
         }
         if item.occurrences.is_empty() {
@@ -1227,7 +1290,7 @@ fn job_text(
                     ));
                 }
             }
-            if pstr(job, "kind") == "math" {
+            if math_job {
                 sb.blank();
                 sb.line("| 符号 | 含义 | 定义于 |");
                 sb.line("| --- | --- | --- |");
@@ -1254,10 +1317,10 @@ fn job_text(
     sb.line("## 输出").blank();
     if follow_up {
         sb.line(FOLLOW_UP_RULES).blank();
-    } else if pstr(job, "kind") != "math" {
+    } else if !math_job {
         sb.line(WORKING_RULES).blank();
     }
-    if pstr(job, "kind") != "math" && pstr(&plan["book"], "variant") == HISTORY {
+    if !math_job && inputs.book.variant == HISTORY {
         sb.line("本书是历史书：`category` 一律写 `concept`，不写数学部分，不为术语构造公式或模型。").blank();
     }
     sb.line(format!(
@@ -1270,7 +1333,15 @@ fn job_text(
     ));
     if !follow_up {
         sb.line("下面是一个术语的完整样例，字段和结构照它写：").blank();
-        sb.line("```json").line(SAMPLE).line("```");
+        if math_job {
+            sb.line("```json").line(MATH_SAMPLE).line("```");
+        } else {
+            sb.line("```json").line(SAMPLE).line("```");
+            if inputs.book.variant != HISTORY {
+                sb.blank().line("将一行提升为数学术语时，使用下面的数学样例：").blank();
+                sb.line("```json").line(MATH_SAMPLE).line("```");
+            }
+        }
     }
     // The writer's exact SELF-CHECK (S27, #166, design 14.5): the same check the deterministic
     // `check` step runs, printed as fault lines, writing nothing. Its command is not invented here:
@@ -1434,6 +1505,13 @@ fn read_fresh_once(p: &Params, manifest: &Value, zt: &mut Zt) -> Result<Fresh> {
     if after["archive_revision"].as_u64() != Some(archive_revision) {
         bail!(MOVED_READ);
     }
+    let t4_override = after
+        .pointer("/check_contract/policy/agent/T4")
+        .map(|value| {
+            value.as_str().and_then(Setting::parse).context("unreadable agent T4 policy")
+        })
+        .transpose()?
+        .filter(|setting| *setting != Setting::Advise);
     let inputs = PlanInputs {
         staging,
         book: BookInfo {
@@ -1446,6 +1524,7 @@ fn read_fresh_once(p: &Params, manifest: &Value, zt: &mut Zt) -> Result<Fresh> {
         planning_artifact,
         notation,
         settings,
+        t4_override,
         limits: Limits {
             per_job: p.per_job,
             math_per_job: p.math_per_job,
@@ -2000,7 +2079,7 @@ fn clip(text: &str, max: usize) -> String {
 /// The formula spans of one text, exactly as written.
 /// A footnote marker of the book's Markdown (`$^{20}$`): scheiner2022baghdad's text holds thousands, and each one read as a
 /// formula made 263 of 501 Term jobs of a history book mathematical.
-static FOOTNOTE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$\s*(\{\s*\})?\s*\^\s*\{?([\d,\s-]+|[a-z])\}?\s*\$$").unwrap());
+static FOOTNOTE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\${1,2}\s*(\{\s*\})?\s*\^\s*\{?([\d,\s-]+|[a-z])\}?\s*\${1,2}$").unwrap());
 
 /// A foreign word the OCR set in math italics: `$bakkā'ūn$`, `$ahl\ malāma$`, `$\text{Tabaqāt}$`.
 /// morony2005iraq: every one of its 31 mathematical rows came from such a mark, and a writer then
@@ -2008,7 +2087,7 @@ static FOOTNOTE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\$\s*(\{\
 fn word_in_math(formula: &str) -> bool {
     let inner = formula.trim_matches('$').replace(r"\text", "").replace(r"\ ", " ");
     let letters: Vec<char> = inner.chars().filter(|c| c.is_alphabetic()).collect();
-    let plain = inner.chars().all(|c| c.is_alphabetic() || " '’‘ʿʾ{}-".contains(c));
+    let plain = inner.chars().all(|c| c.is_alphabetic() || c.is_whitespace() || "'’‘ʿʾ{}-".contains(c));
     plain && (letters.len() >= 4 || letters.iter().any(|c| !c.is_ascii()))
 }
 
@@ -2018,6 +2097,177 @@ pub(crate) fn formulas(text: &str) -> Vec<String> {
         .map(|found| found.as_str().trim().to_string())
         .filter(|formula| formula.len() > 2 && !FOOTNOTE_MARK.is_match(formula) && !word_in_math(formula))
         .collect()
+}
+
+/// Split prose without treating punctuation inside an equation as a sentence boundary.
+fn source_sentences(line: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    SENTENCE_TOKEN.find_iter(line)
+        .filter(|token| !token.as_str().starts_with('$'))
+        .map(|token| token.end())
+        .chain(std::iter::once(line.len()))
+        .map(move |end| {
+            let sentence = line[start..end].trim();
+            start = end;
+            sentence
+        })
+        .filter(|sentence| !sentence.is_empty())
+}
+
+/// Only the last sentence can introduce the display. Its opening fence can be on the defining
+/// line or start the next paragraph. The search stops if the display crosses a prose boundary.
+fn defining_display(lines: &[String], definition: usize, term: &str) -> Option<(usize, usize)> {
+    let sentence = source_sentences(lines.get(definition)?).last()?;
+    if !sentence.contains(term) || !DEFINES.is_match(sentence) {
+        return None;
+    }
+    let start = if sentence.ends_with("$$") && sentence.matches("$$").count() % 2 == 1 {
+        definition
+    } else {
+        let intro = sentence.trim_end_matches(['。', '；', '！', '？', '.', ';']).trim_end();
+        if !intro.ends_with(['：', ':'])
+            && !["下式", "如下", "以下公式", "下列公式", "定义为", "表示为", "是指"]
+                .iter()
+                .any(|tail| intro.ends_with(*tail))
+        {
+            return None;
+        }
+        let mut start = definition + 1;
+        if lines.get(start)?.trim().is_empty() {
+            start += 1;
+        }
+        let opening = lines.get(start)?.trim_start().strip_prefix("$$")?;
+        if opening.contains("$$") {
+            return Some((start, start));
+        }
+        start
+    };
+    for (end, line) in lines.iter().enumerate().skip(start + 1) {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') || DEFINES.is_match(text) {
+            break;
+        }
+        if text.contains("$$") {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+fn equation_key(formula: &str) -> String {
+    formula.trim_matches('$').chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+/// Read the nearby paragraph in source order, skipping a separator next to the definition.
+fn math_context_span(lines: &[String], indices: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
+    let mut nearby = indices
+        .skip_while(|&index| lines[index].trim().is_empty())
+        .take_while(|&index| {
+            let text = lines[index].trim();
+            !text.is_empty() && !text.starts_with('#') && !DEFINES.is_match(text)
+        });
+    let first = nearby.next()?;
+    let last = nearby.last().unwrap_or(first);
+    Some((first.min(last), first.max(last)))
+}
+
+fn write_math_span(
+    sb: &mut Sb,
+    label: &str,
+    section: &Section,
+    (from, to): (usize, usize),
+    excerpt: Option<&str>,
+    remaining: &mut usize,
+) {
+    let pointer = format!("{}:{}-{}", section.file, from + 1, to + 1);
+    sb.line(format!("- {label}（【§{}】`{pointer}`）", section.label));
+    if let Some(text) = excerpt {
+        let chars = ps::len16(text);
+        if chars <= *remaining {
+            *remaining -= chars;
+            sb.blank().line(text).blank();
+            return;
+        }
+    }
+    sb.line("  完整原文见所标范围。");
+}
+
+/// Put defining equations first, then the nearby premises and derivation. Each excerpt is intact
+/// or represented by its source range, so the budget never leaves a partial display equation.
+fn write_math_evidence(
+    sb: &mut Sb,
+    sections: &[Section],
+    term: &str,
+    classification: &Classification,
+) -> bool {
+    let mut remaining = MATH_SOURCE_CHARS;
+    let mut equations = BTreeSet::new();
+    let mut anchors = BTreeMap::new();
+    for evidence in classification.evidence.iter().filter(|item| item["kind"] == "definition_formula") {
+        let (Some(file), Some(line), Some(formula)) = (
+            evidence["file"].as_str(),
+            evidence["line"].as_u64(),
+            evidence["formula"].as_str(),
+        ) else {
+            continue;
+        };
+        let Some(section) = sections.iter().find(|section| section.file == file) else {
+            continue;
+        };
+        let index = line as usize - 1;
+        let text = &section.lines[index];
+        if !equations.insert(equation_key(formula)) {
+            continue;
+        }
+        let display = defining_display(&section.lines, index, term);
+        anchors.insert((file, index), (section, display.map_or(index, |(_, end)| end)));
+        if let Some(span) = display.filter(|_| formula.starts_with("$$") && !text.contains(formula)) {
+            write_math_span(sb, "定义式", section, span, Some(formula), &mut remaining);
+            let intro = if span.0 == index {
+                text.trim_end().strip_suffix("$$").unwrap_or(text).trim_end()
+            } else {
+                text.as_str()
+            };
+            write_math_span(sb, "定义句", section, (index, index), Some(intro), &mut remaining);
+        } else {
+            let matched_sentence = source_sentences(text)
+                .into_iter()
+                .find(|sentence| sentence.contains(term) && DEFINES.is_match(sentence) && sentence.contains(formula));
+            let excerpt = if display.is_none() && formulas(text).len() == 1 && ps::len16(text) <= remaining {
+                text.as_str()
+            } else if let Some(sentence) = matched_sentence.filter(|sentence| ps::len16(sentence) <= remaining) {
+                sentence
+            } else {
+                formula
+            };
+            write_math_span(sb, "定义式", section, (index, index), Some(excerpt), &mut remaining);
+        }
+    }
+
+    let mut excerpts = BTreeSet::new();
+    for ((_, definition), (section, display_end)) in anchors {
+        let before = (definition.saturating_sub(3)..definition).rev();
+        let after = display_end + 1..(display_end + 5).min(section.lines.len());
+        for (label, span) in [
+            ("相邻前提", math_context_span(&section.lines, before)),
+            ("后续推导", math_context_span(&section.lines, after)),
+        ] {
+            let Some((from, to)) = span else {
+                continue;
+            };
+            let excerpt = section.lines[from..=to].join("\n");
+            if !excerpts.insert(excerpt.clone()) {
+                continue;
+            }
+            let repeated_equation = formulas(&excerpt)
+                .iter()
+                .any(|formula| equations.contains(&equation_key(formula)));
+            let complete_display = !zt_check::text::broken_display(&excerpt);
+            let text = (!repeated_equation && complete_display).then_some(excerpt.as_str());
+            write_math_span(sb, label, section, (from, to), text, &mut remaining);
+        }
+    }
+    !equations.is_empty()
 }
 
 /// A section's own heading, or its file name when it has none.
@@ -2075,6 +2325,7 @@ pub(crate) fn row_evidence(
     let mut fallback: Vec<Snippet> = Vec::new();
     let mut others: Vec<Snippet> = Vec::new();
     let mut formula_candidates = 0;
+    let mut defining_formulas = Vec::new();
     for section in sections {
         let mut count = 0;
         let mut first_line = 0;
@@ -2087,10 +2338,38 @@ pub(crate) fn row_evidence(
             if first_line == 0 {
                 first_line = index + 1;
             }
-            let has_formula = FORMULA.is_match(line);
-            let defines = DEFINES.is_match(line);
-            if has_formula && !defines {
-                formula_candidates += found;
+            let mut defines = false;
+            let mut equations = Vec::new();
+            for sentence in source_sentences(line) {
+                let mentions = sentence.matches(&row.term).count();
+                if mentions == 0 {
+                    continue;
+                }
+                if DEFINES.is_match(sentence) {
+                    defines = true;
+                    equations.extend(formulas(sentence));
+                } else if !formulas(sentence).is_empty() {
+                    formula_candidates += mentions;
+                }
+            }
+            if defines && defining_formulas.len() < MAX_CLASSIFICATION_EVIDENCE {
+                if let Some((start, end)) = defining_display(&section.lines, index, &row.term) {
+                    let display = if start == index {
+                        format!("$$\n{}", section.lines[start + 1..=end].join("\n"))
+                    } else {
+                        section.lines[start..=end].join("\n")
+                    };
+                    equations.extend(
+                        formulas(&display).into_iter().filter(|formula| formula.starts_with("$$")),
+                    );
+                }
+                let remaining = MAX_CLASSIFICATION_EVIDENCE - defining_formulas.len();
+                defining_formulas.extend(equations.into_iter().take(remaining).map(|formula| json!({
+                    "kind": "definition_formula",
+                    "file": section.file,
+                    "line": index + 1,
+                    "formula": formula,
+                })));
             }
             if others.len() < SOURCE_LINES + 6 {
                 others.push(Snippet {
@@ -2135,7 +2414,7 @@ pub(crate) fn row_evidence(
     let coverage = RowCoverage {
         term: &row.term,
         meaning: &row.meaning,
-        snippets: &snippets,
+        defining_formulas: &defining_formulas,
         notation,
         settings,
         formula_candidates,
@@ -2273,18 +2552,8 @@ pub(crate) fn notation_matches<'a>(
 pub(crate) fn classify(
     coverage: &RowCoverage<'_>,
 ) -> Classification {
-    let mut evidence: Vec<Value> = Vec::new();
+    let mut evidence = coverage.defining_formulas.to_vec();
     let mut setting_term_tables = Vec::new();
-    for snippet in coverage.snippets.iter().filter(|snippet| snippet.defines) {
-        if let Some(formula) = formulas(&snippet.text).into_iter().next() {
-            evidence.push(json!({
-                "kind": "definition_formula",
-                "file": snippet.file,
-                "line": snippet.line,
-                "formula": formula,
-            }));
-        }
-    }
     if let Some(formula) = formulas(&coverage.meaning).into_iter().next() {
         evidence.push(json!({"kind": "meaning_formula", "formula": formula}));
     }
@@ -2309,7 +2578,7 @@ pub(crate) fn classify(
             setting_term_tables.push(setting.address.clone());
         }
     }
-    evidence.truncate(12);
+    evidence.truncate(MAX_CLASSIFICATION_EVIDENCE);
     Classification {
         kind: if evidence.is_empty() { "concept" } else { "math" },
         evidence,
@@ -2323,7 +2592,7 @@ pub(crate) fn classify(
 pub(crate) struct RowCoverage<'a> {
     pub(crate) term: &'a str,
     pub(crate) meaning: &'a str,
-    pub(crate) snippets: &'a [Snippet],
+    pub(crate) defining_formulas: &'a [Value],
     pub(crate) notation: &'a [NotationRow],
     pub(crate) settings: &'a [SettingSymbols],
     pub(crate) formula_candidates: usize,
@@ -2550,7 +2819,14 @@ fn check_job(compiled: &Compiled, job: &Value) -> Result<Value> {
         .map(|row| pstr(row, "term"))
         .collect();
     let limits = compiled.checker_limits()?;
-    let contract = zt_check::contract::Contract::built_in(&limits);
+    let mut contract = zt_check::contract::Contract::built_in(&limits);
+    if let Some(value) = compiled.plan.get("t4_setting") {
+        let setting = value.as_str().and_then(Setting::parse).context("invalid frozen T4 setting")?;
+        contract.policy
+            .change(Workspace::Agent, "T4", Change::Set(setting))
+            .map_err(anyhow::Error::msg)?;
+        contract.policy_hash = contract.policy.hash();
+    }
     let rows = compiled.row_terms();
 
     let mut document = json!({
@@ -2949,8 +3225,8 @@ fn term_entries(
 
 /// `-Step precheck`: the writer's exact SELF-CHECK (S27, #166, design 14.5). It runs the same
 /// `check_job` the deterministic `check` runs on the job's output file and prints the result the way
-/// every writer's check prints it: one line per diagnostic, then `faults: N`, the number of blocking
-/// lines. It writes nothing — no check artifact, no readiness, no state, no Card — so a writer can
+/// every writer's check prints it: individual faults, a summary per term for advisory T4, then
+/// `faults: N`, the number of blocking lines. It writes nothing, so a writer can
 /// run it as many times as it needs before it replies. A run that prints no `faults:` line did not
 /// check, exactly as `zt-check`'s own contract says.
 fn precheck_step(p: &Params) -> Result<i32> {
@@ -2981,8 +3257,17 @@ fn precheck_step(p: &Params) -> Result<i32> {
                     blocking += 1;
                 }
             }
+            let mut t4_keys = Vec::new();
+            let mut t4_at = None;
             for diagnostic in term["diagnostics"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 let advisory = diagnostic["severity"].as_str() == Some("advise");
+                if advisory && diagnostic["rule"] == "T4" {
+                    t4_at.get_or_insert(lines.len());
+                    if let Some(key) = diagnostic["key"].as_str().filter(|key| !t4_keys.contains(key)) {
+                        t4_keys.push(key);
+                    }
+                    continue;
+                }
                 if !advisory {
                     blocking += 1;
                 }
@@ -2992,6 +3277,13 @@ fn precheck_step(p: &Params) -> Result<i32> {
                     pstr(diagnostic, "rule"),
                     if advisory { "(advisory) " } else { "" },
                     pstr(diagnostic, "message")
+                ));
+            }
+            if let Some(at) = t4_at {
+                lines.insert(at, format!(
+                    "{address} T4 (advisory) {} possible unlisted symbols: {}",
+                    t4_keys.len(),
+                    t4_keys.join(", "),
                 ));
             }
         }
@@ -4220,6 +4512,117 @@ mod tests {
     }
 
     #[test]
+    fn the_math_writer_packet_example_passes_the_live_term_parser_and_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().to_str().unwrap();
+        let rows = [plan_row(1, "净收益", "扣除成本后的收益")];
+        let source = section("s01.md", "净收益定义为 $p-c$。\n");
+        let plan = built(staging, &rows, &source, Vec::new());
+        assert_eq!(plan.plan["jobs"][0]["kind"], "math");
+        let packet = &plan.job_files["t001"];
+        let examples = packet_json_blocks(packet);
+        assert_eq!(examples.len(), 1, "{packet}");
+        let example = examples[0];
+        let document: Value = serde_json::from_str(example).expect("the literal example is JSON");
+        assert_eq!(document["terms"][0]["category"], "math", "{example}");
+        assert!(!packet.contains("牧首"), "{packet}");
+        let term = document["terms"][0]["term"].as_str().unwrap();
+
+        let mut row = s19_row(1, term, "t001", "math");
+        row["defined"] = document["terms"][0]["first_defined"].clone();
+        let mut matching_rows = vec![row];
+        if let Some(distinctions) = document["terms"][0]["distinctions"].as_array() {
+            for distinction in distinctions {
+                let neighbour = distinction["term"].as_str().unwrap();
+                if !matching_rows.iter().any(|row| row["term"] == neighbour) {
+                    let number = matching_rows.len() as u64 + 1;
+                    matching_rows.push(s19_row(number, neighbour, "t002", "concept"));
+                }
+            }
+        }
+        let compiled = s19_compiled_with(dir.path(), matching_rows, DEFAULT_MAX_PROSE);
+        let drafts = zt_check::term::parse_terms(&document, &compiled.row_terms())
+            .expect("the example obeys the live writer schema");
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].category, zt_check::term::Category::Math);
+
+        let job = &compiled.jobs().unwrap()[0];
+        util::write_atomic(pstr(job, "output"), example).unwrap();
+        let check = check_job(&compiled, job).unwrap();
+        assert_eq!(check["ok"], true, "{check:#}");
+        assert_eq!(check["terms"][0]["cards"][0]["title"], term, "{check:#}");
+        assert_eq!(check["terms"][0]["blocking"], 0, "{check:#}");
+    }
+
+    fn packet_json_blocks(packet: &str) -> Vec<&str> {
+        packet
+            .split("```")
+            .skip(1)
+            .step_by(2)
+            .filter_map(|block| {
+                block.strip_prefix("json\n").or_else(|| block.strip_prefix("json\r\n"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn concept_packets_show_math_promotion_only_in_the_first_non_history_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inputs = PlanInputs {
+            staging: dir.path().to_str().unwrap(),
+            book: BookInfo {
+                citation_key: "K".into(),
+                title: "The Book".into(),
+                variant: "econ".into(),
+            },
+            list: ListRead {
+                address: "K/1|a".into(),
+                card_type: "term".into(),
+                title: "术语表".into(),
+                body: TABLE.into(),
+                legacy: false,
+                rows: vec![
+                    plan_row(1, "主教", "管理教区的教职"),
+                    plan_row(2, "执事", "协助教会事务的教职"),
+                ],
+            },
+            sections: vec![section(
+                "s01.md",
+                "主教是指管理教区的教职。\n执事是指协助教会事务的教职。\n",
+            )],
+            planning_artifact: None,
+            notation: NotationRead::default(),
+            settings: Vec::new(),
+            t4_override: None,
+            limits: Limits {
+                per_job: 1,
+                math_per_job: DEFAULT_MATH_PER_JOB,
+                max_steps: DEFAULT_MAX_STEPS,
+                max_prose: DEFAULT_MAX_PROSE,
+            },
+        };
+
+        for (variant, expected) in [(HISTORY, vec!["concept"]), ("econ", vec!["concept", "math"])] {
+            inputs.book.variant = variant.into();
+            let plan = build_plan(&inputs, None, None).unwrap();
+            assert_eq!(plan.plan["jobs"][0]["kind"], "concept");
+            let packet = &plan.job_files["t001"];
+            let mut categories: Vec<String> = packet_json_blocks(packet)
+                .into_iter()
+                .flat_map(|example| {
+                    let document: Value = serde_json::from_str(example).expect("valid JSON example");
+                    document["terms"].as_array().cloned().unwrap_or_else(|| vec![document])
+                })
+                .map(|item| pstr(&item, "category"))
+                .collect();
+            categories.sort();
+            assert_eq!(categories, expected, "{variant}: {packet}");
+            let follow_up = &plan.next_files["t002"];
+            assert!(packet_json_blocks(follow_up).is_empty(), "{variant}: {follow_up}");
+        }
+    }
+
+    #[test]
     fn a_history_book_plans_no_mathematical_term() {
         let classified = |kind| RowEvidence {
             classification: Classification {
@@ -4338,6 +4741,115 @@ mod tests {
         assert_eq!(evidence.classification.formula_candidates, 1);
         assert_eq!(evidence.classification.kind, "concept");
         assert!(evidence.classification.evidence.is_empty());
+    }
+
+    #[test]
+    fn an_incidental_formula_in_another_sentence_does_not_define_the_term() {
+        let term = row(1, "心理账户", "人们分别管理不同用途的资金");
+        for separator in ["。", "；", "！", "？", ". ", "; "] {
+            let source = section("s01.md", &format!(
+                "心理账户是指人们分别管理不同用途的资金{separator}另设 $x=1$，作为下例的初值。\n",
+            ));
+            let found = row_evidence(&term, &[source], None, &[], &[]).unwrap();
+            assert_eq!(found.classification.kind, "concept", "{separator:?}: {:?}", found.classification);
+            assert!(found.classification.evidence.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_display_must_follow_the_sentence_that_introduces_it() {
+        let term = row(1, "心理账户", "人们分别管理不同用途的资金");
+        let display = "$$\nx=1\n$$";
+        for definition in [
+            "心理账户是指人们分别管理不同用途的资金。",
+            "心理账户是指人们分别管理不同用途的资金。另一个例子的初值如下：",
+            "心理账户是指人们分别管理不同用途的资金。初值定义为：",
+        ] {
+            let source = section("s01.md", &format!("{definition}\n{display}\n"));
+            let found = row_evidence(&term, &[source], None, &[], &[]).unwrap();
+            assert_eq!(found.classification.kind, "concept", "{definition}: {:?}", found.classification);
+            assert!(found.classification.evidence.is_empty());
+        }
+    }
+
+    #[test]
+    fn classification_uses_a_defining_formula_beyond_the_snippet_clip() {
+        let term = row(1, "加权收益", "按权重计算的收益");
+        let formula = r"$R=wr_1+(1-w)r_2$";
+        let definition = format!(
+            "加权收益定义为在权重固定时{}最后得到的数 {formula}。",
+            "依次纳入各项收益并按其权重计算，".repeat(18)
+        );
+        let start = definition.split_once(formula).unwrap().0.chars().count();
+        assert!(start > 240);
+        let source = section("s03.md", &format!("# 收益\n{definition}\n"));
+        let found = row_evidence(&term, &[source], None, &[], &[]).unwrap();
+        assert_eq!(found.classification.kind, "math", "{:?}", found.classification);
+        assert_eq!(found.classification.evidence, [json!({
+            "kind": "definition_formula",
+            "file": "sections/s03.md",
+            "line": 2,
+            "formula": formula,
+        })]);
+    }
+
+    #[test]
+    fn classification_records_an_adjacent_multiline_display_definition() {
+        let term = row(1, "加权收益", "按权重计算的收益");
+        let display = "$$\nR=wr_1+(1-w)r_2\n$$";
+        let source = section(
+            "s04.md",
+            &format!("# 收益\n加权收益定义为下式：\n{display}\n下一段讨论成本。\n"),
+        );
+        let found = row_evidence(&term, &[source], None, &[], &[]).unwrap();
+        assert_eq!(found.classification.kind, "math", "{:?}", found.classification);
+        let evidence = &found.classification.evidence;
+        assert_eq!(evidence.len(), 1, "{evidence:#?}");
+        assert_eq!(evidence[0]["kind"], "definition_formula");
+        assert_eq!(evidence[0]["file"], "sections/s04.md");
+        assert_eq!(evidence[0]["line"], 2, "the locator anchors the defining sentence");
+        assert_eq!(evidence[0]["formula"], display);
+    }
+
+    #[test]
+    fn incidental_formulas_and_setting_terminology_do_not_make_a_term_math() {
+        let term = row(1, "心理账户", "人们对资金用途的心理划分");
+        let sections = [section(
+            "s08.md",
+            "心理账户是指人们对资金用途的心理划分。\n比较心理账户时，本例的支出是 $c=3$。\n另一个心理账户的初始余额是 $b=7$。\n",
+        )];
+        let settings = [SettingSymbols {
+            address: "K/3|a|a".into(),
+            title: "设定：消费选择".into(),
+            terms: vec![term.term.clone()],
+            symbols: Vec::new(),
+        }];
+        let found = row_evidence(&term, &sections, None, &[], &settings).unwrap().classification;
+        assert_eq!(found.formula_candidates, 2);
+        assert_eq!(found.kind, "concept", "{found:?}");
+        assert!(found.evidence.is_empty(), "{found:?}");
+        assert_eq!(found.setting_term_tables, ["K/3|a|a"]);
+
+        let formal_settings = [SettingSymbols {
+            terms: Vec::new(),
+            symbols: vec![NotationRow {
+                symbol: "$a$".into(),
+                meaning: term.term.clone(),
+                defined: "§8".into(),
+            }],
+            ..settings[0].clone()
+        }];
+        let found = row_evidence(&term, &sections, None, &[], &formal_settings)
+            .unwrap()
+            .classification;
+        assert_eq!(found.formula_candidates, 2);
+        assert_eq!(found.kind, "math", "{found:?}");
+        assert_eq!(found.evidence, [json!({
+            "kind": "setting_symbol",
+            "address": "K/3|a|a",
+            "symbol": "$a$",
+            "meaning": term.term,
+        })]);
     }
 
     #[test]
@@ -4548,6 +5060,7 @@ mod tests {
                 rows: notation,
             },
             settings: Vec::new(),
+            t4_override: None,
             limits: Limits {
                 per_job: DEFAULT_PER_JOB,
                 math_per_job: DEFAULT_MATH_PER_JOB,
@@ -4725,6 +5238,7 @@ mod tests {
             planning_artifact: None,
             notation: NotationRead::default(),
             settings: Vec::new(),
+            t4_override: None,
             limits: Limits {
                 per_job: DEFAULT_PER_JOB,
                 math_per_job: DEFAULT_MATH_PER_JOB,
@@ -4802,6 +5316,69 @@ mod tests {
         // The first-message text keeps every shared part.
         assert!(plan.job_files["t001"].contains("本书其他术语"));
         assert!(plan.job_files["t001"].contains("牧首"));
+    }
+
+    #[test]
+    fn a_math_packet_carries_deduplicated_defining_evidence_with_source_spans() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [plan_row(1, "加权收益", "按权重计算的收益")];
+        let equation = "R=wr_1+(1-w)r_2";
+        let assumption = "假设两项收益用同一货币计量，且权重介于零和一之间。";
+        let derivation = "将第二项收益移到左边，整理得到 $R-r_2=w(r_1-r_2)$。";
+        let source = section("s07.md", &format!(
+            "# 收益\n{assumption}\n加权收益定义为 ${equation}$。\n{derivation}\n\n也可说，加权收益定义为 ${equation}$。\n",
+        ));
+        let plan = built(dir.path().to_str().unwrap(), &rows, &source, Vec::new());
+        assert_eq!(plan.plan["jobs"][0]["kind"], "math");
+        let packet = &plan.job_files["t001"];
+        assert!(packet.contains(assumption), "missing assumptions: {packet}");
+        assert!(packet.contains(derivation), "missing derivation: {packet}");
+        assert_eq!(packet.matches(equation).count(), 1, "{packet}");
+
+        let pointers = Regex::new(r"sections/s07\.md:(\d+)-(\d+)").unwrap();
+        let spans: Vec<(usize, usize)> = pointers
+            .captures_iter(packet)
+            .map(|capture| (capture[1].parse().unwrap(), capture[2].parse().unwrap()))
+            .collect();
+        for &(from, to) in &spans {
+            assert!(1 <= from && from <= to && to <= source.lines.len(), "{spans:?}");
+        }
+        for line in 2..=4 {
+            assert!(
+                spans.iter().any(|&(from, to)| (from..=to).contains(&line)),
+                "no source span covers line {line}: {packet}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_math_packet_preserves_the_assumption_on_the_display_definition_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [plan_row(1, "价格指数", "衡量价格变化的指标")];
+        let intro = "在价格严格为正时，价格指数定义为：";
+        let display = "$$\nP = \\frac{\\sum p_1 q_0}{\\sum p_0 q_0}\n$$";
+        for (separator, display_lines) in [("\n", "2-4"), (" ", "1-3")] {
+            let source = section("s01.md", &format!("{intro}{separator}{display}\n"));
+            let plan = built(dir.path().to_str().unwrap(), &rows, &source, Vec::new());
+            assert_eq!(plan.plan["jobs"][0]["kind"], "math", "{separator:?}: {:#}", plan.plan);
+            assert_eq!(plan.plan["rows"][0]["classification"]["evidence"][0]["formula"], display);
+            let packet = &plan.job_files["t001"];
+            assert!(packet.contains(intro), "missing the definition's assumption: {packet}");
+            assert!(packet.contains(display), "missing the display equation: {packet}");
+            assert!(packet.contains(&format!("sections/s01.md:{display_lines}")), "{packet}");
+        }
+    }
+
+    #[test]
+    fn a_math_packet_preserves_the_assumption_on_a_multi_formula_inline_definition_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = [plan_row(1, "价格指数", "衡量价格变化的指标")];
+        let source = section("s01.md", "在基期价格严格为正时，价格指数定义为 $P=p_1/p_0$。另设 $x=1$。\n");
+        let plan = built(dir.path().to_str().unwrap(), &rows, &source, Vec::new());
+        assert_eq!(plan.plan["jobs"][0]["kind"], "math", "{:#}", plan.plan);
+        let packet = &plan.job_files["t001"];
+        assert!(packet.contains("在基期价格严格为正时，价格指数定义为 $P=p_1/p_0$。"), "{packet}");
+        assert!(!packet.contains("另设 $x=1$"), "{packet}");
     }
 
     #[test]
@@ -4922,6 +5499,7 @@ mod tests {
             planning_artifact: None,
             notation: NotationRead::default(),
             settings: Vec::new(),
+            t4_override: None,
             limits: Limits {
                 per_job: DEFAULT_PER_JOB,
                 math_per_job: DEFAULT_MATH_PER_JOB,

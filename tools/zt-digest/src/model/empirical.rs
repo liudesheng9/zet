@@ -10,12 +10,14 @@
 //! in the model's own conversation. What differs is the role of each part, read from its facet
 //! prefix (`zt_check::empirical::role_of`), and the fields a role needs.
 
-use super::tables;
-use crate::ps::{list, pipe, s, truthy};
 use super::text::{derives, line_of, ref_of};
+use super::{source_review, tables};
+use crate::ps::{list, pipe, s, truthy};
 use anyhow::Result;
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 use zt_check::empirical::{DESIGNS, EmpiricalRole, allowed_derivation, role_of, symbols, table_names};
 
 /// What a specification variant may change against its base (proposal §5.1).
@@ -124,11 +126,15 @@ pub(crate) fn plan_faults(plan: &Value, tables: Option<&Value>) -> Vec<String> {
             continue;
         };
         let line = line_of(p);
+        if r == EmpiricalRole::Spec {
+            if truthy(&p["no_equation"]) {
+                faults.push(format!("{id}: every empirical specification requires a formal equation (its TeX). Remove no_equation."));
+            } else if p["equation"].as_str().is_none_or(|equation| equation.trim().is_empty()) {
+                faults.push(format!("{id}: every empirical specification requires a formal equation (its TeX)"));
+            }
+        }
         match r {
             EmpiricalRole::Spec if line == "main" => {
-                if s(&p["equation"]).trim().is_empty() && !truthy(&p["no_equation"]) {
-                    faults.push(format!("{id}: a baseline specification needs equation (its TeX), or no_equation: true when the book writes none"));
-                }
                 for term in ["outcome", "regressor", "se"] {
                     if s(&p["terms"][term]).trim().is_empty() && !p["terms"][term].is_array() {
                         faults.push(format!("{id}: terms.{term} is missing (outcome, regressor, fe, controls, sample, estimator, se)"));
@@ -371,6 +377,69 @@ fn terms_lines(terms: &Value) -> String {
         .join("\n")
 }
 
+/// The provenance marker for an estimating equation the accepted plan supplies.
+pub(crate) fn supplied_spec_marker(plan: &Value, part_id: &str) -> Option<&'static str> {
+    let entry = plan["source_review"].as_array()?.iter().find(|entry| entry["part"] == part_id)?;
+    if entry["outcome"] != "supplied" {
+        return None;
+    }
+    let note = entry["note"].as_str().unwrap_or_default();
+    let omitted = ["略去", "省略"].into_iter().any(|word| {
+        note.match_indices(word).any(|(at, _)| {
+            let prefix = note[..at].trim_end();
+            !["未", "没有", "不", "无"].into_iter().any(|negation| prefix.ends_with(negation))
+        })
+    });
+    Some(if omitted { source_review::MARKERS[1] } else { source_review::MARKERS[0] })
+}
+
+/// Return a reason when a receipt still reports a defect outside the reviewer's edit scope.
+pub(crate) fn unresolved_receipt_note(notes: &str) -> Option<&'static str> {
+    static CONTRAST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[，,]\s*(?:但是?|不过|然而)").expect("receipt contrast boundary")
+    });
+    static DEFECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i:OCR|open)|数字|表格|脚本|结构|分面").expect("receipt defect terms")
+    });
+    static MISSING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"缺卡|缺原文|缺少(?:卡片|原文)|(?:卡片|原文)缺失").expect("missing receipt evidence")
+    });
+    static UNRESOLVED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"未(?:能)?(?:修复|修正)|未能修?改|无法(?:修正|修改|修复)|(?:需要?|待)脚本处理|仍不一致|仍不符|仍有.*错误|(?:不符|不一致).*未")
+            .expect("unresolved receipt terms")
+    });
+    static MISMATCH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"不一致|不符|错误|错位|有误|问题|缺失|冲突").expect("receipt mismatch terms")
+    });
+    const RESOLVED: [&str; 7] = ["已修正", "已修改", "已更正", "已修复", "已改为", "已更新", "已解决"];
+
+    // Preserve 仍 as part of the second clause, so it can qualify its own status or subject.
+    let notes = notes.replace("，仍", "，但仍").replace(",仍", ",但仍");
+    for sentence in notes.split(['。', '；', ';', '\r', '\n', '！', '!', '？', '?']) {
+        let mut preceding_defect = false;
+        for clause in CONTRAST.split(sentence).map(str::trim) {
+            if clause.to_ascii_uppercase().contains("[OPEN:") {
+                return Some("notes contain an explicit open defect");
+            }
+            let missing = MISSING.find_iter(clause).any(|item| {
+                let prefix = clause[..item.start()].trim_end();
+                !["不", "无", "没有", "未发现"].into_iter().any(|word| prefix.ends_with(word))
+            });
+            let has_defect = DEFECT.is_match(clause) || missing;
+            let resolved = RESOLVED.into_iter().any(|status| clause.contains(status));
+            let continued = preceding_defect && matches!(clause, "仍不一致" | "仍不符" | "仍未修正" | "仍未修复");
+            // A reviewer can leave verified compiler-owned numbers unchanged.
+            let unchanged_mismatch = clause.contains("未改") && MISMATCH.is_match(clause);
+            let unresolved = UNRESOLVED.is_match(clause) || unchanged_mismatch;
+            if continued || (has_defect && unresolved) || (missing && !resolved) {
+                return Some("notes report an unresolved defect outside empirical review scope");
+            }
+            preceding_defect = has_defect;
+        }
+    }
+    None
+}
+
 /// The skeleton of one part of an empirical model: its Links (written by the caller), then the
 /// sections of its role, with the script-written content filled and `待写` where the writer
 /// writes. A skeleton meets the EM rules, so the write gate accepts it.
@@ -438,7 +507,12 @@ pub(crate) fn skeleton(
             let equation = if equation.trim().is_empty() {
                 "书中没有写出估计式。".to_string()
             } else {
-                format!("本规格的估计式是\n$$ {} $$", equation.trim())
+                let mut display = format!("本规格的估计式是\n$$ {} $$", equation.trim());
+                if let Some(marker) = supplied_spec_marker(plan, &s(&part["id"])) {
+                    display.push('\n');
+                    display.push_str(marker);
+                }
+                display
             };
             let is_baseline = line_of(part) == "main" && !truthy(&part["change"]);
             let opening = if is_baseline { "**直觉**\n待写" } else { "待写" };
@@ -717,6 +791,7 @@ pub(crate) fn role_entries(model: &str, build: &Value) -> Vec<(String, String)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::compiler;
 
     fn tables() -> Value {
         let text = "表 2：社交集群与企业特征\n\n<table><tr><td></td><td>(1)</td><td>(2)</td></tr><tr><td>Log(Employment)</td><td>0.014***(0.003)</td><td>0.012***(0.003)</td></tr><tr><td>MNE</td><td></td><td>0.047***(0.017)</td></tr><tr><td>Observations</td><td>4,618</td><td>4,618</td></tr></table>\n\n注：\\* p<0.1，\\*\\* p<0.05，\\*\\*\\* p<0.01。";
@@ -727,7 +802,7 @@ mod tests {
         json!({
             "model": "K/5|c", "level": "empirical", "design": "cross-section", "estimand": "企业规模与社交技能要求的关联",
             "title": "社交技能需求的横截面估计", "card": "问题与主要估计。",
-            "variables": [["$Social_{ft}$", "社交集群", "0/1", "职位描述", "S0"], ["$X_{ft}$", "企业特征", "对数就业", "Orbis", "S0"], ["$\\beta$", "系数", "", "", "S0"], ["$\\varepsilon$", "误差", "", "", "S0"]],
+            "variables": [["$Social_{ft}$", "社交集群", "0/1", "职位描述", "S0"], ["$X_{ft}$", "企业特征", "对数就业", "Orbis", "S0"], ["$\\beta$", "系数", "", "", "S0"], ["$\\varepsilon$", "误差", "", "", "S0"], ["$\\Phi$", "标准正态分布函数", "", "", "S1"]],
             "parts": [
                 {"id": "D", "line": "main", "facet": "数据", "title": "数据：4,618 个高管搜寻", "spec": "单位与样本", "src": ["sections/s12.md:1-3"]},
                 {"id": "V", "line": "side", "of": "D", "facet": "变量表", "title": "变量表", "spec": "变量", "rests": [["D", "变量来自数据"]]},
@@ -735,7 +810,7 @@ mod tests {
                 {"id": "A1", "line": "side", "of": "G", "facet": "假设 1", "title": "假设 1：特征先于职位描述", "spec": "时序", "rests": [["G", "设计的假设"]]},
                 {"id": "S0", "line": "main", "facet": "规格：基准", "title": "规格：基准 (7)", "spec": "式 (7)", "rests": [["D", "样本"], ["G", "设计"]],
                  "equation": "Social_{ft} = \\beta X_{ft} + \\varepsilon_{ft}", "terms": {"outcome": "社交集群虚拟变量", "regressor": "企业特征", "fe": ["职位", "行业"], "se": "按企业聚类", "estimator": "OLS"}},
-                {"id": "S1", "line": "side", "of": "S0", "facet": "规格：Probit", "title": "规格：Probit", "spec": "Probit", "base": "S0", "change": {"kind": "estimator", "text": "Probit 代替 OLS"}},
+                {"id": "S1", "line": "side", "of": "S0", "facet": "规格：Probit", "title": "规格：Probit", "spec": "Probit", "base": "S0", "change": {"kind": "estimator", "text": "Probit 代替 OLS"}, "equation": "\\Pr(Social_{ft}=1\\mid X_{ft}) = \\Phi(\\beta X_{ft})"},
                 {"id": "C1", "line": "main", "facet": "第 1 章：主要估计", "title": "第 1 章：大企业更要社交技能", "spec": "主要估计", "rests": [["S0", "估计"]]},
                 {"id": "E1", "line": "side", "of": "C1", "facet": "估计：企业规模", "title": "估计：规模大一个标准差，概率高 3.5 个百分点", "spec": "规模系数", "emphasis": "core",
                  "specification": "S0", "regressor": "$\\beta$（对数就业）", "cell": {"table": "表 2", "row": "Log(Employment)", "col": "1"}},
@@ -747,6 +822,149 @@ mod tests {
     #[test]
     fn a_well_formed_empirical_plan_has_no_fault() {
         assert_eq!(plan_faults(&plan(), Some(&tables())), Vec::<String>::new());
+    }
+
+    #[test]
+    fn specification_skeleton_marks_supplied_equations_outside_display_math() {
+        let mut plan = plan();
+        let parts = plan["parts"].as_array_mut().unwrap();
+        parts[5]["facet"] = json!("规格：稳健");
+        parts[5]["title"] = json!("规格：稳健性 Probit");
+        parts[5]["equation"] = json!(r"\Pr(Social_{ft}=1\mid X_{ft}) = \Phi(\beta X_{ft})");
+        let mut supported = parts[5].clone();
+        supported["id"] = json!("S2");
+        supported["facet"] = json!("规格：对数就业");
+        supported["title"] = json!("规格：对数就业");
+        supported["equation"] = json!(r"Social_{ft} = \beta \log X_{ft} + \varepsilon_{ft}");
+        supported["change"] = json!({"kind": "functional-form", "text": "改用对数就业"});
+        parts.push(supported);
+        plan["source_review"] = json!([
+            {"part": "S0", "outcome": "supplied", "note": "根据表注补写基准估计式。"},
+            {"part": "S1", "outcome": "supplied", "note": "书中略去稳健性规格的估计式。"},
+            {"part": "S2", "outcome": "supported"}
+        ]);
+
+        let resolve = |id: &str| -> Result<String> { Ok(format!("K/5|c|{}", id.to_lowercase())) };
+        let tables = tables();
+        let mut unmarked = Vec::new();
+        for (id, marker) in [
+            ("S0", Some("（补：书中未写）")),
+            ("S1", Some("（补：书中略去）")),
+            ("S2", None),
+        ] {
+            let part = plan["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|part| part["id"] == id)
+                .unwrap();
+            let body = skeleton(part, &plan, &[], &resolve, Some(&tables)).unwrap();
+            assert!(source_review::markers_ok(&body), "{id}: {body}");
+            let section = zt_check::empirical::section(&body, "估计式").unwrap();
+            let display: Vec<_> = section.split("$$").collect();
+            assert_eq!(display.len(), 3, "{id}: {section}");
+            assert_eq!(display[1].trim(), part["equation"].as_str().unwrap(), "{id}");
+
+            if let Some(marker) = marker {
+                let adjacent = display[0]
+                    .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '。'))
+                    .ends_with(marker)
+                    || display[2].trim_start().starts_with(marker);
+                if !adjacent || !source_review::supplied_marked(&body) {
+                    unmarked.push(format!("{id}: expected {marker} next to the equation:\n{section}"));
+                }
+            } else {
+                assert!(!source_review::supplied_marked(&body), "{id}: {body}");
+            }
+        }
+        assert!(unmarked.is_empty(), "{}", unmarked.join("\n"));
+    }
+
+    #[test]
+    fn empirical_plan_requires_an_equation_for_baseline_and_variant() {
+        let mut plan = plan();
+        let tables = tables();
+        let faults = plan_faults(&plan, Some(&tables));
+        assert!(faults.is_empty(), "{faults:?}");
+
+        plan["parts"][4]["equation"] = json!("");
+        plan["parts"][4]["no_equation"] = json!(true);
+        plan["parts"][5]["equation"] = json!("");
+        let faults = plan_faults(&plan, Some(&tables));
+        let missing: Vec<_> = ["S0:", "S1:"]
+            .into_iter()
+            .filter(|id| {
+                !faults.iter().any(|fault| fault.starts_with(*id) && fault.contains("equation"))
+            })
+            .collect();
+        assert!(missing.is_empty(), "expected equation faults for {missing:?}, got {faults:?}");
+    }
+
+    #[test]
+    fn review_audit_refuses_zero_open_for_an_unresolved_empirical_receipt_note() {
+        let work = tempfile::tempdir().unwrap();
+        let receipt = work.path().join("job-e01.json");
+        let model = "K/5|c";
+        let state = json!({
+            "order": [model],
+            "models": { (model): {"level": "empirical", "status": "built"} },
+            "reviews": [],
+            "pending_reviews": [{
+                "id": "e01", "model": model, "review_kind": "empirical",
+                "output": receipt.to_str().unwrap(), "addresses": ["K/5|c|a"], "ids": ["E1"]
+            }]
+        });
+        let argv = ["-Step", "review-audit", "-Work", work.path().to_str().unwrap()].map(str::to_string);
+        let mut accepted = Vec::new();
+        for (notes, expected) in [
+            ("OCR错误已修正", 0),
+            ("标题已改，但OCR数字仍不一致", 1),
+            ("OCR 数字不一致，未修复", 1),
+            ("脚本数字行与表2不符，未改", 1),
+        ] {
+            let content = json!({"checked": 1, "fixed": 1, "open": 0, "notes": notes});
+            std::fs::write(&receipt, content.to_string()).unwrap();
+            let (code, report) =
+                compiler::run_silent_with_zt_and_state(&argv, None, Some(state.clone())).unwrap();
+            if expected == 0 {
+                assert_eq!(code, 0, "{notes}: {report}");
+            } else if code != expected || report["audit_errors"].as_array().is_none_or(Vec::is_empty) {
+                accepted.push(format!("{notes}: exit {code}, {report}"));
+            }
+        }
+        assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+    }
+
+    #[test]
+    fn empirical_review_note_checks_resolution_per_clause() {
+        for notes in [
+            "OCR错误已修正",
+            "已修正标题中的因果动词；OCR错误已修正",
+            "不缺卡，也不缺原文",
+            "脚本数字行未改，已核对无误",
+            "E1 的显著性改为 1% 水平",
+            "OCR错误已修正，但标题仍有错误",
+        ] {
+            assert_eq!(unresolved_receipt_note(notes), None, "{notes}");
+        }
+        for notes in [
+            "表2数字行与原书OCR数字不一致，未修复",
+            "标题已改，但脚本数字行仍有OCR错误未修正",
+            "原文缺失",
+            "缺少卡片",
+            "OCR数字，仍不一致",
+            "脚本数字仍不符",
+            "OCR数字无法修改",
+            "[OPEN: K/1|a] 表格OCR错位",
+            "标题已改，但OCR数字仍不一致",
+            "OCR数字已修正，仍不一致",
+            "OCR错误已修正；脚本数字行与表2不符，未改",
+            "脚本数字行错位，未改",
+            "OCR数字无法修复",
+            "脚本数字行与原书不一致，需要脚本处理。",
+        ] {
+            assert!(unresolved_receipt_note(notes).is_some(), "{notes}");
+        }
     }
 
     #[test]
@@ -813,7 +1031,7 @@ mod tests {
             assert!(faults.contains(wanted), "missing `{wanted}` in:\n{faults}");
         }
         let mut bare = plan();
-        bare["parts"] = json!([{ "id": "S0", "line": "main", "facet": "规格：基准", "title": "规格", "spec": "x", "no_equation": true,
+        bare["parts"] = json!([{ "id": "S0", "line": "main", "facet": "规格：基准", "title": "规格", "spec": "x", "equation": "Social_{ft} = X_{ft}",
             "terms": {"outcome": "y", "regressor": "x", "se": "稳健"} }]);
         let faults = plan_faults(&bare, None).join("\n");
         for wanted in ["the first main-line part is the data", "the main line needs a design part", "the plan reports no estimate", "no 变量表 part"] {

@@ -1,5 +1,7 @@
 # 实证模型简报：任务说明
 
+Owner: Xingtong Chen
+
 你为一位 Sonnet 架构师写一份实证模型的简报。实证模型是原书**用数据估计或测量**的模型：它说明估计什么、用什么数据、用什么规格、为什么估计值有它声称的含义，并报告估计值的大小和不确定性。架构师只读你的简报、上下文包和表格文件，就要决定模型的数据、设计、规格、各章和每个估计。所以简报要准：每个估计式都给出书中的编号、文件和行号，每张表的每一列都说清它是什么。你不写卡片，不改任何卡片。
 
 本说明之后附上你的任务文件。它给出模型卡地址、上下文包 `context.md` 的路径、表格文件 `tables.json` 的路径、简报文件的路径，以及只读用的助手脚本 `HELPER`。
@@ -11,6 +13,15 @@
 3. 需要时查卡片（一条命令，只读）：用 `HELPER` 的 `search_cards` 查本书讨论同一结果的 Finding Card（`type` 为 `finding`），以及本模型检验的理论模型的结果卡（`type` 为 `model`）。命令末尾加任务文件给出的 `-Allow` 参数，它禁止写入。
 4. 用写文件工具把简报写到任务文件给出的路径（只写这一个文件）。
 5. 回复一行 JSON，不加其他文字：`{"model":"…","level":"empirical","design":"cross-section","specifications":3,"estimates":6,"tables":2,"chars":4200}`。
+
+查卡片时，把下例的检索词换成当前模型的估计对象或理论预测，把 `<ALLOW>` 换成任务文件给出的路径。
+
+```powershell
+@'
+[{"tool":"search_cards","arguments":{"type":"model","query":"企业规模"}},
+ {"tool":"search_cards","arguments":{"type":"finding","query":"社交技能需求"}}]
+'@ | zt-digest call - -Allow "<ALLOW>"
+```
 
 ## 简报的格式
 

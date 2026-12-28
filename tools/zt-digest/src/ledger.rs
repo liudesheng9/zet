@@ -10145,6 +10145,8 @@ fn group_start_with_cache(
     token: i64,
     cache: &mut Option<batch::TreeCache>,
 ) -> Result<Value> {
+    use std::fmt::Write as _;
+
     let group = p.contract["groups"]
         .as_array()
         .unwrap()
@@ -10250,15 +10252,23 @@ fn group_start_with_cache(
         p.contract["options"].get("run_options"),
     )?;
     let mut source = String::new();
-    let mut source_units: Vec<String> = Vec::new();
+    let mut numbered_sections = Vec::new();
     for section in group["sections"].as_array().unwrap() {
-        let bytes = std::fs::read(field(section, "path")?)?;
+        let path = Path::new(field(section, "path")?);
+        let bytes = std::fs::read(path)?;
         if canon::sha256_hex(&bytes) != section["sha256"] {
             bail!("group source section hash mismatch during startup");
         }
-        source.push_str(std::str::from_utf8(&bytes)?);
+        let raw = std::str::from_utf8(&bytes)?;
+        source.push_str(raw);
         source.push_str("\n\n");
-        source_units.push(std::str::from_utf8(&bytes)?.to_string());
+        let name = path.file_name().and_then(|name| name.to_str())
+            .context("group source section has no file name")?;
+        let mut numbered = format!("### sections/{name}\n");
+        for (index, line) in raw.lines().enumerate() {
+            writeln!(numbered, "{}\t{line}", index + 1)?;
+        }
+        numbered_sections.push(numbered);
     }
     let mut terms_text = String::new();
     let terms = if run_options["terms"] == true {
@@ -10424,7 +10434,9 @@ fn group_start_with_cache(
     );
     // docs/digest-group-boundary-proposal.md: a turn writes a limited amount whatever it holds, so a
     // group that crosses headings goes to its writer one source unit at a time, in one conversation.
-    let by_messages = p.contract["options"]["group_by"] == json!("chapter") && source_units.len() > 1;
+    let by_messages = p.contract["options"]["group_by"] == json!("chapter") && numbered_sections.len() > 1;
+    let joined_sections = (!by_messages).then(|| numbered_sections.join("\n"));
+    let prompt_source = joined_sections.as_deref().unwrap_or_else(|| numbered_sections[0].as_str());
     let prompt = format!(
         "# 第 {number} 组\n\n本任务只把本组的小节写成 ZET 卡片，表示成 JSON 草稿，写入 `{}`：`calls` 里每项是一次写入提案（`tool` 和 `arguments`），归档写入由 group-finish 工具完成，你不调用 zt，也不自己写卡片。写完后按顺序运行下面两条 SELF-CHECK，改到两条都打印 `faults: 0`；最多运行三次，仍有问题就照常回复，并在 `errors` 里写出剩下的问题。\nSELF-CHECK: {card_check_command}\nSELF-CHECK: {coverage_command}\n\n共享规则：`{}`\n术语输入：{}\n早前上下文包：`{}`（本组之前最多 {} 张卡片，含摘要与读全文的 locator；写卡前先读它）\n全部卡片都写在本书的文献树里：不新建主题，不写主题树的卡，不写枢纽卡，不链接主题树的卡（主题树归 zt-idea-grow）。\n\n草稿必须保留以下 schema_version、unit、token 和 input_hash，填写 calls。每个 `create_successor` 的 `arguments` 里写 `src`（小节文件和行号范围）：不写行号会被 coverage 记为 C2。仅有空数组或原始占位锚点不能建立覆盖。第一张卡建成本组锚点的侧后继，其余按阅读顺序建成前一张卡的直接后继；不要建锚点的直接后继（锚点的直接位置留给其他组）。编辑本锚点时的 base_fingerprint 为 `{}`。\n\n```json\n{}\n```\n\n## 当前锚点\n\n{}\n\n{}\n\n## 本组选定原文\n\n{}",
         draft_path.display(),
@@ -10440,7 +10452,7 @@ fn group_start_with_cache(
         serde_json::to_string_pretty(&draft)?,
         field(anchor, "title")?,
         field(anchor, "body")?,
-        if by_messages { &source_units[0] } else { &source }
+        prompt_source
     );
     let prompt = if use_model_map {
         format!(
@@ -10461,7 +10473,7 @@ fn group_start_with_cache(
         prompt
     };
     let (prompt, later_messages) = if by_messages {
-        message_parts(&prompt, &source_units, &[card_check_command.as_str(), coverage_command.as_str()])
+        message_parts(&prompt, &numbered_sections, &[card_check_command.as_str(), coverage_command.as_str()])
     } else {
         (prompt, Vec::new())
     };
@@ -10470,7 +10482,7 @@ fn group_start_with_cache(
     for (k, body) in later_messages.iter().enumerate() {
         let n = k + 2;
         let part = publish(&directory.join(format!("part-{n}.md")), body)?;
-        let tail = if n == source_units.len() { "，这是最后一段" } else { "" };
+        let tail = if n == numbered_sections.len() { "，这是最后一段" } else { "" };
         then.push(json!({"files":[part["path"].clone()],"prompt":format!("按上面的第 {n} 段继续{tail}。")}));
     }
     let mut files = vec![
@@ -16531,9 +16543,9 @@ fn validate_empirical_review_packets(entry: &Value, header: &str) -> Result<()> 
 
         let receipt = util::read_json(output)
             .with_context(|| format!("invalid accepted empirical review receipt for `{header}`: {output}"))?;
-        if receipt.get("notes").and_then(Value::as_str).is_none() {
+        let Some(notes) = receipt.get("notes").and_then(Value::as_str) else {
             bail!("empirical review receipt notes must be a string: {output}");
-        }
+        };
         let (Some(checked), Some(fixed), Some(open)) = (
             receipt["checked"].as_u64(), receipt["fixed"].as_u64(), receipt["open"].as_u64(),
         ) else {
@@ -16541,6 +16553,9 @@ fn validate_empirical_review_packets(entry: &Value, header: &str) -> Result<()> 
         };
         if checked != assigned.len() as u64 || open != 0 || fixed > checked {
             bail!("empirical review receipt does not close all {} assigned Cards: {output}", assigned.len());
+        }
+        if let Some(reason) = crate::model::empirical::unresolved_receipt_note(notes) {
+            bail!("empirical review receipt reports an unresolved defect ({reason}): {output}");
         }
         if !changed {
             for address in assigned {
@@ -26546,6 +26561,19 @@ mod p1_p2_acceleration_tests {
                         });
                         json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
                     }
+                    "export_titles" => {
+                        let data = util::read_json(&root.join("archive.json")).unwrap();
+                        let titles = data["titles"].as_array().unwrap();
+                        let value = json!({
+                            "archive_revision": data["view"]["archive_revision"],
+                            "complete": true, "count": titles.len(), "titles": titles,
+                        });
+                        json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
+                    }
+                    "get_register" => {
+                        let value = json!({"register_missing":true});
+                        json!({"structuredContent":value,"content":[{"type":"text","text":value.to_string()}]})
+                    }
                     "get_model" => json!({
                         "isError":true,"content":[{"type":"text","text":"fixture reached model report"}],
                     }),
@@ -26569,6 +26597,95 @@ mod p1_p2_acceleration_tests {
     }
 
     #[test]
+    fn group_start_labels_section_local_lines_in_prompt_and_continuation() {
+        with_archive_fixture("group_start_labels_section_local_lines_in_prompt_and_continuation", |root, zt| {
+            let dir = tempfile::tempdir().unwrap();
+            let out = std::fs::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir(out.join("sections")).unwrap();
+            let sections = [
+                ("s05.md", "# 5 信贷\n\n融资约束影响贷款。\n\n抵押品发挥作用。\n"),
+                ("s06.md", "# 6 工资\r\n\r\n工资刚性影响就业。\r\n\r\n企业调整工时。\r\n"),
+            ];
+            let records: Vec<_> = sections.iter().map(|(name, raw)| {
+                publish(&out.join("sections").join(name), raw).unwrap()
+            }).collect();
+            let prefix = publish(&out.join("shared-prefix.md"), "# 共享规则\n").unwrap();
+            let group = json!({
+                "n": 1, "anchor": "K/1", "headings": ["5 信贷", "6 工资"], "sections": records,
+            });
+            let contract = json!({
+                "variant": "econ", "citation_key": "K",
+                "archive_identity": {"id": "0123456789abcdef0123456789abcdef", "path": "D:\\box"},
+                "source": {"kind": "md", "path": "src.md", "sha256": "abc"},
+                "group_manifest_hash": "def",
+                "options": {"no_figures": true, "group_by": "chapter"},
+                "artifacts": {"shared_prefix": prefix},
+                "contracts": {}, "groups": [group],
+            });
+            let p = Prepared { out, hash: canon::hash_value(&contract), contract };
+            initialize(&p, true).unwrap();
+            write_fixture_json(root, "archive.json", &json!({
+                "view": {"archive_revision": 42, "archive_identity": p.contract["archive_identity"]},
+                "cards": {"K/1": fixture_card("K/1", "Anchor", "idea", "", "Anchor text.")},
+                "titles": [{"address": "K", "tree": "K", "workspace": "agent", "title": "Book"}],
+            }));
+
+            let expected_terms = "| 术语 | 避免 |\n| --- | --- |\n| 融资约束 | — |\n| 工资刚性 | — |\n";
+            let table = format!("{expected_terms}| 行号假命中 | 3\t融资约束 |\n");
+            let terms = publish(&p.out.join("terms.md"), &table).unwrap();
+            let mut conn = writer(&p).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("UPDATE units SET state='done' WHERE id='terms/book@1'", []).unwrap();
+            output(&tx, "terms/book@1", "terms", "file",
+                field(&terms, "path").unwrap(), field(&terms, "sha256").unwrap(), &json!({})).unwrap();
+            tx.execute(
+                "UPDATE units SET state='claimed',owner='writer',claim_token=3,attempts=1,lease_until=?1 WHERE id='digest/g001@1'",
+                [now_seconds() + 600],
+            ).unwrap();
+            tx.commit().unwrap();
+            drop(conn);
+
+            let started = group_start(&p, zt, 1, 3).unwrap();
+            let job_path = Path::new(field(&started, "job").unwrap());
+            let job = util::read_json(job_path).unwrap();
+            let prompt_path = Path::new(field(&started, "prompt").unwrap());
+            let part_path = Path::new(job["jobs"][0]["then"][0]["files"][0].as_str().unwrap());
+            assert_eq!(prompt_path.file_name().unwrap(), "prompt.md");
+            assert_eq!(part_path, job_path.parent().unwrap().join("part-2.md").as_path());
+
+            for (name, raw) in sections {
+                assert_eq!(std::fs::read(p.out.join("sections").join(name)).unwrap(), raw.as_bytes());
+            }
+            let raw_source = format!("{}\n\n{}\n\n", sections[0].1, sections[1].1);
+            assert_eq!(terms_for_source(&table, &raw_source), expected_terms);
+            let terms_path = field(&job["artifacts"]["terms"], "path").unwrap();
+            assert_eq!(std::fs::read_to_string(terms_path).unwrap(), expected_terms);
+            assert_eq!(job["inputs"]["group"], group);
+            assert_eq!(job["unit_input_hash"], canon::hash_value(&group));
+            assert_eq!(job["input_hash"], canon::hash_value(&job["inputs"]));
+            assert_eq!(started["input_hash"], job["input_hash"]);
+
+            let prompt = std::fs::read_to_string(prompt_path).unwrap();
+            let part = std::fs::read_to_string(part_path).unwrap();
+            let draft_json = prompt.split_once("```json\n").unwrap().1.split_once("\n```").unwrap().0;
+            let draft: Value = serde_json::from_str(draft_json).unwrap();
+            assert_eq!(draft["input_hash"], job["input_hash"]);
+            let reused = group_start(&p, zt, 1, 3).unwrap();
+            assert_eq!(reused["reused"], true);
+            assert_eq!(reused["input_hash"], started["input_hash"]);
+
+            let missing: Vec<_> = [
+                ("prompt.md", &prompt, "## 本组选定原文", "### sections/s05.md\n1\t# 5 信贷\n2\t\n3\t融资约束影响贷款。\n4\t\n5\t抵押品发挥作用。"),
+                ("part-2.md", &part, "## 本段原文", "### sections/s06.md\n1\t# 6 工资\n2\t\n3\t工资刚性影响就业。\n4\t\n5\t企业调整工时。"),
+            ].into_iter().filter_map(|(name, text, heading, expected)| {
+                let source = text.split_once(heading).unwrap().1.replace("\r\n", "\n");
+                (!source.contains(expected)).then_some(name)
+            }).collect();
+            assert!(missing.is_empty(), "missing section-local coordinates in {missing:?}");
+        });
+    }
+
+    #[test]
     fn empirical_model_evidence_requires_review_step_without_derivations() {
         with_archive_fixture("empirical_model_evidence_requires_review_step_without_derivations", |root, zt| {
             let (_dir, p) = test_prepared();
@@ -26588,6 +26705,7 @@ mod p1_p2_acceleration_tests {
             write_fixture_json(&model_dir, "source-review.json", &json!({
                 "schema_version":1,"kind":"model_source_review","model":model,"complete":true,
                 "plan":{"sha256":plan_hash},"context":{"sha256":context_hash},
+                "parts":[{"part":"E1","outcome":"supported","spans":[]}],
             }));
             let mut compiler = json!({"models":{(model):{
                 "level":"empirical","status":"reviewed","ids":{"E1":part},"plan_hash":plan_hash,
@@ -26926,6 +27044,38 @@ mod p1_p2_acceleration_tests {
             }},
             "pending_reviews":[],
         })
+    }
+
+    #[test]
+    fn empirical_receipts_with_zero_open_reject_unresolved_ocr_and_script_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = dir.path().join("empirical-initial.json");
+        let changed = dir.path().join("empirical-changed.json");
+        let compiler = accepted_empirical_review(&initial, &changed);
+        let entry = &compiler["models"]["K/1|a"];
+        let write_receipt = |path: &Path, checked, notes: &str| {
+            let receipt = json!({"checked": checked, "fixed": 1, "open": 0, "notes": notes});
+            std::fs::write(path, receipt.to_string()).unwrap();
+        };
+        let corrected = "OCR错误已修正；标题措辞已改";
+        write_receipt(&initial, 2, corrected);
+        write_receipt(&changed, 1, corrected);
+        validate_empirical_review_packets(entry, "K/1|a").expect("the receipt reports completed corrections");
+
+        let mut admitted = Vec::new();
+        for (path, checked) in [(&initial, 2), (&changed, 1)] {
+            for notes in [
+                "表2数字行与原书OCR数字不一致，未修复",
+                "标题已改，但脚本数字行仍有OCR错误未修正",
+            ] {
+                write_receipt(path, checked, notes);
+                if validate_empirical_review_packets(entry, "K/1|a").is_ok() {
+                    admitted.push((path, notes));
+                }
+            }
+            write_receipt(path, checked, corrected);
+        }
+        assert!(admitted.is_empty(), "receipts closed with unresolved OCR or script-number defects: {admitted:?}");
     }
 
     #[test]

@@ -15,11 +15,12 @@
 //! reviewing the same draft a second time (R247). A model excluded from elaboration has no
 //! plan, so the Card cycle itself reviews and corrects it.
 
-use crate::ps;
-use crate::util;
-use anyhow::Result;
+use crate::{canon, ps, util};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::sync::LazyLock;
 
 /// The established markers of an independently supplied step (skill `zettelkasten`,
@@ -265,11 +266,70 @@ fn source_identity(staging: &str) -> Value {
     }
 }
 
-/// Reads one retained artifact and checks it describes `plan_hash` and is complete. The
+fn recorded_parts<'a>(record: &'a Value, path: &str) -> Result<BTreeMap<&'a str, &'a Value>> {
+    let parts = record["parts"].as_array().with_context(|| format!("{path}: parts must be an array"))?;
+    let mut by_id = BTreeMap::new();
+    for (index, entry) in parts.iter().enumerate() {
+        let id = entry["part"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .with_context(|| format!("{path}: parts[{index}] must be an object with a non-empty string part"))?;
+        if by_id.insert(id, entry).is_some() {
+            bail!("{path}: source review lists part {id:?} twice");
+        }
+    }
+    Ok(by_id)
+}
+
+fn owned_recorded_parts(record: &Value, path: &str) -> Result<BTreeMap<String, Value>> {
+    Ok(recorded_parts(record, path)?
+        .into_iter()
+        .map(|(id, entry)| (id.to_string(), entry.clone()))
+        .collect())
+}
+
+/// Read the recorded reviews by part ID. Old builds may have no source-review artifact.
+#[cfg(test)]
+pub(crate) fn read_recorded_parts(dir: &str) -> Result<BTreeMap<String, Value>> {
+    let path = ps::join(dir, "source-review.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {path}")),
+    };
+    let record = canon::parse_json(&text).with_context(|| format!("invalid source review in {path}"))?;
+    owned_recorded_parts(&record, &path)
+}
+
+/// Read a complete source review bound to this model and accepted plan.
+pub(crate) fn read_verified_recorded_parts(
+    dir: &str,
+    model: &str,
+    plan_hash: &str,
+) -> Result<BTreeMap<String, Value>> {
+    let path = ps::join(dir, "source-review.json");
+    let record = match read(&path, model, plan_hash) {
+        Ok(record) => record,
+        Err(error)
+            if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == ErrorKind::NotFound) =>
+        {
+            return Ok(BTreeMap::new());
+        }
+        Err(error) => return Err(error),
+    };
+    if record["complete"] != json!(true) {
+        bail!("the source-review artifact in {path} is incomplete");
+    }
+    owned_recorded_parts(&record, &path)
+}
+
+/// Reads one retained artifact and checks it describes `plan_hash`. The
 /// checks that read an existing artifact share this: a later plan change makes the
 /// recorded review describe a different plan, never the accepted one.
 pub fn read(path: &str, model: &str, plan_hash: &str) -> Result<Value> {
-    let record = util::read_json(path)?;
+    let record = canon::parse_json(&util::read_text(path)?)
+        .with_context(|| format!("invalid source review in {path}"))?;
     if record["schema_version"] != 1 || record["kind"] != "model_source_review" {
         anyhow::bail!("{path} is not a model source-review artifact");
     }
@@ -279,6 +339,7 @@ pub fn read(path: &str, model: &str, plan_hash: &str) -> Result<Value> {
     if record["plan"]["sha256"] != json!(plan_hash) {
         anyhow::bail!("the source-review artifact in {path} describes another plan");
     }
+    recorded_parts(&record, path)?;
     Ok(record)
 }
 
@@ -324,5 +385,66 @@ mod tests {
         assert!(!written(&json!({"id":"M","move":"Key/9"})));
         assert!(!written(&json!({"id":"S","existing":true})));
         assert!(written(&json!({"id":"S","existing":true,"refill":true})));
+    }
+
+    #[test]
+    fn reading_a_recorded_source_review_rejects_a_malformed_parts_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let review = Review {
+            staging: "",
+            dir: dir.path().to_str().unwrap(),
+            model: "K/5|c",
+            plan_path: "plan.json",
+            plan_hash: "plan-hash",
+            context: "context.md",
+            context_hash: "context-hash",
+        };
+        assert!(read_recorded_parts(review.dir).unwrap().is_empty());
+        let plan = json!({
+            "parts": [{"id": "S0", "src": ["sections/s12.md:1-3"]}],
+            "source_review": [{"part": "S0", "outcome": "supplied", "note": "根据表注补写估计式。"}]
+        });
+        let (receipt, faults) = record(&review, &plan);
+        assert!(faults.is_empty(), "{faults:?}");
+        let path = receipt["path"].as_str().unwrap();
+        let mut artifact = read(path, review.model, review.plan_hash).unwrap();
+        assert_eq!(artifact["parts"][0]["outcome"], "supplied");
+        assert_eq!(read_recorded_parts(review.dir).unwrap()["S0"], artifact["parts"][0]);
+
+        artifact["parts"] = json!({"S0": {"outcome": "supplied"}});
+        util::write_text(path, &artifact.to_string()).unwrap();
+        assert!(read(path, review.model, review.plan_hash).is_err(), "accepted malformed parts in {path}");
+        for malformed in [artifact.to_string(), r#"{"parts":[{}]}"#.into(), r#"{"parts":[{"part":" "}]}"#.into(), "{".into()] {
+            util::write_text(path, &malformed).unwrap();
+            assert!(read_recorded_parts(review.dir).is_err(), "accepted {malformed}");
+        }
+    }
+
+    #[test]
+    fn verified_recorded_parts_require_a_complete_review_of_the_accepted_model_and_plan() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().to_str().unwrap();
+        let model = "K/5|c";
+        let plan_hash = "accepted-plan-hash";
+        assert!(read_verified_recorded_parts(dir, model, plan_hash).unwrap().is_empty());
+
+        let path = work.path().join("source-review.json");
+        let part = json!({"part": "S0", "outcome": "supplied", "note": "根据表注补写估计式。"});
+        let mut artifact = json!({
+            "schema_version": 1, "kind": "model_source_review", "model": model,
+            "plan": {"sha256": plan_hash}, "complete": true, "parts": [part.clone()]
+        });
+        util::write_text(&path, &artifact.to_string()).unwrap();
+        assert_eq!(
+            read_verified_recorded_parts(dir, model, plan_hash).unwrap(),
+            BTreeMap::from([("S0".to_string(), part)])
+        );
+        assert!(read_verified_recorded_parts(dir, "K/5|d", plan_hash).is_err());
+        assert!(read_verified_recorded_parts(dir, model, "different-plan-hash").is_err());
+
+        artifact["complete"] = json!(false);
+        artifact["parts"] = json!([]);
+        util::write_text(&path, &artifact.to_string()).unwrap();
+        assert!(read_verified_recorded_parts(dir, model, plan_hash).is_err());
     }
 }

@@ -28,7 +28,7 @@ use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use regex::Regex;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 const INSTRUCTION: &str = "dsh-cited-card-instructions.zh.md";
@@ -43,6 +43,11 @@ const DEFAULT_PER_JOB: usize = 12;
 const MESSAGES_PER_CONVERSATION: usize = 4;
 /// The most locations one Cited Card lists.
 const MAX_LOCATIONS: usize = 12;
+const MAX_EXCERPTS: usize = 6;
+const MAX_EXCERPT_CHARS: usize = 240;
+static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[。！？!?]+[”’"'」』）)]*|[.]+[”’"'」』）)]*(?:\s+|$)"#).unwrap()
+});
 const RELATIONS: &[&str] = zt_check::cited::RELATIONS;
 
 struct Params {
@@ -390,15 +395,58 @@ fn reference_number(book: &Book, row: &Value) -> Option<String> {
     })
 }
 
-/// Render overlapping source windows once per row. A surname-only hit still needs disambiguation.
-fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, candidates: &[Value]) {
+/// The sentence carrying the citation, clipped around the occurrence if the sentence is long.
+fn citation_excerpt(line: &str, reference: Option<&str>, surname: &[String], year: &str) -> String {
+    let anchor = reference
+        .and_then(|number| cited::bracket_reference_span(line, number))
+        .or_else(|| {
+            let date = cited::cited_year_span(line, year);
+            let name = cited::surname_span(line, surname, date.as_ref().map(|date| date.start));
+            if let (Some(name), Some(date)) = (&name, &date) {
+                let combined = name.start.min(date.start)..name.end.max(date.end);
+                if line[combined.clone()].chars().count() <= MAX_EXCERPT_CHARS / 2 {
+                    return Some(combined);
+                }
+            }
+            name.or(date)
+        })
+        .unwrap_or(0..0);
+    let mut start = 0;
+    let mut end = line.len();
+    for boundary in SENTENCE_END.find_iter(line) {
+        if boundary.end() <= anchor.start {
+            start = boundary.end();
+        } else if boundary.start() >= anchor.end {
+            end = boundary.end();
+            break;
+        }
+    }
+    let sentence = &line[start..end];
+    let length = sentence.chars().count();
+    if length <= MAX_EXCERPT_CHARS {
+        return sentence.trim().to_string();
+    }
+    let width = MAX_EXCERPT_CHARS - 2;
+    let before = line[start..anchor.start].chars().count();
+    let citation = line[anchor].chars().count();
+    let first = before.saturating_sub(width.saturating_sub(citation) / 2).min(length - width);
+    let excerpt: String = sentence.chars().skip(first).take(width).collect();
+    let left = if first > 0 { "…" } else { "" };
+    let right = if first + width < length { "…" } else { "" };
+    format!("{left}{}{right}", excerpt.trim())
+}
+
+/// Render each original line once, in discovery rank order.
+fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discovery: &Value) {
+    let candidates = discovery["candidates"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut missing_line = false;
-    let hits: BTreeSet<usize> = candidates.iter()
+    let mut seen = HashSet::new();
+    let hits: Vec<_> = candidates.iter()
         .filter_map(|hit| {
             let number = hit["line"].as_u64().and_then(|n| usize::try_from(n).ok())
                 .filter(|&n| n > 0 && n <= book.lines.len());
             missing_line |= number.is_none();
-            number
+            number.filter(|&n| seen.insert(n)).map(|n| (n, hit["match"] == "surname"))
         })
         .collect();
     if hits.is_empty() {
@@ -408,8 +456,9 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, candidat
 
     let year = pstr(row, "year");
     let reference = reference_number(book, row);
-    let ambiguous = candidates.iter().any(|hit| hit["match"] == "surname")
-        || (!year.is_empty() && hits.iter().any(|&n| {
+    let ambiguous = discovery["ambiguous"] == true
+        || candidates.iter().any(|hit| hit["match"] == "surname")
+        || (!year.is_empty() && hits.iter().any(|&(n, _)| {
             let line = &book.lines[n - 1].1;
             !cited::cites_year(line, &year)
                 && !reference.as_deref().is_some_and(|num| names_bracket_ref(line, num))
@@ -421,13 +470,21 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, candidat
         text.push_str("候选行有歧义。请在全书原文中核实本条文献的指代。\n");
     }
 
-    text.push_str("候选行与前后两行原文：\n");
-    let context: BTreeSet<usize> = hits.iter()
-        .flat_map(|&n| n.saturating_sub(2).max(1)..=n.saturating_add(2).min(book.lines.len()))
-        .collect();
-    for number in context {
-        let label = if hits.contains(&number) { "（候选）" } else { "" };
-        text.push_str(&format!("- 第 {number} 行{label}：{}\n", book.lines[number - 1].1));
+    let surname = cited::surname_tokens(&pstr(row, "surname"));
+    text.push_str("候选行摘录：\n");
+    for &(number, surname_only) in hits.iter().take(MAX_EXCERPTS) {
+        let excerpt = citation_excerpt(
+            &book.lines[number - 1].1, reference.as_deref(), &surname,
+            if surname_only { "" } else { year.as_str() },
+        );
+        text.push_str(&format!("- 第 {number} 行：{excerpt}\n"));
+    }
+    if hits.len() > MAX_EXCERPTS {
+        let index = hits[MAX_EXCERPTS..].iter().map(|&(number, surname_only)| {
+            let tier = if surname_only { "surname" } else { "strong" };
+            format!("{number}:{tier}")
+        }).collect::<Vec<_>>().join(", ");
+        text.push_str(&format!("其余候选行索引：{index}\n"));
     }
     text.push('\n');
 }
@@ -463,8 +520,8 @@ fn job_file(p: &Params, book: &Book, plan: &Value, job: &Value, terms: Option<&s
         if let Some(key) = row["box"].as_str() {
             text.push_str(&format!("本库中已有这篇文献：[[{key}]]\n"));
         }
-        let candidates = cited_row(book, n).and_then(|r| r["candidates"].as_array()).map(Vec::as_slice).unwrap_or_default();
-        write_candidate_windows(&mut text, book, &row, candidates);
+        let discovery = cited_row(book, n).unwrap_or(&Value::Null);
+        write_candidate_windows(&mut text, book, &row, discovery);
     }
     let first = job["rows"][0].as_u64().unwrap_or(1);
     text.push_str(&format!(
@@ -1268,13 +1325,14 @@ mod tests {
     }
 
     #[test]
-    fn writer_job_files_include_numbered_two_line_context_without_duplicates() {
-        let source = "Out of window before.\nTwo lines before the first hit.\nOne line before the first hit.\nSmith (1999) provides evidence.\nContext between the two hits.\nSmith (1999) repeats the argument.\nOne line after the second hit.\nTwo lines after the second hit.\nOut of window after.\n";
+    fn writer_job_files_keep_ranked_citation_sentences_and_original_line_numbers() {
+        let source = "An unrelated paragraph.\n\n\nPrior work gives a baseline. Smith (1999) provides evidence. Another approach follows.\n\nSee [1–3, p. 8] for the alternative estimates.\n";
         let rows = json!([{
-            "row": 1, "id": "smith1999", "entry": "Smith (1999). Bargaining.", "surname": "Smith", "year": "1999",
+            "row": 1, "id": "smith1999", "entry": "[2] Smith (1999). Bargaining.", "surname": "Smith", "year": "1999",
             "candidates": [
+                { "line": 6, "heading": null, "anchor": null, "text": "See [1–3, p. 8] for the alternative estimates." },
                 { "line": 4, "heading": null, "anchor": null, "text": "Smith (1999) provides evidence." },
-                { "line": 6, "heading": null, "anchor": null, "text": "Smith (1999) repeats the argument." }
+                { "line": 6, "heading": null, "anchor": null, "text": "See [1–3, p. 8] for the alternative estimates." }
             ]
         }]);
         let plan = json!({ "list": "paper2026/1|a", "rows": rows });
@@ -1282,18 +1340,14 @@ mod tests {
         let job = json!({ "id": "t001", "rows": [1] });
         for follow_up in [false, true] {
             let text = job_file(&cited_job_params(), &book, &plan, &job, None, follow_up);
-            let mut previous = 0;
-            for (index, line) in source.lines().enumerate().skip(1).take(7) {
-                let number = index + 1;
-                assert_eq!(text.matches(line).count(), 1, "source line {number} must appear once:\n{text}");
-                let position = text.find(line).unwrap();
-                assert!(position > previous, "source lines must appear in order:\n{text}");
-                let prefix = text[..position].rsplit('\n').next().unwrap();
-                let numbered = Regex::new(&format!(r"(?:^|[^0-9]){number}(?:[^0-9]|$)")).unwrap();
-                assert!(numbered.is_match(prefix), "missing source line number {number}:\n{text}");
-                previous = position;
+            let numbered = "第 6 行：See [1–3, p. 8] for the alternative estimates.";
+            let author_date = "第 4 行：Smith (1999) provides evidence.";
+            assert_eq!(text.matches(numbered).count(), 1, "{text}");
+            assert_eq!(text.matches(author_date).count(), 1, "{text}");
+            assert!(text.find(numbered).unwrap() < text.find(author_date).unwrap(), "{text}");
+            for omitted in ["An unrelated paragraph.", "Prior work gives a baseline.", "Another approach follows."] {
+                assert!(!text.contains(omitted), "{text}");
             }
-            assert!(!text.contains("Out of window"), "{text}");
             assert!(!text.contains("不是全部"), "an ordinary row should not direct the writer to scan the whole source:\n{text}");
         }
     }
@@ -1330,6 +1384,92 @@ mod tests {
             let row_text = rest.split("\n### ").next().unwrap().split("\n## ").next().unwrap();
             assert!(labels.iter().any(|label| row_text.contains(*label)), "missing discovery status in row {row}:\n{row_text}");
         }
+    }
+
+    #[test]
+    fn writer_job_files_bound_ranked_excerpts_and_index_overflow_without_weakening_c3() {
+        let mut lines = vec![String::new(); 175];
+        lines[0] = "Unrelated opening paragraph.".into();
+        let mut ranked = Vec::new();
+        for index in 0..15 {
+            let line = 100 + index * 5;
+            let strong = index % 2 == 1 || index == 14;
+            let cite = if strong { "Smith (1999)" } else { "Smith" };
+            let sentence = if index % 4 < 2 {
+                format!("{cite} supplies evidence for claim {index}.")
+            } else {
+                format!("作者引用 {cite} 论证命题 {index}。")
+            };
+            let background = if index == 1 {
+                "The archive distinguishes two source series and tracks their coverage ".repeat(12)
+            } else if index % 4 < 2 {
+                "The appendix describes the sampling procedure in detail. ".repeat(12)
+            } else {
+                "附录详细说明了样本的收集程序和资料的整理步骤。".repeat(12)
+            };
+            lines[line - 2] = "Unrelated neighboring paragraph.".into();
+            lines[line - 1] = format!("{background}{sentence} {background}");
+            ranked.push((line, strong, sentence));
+        }
+        ranked.sort_by_key(|(_, strong, _)| !*strong);
+        let candidates: Vec<_> = ranked.iter().map(|(line, strong, _)| {
+            let clipped: String = lines[*line - 1].chars().take(240).collect();
+            let mut hit = json!({ "line": line, "text": clipped, "heading": null, "anchor": null });
+            if !*strong {
+                hit["match"] = json!("surname");
+            }
+            hit
+        }).collect();
+        let plan = json!({ "list": "paper2026/1|a", "rows": [
+            { "row": 1, "id": "smith1999", "entry": "Smith (1999). Bargaining over Contracts.",
+              "surname": "Smith", "year": "1999", "title": "Bargaining over Contracts", "candidates": candidates },
+            { "row": 2, "id": "jones2000", "entry": "Jones (2000). Wages.",
+              "surname": "Jones", "year": "2000", "title": "Wages",
+              "candidates": [{ "line": 175, "text": "Jones (2000) reports wages." }, { "line": 176 }] }
+        ]});
+        lines[174] = "Jones (2000) reports wages.".into();
+        let book = cited_job_book(&lines.join("\n"), plan["rows"].clone());
+        let job = json!({ "id": "t001", "rows": [1, 2] });
+        let text = job_file(&cited_job_params(), &book, &plan, &job, None, false);
+        let (row_text, truncation_row) = text.split_once("### 第 2 条").unwrap();
+        assert!(row_text.contains("歧义"), "{row_text}");
+        assert!(truncation_row.contains("截断"), "{truncation_row}");
+
+        for (line, should_pass) in [(ranked[6].0, true), (ranked[8].0, true), (1, false)] {
+            let item = json!({
+                "row": 1, "short_title": "文献的用法", "relations": ["依赖"],
+                "why": "本书引用这项研究。", "role": "它提供证据。", "relationship": "本书沿用其论证。",
+                "locations": [{ "line": line, "use": "本书在此引用这项研究。" }]
+            });
+            let faults = item_faults(&book, &plan, &item, None);
+            let c3_blocked = faults.iter().any(|(fault, blocking)| *blocking && fault.contains(" C3 "));
+            assert_eq!(!c3_blocked, should_pass, "line {line}: {faults:?}");
+        }
+
+        let mut previous = 0;
+        for (line, _, sentence) in &ranked[..6] {
+            let position = row_text.find(sentence.as_str()).unwrap_or_else(|| panic!("missing excerpt at line {line}"));
+            assert!(position > previous, "excerpt at line {line} is out of rank order");
+            let label = row_text[..position].rsplit('\n').next().unwrap();
+            let numbered = Regex::new(&format!(r"(?:^|[^0-9]){line}(?:[^0-9]|$)")).unwrap();
+            assert!(numbered.is_match(label), "missing original line number {line}: {label}");
+            previous = position;
+        }
+        assert!(row_text.lines().filter_map(|line| line.strip_prefix("- 第 ").and_then(|line| line.split_once('：')))
+            .all(|(_, excerpt)| excerpt.chars().count() <= MAX_EXCERPT_CHARS));
+        for (line, _, sentence) in &ranked[6..] {
+            assert!(!row_text.contains(sentence.as_str()), "overflow line {line} includes an excerpt");
+        }
+        assert!(!row_text.contains("Unrelated neighboring paragraph."));
+        assert!(!row_text.contains("The appendix describes the sampling procedure in detail. ".repeat(3).as_str()));
+        assert!(!row_text.contains("附录详细说明了样本的收集程序和资料的整理步骤。".repeat(3).as_str()));
+
+        let index = Regex::new(r"\b([0-9]+):(strong|surname|weak)\b").unwrap();
+        let overflow: Vec<_> = index.captures_iter(row_text).map(|hit| {
+            (hit[1].parse::<usize>().unwrap(), hit.get(2).unwrap().as_str() == "strong")
+        }).collect();
+        let expected: Vec<_> = ranked[6..].iter().map(|(line, strong, _)| (*line, *strong)).collect();
+        assert_eq!(overflow, expected);
     }
 
     #[test]

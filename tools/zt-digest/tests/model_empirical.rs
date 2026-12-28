@@ -209,6 +209,7 @@ fn plan(model: &str) -> Value {
         "model": model, "level": "empirical", "design": "cross-section", "estimand": "企业规模与职位描述要求社交技能的关联",
         "title": "高管社交技能需求的横截面估计", "card": "问题：哪些企业更要高管的社交技能。主要估计：表 2 第 (1)、(2) 列。",
         "variables": [["$Social_{ft}$", "社交集群高于中位数", "0/1", "职位描述", "S0"], ["$X_{ft}$", "企业特征", "对数就业等", "Orbis", "S0"],
+                      ["$MNE_{ft}$", "跨国公司虚拟变量", "0/1", "Orbis", "S1"], ["$\\gamma$", "跨国公司虚拟变量的系数", "", "", "S1"],
                       ["$\\beta$", "企业特征的系数", "", "", "S0"], ["$\\varepsilon_{ft}$", "误差", "", "", "S0"]],
         "parts": [
             {"id": "D", "line": "main", "facet": "数据", "title": "数据：4,618 个高管搜寻的职位描述", "spec": "单位、样本、来源", "src": ["sections/s12.md:1-3"]},
@@ -219,6 +220,7 @@ fn plan(model: &str) -> Value {
              "rests": [["D", "在这些数据上估计"], ["G", "按这个设计比较"]], "src": ["sections/s12.md:3-3"],
              "equation": "Social_{ft} = \\beta X_{ft} + \\varepsilon_{ft}", "terms": {"outcome": "社交集群虚拟变量", "regressor": "企业特征", "fe": ["行业", "年份"], "controls": [], "sample": "全部搜寻", "estimator": "OLS", "se": "按企业聚类"}},
             {"id": "S1", "line": "side", "of": "S0", "kind": "refers", "facet": "规格：加入跨国公司", "title": "规格：加入跨国公司虚拟变量", "spec": "第 (2) 列", "base": "S0",
+             "equation": "Social_{ft} = \\beta X_{ft} + \\gamma MNE_{ft} + \\varepsilon_{ft}",
              "change": {"kind": "controls", "text": "加入跨国公司虚拟变量。"}, "src": ["sections/s12.md:7-7"]},
             {"id": "C1", "src": ["sections/s12.md:7-7"], "line": "main", "facet": "第 1 章：主要估计", "title": "第 1 章：大企业更要求社交技能", "spec": "表 2 的估计", "rests": [["S0", "这一章的估计都来自基准规格"]]},
             {"id": "E1", "line": "side", "of": "C1", "kind": "refers", "facet": "估计：企业规模", "title": "估计：规模大的企业更常要求社交技能", "spec": "规模系数",
@@ -390,6 +392,86 @@ fn build_empirical_model_with_fifteen_parts(zt: &Zt) -> (PathBuf, PathBuf, Strin
     std::fs::write(work.join(&slug).join("plan.json"), serde_json::to_string_pretty(&p).unwrap()).unwrap();
     ok_json(&zt.digest(&["model", "-Step", "apply", "-Work", w, "-Staging", st]), "apply");
     (staged, work, model)
+}
+
+#[test]
+fn fill_context_maps_allocated_named_assumptions_to_their_addresses() {
+    let Some(program) = zt_program() else {
+        eprintln!("skipped: no zt binary");
+        return;
+    };
+    let zt = Zt::new(program);
+    let (_, work, model) = build_empirical_model_with_fifteen_parts(&zt);
+    let state = read_json(&work.join("state.json"));
+    let built = &state["models"][&model];
+    let assumption = built["ids"]["A1"].as_str().unwrap();
+    let fill_id = built["fill_jobs"][0]["id"].as_str().unwrap();
+    let fill = job_text(&work, fill_id);
+    let setting = std::fs::read_to_string(work.join(model.replace(['/', '|', '\\'], "_")).join("setting.md")).unwrap();
+    let link = format!("[[{assumption}]]");
+    assert!([&fill, &setting].into_iter().any(|text| text.lines().any(|line| {
+        line.contains(&format!("假设 1 → {link}"))
+            || (line.contains("| 假设 1 |") && line.contains(&link))
+    })), "writer context omitted the named address entry for 假设 1 at {assumption}");
+}
+
+#[test]
+fn close_synchronizes_the_live_core_estimate_title_without_rewriting_the_plan() {
+    let Some(program) = zt_program() else {
+        eprintln!("skipped: no zt binary");
+        return;
+    };
+    let zt = Zt::new(program);
+    let (staged, work, model) = build_empirical_model_with_fifteen_parts(&zt);
+    let dir = work.join(model.replace(['/', '|', '\\'], "_"));
+    let plan_path = dir.join("plan.json");
+    let plan_bytes = std::fs::read(&plan_path).unwrap();
+    let plan = read_json(&plan_path);
+    let state = read_json(&work.join("state.json"));
+    let ids = &state["models"][&model]["ids"];
+    let estimate = ids["E1"].as_str().unwrap();
+    let spec = ids["S0"].as_str().unwrap();
+    let old_title = plan["parts"][7]["title"].as_str().unwrap();
+    let title = "估计：企业规模与社交技能需求正相关";
+    let estimate_link = format!("[[{estimate}]]");
+    let spec_link = format!("[[{spec}]]");
+    let row = |head: &Value, section: &str| -> String {
+        let header = format!("**{section}**");
+        head["body"].as_str().unwrap().lines()
+            .skip_while(|line| line.trim() != header.as_str())
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with("**"))
+            .find(|line| line.contains(&estimate_link))
+            .unwrap_or_else(|| panic!("no estimate row in {header}: {head}"))
+            .to_owned()
+    };
+    let mut mcp = zt.mcp();
+    let head = mcp.call("get_card", json!({"at": model}));
+    let structure_before = row(&head, "结构");
+    let estimate_before = row(&head, "主要估计");
+    assert!(structure_before.contains(old_title) && estimate_before.contains(old_title), "{head}");
+    assert!(estimate_before.contains("| 0.014 | 标准误 0.003 |") && estimate_before.contains(&spec_link), "{estimate_before}");
+    let part_before = mcp.call("get_card", json!({"at": estimate}));
+    mcp.call("edit_card", json!({"at": estimate, "title": title}));
+    let part_after = mcp.call("get_card", json!({"at": estimate}));
+    assert_eq!(part_after["title"], title);
+    assert_eq!(part_after["body"], part_before["body"]);
+
+    let close = || zt.digest(&["model", "-Step", "close", "-Work", work.to_str().unwrap(), "-Staging", staged.to_str().unwrap()]);
+    ok_json(&close(), "close after title edit");
+    let updated = mcp.call("get_card", json!({"at": model}));
+    assert_eq!(std::fs::read(&plan_path).unwrap(), plan_bytes);
+    assert_eq!(row(&updated, "结构"), structure_before.replace(old_title, title));
+    assert_eq!(row(&updated, "主要估计"), estimate_before.replace(old_title, title));
+
+    let archive_view = json!({"tree": "Key", "heads": [model], "include_bodies": true});
+    let before = mcp.call("get_tree_models", archive_view.clone());
+    let revision = before["archive_revision"].as_u64().expect("archive revision");
+    ok_json(&close(), "idempotent close");
+    let after = mcp.call("get_tree_models", archive_view);
+    assert_eq!(after["archive_revision"].as_u64(), Some(revision), "second close wrote to the archive");
+    assert_eq!(mcp.call("get_card", json!({"at": model}))["body"], updated["body"]);
+    assert_eq!(std::fs::read(&plan_path).unwrap(), plan_bytes);
 }
 
 /// An empirical model with more than twelve cards gets independent jobs of at most twelve.

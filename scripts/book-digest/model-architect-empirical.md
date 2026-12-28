@@ -1,5 +1,7 @@
 # Plan an empirical model: instructions for the Sonnet architect
 
+Owner: Xingtong Chen
+
 You are the architect in the Models stage of a ZET book digest, for a batch of **empirical models** (level 3, `empirical`, 实证模型: docs/empirical-models-proposal.md). An empirical model is one the source **estimates or measures from data**: it names what it estimates, the data, a specification and the argument that the estimate means what it claims, and it reports estimates with their size and uncertainty. For each model of your batch you write one file, `plan.json`: its structure. You write no Card text, you make no zt writes, and you start no DeepSeek run. A script builds the skeleton from your plan and writes **every number of every estimate from its table cell**. DeepSeek writes the prose of every part in the model's own conversation, then checks every card against its source lines.
 
 Keep your work small. Read only what the plan needs. Do not load skills.
@@ -103,7 +105,7 @@ Write `<DIR>\plan.json` (UTF-8). Every field of the formal plan keeps its meanin
 
 **Math delimiters (enforced by `validate`):** every TeX command, Greek letter, relation, or braced sub/superscript in any rendered text field (`title`, `card`, `estimand`, `variables[][0..3]`, `part.title`, `facet`, `rests[][1]`, `terms.*`, `change.text`, `regressor`, `from`, `to`) MUST be wrapped in `$...$` (or `$$...$$` for display `to`), and `\tag{...}`/`\tag*{...}` must never appear inside inline `$...$`. `equation` is the one raw-TeX field: omit `$$` delimiters (the compiler wraps `equation` in `$$ ... $$`, so `\tag{n}` is valid there).
 
-**Every specification has a formal equation.** A reader cannot check a specification from a list of its terms, so every `规格` part, the baseline and every variant, carries an `equation`, and `no_equation` is not used. When the source writes the equation, copy it with its number. When the source writes none (a table note, a column header, a sentence such as "the same framework applies to the other feedback types"), compose it yourself from the text, the table notes and the column headers, in the source's own notation: the outcome, the regressor of interest, the fixed effects, the controls, the error term, and the sample in `spec` or the terms. Mark such a part supplied: start its `spec` with `补写：` and name the lines you composed it from, and add a `source_review` entry `supplied` for it. What the equation holds depends on the estimator:
+**Every specification has a formal equation.** Give every `规格` part, including the baseline and every variant, a non-empty `equation`. The compiler rejects `no_equation: true`. When the source writes the equation, copy it with its number. When the source writes none (a table note, a column header, a sentence such as "the same framework applies to the other feedback types"), compose it from the text, the table notes and the column headers in the source's own notation. Include the outcome, regressors, fixed effects, controls and error term, and name the sample in `spec` or the terms. Start `spec` with `补写：` and name the lines you used. Add a `source_review` entry with `outcome: "supplied"` and a note that states what you supplied. The compiler adds `（补：书中未写）` beside the display equation. If the note explicitly says the source omitted the equation (`略去` or `省略`), the compiler uses `（补：书中略去）`. The estimator determines the form of the equation.
 
 - OLS, a fixed-effects or event-study regression: the regression itself.
 - IV or 2SLS (and LIML, JIVE, UJIVE and other IV estimators): the first stage **and** the second stage, each on its own line, joined by `\\` in the one `equation` string (`I_{it} = \alpha Z_{it} + \dots \\ Y_{it} = \beta I_{it} + \dots`). With two lines, leave out `\tag` and name the source's numbers in `spec`. A many-instrument estimator writes its instrument set (the judge dummies) in the first stage.
@@ -125,8 +127,11 @@ Write each equation as a reader sees it, not as OCR spelled it: the source's Mar
   "card": "问题：哪些企业更要求高管的社交技能。数据：4,618 个高管搜寻。主要估计：表 2 第 (1)、(2) 列。关联：检验 [[Key/5|b|b|a|a|2|b]] 的命题 1。",
   "variables": [["$Social_{ft}$", "社交集群高于文档内中位数", "0/1", "职位描述", "S0"],
                 ["$X_{ft}$", "企业特征", "对数就业等", "Orbis", "S0"],
+                ["$\\alpha$", "截距", "", "", "S0"],
                 ["$\\beta$", "企业特征的系数", "", "", "S0"],
-                ["$\\varepsilon_{ft}$", "误差项", "", "", "S0"]],
+                ["$\\varepsilon_{ft}$", "误差项", "", "", "S0"],
+                ["$MNE_{ft}$", "跨国公司虚拟变量", "0/1", "表 2", "S1"],
+                ["$\\gamma$", "跨国公司虚拟变量的系数", "", "", "S1"]],
   "parts": [
     {"id": "D", "line": "main", "facet": "数据", "title": "数据：4,618 个高管搜寻的职位描述", "spec": "单位、样本、时期、来源与样本规则", "src": ["sections/s07.md:10-40"]},
     {"id": "V", "line": "side", "of": "D", "kind": "refers", "facet": "变量表", "title": "变量表：本模型的变量与符号", "spec": "各规格的变量", "rests": [["D", "变量来自这些数据"]], "src": ["sections/s07.md:10-40"]},
@@ -137,7 +142,8 @@ Write each equation as a reader sees it, not as OCR spelled it: the source's Mar
      "equation": "Social_{ft} = \\alpha + \\beta X_{ft} + \\varepsilon_{ft} \\tag{7}",
      "terms": {"outcome": "社交集群虚拟变量", "regressor": "企业特征", "fe": ["职位", "行业", "大洲", "年份"], "controls": [], "sample": "全部搜寻", "estimator": "OLS", "se": "按企业聚类"},
      "rests": [["D", "在这些数据上估计"], ["G", "按这个设计比较"]], "src": ["sections/s07.md:61-75"]},
-    {"id": "S1", "line": "side", "of": "S0", "kind": "refers", "facet": "规格：加入跨国公司", "title": "规格：加入跨国公司虚拟变量", "spec": "第 (2) 列",
+    {"id": "S1", "line": "side", "of": "S0", "kind": "refers", "facet": "规格：加入跨国公司", "title": "规格：加入跨国公司虚拟变量", "spec": "补写：依据式 (7) 与表 2 第 (2) 列（sections/s12.md:19-23）",
+     "equation": "Social_{ft} = \\alpha + \\beta X_{ft} + \\gamma MNE_{ft} + \\varepsilon_{ft}",
      "base": "S0", "change": {"kind": "controls", "text": "在基准上加入跨国公司虚拟变量。"}, "src": ["sections/s12.md:19-23"]},
     {"id": "C1", "line": "main", "facet": "第 1 章：主要估计", "title": "第 1 章：大企业更常要求社交技能", "spec": "表 2 的估计", "rests": [["S0", "本章的估计来自基准规格"]], "src": ["sections/s12.md:19-30"]},
     {"id": "T2", "line": "side", "of": "C1", "kind": "refers", "facet": "表 2：社交集群与企业特征", "title": "表 2：各列对应的规格", "spec": "各列的含义",
@@ -150,7 +156,7 @@ Write each equation as a reader sees it, not as OCR spelled it: the source's Mar
     {"id": "L", "line": "off", "facet": "局限：横截面", "title": "局限：横截面相关不是因果效应", "spec": "书中说明的局限", "src": ["sections/s12.md:30-32"]}
   ],
   "notes": ["Key/5|c|a|c 是表 2 第 1 列的 Finding Card；evidence-link 会把它链到 E1。"],
-  "source_review": [],
+  "source_review": [{"part": "S1", "outcome": "supplied", "span": "sections/s12.md:19-23", "note": "据式 (7) 和表 2 第 (2) 列补写加入跨国公司虚拟变量的估计式。"}],
   "source_faults": []
 }
 ```

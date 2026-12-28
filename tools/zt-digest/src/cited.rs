@@ -42,6 +42,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 /// A year in any form, for telling a reference section from an index: `(Princeton, 1980)`, `A.H. 1352`.
@@ -394,17 +395,23 @@ fn page_label(word: &str) -> bool {
 
 /// Numbered citations can list references or inclusive ranges. A page label starts a page list
 /// within its semicolon-delimited clause. A ZET Link is skipped as one unit.
-pub(crate) fn names_bracket_ref(mut text: &str, num: &str) -> bool {
-    let Ok(number) = num.parse::<u16>() else { return false };
+pub(crate) fn names_bracket_ref(text: &str, num: &str) -> bool {
+    bracket_reference_span(text, num).is_some()
+}
+
+pub(crate) fn bracket_reference_span(line: &str, num: &str) -> Option<Range<usize>> {
+    let number = num.parse::<u16>().ok()?;
+    let mut text = line;
     while let Some(open) = text.find('[') {
+        let start = line.len() - text.len() + open;
         let (before, rest) = text.split_at(open);
         let rest = &rest[1..];
         if let Some(link) = rest.strip_prefix('[') {
-            let Some((_, after)) = link.split_once("]]") else { return false };
+            let (_, after) = link.split_once("]]")?;
             text = after;
             continue;
         }
-        let Some((inner, after)) = rest.split_once(']') else { return false };
+        let (inner, after) = rest.split_once(']')?;
         if inner.contains('[') {
             text = rest;
             continue;
@@ -424,7 +431,7 @@ pub(crate) fn names_bracket_ref(mut text: &str, num: &str) -> bool {
                 let Ok(first) = captures[1].parse::<u16>() else { continue };
                 let last = captures.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(first);
                 if (first..=last).contains(&number) {
-                    return true;
+                    return Some(start..line.len() - after.len());
                 }
                 if captures.get(3).is_some() {
                     break;
@@ -432,15 +439,16 @@ pub(crate) fn names_bracket_ref(mut text: &str, num: &str) -> bool {
             }
         }
     }
-    false
+    None
+}
+
+fn fold_name_token(token: &str) -> String {
+    let folded = fold(token);
+    if folded.is_empty() { token.to_lowercase() } else { folded }
 }
 
 fn name_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
-    NAME_TOKEN.find_iter(text).map(|token| {
-        let token = token.as_str();
-        let folded = fold(token);
-        if folded.is_empty() { token.to_lowercase() } else { folded }
-    })
+    NAME_TOKEN.find_iter(text).map(|token| fold_name_token(token.as_str()))
 }
 
 /// Normalize the whole surname before looking for exact tokens. A missing or malformed name is
@@ -450,6 +458,18 @@ pub(crate) fn surname_tokens(name: &str) -> Vec<String> {
         return Vec::new();
     }
     name_tokens(name).collect()
+}
+
+/// Find an exact surname mention, favoring the one nearest a known citation year.
+pub(crate) fn surname_span(line: &str, surname: &[String], year_start: Option<usize>) -> Option<Range<usize>> {
+    if surname.is_empty() {
+        return None;
+    }
+    let tokens: Vec<_> = NAME_TOKEN.find_iter(line).collect();
+    tokens.windows(surname.len())
+        .filter(|words| words.iter().zip(surname).all(|(word, name)| fold_name_token(word.as_str()) == name.as_str()))
+        .map(|words| words[0].start()..words[words.len() - 1].end())
+        .min_by_key(|name| year_start.map_or(0, |year| name.start.abs_diff(year)))
 }
 
 /// Returns whether an exact surname mention gives the expected year. A different year or suffix
@@ -469,12 +489,35 @@ pub(crate) fn surname_citation(line: &str, surname: &[String], year: &str) -> Op
     (year.is_empty() || !ANY_YEAR.is_match(line)).then_some(false)
 }
 
-/// Strong matches come first, with source order preserved within each group.
+/// Count bibliography collisions using the same surname and suffixed year as discovery.
+fn ambiguous_entries(entries: &[Entry]) -> Vec<bool> {
+    let mut by_surname = HashMap::<_, Vec<_>>::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let surname = surname_tokens(&entry.surname);
+        if entry.parsed && !surname.is_empty() {
+            by_surname.entry(surname).or_default().push((index, entry.year.as_str()));
+        }
+    }
+    let mut ambiguous = vec![false; entries.len()];
+    for group in by_surname.values().filter(|group| group.len() > 1) {
+        let mut by_year = HashMap::new();
+        for &(_, year) in group {
+            *by_year.entry(year).or_insert(0) += 1;
+        }
+        for &(index, year) in group {
+            ambiguous[index] = year.is_empty() || by_year[year] > 1;
+        }
+    }
+    ambiguous
+}
+
+/// Strong matches come first, with source order preserved within each tier.
 fn candidates(
     lines: &[(usize, String, bool)],
     headings: &[(Option<String>, Option<String>)],
     folded_lines: &[(String, String)],
     entry: &Entry,
+    ambiguous: bool,
 ) -> Vec<Value> {
     let reference = leading_bracket_ref(&entry.entry).or_else(|| leading_bracket_ref(&entry.raw));
     if !entry.parsed && reference.is_none() {
@@ -494,7 +537,7 @@ fn candidates(
             .and_then(|_| surname_citation(line, &surname, &entry.year));
         let title = entry.year.is_empty() && title_word.as_ref().is_some_and(|word| flat.contains(word.as_str()));
         let strong_hit = numbered || author == Some(true) || (author.is_some() && title);
-        if !strong_hit && (author.is_none() || weak.len() == MAX_CANDIDATES) {
+        if !strong_hit && (author.is_none() || weak.len() == MAX_CANDIDATES || (!ambiguous && !strong.is_empty())) {
             continue;
         }
         let (heading, anchor) = &headings[index];
@@ -510,36 +553,44 @@ fn candidates(
             weak.push(hit);
         }
     }
-    let remaining = MAX_CANDIDATES - strong.len();
-    strong.extend(weak.into_iter().take(remaining));
+    if strong.is_empty() || ambiguous {
+        let remaining = MAX_CANDIDATES - strong.len();
+        strong.extend(weak.into_iter().take(remaining));
+    }
     strong
 }
 
 /// Whether a line cites `year`: the four digits, followed by the year's own letter when it has
 /// one, and not by another letter when it has none.
 pub(crate) fn cites_year(line: &str, year: &str) -> bool {
+    cited_year_span(line, year).is_some()
+}
+
+pub(crate) fn cited_year_span(line: &str, year: &str) -> Option<Range<usize>> {
     let digits: String = year.chars().take(4).collect();
     if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let letter = year.chars().nth(4);
     let mut start = 0;
     while let Some(at) = line[start..].find(&digits) {
         let at = start + at;
         let before = line[..at].chars().next_back();
-        let after = line[at + digits.len()..].chars().next();
+        let digits_end = at + digits.len();
+        let after = line[digits_end..].chars().next();
+        let end = digits_end + letter.map_or(0, char::len_utf8);
         let bounded = !before.is_some_and(|c| c.is_ascii_digit());
         let matches = match letter {
             Some(letter) => after == Some(letter)
-                && !line[at + digits.len() + letter.len_utf8()..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()),
+                && !line[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric()),
             None => !after.is_some_and(|c| c.is_ascii_alphanumeric()),
         };
         if bounded && matches {
-            return true;
+            return Some(at..end);
         }
-        start = at + digits.len();
+        start = digits_end;
     }
-    false
+    None
 }
 
 /// Each line's section heading (the last heading in the book's language, or the last heading)
@@ -1070,7 +1121,8 @@ fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) 
     let rows: Vec<Value> = parsed
         .iter()
         .zip(&ids)
-        .map(|(e, id)| {
+        .zip(ambiguous_entries(&parsed))
+        .map(|((e, id), ambiguous)| {
             let in_box = (title_key(&e.title).len() >= 12).then(|| box_titles.get(&title_key(&e.title)).cloned()).flatten();
             json!({
                 "row": e.row,
@@ -1084,7 +1136,8 @@ fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) 
                 "venue": e.venue,
                 "parsed": e.parsed,
                 "box": in_box,
-                "candidates": candidates(&lines, &headings, &folded_lines, e),
+                "ambiguous": ambiguous,
+                "candidates": candidates(&lines, &headings, &folded_lines, e, ambiguous),
             })
         })
         .collect();
@@ -1220,11 +1273,11 @@ mod tests {
         assert!(!quotes_the_reference("uses `Veh Ardashir` for `韦赫·阿尔达希尔`: 本书在这里写 Veh Ardashir。", entry));
     }
 
-    fn discovered_citation_lines(source: &str, entry: &Entry) -> Vec<u64> {
+    fn discovered_citation_lines(source: &str, entries: &[Entry]) -> Vec<u64> {
         let lines = reference_lines(source, "");
         let headings = line_headings(&lines, &json!([]));
         let folded: Vec<(String, String)> = lines.iter().map(|(_, line, _)| (line.to_lowercase(), fold(line))).collect();
-        candidates(&lines, &headings, &folded, entry)
+        candidates(&lines, &headings, &folded, &entries[0], ambiguous_entries(entries)[0])
             .iter()
             .map(|candidate| candidate["line"].as_u64().expect("source line number"))
             .collect()
@@ -1255,7 +1308,7 @@ See [13].
                 parsed: true,
                 ..Entry::default()
             };
-            assert_eq!(discovered_citation_lines(source, &entry), expected, "reference [{number}]");
+            assert_eq!(discovered_citation_lines(source, &[entry]), expected, "reference [{number}]");
         }
     }
 
@@ -1270,7 +1323,58 @@ See [13].
             parsed: true,
             ..Entry::default()
         };
-        assert_eq!(discovered_citation_lines(source, &entry), vec![4, 2, 8]);
+        assert_eq!(discovered_citation_lines(source, std::slice::from_ref(&entry)), vec![4]);
+        let same_year = Entry {
+            entry: "Smith (1999a). Prices.".into(),
+            title: "Prices".into(),
+            ..entry.clone()
+        };
+        let ambiguous_source = format!("{source}{}\n", same_year.entry);
+        assert_eq!(discovered_citation_lines(&ambiguous_source, &[entry, same_year]), vec![4, 2, 8]);
+    }
+
+    #[test]
+    fn discovery_suppresses_surname_only_hits_only_when_strong_matches_are_unambiguous() {
+        let entry = Entry {
+            authors: "Smith, J.".into(),
+            surname: "Smith".into(),
+            year: "1999".into(),
+            title: "Bargaining over Contracts".into(),
+            entry: "Smith, J. (1999). Bargaining over Contracts.".into(),
+            parsed: true,
+            ..Entry::default()
+        };
+        let source = |evidence: &str, entries: &[Entry]| {
+            let references = entries.iter().map(|entry| entry.entry.as_str()).collect::<Vec<_>>().join("\n");
+            format!("# Evidence\n{evidence}\n# References\n{references}\n")
+        };
+        let unique = std::slice::from_ref(&entry);
+        let weak = "The author follows Smith's argument.\nThe next paragraph also discusses Smith.";
+        assert_eq!(discovered_citation_lines(&source(weak, unique), unique), vec![2, 3]);
+
+        let mixed = format!("Smith's argument is discussed.\nSmith (1999) explains bargaining.\n{weak}");
+        let other = Entry {
+            authors: "Smith, A.".into(),
+            title: "Wages and Prices".into(),
+            entry: "Smith, A. (1999). Wages and Prices.".into(),
+            ..entry.clone()
+        };
+        let ambiguous = [entry.clone(), other.clone()];
+        assert_eq!(discovered_citation_lines(&source(&mixed, &ambiguous), &ambiguous), vec![3, 2, 4, 5]);
+
+        let many_weak = "The author compares another argument by Smith.\n".repeat(MAX_CANDIDATES);
+        let unambiguous = source(
+            &format!("Smith's argument is discussed.\nSmith (1999) explains bargaining.\nSmith (1999) is cited again.\n{many_weak}"),
+            unique,
+        );
+        assert_eq!(discovered_citation_lines(&unambiguous, unique), vec![3, 4]);
+
+        let yearless = Entry { entry: "Smith, J. Bargaining over Contracts.".into(), year: String::new(), ..entry };
+        let unique = std::slice::from_ref(&yearless);
+        let mixed = "Smith's argument is discussed.\nSmith's book on bargaining explains why.";
+        assert_eq!(discovered_citation_lines(&source(mixed, unique), unique), vec![3]);
+        let ambiguous = [yearless, other];
+        assert_eq!(discovered_citation_lines(&source(mixed, &ambiguous), &ambiguous), vec![3, 2]);
     }
 
     #[test]
@@ -1285,7 +1389,7 @@ See [13].
                 parsed: true,
                 ..Entry::default()
             };
-            assert!(discovered_citation_lines(source, &entry).is_empty(), "surname {surname:?}");
+            assert!(discovered_citation_lines(source, &[entry]).is_empty(), "surname {surname:?}");
         }
     }
 

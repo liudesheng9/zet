@@ -10,7 +10,7 @@ use crate::post_digest::charts::find_assumption_citations;
 use anyhow::{Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 const DECOR: [&str; 16] = [
@@ -156,6 +156,60 @@ fn is_definition(facet: &str, title: &str) -> bool {
 
 fn is_assumption(facet: &str, title: &str) -> bool {
     is_assumption_prefix(facet) || is_assumption_prefix(title)
+}
+
+fn assumption_name(facet: &str, title: &str) -> Option<String> {
+    if !is_assumption(facet, title) {
+        return None;
+    }
+    let cap = ASSUMP_NAME_RE.captures(title)?;
+    cap.get(1)
+        .or_else(|| cap.get(2))
+        .or_else(|| cap.get(3))
+        .map(|name| name.as_str().to_string())
+}
+
+/// Index allocated `(address, facet, title)` rows by their named assumption labels.
+pub fn collect_named_assumptions(rows: &[(String, String, String)]) -> BTreeMap<String, Vec<String>> {
+    let mut named = BTreeMap::<String, Vec<String>>::new();
+    for (address, facet, title) in rows {
+        if !address.trim().is_empty() && let Some(name) = assumption_name(facet, title) {
+            let targets = named.entry(name).or_default();
+            if !targets.contains(address) {
+                targets.push(address.clone());
+            }
+        }
+    }
+    named
+}
+
+/// Report the first unlinked mention of each resolvable assumption on this card.
+pub fn unresolved_assumption_citations(
+    address: &str,
+    body: &str,
+    named: &BTreeMap<String, Vec<String>>,
+) -> Vec<(String, String, String)> {
+    let mut seen = HashSet::new();
+    let mut unresolved = Vec::new();
+    for line in body.lines() {
+        let bare = LINK_ANY_RE.replace_all(line, "");
+        for (_, key) in find_assumption_citations(&bare) {
+            let Some(targets) = named.get(&key) else { continue };
+            let Some(first) = targets.first() else { continue };
+            if seen.contains(&key)
+                || targets.iter().any(|target| {
+                    target.as_str() == address
+                        || line.contains(&format!("@{target}]]"))
+                        || line.contains(&format!("[[{target}]]"))
+                })
+            {
+                continue;
+            }
+            seen.insert(key.clone());
+            unresolved.push((key, line.trim().to_string(), first.clone()));
+        }
+    }
+    unresolved
 }
 
 fn is_setting_member(facet: &str, title: &str) -> bool {
@@ -1266,16 +1320,7 @@ pub fn audit_formal(
     }
 
     // Repeat
-    let name_of = |c: &Row| -> Option<String> {
-        if !is_assumption(&c.facet, &c.title) {
-            return None;
-        }
-        let cap = ASSUMP_NAME_RE.captures(&c.title)?;
-        cap.get(1)
-            .or_else(|| cap.get(2))
-            .or_else(|| cap.get(3))
-            .map(|m| m.as_str().to_string())
-    };
+    let name_of = |c: &Row| assumption_name(&c.facet, &c.title);
     let statements_of = |c: &Row| -> Vec<String> {
         let sec = section_text(&c.body, kind_of(c));
         let no_disp = DISPLAY_RE.replace_all(&sec, "");
@@ -1318,38 +1363,20 @@ pub fn audit_formal(
     }
 
     // Cite
-    let mut named: HashMap<String, Vec<String>> = HashMap::new();
-    for c in settings.iter().filter(|c| is_assumption(&c.facet, &c.title)) {
-        if let Some(n) = name_of(c) {
-            named.entry(n).or_default().push(c.address.clone());
-        }
-    }
+    let assumption_rows: Vec<_> = settings
+        .iter()
+        .map(|c| (c.address.clone(), c.facet.clone(), c.title.clone()))
+        .collect();
+    let named = collect_named_assumptions(&assumption_rows);
     let mut cite = Vec::new();
     for c in all.iter().filter(|c| own_card(c)) {
-        let mut seen = HashSet::new();
-        for line in c.body.split('\n') {
-            let bare = LINK_ANY_RE.replace_all(line, "");
-            for (_, key) in find_assumption_citations(&bare) {
-                let Some(addrs) = named.get(&key) else {
-                    continue;
-                };
-                if addrs.contains(&c.address) || seen.contains(&key) {
-                    continue;
-                }
-                if addrs
-                    .iter()
-                    .any(|a| line.contains(&format!("@{a}]]")) || line.contains(&format!("[[{a}]]")))
-                {
-                    continue;
-                }
-                seen.insert(key.clone());
-                cite.push(json!({
-                    "card": c.address,
-                    "name": format!("假设 {key}"),
-                    "line": line.trim(),
-                    "fix": format!("{} names 假设 {key} without a Link: write [[{}]] in its place (the GUI shows a Link to a model part by its facet, 假设 {key})", c.address, addrs[0]),
-                }));
-            }
+        for (key, line, target) in unresolved_assumption_citations(&c.address, &c.body, &named) {
+            cite.push(json!({
+                "card": c.address,
+                "name": format!("假设 {key}"),
+                "line": line,
+                "fix": format!("{} names 假设 {key} without a Link: write [[{target}]] in its place (the GUI shows a Link to a model part by its facet, 假设 {key})", c.address),
+            }));
         }
     }
 
@@ -2204,6 +2231,61 @@ mod tests {
         assert_eq!(dirty["ok"], false);
         assert_eq!(dirty["cite"].as_array().unwrap().len(), 1);
         assert_eq!(dirty["uncovered"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn formal_settings_audit_uses_assumption_titles_for_citations_and_repetition() {
+        let setting = "K/2|a|a";
+        let assumption = "K/2|a|a|b";
+        let other_assumption = "K/2|a|a|c";
+        let result = "K/2|a|a|1";
+        let model = json!({
+            "head": {"address": "K/2|a"},
+            "level": "formal",
+            "build": {"setting": setting, "order": [
+                {"address": setting, "line": "main"},
+                {"address": other_assumption, "line": "side"},
+                {"address": assumption, "line": "side"},
+                {"address": result, "line": "main"}
+            ]}
+        });
+        let citation = format!("由假设 B 可得唯一解，参见 [[{setting}]]。");
+        let body = format!("{citation}\n假设 C 的细节见另一模型。");
+        let repeated = "**假设**\n企业的生产函数在投入区间内严格凹。";
+        let mut cards = HashMap::from([
+            (setting.into(), card("设定", "设定：生产", "**起点**\n- 原始设定：生产。")),
+            (other_assumption.into(), card("假设 A", "假设 A：投入区间内的凹性", repeated)),
+            (assumption.into(), card("假设 B", "假设 B：生产函数严格凹", repeated)),
+            (result.into(), card("第 1 章：唯一性", "唯一解", &body)),
+        ]);
+        let parents = HashMap::from([
+            (other_assumption.into(), setting.into()),
+            (assumption.into(), setting.into()),
+            (result.into(), setting.into()),
+        ]);
+
+        cards.get_mut(result).unwrap().body = format!("由 [[假设 B@{assumption}]] 可得唯一解。\n假设 C 的细节见另一模型。");
+        let linked = audit_formal(&model, &cards, &parents);
+        assert_eq!(linked["cite"], json!([]), "{linked}");
+
+        cards.get_mut(result).unwrap().body = body;
+        let unlinked = audit_formal(&model, &cards, &parents);
+        assert_eq!(unlinked["repeat"], json!([]), "{unlinked}");
+        let faults = unlinked["cite"].as_array().unwrap();
+        assert_eq!(faults.len(), 1, "{unlinked}");
+        let fault = &faults[0];
+        assert_eq!(fault["card"], result);
+        assert_eq!(fault["name"], "假设 B");
+        assert_eq!(fault["line"], json!(citation));
+        assert!(fault["fix"].as_str().unwrap().contains(&format!("[[{assumption}]]")), "{fault}");
+
+        cards.get_mut(assumption).unwrap().title = "生产函数严格凹".into();
+        let facet_only = audit_formal(&model, &cards, &parents);
+        assert_eq!(facet_only["cite"], json!([]), "{facet_only}");
+        let repeats = facet_only["repeat"].as_array().unwrap();
+        assert_eq!(repeats.len(), 1, "{facet_only}");
+        assert_eq!(repeats[0]["card"], assumption);
+        assert_eq!(repeats[0]["other"], other_assumption);
     }
 
     #[test]

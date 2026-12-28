@@ -204,25 +204,23 @@ switch ($Step) {
         New-Item -ItemType Directory -Force $answersDir | Out-Null
         # The run keeps the exact review text its jobs were asked against (the compiler's review-plan copies the same file).
         $reviewText = Join-Path $PSScriptRoot 'dsh-term-review-instructions.zh.md'
-        if (Test-Path -LiteralPath $reviewText) { Copy-Item -LiteralPath $reviewText -Destination (Join-Path $Work 'dsh-term-review-instructions.zh.md') -Force }
-        # A concept job may promote a term to math: each message (a job of a writer conversation, 2026-11-08) names the
-        # verdict files of its own rows. The review instructions travel once, with the conversation's first message.
+        $reviewCopy = Join-Path $Work 'dsh-term-review-instructions.zh.md'
+        if (Test-Path -LiteralPath $reviewText) { Copy-Item -LiteralPath $reviewText -Destination $reviewCopy -Force }
+        # Each concept message names its own verdict files. The first promotion in the conversation loads the review instructions.
         $promote = {
             param($j)
             $verdicts = @(@($j.rows) | ForEach-Object { Join-Path $answersDir ('{0}-r{1:D3}-self.json' -f $j.id, [int]$_) })
-            $j | Add-Member -Force prompt ("$($j.prompt)" + ' 如果你把其中某个术语提升为数学概念：写完并自查通过后，再按审查与修正说明像独立审查者那样核对并修正这个术语，再运行自查直到通过，然后把审查结论写入它对应的文件（按术语表行号：' + ($verdicts -join '、') + '；通过：{"ok":true}；不通过：{"ok":false,"faults":[{"where":"…","what":"…","fix":"…"}]}）。没有提升的术语不写结论文件。')
+            $j | Add-Member -Force prompt ("$($j.prompt)" + ' 如果你把其中某个术语提升为数学概念：写完并自查通过后，仅在本对话首次提升时读取一次审查与修正说明 ' + $reviewCopy + '。后续提升沿用已读的说明。按说明像独立审查者那样核对并修正这个术语，再运行自查直到通过，然后把审查结论写入它对应的文件（按术语表行号：' + ($verdicts -join '、') + '；通过：{"ok":true}；不通过：{"ok":false,"faults":[{"where":"…","what":"…","fix":"…"}]}）。没有提升的术语不写结论文件。')
             $j | Add-Member -Force verdicts $verdicts
         }
         foreach ($j in @($writerJobs | Where-Object { $_.kind -ne 'math' })) {
-            $files = @($j.files)
-            $j | Add-Member -Force files (@($files[0], (Join-Path $Work 'dsh-term-review-instructions.zh.md')) + @($files | Select-Object -Skip 1))
             & $promote $j
             foreach ($m in @($j.then | Where-Object { $_ })) { & $promote $m }
         }
         foreach ($j in @($writerJobs | Where-Object { $_.kind -eq 'math' })) {
             $verdicts = @(@($j.rows) | ForEach-Object { Join-Path $answersDir ('{0}-r{1:D3}-self.json' -f $j.id, [int]$_) })
             $files = @($j.files)
-            $j | Add-Member -Force files (@($files[0], (Join-Path $Work 'dsh-term-review-instructions.zh.md')) + @($files | Select-Object -Skip 1))
+            $j | Add-Member -Force files (@($files[0], $reviewCopy) + @($files | Select-Object -Skip 1))
             $j | Add-Member -Force prompt ('按共享说明和任务文件写好本组术语的 JSON 草稿，运行任务文件里的自查直到通过。然后按审查与修正说明，像一位独立审查者那样逐项核对你自己的草稿（对照原文小节），把错误直接改在草稿文件里，再运行自查直到通过。最后把审查结论写入 ' + ($verdicts -join '、') + '（每个数学术语一个文件；通过：{"ok":true}；不通过：{"ok":false,"faults":[{"where":"…","what":"…","fix":"…"}]}）。只写任务文件指定的输出文件和这些结论文件，最后只回复一行 JSON。')
             $j | Add-Member -Force verdicts $verdicts
         }

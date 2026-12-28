@@ -213,17 +213,25 @@ Assert (@($allCalls | Where-Object { $_ -match '^term-cards -Step jobs .*t001:1,
 $jobs = @(Get-Content -Raw (Join-Path $out 'term-cards\drive\jobs.json') | ConvertFrom-Json)
 $math = $jobs | Where-Object { $_.id -eq 't002' }
 $concept = $jobs | Where-Object { $_.id -eq 't001' }
+$reviewInstructions = Join-Path $out 'term-cards\dsh-term-review-instructions.zh.md'
 $verdict = Join-Path $out 'term-cards\review\answers\t002-r002-self.json'
-Assert (@($math.files -match 'dsh-term-review-instructions\.zh\.md$').Count -eq 1 -and $math.files[-1] -match 'jobs\\t002\.md$') "start v10: a math job reads the review instructions too ($($math.files -join ', '))"
+Assert (@($math.files -eq $reviewInstructions).Count -eq 1 -and $math.files[-1] -match 'jobs\\t002\.md$') "start: a math job includes the staged review instructions in its initial files ($($math.files -join ', '))"
 Assert ($math.prompt -match '审查' -and $math.prompt -match '修正|改' -and $math.prompt.Contains($verdict)) "start v10: a math job's prompt asks it to review and fix its draft and write its verdict to $verdict ($($math.prompt))"
 $conceptVerdict = Join-Path $out 'term-cards\review\answers\t001-r001-self.json'
-Assert ($concept.prompt.StartsWith('p') -and $concept.prompt.Contains($conceptVerdict) -and @($concept.files -match 'dsh-term-review-instructions\.zh\.md$').Count -eq 1) "start v10: a concept job keeps its writer prompt and, for a term it promotes to math, reviews it and writes its verdict ($($concept.prompt))"
+Assert ($concept.prompt.StartsWith('p') -and $concept.prompt.Contains($conceptVerdict)) "start v10: a concept job keeps its writer prompt and, for a term it promotes to math, reviews it and writes its verdict ($($concept.prompt))"
+Assert (@($concept.files -match 'dsh-term-review-instructions\.zh\.md$').Count -eq 0) "start: a concept job omits the review instructions from its initial files ($($concept.files -join ', '))"
 # 2026-11-08 (docs/digest-job-messages-proposal.md): a later message of a writer conversation carries the same
-# self-review clause for its own rows, and only its follow-up file (the review instructions are in the first message).
+# self-review clause for its own rows, and only its follow-up file.
 $second = @($concept.then)[0]
 $secondVerdict = Join-Path $out 'term-cards\review\answers\t003-r003-self.json'
 Assert ($second -and $second.id -eq 't003' -and $second.prompt.StartsWith('n') -and $second.prompt.Contains($secondVerdict) -and -not $second.prompt.Contains($conceptVerdict)) "start: a later message names its own verdict file ($($second | ConvertTo-Json -Compress))"
 Assert ((@($second.files) -join ',') -eq 'jobs\t003.next.md' -and @($second.verdicts).Count -eq 1) "start: a later message reads only its follow-up file ($(@($second.files) -join ','))"
+$promotion = '(?:如果|若|仅在|只有|只在|当)[^。；]{0,24}(?:提升|升格|升为|改为|改写为)[^。；]{0,32}(?:数学|math)'
+$loadOnce = '一次|一遍|尚未(?:读|加载)|还没(?:读|加载)|(?:已经|已)读过'
+$reviewPathPattern = [regex]::Escape($reviewInstructions)
+foreach ($message in @($concept, $second)) {
+    Assert ($message.prompt -match "(?s)$promotion(?=.{0,240}$reviewPathPattern)(?=.{0,240}(?:$loadOnce))") "start: concept message $($message.id) names the staged review instructions and loads them once only on math promotion ($($message.prompt))"
+}
 Remove-Item -LiteralPath $env:TS_NEXT_COUNT -ErrorAction SilentlyContinue
 
 # 1c. v10 (atkinson2015lectures, 2026-11-01): a rebuilt zt-digest registered plan revision 3 and every job was open

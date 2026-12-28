@@ -13,6 +13,7 @@ use zt_check::formal::{
     CLAIM_OBJECTS, FormalRole, JUSTIFICATION_FORCES, JUSTIFICATION_LOCATIONS, LOGICAL_FORCES,
     SOURCE_KINDS, role_of,
 };
+use zt_check::post_digest::settings::collect_named_assumptions;
 
 /// Single authoritative relation-requirements extractor shared by skeleton generation, close
 /// (`planned_link_entries`), and `model-finish` (`ledger.rs`, Astra #1):
@@ -1173,6 +1174,22 @@ pub(crate) fn setting_text(
             s(&st["spec"])
         );
     }
+    let assumption_rows: Vec<_> = parts
+        .iter()
+        .filter(|part| role(part) == Some(FormalRole::Assumption))
+        .filter_map(|part| {
+            let address = resolve(&s(&part["id"])).ok()?;
+            Some((address, s(&part["facet"]), s(&part["title"])))
+        })
+        .collect();
+    let named_assumptions = collect_named_assumptions(&assumption_rows);
+    if !named_assumptions.is_empty() {
+        out.push_str("\n## 命名假设\n");
+        for (key, addresses) in named_assumptions {
+            let links = addresses.iter().map(|address| format!("[[{address}]]")).collect::<Vec<_>>();
+            out.push_str(&format!("- 假设 {key} → {}\n", links.join("、")));
+        }
+    }
     out += "\n";
     out += &text::tables(plan);
     out += "\n";
@@ -1196,6 +1213,136 @@ pub(crate) fn setting_text(
         }
     }
     Ok(out)
+}
+
+/// Render accepted plan facts for a formal writer or repair packet.
+pub(crate) fn proof_obligation_block(
+    plan: &Value,
+    part: &Value,
+    resolve: &dyn Fn(&str) -> Result<String>,
+    named_assumptions: &BTreeMap<String, Vec<String>>,
+    sr_entry: Option<&Value>,
+) -> Result<String> {
+    let part_role = role(part);
+    let proof_step = part_role.is_some_and(FormalRole::is_proof_step);
+    let relevant_fields = ["assumptions", "logical_force", "justifications", "from", "to", "inventory_ref", "inventory_refs"];
+    if !proof_step && part_role != Some(FormalRole::Result) && sr_entry.is_none()
+        && !relevant_fields.into_iter().any(|key| truthy(&part[key]))
+    {
+        return Ok(String::new());
+    }
+
+    let mut lines = vec!["**证明义务与条件清单**".to_string()];
+    let parts = plan["parts"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    append_proof_obligation_fields(&mut lines, "", part, parts, resolve, named_assumptions)?;
+    if proof_step {
+        // An `after` continuation inherits the claim of the route's first step.
+        let mut cursor = part;
+        let mut seen = BTreeSet::new();
+        let id = s(&part["id"]);
+        seen.insert(id.to_lowercase());
+        loop {
+            let after = s(&cursor["after"]);
+            let parent_id = if after.is_empty() { s(&cursor["of"]) } else { after };
+            if parent_id.is_empty() || !seen.insert(parent_id.to_lowercase()) {
+                break;
+            }
+            let Some(parent) = id_of(parts, &parent_id) else { break };
+            if matches!(role(parent), Some(FormalRole::Result | FormalRole::Benchmark)) {
+                lines.push(format!("- 所属结论：[[{}]]", resolve(&parent_id)?));
+                append_proof_obligation_fields(&mut lines, "所属结论的", parent, parts, resolve, named_assumptions)?;
+                break;
+            }
+            cursor = parent;
+        }
+    }
+
+    if let Some(entry) = sr_entry {
+        for (field, label) in [("outcome", "来源复核结果"), ("note", "来源复核说明")] {
+            let value = s(&entry[field]);
+            if !value.trim().is_empty() {
+                lines.push(format!("- {label}：{value}"));
+            }
+        }
+    }
+    Ok(format!("\n{}\n", lines.join("\n")))
+}
+
+fn append_proof_obligation_fields(
+    lines: &mut Vec<String>,
+    prefix: &str,
+    part: &Value,
+    parts: &[Value],
+    resolve: &dyn Fn(&str) -> Result<String>,
+    named_assumptions: &BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    for (field, label) in [
+        ("title", "标题"), ("spec", "主张"), ("scope", "作用域"),
+        ("source_kind", "原文条目类型"), ("source_label", "原文条目编号"),
+        ("logical_force", "逻辑力度"), ("from", "推导起点"), ("to", "推导终点"),
+    ] {
+        let value = s(&part[field]);
+        if !value.trim().is_empty() {
+            lines.push(format!("- {prefix}{label}：{value}"));
+        }
+    }
+    for (label, values) in [
+        ("原文行", list(&part["src"])),
+        ("原文清单编号", list(&part["inventory_ref"]).into_iter().chain(list(&part["inventory_refs"])).collect()),
+    ] {
+        let values = values.into_iter().map(s).filter(|value| !value.trim().is_empty()).collect::<Vec<_>>();
+        if !values.is_empty() {
+            lines.push(format!("- {prefix}{label}：{}", values.join("、")));
+        }
+    }
+    let criterion = s(&part["criterion"]);
+    if !criterion.trim().is_empty() {
+        lines.push(format!("- {prefix}适用判据：[[{}]]", resolve(&criterion)?));
+    }
+
+    for a in list(&part["assumptions"]) {
+        let id = s(a);
+        if id.trim().is_empty() {
+            continue;
+        }
+        let address = resolve(&id)?;
+        let label = named_assumptions.iter()
+            .find(|(_, addresses)| addresses.contains(&address))
+            .map(|(key, _)| format!("假设 {key}"))
+            .or_else(|| id_of(parts, &id).map(|p| s(&p["title"])).filter(|title| !title.trim().is_empty()))
+            .unwrap_or(id);
+        lines.push(format!("- {prefix}必要假设：{label} → [[{address}]]"));
+    }
+
+    for premise in list(&part["rests"]) {
+        let fields = pipe(premise);
+        let reference = s(&ps::at(&fields, 0));
+        if !reference.trim().is_empty() {
+            let address = resolve(&reference)?;
+            let use_in_proof = s(&ps::at(&fields, 1));
+            lines.push(format!("- {prefix}依赖前提：[[{address}]] {use_in_proof}").trim_end().to_string());
+        }
+    }
+    for justification in list(&part["justifications"]) {
+        let force = s(&justification["force"]);
+        let location = s(&justification["location"]);
+        let reference = s(&justification["ref"]);
+        let mut line = format!("- {prefix}论证依据：{force}（{location}）");
+        if !reference.trim().is_empty() {
+            line.push(' ');
+            if location.eq_ignore_ascii_case("local") && !reference.starts_with("inline:") && !reference.starts_with('§') {
+                line.push_str(&format!("[[{}]]", resolve(&reference)?));
+            } else {
+                line.push_str(&reference);
+            }
+        }
+        let extra = s(&justification["extra_assumptions"]);
+        if !extra.trim().is_empty() {
+            line.push_str(&format!("，额外假设：{extra}"));
+        }
+        lines.push(line);
+    }
+    Ok(())
 }
 
 /// Build-report Layer 1 formal-model faults formatted as `## 修正：` notes for `step_close`.
@@ -1391,6 +1538,29 @@ mod tests {
                 {"id": "D3", "line": "side", "after": "W2", "derive": true, "facet": "推导：国内块缩放", "title": "推导三", "rests": [["W2", "排除爆炸解后"]], "to": "$$\\pi=\\nu x$$", "steps": 4, "src": ["sections/s02.md:1-10"]}
             ]
         })
+    }
+
+    #[test]
+    fn formal_writer_setting_lists_allocated_named_assumption_addresses() {
+        let mut plan = arro_plan();
+        plan["parts"].as_array_mut().unwrap().push(json!({
+            "id": "AB", "line": "side", "of": "S0", "facet": "假设 (B)",
+            "title": "假设 (B)：偏好严格凹", "spec": "严格凹性"
+        }));
+        let resolve = |id: &str| match id {
+            "S0" => Ok("K/3|e|a".to_string()),
+            "AB" => Ok("K/3|e|a|b".to_string()),
+            _ => anyhow::bail!("part {id} has no allocated address"),
+        };
+        let setting = setting_text(&plan, "K/3|e", &resolve, None).unwrap();
+
+        assert!(
+            setting.lines().any(|line| {
+                line.contains("[[K/3|e|a|b]]")
+                    && line.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "B")
+            }),
+            "writer setting is missing the address for assumption B:\n{setting}"
+        );
     }
 
     #[test]

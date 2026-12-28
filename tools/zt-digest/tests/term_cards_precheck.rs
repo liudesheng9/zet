@@ -284,6 +284,108 @@ fn fault_count(lines: &[String]) -> i64 {
         .unwrap_or_else(|| panic!("the precheck printed no `faults: N` line: {}", lines.join(" | ")))
 }
 
+fn zt_with_term_table() -> Zt {
+    let zt = Zt::new(zt_program().expect("this seam needs a zt binary or ZT_TEST_ZT"));
+    let mut mcp = zt.mcp();
+    mcp.call(
+        "create_literature",
+        json!({"bibtex":"@book{testbook2026, title={Test Book}}","body":"一本测试书。"}),
+    );
+    mcp.call(
+        "create_successor",
+        json!({"at":"testbook2026","kind":"direct","title":"本书的结构","body":"锚点。"}),
+    );
+    mcp.call(
+        "create_successor",
+        json!({"at":"testbook2026/1","kind":"side","type":"term","title":"术语表：《Test Book》的 2 个术语","body":TABLE}),
+    );
+    zt
+}
+
+fn math_draft_with_unlisted_symbols() -> Value {
+    let mut draft = math_draft();
+    draft["definition"]["formula"] = json!(r"x^*=u(x)+\zeta+\alpha+\zeta \tag{T1}");
+    draft["derivations"][0]["steps"][0]["formula"] = json!(r"x^*=x+\alpha");
+    draft
+}
+
+#[test]
+fn precheck_summarizes_advisory_t4_keys_while_check_keeps_each_diagnostic() {
+    let zt = zt_with_term_table();
+    let holder = tempfile::tempdir().expect("work");
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let stage = staged.to_str().unwrap();
+    ok_json(&zt.digest(&["term-cards", "-Step", "plan", "-Staging", stage]), "plan");
+
+    write_output(&staged, "t001", &[math_draft_with_unlisted_symbols()]);
+    let precheck = zt.digest(&["term-cards", "-Step", "precheck", "-Staging", stage, "-Jobs", "t001"]);
+    assert!(precheck.status.success(), "{}", String::from_utf8_lossy(&precheck.stderr));
+    let lines = fault_lines(&precheck);
+    assert_eq!(fault_count(&lines), 0, "{lines:#?}");
+
+    let checked = ok_json(
+        &zt.digest(&["term-cards", "-Step", "check", "-Staging", stage, "-Jobs", "t001"]),
+        "check",
+    );
+    let artifact = checked["jobs"][0]["check"].as_str().expect("check artifact path");
+    let check: Value = serde_json::from_str(&std::fs::read_to_string(artifact).unwrap()).unwrap();
+    let expected_keys = ["u", r"\zeta", r"\alpha"];
+    let diagnostics: Vec<_> = check["terms"][0]["diagnostics"]
+        .as_array()
+        .expect("structured diagnostics")
+        .iter()
+        .filter(|diagnostic| diagnostic["rule"] == "T4")
+        .collect();
+    assert_eq!(diagnostics.len(), expected_keys.len(), "{check:#}");
+    for (diagnostic, key) in diagnostics.iter().zip(expected_keys) {
+        assert_eq!(**diagnostic, json!({
+            "address": "t001/r001",
+            "rule": "T4",
+            "fault": "symbol_uncovered",
+            "key": key,
+            "message": format!("the formula symbol `{key}` is not in the symbol table; a LaTeX scan is approximate"),
+            "severity": "advise",
+            "legacy": false,
+            "scope": "local",
+        }));
+    }
+
+    let t4_lines: Vec<_> = lines.iter().filter(|line| line.contains(" T4 ")).collect();
+    assert_eq!(t4_lines.len(), 1, "{lines:#?}");
+    let summary = t4_lines[0]
+        .strip_prefix("t001/r001 T4 (advisory) 3 possible unlisted symbols: ")
+        .expect("one advisory line names the term and distinct symbol count");
+    let symbols: Vec<_> = summary
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '、' | '`'))
+        .filter(|key| !key.is_empty())
+        .collect();
+    assert_eq!(symbols, expected_keys);
+}
+
+#[test]
+fn precheck_prints_and_counts_each_configured_blocking_t4() {
+    let zt = zt_with_term_table();
+    let configured = zt.run(&["config", "set", "gate.agent.T4", "block"]);
+    assert!(configured.status.success(), "{}", String::from_utf8_lossy(&configured.stderr));
+
+    let holder = tempfile::tempdir().expect("work");
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let stage = staged.to_str().unwrap();
+    ok_json(&zt.digest(&["term-cards", "-Step", "plan", "-Staging", stage]), "plan");
+    write_output(&staged, "t001", &[math_draft_with_unlisted_symbols()]);
+
+    let precheck = zt.digest(&["term-cards", "-Step", "precheck", "-Staging", stage, "-Jobs", "t001"]);
+    assert!(precheck.status.success(), "{}", String::from_utf8_lossy(&precheck.stderr));
+    let lines = fault_lines(&precheck);
+    assert_eq!(fault_count(&lines), 3, "{lines:#?}");
+    let t4_lines: Vec<_> = lines.iter().filter(|line| line.contains(" T4 ")).collect();
+    assert_eq!(t4_lines.len(), 3, "{lines:#?}");
+    for key in ["u", r"\zeta", r"\alpha"] {
+        let prefix = format!("t001/r001 T4 the formula symbol `{key}` ");
+        assert!(t4_lines.iter().any(|line| line.starts_with(&prefix)), "{lines:#?}");
+    }
+}
+
 #[test]
 fn the_term_card_writer_self_check_checks_the_exact_draft_and_writes_nothing() {
     let program = zt_program().expect(
