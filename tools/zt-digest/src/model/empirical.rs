@@ -289,7 +289,9 @@ fn paren_label(cell: &Value) -> &'static str {
     match s(&cell["paren"]).as_str() {
         "t" => "t 统计量",
         "z" => "z 统计量",
-        _ => "标准误",
+        "ci" => "置信区间",
+        "se" => "标准误",
+        _ => "不确定性",
     }
 }
 
@@ -309,11 +311,12 @@ pub(crate) fn estimate_lines(part: &Value, tables: Option<&Value>, spec: &str) -
                 s(&cell["row"])
             )];
             lines.push(format!("- 值：{}。", s(&cell["value"])));
-            // The notes say what the parentheses hold: a standard error, or a t (z) statistic.
-            if truthy(&cell["se"]) {
-                lines.push(format!("- {}：{}。", paren_label(&cell), s(&cell["se"])));
+            if !truthy(&cell["se"]) {
+                lines.push("- 不确定性：原书未写明。".into());
+            } else if cell["paren"] == "unknown" {
+                lines.push(format!("- 不确定性：{}（原书未写明类型）。", s(&cell["se"])));
             } else {
-                lines.push("- 标准误：表中没有给出。".into());
+                lines.push(format!("- {}：{}。", paren_label(&cell), s(&cell["se"])));
             }
             let stars = cell["stars"].as_u64().unwrap_or(0);
             let mark = s(&cell["mark"]);
@@ -322,12 +325,12 @@ pub(crate) fn estimate_lines(part: &Value, tables: Option<&Value>, spec: &str) -
                 if truthy(&cell["significance"]) {
                     lines.push(format!("- 显著性：{}（表中标 {mark}）。", s(&cell["significance"])));
                 } else {
-                    lines.push(format!("- 显著性：表中标 {mark}，见表注。"));
+                    lines.push(format!("- 显著性：表中标 {mark}，表注未说明显著性水平。"));
                 }
             } else if truthy(&cell["significance"]) {
                 lines.push(format!("- 显著性：{}（表中标 {stars} 颗星）。", s(&cell["significance"])));
             } else if stars > 0 {
-                lines.push(format!("- 显著性：表中标 {stars} 颗星，见表注。"));
+                lines.push(format!("- 显著性：表中标 {stars} 颗星，表注未说明显著性水平。"));
             } else {
                 lines.push("- 显著性：表中没有标星。".into());
             }
@@ -634,6 +637,14 @@ pub(crate) fn setting_text(plan: &Value, model: &str, resolve: &dyn Fn(&str) -> 
                     out += &format!("| {} | {} |\n", table_cell(&s(&row["label"])), cells.join(" | "));
                 }
                 if !s(&t["notes"]).is_empty() {
+                    if let Some(first) = t["notes_line"].as_u64() {
+                        let file = s(&t["file"]);
+                        let range = match t["notes_end_line"].as_u64() {
+                            Some(last) if last > first => format!("{first}-{last}"),
+                            _ => first.to_string(),
+                        };
+                        out += &format!("\n表注来源：`{file}:{range}`\n");
+                    }
                     out += &format!("\n{}\n", s(&t["notes"]));
                 }
             }
@@ -666,7 +677,13 @@ pub(crate) fn head_sections(plan: &Value, resolve: &dyn Fn(&str) -> Result<Strin
         let (value, uncertainty, place) = match &found {
             Some(cell) if cell["unresolved"] != true && truthy(&cell["value"]) => (
                 s(&cell["value"]),
-                if truthy(&cell["se"]) { format!("{} {}", paren_label(cell), s(&cell["se"])) } else { "表中没有给出".into() },
+                if !truthy(&cell["se"]) {
+                    "表中没有给出".into()
+                } else if cell["paren"] == "unknown" {
+                    format!("{}（原书未写明类型）", s(&cell["se"]))
+                } else {
+                    format!("{} {}", paren_label(cell), s(&cell["se"]))
+                },
                 format!("{} {}", s(&cell["table"]), s(&cell["col"])),
             ),
             _ => ("见估计卡".into(), "见估计卡".into(), if truthy(&p["figure"]) { s(&p["figure"]) } else { "原书正文".into() }),
@@ -1050,6 +1067,83 @@ mod tests {
         assert!(lines.contains("- t 统计量：1.81。"), "{lines}");
         assert!(lines.contains("- 显著性：10% 水平（表中标 †）。"), "{lines}");
         assert!(lines.contains("- 样本量：N = 90。"), "{lines}");
+    }
+
+    #[test]
+    fn negative_parentheticals_render_as_unconfirmed_uncertainty() {
+        let p = plan();
+        let mut mislabeled = Vec::new();
+        for note in ["", "注：括号内为标准误。"] {
+            let source = format!(
+                "表 2：企业特征\n\n| 变量 | (1) |\n| --- | --- |\n| Log(Employment) | -0.042 (-3.128) |\n\n{note}"
+            );
+            let tables = json!({"tables": tables::extract(&source, "sections/s12.md")});
+            let c = tables::cell(&tables, "表 2", "Log(Employment)", "1").unwrap();
+            assert_eq!(c["unresolved"], false, "{c}");
+            let lines = estimate_lines(&p["parts"][7], Some(&tables), "K/5|c|s0");
+            assert!(lines.contains("- 值：-0.042。"), "{lines}");
+            let unconfirmed = lines.lines().any(|line| {
+                line.starts_with("- 不确定性：") && ["未注明", "未说明", "未写明", "未确认", "无法确认", "未知", "不明"]
+                    .iter().any(|marker| line.contains(*marker))
+            });
+            if !unconfirmed || lines.contains("- 标准误：-3.128。") {
+                mislabeled.push((note, lines));
+            }
+        }
+        assert!(mislabeled.is_empty(), "expected unconfirmed uncertainty: {mislabeled:?}");
+    }
+
+    #[test]
+    fn estimate_lines_render_confidence_interval_bounds() {
+        let p = plan();
+        let source = "表 2：企业特征\n\n| 变量 | (1) |\n| --- | --- |\n| Log(Employment) | 0.03 |\n| | [0.01, 0.05] |\n\n括号内为 95% 置信区间。";
+        let tables = json!({"tables": tables::extract(source, "sections/s12.md")});
+        let lines = estimate_lines(&p["parts"][7], Some(&tables), "K/5|c|s0");
+        assert!(lines.lines().any(|line| {
+            line.starts_with("- 置信区间：") && line.contains("0.01") && line.contains("0.05")
+        }), "{lines}");
+    }
+
+    #[test]
+    fn unannotated_stars_and_daggers_report_unresolved_significance() {
+        let p = plan();
+        let mut unresolved = Vec::new();
+        for mark in ["*", "†"] {
+            let source = format!(
+                "表 2：企业特征\n\n| 变量 | (1) |\n| --- | --- |\n| Log(Employment) | 0.014{mark} |"
+            );
+            let tables = json!({"tables": tables::extract(&source, "sections/s12.md")});
+            let c = tables::cell(&tables, "表 2", "Log(Employment)", "1").unwrap();
+            assert_eq!(tables["tables"][0]["notes"], "");
+            assert!(c["significance"].is_null(), "{c}");
+            assert!(c["stars"].as_u64().unwrap() > 0 || c["mark"] == mark, "{c}");
+            let lines = estimate_lines(&p["parts"][7], Some(&tables), "K/5|c|s0");
+            let significance = lines.lines().find(|line| line.starts_with("- 显著性：")).unwrap_or_default();
+            if significance.contains("见表注") || !["未注明", "未说明", "未写明", "未给出", "未确认", "未知", "不明"]
+                .iter().any(|marker| significance.contains(*marker))
+            {
+                unresolved.push((mark, lines));
+            }
+        }
+        assert!(unresolved.is_empty(), "expected an unresolved significance marker: {unresolved:?}");
+    }
+
+    #[test]
+    fn setting_text_gives_captured_table_notes_their_own_source_range() {
+        let caption = "表 2：社交集群与企业特征";
+        let note = "注：括号内为稳健标准误。";
+        let continuation = "各列均以 OLS 估计。";
+        let mut tables = tables();
+        let table = &mut tables["tables"][0];
+        table["caption"] = json!(caption);
+        table["notes"] = json!(format!("{note}\n{continuation}"));
+        table["notes_line"] = json!(5);
+        table["notes_end_line"] = json!(6);
+        let resolve = |id: &str| -> Result<String> { Ok(format!("K/5|c|{}", id.to_lowercase())) };
+        let text = setting_text(&plan(), "K/5|c", &resolve, Some(&tables)).unwrap();
+        for expected in [caption, note, continuation, "sections/s12.md:5-6"] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
     }
 
     #[test]

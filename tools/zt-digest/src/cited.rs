@@ -502,6 +502,54 @@ pub(crate) fn surname_citation(line: &str, surname: &[String], year: &str) -> Op
     (year.is_empty() || !ANY_YEAR.is_match(line)).then_some(false)
 }
 
+/// A dated mention close enough to match the bibliography year provisionally.
+pub(crate) fn near_citation_year<'a>(line: &'a str, surname: &[String], year: &str) -> Option<&'a str> {
+    fn year_parts(year: &str) -> Option<(u16, &str)> {
+        let digits = year.get(..4)?;
+        let suffix = year.get(4..)?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit())
+            || suffix.len() > 1 || !suffix.bytes().all(|byte| byte.is_ascii_lowercase()) {
+            return None;
+        }
+        Some((digits.parse().ok()?, suffix))
+    }
+
+    let (expected, suffix) = year_parts(year)?;
+    if surname.is_empty() || cites_year(line, year) {
+        return None;
+    }
+    static DATED_MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[12][0-9]{3}[a-z]?").unwrap());
+    static COAUTHOR_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+        let name = r"(?:\p{Han}{1,8}|[\p{Lu}\p{Lt}][\p{Latin}\p{M}]*(?:[-'’][\p{Latin}\p{M}]+)*)";
+        let conjunction = r"(?:(?:\s+|[,，]\s*)(?i:and)\s+|[,，]?\s*[&与和]\s*)";
+        Regex::new(&format!(r"(?:(?:[,，、]\s*|{conjunction}){name})?{conjunction}{name}$")).unwrap()
+    });
+    DATED_MENTION.find_iter(line).find_map(|date| {
+        let (observed, observed_suffix) = year_parts(date.as_str())?;
+        let sibling = expected == observed && !suffix.is_empty()
+            && !observed_suffix.is_empty() && suffix != observed_suffix;
+        if (expected.abs_diff(observed) != 1 && !sibling)
+            || line[..date.start()].ends_with(|ch: char| ch.is_ascii_alphanumeric())
+            || line[date.end()..].starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let separator = |ch: char| ch.is_whitespace() || ",，(（".contains(ch);
+        let prefix = line[..date.start()].trim_end_matches(separator);
+        if surname_span(prefix, surname, Some(prefix.len())).is_some_and(|name| {
+            matches!(prefix[name.end..].trim_matches(separator), "" | "et al." | "et al" | "'s" | "’s")
+        }) {
+            return Some(date.as_str());
+        }
+        // Strip a bounded author list before checking the lead surname. This also gives a
+        // token boundary to names joined by an unspaced Chinese conjunction.
+        let coauthors = COAUTHOR_SUFFIX.find(prefix)?;
+        let lead = prefix[..coauthors.start()].trim_end();
+        surname_span(lead, surname, Some(lead.len()))
+            .is_some_and(|name| name.end == lead.len())
+            .then_some(date.as_str())
+    })
+}
+
 /// Count bibliography collisions using the same surname and suffixed year as discovery.
 fn ambiguous_entries(entries: &[Entry]) -> Vec<bool> {
     let mut by_surname = HashMap::<_, Vec<_>>::new();
@@ -539,6 +587,7 @@ fn candidates(
     let surname = surname_tokens(&entry.surname);
     let title_word = entry.title.split(|c: char| !c.is_alphanumeric()).map(fold).find(|w| w.len() >= 5);
     let mut strong = Vec::new();
+    let mut near = Vec::new();
     let mut weak = Vec::new();
     for (index, (number, line, inside)) in lines.iter().enumerate() {
         if *inside || line.trim_start().starts_with('#') {
@@ -546,11 +595,15 @@ fn candidates(
         }
         let (_, flat) = &folded_lines[index];
         let numbered = reference.as_deref().is_some_and(|num| names_bracket_ref(line, num));
-        let author = surname.first().filter(|token| !token.is_ascii() || flat.contains(token.as_str()))
-            .and_then(|_| surname_citation(line, &surname, &entry.year));
+        let names_possible = surname.first().is_some_and(|token| !token.is_ascii() || flat.contains(token.as_str()));
+        let author = names_possible.then(|| surname_citation(line, &surname, &entry.year)).flatten();
         let title = entry.year.is_empty() && title_word.as_ref().is_some_and(|word| flat.contains(word.as_str()));
         let strong_hit = numbered || author == Some(true) || (author.is_some() && title);
-        if !strong_hit && (author.is_none() || weak.len() == MAX_CANDIDATES || (!ambiguous && !strong.is_empty())) {
+        let other_year = (names_possible && !strong_hit && strong.is_empty()
+            && author.is_none() && near.len() < MAX_CANDIDATES)
+            .then(|| near_citation_year(line, &surname, &entry.year)).flatten();
+        if !strong_hit && other_year.is_none()
+            && (author.is_none() || weak.len() == MAX_CANDIDATES || (!ambiguous && !strong.is_empty())) {
             continue;
         }
         let (heading, anchor) = &headings[index];
@@ -561,12 +614,21 @@ fn candidates(
             if strong.len() == MAX_CANDIDATES {
                 break;
             }
+        } else if let Some(other_year) = other_year {
+            hit["match"] = json!("year_mismatch");
+            hit["observed_year"] = json!(other_year);
+            near.push(hit);
         } else {
             hit["match"] = json!("surname");
             weak.push(hit);
         }
     }
-    if strong.is_empty() || ambiguous {
+    let keep_weak = strong.is_empty() || ambiguous;
+    // A disputed date is useful when discovery has no exact hit.
+    if strong.is_empty() {
+        strong = near;
+    }
+    if keep_weak {
         let remaining = MAX_CANDIDATES - strong.len();
         strong.extend(weak.into_iter().take(remaining));
     }
@@ -1317,11 +1379,15 @@ mod tests {
         assert!(!quotes_the_reference("uses `Veh Ardashir` for `韦赫·阿尔达希尔`: 本书在这里写 Veh Ardashir。", entry));
     }
 
-    fn discovered_citation_lines(source: &str, entries: &[Entry]) -> Vec<u64> {
+    fn discovered_citations(source: &str, entries: &[Entry]) -> Vec<Value> {
         let lines = reference_lines(source, "");
         let headings = line_headings(&lines, &json!([]));
         let folded: Vec<(String, String)> = lines.iter().map(|(_, line, _)| (line.to_lowercase(), fold(line))).collect();
         candidates(&lines, &headings, &folded, &entries[0], ambiguous_entries(entries)[0])
+    }
+
+    fn discovered_citation_lines(source: &str, entries: &[Entry]) -> Vec<u64> {
+        discovered_citations(source, entries)
             .iter()
             .map(|candidate| candidate["line"].as_u64().expect("source line number"))
             .collect()
@@ -1434,6 +1500,64 @@ See [13].
                 ..Entry::default()
             };
             assert!(discovered_citation_lines(source, &[entry]).is_empty(), "surname {surname:?}");
+        }
+    }
+
+    #[test]
+    fn discovery_keeps_near_year_and_sibling_suffix_mentions_as_weak_evidence() {
+        for (expected, observed) in [("1991", "1992"), ("2014a", "2014b")] {
+            let entry = Entry {
+                entry: format!("Smith ({expected}). Bargaining."),
+                surname: "Smith".into(),
+                year: expected.into(),
+                title: "Bargaining".into(),
+                parsed: true,
+                ..Entry::default()
+            };
+            let mention = format!("Smith ({observed}) reports different estimates.");
+            let source = format!(
+                "# Results\n{mention}\nGoldsmith ({observed}) uses different data.\n# References\n{}\n",
+                entry.entry,
+            );
+            assert!(!cites_year(&mention, expected), "a year disagreement is not exact");
+            let hits = discovered_citations(&source, std::slice::from_ref(&entry));
+            assert_eq!(hits.len(), 1, "expected a diagnostic for {expected} vs {observed}: {hits:?}");
+            assert_eq!(hits[0]["line"], 2);
+            assert_eq!(hits[0]["text"].as_str(), Some(mention.as_str()));
+            assert!(matches!(hits[0]["match"].as_str(), Some("surname" | "weak" | "year_mismatch")),
+                "the near match must carry an explicit weak tier: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn discovery_keeps_multi_author_sibling_year_citations_as_weak_evidence() {
+        let entry = Entry {
+            entry: "Broda & Parker (2014a). The first study.".into(),
+            authors: "Broda & Parker".into(),
+            surname: "Broda".into(),
+            year: "2014a".into(),
+            title: "The first study".into(),
+            parsed: true,
+            ..Entry::default()
+        };
+        let mentions = [
+            "Broda and Parker (2014b) report a separate result.",
+            "Broda & Parker (2014b) compare estimates.",
+            "参见 Broda与帕克（2014b）。",
+            "参见 Broda和帕克（2014b）。",
+            "Broda, Lewis, and Parker (2014b) use different data.",
+        ];
+        let source = format!(
+            "# Results\n{}\nBroda and Parker discussed other data in (2014b).\n# References\n{}\n",
+            mentions.join("\n"), entry.entry,
+        );
+        let hits = discovered_citations(&source, std::slice::from_ref(&entry));
+        assert_eq!(hits.len(), mentions.len(), "{hits:?}");
+        for (index, (hit, mention)) in hits.iter().zip(mentions).enumerate() {
+            assert_eq!(hit["line"].as_u64(), Some(index as u64 + 2));
+            assert_eq!(hit["text"].as_str(), Some(mention));
+            assert_eq!(hit["match"], "year_mismatch");
+            assert_eq!(hit["observed_year"], "2014b");
         }
     }
 

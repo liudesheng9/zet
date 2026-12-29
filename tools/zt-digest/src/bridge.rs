@@ -42,8 +42,8 @@ use zt_check::mcp::{reply_error, reply_text};
 const PARAMS: [&str; 16] = ["Step", "Staging", "CitationKey", "Work", "Profile", "MaxSources", "Candidates", "Books", "Job", "ReportId", "Accept", "AcceptEarlier", "Report", "At", "BatchFile", "SourceBooks"];
 const READ_TOOLS: [&str; 4] = ["list_trees", "get_tree", "get_cards", "get_card"];
 const JOB_PROMPT: &str = "按任务文件完成桥接判断，运行 SELF-CHECK，只回复一行 JSON。";
-const PROJECTION_HEADER: &str = "Projection: bridge-compact-v1";
-const CANDIDATE_DIGEST_CHARS: usize = 850;
+const PROJECTION_HEADER: &str = "Projection: bridge-compact-v2";
+const CANDIDATE_DIGEST_BYTES: usize = 850;
 const CHUNK: usize = 40;
 const WORKERS: usize = 6;
 /// The most current candidates one projection of a selected report returns (§12.2, D293).
@@ -251,17 +251,26 @@ fn candidate_heading(line: &str) -> Option<(&str, &str)> {
         .then_some((label.trim(), ""))
 }
 
-fn clip_candidate_section(section: &str, limit: usize) -> (&str, bool) {
-    let Some((end, _)) = section.char_indices().nth(limit) else { return (section, false) };
+fn clip_candidate_section(section: &str, limit: usize) -> &str {
+    if section.len() <= limit {
+        return section;
+    }
+    let mut end = limit;
+    while !section.is_char_boundary(end) {
+        end -= 1;
+    }
     let prefix = &section[..end];
     // Prefer a complete sentence or line when it uses at least half of the space available.
     let complete = prefix.rmatch_indices(['。', '！', '？', '\n']).next()
         .map(|(at, boundary)| &prefix[..at + boundary.len()])
-        .filter(|complete| complete.chars().count() >= limit / 2);
-    (complete.unwrap_or(prefix).trim_end(), true)
+        .filter(|complete| complete.len() >= limit / 2);
+    complete.unwrap_or(prefix).trim_end()
 }
 
 fn candidate_digest(body: &str) -> String {
+    const SEPARATOR: &str = "\n\n";
+    const OMITTED: &str = "（摘要省略了部分正文，可按下方定位核对。）";
+
     let mut sections: Vec<(&str, Vec<&str>)> = vec![("", Vec::new())];
     for line in body.lines().map(str::trim) {
         if let Some((heading, content)) = candidate_heading(line) {
@@ -272,7 +281,7 @@ fn candidate_digest(body: &str) -> String {
     }
 
     let mut omitted = false;
-    let mut parts = Vec::new();
+    let mut parts = [Vec::new(), Vec::new(), Vec::new()];
     for (heading, lines) in sections {
         if matches!(heading.split(['：', ':']).next().unwrap_or(heading),
             "推导" | "推导过程" | "步骤" | "证明" | "证明过程" | "论证" | "结构"
@@ -281,6 +290,7 @@ fn candidate_digest(body: &str) -> String {
             continue;
         }
         let mut prose = Vec::new();
+        let mut facts = Vec::new();
         let mut summary_columns = None;
         for line in lines {
             if !line.starts_with('|') {
@@ -300,7 +310,7 @@ fn candidate_digest(body: &str) -> String {
                 [name, first, second, third] => {
                     if let Some([a, b, c]) = summary_columns {
                         if !cells.iter().all(|cell| TERM_RULE.is_match(cell)) {
-                            prose.push(format!("- {name}。{a}：{first}。{b}：{second}。{c}：{third}"));
+                            facts.push(format!("- {name}。{a}：{first}。{b}：{second}。{c}：{third}"));
                         }
                     } else {
                         omitted = true;
@@ -314,43 +324,53 @@ fn candidate_digest(body: &str) -> String {
         }
         let prose = prose.join("\n");
         let prose = prose.trim();
+        if !facts.is_empty() {
+            let facts = facts.join("\n");
+            let section = if prose.is_empty() && !heading.is_empty() { format!("**{heading}**\n{facts}") } else { facts };
+            parts[0].push(section);
+        }
         if prose.is_empty() {
             continue;
         }
-        let preferred = matches!(heading,
+        let priority = match heading {
+            "结论" | "主要结论" | "发现" | "主要发现" | "结果" | "主要结果" | "数值结果"
+            | "逻辑力度" | "作用域 / 条件" | "依据状态" | "估计" | "主要估计" | "估计值" | "值"
+            | "不确定性" | "置信区间" | "规格" | "识别假设" | "条件" | "适用条件" | "作用域" => 0,
             "" | "主张" | "论点" | "命题" | "陈述" | "问题" | "研究问题" | "定义" | "机制"
-            | "结论" | "主要结论" | "发现" | "主要发现" | "结果" | "主要结果" | "数值结果"
-            | "估计对象" | "估计量" | "估计" | "主要估计" | "估计值" | "值" | "不确定性" | "置信区间"
-            | "规格" | "设计" | "比较" | "变异来源" | "识别假设" | "条件" | "适用条件" | "假设" | "假说"
-            | "作用域" | "局限" | "威胁" | "外部有效性" | "边界" | "起点" | "前提" | "设定" | "原语与判据" | "依据"
-        );
+            | "估计对象" | "估计量" | "设计" | "比较" | "变异来源" | "假设" | "假说"
+            | "局限" | "威胁" | "外部有效性" | "边界" | "起点" | "前提" | "原语与判据" | "依据" => 1,
+            _ => 2,
+        };
         let section = if heading.is_empty() { prose.to_string() } else { format!("**{heading}**\n{prose}") };
-        let size = section.chars().count() + 2;
-        parts.push((preferred, section, size));
+        parts[priority].push(section);
     }
 
+    let size = |section: &String| section.len() + SEPARATOR.len();
+    // Charge each emitted part one separator, including the first. The extra allowance cancels it.
+    let mut budget = CANDIDATE_DIGEST_BYTES + SEPARATOR.len();
+    omitted |= parts.iter().flatten().map(size).sum::<usize>() > budget;
+    if omitted {
+        budget -= OMITTED.len() + SEPARATOR.len();
+    }
     let mut digest = Vec::new();
-    let mut budget = CANDIDATE_DIGEST_CHARS;
-    for preferred in [true, false] {
-        let group: Vec<_> = parts.iter().filter(|(priority, _, _)| *priority == preferred).collect();
+    for group in &parts {
         let count = group.len();
-        let mut remaining: usize = group.iter().map(|(_, _, size)| *size).sum();
-        for (index, (_, section, size)) in group.into_iter().enumerate() {
-            remaining -= *size;
+        let mut remaining: usize = group.iter().map(size).sum();
+        for (index, section) in group.iter().enumerate() {
+            remaining -= size(section);
             // Reserve space for later sections so a long first section cannot crowd out conditions.
             let share = (budget / (count - index)).max(budget.saturating_sub(remaining));
-            let (excerpt, clipped) = clip_candidate_section(section, share.saturating_sub(2));
-            omitted |= clipped;
+            let excerpt = clip_candidate_section(section, share.saturating_sub(SEPARATOR.len()));
             if !excerpt.is_empty() {
                 digest.push(excerpt);
-                budget -= excerpt.chars().count() + 2;
+                budget -= excerpt.len() + SEPARATOR.len();
             }
         }
     }
     if omitted {
-        digest.push("（摘要省略了部分正文，可按下方定位核对。）");
+        digest.push(OMITTED);
     }
-    digest.join("\n\n")
+    digest.join(SEPARATOR)
 }
 
 /// `[IO.Path]::GetFullPath`.
@@ -984,16 +1004,33 @@ impl Bridge {
             }
         }
         text.push_str("\n## 冻结候选卡片\n");
-        for (index, (address, card)) in targets.into_iter().enumerate() {
+        let fields = ["workspace", "book", "type", "form", "facet"];
+        let metadata: Vec<_> = targets.iter().map(|(_, card)| fields.map(|field| field_of(card, field))).collect();
+        let mut counts = HashMap::new();
+        for value in metadata.iter().flatten().map(String::as_str) {
+            *counts.entry(value).or_insert(0) += 1;
+        }
+        let mut dictionary = HashMap::new();
+        if !targets.is_empty() {
+            text.push_str("\n元数据依次为 workspace、book、type、form、facet。M 编号引用本任务的字典，null 表示空值。\n");
+        }
+        for value in metadata.iter().flatten().map(String::as_str) {
+            if !value.is_empty() && counts[value] > 1 && !dictionary.contains_key(value) {
+                let key = dictionary.len() + 1;
+                dictionary.insert(value, key);
+                text.push_str(&format!("- M{key} = {}\n", json!(value)));
+            }
+        }
+        for (index, ((address, card), fields)) in targets.into_iter().zip(&metadata).enumerate() {
+            let values = fields.iter().map(|value| match dictionary.get(value.as_str()) {
+                Some(key) => format!("M{key}"),
+                None if value.is_empty() => "null".into(),
+                None => json!(value).to_string(),
+            }).collect::<Vec<_>>().join(", ");
             text.push_str(&format!(
-                "\n### C{:02} {address} — {}\n\nworkspace={}; book={}; type={}; form={}; facet={}\n\n{}\n\n证据：cards[{}].body\n",
+                "\n### C{:02} {address} — {}\n\n元数据：[{values}]\n\n{}\n\n证据：cards[{}].body\n",
                 index + 1,
                 field_of(card, "title"),
-                field_of(card, "workspace"),
-                field_of(card, "book"),
-                field_of(card, "type"),
-                field_of(card, "form"),
-                field_of(card, "facet"),
                 candidate_digest(&field_of(card, "body")),
                 json!(address)
             ));
@@ -1936,7 +1973,7 @@ mod tests {
             ]
         });
         let text = bridge.job_text(&plan, &json!({ "id": "br-001", "sources": ["0/1", "0/2"] }));
-        assert!(text.starts_with("# Bridge job br-001\n\nProjection: bridge-compact-v1\nPlan: p-1\nProfile: book\nSnapshot: 'D:\\s\\bridge\\plan.json'\nOutput: 'D:\\s\\bridge\\out\\br-001.json'\n"));
+        assert!(text.starts_with(&format!("# Bridge job br-001\n\n{PROJECTION_HEADER}\nPlan: p-1\nProfile: book\nSnapshot: 'D:\\s\\bridge\\plan.json'\nOutput: 'D:\\s\\bridge\\out\\br-001.json'\n")));
         assert!(text.contains("\n## Source 0/1 — 源 (idea, )\n正文\n\nCandidates:\n- C01 Old/1|a; via=relatedness,term\n"));
         assert!(text.contains("\n## Source 0/2 — 另一来源 (idea, )\n另一段正文\n\nCandidates:\n- C01 Old/1|a; via=relation\n- C02 Old/1|b; via=term\n"));
         assert!(!text.contains("ConvertFrom-Json -AsHashtable"), "{text}");
@@ -1945,7 +1982,7 @@ mod tests {
         let blocks: Vec<&str> = appendix.split("\n### ").skip(1).collect();
         assert_eq!(blocks.len(), 2, "{appendix}");
         let first = blocks.iter().find(|block| block.starts_with("C01 Old/1|a — 候选\n")).expect("one block for the shared candidate");
-        for value in ["workspace=agent; book=Old; type=model; form=formal; facet=推导", "冻结正文的结论 [[North/1]]。", r#"证据：cards["Old/1|a"].body"#] {
+        for value in ["冻结正文的结论 [[North/1]]。", r#"cards["Old/1|a"].body"#] {
             assert!(first.split_once('\n').unwrap().1.contains(value), "missing {value} in {first}");
         }
         let second = blocks.iter().find(|block| block.starts_with("C02 Old/1|b — 第二候选\n")).expect("the second distinct candidate");
@@ -2060,7 +2097,7 @@ mod tests {
         assert_frozen_bridge_projection_plan(&bridge, &plan, &plan_bytes);
         let (sources, appendix) = packet.split_once("\n## 冻结候选卡片").expect("frozen candidate appendix");
         assert!(appendix.starts_with('\n'), "expected the frozen candidate heading on its own line");
-        assert!(sources.lines().any(|line| line == "Projection: bridge-compact-v1"), "missing compact projection header");
+        assert!(sources.lines().any(|line| line == PROJECTION_HEADER), "missing compact projection header");
 
         let mut source_lists = sources.split("\n## Source ").skip(1);
         for (source, ids, leading_via) in [
@@ -2070,7 +2107,7 @@ mod tests {
             let section = source_lists.next().expect("one section per source");
             assert!(section.starts_with(source), "unexpected source section: {section}");
             let (_, candidates) = section.split_once("\nCandidates:\n").expect("source candidate list");
-            let rows: Vec<_> = candidates.lines().filter_map(|line| line.strip_prefix("- ")).collect();
+            let rows: Vec<_> = candidates.lines().map_while(|line| line.strip_prefix("- ")).collect();
             assert_eq!(rows.len(), ids.len(), "candidate count for {source}");
             for (rank, (row, id)) in rows.iter().zip(ids).enumerate() {
                 assert!(row.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == id), "expected {id} at rank {} for {source}: {row}", rank + 1);
@@ -2093,16 +2130,8 @@ mod tests {
             assert!(block.contains(title), "missing candidate title {title}");
             assert_eq!(packet.matches(title).count(), 1, "duplicated candidate title {title}");
         }
-        for field in ["type=", "form=", "workspace=", "book="] {
-            assert!(!sources.contains(field), "candidate metadata {field} leaked into source lists");
-        }
-        assert_eq!(appendix.matches("workspace=agent").count(), 5);
-        assert_eq!(appendix.matches("book=Old2020").count(), 5);
-
         let formal = blocks[0];
         let empirical = blocks[1];
-        assert_eq!(formal.matches("form=formal").count(), 1);
-        assert_eq!(empirical.matches("form=empirical").count(), 1);
         for fact in ["提前公布评分规则可以减少无效投入", "均衡中的无效投入减少一半", "不同类型必须面对同一评分规则"] {
             assert!(formal.contains(fact), "formal digest lost {fact}");
         }
@@ -2137,7 +2166,7 @@ mod tests {
 
         let refreshed = std::fs::read_to_string(&packet_path).unwrap();
         assert!(refreshed == fresh, "resume did not replace the oversized packet with the current projection");
-        assert!(refreshed.lines().any(|line| line == "Projection: bridge-compact-v1"));
+        assert!(refreshed.lines().any(|line| line == PROJECTION_HEADER));
 
         let plan_header = format!("Plan: {}", plan["plan_id"].as_str().unwrap());
         let wrong_plan = fresh.replacen(&plan_header, "Plan: p-stale", 1);
@@ -2150,6 +2179,111 @@ mod tests {
         let current = util::read_text(ps::join_path(&scripts_dir(), "dsh-bridge-instructions.zh.md")).unwrap();
         assert_eq!(std::fs::read_to_string(&instructions).unwrap(), current);
         assert_frozen_bridge_projection_plan(&bridge, &plan, &plan_bytes);
+    }
+
+    #[test]
+    fn p4_11_bridge_refreshes_v1_and_preserves_current_v2_packets() {
+        let work = tempfile::tempdir().unwrap();
+        let (bridge, plan) = compact_bridge_projection_fixture(work.path());
+        let plan_bytes = std::fs::read(&bridge.plan_file).unwrap();
+        let plan_header = format!("Plan: {}", plan["plan_id"].as_str().unwrap());
+        let v2_header = format!("# Bridge job br-001\n\nProjection: bridge-compact-v2\n{plan_header}\n");
+        let jobs = work.path().join("jobs");
+        std::fs::create_dir(&jobs).unwrap();
+        let packet_path = jobs.join("br-001.md");
+        std::fs::write(&packet_path, format!(
+            "# Bridge job br-001\n\nProjection: bridge-compact-v1\n{plan_header}\nOwner: Xingtong Chen\n\n旧候选摘要\n"
+        )).unwrap();
+
+        bridge.ensure_plan_files(&bridge.load_plan().unwrap()).unwrap();
+        let refreshed = std::fs::read_to_string(&packet_path).unwrap();
+        assert_frozen_bridge_projection_plan(&bridge, &plan, &plan_bytes);
+        assert!(refreshed.starts_with(&v2_header), "resume kept the v1 packet with a matching Plan header");
+        let rendered = bridge.job_text(&plan, &plan["jobs"][0]);
+        assert!(rendered.starts_with(&v2_header), "job_text did not emit the v2 header");
+        assert_eq!(refreshed, rendered);
+
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&packet_path).unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old_time)).unwrap();
+        let modified = std::fs::metadata(&packet_path).unwrap().modified().unwrap();
+        bridge.ensure_plan_files(&bridge.load_plan().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&packet_path).unwrap(), refreshed);
+        assert_eq!(std::fs::metadata(&packet_path).unwrap().modified().unwrap(), modified,
+            "resume rewrote the current packet with a matching Plan header");
+        assert_frozen_bridge_projection_plan(&bridge, &plan, &plan_bytes);
+    }
+
+    #[test]
+    fn p4_11_bridge_candidate_digest_caps_utf8_bytes_and_keeps_decisive_facts() {
+        let background = "企业每期重新核算内部成本并审查上一期的决策。".repeat(38);
+        let formal = format!(
+            "**设定**\n{background}\n\n**结果**\n\n\
+             | 结果 | 逻辑力度 | 作用域 / 条件 | 依据状态 |\n\
+             | --- | --- | --- | --- |\n\
+             | 均衡唯一 | 充分条件 | 成本函数严格凸 | 已证 |"
+        );
+        let empirical = format!(
+            "**设定**\n{background}\n\n**估计**\n\n\
+             | 估计 | 值 | 不确定性 | 规格 |\n\
+             | --- | --- | --- | --- |\n\
+             | 政策效应 | -4.2 | 标准误 0.8 | 城市固定效应 |\n\n\
+             **识别假设**\n若无政策，两组维持平行趋势。"
+        );
+        let cases: [(&str, String, &[&str]); 2] = [
+            ("formal", formal, &["均衡唯一", "充分条件", "成本函数严格凸", "已证"]),
+            ("empirical", empirical, &["政策效应", "-4.2", "标准误 0.8", "城市固定效应", "两组维持平行趋势"]),
+        ];
+        let mut sizes = Vec::new();
+        for (form, body, facts) in cases {
+            assert!((2_500..=3_100).contains(&body.len()), "{form} fixture must exercise multibyte clipping");
+            let digest = candidate_digest(&body);
+            for &fact in facts {
+                assert!(digest.contains(fact), "{form} digest lost {fact}: {digest}");
+            }
+            sizes.push((form, digest.len()));
+        }
+        assert!(sizes.iter().all(|(_, bytes)| *bytes <= 850), "850-byte candidate budget exceeded: {sizes:?}");
+    }
+
+    #[test]
+    fn p4_11_bridge_shares_packet_metadata_and_keeps_exact_frozen_locators() {
+        let bridge = Bridge { plan_file: "frozen/plan.json".into(), ..Bridge::default() };
+        let mut plan = json!({
+            "plan_id": "p-dictionary", "profile": "book",
+            "cards": {"New/1": {"title": "源", "type": "idea", "body": "源卡正文。"}},
+            "sources": [{"address": "New/1", "candidates": [
+                {"address": "7/1|a", "via": ["relatedness"]},
+                {"address": "7/1|b", "via": ["term"]},
+                {"address": "7/1|c", "via": ["relation"]},
+            ]}],
+        });
+        let endpoints = [
+            ("C01", "7/1|a", "最低成本的条件", "内点解存在。"),
+            ("C02", "7/1|b", "投入选择的条件", "最优投入为正。"),
+            ("C03", "7/1|c", "均衡存在的条件", "固定点存在。"),
+        ];
+        for (_, address, title, body) in endpoints {
+            plan["cards"][address] = json!({
+                "address": address, "title": title, "body": body,
+                "workspace": "human", "book": "CommonBook2026", "type": "model",
+                "form": "formal", "facet": "判别条件",
+            });
+        }
+        let packet = bridge.job_text(&plan, &json!({"id": "br-001", "sources": ["New/1"]}));
+        for (id, address, title, body) in endpoints {
+            assert!(packet.contains(&format!("- {id} {address}; via=")), "missing source reference for {address}");
+            let heading = format!("\n### {id} {address} — {title}\n");
+            let block = packet.split_once(&heading).expect("exact frozen endpoint heading").1
+                .split("\n### ").next().unwrap();
+            let locator = format!("cards[{}].body", json!(address));
+            assert_eq!(packet.matches(&locator).count(), 1, "missing or repeated frozen locator for {address}");
+            assert!(block.contains(&locator) && block.contains(body), "{address} lost its frozen evidence");
+        }
+        // Count values across the packet without fixing the dictionary's notation or placement.
+        for value in ["human", "CommonBook2026", "model", "formal", "判别条件"] {
+            assert_eq!(packet.matches(value).count(), 1, "shared metadata value {value} must be stored once");
+        }
     }
 
     #[test]

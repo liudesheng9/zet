@@ -5,10 +5,13 @@
 
 use super::inventory;
 use super::text::{self, derives, line_of, ref_of};
+use crate::math::body_section;
 use crate::ps::{self, CiMap, list, pipe, s, truthy};
 use anyhow::Result;
+use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 use zt_check::formal::{
     CLAIM_OBJECTS, FormalRole, JUSTIFICATION_FORCES, JUSTIFICATION_LOCATIONS, LOGICAL_FORCES,
     SOURCE_KINDS, role_of,
@@ -52,6 +55,238 @@ fn id_of<'a>(parts: &'a [Value], id: &str) -> Option<&'a Value> {
 /// or carrying the `推导` formal role; Astra M2).
 pub(crate) fn is_deriving_part(part: &Value) -> bool {
     derives(part) || role(part) == Some(FormalRole::Derivation)
+}
+
+pub(crate) fn proof_role(part: &Value) -> Option<FormalRole> {
+    if is_deriving_part(part) {
+        Some(FormalRole::Derivation)
+    } else {
+        role(part).filter(|role| matches!(role, FormalRole::Argument | FormalRole::Result))
+    }
+}
+
+/// Follow a proof branch back to the Result or Benchmark it supports.
+pub(crate) fn owning_claim<'a>(part: &'a Value, parts: &[&'a Value]) -> Option<&'a Value> {
+    let mut cursor = part;
+    let mut visited = BTreeSet::new();
+    loop {
+        let parent = cursor["after"].as_str().filter(|id| !id.is_empty())
+            .or_else(|| cursor["of"].as_str()).filter(|id| !id.is_empty())?;
+        if !visited.insert(ps::key(parent)) {
+            return None;
+        }
+        cursor = parts.iter().copied().find(|candidate| ps::eq(&s(&candidate["id"]), parent))?;
+        if matches!(role(cursor), Some(FormalRole::Result | FormalRole::Benchmark)) {
+            return Some(cursor);
+        }
+    }
+}
+
+static HYPOTHESIS_CITATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[（(]\s*([HA]\d+[a-z]?)\s*[）)]|(?:假设|假定|Assumption|Hypothesis)\s*([HA]\d+[a-z]?)(?-u:\b)").unwrap()
+});
+static HYPOTHESIS_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:[-*+]\s+|\d+[.、]\s*)?(?:\*\*)?(?:(?:假设|假定|Assumption|Hypothesis)\s*)?(?:[（(]([HA]\d+[a-z]?)[）)]|([HA]\d+[a-z]?)\s*[：:])").unwrap()
+});
+static HYPOTHESIS_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)[HA]\d+[a-z]?(?-u:\b)").unwrap());
+static PROOF_TEX_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\tag\*?\s*\{((?:[^{}]|\{[^{}]*\})*)\}").unwrap()
+});
+
+pub(crate) fn cited_hypotheses(body: &str) -> BTreeSet<String> {
+    let prose = zt_check::text::strip_math_and_code(body);
+    prose.lines().map(str::trim_start).filter(|line| !line.starts_with("来源：") && !line.starts_with("来源:"))
+        .flat_map(|line| {
+            HYPOTHESIS_CITATION.captures_iter(line).filter_map(move |c| {
+                let citation = c.get(0)?;
+                let before = line[..citation.start()].trim_end();
+                if before.ends_with('式') || before.ends_with("equation") || before.ends_with("Eq.") {
+                    return None;
+                }
+                Some(c.get(1).or_else(|| c.get(2))?.as_str().to_owned())
+            })
+        }).collect()
+}
+
+pub(crate) fn declared_hypotheses(body: &str, assumption: Option<&Value>) -> BTreeSet<String> {
+    let mut labels = BTreeSet::new();
+    for line in body.lines().map(str::trim_start) {
+        let declaration = ["**陈述**", "**设定**", "**假设**"].iter()
+            .find_map(|heading| line.strip_prefix(*heading))
+            .map_or(line, |text| text.trim_start_matches(['：', ':']).trim_start());
+        if let Some(c) = HYPOTHESIS_DECLARATION.captures(declaration)
+            && let Some(label) = c.get(1).or_else(|| c.get(2))
+        {
+            labels.insert(label.as_str().to_owned());
+        }
+    }
+    if let Some(assumption) = assumption {
+        for field in ["id", "facet", "title", "source_label"] {
+            let text = s(&assumption[field]);
+            labels.extend(HYPOTHESIS_ID.find_iter(&text).map(|m| m.as_str().to_owned()));
+        }
+    }
+    labels
+}
+
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Compare a plan endpoint with the equations in the designated section, ignoring TeX tags and spacing.
+fn proof_endpoint_present(expected: &str, section: &str) -> bool {
+    let equations = zt_check::text::math_ranges(expected);
+    if equations.is_empty() {
+        let expected = compact(expected.trim_end_matches(['。', '.', '；', ';']));
+        let section = PROOF_TEX_TAG.replace_all(section, "($1)");
+        return !expected.is_empty() && compact(&section).contains(&expected);
+    }
+    let normalized = |tex: &str| compact(&PROOF_TEX_TAG.replace_all(tex.trim_matches('$'), ""));
+    let existing: BTreeSet<_> = zt_check::text::math_ranges(section).into_iter()
+        .map(|span| normalized(&section[span])).collect();
+    equations.into_iter().all(|span| existing.contains(&normalized(&expected[span])))
+}
+
+fn proof_links_to(body: &str, targets: &[String]) -> bool {
+    zt_check::text::link_occurrences(body).into_iter().any(|link| {
+        link.form == zt_check::text::LinkForm::Ordinary
+            && targets.iter().any(|target| ps::eq(link.target, target))
+    })
+}
+
+fn justification_force_label(force: &str) -> &'static str {
+    match force {
+        "proof" => "证明",
+        "constructive" => "构造",
+        "diagrammatic" => "图示论证",
+        "heuristic" => "启发式推导",
+        "illustration" => "例示",
+        "numerical" => "数值实验",
+        "conjectural" => "猜想",
+        "omitted" => "原文未证",
+        _ => "依据",
+    }
+}
+
+/// Mechanical checks against the accepted plan, while the writer still owns the part.
+pub(crate) fn proof_body_faults(
+    part: &Value,
+    role: FormalRole,
+    body: &str,
+    first_side_derivation: bool,
+    source_review: Option<&Value>,
+    resolve: &dyn Fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    let mut faults = Vec::new();
+    let (premise_label, result_label) = match role {
+        FormalRole::Derivation => ("起点", "结果"),
+        FormalRole::Argument => ("依据", "结论"),
+        FormalRole::Result => ("陈述", "陈述"),
+        _ => return faults,
+    };
+    let basis = body_section(body, "依据");
+    let mut premises = body_section(body, premise_label);
+    if role == FormalRole::Result {
+        premises += &format!("\n{basis}");
+    }
+    let from = s(&part["from"]);
+    let from_targets = resolve(&from);
+    let has_from = !from.trim().is_empty();
+    let from_matches = if has_from && !from_targets.is_empty() {
+        proof_links_to(&premises, &from_targets)
+    } else {
+        has_from && proof_endpoint_present(&from, &premises)
+    };
+    let mut references: Vec<String> = list(&part["rests"]).into_iter()
+        .map(|rest| s(&ps::at(&pipe(rest), 0))).filter(|id| !id.is_empty()).collect();
+    if role == FormalRole::Result {
+        references.extend(list(&part["assumptions"]).into_iter().map(s));
+        references.sort();
+        references.dedup();
+    }
+    let missing: Vec<_> = references.iter().filter_map(|id| {
+        let targets = resolve(id);
+        (!proof_links_to(&premises, &targets)).then(|| targets.first().cloned().unwrap_or_else(|| id.clone()))
+    }).collect();
+    let alternative_met = first_side_derivation && has_from && !references.is_empty()
+        && (from_matches || missing.is_empty());
+    if !alternative_met {
+        if has_from && !from_matches {
+            faults.push(format!("**{premise_label}** 缺少计划的起点 `from` {from}。"));
+        }
+        for target in missing {
+            faults.push(format!("**{premise_label}** 缺少计划的依赖 `rests` [[{target}]]。"));
+        }
+    }
+
+    let to = s(&part["to"]);
+    if !to.trim().is_empty() && !proof_endpoint_present(&to, &body_section(body, result_label)) {
+        faults.push(format!("**{result_label}** 应给出计划的终点 `to` {to}。"));
+    }
+
+    for justification in list(&part["justifications"]) {
+        let force = s(&justification["force"]).to_ascii_lowercase();
+        let location = s(&justification["location"]).to_ascii_lowercase();
+        let reference = s(&justification["ref"]);
+        if location == "supplied" && force != "omitted" && !super::source_review::supplied_marked(body) {
+            faults.push("补写的论证依据须保留补出标记（补：书中未写）或（补：书中略去）。".into());
+        }
+        if role != FormalRole::Result || force.is_empty() || location.is_empty() {
+            continue;
+        }
+        let label = justification_force_label(&force);
+        let cited = basis.lines().flat_map(|line| line.split(['；', ';'])).any(|clause| {
+            if force == "omitted" {
+                return ["原文未证", "未给出证明", "未提供证明", "略去证明"].iter().any(|word| clause.contains(*word));
+            }
+            let disposition = clause.split(['：', ':']).next().unwrap_or_default();
+            let force_matches = disposition.contains(label) || (force == "heuristic" && disposition.contains("启发式"))
+                || (force == "diagrammatic" && disposition.contains("图示"));
+            if !force_matches {
+                return false;
+            }
+            match location.as_str() {
+                "local" => {
+                    if disposition.contains("外部") || disposition.contains("补写") {
+                        return false;
+                    }
+                    if let Some(locator) = reference.strip_prefix("inline:") {
+                        clause.contains(locator.trim())
+                    } else if reference.starts_with('§') {
+                        compact(clause).contains(&compact(&reference))
+                    } else {
+                        proof_links_to(clause, &resolve(&reference))
+                    }
+                }
+                "external" => disposition.contains("外部") && compact(clause).contains(&compact(&reference)),
+                "supplied" => disposition.contains("补写") || super::source_review::supplied_marked(clause),
+                _ => true,
+            }
+        });
+        if !cited {
+            faults.push(format!("**依据** 未按计划注明 {label}（{location}，{reference}）。请保留原定力度并绑定对应论证或原文出处。"));
+        }
+    }
+    if source_review.is_some_and(|entry| entry["outcome"] == "supplied") {
+        let claims = ["原书已证明", "原文已证明", "书中给出了证明", "本书给出了完整证明"];
+        let asserts_original_proof = |text: &str| claims.iter().any(|claim| text.contains(*claim));
+        let sections: &[&str] = match role {
+            FormalRole::Derivation => &["起点", "步骤", "结果"],
+            FormalRole::Argument => &["起点", "步骤", "论证", "结果", "结论"],
+            _ => &[],
+        };
+        for section in std::iter::once("依据").chain(sections.iter().copied()) {
+            let contradicts = if section == "依据" {
+                asserts_original_proof(&basis)
+            } else {
+                asserts_original_proof(&body_section(body, section))
+            };
+            if contradicts {
+                faults.push(format!("**{section}** 将来源复核标为 supplied 的内容写成原书证明。请注明补写的依据。"));
+            }
+        }
+    }
+    faults
 }
 
 /// Unified branch-aware Derivation chain enumerator (proposal §5.2 & §12 F4):
@@ -1035,17 +1270,7 @@ pub(crate) fn skeleton(
                 };
                 // Render `force` and `location` independently so an external numerical illustration
                 // never becomes `外部证明` and a local constructive argument never becomes `局部证明` (Astra #4).
-                let force_zh = match force.as_str() {
-                    "proof" => "证明",
-                    "constructive" => "构造",
-                    "diagrammatic" => "图示论证",
-                    "heuristic" => "启发式推导",
-                    "illustration" => "例示",
-                    "numerical" => "数值实验",
-                    "conjectural" => "猜想",
-                    "omitted" => "原文未证",
-                    _ => "依据",
-                };
+                let force_zh = justification_force_label(&force);
                 if force == "omitted" {
                     let note = if jref.is_empty() { "原文未给出证明".to_string() } else { jref };
                     just_lines.push(format!("- 原文未证：{note}{extra_note}。"));
@@ -1512,6 +1737,23 @@ pub(crate) fn formal_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_supplied_derivation_cannot_attribute_its_proof_to_the_book() {
+        let part = json!({"facet": "推导：倍增"});
+        let supplied = json!({"outcome": "supplied"});
+        let check = |body: &str, review: Option<&Value>| {
+            proof_body_faults(&part, FormalRole::Derivation, body, false, review, &|_| Vec::new())
+        };
+        let clean = "（补：书中略去）\n\n**步骤**\n1. 将基础参数代入倍增关系。\n\n**结果**\n$$y = 4$$";
+        assert!(check(clean, Some(&supplied)).is_empty());
+        for section in ["起点", "步骤", "结果", "依据"] {
+            let contradiction = format!("（补：书中略去）\n\n**{section}**\n原书已证明这一倍增关系。");
+            assert!(check(&contradiction, None).is_empty());
+            let faults = check(&contradiction, Some(&supplied));
+            assert!(faults.iter().any(|fault| fault.contains(section) && fault.contains("原书证明")), "{section}: {faults:?}");
+        }
+    }
 
     fn arro_plan() -> Value {
         json!({

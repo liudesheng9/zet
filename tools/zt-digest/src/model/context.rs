@@ -8,7 +8,7 @@
 //! owned-gNN.txt in -Staging, else the anchor it is filed under) with the
 //! section files and their headings, the anchor Card, and the book's other
 //! models. Prints one compact JSON line:
-//! {"model","group","anchor","sections","parts","context"}.
+//! {"model","group","anchor","sections","parts","context","dependency_index"}.
 
 use crate::ps::{self, CiMap, each, pipe, s, truthy};
 use super::read_calls;
@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 static GROUP_OF_ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^/]+/(\d+)(\||$)").unwrap());
@@ -45,6 +46,7 @@ pub(crate) struct BriefBatchCache {
     pub(crate) models_by_head: CiMap<Value>,
     pub(crate) head_cards_by_addr: CiMap<Value>,
     own_tree_by_key: HashMap<String, Value>,
+    dependency_index_by_key: CiMap<PathBuf>,
     anchor_cards: HashMap<String, Option<Value>>,
     other_catalogue_trees: Option<Vec<(String, Vec<Value>)>>,
     catalogue_lines_by_key: HashMap<String, Vec<String>>,
@@ -63,6 +65,7 @@ impl BriefBatchCache {
             self.math_examples_by_unit.clear();
             self.owned_groups = None;
             self.raw_bytes.clear();
+            self.dependency_index_by_key = CiMap::new();
         }
     }
 
@@ -80,6 +83,7 @@ impl BriefBatchCache {
         self.models_by_head = CiMap::new();
         self.head_cards_by_addr = CiMap::new();
         self.own_tree_by_key.clear();
+        self.dependency_index_by_key = CiMap::new();
         self.anchor_cards.clear();
         self.other_catalogue_trees = None;
         self.catalogue_lines_by_key.clear();
@@ -457,6 +461,64 @@ pub(crate) fn tree_model_args(tree: &str, heads: &[String]) -> Value {
     json!({"tree": tree, "heads": heads, "include_bodies": true})
 }
 
+fn write_dependency_index(staging: &str, book: &str, tree: &Value) -> Result<Option<PathBuf>> {
+    let identity = &tree["archive_identity"];
+    let Some(revision) = tree["archive_revision"].as_u64().filter(|_| !identity.is_null()) else {
+        return Ok(None);
+    };
+    let cards = tree["cards"].as_array().context("get_tree omitted dependency index Cards")?;
+    let mut text = format!(
+        "# 本书依赖索引\nOwner: Xingtong Chen\n\nbook: {book}\narchive_identity: {identity}\narchive_revision: {revision}\n\n\
+         从下列地址选出相关卡片，用 `get_cards` 按地址读取正文。避免用 `search_cards` 扫描全库。\n\n"
+    );
+    for card in cards {
+        let kind = card["type"].as_str().unwrap_or_default();
+        let address = card["address"].as_str().unwrap_or_default();
+        if !matches!(kind, "model" | "finding")
+            || !address.split_once('/').is_some_and(|(key, _)| ps::eq(key, book))
+        {
+            continue;
+        }
+        let title = s(&card["title"]).split_whitespace().collect::<Vec<_>>().join(" ");
+        text.push_str(&format!("- [[{address}]] {title} ({kind}"));
+        for field in ["facet", "level"] {
+            if let Some(value) = card[field].as_str().filter(|value| !value.is_empty()) {
+                text.push_str(&format!(", {field}={value}"));
+            }
+        }
+        text.push(')');
+
+        let excerpt = card["excerpt"].as_str().or_else(|| card["body"].as_str()).unwrap_or_default();
+        let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !excerpt.is_empty() {
+            let mut chars = excerpt.chars();
+            text.push_str(" — ");
+            text.extend(chars.by_ref().take(160));
+            if chars.next().is_some() {
+                text.push('…');
+            }
+        }
+        text.push('\n');
+    }
+
+    let models = std::path::absolute(staging)?.join("models");
+    let mut path = models.join("dependency-index.md");
+    let mut previous = std::fs::read_to_string(&path).ok();
+    // Staging normally belongs to one book. An ad hoc context for another book gets its own index.
+    if previous.as_deref().and_then(|md| md.lines().find_map(|line| line.strip_prefix("book: ")))
+        .is_some_and(|previous_book| !ps::eq(previous_book, book))
+    {
+        let key = crate::canon::sha256_hex(book.to_ascii_lowercase().as_bytes());
+        path = models.join(format!("dependency-index-{key}.md"));
+        previous = std::fs::read_to_string(&path).ok();
+    }
+    if previous.as_deref() != Some(text.as_str()) {
+        std::fs::create_dir_all(&models)?;
+        util::write_atomic(&path, &text)?;
+    }
+    Ok(Some(path))
+}
+
 pub(crate) fn build_with_cache(
     zt: &mut Zt,
     staging: &str,
@@ -493,6 +555,15 @@ pub(crate) fn build_with_cache(
         // The book's own tree, not search_cards: a search stops at 200 results.
         let found = super::read_one(zt, "get_tree", json!({"tree": key}))?;
         if let Some(c) = cache.as_deref_mut() {
+            let identity = &found["archive_identity"];
+            if let Some(revision) = found["archive_revision"].as_u64().filter(|_| !identity.is_null()) {
+                if c.archive_revision.is_some()
+                    && (c.archive_revision != Some(revision) || c.archive_identity.as_ref() != Some(identity))
+                {
+                    bail!("read_view_changed: archive changed while reading the tree for {key}");
+                }
+                c.sync_archive_view(revision, identity);
+            }
             c.own_tree_by_key.insert(key.clone(), found.clone());
         }
         found
@@ -830,6 +901,19 @@ pub(crate) fn build_with_cache(
         line("");
     }
 
+    let dependency_index = match cache.as_deref_mut() {
+        Some(c) => match c.dependency_index_by_key.get(&key).filter(|path| path.is_file()) {
+            Some(path) => Some(path.clone()),
+            None => {
+                let path = write_dependency_index(staging, &key, &found)?;
+                if let Some(path) = &path {
+                    c.dependency_index_by_key.insert(&key, path.clone());
+                }
+                path
+            }
+        },
+        None => write_dependency_index(staging, &key, &found)?,
+    };
     util::write_text(out, &md)?;
     let mut sections: Vec<Value> = match &entry {
         Some(e) => pipe(&e["sections"]).into_iter().cloned().collect(),
@@ -856,6 +940,7 @@ pub(crate) fn build_with_cache(
         "sections": sections,
         "parts": pipe(&structure["parts"]).len(),
         "context": out,
+        "dependency_index": dependency_index,
     }))
 }
 
@@ -968,6 +1053,153 @@ mod tests {
     use super::{BriefBatchCache, block_catalogue, scoped_same_book_others};
     use serde_json::{Value, json};
     use crate::ps::{self, s, truthy};
+
+    #[test]
+    fn p4_12_same_book_dependency_index_reuses_and_refreshes_the_archive_view() {
+        use std::{fs, path::Path, process::Command};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        const STAGING_ENV: &str = "ZT_P412_CONTEXT_STAGING";
+        const MCP_ENV: &str = "ZT_P412_CONTEXT_MCP";
+        const EXE_ENV: &str = "ZT_P412_CONTEXT_TEST_EXE";
+        const TEST: &str = "model::context::tests::p4_12_same_book_dependency_index_reuses_and_refreshes_the_archive_view";
+
+        if std::env::var_os(MCP_ENV).is_some() {
+            serve_dependency_index_fixture(Path::new(&std::env::var_os(STAGING_ENV).unwrap()));
+            return;
+        }
+        let Some(staging) = std::env::var_os(STAGING_ENV).map(std::path::PathBuf::from) else {
+            // Isolate ZT_CHECK_ZT and the fixture from other tests and the installed archive.
+            let staging = tempfile::tempdir().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            #[cfg(windows)]
+            let (name, script) = ("dependency-index-mcp.cmd", format!(
+                "@echo off\r\nset \"{MCP_ENV}=1\"\r\n\"%{EXE_ENV}%\" --exact {TEST} --nocapture\r\n"
+            ));
+            #[cfg(unix)]
+            let (name, script) = ("dependency-index-mcp", format!(
+                "#!/bin/sh\nexport {MCP_ENV}=1\nexec \"${EXE_ENV}\" --exact {TEST} --nocapture\n"
+            ));
+            let shim = staging.path().join(name);
+            fs::write(&shim, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let output = Command::new(&exe).args(["--exact", TEST, "--nocapture"])
+                .env(STAGING_ENV, staging.path()).env(EXE_ENV, &exe).env("ZT_CHECK_ZT", shim)
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+
+        let revision_file = staging.join("archive-revision.txt");
+        fs::write(&revision_file, "40").unwrap();
+        let identity = json!("dependency-index-fixture");
+        let mut zt = crate::zt::start().unwrap();
+        let mut cache = BriefBatchCache::default();
+        let mut build = |model, name: &str, revision| {
+            cache.sync_archive_view(revision, &identity);
+            let out = staging.join(name);
+            super::build_with_cache(&mut zt, staging.to_str().unwrap(), model, out.to_str().unwrap(), Some(&mut cache))
+                .expect("build a model's context from the fixture archive")
+        };
+        let index_path = |summary: &Value| {
+            let path = summary["dependency_index"].as_str().filter(|path| !path.is_empty())
+                .expect("the context summary must name the same-book dependency index");
+            let path = fs::canonicalize(staging.join(path)).expect("dependency index file exists");
+            assert!(path.starts_with(fs::canonicalize(&staging).unwrap()), "index is outside staging: {path:?}");
+            path
+        };
+        let trace = || fs::read_to_string(staging.join("get-tree.log")).unwrap();
+
+        let first = build("IndexBook/1|a", "model-a.md", 40);
+        assert_eq!(trace().lines().collect::<Vec<_>>(), ["IndexBook"]);
+        let path = index_path(&first);
+        let contents = fs::read_to_string(&path).unwrap();
+        for entry in ["IndexBook/1|a", "模型甲", "IndexBook/1|b", "模型乙", "IndexBook/1|c", "初始发现"] {
+            assert!(contents.contains(entry), "same-book index omitted {entry}: {contents}");
+        }
+        for unrelated in ["IndexBook/1|d", "OtherBook/1|a"] {
+            assert!(!contents.contains(unrelated), "same-book index included {unrelated}: {contents}");
+        }
+
+        fs::File::options().write(true).open(&path).unwrap().set_times(
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+        ).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let second = build("IndexBook/1|b", "model-b.md", 40);
+        assert_eq!(index_path(&second), path, "models in the same book must share the index");
+        assert_eq!(trace().lines().collect::<Vec<_>>(), ["IndexBook"], "steady revision re-fetched get_tree");
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified, "steady revision rewrote the index");
+
+        fs::write(&revision_file, "41").unwrap();
+        let refreshed = build("IndexBook/1|b", "model-b-refreshed.md", 41);
+        assert_eq!(trace().lines().collect::<Vec<_>>(), ["IndexBook", "IndexBook"], "revision change must read a fresh tree once");
+        let updated = fs::read_to_string(index_path(&refreshed)).unwrap();
+        for entry in ["IndexBook/1|a", "IndexBook/1|b", "IndexBook/1|e", "修订后的发现"] {
+            assert!(updated.contains(entry), "refreshed index omitted {entry}: {updated}");
+        }
+        assert!(!updated.contains("IndexBook/1|c") && !updated.contains("初始发现"), "stale Finding remains: {updated}");
+    }
+
+    fn serve_dependency_index_fixture(staging: &std::path::Path) {
+        use std::{fs, io::{self, BufRead, Write}};
+
+        let card = |address: &str, kind: &str, title: &str| json!({
+            "address": address, "tree": address.split('/').next().unwrap(), "type": kind,
+            "title": title, "workspace": "agent", "kind": "regular", "body": "档案中的卡片正文。",
+            "inbound": [], "outbound": [],
+        });
+        let mut stdout = io::stdout().lock();
+        for line in io::stdin().lock().lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let Some(id) = request.get("id") else { continue };
+            let revision = fs::read_to_string(staging.join("archive-revision.txt")).unwrap().parse::<u64>().unwrap();
+            let models = [card("IndexBook/1|a", "model", "模型甲"), card("IndexBook/1|b", "model", "模型乙")];
+            let finding = if revision == 40 {
+                card("IndexBook/1|c", "finding", "初始发现")
+            } else {
+                card("IndexBook/1|e", "finding", "修订后的发现")
+            };
+            let reply = match request["method"].as_str().unwrap() {
+                "initialize" => json!({"serverInfo": {"version": "dependency-index-fixture"}}),
+                "tools/call" => {
+                    let args = &request["params"]["arguments"];
+                    let value = match request["params"]["name"].as_str().unwrap() {
+                        "get_card" => match args["at"].as_str().unwrap() {
+                            "IndexBook/1|a" => models[0].clone(),
+                            "IndexBook/1|b" => models[1].clone(),
+                            "IndexBook/1" => card("IndexBook/1", "idea", "本组锚点"),
+                            address => panic!("unexpected Card request: {address}"),
+                        },
+                        "get_model" => json!({"head": args["at"], "parts": [], "level": "concept"}),
+                        "get_tree" => {
+                            let tree = args["tree"].as_str().unwrap();
+                            assert_eq!(tree, "IndexBook");
+                            let mut trace = fs::OpenOptions::new().create(true).append(true)
+                                .open(staging.join("get-tree.log")).unwrap();
+                            writeln!(trace, "{tree}").unwrap();
+                            json!({"tree": tree, "archive_revision": revision, "archive_identity": "dependency-index-fixture",
+                                "cards": [models[0], models[1], finding, card("IndexBook/1|d", "idea", "本书想法")]})
+                        }
+                        "list_trees" => json!({"trees": [{"tree": "IndexBook", "models": 2}, {"tree": "OtherBook", "models": 1}]}),
+                        "export_titles" => json!({"complete": true, "count": 1, "archive_revision": revision,
+                            "titles": [card("OtherBook/1|a", "model", "别书模型")]}),
+                        tool => panic!("unexpected MCP tool: {tool}"),
+                    };
+                    json!({"structuredContent": value})
+                }
+                method => panic!("unexpected MCP method: {method}"),
+            };
+            writeln!(stdout, "{}", json!({"jsonrpc": "2.0", "id": id, "result": reply})).unwrap();
+            stdout.flush().unwrap();
+        }
+    }
 
     fn reference_block_catalogue(rows: &[Value], key: &str, max: usize) -> Vec<String> {
         let own = format!("{key}/");

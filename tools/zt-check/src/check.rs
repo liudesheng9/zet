@@ -8,12 +8,12 @@
 //! report policy in `policy`; this module owns only the inputs, the output, and
 //! the archive client. It is compiled only with the `cli` feature.
 
-use crate::core::{Check, Diagnostic, Limits, Scope, Severity};
+use crate::core::{Check, Diagnostic, Limits, Scope, Severity, rendered_sentences};
 use crate::mcp::Zt;
 use crate::policy::{Applicability, CheckReport, DEFAULT_RULES, LIST_SPLIT, ratchet, select_rules};
 use crate::text::{
-    TitleContext, BOOK_ANCHOR, BOOK_CARD, culture, key, prop, ps_eq, ps_in, ps_string, text,
-    utf16_form,
+    TitleContext, BOOK_ANCHOR, BOOK_CARD, culture, from_utf16_form, key, passive, plain, prop, ps_eq,
+    ps_in, ps_string, text, utf16_form,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -30,6 +30,14 @@ pub use crate::text::{
     TITLE_SIMILARITY, TermRow, sentence_fits, term_table, title_bigrams, title_fits, title_key,
     title_similarity,
 };
+
+/// Returns the rendered sentences that would trigger the Card checker's R4 passive rule.
+pub fn line_r4_faults(line: &str) -> Vec<String> {
+    rendered_sentences(line)
+        .filter(|sentence| passive(&plain(sentence)))
+        .map(|sentence| from_utf16_form(&sentence))
+        .collect()
+}
 
 const USAGE: &str = "usage:
   zt-check --version

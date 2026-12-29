@@ -411,6 +411,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
             for fault in zt_check::check::line_r2_faults(&line) {
                 problems.push(format!("{anchor}: R2 on index line {fault}"));
             }
+            for fault in zt_check::check::line_r4_faults(&line) {
+                problems.push(format!("{anchor}: R4 on index line {fault}"));
+            }
         }
     }
     for anchor in &b.anchors {
@@ -456,6 +459,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
         let rendered = format!("- [[{anchor}]]：{adds}{keys_tail}");
         for fault in zt_check::check::line_r2_faults(&rendered) {
             problems.push(format!("{anchor}: R2 on argument line {fault}"));
+        }
+        for fault in zt_check::check::line_r4_faults(&rendered) {
+            problems.push(format!("{anchor}: R4 on argument line {fault}"));
         }
         argument.push(Argument { anchor, adds, key });
     }
@@ -512,6 +518,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
             for fault in zt_check::check::line_r2_faults(&rendered) {
                 problems.push(format!("{address}: R2 on model line {fault}"));
             }
+            for fault in zt_check::check::line_r4_faults(&rendered) {
+                problems.push(format!("{address}: R4 on model line {fault}"));
+            }
             model_lines.push(rendered);
         }
     }
@@ -556,6 +565,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
             let rendered = format!("- [[{address}]]：例示 {what} 的观点。");
             for fault in zt_check::check::line_r2_faults(&rendered) {
                 problems.push(format!("{address}: R2 on event line {fault}"));
+            }
+            for fault in zt_check::check::line_r4_faults(&rendered) {
+                problems.push(format!("{address}: R4 on event line {fault}"));
             }
             event_lines.push(rendered);
         }
@@ -810,6 +822,92 @@ mod tests {
         // A long second sentence on an index line is also caught.
         let long_second = check(&json!({ "chapters": [{ "anchor": "K/1", "says": "简单模型决定企业边界。第二句把敲竹杠扭曲、搜寻摩擦与纵向一体化的治理成本以及事后分配机制全部展开并逐一比较和检验。" }] }), &book());
         assert!(long_second.problems.iter().any(|p| p.starts_with("K/1: R2 on index line")), "{:?}", long_second.problems);
+    }
+
+    fn skeleton_for_prose_checks() -> Value {
+        json!({
+            "chapters": [
+                {"anchor": "K/1", "says": "作者整理数据。"},
+                {"anchor": "K/2", "says": "作者比较两组。"}
+            ],
+            "argument": [
+                {"anchor": "K/1", "adds": "作者定义样本。"},
+                {"anchor": "K/2", "adds": "作者解释结果。"}
+            ],
+            "models": [{"address": "K/1|a", "shows": "模型解释效应。"}],
+            "events": [{"address": "K/2|a", "supports": ["K/1"]}]
+        })
+    }
+
+    #[test]
+    fn rendered_skeleton_lines_report_r4_passive_voice() {
+        let mut b = book();
+        let mut sk = skeleton_for_prose_checks();
+        sk["chapters"][0]["says"] = json!("数据被作者整理为面板。");
+        sk["argument"][1]["adds"] = json!("样本被研究者重新加权。");
+        sk["models"][0]["shows"] = json!("该效应被模型解释。");
+
+        // Event lines have fixed prose. A synthetic support renders a Term link with visible prose.
+        let support = "协议被董事会批准@K/1";
+        b.known.insert(support.into());
+        sk["events"][0]["supports"] = json!([support]);
+
+        let checked = check(&sk, &b);
+        let missing: Vec<_> = ["K/1", "K/2", "K/1|a", "K/2|a"]
+            .into_iter()
+            .filter(|at| {
+                !checked.problems.iter().any(|problem| {
+                    problem.starts_with(&format!("{at}:")) && problem.contains("R4")
+                })
+            })
+            .collect();
+        assert!(missing.is_empty(), "missing R4 at {missing:?}: {:?}", checked.problems);
+    }
+
+    #[test]
+    fn skeleton_r4_exempts_fixed_nouns_and_parties() {
+        let b = book();
+        let mut sk = skeleton_for_prose_checks();
+        for exempt in [
+            "模型以收入为被解释变量。",
+            "被积函数在闭区间上连续。",
+            "被收购方接受报价。",
+            "被投资方签署协议。",
+        ] {
+            sk["models"][0]["shows"] = json!(exempt);
+            let checked = check(&sk, &b);
+            assert!(
+                !checked.problems.iter().any(|p| p.contains("R4")),
+                "{exempt}: {:?}",
+                checked.problems
+            );
+        }
+
+        sk["models"][0]["shows"] = json!("被投资方的协议被董事会批准。");
+        let checked = check(&sk, &b);
+        assert!(checked.problems.iter().any(|p| p.contains("R4")), "{:?}", checked.problems);
+    }
+
+    #[test]
+    fn skeleton_r4_ignores_passives_inside_link_targets_and_inline_math() {
+        let mut b = book();
+        let mut sk = skeleton_for_prose_checks();
+        let passive = "数据被作者整理为面板";
+        let target = format!("{passive}/1");
+        b.known.insert(target.clone());
+        for hidden in [
+            format!("详见 [[{target}]]。"),
+            format!("详见 [[面板数据@{target}]]。"),
+            format!(r"作者用 $\text{{{passive}}}$ 表示转换。"),
+        ] {
+            sk["chapters"][0]["says"] = json!(hidden);
+            let checked = check(&sk, &b);
+            assert!(checked.problems.is_empty(), "{hidden}: {:?}", checked.problems);
+        }
+
+        sk["chapters"][0]["says"] = json!(format!("{passive}。"));
+        let checked = check(&sk, &b);
+        assert!(checked.problems.iter().any(|p| p.contains("R4")), "{:?}", checked.problems);
     }
 
     #[test]

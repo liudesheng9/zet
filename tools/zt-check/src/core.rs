@@ -3048,26 +3048,27 @@ pub fn is_orphan(address: &str, category: &str, inbound: &[String]) -> bool {
             .any(|from| !from.is_empty() && from != address)
 }
 
+/// Sentences of rendered Markdown prose for rule checks without a Card context.
+pub(crate) fn rendered_sentences(rendered: &str) -> impl Iterator<Item = String> {
+    prose_lines(&utf16_form(rendered))
+        .into_iter()
+        .filter(|line| !DOCUMENT_LINE.is_match(&line.text))
+        .flat_map(|line| split_sentences(&BRIDGE_LABEL.replace(&line.text, "")))
+}
+
 /// Checks rendered Markdown lines (such as a structure or index Card bullet) using the exact
 /// R2 sentence-splitting, UTF-16, link-stripping, and base length rules of [`Check`] (non-derivation).
 pub fn line_r2_faults(rendered: &str) -> Vec<String> {
-    let body = utf16_form(rendered);
     let mut faults = Vec::new();
-    for line in prose_lines(&body) {
-        if DOCUMENT_LINE.is_match(&line.text) {
-            continue;
-        }
-        let line_text = BRIDGE_LABEL.replace(&line.text, "").into_owned();
-        for sentence in split_sentences(&line_text) {
-            let m = measure(&sentence);
-            let limit = if m.words { 25 } else { 40 };
-            if m.size > limit {
-                faults.push(from_utf16_form(&format!(
-                    "({} {} > {limit}) {sentence}",
-                    m.size,
-                    m.unit()
-                )));
-            }
+    for sentence in rendered_sentences(rendered) {
+        let m = measure(&sentence);
+        let limit = if m.words { 25 } else { 40 };
+        if m.size > limit {
+            faults.push(from_utf16_form(&format!(
+                "({} {} > {limit}) {sentence}",
+                m.size,
+                m.unit()
+            )));
         }
     }
     faults

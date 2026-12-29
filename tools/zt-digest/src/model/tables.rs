@@ -3,11 +3,11 @@
 //! of an estimate comes from its cell and never from a writer's copy.
 //!
 //! A table is an HTML `<table>` (MinerU writes one line per table) or a Markdown pipe table.
-//! Its caption is the nearest `表 n` / `Table n` line above it, its notes the `注` / `Note` lines
-//! below it. Each row keeps its label (the first cell), its cells and the line it stands on.
+//! Its caption is the nearest `表 n` / `Table n` line above it. Its notes are a bounded region
+//! below the table, including paragraphs between recognized notes. Each row keeps its label and cells.
 //!
 //! `cell` resolves an estimate's `{table, row, col}`: the value, its stars, its standard error
-//! (in the same cell as `0.014***(0.003)`, or in the parenthesized row below), the significance
+//! or other uncertainty (in the same cell or in the row below), the significance
 //! level the notes give the stars, and the sample size of the same column. `numbers` reads the
 //! numbers of a text the way the evidence check compares them.
 
@@ -19,9 +19,8 @@ use std::sync::LazyLock;
 static CAPTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:\*\*)?(表|Table|TABLE)\s*([A-Za-z]?\d+(?:[.\-]\d+)*[A-Za-z]?|[IVXLC]+\b)").unwrap()
 });
-// A notes line: a 注/Note label, or the star legend itself (`\* p<0.1，…`, hansen2021demand Table 5).
 static NOTE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*((注|附注|说明|资料来源|数据来源|来源|Notes?|Source)\s*[：:.]|\\?\*+\s*[pP]\s*[<＜])").unwrap()
+    Regex::new(r"(?i)^\s*(?:(?:表注|注|附注|说明|资料来源|数据来源|来源|Notes?|Source)\s*[：:.]|[（(]?括号(?:内|中)|被解释变量|因变量|标准误|稳健标准误|置信区间|(?:robust\s+|clustered\s+)?standard\s+errors?\b|[tz][ -]stat(?:istic)?s?\b|[tz]\s*(?:统计量|值)|confidence intervals?\b|(?:the\s+)?dependent variable\b|p\s*[<＜≤])").unwrap()
 });
 static ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").unwrap());
 static CELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<t([dh])([^>]*)>(.*?)</t[dh]>"#).unwrap());
@@ -29,13 +28,40 @@ static COLSPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)colspan\s*=
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
 const NUMBER_MAGNITUDE: &str =
     r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?";
+static PAREN_NUMBER: LazyLock<String> = LazyLock::new(|| format!(r"[-−–]?\s*{NUMBER_MAGNITUDE}"));
+static INTERVAL_PAIR: LazyLock<String> = LazyLock::new(|| {
+    format!(r"{}\s*(?:[,，;；–]|(?i:\bto\b))\s*{}", *PAREN_NUMBER, *PAREN_NUMBER)
+});
+static INTERVAL_BOUNDS: LazyLock<Regex> = LazyLock::new(|| {
+    let number = &*PAREN_NUMBER;
+    Regex::new(&format!(r"^\s*({number})\s*(?:[,，;；–]|(?i:\bto\b))\s*({number})\s*$")).unwrap()
+});
 static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    let uncertainty = format!(r"(?:{}|{})", *INTERVAL_PAIR, *PAREN_NUMBER);
     Regex::new(&format!(
-        r"^\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*(%?)\s*(\\?[*†‡](?:\\?[*†‡])*)?\s*(?:[\(\[]\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]])?\s*(\\?[*†‡](?:\\?[*†‡])*)?\s*$"
+        r"^\s*({})\s*(%?)\s*(?:\\?[*†‡](?:\\?[*†‡])*)?\s*(\[\s*{uncertainty}\s*\]|\(\s*{uncertainty}\s*\))?\s*(?:\\?[*†‡](?:\\?[*†‡])*)?\s*$",
+        *PAREN_NUMBER,
     )).unwrap()
 });
 static PAREN_ONLY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^\s*[\(\[]\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]]\s*$")).unwrap()
+    let number = &*PAREN_NUMBER;
+    Regex::new(&format!(r"^(?:\[\s*({number})\s*\]|\(\s*({number})\s*\))$")).unwrap()
+});
+static LEGEND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\*+|[†‡])\s*(?:表示|代表|denotes|:|：)?\s*(?:在)?\s*(?:p\s*([<＜≤])\s*(\d*\.?\d+)|(\d*\.?\d+)\s*(%?))").unwrap()
+});
+static T_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"t\s*(统计量|值|比率)|\bt[- ]?(?:stat|ratio)\b|\bt[- ]statistics?\b|\bt[- ]stats\b").unwrap());
+static Z_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"z\s*(统计量|值)|\bz[- ]?(?:stat|stats|statistic|statistics)\b").unwrap());
+static CONFIDENCE_INTERVAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"置信区间|\bconfidence intervals?\b").unwrap());
+static STANDARD_ERROR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"标准误|\bstandard errors?\b|\bstd\.?\s*err\b|\bs\.?e\.?\b").unwrap());
+static UNCERTAINTY_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[。，；;\r\n]|\.\s+|(?:,\s*|\s+)(?:and|while|whereas)\s+").unwrap()
+});
+static PARENTHESES_NOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:parenthes(?:is|es)|round brackets)\b|(?:^|[^方中大花])括号").unwrap()
+});
+static BRACKETS_NOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bbrackets?\b|[方中]括号").unwrap()
 });
 static BARE_SE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^\s*[\(\[]?\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]]?\s*$")).unwrap()
@@ -237,6 +263,36 @@ pub(crate) fn numbers(text: &str) -> Vec<String> {
     numbers
 }
 
+fn note_region(lines: &[&str], start: usize) -> (String, Option<usize>, Option<usize>) {
+    let mut first = None;
+    let mut last = None;
+    let candidates = lines.iter().copied().enumerate().skip(start)
+        .map(|(i, line)| (i, line.trim()))
+        .take_while(|(_, line)| {
+            !line.starts_with(['#', '|']) && !line.contains("<table") && !CAPTION.is_match(line)
+        })
+        .filter(|(_, line)| !line.is_empty())
+        .take(12);
+    for (i, line) in candidates {
+        let plain = plain_note(line);
+        if NOTE.is_match(&plain) || legend_levels(&plain).next().is_some() {
+            first.get_or_insert(i);
+            last = Some(i);
+        } else if i.checked_sub(1).is_some_and(|previous| last == Some(previous)) {
+            // Keep wrapped lines in the same note paragraph. Blank lines alone do not
+            // make the following prose a note unless a later note bounds the region.
+            last = Some(i);
+        }
+    }
+    match (first, last) {
+        (Some(first), Some(last)) => (
+            lines[first..=last].iter().map(|line| line.trim()).collect::<Vec<_>>().join("\n"),
+            Some(first + 1), Some(last + 1),
+        ),
+        _ => (String::new(), None, None),
+    }
+}
+
 /// Every table in one section file. `file` is how a source reference names it (`sections/s12.md`).
 pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
     let lines = text.lines().collect::<Vec<_>>();
@@ -286,13 +342,7 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
                 format!("未命名表 {stem}-{untitled}")
             }
         };
-        let notes = lines[end + 1..]
-            .iter()
-            .take(4)
-            .filter(|text| NOTE.is_match(text))
-            .map(|text| text.trim().to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let (notes, notes_line, notes_end_line) = note_region(&lines, end + 1);
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
         // The head row: the first row that fills the width and holds no estimate.
         let head = rows.iter().position(|row| {
@@ -315,6 +365,8 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
             "file": file,
             "line": i + 1,
             "notes": notes,
+            "notes_line": notes_line,
+            "notes_end_line": notes_end_line,
             "titles": titles,
             "header": header.iter().skip(1).cloned().collect::<Vec<_>>(),
             "rows": body,
@@ -363,45 +415,91 @@ fn stars_in(text: &str) -> usize {
     text.matches('*').count()
 }
 
-/// The significance level the notes give `stars` stars (`*** p<0.01`), if they give one.
-fn significance(notes: &str, stars: usize, mark: &str) -> Option<String> {
-    // TeX marks in the notes (`$*$`, `$^{*}$`) are the same stars.
-    let plain = notes.replace("\\*", "*").replace("^{", "").replace(['$', '}'], "");
-    if stars == 0 {
-        // A dagger marks a level of its own: 「†表示在10%水平上显著」(ebrill2001modern).
-        if mark.is_empty() {
-            return None;
-        }
-        let words = Regex::new(&format!(
-            r"{}\s*(?:表示|代表|denotes|:|：)?\s*(?:在)?\s*(?:[pP]\s*[<＜≤]\s*)?(\d*\.?\d+)\s*(%?)",
-            regex::escape(mark)
-        ))
-        .ok()?;
-        return words.captures(&plain).map(|c| {
-            if &c[2] == "%" { format!("{}% 水平", &c[1]) } else { format!("p < {}", &c[1]) }
-        });
-    }
-    let pattern = Regex::new(&format!(r"(?:^|[^*])\*{{{stars}}}\s*(?:表示|denotes|:|：)?\s*[pP]\s*([<＜≤])\s*(\d*\.?\d+)")).ok()?;
-    if let Some(c) = pattern.captures(&plain) {
-        return Some(format!("p {} {}", if &c[1] == "＜" { "<" } else { &c[1] }, &c[2]));
-    }
-    // 「\* 表示在 5% 水平上显著」(ebrill2001modern).
-    let words = Regex::new(&format!(r"(?:^|[^*])\*{{{stars}}}\s*(?:表示|代表)\s*(?:在)?\s*(\d+(?:\.\d+)?)\s*%\s*(?:的)?\s*水平")).ok()?;
-    words.captures(&plain).map(|c| format!("{}% 水平", &c[1]))
+fn plain_note(notes: &str) -> String {
+    notes.replace(r"\ddagger", "‡").replace(r"\dagger", "†")
+        .replace("^{", "").replace(['$', '}', '\\'], "")
 }
 
-/// What the parentheses of a table hold, as its notes say: `t` (t statistics), `z`, or `se`
-/// (standard errors, the default).
-fn paren_kind(notes: &str) -> &'static str {
-    // A note may write the letter in TeX (「$t$统计量」), so the math marks are dropped first.
-    let lower = notes.to_lowercase().replace(['$', '\\'], "");
-    if Regex::new(r"t\s*(统计量|值|比率)|t-stat|t stat|t ratio|t-ratio").is_ok_and(|r| r.is_match(&lower)) {
-        "t"
-    } else if Regex::new(r"z\s*(统计量|值)|z-stat|z stat").is_ok_and(|r| r.is_match(&lower)) {
-        "z"
-    } else {
-        "se"
+fn legend_levels(notes: &str) -> impl Iterator<Item = (&str, String)> {
+    LEGEND.captures_iter(notes).filter_map(|c| {
+        let mark = c.get(1)?.as_str();
+        let level = if let Some(op) = c.get(2) {
+            format!("p {} {}", if op.as_str() == "＜" { "<" } else { op.as_str() }, &c[3])
+        } else if &c[5] == "%" {
+            format!("{}% 水平", &c[4])
+        } else if matches!(mark, "†" | "‡") {
+            format!("p < {}", &c[4])
+        } else {
+            return None;
+        };
+        Some((mark, level))
+    })
+}
+
+/// Use the table's stated mapping, including conventions where more stars mean a lower level.
+fn significance(notes: &str, stars: usize, mark: &str) -> Option<String> {
+    let plain = plain_note(notes);
+    legend_levels(&plain).find_map(|(symbol, level)| {
+        let applies = if stars == 0 { symbol == mark } else { symbol.starts_with('*') && symbol.len() == stars };
+        applies.then_some(level)
+    })
+}
+
+/// Resolve the convention for a scalar using its delimiter. A confidence interval described
+/// for a different delimiter does not change the meaning of the scalar.
+fn paren_kind(notes: &str, delimiter: char) -> &'static str {
+    let lower = plain_note(notes).to_lowercase();
+    let mut fallback = "unknown";
+    let mut has_convention = false;
+    for clause in UNCERTAINTY_CLAUSE.split(&lower) {
+        let kind = if T_STAT.is_match(clause) {
+            "t"
+        } else if Z_STAT.is_match(clause) {
+            "z"
+        } else if STANDARD_ERROR.is_match(clause) {
+            "se"
+        } else if CONFIDENCE_INTERVAL.is_match(clause) {
+            "ci"
+        } else {
+            continue;
+        };
+        has_convention = true;
+        let scope = if PARENTHESES_NOTE.is_match(clause) {
+            Some('(')
+        } else if BRACKETS_NOTE.is_match(clause) {
+            Some('[')
+        } else {
+            None
+        };
+        if scope == Some(delimiter) {
+            return kind;
+        }
+        if scope.is_none() && kind != "ci" && fallback == "unknown" {
+            fallback = kind;
+        }
     }
+    if !has_convention && legend_levels(&lower).next().is_some() {
+        // Preserve the established convention for tables whose only note is a significance legend.
+        "se"
+    } else {
+        fallback
+    }
+}
+
+enum UncertaintyShape {
+    Scalar(char),
+    Interval,
+}
+
+fn parenthetical(text: &str) -> Option<(String, UncertaintyShape)> {
+    let text = text.trim();
+    let (open, close) = if text.starts_with('[') { ('[', ']') } else { ('(', ')') };
+    let inner = text.strip_prefix(open)?.strip_suffix(close)?;
+    if let Some(c) = PAREN_ONLY.captures(text) {
+        return Some((expand_sci(c.get(1).or_else(|| c.get(2))?.as_str()), UncertaintyShape::Scalar(open)));
+    }
+    let c = INTERVAL_BOUNDS.captures(inner)?;
+    Some((format!("{open}{}, {}{close}", expand_sci(&c[1]), expand_sci(&c[2])), UncertaintyShape::Interval))
 }
 
 /// One cell of an estimate: `{text, value, stars, se, significance, n, table, row, col, file, line}`,
@@ -416,35 +514,38 @@ pub(crate) fn cell(tables: &Value, table: &str, row: &str, col: &str) -> Option<
     let value = parsed.as_ref().map(|p| format!("{}{}", expand_sci(&p[1]), &p[2]));
     let stars = stars_in(&text);
     let mark: String = text.chars().filter(|ch| matches!(ch, '†' | '‡')).collect();
-    let mut se = parsed.as_ref().and_then(|p| p.get(4)).map(|m| expand_sci(m.as_str()));
-    let mut paren = paren_kind(found["notes"].as_str().unwrap_or_default());
-    // A standard error in the row below: an empty label and a parenthesized number.
-    if se.is_none()
+    let notes = found["notes"].as_str().unwrap_or_default();
+    let mut uncertainty = parsed.as_ref().and_then(|p| p.get(3)).and_then(|m| parenthetical(m.as_str()));
+    // An unlabeled row below the coefficient can hold either a statistic or an interval.
+    if uncertainty.is_none()
         && let Some(next) = rows.get(r + 1)
         && next["label"].as_str().unwrap_or_default().trim().is_empty()
         && let Some(below) = next["cells"].get(c).and_then(Value::as_str)
-        && let Some(p) = PAREN_ONLY.captures(below)
     {
-        se = Some(expand_sci(&p[1]));
+        uncertainty = parenthetical(below);
     }
-    // A separately labeled SE/t/z column immediately to the right (e.g. García-Maciá Table XVII:
-    // `Coefficient | Standard Error`).
-    if se.is_none()
-        && let Some(next_head) = found["header"].get(c + 1).and_then(Value::as_str)
+    // Prefer the attached uncertainty, then look for a labeled SE/t/z column to the right.
+    let (se, paren) = if let Some((value, shape)) = uncertainty {
+        let kind = match shape {
+            UncertaintyShape::Interval => "ci",
+            UncertaintyShape::Scalar(delimiter) => paren_kind(notes, delimiter),
+        };
+        (Some(value), kind)
+    } else if let Some(next_head) = found["header"].get(c + 1).and_then(Value::as_str)
         && SE_HEADER.is_match(next_head)
         && let Some(adj) = rows[r]["cells"].get(c + 1).and_then(Value::as_str)
         && let Some(p) = BARE_SE.captures(adj)
     {
-        se = Some(expand_sci(&p[1]));
-        let lower_h = next_head.to_lowercase();
-        if lower_h.contains("t-stat") || lower_h.contains("t stat") || lower_h.contains("t 统计量") || lower_h.contains("t统计量") {
-            paren = "t";
-        } else if lower_h.contains("z-stat") || lower_h.contains("z stat") || lower_h.contains("z 统计量") || lower_h.contains("z统计量") {
-            paren = "z";
-        } else {
-            paren = "se";
-        }
-    }
+        let kind = paren_kind(next_head, '(');
+        (Some(expand_sci(&p[1])), if kind == "unknown" { "se" } else { kind })
+    } else {
+        (None, paren_kind(notes, '('))
+    };
+    let paren = if paren == "se" && se.as_deref().is_some_and(|value| canonical(value).starts_with('-')) {
+        "unknown"
+    } else {
+        paren
+    };
     // Never silently truncate an unparsed nonempty cell with a substring regex (jones2009burden Table 4:
     // `-3.4e-3(0.19e-3)` fell back to `-3.4` and dropped the standard error).
     let unresolved = parsed.is_none() && !text.trim().is_empty();
@@ -463,7 +564,7 @@ pub(crate) fn cell(tables: &Value, table: &str, row: &str, col: &str) -> Option<
         "se": se,
         "paren": paren,
         "mark": mark,
-        "significance": significance(found["notes"].as_str().unwrap_or_default(), stars, &mark),
+        "significance": significance(notes, stars, &mark),
         "n": n,
         "table": found["label"],
         "row": rows[r]["label"],
@@ -490,8 +591,16 @@ pub(crate) fn table_numbers(tables: &Value) -> Vec<String> {
             text.push_str(row["label"].as_str().unwrap_or_default());
             text.push('\n');
             for cell in row["cells"].as_array().into_iter().flatten() {
-                text.push_str(cell.as_str().unwrap_or_default());
+                let cell = cell.as_str().unwrap_or_default();
+                text.push_str(cell);
                 text.push(' ');
+                let interval = VALUE.captures(cell).and_then(|c| c.get(3)).map_or(cell, |matched| matched.as_str());
+                if let Some((normalized, UncertaintyShape::Interval)) = parenthetical(interval) {
+                    // An en dash between interval bounds is a separator, even though the
+                    // general number reader also recognizes it as a unary minus sign.
+                    text.push_str(&normalized);
+                    text.push(' ');
+                }
             }
         }
         out.extend(numbers(&text));
@@ -613,9 +722,9 @@ mod tests {
     /// 「括号内为$t$统计量（基于White标准误构造）」, and the cards called the t statistics 标准误.
     #[test]
     fn a_t_written_in_tex_still_names_t_statistics() {
-        assert_eq!(paren_kind("注：括号内为$t$统计量（基于White标准误构造）；\\*表示在5%水平上显著。"), "t");
-        assert_eq!(paren_kind("括号内为 $z$ 值。"), "z");
-        assert_eq!(paren_kind("括号中的标准误在行业和通勤区层面聚类。"), "se");
+        assert_eq!(paren_kind("注：括号内为$t$统计量（基于White标准误构造）；\\*表示在5%水平上显著。", '('), "t");
+        assert_eq!(paren_kind("括号内为 $z$ 值。", '('), "z");
+        assert_eq!(paren_kind("括号中的标准误在行业和通勤区层面聚类。", '('), "se");
     }
 
     /// ebrill2001modern Table 16.2 (live backfill 2026-11-09): a dagger marks 10 % significance,
@@ -667,6 +776,104 @@ mod tests {
         let c = cell(&tables, "表 5", "Log(Employment)", "2").expect("a cell by position");
         assert_eq!(c["value"], "0.059");
         assert_eq!(c["significance"], "p < 0.01");
+    }
+
+    #[test]
+    fn hausmann_notes_span_the_unlabeled_statistic_iv_description_and_legend() {
+        let statistic = "括号内为稳健 $t$ 统计量。";
+        let iv = "第 (1) 列以初始产业结构作为出口复杂度的工具变量。";
+        let legend = "* 在 5% 水平上显著，** 在 1% 水平上显著。";
+        let text = format!(
+            "表 8：出口复杂度与增长\n\n| 变量 | (1) |\n| --- | --- |\n| 出口复杂度 | 0.24* |\n| | (2.41) |\n\n{statistic}\n\n{iv}\n\n{legend}\n\n## 稳健性检验\n下一节检验其他规格。"
+        );
+        let tables = json!({"tables": extract(&text, "sections/s08.md")});
+        let table = &tables["tables"][0];
+        let c = cell(&tables, "表 8", "出口复杂度", "1").expect("export complexity cell");
+        let expected_notes = format!("{statistic} {iv} {legend}");
+        assert_eq!(
+            (table["notes"].as_str().unwrap().split_whitespace().collect::<Vec<_>>(),
+             table["notes_line"].as_u64(), table["notes_end_line"].as_u64(),
+             c["paren"].as_str(), c["significance"].as_str()),
+            (expected_notes.split_whitespace().collect::<Vec<_>>(),
+             Some(8), Some(12), Some("t"), Some("5% 水平")),
+        );
+    }
+
+    #[test]
+    fn rodriguez_notes_preserve_negative_t_and_the_printed_star_mapping() {
+        let note = "被解释变量为增长率。括号内为 t 统计量。* 表示在 99% 水平上显著，** 表示在 95% 水平上显著，*** 表示在 90% 水平上显著。";
+        let text = format!(
+            "表 3：增长回归\n\n| 变量 | (1) | (2) | (3) |\n| --- | --- | --- | --- |\n| 贸易壁垒 | -0.42* | -0.40** | -0.39*** |\n| | (-3.128) | (-2.20) | (-1.70) |\n\n{note}"
+        );
+        let tables = json!({"tables": extract(&text, "sections/s03.md")});
+        let cells = ["1", "2", "3"].map(|col| cell(&tables, "表 3", "贸易壁垒", col).unwrap());
+        assert_eq!(tables["tables"][0]["notes"], note);
+        assert_eq!(cells[0]["paren"], "t");
+        assert_eq!(cells[0]["se"], "-3.128");
+        assert_eq!(cells.each_ref().map(|c| c["significance"].as_str()), [
+            Some("99% 水平"), Some("95% 水平"), Some("90% 水平"),
+        ]);
+    }
+
+    #[test]
+    fn negative_or_unlabeled_parentheticals_do_not_become_standard_errors() {
+        let mut mislabeled = Vec::new();
+        for (note, number) in [("", "-3.128"), ("注：括号内为标准误。", "-3.128"), ("", "0.015")] {
+            let text = format!(
+                "表 2：增长回归\n\n| 变量 | (1) |\n| --- | --- |\n| 贸易壁垒 | -0.42 ({number}) |\n\n{note}"
+            );
+            let tables = json!({"tables": extract(&text, "sections/s03.md")});
+            let c = cell(&tables, "表 2", "贸易壁垒", "1").unwrap();
+            assert_eq!(c["unresolved"], false, "{note}: {c}");
+            assert_eq!(c["value"], "-0.42", "{note}: {c}");
+            if c["paren"] != "unknown" {
+                mislabeled.push((note, number, c));
+            }
+        }
+        assert!(mislabeled.is_empty(), "expected unknown uncertainty: {mislabeled:?}");
+    }
+
+    #[test]
+    fn confidence_intervals_are_distinct_from_bracketed_scalars() {
+        let mut mislabeled = Vec::new();
+        for (note, bracketed, is_interval) in [
+            ("", "[0.03]", false),
+            ("", "[0.01, 0.05]", true),
+            ("括号内为 95% 置信区间。", "[0.01, 0.05]", true),
+        ] {
+            let text = format!(
+                "表 2：增长回归\n\n| 变量 | (1) |\n| --- | --- |\n| 贸易壁垒 | 0.03 |\n| | {bracketed} |\n\n{note}"
+            );
+            let tables = json!({"tables": extract(&text, "sections/s03.md")});
+            let c = cell(&tables, "表 2", "贸易壁垒", "1").unwrap();
+            assert_eq!(c["unresolved"], false, "{note}: {c}");
+            if (c["paren"] == "ci") != is_interval {
+                mislabeled.push((note, bracketed, c));
+            }
+        }
+        assert!(mislabeled.is_empty(), "incorrect interval classification: {mislabeled:?}");
+    }
+
+    #[test]
+    fn mixed_table_notes_keep_parenthesized_statistics_separate_from_intervals() {
+        let table = "Table 2: Growth regressions\n\n| Variable | (1) | (2) | (3) |\n| --- | --- | --- | --- |\n| Growth | 0.5 (0.1) | 0.03 [0.01, 0.05] | -0.5 |\n| | | | (-0.1) |";
+        for (note, statistic, negative) in [
+            ("Standard errors in parentheses. Brackets show 95% confidence intervals.", "se", "unknown"),
+            ("Brackets show 95% confidence intervals, and t statistics are in parentheses.", "t", "t"),
+            ("z-statistics in parentheses; brackets show 95% confidence intervals.", "z", "z"),
+            ("Brackets show 95% confidence intervals.", "unknown", "unknown"),
+            ("Brackets show 95% confidence intervals. * p < 0.05.", "unknown", "unknown"),
+            ("Parentheses show 95% confidence intervals.", "ci", "ci"),
+        ] {
+            let text = format!("{table}\n\nNotes: {note}");
+            let tables = json!({"tables": extract(&text, "sections/s03.md")});
+            for (col, kind, uncertainty) in [("1", statistic, "0.1"), ("2", "ci", "[0.01, 0.05]"), ("3", negative, "-0.1")] {
+                let c = cell(&tables, "Table 2", "Growth", col).unwrap();
+                assert_eq!(c["unresolved"], false, "{note}: {c}");
+                assert_eq!(c["se"], uncertainty, "{note}: {c}");
+                assert_eq!(c["paren"], kind, "{note}: {c}");
+            }
+        }
     }
 
     #[test]

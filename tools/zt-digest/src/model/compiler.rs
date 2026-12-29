@@ -383,12 +383,19 @@ fn edit_base(card: &Value) -> Result<&str> {
     card["text"].as_str().context("Card read omitted the authored text needed to guard an edit")
 }
 
+const SPLIT_DERIVATION_PURPOSE: &str = "目的：待写。\n\n";
+
 fn check_split_skeleton_body(address: &str, current: &str, initial: &str, skeleton: &str) -> Result<bool> {
     let normalize = |body: &str| body.trim().replace("\r\n", "\n");
     let current = normalize(current);
-    if current == normalize(skeleton) {
+    let initial = normalize(initial);
+    let skeleton = normalize(skeleton);
+    if current == skeleton {
         Ok(false)
-    } else if current == normalize(initial) {
+    } else if current == initial
+        || initial.strip_prefix(SPLIT_DERIVATION_PURPOSE) == Some(current.as_str())
+        || skeleton.strip_prefix(SPLIT_DERIVATION_PURPOSE) == Some(current.as_str())
+    {
         Ok(true)
     } else {
         bail!("split Card {address} was modified outside split recovery; refusing to overwrite");
@@ -2596,6 +2603,82 @@ fn has_utf8_bom(path: &str) -> bool {
     matches!(file.read_exact(&mut prefix), Ok(()) if prefix == [0xEF, 0xBB, 0xBF])
 }
 
+fn staged_section_files(staging: &str, mut own: Vec<String>) -> Vec<String> {
+    if staging.is_empty() {
+        return own;
+    }
+    let mut rest: Vec<String> = std::fs::read_dir(std::path::Path::new(staging).join("sections"))
+        .map(|entries| entries.filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    rest.retain(|name| name.ends_with(".md") && name != "index.md" && !own.contains(name));
+    rest.sort();
+    own.extend(rest);
+    own
+}
+
+fn empirical_section_locator(staging: &str, tables: Option<&Value>) -> String {
+    let files = staged_section_files(staging, Vec::new());
+    if files.is_empty() {
+        return String::new();
+    }
+    let root = std::path::Path::new(staging);
+    let figures = util::read_json(root.join("figures.json")).unwrap_or_default();
+    let figures: HashMap<_, _> = list(&figures["figures"]).into_iter()
+        .filter_map(|figure| Some((figure["name"].as_str()?, figure))).collect();
+    let tables = tables.map(|tables| list(&tables["tables"])).unwrap_or_default();
+    let mut index = String::new();
+    for name in files {
+        let file = format!("sections/{name}");
+        let Ok(source) = std::fs::read_to_string(root.join(&file)) else { continue };
+        let heading = source.lines().map(|line| line.trim_start_matches('\u{feff}').trim_start())
+            .find_map(|line| line.starts_with('#').then(|| line.trim_start_matches('#').trim()))
+            .unwrap_or_default();
+        index += &format!("- `{file}` {heading}");
+
+        let mut locators = Vec::new();
+        let mut seen_figures = HashSet::new();
+        for (i, line) in source.lines().enumerate() {
+            let line = line.trim().trim_start_matches(['#', '*']).trim_start();
+            let mut labels: Vec<_> = crate::figures::labels(line).into_iter().take(1)
+                .map(|label| format!("图 {label}")).collect();
+            if let Some(figure) = crate::figures::image_name(line)
+                .and_then(|name| figures.get(name.as_str()).copied())
+            {
+                if let Some(label) = pipe(&figure["labels"]).first() {
+                    labels.push(format!("图 {}", s(label)));
+                }
+                if truthy(&figure["cite"]) {
+                    labels.push(s(&figure["cite"]));
+                }
+            }
+            locators.extend(labels.into_iter().filter(|label| seen_figures.insert(label.clone()))
+                .map(|label| (i + 1, label)));
+        }
+        let cached: Vec<_> = tables.iter().copied().filter(|table| s(&table["file"]).replace('\\', "/") == file).collect();
+        let extracted;
+        let table_rows = if cached.is_empty() {
+            extracted = super::tables::extract(&source, &file);
+            extracted.iter().collect()
+        } else {
+            cached
+        };
+        locators.extend(table_rows.into_iter().filter_map(|table| {
+            Some((table["line"].as_u64()? as usize, table["label"].as_str()?.to_string()))
+        }));
+        locators.sort_by_key(|(line, _)| *line);
+        if !locators.is_empty() {
+            let items: Vec<_> = locators.into_iter().map(|(line, label)| format!("{label}（第 {line} 行）")).collect();
+            index += &format!(" · {}", items.join("、"));
+        }
+        index += "\n";
+    }
+    if index.is_empty() {
+        return index;
+    }
+    format!("\n## 同书 `sections/` 只读定位\n\n暂存目录：`{staging}`\n\n仅在已附原文或表格不足时，只读查阅同书交叉引用的小节、表格或图。表号重复时先核对本组的表。\n\n{index}")
+}
+
 impl Compiler {
     /// The most numbered steps one Derivation part holds: zt-check holds a Model part to twice the
     /// base `MaxSteps` (`zt_check::core::loosen`, rule version 6). The base still goes to zt-check,
@@ -3242,7 +3325,7 @@ impl Compiler {
             "将下列工具调用数组一次传给 HELPER（`zt-digest call - -Allow \"<ALLOW 文件路径>\"`）。只提交需要修改的字段，例如只改标题时省略 body。\n\n",
             "```json\n[{\"tool\":\"edit_card\",\"arguments\":{\"at\":\"<分卡地址>\",\"body\":\"<完整正文>\",\"title\":\"<更正后的标题>\"}}]\n```\n\n",
             "改过卡时，用 CHECK 对改过的地址进行 `zt-check --addresses` 核对，直至 `faults: 0`。\n",
-            "对于无法解决的原书 OCR、脚本数字行、缺失原文或结构问题，将未解决卡数计入 open，并在 notes 说明。\n",
+            "无依据的数字（含无法核实的原书 OCR 或脚本数字行）、结构问题、缺卡、缺失原文或超出 ALLOW 范围的修复，均须计入 open（`open > 0`），并在 notes 说明。\n",
             "将一行 JSON 写入结果文件并回复同一行，其中 checked 是本次核对地址数，例如 `{\"checked\":1,\"fixed\":0,\"open\":0,\"notes\":\"\"}`。\n\n",
         );
         for ((address, card), source) in addresses.iter().zip(cards).zip(sources) {
@@ -3280,6 +3363,7 @@ impl Compiler {
         let tables = self.tables_of(model);
         text += &super::empirical::setting_text(&context, model, &|id| self.resolve(&json!(id), model), tables.as_ref())?;
         text += &appendix;
+        text += &empirical_section_locator(&self.run_folder(), tables.as_ref());
         Ok(text)
     }
 
@@ -4628,21 +4712,9 @@ impl Compiler {
             super::formal::is_deriving_part(part)
                 || super::formal::role(part) == Some(zt_check::formal::FormalRole::Argument)
         }) {
-            let mut cursor = part;
-            let mut visited = HashSet::new();
-            loop {
-                let parent = cursor["after"].as_str().filter(|id| !id.is_empty())
-                    .or_else(|| cursor["of"].as_str()).unwrap_or_default();
-                if parent.is_empty() || !visited.insert(ps::key(parent)) {
-                    break;
-                }
-                let Some(ancestor) = parts.iter().copied().find(|candidate| ps::eq(&s(&candidate["id"]), parent)) else { break };
-                if matches!(super::formal::role(ancestor), Some(zt_check::formal::FormalRole::Result | zt_check::formal::FormalRole::Benchmark)) {
-                    let address = self.resolve(&ancestor["id"], model)?;
-                    context.insert(&address, ancestor.clone());
-                    break;
-                }
-                cursor = ancestor;
+            if let Some(claim) = super::formal::owning_claim(part, &parts) {
+                let address = self.resolve(&claim["id"], model)?;
+                context.insert(&address, claim.clone());
             }
         }
         let mut addresses = self.review_dependencies(model, &Value::Null, &context)
@@ -5036,13 +5108,7 @@ impl Compiler {
                 // The group's own sections first (a label that repeats in another chapter resolves to the
                 // model's own table), then every other section of the book: a paper's empirical section
                 // often spans several groups (hansen2021demand: Tables 2-5 in s12-s15).
-                let mut names: Vec<String> = pipe(&summary["sections"]).into_iter().map(s).collect();
-                let mut rest: Vec<String> = std::fs::read_dir(ps::join(&staging, "sections"))
-                    .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect())
-                    .unwrap_or_default();
-                rest.retain(|n| n.ends_with(".md") && n != "index.md" && !names.contains(n));
-                rest.sort();
-                names.extend(rest);
+                let names = staged_section_files(&staging, pipe(&summary["sections"]).into_iter().map(s).collect());
                 let mut found = Vec::new();
                 for name in &names {
                     let rel = format!("sections\\{name}");
@@ -5071,13 +5137,7 @@ impl Compiler {
             } else if !concept_brief && !is_math_unit_structure(&st) && !staging.is_empty() {
                 // Formal model staged source inventory (docs/formal-models-proposal.md §8.3):
                 // deterministic extraction of display equations, \tag{n}, named statements, spans & hashes.
-                let mut names: Vec<String> = pipe(&summary["sections"]).into_iter().map(s).collect();
-                let mut rest: Vec<String> = std::fs::read_dir(ps::join(&staging, "sections"))
-                    .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect())
-                    .unwrap_or_default();
-                rest.retain(|n| n.ends_with(".md") && n != "index.md" && !names.contains(n));
-                rest.sort();
-                names.extend(rest);
+                let names = staged_section_files(&staging, pipe(&summary["sections"]).into_iter().map(s).collect());
                 let mut sec_texts: Vec<(String, String)> = Vec::new();
                 for name in &names {
                     let rel = format!("sections\\{name}");
@@ -5127,10 +5187,16 @@ impl Compiler {
             } else {
                 String::new()
             };
+            let dep_index = s(&summary["dependency_index"]);
+            let dependency_file = if dep_index.trim().is_empty() {
+                String::new()
+            } else {
+                format!("依赖索引: {dep_index}\n")
+            };
             util::write_text(
                 &job,
                 &format!(
-                    "# 简报任务：[[{model}]]\n\nHELPER: {}（只读：每条命令末尾加 -Allow \"{read_only}\"）\n上下文包: {context}\n简报文件: {brief}\n现在的层级: {level}{asked}\n分卡数: {}\n{extra_file}",
+                    "# 简报任务：[[{model}]]\n\nHELPER: {}（只读：每条命令末尾加 -Allow \"{read_only}\"）\n上下文包: {context}\n简报文件: {brief}\n现在的层级: {level}{asked}\n分卡数: {}\n{extra_file}{dependency_file}",
                     self.helper,
                     list(&st["parts"]).len(),
                 ),
@@ -5153,6 +5219,166 @@ impl Compiler {
     }
 
     /// A writer checks only its assigned cards. Other parts can still be skeletons at this point.
+    fn formal_job_hypotheses(&mut self, model: &str, st: &Value, plan: &Value) -> Result<BTreeSet<String>> {
+        use zt_check::formal::FormalRole;
+
+        let head_body = match st["head"]["body"].as_str() {
+            Some(body) => body.to_owned(),
+            None => s(&self.card(&json!(model))?["body"]),
+        };
+        let mut labels = super::formal::declared_hypotheses(&head_body, None);
+        let setting = s(&st["build"]["setting"]);
+        let mut assumptions = CiMap::new();
+        for part in list(&plan["parts"]) {
+            if super::formal::role(part) == Some(FormalRole::Assumption) {
+                let at = self.id_address(model, &s(&part["id"]));
+                if !at.is_empty() {
+                    assumptions.insert(&at, part);
+                }
+            }
+        }
+        for card in list(&st["parts"]) {
+            let at = s(&card["address"]);
+            let role = super::formal::role(card);
+            let assumption = assumptions.get(&at).copied()
+                .or_else(|| (role == Some(FormalRole::Assumption)).then_some(card));
+            if at.is_empty() || (at != setting && role != Some(FormalRole::Setting) && assumption.is_none()) {
+                continue;
+            }
+            let body = match card["body"].as_str() {
+                Some(body) => body.to_owned(),
+                None => s(&self.card(&json!(at))?["body"]),
+            };
+            labels.extend(super::formal::declared_hypotheses(&body, assumption));
+            if assumption.is_some() {
+                labels.extend(super::formal::declared_hypotheses("", Some(card)));
+            }
+        }
+        Ok(labels)
+    }
+
+    fn proof_result_hypotheses(
+        &mut self, st: &Value, address: &str, body: &str, planned_owner: Option<&str>,
+    ) -> Result<BTreeSet<String>> {
+        let results: Vec<&str> = list(&st["parts"]).into_iter().filter_map(|card| {
+            let at = card["address"].as_str().filter(|at| !at.is_empty())?;
+            (super::formal::role(card) == Some(zt_check::formal::FormalRole::Result)
+                || planned_owner.is_some_and(|owner| ps::eq(owner, at))).then_some(at)
+        }).collect();
+        let owner = planned_owner.and_then(|owner| results.iter().copied().find(|at| ps::eq(owner, at))).or_else(|| {
+            address.match_indices('|').rev().find_map(|(offset, _)| {
+                results.iter().copied().find(|at| ps::eq(at, &address[..offset]))
+            })
+        });
+        let links = zt_check::text::link_occurrences(body);
+        let mut labels = BTreeSet::new();
+        for at in results {
+            if !owner.is_some_and(|owner| ps::eq(owner, at)) && !links.iter().any(|link| {
+                link.form == zt_check::text::LinkForm::Ordinary && ps::eq(link.target, at)
+            }) {
+                continue;
+            }
+            let result = self.repair_card(st, at)?;
+            let statement = crate::math::body_section(&s(&result["body"]), "陈述");
+            labels.extend(super::formal::declared_hypotheses(&statement, None));
+        }
+        Ok(labels)
+    }
+
+    fn formal_job_proof_faults(
+        &mut self, model: &str, st: &Value, plan: &Value, cards: &[Value],
+        owned_ids: &CiMap<String>, source_review: &BTreeMap<String, Value>,
+    ) -> Result<Vec<String>> {
+        let mut faults = Vec::new();
+        let mut known_hypotheses = None;
+        let parts = list(&plan["parts"]);
+        let first_derivations: BTreeSet<String> = super::formal::plan_derivation_chains(plan).into_iter()
+            .filter_map(|chain| chain.into_iter().next()).collect();
+
+        // The split review may choose an intermediate endpoint. Only the final piece must
+        // still end at the original endpoint. A split without a cut leaves that intermediate open.
+        let m = self.m(model);
+        let main = strings(&m["main"]);
+        let mut split_from = CiMap::new();
+        let mut split_to = CiMap::new();
+        for piece in &parts {
+            let id = s(&piece["id"]);
+            if !m["added"][&id].is_object() || !super::formal::is_deriving_part(piece) {
+                continue;
+            }
+            let previous = piece["after"].as_str().filter(|id| !id.is_empty())
+                .or_else(|| main.iter().position(|at| at == &id).and_then(|i| i.checked_sub(1))
+                    .map(|i| main[i].as_str()));
+            if let Some(previous) = previous {
+                split_from.insert(&id, previous.to_string());
+                split_to.insert(previous, piece["from"].clone());
+            }
+        }
+
+        for card in cards {
+            let at = s(&card["address"]);
+            let Some(id) = owned_ids.get(&at) else { continue };
+            if card["filed"] == false || list(&st["build"]["order"]).iter().any(|row| {
+                row["line"] == "shared" && ps::eq(&s(&row["address"]), &at)
+            }) {
+                continue;
+            }
+            let Some(part) = parts.iter().copied().find(|part| ps::eq(&s(&part["id"]), id)) else { continue };
+            let Some(role) = super::formal::proof_role(part) else { continue };
+            let body = s(&card["body"]);
+            let mut part = part.clone();
+            if let Some(to) = split_to.get(id) {
+                part["to"] = to.clone();
+            }
+            if let Some(previous) = split_from.get(id) {
+                part["rests"] = plus(&part["rests"], [json!([previous, "接着上一步的结果"])]);
+            }
+            let first_side = ps::eq(&s(&part["line"]), "side") && first_derivations.contains(id);
+            let resolve = |reference: &str| {
+                let pieces = reference_pieces(&self.m(model)["ids"], &self.state["models"], reference);
+                if !pieces.is_empty() {
+                    return pieces;
+                }
+                self.resolve(&json!(reference), model).ok().filter(|at| {
+                    at.contains('/') && !at.chars().any(char::is_whitespace)
+                }).into_iter().collect()
+            };
+            let checks = super::formal::proof_body_faults(&part, role, &body, first_side, source_review.get(id), &resolve);
+            faults.extend(checks.into_iter().map(|fault| format!("{at}: {fault}")));
+
+            let cited = super::formal::cited_hypotheses(&body);
+            if !cited.is_empty() {
+                if known_hypotheses.is_none() {
+                    known_hypotheses = Some(self.formal_job_hypotheses(model, st, plan)?);
+                }
+                let known = known_hypotheses.as_ref().expect("loaded hypotheses");
+                let local = if role == zt_check::formal::FormalRole::Result {
+                    super::formal::declared_hypotheses(&crate::math::body_section(&body, "陈述"), None)
+                } else {
+                    let owner = super::formal::owning_claim(&part, &parts)
+                        .filter(|claim| super::formal::role(claim) == Some(zt_check::formal::FormalRole::Result))
+                        .map(|claim| self.resolve(&claim["id"], model)).transpose()?;
+                    self.proof_result_hypotheses(st, &at, &body, owner.as_deref().filter(|at| !at.is_empty()))?
+                };
+                for label in cited.difference(known).filter(|label| !local.contains(*label)) {
+                    faults.push(format!("{at}: 引用了未声明的假设 ({label})。请核对设定、陈述及其假设分卡。"));
+                }
+            }
+            for kind in ["proof_unbound", "result_unbound"] {
+                for fault in list(&st["build"][kind]).into_iter().filter(|f| ps::eq(&s(&f["address"]), &at)) {
+                    let fix = s(&fault["fix"]);
+                    let owner_unfinished = companion_role_target(kind, &fix).is_some_and(|owner| {
+                        list(&st["parts"]).into_iter().any(|card| card["address"] == owner && unwritten(card))
+                    });
+                    if !fix.is_empty() && !owner_unfinished {
+                        faults.push(format!("{at}: {kind} {fix}"));
+                    }
+                }
+            }
+        }
+        Ok(faults)
+    }
+
     fn validate_job(&mut self) -> Result<()> {
         let id = &self.p.job;
         let job = self.state["jobs"].get(id).with_context(|| format!("unknown model job {id}"))?;
@@ -5166,10 +5392,11 @@ impl Compiler {
         let plan = self.plan(&model)?;
         let mut st = self.model_of(&json!(model))?;
         let level = s(&plan["level"]);
-        let formal = super::formal::is_formal_model(&plan, is_math_unit_structure(&st));
+        let formal = super::formal::is_formal_model(&plan, is_math_unit_structure(&st) || truthy(&self.m(&model)["math_unit"]));
         let setting = s(&st["build"]["setting"]);
+        let effective = self.effective_proof_plan(&model, &plan);
         let mut owned_ids = CiMap::new();
-        for part in self.effective_plan_parts(&model, &plan) {
+        for part in list(&effective["parts"]) {
             let part_id = s(&part["id"]);
             let address = self.id_address(&model, &part_id);
             if !address.is_empty() && ps::is_in(&part_id, &assigned_ids) && !truthy(&part["take"]) {
@@ -5282,6 +5509,9 @@ impl Compiler {
             .filter(|d| d.blocking() && d.rule.starts_with('R'))
             .map(|d| d.line()));
 
+        if formal {
+            faults.extend(self.formal_job_proof_faults(&model, &st, &effective, &cards, &owned_ids, &source_review)?);
+        }
         // The close checks use the same plan and inventory, scoped here to the completed packet.
         st["parts"] = Value::Array(parts);
         let assigned = |address: &str| cards.iter().any(|card| ps::eq(&s(&card["address"]), address));
@@ -6468,7 +6698,7 @@ impl Compiler {
                 }
                 if continuing {
                     text += CR;
-                    text += &self.review_reread_text(&chunk_vec, &chunk_chains, &criteria)?;
+                    text += &self.review_reread_text(&chunk_vec, &chunk_chains, &criteria, self.p.changed && is_formal_model)?;
                     let claim_addrs: Vec<&String> = chunk_vec.iter().filter(|a| extra_claims.contains(a)).collect();
                     if !claim_addrs.is_empty() {
                         text += "\r\n## 要复核的结果与论证分卡\r\n\r\n";
@@ -6659,7 +6889,9 @@ impl Compiler {
 
     /// The job text of a review that continues a conversation: the reviewer must read the stored Cards
     /// back from the archive, because the conversation's memory may hold a body a fix or split replaced.
-    fn review_reread_text(&self, assigned: &[String], chains: &[(Vec<String>, String, String)], criteria: &[String]) -> Result<String> {
+    fn review_reread_text(
+        &self, assigned: &[String], chains: &[(Vec<String>, String, String)], criteria: &[String], bulk: bool,
+    ) -> Result<String> {
         let mut addresses = assigned.to_vec();
         let mut around: Vec<(&str, String)> = Vec::new();
         for (_, after, before) in chains {
@@ -6675,9 +6907,11 @@ impl Compiler {
                 addresses.push(at.clone());
             }
         }
-        let calls: Vec<Value> = addresses.iter()
-            .map(|at| json!({"tool": "get_card", "arguments": {"at": at}}))
-            .collect();
+        let calls = if bulk {
+            vec![json!({"tool": "get_cards", "arguments": {"addresses": addresses}})]
+        } else {
+            addresses.iter().map(|at| json!({"tool": "get_card", "arguments": {"at": at}})).collect()
+        };
         let batch = serde_json::to_string(&calls)?;
         let mut text = format!(
             "先运行以下命令，从档案读回待复核分卡和相关分卡的当前正文。不要凭记忆复核。\r\n\r\n```powershell\r\n@'\r\n{batch}\r\n'@ | zt-digest call -\r\n```\r\n",
@@ -6799,7 +7033,7 @@ impl Compiler {
             let title = format!("{}（{k}/{count}）", s(&card["title"]));
             let is_argument = zt_check::formal::role_of(&facet) == Some(zt_check::formal::FormalRole::Argument);
             let init_split_body = if derive {
-                "**思路**\n待写\n\n**起点**\n- 待写\n\n**步骤**\n待写\n\n**结果**\n待写\n\n**解读**\n待写".to_string()
+                format!("{SPLIT_DERIVATION_PURPOSE}**思路**\n待写\n\n**起点**\n- 待写\n\n**步骤**\n待写\n\n**结果**\n待写\n\n**解读**\n待写")
             } else if is_argument {
                 "目标：待写。\n\n**依据**\n- 待写\n\n**论证**\n待写\n\n**结论**\n待写".to_string()
             } else {
@@ -6840,7 +7074,7 @@ impl Compiler {
             // The position line of 思路 comes from Update-ChainLines once every new part exists.
             let start = if derive {
                 let inline_from = text::inline(&from);
-                format!("**思路**\n待写\n\n**起点**\n- 依赖上一步 [[{prev_address}]] 的结果：{inline_from}。\n\n**步骤**\n待写\n\n**结果**\n{to}\n\n**解读**\n待写")
+                format!("{SPLIT_DERIVATION_PURPOSE}**思路**\n待写\n\n**起点**\n- 依赖上一步 [[{prev_address}]] 的结果：{inline_from}。\n\n**步骤**\n待写\n\n**结果**\n{to}\n\n**解读**\n待写")
             } else if is_argument {
                 format!("目标：待写（接着 [[{prev_address}]] 确立后续结论）。\n\n**依据**\n- 依赖上一步 [[{prev_address}]]。\n\n**论证**\n待写\n\n**结论**\n待写")
             } else {
@@ -6851,6 +7085,9 @@ impl Compiler {
                 "line": if is_side { "side" } else { "main" },
                 "spec": format!("接着 [[{prev_address}]] 写。"),
             });
+            if derive && truthy(&cut(k - 2)) {
+                added_entry["from"] = cut(k - 2);
+            }
             if let Some(ref orig) = orig_part
                 && !orig["src"].is_null()
             {
@@ -9567,6 +9804,15 @@ mod tests {
             check("Edited by another writer").unwrap_err().to_string(),
             "split Card k/1|a was modified outside split recovery; refusing to overwrite"
         );
+        let purpose = "目的：待写。\n\n";
+        let initial_with_purpose = format!("{purpose}{initial}");
+        let start_with_purpose = format!("{purpose}{skeleton}");
+        let recover = |body| super::check_split_skeleton_body(address, body, &initial_with_purpose, &start_with_purpose);
+        assert!(recover(initial).unwrap());
+        assert!(recover(skeleton).unwrap());
+        assert!(recover(&initial_with_purpose).unwrap());
+        assert!(!recover(&start_with_purpose).unwrap());
+        assert!(recover("目的：解释机制。\n\nStarting point\nPlaceholder").is_err());
     }
 
     #[test]
@@ -10679,6 +10925,48 @@ mod tests {
     }
 
     #[test]
+    fn empirical_review_lists_same_book_sections_for_read_only_evidence() {
+        let work = tempfile::tempdir().unwrap();
+        let sections = work.path().join("sections");
+        std::fs::create_dir(&sections).unwrap();
+        for (file, heading, caption) in [
+            ("s01.md", "样本构造", "表 1：变量定义"),
+            ("s02.md", "基准规格", "表 2：基准估计"),
+            ("s03.md", "替代工具变量", "表 3：稳健性检验"),
+        ] {
+            let source = format!(
+                "## {heading}\n参见本书其他节及表 3。\n\n{caption}\n\n| 变量 | (1) |\n| --- | --- |\n| 样本 | 78001 |\n\n这段长正文只应在按需查阅时读到。\n"
+            );
+            std::fs::write(sections.join(file), source).unwrap();
+        }
+        let parts = [json!({"id": "A", "facet": "数据", "src": ["sections/s01.md:2"]})];
+        let mut compiler = packet_fixture(work.path(), "empirical", &parts);
+        let plan = compiler.plan(BUILD_HEAD).unwrap();
+        let packet = compiler.empirical_review_text(BUILD_HEAD, &plan, &parts, &["K/1|a|a".into()], None).unwrap();
+
+        for expected in [
+            "sections/s01.md", "样本构造", "表 1",
+            "sections/s02.md", "基准规格", "表 2",
+            "sections/s03.md", "替代工具变量", "表 3",
+        ] {
+            assert!(packet.contains(expected), "locator omitted {expected}: {packet}");
+        }
+        assert!(!packet.contains("78001") && !packet.contains("这段长正文只应在按需查阅时读到"), "{packet}");
+        assert!(packet.lines().any(|line| line.contains("只读")
+            && (line.contains("同书") || line.contains("本书"))
+            && ["查阅", "核对", "查证"].iter().any(|word| line.contains(*word))), "{packet}");
+        assert!(packet.replace(' ', "").contains("open>0"), "{packet}");
+        for (blocker, terms) in [
+            ("unsupported numbers", &["无依据", "无证据", "无原文支持", "数字无来源", "数字无从核实"][..]),
+            ("structural defects", &["结构问题", "结构缺陷", "结构错误"]),
+            ("missing cards", &["缺卡", "缺失卡片", "缺少卡片", "卡片缺失"]),
+            ("out-of-scope repairs", &["越权", "超出", "ALLOW 之外", "ALLOW 外"]),
+        ] {
+            assert!(terms.iter().any(|term| packet.contains(*term)), "missing {blocker}: {packet}");
+        }
+    }
+
+    #[test]
     fn empirical_receipt_rejects_open_ocr_numbers_reported_as_closed() {
         let one = ["K/1|a|a".to_owned()];
         let two = ["K/1|a|a".to_owned(), "K/1|a|b".to_owned()];
@@ -11284,6 +11572,132 @@ mod tests {
             assert!(error.contains("Plan") && error.contains("Job"), "{error}");
             assert_eq!(reads.get(), 0);
         }
+    }
+
+    #[test]
+    fn validate_job_reports_formal_proof_dependencies_endpoints_and_unknown_hypotheses() {
+        let work = tempfile::tempdir().unwrap();
+        let mut derivation = json!({"id": "B", "line": "side", "of": "R", "facet": "推导：倍增",
+            "title": "倍增关系的推导", "derive": true, "to": "$$y = 4$$"});
+        let setting = json!({"id": "A", "line": "main", "facet": "设定", "title": "基础参数"});
+        let result = json!({"id": "R", "line": "main", "facet": "结果：倍增", "title": "倍增关系"});
+        let mut compiler = packet_fixture(work.path(), "formal", &[setting.clone(), result.clone(), derivation.clone()]);
+        let at = "K/1|a|b|1";
+        compiler.state["models"][BUILD_HEAD]["ids"] = json!({"A": "K/1|a|a", "B": at, "R": "K/1|a|b"});
+        compiler.state["models"][BUILD_HEAD]["main"] = json!(["A", "R"]);
+        compiler.state["models"][BUILD_HEAD]["derive"] = json!(["B"]);
+        let live = live_packet_archive(&mut compiler, json!({
+            "head": {"address": BUILD_HEAD, "title": "倍增模型", "body": "**陈述**\n- (H1) 基础参数为正。"},
+            "level": "formal",
+            "parts": [
+                {"address": "K/1|a|a", "facet": "设定", "title": "基础参数", "body": "**设定**\n- (H1) $x = 2$。"},
+                {"address": at, "facet": "推导：倍增", "title": "倍增关系的推导", "body": "待写"},
+                {"address": "K/1|a|b", "facet": "结果：倍增", "title": "倍增关系", "body": "**陈述**\n倍增量为 $y = 4$。"},
+            ],
+            "build": {"level": "formal", "setting": "K/1|a|a", "order": [
+                {"address": "K/1|a|a", "line": "main"}, {"address": "K/1|a|b", "line": "main"},
+                {"address": at, "line": "side"},
+            ]},
+        }));
+        let derive = compiler.new_job(BUILD_HEAD, "d", vec![json!("B")], "", "").unwrap();
+        let fill = compiler.new_job(BUILD_HEAD, "f", vec![json!("B")], "", "").unwrap();
+        let plan_path = std::path::PathBuf::from(compiler.dir(BUILD_HEAD)).join("plan.json");
+        let body = |start: &str, endpoint: &str| format!(
+            "目的：求出倍增量。\n\n**思路**\n把参数代入倍增关系。\n\n**起点**\n- {start}\n\n**步骤**\n1. 将基础参数代入 $y = 2x$。\n   说明：倍增关系把参数乘以二。\n\n**结果**\n$$y = {endpoint}$$\n\n**解读**\n倍增量由基础参数决定。"
+        );
+        let validate = |compiler: &mut super::Compiler, start: &str, endpoint: &str, job: &super::Value| {
+            live.borrow_mut()["parts"][1]["body"] = json!(body(start, endpoint));
+            validation_output(compiler, job)
+        };
+        let write_plan = |compiler: &mut super::Compiler, part: &super::Value| {
+            let plan = json!({"model": BUILD_HEAD, "level": "formal", "parts": [setting, result, part]});
+            std::fs::write(&plan_path, plan.to_string()).unwrap();
+            compiler.plans.clear();
+        };
+        let mut missed = Vec::new();
+
+        // A first Side derivation can start from either an explicit formula or a rests-on Card.
+        derivation["from"] = json!("$x = 2$");
+        write_plan(&mut compiler, &derivation);
+        let from_only = validate(&mut compiler, "基础参数满足 $x = 2$。", "4", &derive);
+        assert_eq!(from_only.lines().last(), Some("faults: 0"), "{from_only}");
+        let missing_from = validate(&mut compiler, "基础参数为正。", "4", &derive);
+        if !missing_from.lines().any(|line| line.contains(at) && line.replace(' ', "").contains("x=2")
+            && (line.contains("起点") || line.contains("from")))
+        {
+            missed.push(("missing planned starting equation", missing_from));
+        }
+
+        derivation.as_object_mut().unwrap().remove("from");
+        derivation["rests"] = json!([["A", "以基础参数为前提"]]);
+        write_plan(&mut compiler, &derivation);
+        let start = "依赖 [[K/1|a|a]]：基础参数满足 $x = 2$。";
+        let rests_only = validate(&mut compiler, start, "4", &derive);
+        assert_eq!(rests_only.lines().last(), Some("faults: 0"), "{rests_only}");
+
+        for (fault, report, reference, labels) in [
+            ("missing rests-on Link", validate(&mut compiler, "基础参数满足 $x = 2$。", "4", &derive), "K/1|a|a", &["起点", "依赖", "rests"][..]),
+            ("wrong endpoint", validate(&mut compiler, start, "6", &derive), "y=4", &["结果", "终点", "endpoint", "`to`"]),
+            ("unknown hypothesis", validate(&mut compiler, "依赖 [[K/1|a|a]]：由 (H9) 得 $x = 2$。", "4", &derive), "H9", &["假设", "hypothesis", "hypotheses"]),
+        ] {
+            if !report.lines().any(|line| line.contains(at) && line.replace(' ', "").contains(reference)
+                && labels.iter().any(|label| line.to_lowercase().contains(*label)))
+            {
+                missed.push((fault, report));
+            }
+        }
+        derivation["from"] = json!("$x = 2$");
+        write_plan(&mut compiler, &derivation);
+        for valid in ["基础参数满足 $x = 2$。", "依赖 [[K/1|a|a]]：基础参数给出倍增关系的起点。"] {
+            let report = validate(&mut compiler, valid, "4", &derive);
+            assert_eq!(report.lines().last(), Some("faults: 0"), "{report}");
+        }
+        live.borrow_mut()["parts"][1]["body"] = json!("待写");
+        let unfinished_fill = validation_output(&mut compiler, &fill);
+        assert_eq!(unfinished_fill.lines().last(), Some("faults: 0"), "{unfinished_fill}");
+        assert!(missed.is_empty(), "missing pre-R1 proof diagnostics: {missed:?}");
+    }
+
+    #[test]
+    fn validate_job_resolves_hypotheses_from_the_owning_or_cited_result() {
+        let work = tempfile::tempdir().unwrap();
+        let owner = "K/1|a|a";
+        let other = "K/1|a|b";
+        let first = "K/1|a|a|1";
+        let continuation = "K/1|a|a|2";
+        let citing = "K/1|a|b|1";
+        let parts = [
+            json!({"id": "R", "line": "main", "facet": "结果：倍增"}),
+            json!({"id": "Q", "line": "main", "facet": "结果：边界"}),
+            json!({"id": "D", "line": "side", "of": "R", "facet": "推导：倍增", "derive": true}),
+            json!({"id": "E", "line": "side", "after": "D", "facet": "推导：倍增", "derive": true}),
+            json!({"id": "F", "line": "side", "of": "Q", "facet": "推导：倍增", "derive": true}),
+        ];
+        let mut compiler = packet_fixture(work.path(), "formal", &parts);
+        compiler.state["models"][BUILD_HEAD]["ids"] = json!({"R": owner, "Q": other, "D": first, "E": continuation, "F": citing});
+        compiler.state["models"][BUILD_HEAD]["main"] = json!(["R", "Q"]);
+        compiler.state["models"][BUILD_HEAD]["derive"] = json!(["D", "E", "F"]);
+        let body = "目的：求出倍增量。\n\n**思路**\n把参数代入倍增关系。\n\n**起点**\n- 由 (H1) 得 $x = 2$。\n\n**步骤**\n1. 将参数代入 $y = 2x$。\n   说明：倍增关系把参数乘以二。\n\n**结果**\n$$y = 4$$\n\n**解读**\n倍增量由基础参数决定。";
+        let citing_body = body.replace("由 (H1) 得", &format!("见 [[{owner}]] 的 (H1)，得"));
+        let live = live_packet_archive(&mut compiler, json!({
+            "head": {"address": BUILD_HEAD, "title": "倍增模型", "body": "本模型研究倍增关系。"},
+            "level": "formal",
+            "parts": [
+                {"address": owner, "facet": "结果：倍增", "body": "**陈述**\n- (H1) 基础参数为二。"},
+                {"address": other, "facet": "结果：边界", "body": "**陈述**\n- (H9) 边界参数为零。"},
+                {"address": first, "facet": "推导：倍增", "title": "倍增关系的推导", "body": body},
+                {"address": continuation, "facet": "推导：倍增", "title": "倍增关系的推导", "body": body},
+                {"address": citing, "facet": "推导：倍增", "title": "倍增关系的推导", "body": citing_body},
+            ],
+            "build": {"level": "formal"},
+        }));
+        let job = compiler.new_job(BUILD_HEAD, "d", vec![json!("D"), json!("E"), json!("F")], "", "").unwrap();
+        let valid = validation_output(&mut compiler, &job);
+        assert_eq!(valid.lines().last(), Some("faults: 0"), "{valid}");
+
+        live.borrow_mut()["parts"][2]["body"] = json!(body.replace("(H1)", "(H9)"));
+        let invalid = validation_output(&mut compiler, &job);
+        assert!(invalid.lines().any(|line| line.starts_with(first) && line.contains("未声明的假设 (H9)")), "{invalid}");
     }
 
     #[test]
@@ -12395,14 +12809,41 @@ mod tests {
         let calls = serde_json::from_str::<Vec<serde_json::Value>>(batch);
         assert!(calls.is_ok(), "invalid batch JSON {calls:?}:\n{batch}");
         let calls = calls.unwrap();
-        assert_eq!(calls.len(), expected.len(), "{calls:?}");
-        let addresses: std::collections::BTreeSet<&str> = calls.iter().map(|call| {
-            assert_eq!(call["tool"], "get_card", "{call}");
-            call["arguments"]["at"].as_str().expect("get_card address")
-        }).collect();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["tool"], "get_cards", "{calls:?}");
+        let batch_addresses = calls[0]["arguments"]["addresses"].as_array().expect("get_cards addresses");
+        assert_eq!(batch_addresses.len(), expected.len(), "{calls:?}");
+        let addresses: std::collections::BTreeSet<&str> = batch_addresses.iter()
+            .map(|at| at.as_str().expect("get_cards address")).collect();
         assert_eq!(addresses, expected.iter().copied().collect::<std::collections::BTreeSet<_>>());
         assert!(!text.contains("<地址>"), "{text}");
         assert!(!text.contains("这次复核接着你写这些分卡的对话"), "{text}");
+    }
+
+    #[test]
+    fn changed_formal_review_uses_one_bulk_reread_for_cards_neighbors_and_criteria() {
+        let work = tempfile::tempdir().unwrap();
+        let mut compiler = selective_review_fixture(work.path(), true);
+        compiler.state["rereview"] = json!(["K/1|a#D1", "K/1|a#A"]);
+        compiler.step_review(selective_review_model).unwrap();
+        let jobs = compiler.last_out.as_ref().unwrap()["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        let job = &jobs[0];
+        let file = job["files"].as_array().unwrap().last().unwrap().as_str().unwrap();
+        let text = std::fs::read_to_string(file).unwrap().replace("\r\n", "\n");
+        let (command, _) = text.split_once("\n'@ | zt-digest call -").expect("live reread command");
+        let (_, batch) = command.rsplit_once("\n@'\n").expect("reread here-string");
+        let calls: Vec<super::Value> = serde_json::from_str(batch).unwrap();
+
+        assert_eq!(job["addresses"], json!(["K/1|a|d", "K/1|a|a"]));
+        assert_eq!(calls.len(), 1, "expected one bulk read: {calls:?}");
+        assert_eq!(calls[0]["tool"], "get_cards", "{calls:?}");
+        let addresses = calls[0]["arguments"]["addresses"].as_array().expect("bulk addresses");
+        let expected = ["K/1|a|d", "K/1|a|a", "K/1|a|s", "K/1|a|r", "K/1|a|c"];
+        assert_eq!(addresses.len(), expected.len(), "{calls:?}");
+        for address in expected {
+            assert!(addresses.iter().any(|at| at.as_str() == Some(address)), "missing {address}: {calls:?}");
+        }
     }
 
     #[test]
@@ -12833,6 +13274,147 @@ mod tests {
         p2.strict_audit = false;
         let mut c2 = super::new_compiler(p2, test_docs(), "-MaxExplainSentences 2".into(), "--max-steps 5".into(), "h".into(), None, true).unwrap();
         assert!(c2.step_split().is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn step_split_writes_purpose_before_idea_in_both_new_derivation_bodies() {
+        const TEST: &str = "model::compiler::tests::step_split_writes_purpose_before_idea_in_both_new_derivation_bodies";
+        const WORK: &str = "ZT_DIGEST_SPLIT_TEST_WORK";
+        const EXE: &str = "ZT_DIGEST_SPLIT_TEST_EXE";
+        const MCP: &str = "ZT_DIGEST_SPLIT_TEST_MCP";
+        const FIRST: &str = "K/1|a|a";
+        const SECOND: &str = "K/1|a|b";
+        let Some(work) = std::env::var_os(WORK).map(std::path::PathBuf::from) else {
+            // Keep the stand-in MCP executable scoped to this test's subprocess.
+            let work = tempfile::tempdir().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            #[cfg(windows)]
+            let (name, script) = ("split-mcp.cmd", format!("@echo off\r\nset \"{MCP}=1\"\r\n\"%{EXE}%\" --exact {TEST} --nocapture\r\n"));
+            #[cfg(unix)]
+            let (name, script) = ("split-mcp", format!("#!/bin/sh\nexport {MCP}=1\nexec \"${EXE}\" --exact {TEST} --nocapture\n"));
+            let shim = work.path().join(name);
+            std::fs::write(&shim, script).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let output = std::process::Command::new(&exe).args(["--exact", TEST, "--nocapture"])
+                .env(WORK, work.path()).env(EXE, &exe).env_remove(MCP).env("ZT_CHECK_ZT", shim)
+                .output().unwrap();
+            assert!(output.status.success(), "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(work.path().join("split-created.json").is_file(), "split fixture never created a Card");
+            return;
+        };
+
+        let initial_file = work.join("split-created.json");
+        if std::env::var_os(MCP).is_some() {
+            use std::io::{self, BufRead, Write};
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout).unwrap();
+            stdout.flush().unwrap();
+            let mut cards = std::collections::BTreeMap::new();
+            for line in io::stdin().lock().lines() {
+                let request: super::Value = serde_json::from_str(&line.unwrap()).unwrap();
+                let Some(id) = request.get("id") else { continue };
+                let params = &request["params"];
+                let args = &params["arguments"];
+                let result = match (request["method"].as_str(), params["name"].as_str()) {
+                    (Some("initialize"), _) => json!({"serverInfo": {"name": "split-fixture"}}),
+                    (Some("tools/call"), Some("apply_batch")) => {
+                        let items = args["items"].as_array().unwrap();
+                        let mut receipts = Vec::new();
+                        for item in items {
+                            let mut card = item["arguments"].clone();
+                            let (address, card_id) = match item["tool"].as_str() {
+                                Some("edit_card") => {
+                                    card = crate::util::read_json(work.join("split-anchor.json")).unwrap();
+                                    (FIRST, "original")
+                                }
+                                Some("create_successor") => (SECOND, "split"),
+                                _ => panic!("unexpected split write: {item}"),
+                            };
+                            card["address"] = json!(address);
+                            card["card_id"] = json!(card_id);
+                            card["workspace"] = json!("agent");
+                            if address == SECOND {
+                                card["text"] = card["body"].clone();
+                            std::fs::write(&initial_file, card.to_string()).unwrap();
+                            }
+                            receipts.push(json!({"op_key": item["op_key"], "client_ref": item["client_ref"], "replayed": false,
+                                "result": {"address": address, "card_id": card_id, "after_fingerprint": crate::calls::authored_fingerprint(&card)}}));
+                            cards.insert(address, card);
+                        }
+                        json!({"structuredContent": {"results": receipts}})
+                    }
+                    (Some("tools/call"), Some("get_cards")) => {
+                        let rows: Vec<_> = args["addresses"].as_array().unwrap().iter()
+                            .map(|at| &cards[at.as_str().unwrap()]).collect();
+                        json!({"structuredContent": {"cards": rows, "missing": [], "complete": true,
+                            "archive_revision": 1, "archive_identity": {"id": "split-fixture"}}})
+                    }
+                    _ => panic!("unexpected split MCP request: {request}"),
+                };
+                writeln!(stdout, "{}", json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
+                stdout.flush().unwrap();
+            }
+            return;
+        }
+
+        let parts = [json!({"id": "D", "line": "main", "facet": "推导：倍增", "title": "倍增关系",
+            "derive": true, "from": "$x = 2$", "to": "$$y = 4$$"})];
+        let mut compiler = packet_fixture(&work, "formal", &parts);
+        compiler.p.step = "split".into();
+        compiler.p.need = format!("{FIRST}=2");
+        compiler.state["models"][BUILD_HEAD]["ids"] = json!({"D": FIRST});
+        compiler.state["models"][BUILD_HEAD]["main"] = json!(["D"]);
+        compiler.state["models"][BUILD_HEAD]["derive"] = json!(["D"]);
+
+        let original = "目的：求出倍增量。\n\n**思路**\n先代入基础参数。\n\n**结果**\n$$y = 4$$";
+        let anchor = json!({"address": FIRST, "card_id": "original", "direct": null, "type": "model",
+            "facet": "推导：倍增", "title": "倍增关系", "body": original, "text": original});
+        std::fs::write(work.join("split-anchor.json"), anchor.to_string()).unwrap();
+        let updated = std::rc::Rc::new(std::cell::RefCell::new(super::Value::Null));
+        let live_body = updated.clone();
+        let created = initial_file.clone();
+        compiler.archive_call = Some(Box::new(move |tool, args| {
+            let head = json!({"address": BUILD_HEAD, "title": "倍增模型", "body": "求参数的倍增量。"});
+            let second = || -> anyhow::Result<super::Value> {
+                let mut card = crate::util::read_json(&created)?;
+                if live_body.borrow().is_string() {
+                    card["body"] = live_body.borrow().clone();
+                    card["text"] = card["body"].clone();
+                }
+                Ok(card)
+            };
+            match tool {
+                "get_card" if args["at"] == FIRST => Ok(anchor.clone()),
+                "get_card" if args["at"] == SECOND => second(),
+                "get_card" if args["at"] == BUILD_HEAD => Ok(head),
+                "get_model" => Ok(json!({"head": head, "level": "formal", "parts": [anchor, second()?],
+                    "build": {"order": [], "chains": []}})),
+                "edit_card" if args["at"] == SECOND => {
+                    *live_body.borrow_mut() = args["body"].clone();
+                    Ok(json!({"address": SECOND}))
+                }
+                _ => panic!("unexpected split archive call: {tool} {args}"),
+            }
+        }));
+
+        assert_eq!(compiler.step_split().unwrap(), 0);
+        assert_eq!(compiler.state["models"][BUILD_HEAD]["main"], json!(["D", "D~2"]));
+        let initial = crate::util::read_json(&initial_file).unwrap();
+        let start = updated.borrow();
+        let start = start.as_str().expect("split wrote a start body");
+        assert!(start.contains("[[K/1|a|a]]") && start.contains("$$y = 4$$"), "{start}");
+        let purpose_then_idea = |body: &str| {
+            let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+            lines.next() == Some("目的：待写。") && lines.next() == Some("**思路**")
+        };
+        assert!(purpose_then_idea(initial["body"].as_str().unwrap()) && purpose_then_idea(start),
+            "expected purpose before idea in the creation and start bodies\ncreation: {}\nstart:\n{start}", initial["body"]);
     }
 
     #[test]

@@ -820,11 +820,12 @@ pub(crate) struct CardIdentityRow {
 }
 
 pub(crate) fn card_identity_rows(conn: &Connection) -> Result<Vec<CardIdentityRow>> {
+    let annotate = |error| annotate_sqlite_read(conn, "card_identity_rows", error);
     let mut stmt = conn.prepare(
         "SELECT row_id, location, citation_key, is_topic, is_lit, bibtex, text, workspace,
                 card_type, model_facet, model_emphasis, model_level, hub_level, math_form
            FROM cards ORDER BY row_id",
-    )?;
+    ).map_err(&annotate)?;
     let rows = stmt
         .query_map([], |row| {
             Ok(CardIdentityRow {
@@ -843,8 +844,8 @@ pub(crate) fn card_identity_rows(conn: &Connection) -> Result<Vec<CardIdentityRo
                 hub_level: row.get(12)?,
                 math_form: row.get(13)?,
             })
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        }).map_err(&annotate)?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(annotate)?;
     Ok(rows)
 }
 
@@ -1462,30 +1463,102 @@ thread_local! {
     pub(crate) static CARD_TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn annotate_sqlite_read(conn: &Connection, operation: &str, error: rusqlite::Error) -> anyhow::Error {
+    let rusqlite::Error::SqliteFailure(code, _) = &error else { return error.into() };
+    if code.code != rusqlite::ErrorCode::DiskFull {
+        return error.into();
+    }
+
+    let database = conn.path().filter(|path| !path.is_empty());
+    let temp = conn.pragma_query_value(None, "temp_store_directory", |row| row.get::<_, String>(0))
+        .ok().filter(|path| !path.is_empty()).map(PathBuf::from);
+    #[cfg(unix)]
+    let temp = temp.or_else(|| std::env::var_os("SQLITE_TMPDIR").filter(|path| !path.is_empty()).map(PathBuf::from));
+    let temp = temp.unwrap_or_else(std::env::temp_dir);
+    let free_space = |path: Option<&Path>| {
+        path.and_then(available_disk_bytes).map_or_else(|| "unavailable".into(), |bytes| format!("{bytes} bytes"))
+    };
+    let diagnostics = format!(
+        "{operation}: SQLite extended error code {} (SQLITE_FULL), database path {}, \
+         database volume available space {}, temp directory {}, temp volume available space {}",
+        code.extended_code,
+        database.unwrap_or("(no database file)"),
+        free_space(database.and_then(|path| Path::new(path).parent())),
+        temp.display(),
+        free_space(Some(&temp)),
+    );
+    anyhow::Error::new(error).context(diagnostics)
+}
+
+#[cfg(windows)]
+fn available_disk_bytes(directory: &Path) -> Option<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "GetDiskFreeSpaceExW"]
+        fn get_disk_free_space(directory: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+
+    let directory = std::path::absolute(directory).ok()?;
+    let mut wide: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    if !wide.ends_with(&[u16::from(b'\\')]) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(0);
+    let mut available = 0;
+    // The directory is NUL-terminated, and Windows permits null pointers for the unused outputs.
+    let ok = unsafe { get_disk_free_space(wide.as_ptr(), &mut available, ptr::null_mut(), ptr::null_mut()) };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(unix)]
+fn available_disk_bytes(directory: &Path) -> Option<u64> {
+    let directory = std::path::absolute(directory).ok()?;
+    let output = std::process::Command::new("df").arg("-Pk").arg(directory).env("LC_ALL", "C").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let table = String::from_utf8_lossy(&output.stdout);
+    let row: Vec<_> = table.lines().nth(1)?.split_whitespace().collect();
+    // In POSIX format the three numeric columns before capacity are total, used, and available.
+    let columns = row.windows(4).find(|columns| columns[3].ends_with('%')
+        && columns[..3].iter().all(|value| value.parse::<i64>().is_ok()))?;
+    (columns[2].parse::<i64>().ok()?.max(0) as u64).checked_mul(1024)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn available_disk_bytes(_directory: &Path) -> Option<u64> {
+    None
+}
+
 pub(crate) fn load_cards(conn: &Connection) -> Result<Vec<Card>> {
     #[cfg(test)]
     CARD_TEXT_READS.with(|count| count.set(count.get() + 1));
+    let annotate = |error| annotate_sqlite_read(conn, "load_cards", error);
     let mut stmt = conn.prepare(
         "SELECT row_id, COALESCE(location, citation_key), citation_key,
                 is_topic, is_lit, bibtex, text, workspace, card_type, model_facet, model_emphasis, model_level, hub_level, math_form, term_name
          FROM cards ORDER BY COALESCE(location, citation_key)",
-    )?;
-    let rows = stmt.query_map([], card_from_row)?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Into::into)
+    ).map_err(&annotate)?;
+    let rows = stmt.query_map([], card_from_row).map_err(&annotate)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(annotate)
 }
 
 /// Every Card's address (a Location, or a Citation key for a Literature Card), without reading any
 /// text: what the Location planners need (S2, #230).
 pub(crate) fn addresses(conn: &Connection) -> Result<BTreeSet<String>> {
     // Both columns are UNIQUE, so each half reads its own index and no Card text is touched.
+    let annotate = |error| annotate_sqlite_read(conn, "addresses", error);
     let mut stmt = conn.prepare_cached(
         "SELECT location FROM cards WHERE location IS NOT NULL
          UNION ALL SELECT citation_key FROM cards WHERE citation_key IS NOT NULL",
-    )?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-    rows.collect::<std::result::Result<BTreeSet<_>, _>>()
-        .map_err(Into::into)
+    ).map_err(&annotate)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(&annotate)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(annotate)
 }
 
 pub(crate) fn last_segment(location: &str) -> &str {
@@ -3811,6 +3884,78 @@ pub(crate) fn count_rewritten_links(conn: &Connection, mapping: &BTreeMap<String
             .count;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod sqlite_error_tests {
+    use super::*;
+
+    #[test]
+    fn p4_12_load_cards_preserves_sqlite_full_with_diagnostics_and_no_stdout() -> Result<()> {
+        const ROOT_ENV: &str = "ZT_P412_SQLITE_TEST_ROOT";
+        const TEST: &str = "archive::sqlite_error_tests::p4_12_load_cards_preserves_sqlite_full_with_diagnostics_and_no_stdout";
+        const BEGIN: &str = "BEGIN load_cards stdout";
+        const END: &str = "END load_cards stdout";
+
+        let Some(root) = std::env::var_os(ROOT_ENV).map(PathBuf::from) else {
+            let root = tempfile::tempdir()?;
+            let scratch = root.path().join("sqlite-scratch");
+            fs::create_dir(&scratch)?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(ROOT_ENV, root.path())
+                .env("TMPDIR", &scratch).env("TMP", &scratch).env("TEMP", &scratch)
+                .output()?;
+            let stdout = String::from_utf8(output.stdout)?;
+            let stdout = stdout.replace("\r\n", "\n");
+            let during_read = stdout.split_once(&format!("{BEGIN}\n"))
+                .and_then(|(_, rest)| rest.split_once(&format!("{END}\n")))
+                .unwrap_or_else(|| panic!("child did not reach load_cards: {stdout}\n{}", String::from_utf8_lossy(&output.stderr)))
+                .0;
+            assert_eq!(during_read, "", "archive diagnostics wrote to stdout");
+            assert!(output.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return Ok(());
+        };
+
+        let conn = open_db(&root)?;
+        // Fail inside SQLite's row read without exhausting the filesystem or changing global limits.
+        let full = rusqlite::ffi::SQLITE_FULL;
+        conn.create_scalar_function("fixture_full", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            move |_| -> rusqlite::Result<String> { Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(full), None)) })?;
+        conn.execute_batch(
+            "CREATE TEMP VIEW cards AS SELECT
+                1 AS row_id, '1' AS location, NULL AS citation_key,
+                1 AS is_topic, 0 AS is_lit, NULL AS bibtex, fixture_full() AS text,
+                'agent' AS workspace, 'idea' AS card_type, NULL AS model_facet,
+                NULL AS model_emphasis, NULL AS model_level, NULL AS hub_level,
+                NULL AS math_form, NULL AS term_name;",
+        )?;
+        let original = conn.query_row("SELECT fixture_full()", [], |row| row.get::<_, String>(0))
+            .expect_err("fixture must reach SQLite's error path");
+        assert!(matches!(&original, rusqlite::Error::SqliteFailure(code, _) if code.extended_code == full));
+
+        println!("{BEGIN}");
+        io::stdout().flush()?;
+        let result = load_cards(&conn);
+        println!("{END}");
+        io::stdout().flush()?;
+
+        let error = result.expect_err("archive read must surface SQLITE_FULL");
+        let source = error.chain().find_map(|cause| cause.downcast_ref::<rusqlite::Error>());
+        assert!(matches!(source, Some(rusqlite::Error::SqliteFailure(code, _)) if code.extended_code == full),
+            "lost the original SQLite error: {error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains(&original.to_string()), "lost the original SQLite message: {message}");
+        let lower = message.to_ascii_lowercase();
+        assert!(lower.contains("load_cards") || lower.contains("load cards"), "missing failing operation: {message}");
+        assert!(lower.lines().any(|line| line.contains("extended") && line.split(|c: char| !c.is_ascii_digit()).any(|n| n == "13")),
+            "missing SQLite extended error code 13: {message}");
+        assert!(message.contains(db_path(&root).to_str().unwrap()), "missing database path: {message}");
+        let temp = std::env::temp_dir();
+        assert!(message.contains(temp.to_str().unwrap().trim_end_matches(['/', '\\'])), "missing temp directory: {message}");
+        assert!(["available", "free", "space"].iter().any(|word| lower.contains(*word)), "missing space diagnostics: {message}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

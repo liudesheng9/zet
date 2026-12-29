@@ -28,7 +28,7 @@ use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 const INSTRUCTION: &str = "dsh-cited-card-instructions.zh.md";
@@ -397,7 +397,7 @@ fn reference_number(book: &Book, row: &Value) -> Option<String> {
 
 /// The sentence carrying the citation, clipped around the occurrence if the sentence is long.
 fn citation_excerpt(line: &str, reference: Option<&str>, surname: &[String], year: &str) -> String {
-    let anchor = reference
+    let mut anchor = reference
         .and_then(|number| cited::bracket_reference_span(line, number))
         .or_else(|| {
             let date = cited::cited_year_span(line, year);
@@ -411,6 +411,12 @@ fn citation_excerpt(line: &str, reference: Option<&str>, surname: &[String], yea
             name.or(date)
         })
         .unwrap_or(0..0);
+    static PAGE_QUALIFIER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*[)）]?\s*[,，]?\s*(?:pp?\.\s*\d+(?:\s*[-–—]\s*\d+)?|第\s*\d+\s*页)[)）]?").unwrap()
+    });
+    if let Some(page) = PAGE_QUALIFIER.find(&line[anchor.end..]) {
+        anchor.end += page.end();
+    }
     let mut start = 0;
     let mut end = line.len();
     for boundary in SENTENCE_END.find_iter(line) {
@@ -436,9 +442,10 @@ fn citation_excerpt(line: &str, reference: Option<&str>, surname: &[String], yea
     format!("{left}{}{right}", excerpt.trim())
 }
 
-/// Render each original line once, in discovery rank order.
+/// Render at most six ranked excerpts, pairing adjacent English and Chinese hits in each slot.
 fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discovery: &Value) {
     let candidates = discovery["candidates"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let is_weak = |hit: &Value| matches!(hit["match"].as_str(), Some("surname" | "weak" | "year_mismatch"));
     let mut missing_line = false;
     let mut seen = HashSet::new();
     let hits: Vec<_> = candidates.iter()
@@ -446,47 +453,113 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
             let number = hit["line"].as_u64().and_then(|n| usize::try_from(n).ok())
                 .filter(|&n| n > 0 && n <= book.lines.len());
             missing_line |= number.is_none();
-            number.filter(|&n| seen.insert(n)).map(|n| (n, hit["match"] == "surname"))
+            number.filter(|&n| seen.insert(n)).map(|n| (n, is_weak(hit), hit["observed_year"].as_str()))
         })
         .collect();
-    if hits.is_empty() {
-        text.push_str("没有找到候选行。请在全书原文中检索本条文献。\n\n");
-        return;
-    }
-
     let year = pstr(row, "year");
     let reference = reference_number(book, row);
+    let surname = cited::surname_tokens(&pstr(row, "surname"));
+    let unparseable = discovery["parsed"] == false || row["parsed"] == false || surname.is_empty();
+    let truncated = discovery["truncated"] == true || candidates.len() >= cited::MAX_CANDIDATES || missing_line;
     let ambiguous = discovery["ambiguous"] == true
-        || candidates.iter().any(|hit| hit["match"] == "surname")
-        || (!year.is_empty() && hits.iter().any(|&(n, _)| {
+        || candidates.iter().any(is_weak)
+        || (!year.is_empty() && hits.iter().any(|&(n, _, _)| {
             let line = &book.lines[n - 1].1;
             !cited::cites_year(line, &year)
                 && !reference.as_deref().is_some_and(|num| names_bracket_ref(line, num))
         }));
-    if candidates.len() >= cited::MAX_CANDIDATES || missing_line {
+    if unparseable {
+        text.push_str("本条文献的作者姓氏缺失或无法解析。请用题名或编号补查。\n");
+    }
+    if truncated {
         text.push_str("候选行已截断或部分行号无法读取。请在全书原文中补查本条文献。\n");
     }
     if ambiguous {
         text.push_str("候选行有歧义。请在全书原文中核实本条文献的指代。\n");
     }
-
-    let surname = cited::surname_tokens(&pstr(row, "surname"));
-    text.push_str("候选行摘录：\n");
-    for &(number, surname_only) in hits.iter().take(MAX_EXCERPTS) {
-        let excerpt = citation_excerpt(
-            &book.lines[number - 1].1, reference.as_deref(), &surname,
-            if surname_only { "" } else { year.as_str() },
-        );
-        text.push_str(&format!("- 第 {number} 行：{excerpt}\n"));
+    if hits.is_empty() {
+        if !unparseable && !truncated && !ambiguous {
+            if year.is_empty() && reference.is_none() {
+                text.push_str("本条文献缺少年份，也没有找到候选行。请用题名或作者补查。\n");
+            } else {
+                text.push_str("没有找到候选行。请在全书原文中检索本条文献。\n");
+            }
+        }
+        text.push('\n');
+        return;
     }
-    if hits.len() > MAX_EXCERPTS {
-        let index = hits[MAX_EXCERPTS..].iter().map(|&(number, surname_only)| {
-            let tier = if surname_only { "surname" } else { "strong" };
+
+    let observed_years: HashMap<_, _> = hits.iter().filter_map(|&(number, weak, observed)| {
+        let observed = observed.or_else(|| {
+            weak.then(|| cited::near_citation_year(&book.lines[number - 1].1, &surname, &year)).flatten()
+        })?;
+        Some((number, observed))
+    }).collect();
+    let mut disagreements = BTreeMap::<&str, Vec<String>>::new();
+    for &(number, _, _) in &hits {
+        if let Some(&observed) = observed_years.get(&number) {
+            disagreements.entry(observed).or_default().push(number.to_string());
+        }
+    }
+    for (observed, lines) in disagreements {
+        text.push_str(&format!("第 {} 行的年份或后缀与书目不符（书目 {year}，原文 {observed}）。\n", lines.join("、")));
+    }
+
+    let tiers: HashMap<_, _> = hits.iter().map(|&(number, weak, _)| (number, weak)).collect();
+    let mut shown = HashSet::new();
+    let excerpt = |number: usize, weak: bool| {
+        let date = observed_years.get(&number).copied().unwrap_or(if weak { "" } else { year.as_str() });
+        citation_excerpt(&book.lines[number - 1].1, reference.as_deref(), &surname, date)
+    };
+    text.push_str("候选行摘录：\n");
+    let mut slots = 0;
+    for &(number, weak, _) in &hits {
+        if shown.contains(&number) {
+            continue;
+        }
+        let partner = bilingual_partner(&book.lines, number, |other| {
+            tiers.get(&other) == Some(&weak) && !shown.contains(&other)
+                && observed_years.get(&number) == observed_years.get(&other)
+        });
+        text.push_str(&format!("- 第 {number} 行：{}\n", excerpt(number, weak)));
+        shown.insert(number);
+        if let Some(partner) = partner {
+            text.push_str(&format!("  第 {partner} 行：{}\n", excerpt(partner, weak)));
+            shown.insert(partner);
+        }
+        slots += 1;
+        if slots == MAX_EXCERPTS {
+            break;
+        }
+    }
+    if hits.len() > shown.len() {
+        let index = hits.iter().filter(|(number, _, _)| !shown.contains(number)).map(|&(number, weak, _)| {
+            let tier = if weak { "surname" } else { "strong" };
             format!("{number}:{tier}")
         }).collect::<Vec<_>>().join(", ");
         text.push_str(&format!("其余候选行索引：{index}\n"));
     }
     text.push('\n');
+}
+
+fn bilingual_partner(
+    lines: &[(usize, String, bool)],
+    number: usize,
+    eligible: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let language = |line: &str| {
+        static HAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Han}").unwrap());
+        let han = HAN.find_iter(line).count();
+        let latin = line.bytes().filter(u8::is_ascii_alphabetic).count();
+        han.cmp(&latin)
+    };
+    let source = language(&lines[number - 1].1);
+    let next = lines[number..].iter().find(|(_, line, _)| !line.trim().is_empty());
+    let previous = lines[..number - 1].iter().rev().find(|(_, line, _)| !line.trim().is_empty());
+    [next, previous].into_iter().flatten().find_map(|(other, line, _)| {
+        (eligible(*other) && source != std::cmp::Ordering::Equal && language(line) == source.reverse())
+            .then_some(*other)
+    })
 }
 
 /// One writer job's file: the works, the source path, the candidate windows, the Term spellings. A
@@ -1365,6 +1438,54 @@ mod tests {
     }
 
     #[test]
+    fn writer_jobs_align_bilingual_citations_without_spending_two_excerpt_slots() {
+        let english = "Smith (2014a) reports an effect only in rural markets.";
+        let chinese = "Smith（2014a）报告的效应仅限农村市场。";
+        let remaining = [130, 135, 140, 145, 150, 155];
+        for translation_line in [126, 127] {
+            let mut lines = vec![String::new(); 160];
+            lines[0] = "# Results".into();
+            lines[124] = english.into();
+            lines[translation_line - 1] = chinese.into();
+            for line in remaining {
+                lines[line - 1] = format!("Smith (2014a) supplies a separate observation at marker {line}.");
+            }
+            lines[159] = "The authors also discuss Smith without naming a work.".into();
+            let candidates: Vec<_> = [125, translation_line].into_iter().chain(remaining).chain([160])
+                .map(|line| {
+                    let mut hit = json!({"line": line, "heading": "Results", "anchor": null, "text": lines[line - 1]});
+                    if line == 160 {
+                        hit["match"] = json!("surname");
+                    }
+                    hit
+                }).collect();
+            let plan = json!({"list": "paper2026/1|a", "rows": [{
+                "row": 1, "id": "smith2014a", "entry": "Smith (2014a). Market effects.",
+                "surname": "Smith", "year": "2014a", "candidates": candidates,
+            }]});
+            let book = cited_job_book(&lines.join("\n"), plan["rows"].clone());
+            let job = json!({"id": "t001", "rows": [1]});
+            let text = job_file(&cited_job_params(), &book, &plan, &job, None, false);
+            let excerpt_section = text.split_once("候选行摘录：").unwrap().1;
+            let (excerpt_text, tail) = excerpt_section.split_once("其余候选行索引：").unwrap();
+            let entries: Vec<_> = excerpt_text.trim_start().strip_prefix("- ").unwrap()
+                .trim_end().split("\n- ").collect();
+            assert_eq!(entries.len(), 6, "{text}");
+            let pair = entries[0];
+            assert!(pair.contains(english) && pair.contains(chinese), "one entry must preserve both qualified excerpts: {text}");
+            for number in [125, translation_line] {
+                let coordinate = Regex::new(&format!(r"(?:^|[^0-9]){number}(?:[^0-9]|$)")).unwrap();
+                assert!(coordinate.is_match(pair), "missing line {number} from the aligned entry: {pair}");
+            }
+            assert!(text.contains("全书原文：book.md"), "missing source for English verification: {text}");
+            for (entry, line) in entries[1..].iter().zip(remaining) {
+                assert!(entry.contains(format!("marker {line}.").as_str()), "excerpt rank changed: {text}");
+            }
+            assert_eq!(tail.lines().next().unwrap().trim(), "155:strong, 160:surname", "{text}");
+        }
+    }
+
+    #[test]
     fn writer_job_files_mark_empty_truncated_and_ambiguous_discovery_rows() {
         let source = (1..=61)
             .map(|line| format!("Jones (2000) supplies observation {line}.\n"))
@@ -1395,6 +1516,62 @@ mod tests {
             let (_, rest) = text.split_once(start.as_str()).expect("job row");
             let row_text = rest.split("\n### ").next().unwrap().split("\n## ").next().unwrap();
             assert!(labels.iter().any(|label| row_text.contains(*label)), "missing discovery status in row {row}:\n{row_text}");
+        }
+    }
+
+    #[test]
+    fn empty_candidate_windows_distinguish_uncited_unparseable_ambiguous_and_unreadable_rows() {
+        let book = cited_job_book("# Results\nNo references are named here.\n", json!([]));
+        let uncited = json!({
+            "entry": "Lee (2001). Prices.", "surname": "Lee", "year": "2001",
+            "parsed": true, "candidates": [],
+        });
+        let diagnostics = |row: &Value| {
+            let mut text = String::new();
+            write_candidate_windows(&mut text, &book, row, row);
+            text
+        };
+        let empty = diagnostics(&uncited);
+        let uncited_labels = ["没有找到候选", "无候选", "未发现引用", "未找到引用", "未见引用"];
+        assert!(uncited_labels.iter().any(|label| empty.contains(*label)), "{empty}");
+
+        let unparseable = json!({
+            "entry": "The Economist. Special issue (2001).", "surname": "", "year": "2001",
+            "parsed": false, "candidates": [],
+        });
+        let mut ambiguous = uncited.clone();
+        ambiguous["ambiguous"] = json!(true);
+        let mut unreadable = uncited;
+        unreadable["candidates"] = json!([{"line": 999}]);
+        for (row, labels) in [
+            (&unparseable, &["解析", "作者缺失", "缺少姓氏", "无姓氏"][..]),
+            (&ambiguous, &["歧义", "待消歧", "不确定"][..]),
+            (&unreadable, &["截断", "无法读取", "超出范围"][..]),
+        ] {
+            let text = diagnostics(row);
+            assert!(labels.iter().all(|label| !empty.contains(*label)), "a parsed uncited row got a warning: {empty}");
+            assert!(labels.iter().any(|label| text.contains(*label)), "missing diagnostic for {row}: {text}");
+            assert!(!text.contains("候选行摘录："), "there are no readable excerpts: {text}");
+        }
+    }
+
+    #[test]
+    fn candidate_windows_explain_year_and_suffix_disagreements() {
+        for (expected, observed) in [("1991", "1992"), ("2014a", "2014b")] {
+            let mention = format!("Smith ({observed}) reports different estimates.");
+            let source = format!("# Results\n{mention}\n");
+            let book = cited_job_book(&source, json!([]));
+            let row = json!({
+                "entry": format!("Smith ({expected}). Bargaining."), "surname": "Smith",
+                "year": expected, "parsed": true,
+                "candidates": [{"line": 2, "match": "surname", "text": mention}],
+            });
+            let mut text = String::new();
+            write_candidate_windows(&mut text, &book, &row, &row);
+            let labels = ["歧义", "年份不符", "年份不同", "年份不一致", "后缀不符", "后缀不同"];
+            assert!(labels.iter().any(|label| text.contains(*label)), "missing warning: {text}");
+            assert!(text.contains(expected) && text.contains(observed),
+                "the warning and its evidence must expose both dates ({expected} vs {observed}): {text}");
         }
     }
 

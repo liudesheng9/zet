@@ -31,7 +31,7 @@ paths:
   - "scripts/verify-release.ps1"
   - "scripts/release-live.ps1"
 synced: cbd3c82ebe3b
-updated: 2026-12-19
+updated: 2026-12-29
 ---
 
 # Service, CLI and storage
@@ -52,7 +52,7 @@ This block is the `zt` binary's front door and its storage base. It parses every
 |---|---|
 | Entry points | `main()` / `run()` in `src/main.rs` (every `zt` command line); `zt __daemon <root> <run-id>` (`cmd_daemon`, the service process); `zt __boot` (`cmd_boot`, run by `zt-boot`); `main()` in `src/bin/zt-boot.rs` (the sign-in command); `autostart::run` in `src/autostart.rs`; `dump::run` in `src/dump.rs`; `shutdown::watch` in `src/shutdown.rs` |
 | Key files | `src/main.rs` — command dispatch, config, daemon lifecycle, shell command handlers, and editor orchestration |
-| | `src/archive.rs` — SQLite initialization and connections, archive paths, edit lock, Location rules, Card reads and writes, and structural write helpers |
+| | `src/archive.rs` — SQLite initialization and connections, archive paths, edit lock, Location rules, Card reads and writes (annotating `SQLITE_FULL` Error 13 read failures with extended error code, failing operation, db path, temp dir, and available volume space without writing to stdout, `P4.12`), and structural write helpers |
 | | `src/tree_lock.rs` — the four Tree Lock tables, `zt_authored_fp`/`zt_tree_root` connection functions, the six triggers, plans, seals, integrity checks and the application gate |
 | | `src/shutdown.rs` — keeps the daemon alive until `zt down` or until Windows ends the session (hidden `ztDaemon` window) |
 | | `src/autostart.rs` — `zt autostart [on\|off]`, the HKCU Run key value, `autostart.log` |

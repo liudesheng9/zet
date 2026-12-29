@@ -344,8 +344,51 @@ pub(crate) fn control_char_faults(text: &str) -> Vec<String> {
     faults
 }
 
-/// Validate the decoded authored input before any call in the list can commit.
+/// Validate the call envelope without restricting the MCP tool registry.
+fn preflight_call_schema(calls: &[Value]) -> Result<()> {
+    for (index, call) in calls.iter().enumerate() {
+        let call = call.as_object().with_context(|| format!("call {index}: expected a JSON object"))?;
+        let tool = call.get("tool")
+            .and_then(Value::as_str)
+            .filter(|tool| !tool.trim().is_empty())
+            .with_context(|| format!(r#"call {index}: "tool" must be a nonempty string"#))?;
+        let replacement = match tool {
+            "read_card" => Some("get_card"),
+            "update_card" => Some("edit_card"),
+            "write_card" => Some("edit_card or create_successor"),
+            "get_cards_batch" => Some("get_cards"),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            bail!("call {index}: unknown tool `{tool}`. Use {replacement} instead.");
+        }
+        let arguments = call.get("arguments");
+        if arguments.is_none()
+            && let Some(field) = ["args", "params", "input", "payload"]
+                .into_iter()
+                .find(|field| call.contains_key(*field))
+        {
+            bail!(r#"call {index}: use "arguments" instead of "{field}""#);
+        }
+        if let Some(field) = [
+            "at", "address", "addresses", "body", "title", "text", "facet", "type",
+            "query", "tree", "before", "after", "to", "into",
+        ]
+        .into_iter()
+        .find(|field| call.contains_key(*field))
+        {
+            bail!(r#"call {index}: move top-level "{field}" inside "arguments""#);
+        }
+        if arguments.is_some_and(|value| !value.is_object()) {
+            bail!(r#"call {index}: "arguments" must be a JSON object"#);
+        }
+    }
+    Ok(())
+}
+
+/// Validate call envelopes and decoded authored text before any call in the list can commit.
 fn preflight_call_text(calls: &[Value]) -> Result<()> {
+    preflight_call_schema(calls)?;
     for (index, call) in calls.iter().enumerate() {
         let args = &call["arguments"];
         let fields = ["title", "body", "text", "bibtex", "facet", "term"]
@@ -410,7 +453,7 @@ fn run_calls(
     }
     for (i, call) in calls.iter().enumerate().skip(options.from) {
         let call_tool = call["tool"].as_str().unwrap_or_default().to_string();
-        let mut arguments = match resolve_refs(call.get("arguments").filter(|a| !a.is_null()).unwrap_or(&json!({})), &resolved) {
+        let mut arguments = match resolve_refs(call.get("arguments").unwrap_or(&json!({})), &resolved) {
             Ok(a) => a,
             Err(error) => fail!(i, error),
         };
@@ -1280,6 +1323,17 @@ pub(crate) fn authored_fingerprint(card: &Value) -> String {
 
 /// `zt-digest call` (the Literature scope) and `zt-digest open-call` (the open scope).
 pub fn cli(argv: &[String], open: bool) -> Result<i32> {
+    if argv.iter().any(|arg| arg == "--help" || arg == "-h" || arg.eq_ignore_ascii_case("-Help")) {
+        let command = if open { "open-call" } else { "call" };
+        util::print_lines(&[
+            format!("Usage: zt-digest {command} <file|-> [-Allow <file>]"),
+            format!("       zt-digest {command} -Tool <name> [-Json <object>] [-Allow <file>]"),
+            "Pass a JSON call object or an array of calls. Use - to read from stdin.".into(),
+            r#"[{"tool":"get_card","arguments":{"at":"<address>"}}]"#.into(),
+            "Read with get_card, get_cards, or get_model. Write with edit_card. Use -Allow to scope writes.".into(),
+        ])?;
+        return Ok(0);
+    }
     let a = Args::parse(
         argv,
         &["File", "From", "Addresses", "Log", "Allow", "Beneath", "Moves", "SrcLog", "Tool", "Json", "OperationPrefix", "ConceptGate"],
@@ -1311,6 +1365,7 @@ pub fn cli(argv: &[String], open: bool) -> Result<i32> {
             one => vec![one],
         }
     };
+    preflight_call_schema(&calls)?;
     if a.flag("CheckOnly") && !a.has("OperationPrefix") {
         bail!("CheckOnly requires OperationPrefix and a receipt-owned Link draft");
     }
@@ -1366,17 +1421,55 @@ pub fn cli(argv: &[String], open: bool) -> Result<i32> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn call_help_flags_print_the_canonical_json_schema() {
+        let mut failures = Vec::new();
+        for flag in ["--help", "-h", "-Help"] {
+            let capture = util::begin_capture(util::DEFAULT_CAPTURE_CAP);
+            let outcome = cli(&[flag.into()], false);
+            let output = capture.finish();
+            if !matches!(&outcome, Ok(0))
+                || !output.stdout.to_ascii_lowercase().contains("usage")
+                || !output.stdout.contains(r#""tool""#)
+                || !output.stdout.contains(r#""arguments""#)
+            {
+                failures.push(format!("{flag}: returned {outcome:?}, output {output:?}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "expected help with the call schema:\n{}",
+            failures.join("\n")
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn decoded_call_preflight_rejects_corruption_before_any_edit() {
+        with_preflight_test_mcp(
+            "calls::tests::decoded_call_preflight_rejects_corruption_before_any_edit",
+            check_decoded_write_batches,
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn call_batch_preflight_rejects_malformed_calls_before_any_edit() {
+        with_preflight_test_mcp(
+            "calls::tests::call_batch_preflight_rejects_malformed_calls_before_any_edit",
+            check_call_batch_schema,
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    fn with_preflight_test_mcp(test: &str, check_batches: fn(&std::path::Path)) {
         const ROOT: &str = "ZT_DIGEST_PREFLIGHT_TEST_ROOT";
-        const TEST: &str = "calls::tests::decoded_call_preflight_rejects_corruption_before_any_edit";
         if let Some(root) = std::env::var_os(ROOT) {
             let root = std::path::PathBuf::from(root);
             if std::env::var_os("ZT_DIGEST_PREFLIGHT_TEST_MCP").is_some() {
                 record_preflight_test_edits(&root.join("edits.jsonl"));
             } else {
-                check_decoded_write_batches(&root);
+                check_batches(&root);
             }
             return;
         }
@@ -1385,11 +1478,11 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         #[cfg(windows)]
         let (name, script) = ("preflight-mcp.cmd", format!(
-            "@echo off\r\nset \"ZT_DIGEST_PREFLIGHT_TEST_MCP=1\"\r\n\"%ZT_DIGEST_PREFLIGHT_TEST_EXE%\" --exact {TEST} --nocapture\r\n"
+            "@echo off\r\nset \"ZT_DIGEST_PREFLIGHT_TEST_MCP=1\"\r\n\"%ZT_DIGEST_PREFLIGHT_TEST_EXE%\" --exact {test} --nocapture\r\n"
         ));
         #[cfg(unix)]
         let (name, script) = ("preflight-mcp", format!(
-            "#!/bin/sh\nexport ZT_DIGEST_PREFLIGHT_TEST_MCP=1\nexec \"$ZT_DIGEST_PREFLIGHT_TEST_EXE\" --exact {TEST} --nocapture\n"
+            "#!/bin/sh\nexport ZT_DIGEST_PREFLIGHT_TEST_MCP=1\nexec \"$ZT_DIGEST_PREFLIGHT_TEST_EXE\" --exact {test} --nocapture\n"
         ));
         let shim = root.path().join(name);
         std::fs::write(&shim, script).unwrap();
@@ -1401,7 +1494,7 @@ mod tests {
 
         // Set the MCP executable only in the subprocess. The rest of the test suite keeps its own environment.
         let output = std::process::Command::new(&exe)
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env(ROOT, root.path())
             .env("ZT_DIGEST_PREFLIGHT_TEST_EXE", &exe)
             .env_remove("ZT_DIGEST_PREFLIGHT_TEST_MCP")
@@ -1417,20 +1510,33 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
-    fn check_decoded_write_batches(root: &std::path::Path) {
+    fn run_preflight_batch(
+        root: &std::path::Path,
+        batch: &str,
+    ) -> (Result<i32>, util::CapturedOutput, Vec<Value>) {
         let file = root.join("calls.json");
         let log = root.join("edits.jsonl");
         let argv = ["-File".to_string(), file.to_str().unwrap().to_string()];
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&file, batch).unwrap();
+        let capture = util::begin_capture(util::DEFAULT_CAPTURE_CAP);
+        let outcome = cli(&argv, false);
+        let output = capture.finish();
+        let edits = std::fs::read_to_string(&log).unwrap();
+        let edits = edits.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (outcome, output, edits)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn check_decoded_write_batches(root: &std::path::Path) {
         let first = r#"{"at":"K/1","body":"First edit."}"#;
         let run_batch = |second: &str| {
-            std::fs::write(&log, "").unwrap();
             let batch = format!(
                 "[\n\t{{\"tool\":\"edit_card\",\"arguments\":{first}}},\n\t{{\"tool\":\"edit_card\",\"arguments\":{second}}}\n]\n"
             );
-            std::fs::write(&file, batch).unwrap();
-            let outcome = cli(&argv, false);
-            let edits = std::fs::read_to_string(&log).unwrap();
-            let edits: Vec<Value> = edits.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let (outcome, _, edits) = run_preflight_batch(root, &batch);
             (outcome, edits)
         };
 
@@ -1465,6 +1571,84 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
+    fn check_call_batch_schema(root: &std::path::Path) {
+        let valid = json!([
+            {"tool": "list_workspaces"},
+            {"tool": "list_workspaces", "arguments": {}},
+            {"tool": "append_card", "arguments": {"at": "K/1", "text": "Appended paragraph."}}
+        ]);
+        let (outcome, output, edits) = run_preflight_batch(root, &valid.to_string());
+        assert!(matches!(&outcome, Ok(0)), "valid batch returned {outcome:?}: {output:?}");
+        assert_eq!(edits, [json!({
+            "at": "K/1", "base": "# Test card\n\nOriginal paragraph.",
+            "body": "Original paragraph.\n\nAppended paragraph."
+        })]);
+
+        let first = json!({"tool": "edit_card", "arguments": {"at": "K/1", "body": "First edit."}});
+        let cases: [(&str, Value, &[&str]); 7] = [
+            (
+                "args key",
+                json!({"tool": "edit_card", "args": {"at": "K/2"}}),
+                &["arguments", "1"],
+            ),
+            (
+                "top-level payload",
+                json!({"tool": "edit_card", "at": "K/2", "body": "x"}),
+                &["arguments"],
+            ),
+            (
+                "read alias",
+                json!({"tool": "read_card", "arguments": {"at": "K/2"}}),
+                &["read_card", "get_card"],
+            ),
+            (
+                "write alias",
+                json!({"tool": "update_card", "arguments": {"at": "K/2", "body": "x"}}),
+                &["update_card", "edit_card"],
+            ),
+            (
+                "array arguments",
+                json!({"tool": "edit_card", "arguments": []}),
+                &["arguments"],
+            ),
+            (
+                "string arguments",
+                json!({"tool": "edit_card", "arguments": "x"}),
+                &["arguments"],
+            ),
+            (
+                "null arguments",
+                json!({"tool": "get_card", "arguments": null}),
+                &["1", "arguments", "JSON", "object"],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (case, second, expected) in cases {
+            let batch = json!([&first, second]).to_string();
+            let (outcome, output, edits) = run_preflight_batch(root, &batch);
+            let diagnostic = match &outcome {
+                Ok(_) => format!("{}\n{}", output.stdout, output.stderr),
+                Err(error) => format!("{error:#}\n{}\n{}", output.stdout, output.stderr),
+            };
+            let missing = expected.iter().any(|word| {
+                !diagnostic
+                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .any(|part| part == *word)
+            });
+            if matches!(&outcome, Ok(0)) || !edits.is_empty() || missing {
+                failures.push(format!(
+                    "{case}: expected a refusal mentioning {expected:?} before any edit, returned {outcome:?}, edits {edits:?}, diagnostic {diagnostic:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "batch schema preflight failed:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[cfg(any(unix, windows))]
     fn record_preflight_test_edits(log: &std::path::Path) {
         use std::io::{self, BufRead, Write};
         let mut edits = std::fs::OpenOptions::new().append(true).open(log).unwrap();
@@ -1476,13 +1660,34 @@ mod tests {
             let result = match request["method"].as_str() {
                 Some("initialize") => json!({"serverInfo": {"version": "test"}}),
                 Some("tools/call") => {
-                    assert_eq!(request["params"]["name"], "edit_card");
+                    let tool = request["params"]["name"].as_str().unwrap();
                     let arguments = &request["params"]["arguments"];
-                    writeln!(edits, "{arguments}").unwrap();
-                    json!({
-                        "structuredContent": {"address": arguments["at"]},
-                        "content": [{"type": "text", "text": "edited"}]
-                    })
+                    match tool {
+                        "edit_card" if arguments["at"].is_string() && arguments["body"].is_string() => {
+                            writeln!(edits, "{arguments}").unwrap();
+                            json!({
+                                "structuredContent": {"address": arguments["at"]},
+                                "content": [{"type": "text", "text": "edited"}]
+                            })
+                        }
+                        "get_card" if arguments["at"] == "K/1" => json!({
+                            "structuredContent": {
+                                "body": "Original paragraph.",
+                                "text": "# Test card\n\nOriginal paragraph."
+                            }
+                        }),
+                        "list_workspaces" if arguments == &json!({}) => {
+                            json!({"structuredContent": {"workspaces": ["human", "agent"]}})
+                        }
+                        _ => {
+                            let reply = json!({"jsonrpc": "2.0", "id": id, "error": {
+                                "code": -32602, "message": format!("unsupported call: {tool}")
+                            }});
+                            writeln!(stdout, "{reply}").unwrap();
+                            stdout.flush().unwrap();
+                            continue;
+                        }
+                    }
                 }
                 method => panic!("unexpected MCP method {method:?}"),
             };
