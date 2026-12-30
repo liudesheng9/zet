@@ -219,6 +219,13 @@ function scripted(t) {
  * row symbol β_R) belongs to that row, not to this one. */
 const usesSymbol = (body, sym, longer = []) => {
   const want = symbolTokens(sym)
+  // A row symbol that is only an upright name ($\mathrm{SQ}$, $\operatorname{NEUT}$) has no tokens, since
+  // tokens() drops upright text: find the same name written upright in a formula.
+  const upright = /^\s*\\(?:mathrm|operatorname)\s*\{\s*([A-Za-z][A-Za-z0-9]*)\s*\}\s*$/.exec(sym)
+  if (!want.length && upright) {
+    const re = new RegExp(String.raw`\\(?:mathrm|operatorname)\s*\{\s*${upright[1]}\s*\}`)
+    return formulas(body).some((f) => re.test(f))
+  }
   if (!want.length || (want.length === 1 && isDecor(want[0]))) return false
   const over = longer.map(symbolTokens).filter((o) => o.length > want.length && want.every((w, k) => o[k] === w))
   for (const f of formulas(body)) {

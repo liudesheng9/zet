@@ -176,6 +176,13 @@ test('unused and first: a notation row names symbols some model card uses, and i
   assert.deepEqual(r.first.map((f) => [f.symbol, f.listed, f.reads]), [['\\bar Z', P, P + '|b']])
 })
 
+test('unused: a row whose symbol is only an upright name ($\\mathrm{SQ}$) is used where a formula writes that name upright', () => {
+  const note = NOTE + '\n| $\\mathrm{SQ}$ | 现状份额 | [[' + P + '|b]] |\n| $\\mathrm{ASQ}$ | 不再使用 | [[' + P + '|b]] |'
+  const r = strict(good.map((r) => r[0] === P + '|a' ? [r[0], r[1], r[2], note] : r[0] === P + '|b' ? [r[0], r[1], r[2], r[3] + '\n份额 $\\mathrm{SQ}=a+b$。'] : r))
+  assert.deepEqual(r.unused.map((f) => f.symbol), ['\\mathrm{ASQ}'])
+  assert.deepEqual(r.first.filter((f) => f.symbol.includes('SQ')), [])
+})
+
 test('format: 起点 first, then 设定 (假设 for an assumption), then 说明; no local symbol or term table; no 依赖 outside 起点; title names the kind', () => {
   const rows = good.map((r) => {
     if (r[0] === P + '|b') return [r[0], r[1], '技术与资本', '**起点**\n- 依赖 [[' + P + ']] 的设定。\n\n资本总量为 $\\bar Z$。\n\n依赖 [[' + P + ']]：工人。\n\n| 符号 | 含义 |\n| --- | --- |\n| $\\bar Z$ | 资本 |']
