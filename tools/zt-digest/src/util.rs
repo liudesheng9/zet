@@ -145,17 +145,42 @@ pub fn write_text(path: impl AsRef<Path>, text: &str) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Replace a file atomically, allowing a short Windows sharing or access denial to clear.
+pub fn replace_file_retry(src: &Path, dst: &Path) -> Result<()> {
+    let mut result = std::fs::rename(src, dst);
+    for delay_ms in [10, 20, 40, 80, 160] {
+        let Err(error) = &result else { break };
+        let transient = cfg!(windows)
+            && (error.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(error.raw_os_error(), Some(5 | 32)));
+        if !transient {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        result = std::fs::rename(src, dst);
+    }
+    result.with_context(|| format!("replace {} with {}", dst.display(), src.display()))
+}
+
 /// Complete UTF-8 evidence publication, preserving the old file on a refused replacement.
 pub(crate) fn write_atomic(path: impl AsRef<Path>, text: &str) -> Result<()> {
     let path = path.as_ref();
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+    // Create a regular file so the Windows temporary attribute cannot follow the rename.
+    let mut temporary = tempfile::Builder::new().make_in(parent, |path| {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.create_new(true).write(true).open(path)
+    })
         .with_context(|| format!("create temporary artifact for {}", path.display()))?;
     temporary.write_all(text.as_bytes())?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|e| e.error)
-        .with_context(|| format!("atomically publish artifact {}", path.display()))?;
-    Ok(())
+    let temporary = temporary.into_temp_path();
+    replace_file_retry(&temporary, path)
 }
 
 /// Appends UTF-8 text (the file is made when missing).

@@ -237,9 +237,10 @@ pub(crate) fn create_successor_tx_with_meta(
     meta: &CreateMeta,
     text: &str,
 ) -> Result<(String, crate::gate::Accepted)> {
-    create_successor_tx_cached(conn, access, kind, at, meta, text, None)
+    create_successor_tx_cached(conn, access, kind, at, meta, text, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_successor_tx_cached(
     conn: &Connection,
     access: Access,
@@ -247,6 +248,7 @@ fn create_successor_tx_cached(
     at: &str,
     meta: &CreateMeta,
     text: &str,
+    verified_quotes: Option<&Value>,
     cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(String, crate::gate::Accepted)> {
     let parent = crate::load_card(conn, at)?;
@@ -264,8 +266,8 @@ fn create_successor_tx_cached(
             crate::next_side_successor(conn, &parent.address, &BTreeSet::new())?
         }
     };
-    let accepted = crate::archive::insert_card_tx_with_meta_cached(
-        conn, &location, false, parent.workspace, meta, text, cache,
+    let accepted = crate::archive::insert_card_tx_with_quotes_cached(
+        conn, &location, false, parent.workspace, meta, text, verified_quotes, cache,
     )?;
     Ok((location, accepted))
 }
@@ -289,9 +291,10 @@ pub(crate) fn create_side_before_tx_with_term(
         term: term_name.map(str::to_owned),
         ..CreateMeta::default()
     };
-    create_side_before_tx_with_meta(conn, access, at, before, &meta, text, None, None)
+    create_side_before_tx_with_meta(conn, access, at, before, &meta, text, None, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_side_before_tx_with_meta(
     conn: &Connection,
     access: Access,
@@ -299,20 +302,25 @@ fn create_side_before_tx_with_meta(
     before: &str,
     meta: &CreateMeta,
     text: &str,
+    verified_quotes: Option<&Value>,
     changes: Option<&mut Changes>,
     cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(crate::place::InsertPlan, crate::gate::Accepted)> {
     if let Some(changes) = changes {
-        return create_side_before_into_with_meta(conn, access, at, before, meta, text, changes, cache);
+        return create_side_before_into_with_meta(
+            conn, access, at, before, meta, text, verified_quotes, changes, cache,
+        );
     }
     let mut changes = Changes::default();
-    let result =
-        create_side_before_into_with_meta(conn, access, at, before, meta, text, &mut changes, cache)?;
+    let result = create_side_before_into_with_meta(
+        conn, access, at, before, meta, text, verified_quotes, &mut changes, cache,
+    )?;
     changes.finish(conn)?;
     Ok(result)
 }
 
 /// Place a Card in its Side sibling's slot and collect the shift in the caller's index changes.
+#[allow(clippy::too_many_arguments)]
 fn create_side_before_into_with_meta(
     conn: &Connection,
     access: Access,
@@ -320,6 +328,7 @@ fn create_side_before_into_with_meta(
     before: &str,
     meta: &CreateMeta,
     text: &str,
+    verified_quotes: Option<&Value>,
     changes: &mut Changes,
     cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(crate::place::InsertPlan, crate::gate::Accepted)> {
@@ -335,8 +344,25 @@ fn create_side_before_into_with_meta(
     let plan = crate::place::insert_side_plan(conn, &sibling.address)?;
     // The shifted siblings rewrite the Links that cite them, as every other re-keying write does.
     access.ensure_link_rewrites_allowed(conn, &plan.mapping)?;
-    let accepted = crate::place::apply_insert_plan_into(conn, &plan, meta, text, changes)?;
-    verify_inserted_card_artifacts(conn, &plan.location, cache)?;
+    let accepted = if let Some(quotes) = verified_quotes {
+        // A Side insertion shifts siblings, so check the same rewritten text that is stored.
+        let original = crate::parse_card_text(text)?;
+        LinkBody::for_rendering(&original.body).reject_secondary_coordinates(conn)?;
+        let authored = crate::filing_link_mapping(conn, &plan.mapping)?;
+        let text = crate::replace_link_locations(text, &authored)?;
+        crate::tree_lock::ensure_unlocked(conn, crate::tree_lock::Change::CreateAt(&plan.location))?;
+        crate::apply_location_mapping_tx(conn, &plan.mapping, changes)?;
+        let accepted = crate::archive::insert_card_tx_with_quotes_cached(
+            conn, &plan.location, false, parent.workspace, meta, &text, Some(quotes), cache,
+        )?;
+        collect_card_creation(conn, &plan.location, changes)?;
+        changes.resync(conn, &plan.location)?;
+        accepted
+    } else {
+        let accepted = crate::place::apply_insert_plan_into(conn, &plan, meta, text, changes)?;
+        verify_inserted_card_artifacts(conn, &plan.location, cache)?;
+        accepted
+    };
     Ok((plan, accepted))
 }
 
@@ -868,7 +894,7 @@ fn edit_and_finish_tx_with_change(
 ) -> Result<(String, bool, crate::gate::Accepted)> {
     let mut changes = Changes::default();
     let (address, changed, accepted) =
-        edit_tx_into(conn, access, at, text, change, base, Some(&mut changes), cache)?;
+        edit_tx_into(conn, access, at, text, change, base, None, Some(&mut changes), cache)?;
     if changed {
         changes.resync(conn, &address)?;
         changes.finish(conn)?;
@@ -885,11 +911,12 @@ fn edit_tx(
     change: TypeChange,
     base: Option<&str>,
 ) -> Result<(String, bool, crate::gate::Accepted)> {
-    edit_tx_into(conn, access, at, text, change, base, None, None)
+    edit_tx_into(conn, access, at, text, change, base, None, None, None)
 }
 
 /// One combined candidate: the final text and the final metadata are checked together, then
 /// written (R0160). A refusal leaves the stored Card and the transaction untouched.
+#[allow(clippy::too_many_arguments)]
 fn edit_tx_into(
     conn: &Connection,
     access: Access,
@@ -897,6 +924,7 @@ fn edit_tx_into(
     text: Option<&str>,
     change: TypeChange,
     base: Option<&str>,
+    verified_quotes: Option<&Value>,
     changes: Option<&mut Changes>,
     cache: Option<&mut BTreeMap<String, ArtifactStatus>>,
 ) -> Result<(String, bool, crate::gate::Accepted)> {
@@ -940,7 +968,7 @@ fn edit_tx_into(
             changed = true;
         }
     }
-    if !changed {
+    if !changed && verified_quotes.is_none() {
         return Ok((card.address.clone(), false, crate::gate::Accepted::none()));
     }
     let accepted = crate::gate::check_proposed(
@@ -955,8 +983,17 @@ fn edit_tx_into(
             hub_level,
             form,
         )
-        .with_term(term_name.as_deref()),
+        .with_term(term_name.as_deref())
+        .with_verified_quotes(verified_quotes),
     )?;
+    let quotes_json = accepted.verified_quotes_json();
+    if !changed {
+        changed = crate::archive::read_verified_quotes(conn, card.row_id)?
+            .map(|value| value.to_string()) != quotes_json;
+        if !changed {
+            return Ok((card.address, false, accepted));
+        }
+    }
     let (card_title, is_restatement) = if final_text != card.text {
         let (card_title, is_restatement) = crate::card_title_meta(&final_text)?;
         (Some(card_title), Some(is_restatement))
@@ -985,7 +1022,7 @@ fn edit_tx_into(
     conn.execute(
         "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3, card_type=?4,
             model_facet=?5, model_emphasis=?6, model_level=?7, hub_level=?8,
-            math_form=?9, term_name=?10 WHERE row_id=?11",
+            math_form=?9, term_name=?10, verified_quotes=?11 WHERE row_id=?12",
         rusqlite::params![
             final_text.as_ref(),
             card_title,
@@ -997,6 +1034,7 @@ fn edit_tx_into(
             hub_level.map(crate::hub::HubLevel::id),
             form.map(crate::math::MathForm::id),
             term_name,
+            quotes_json,
             card.row_id,
         ],
     )?;
@@ -2036,7 +2074,7 @@ pub(crate) fn write_card_as_into_cached(
             .iter()
             .any(|name| args.get(name).is_some());
         let text = match args.get("text").and_then(Value::as_str) {
-            _ if !change.is_empty() && !text_given => None,
+            _ if (!change.is_empty() || args.get("verified_quotes").is_some()) && !text_given => None,
             Some(text) => Some(text.to_string()),
             None => {
                 if card.is_lit && args.get("title").is_some() {
@@ -2064,6 +2102,7 @@ pub(crate) fn write_card_as_into_cached(
             text.as_deref(),
             change,
             args.get("base").and_then(Value::as_str),
+            args.get("verified_quotes"),
             changes,
             cache,
         )?;
@@ -2121,16 +2160,18 @@ pub(crate) fn write_card_as_into_cached(
             }
             let meta = create_meta_arg(args)?;
             let at = string_arg(args, "at")?;
+            let verified_quotes = args.get("verified_quotes");
             let (address, checked, moved) = if before.is_empty() {
-                let (address, checked) =
-                    create_successor_tx_cached(conn, access, kind, &at, &meta, &text, cache)?;
+                let (address, checked) = create_successor_tx_cached(
+                    conn, access, kind, &at, &meta, &text, verified_quotes, cache,
+                )?;
                 if let Some(changes) = changes {
                     collect_card_creation(conn, &address, changes)?;
                 }
                 (address, checked, None)
             } else {
                 let (plan, checked) = create_side_before_tx_with_meta(
-                    conn, access, &at, &before, &meta, &text, changes, cache,
+                    conn, access, &at, &before, &meta, &text, verified_quotes, changes, cache,
                 )?;
                 (plan.location.clone(), checked, Some(plan))
             };

@@ -1196,8 +1196,7 @@ pub fn existing_list(zt: &mut Zt, key: &str) -> Result<Option<Value>> {
         }
         bail!("get_cited {key}: {text}");
     }
-    let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("{}");
-    Ok(Some(serde_json::from_str(text).context("get_cited: the answer is not JSON")?))
+    Ok(Some(zt_check::mcp::reply_json(&reply).context("get_cited: the answer is not JSON")?))
 }
 
 

@@ -559,23 +559,40 @@ fn layer_jobs(out: &Path, name: &str) -> Result<Option<Value>> {
 /// proposal or claims a settled job (R411/R415).
 fn retained_outputs(out: &Path) -> Result<Value> {
     let bridge = out.join("bridge");
-    let report = bridge.join("report.md");
-    let proposal_plan = bridge.join("plan.json");
-    let proposals = bridge.join("proposals.json");
+    let pointer_path = bridge.join("current.json");
+    let pointer = if pointer_path.is_file() { util::read_json(&pointer_path)? } else { Value::Null };
+    let (report, proposal_plan, proposals) = if pointer.is_null() {
+        (Some(bridge.join("report.md")), bridge.join("plan.json"), Some(bridge.join("proposals.json")))
+    } else {
+        let plan = pointer["plan_path"].as_str().filter(|path| !path.is_empty())
+            .context("Bridge current.json omitted plan_path")?;
+        let plan = bridge.join(plan);
+        let proposals = match pointer.get("report_path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(path)) if !path.is_empty() => Some(bridge.join(path)),
+            _ => bail!("Bridge current.json has an invalid report_path"),
+        };
+        if !plan.is_file() || proposals.as_ref().is_some_and(|path| !path.is_file()) {
+            bail!("Bridge current.json refers to an incomplete generation");
+        }
+        let report = proposals.as_ref().map(|path| path.with_file_name("report.md"));
+        (report, plan, proposals)
+    };
     let mut outputs = Map::new();
     for name in ["events", "findings"] {
         outputs.insert(name.into(), layer_jobs(out, name)?.unwrap_or(Value::Null));
     }
     outputs.insert(
         "bridge".into(),
-        if report.is_file() || proposal_plan.is_file() {
+        if report.as_ref().is_some_and(|path| path.is_file()) || proposal_plan.is_file()
+            || proposals.as_ref().is_some_and(|path| path.is_file()) {
             json!({
                 "work":plain(&bridge),
-                "report":if report.is_file() {
+                "report":if let Some(report) = report.filter(|path| path.is_file()) {
                     let path = canonical(&report)?;
                     json!({"path":plain(&path),"sha256":hash_file(&path)?})
                 } else { Value::Null },
-                "proposals":if proposals.is_file() {
+                "proposals":if let Some(proposals) = proposals.filter(|path| path.is_file()) {
                     let path = canonical(&proposals)?;
                     json!({"path":plain(&path),"sha256":hash_file(&path)?})
                 } else { Value::Null },

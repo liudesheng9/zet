@@ -40,7 +40,7 @@ use serde_json::{Map, Value, json};
 /// 12 (Free Card Images): content rules project Markdown images out of their input.
 /// I2 waives its lower bound for a titled, image-only Idea Card with a valid Artifact digest.
 /// R19 blocks Artifact images in titles.
-pub const RULE_VERSION: &str = "12";
+pub const RULE_VERSION: &str = "13";
 
 /// The version of the published diagnostic shape: the eight fields of
 /// `core::Diagnostic::to_json` and the `block`/`advise` and `local`/`graph`

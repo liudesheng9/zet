@@ -36,8 +36,8 @@
 //! evidence; the `termlink/book` unit's registration and completion belong to S24 (#167).
 
 use super::{
-    APPLY, APPLY_MD, Params, PLAN, PLAN_SCHEMA, PREVIEW, SYNTAX_VERSION, book_key, build_plan,
-    card_id, counts_of, ensure_book_tree, preview_of, read_book_titles, tree_addresses,
+    APPLY, APPLY_MD, Params, PLAN, PLAN_SCHEMA, PREVIEW, SYNTAX_VERSION, acquire_plan, book_key,
+    card_id, counts_of, preview_of, retry_archive_read,
 };
 use crate::calls;
 use crate::canon;
@@ -169,20 +169,8 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
     let mut frozen_params = p.clone();
     frozen_params.occurrences = occurrences_of(&frozen.plan)?;
     frozen_params.cards = cards_of(&frozen.plan);
-    let titles = read_book_titles(zt, &key)?;
-    ensure_book_tree(&titles, &key)?;
-    let addresses = tree_addresses(&titles, &key);
-    let read = zt.cards(&addresses, "text")?;
-    let terms = zt.call("get_terms", json!({"at": key}))?;
+    let (fresh, read) = acquire_plan(zt, &manifest, &key, &frozen_params)?;
     let revision_before = read.archive_revision;
-    let fresh = build_plan(
-        &manifest,
-        &titles,
-        revision_before,
-        &read.cards,
-        &terms,
-        &frozen_params,
-    )?;
     let (plan, applied_plan, replanned, applied) =
         match review(&frozen.plan, &fresh.plan, p, &read.cards) {
             Review::Stale { reasons } => {
@@ -206,9 +194,13 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
     }
     let plan_path = ps::join(&p.work(), PLAN);
     let chunks = chunks_of(&applied_plan, &read.cards)?;
-    // A Lock governs every write; the preflight names it before the first chunk. The archive stays
-    // authoritative: a Lock that appears later refuses its chunk with the same typed answer.
-    if let Some(refusal) = lockcheck::preflight_strict(zt, "term-link", "apply", &key)? {
+    // Read the strict Lock fact from the same view that revalidated the edits. A Lock that appears
+    // after that view still refuses its chunk in the archive transaction with the same typed answer.
+    let root = read.cards.iter()
+        .find(|card| card["address"].as_str() == Some(key.as_str()))
+        .with_context(|| format!("cannot verify Lock state of `{key}`: missing tree root projection"))?;
+    if let Some(lock) = lockcheck::strict_lock_fact(root, &key)? {
+        let refusal = lockcheck::refusal("term-link", "apply", &key, &lock);
         let ran = Ran {
             chunks: chunks.iter().map(pending_state).collect(),
             stop: Some(Stop {
@@ -218,7 +210,7 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
                     .or(refusal["message"].as_str())
                     .unwrap_or("the destination tree is locked")
                     .to_string(),
-                detail: refusal.clone(),
+                detail: refusal,
                 exit: lockcheck::LOCKED_EXIT,
             }),
             verification_error: None,
@@ -240,7 +232,8 @@ pub(crate) fn run_with(zt: &mut Zt, p: &Params, quiet_on_ok: bool) -> Result<(i3
     }
     let ran = execute(&chunks, |items| send_batch(zt, items))?;
     let (ran, settled_revision) = verify_outputs(&applied_plan, ran, |addresses| {
-        let read = zt.cards_optional(addresses, "text")?;
+        // The optional bulk reader checks both archive identity and revision across its chunks.
+        let read = retry_archive_read(|| zt.cards_optional(addresses, "text"), std::thread::sleep)?;
         Ok((read.cards, read.archive_revision))
     })?;
     // A stop after at least one attempted chunk may have left committed writes (and an unknown
@@ -849,9 +842,8 @@ pub(crate) fn send_batch(zt: &mut Zt, items: &[Value]) -> Result<Reply> {
             || json!({"error": "refused", "message": message}),
         )));
     }
-    let text = zt_check::mcp::reply_text(&reply);
-    let value: Value =
-        serde_json::from_str(&text).context("incomplete identified batch: the answer is not JSON")?;
+    let value = zt_check::mcp::reply_json(&reply)
+        .context("incomplete identified batch: the answer is not JSON")?;
     let results = value["results"]
         .as_array()
         .context("incomplete identified batch: missing results")?

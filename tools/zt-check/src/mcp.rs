@@ -38,6 +38,20 @@ impl std::fmt::Display for TransportFault {
 }
 impl std::error::Error for TransportFault {}
 
+#[derive(Debug)]
+pub(crate) struct ToolFault {
+    pub(crate) rpc_code: Option<i64>,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for ToolFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "zt: {}", self.message)
+    }
+}
+
+impl std::error::Error for ToolFault {}
+
 struct Exchange {
     message: Value,
     id: Option<Value>,
@@ -56,6 +70,9 @@ pub struct Zt {
     /// The whole `initialize` result, including the checker contract this stdio proxy
     /// carries (design 8.3, R0198).
     initialization: Value,
+    compact_results: bool,
+    restricted_batch: bool,
+    corpus_export: bool,
     /// The Write scope declarations this connection started with (`--scope`, `--allow`, `--beneath`).
     declared: Vec<String>,
     /// Set on any transport/timeout/framing failure in `exchange`; never set on application refusals (`isError: true`).
@@ -474,18 +491,60 @@ impl Zt {
             next: 1,
             server_info: Value::Null,
             initialization: Value::Null,
-            declared: declared.clone(),
+            compact_results: false,
+            restricted_batch: false,
+            corpus_export: false,
+            declared,
             poisoned: false,
         };
-        let hello = zt.exchange(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),Some(json!(0)),"initialize").with_context(|| format!("`{program} mcp {}` did not answer initialize (a zt before 0.50.0 has no Write scope)", declared.join(" ")))?;
-        zt.server_info = hello["result"]["serverInfo"].clone();
-        zt.initialization = hello["result"].clone();
-        zt.exchange(
+        zt.initialize(&program)?;
+        Ok(zt)
+    }
+
+    fn initialize(&mut self, program: &str) -> Result<()> {
+        let mut hello = self.exchange(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "experimental": {
+                        "ztCompactResults": { "version": 1 },
+                        "ztRestrictedBatch": { "version": 1 },
+                        "ztCorpusExport": { "version": 1 }
+                    } }
+                }
+            }),
+            Some(json!(0)),
+            "initialize",
+        )
+        .with_context(|| {
+            format!(
+                "`{program} mcp {}` did not answer initialize (a zt before 0.50.0 has no Write scope)",
+                self.declared.join(" ")
+            )
+        })?;
+        let result = hello
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        let experimental = &result["capabilities"]["experimental"];
+        let version_one = |name: &str| {
+            let capability = &experimental[name];
+            capability.is_object() && capability["version"].as_u64() == Some(1)
+        };
+        self.compact_results = version_one("ztCompactResults");
+        self.restricted_batch = version_one("ztRestrictedBatch");
+        self.corpus_export = version_one("ztCorpusExport");
+        self.server_info = result["serverInfo"].clone();
+        self.initialization = result;
+        self.exchange(
             json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
             None,
             "initialized notification",
         )?;
-        Ok(zt)
+        Ok(())
     }
 
     /// The `zt` build this client reads through: the version in the server's `initialize`
@@ -504,6 +563,21 @@ impl Zt {
     /// only reveal that the proxy and the served answer are different builds.
     pub fn initialization(&self) -> &Value {
         &self.initialization
+    }
+
+    /// Whether the server echoed version 1 of `ztCompactResults` at initialize.
+    pub fn supports_compact_results(&self) -> bool {
+        self.compact_results
+    }
+
+    /// Whether the server echoed version 1 of `ztRestrictedBatch` at initialize.
+    pub fn supports_restricted_batch(&self) -> bool {
+        self.restricted_batch
+    }
+
+    /// Whether the server echoed version 1 of `ztCorpusExport` at initialize.
+    pub fn supports_corpus_export(&self) -> bool {
+        self.corpus_export
     }
 
     /// Whether this MCP connection has not suffered a transport failure and its worker + child process are live.
@@ -615,7 +689,11 @@ impl Zt {
     pub fn call(&mut self, tool: &str, arguments: Value) -> Result<Value> {
         let reply = self.request(tool, arguments)?;
         if let Some(message) = reply_error(&reply) {
-            bail!("zt: {message}");
+            return Err(ToolFault {
+                rpc_code: reply["error"]["code"].as_i64(),
+                message,
+            }
+            .into());
         }
         reply_value(reply).with_context(|| format!("{tool}: the answer is not JSON"))
     }
@@ -974,8 +1052,18 @@ pub fn reply_text(reply: &Value) -> String {
         .join("\n")
 }
 
-/// The message of an error reply (`error`, or `isError` with the text, whose
-/// JSON `error` field wins), or None for a reply that succeeded.
+/// The structured JSON payload of an MCP tool reply: prefers `result.structuredContent`
+/// when it is a JSON object (including negotiated compact replies), falling back to
+/// parsing `reply_text(reply)` for legacy servers.
+pub fn reply_json(reply: &Value) -> std::result::Result<Value, serde_json::Error> {
+    if let Some(structured) = reply.pointer("/result/structuredContent").filter(|v| v.is_object()) {
+        return Ok(structured.clone());
+    }
+    serde_json::from_str(&reply_text(reply))
+}
+
+/// The message of an error reply, from the RPC error, structured content, or legacy text.
+/// Returns None for a successful reply.
 pub fn reply_error(reply: &Value) -> Option<String> {
     if !(reply.get("error").is_some_and(|e| !e.is_null())
         || reply["result"]["isError"].as_bool() == Some(true))
@@ -984,6 +1072,7 @@ pub fn reply_error(reply: &Value) -> Option<String> {
     }
     let message = reply["error"]["message"]
         .as_str()
+        .or_else(|| reply["result"]["structuredContent"]["error"].as_str())
         .map(str::to_string)
         .unwrap_or_else(|| reply_text(reply));
     Some(
@@ -1005,11 +1094,28 @@ impl Drop for Zt {
 }
 
 #[cfg(test)]
-pub(crate) use reply_line_tests::stub_tool;
+pub(crate) use reply_line_tests::{stub_tool, stub_tool_exchange};
 
 #[cfg(test)]
 mod reply_line_tests {
     use super::*;
+
+    #[test]
+    fn reply_json_prefers_compact_payload_and_falls_back_to_legacy_text() {
+        let compact = json!({"result": {
+            "content": [{"type": "text", "text": "Structured result."}],
+            "structuredContent": {"cards": []}
+        }});
+        assert_eq!(reply_json(&compact).unwrap(), json!({"cards": []}));
+
+        let mut legacy = json!({"result": {
+            "content": [{"type": "text", "text": "{\"cards\":[1]}"}]
+        }});
+        assert_eq!(reply_json(&legacy).unwrap(), json!({"cards": [1]}));
+
+        legacy["result"]["structuredContent"] = json!([2]);
+        assert_eq!(reply_json(&legacy).unwrap(), json!({"cards": [1]}));
+    }
 
     #[test]
     fn quick_status_output_supplies_service_facts() {
@@ -1072,24 +1178,103 @@ mod reply_line_tests {
             next: 1,
             server_info: Value::Null,
             initialization: Value::Null,
+            compact_results: false,
+            restricted_batch: false,
+            corpus_export: false,
             declared: Vec::new(),
             poisoned: false,
         }
     }
 
     pub(crate) fn stub_tool(mut response: impl FnMut(&Value) -> Value + Send + 'static) -> Zt {
+        stub_tool_exchange(move |request| {
+            let value = response(&request["params"]);
+            json!({"result": {"content": [{"type": "text", "text": value.to_string()}]}})
+        })
+    }
+
+    pub(crate) fn stub_tool_exchange(
+        mut response: impl FnMut(&Value) -> Value + Send + 'static,
+    ) -> Zt {
         stub_client(move |requests, replies| {
             for request in requests {
-                let value = response(&request.message["params"]);
-                let reply = json!({
-                    "id": request.id,
-                    "result": {"content": [{"type": "text", "text": value.to_string()}]}
-                });
+                let mut reply = response(&request.message);
+                if let Some(id) = request.id {
+                    reply["id"] = id;
+                }
                 if replies.send(Ok(reply)).is_err() {
                     break;
                 }
             }
         })
+    }
+
+    #[test]
+    fn negotiates_experimental_capabilities_and_prefers_structured_content() {
+        let experimental = json!({
+            "ztCompactResults": {"version": 1},
+            "ztRestrictedBatch": {"version": 1},
+            "ztCorpusExport": {"version": 1},
+        });
+        let mut zt = stub_tool_exchange(move |request| match request["method"].as_str() {
+            Some("initialize") => {
+                assert_eq!(request["params"]["capabilities"]["experimental"], experimental);
+                json!({"result": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"experimental": experimental},
+                    "serverInfo": {"version": "1.0"}
+                }})
+            }
+            Some("notifications/initialized") => Value::Null,
+            Some("tools/call") => json!({"result": {
+                "content": [{"type": "text", "text": "Structured result."}],
+                "structuredContent": {"cards": []}
+            }}),
+            method => panic!("unexpected MCP method {method:?}"),
+        });
+        zt.initialize("stub").unwrap();
+        assert!(zt.supports_compact_results());
+        assert!(zt.supports_restricted_batch());
+        assert!(zt.supports_corpus_export());
+        assert_eq!(zt.call("get_cards", json!({})).unwrap(), json!({"cards": []}));
+    }
+
+    #[test]
+    fn legacy_server_omits_experimental_capabilities_and_returns_json_text() {
+        let mut zt = stub_tool_exchange(|request| match request["method"].as_str() {
+            Some("initialize") => json!({"result": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"version": "0.64"}
+            }}),
+            Some("notifications/initialized") => Value::Null,
+            Some("tools/call") => json!({"result": {
+                "content": [{"type": "text", "text": "{\"cards\":[]}"}]
+            }}),
+            method => panic!("unexpected MCP method {method:?}"),
+        });
+        zt.initialize("stub").unwrap();
+        assert!(!zt.supports_compact_results());
+        assert!(!zt.supports_restricted_batch());
+        assert!(!zt.supports_corpus_export());
+        assert_eq!(zt.call("get_cards", json!({})).unwrap(), json!({"cards": []}));
+    }
+
+    #[test]
+    fn negotiates_only_exact_version_one_capability_objects() {
+        let mut zt = stub_tool_exchange(|request| match request["method"].as_str() {
+            Some("initialize") => json!({"result": {"capabilities": {"experimental": {
+                "ztCompactResults": true,
+                "ztRestrictedBatch": {"version": 2},
+                "ztCorpusExport": {"version": 1}
+            }}}}),
+            Some("notifications/initialized") => Value::Null,
+            method => panic!("unexpected MCP method {method:?}"),
+        });
+        zt.initialize("stub").unwrap();
+        assert!(!zt.supports_compact_results());
+        assert!(!zt.supports_restricted_batch());
+        assert!(zt.supports_corpus_export());
     }
 
     /// The client reads every reply the read limit it asks for allows, and a whole-archive `list_links`, which that

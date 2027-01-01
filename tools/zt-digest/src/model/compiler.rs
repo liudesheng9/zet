@@ -904,6 +904,26 @@ struct Action {
     parts: i64,
     cuts: Vec<Value>,
     reason: Value,
+    r2_formal: bool,
+}
+
+/// Classify recorded formal rereview reasons for evaluation only.
+fn r2_formal_defect(reason: &str) -> &'static str {
+    let reason = reason.to_lowercase();
+    let mentions = |phrases: &[&str]| phrases.iter().any(|phrase| reason.contains(phrase));
+    if mentions(&["positivity", "strictly positive", "正性", "严格为正", "分母为正"]) {
+        "missing_positivity"
+    } else if mentions(&["circular", "循环"]) && mentions(&["iff", "if and only if", "当且仅当", "充要", "等价"]) {
+        "circular_iff"
+    } else if mentions(&["modal scope", "modal inference", "same decision maker", "模态", "同一决策者"]) {
+        "modal_scope"
+    } else if mentions(&["boundary", "边界", "端点"]) && mentions(&["regularity", "differentiab", "可微", "连续", "正则"]) {
+        "boundary_regularity"
+    } else if mentions(&["notation drift", "inconsistent notation", "记号不一致", "符号不一致", "记号漂移"]) {
+        "notation_drift"
+    } else {
+        "other"
+    }
 }
 
 pub fn cli(argv: &[String]) -> Result<i32> {
@@ -2617,6 +2637,100 @@ fn staged_section_files(staging: &str, mut own: Vec<String>) -> Vec<String> {
     own
 }
 
+fn book_table_index(staging: &std::path::Path) -> Result<Value> {
+    let path = staging.join("models").join("tables-index.json");
+    let mut files = Vec::new();
+    match std::fs::read_dir(staging.join("sections")) {
+        Ok(entries) => for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".md") && name != "index.md" {
+                let file = format!("sections/{name}");
+                let source = std::fs::read_to_string(entry.path()).with_context(|| format!("read staged {file}"))?;
+                files.push((file, source));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error.into()),
+    }
+    let back = crate::prepare::BACK_MATTER;
+    match std::fs::read_to_string(staging.join(back)) {
+        Ok(source) => files.push((back.to_string(), source)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error).with_context(|| format!("read staged {back}")),
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let inputs = files.iter().map(|(file, source)| (file, crate::canon::sha256_hex(source.as_bytes()))).collect::<Vec<_>>();
+    let fingerprint = crate::canon::sha256_hex(&serde_json::to_vec(&inputs)?);
+    let manifest = staging.join("manifest.json");
+    let source_sha = if manifest.is_file() { util::read_json(&manifest)?["source_sha256"].clone() } else { Value::Null };
+    let read_index = || -> Result<Value> {
+        let index = util::read_json(&path)?;
+        if index["version"] != 1 || index["staged_source_fingerprint"].as_str() != Some(fingerprint.as_str())
+            || index["source_sha256"] != source_sha
+            || !index["sections"].as_object().is_some_and(|sections| {
+                sections.len() == files.len() && files.iter().all(|(file, _)| sections.get(file).is_some_and(Value::is_array))
+            })
+        {
+            bail!("{}: table index fingerprint or format differs from staged source; prepare a fresh staging directory", path.display());
+        }
+        Ok(index)
+    };
+    if path.is_file() {
+        return read_index();
+    }
+    let sections: serde_json::Map<String, Value> = files.iter().map(|(file, source)| {
+        (file.clone(), json!(super::tables::extract(source, file)))
+    }).collect();
+    let index = json!({
+        "version": 1, "source_sha256": source_sha, "staged_source_fingerprint": fingerprint, "sections": sections,
+    });
+    let parent = path.parent().expect("models directory");
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), &index)?;
+    match temp.persist_noclobber(&path) {
+        Ok(_) => Ok(index),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => read_index(),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn model_table_view(index: &Value, model: &str, own: &[&str]) -> Value {
+    let sections = index["sections"].as_object().expect("validated table index sections");
+    let back = crate::prepare::BACK_MATTER;
+    let mut section_labels = HashSet::new();
+    let mut tables = Vec::new();
+    let mut append = |file: &str, priority| {
+        for table in sections.get(file).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(label) = table["label"].as_str().map(super::tables::table_label) {
+                if file == back {
+                    if section_labels.contains(&label) {
+                        continue;
+                    }
+                } else {
+                    section_labels.insert(label);
+                }
+            }
+            let mut table = table.clone();
+            table["priority"] = json!(priority);
+            tables.push(table);
+        }
+    };
+    let mut seen = HashSet::new();
+    for name in own {
+        let file = format!("sections/{}", name.trim_start_matches("sections/"));
+        if seen.insert(file.clone()) {
+            append(&file, 0);
+        }
+    }
+    for file in sections.keys().filter(|file| file.as_str() != back && !seen.contains(*file)) {
+        append(file, 1);
+    }
+    append(back, 2);
+    json!({ "model": model, "staged_source_fingerprint": index["staged_source_fingerprint"], "tables": tables })
+}
+
 fn empirical_section_locator(staging: &str, tables: Option<&Value>) -> String {
     let files = staged_section_files(staging, Vec::new());
     if files.is_empty() {
@@ -2655,15 +2769,7 @@ fn empirical_section_locator(staging: &str, tables: Option<&Value>) -> String {
             locators.extend(labels.into_iter().filter(|label| seen_figures.insert(label.clone()))
                 .map(|label| (i + 1, label)));
         }
-        let cached: Vec<_> = tables.iter().copied().filter(|table| s(&table["file"]).replace('\\', "/") == file).collect();
-        let extracted;
-        let table_rows = if cached.is_empty() {
-            extracted = super::tables::extract(&source, &file);
-            extracted.iter().collect()
-        } else {
-            cached
-        };
-        locators.extend(table_rows.into_iter().filter_map(|table| {
+        locators.extend(tables.iter().copied().filter(|table| s(&table["file"]).replace('\\', "/") == file).filter_map(|table| {
             Some((table["line"].as_u64()? as usize, table["label"].as_str()?.to_string()))
         }));
         locators.sort_by_key(|(line, _)| *line);
@@ -2727,14 +2833,6 @@ impl Compiler {
             cache.prefetch_heads(self.zt()?, tree, heads)?;
         }
         if self.p.step == "brief" {
-            self.model_cache = CiMap::new();
-            self.card_cache = CiMap::new();
-            for (at, model) in cache.models_by_head.iter() {
-                self.model_cache.insert(at, model.clone());
-            }
-            for (at, card) in cache.head_cards_by_addr.iter() {
-                self.card_cache.insert(at, card.clone());
-            }
             self.brief_cache = Some(cache);
         } else {
             self.model_cache = cache.models_by_head;
@@ -2744,10 +2842,18 @@ impl Compiler {
     }
 
     fn ensure_tree_models(&mut self, heads: &[String]) -> Result<()> {
-        if heads.iter().any(|at| !self.model_cache.contains(at)) {
+        if heads.iter().any(|at| !self.cached_models().contains(at)) {
             self.prefetch_tree_models(heads)?;
         }
         Ok(())
+    }
+
+    fn cached_models(&self) -> &CiMap<Value> {
+        self.brief_cache.as_ref().map_or(&self.model_cache, |cache| &cache.models_by_head)
+    }
+
+    fn cached_cards(&self) -> &CiMap<Value> {
+        self.brief_cache.as_ref().map_or(&self.card_cache, |cache| &cache.head_cards_by_addr)
     }
 
     fn invalidate_model_reads(&mut self) {
@@ -2760,7 +2866,7 @@ impl Compiler {
     }
 
     fn card(&mut self, at: &Value) -> Result<Value> {
-        if let Some(card) = at.as_str().and_then(|at| self.card_cache.get(at)) {
+        if let Some(card) = at.as_str().and_then(|at| self.cached_cards().get(at)) {
             return Ok(card.clone());
         }
         self.archive_read("get_card", json!({"at": at}))
@@ -2777,7 +2883,7 @@ impl Compiler {
     }
 
     fn model_of(&mut self, at: &Value) -> Result<Value> {
-        if let Some(model) = at.as_str().and_then(|at| self.model_cache.get(at)) {
+        if let Some(model) = at.as_str().and_then(|at| self.cached_models().get(at)) {
             return Ok(model.clone());
         }
         #[cfg(test)]
@@ -3137,6 +3243,7 @@ impl Compiler {
         let own: Vec<String> = self.m(model)["ids"].as_object().map(|ids| ids.values().map(s).collect()).unwrap_or_default();
         let source = self.source_numbers(model)?;
         let plan = self.plan(model)?;
+        let tables = self.tables_of(model);
         let design = super::empirical::designs(&plan).join(",");
         let check = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "");
         let mut out = Vec::new();
@@ -3148,6 +3255,15 @@ impl Compiler {
             let facet = s(&part["facet"]);
             let body = s(&part["body"]);
             let mut group = FaultGroup::default();
+            if let Some(tables) = tables.as_ref().filter(|tables| tables["staged_source_fingerprint"].is_string())
+                && let Some(planned) = list(&plan["parts"]).into_iter().find(|part| {
+                    part["cell"].is_object() && ps::eq(&self.id_address(model, &s(&part["id"])), &address)
+                })
+                && let Some(estimate) = text::get_section(&body, "估计")
+                && let Some(issue) = super::empirical::table_evidence_issue(planned, tables, &estimate)
+            {
+                group.push("number_fidelity", issue);
+            }
             let wrong = super::empirical::unfaithful(&facet, &body, &source);
             if !wrong.is_empty() {
                 group.push("number_fidelity", format!(
@@ -3363,7 +3479,16 @@ impl Compiler {
         let tables = self.tables_of(model);
         text += &super::empirical::setting_text(&context, model, &|id| self.resolve(&json!(id), model), tables.as_ref())?;
         text += &appendix;
-        text += &empirical_section_locator(&self.run_folder(), tables.as_ref());
+        let staging = self.run_folder();
+        let locator_tables = match tables {
+            Some(tables) => Some(tables),
+            None if !staging.is_empty() && std::path::Path::new(&staging).join("sections").is_dir() => {
+                let index = book_table_index(std::path::Path::new(&staging))?;
+                Some(model_table_view(&index, model, &[]))
+            }
+            None => None,
+        };
+        text += &empirical_section_locator(&staging, locator_tables.as_ref());
         Ok(text)
     }
 
@@ -5047,6 +5172,7 @@ impl Compiler {
         let mut jobs = Vec::new();
         let mut skipped = Vec::new();
         let mut resumed: Vec<Value> = Vec::new();
+        let mut table_index = None;
         let models = self.model_list();
         self.prefetch_tree_models(&models)?;
         begin_batch_order(&mut self.state, &models);
@@ -5085,7 +5211,7 @@ impl Compiler {
             *self.m_mut(&model) =
                 json!({ "level": st["level"], "status": "brief", "ids": {}, "titles": {}, "derive": [], "main": [], "split": 0, "steps": {} });
             let context = ps::join(&dir, "context.md");
-            let staging = self.p.staging.clone();
+            let staging = self.run_folder();
             let mut zt_opt = self.zt.take();
             if zt_opt.is_none() {
                 zt_opt = Some(crate::zt::start()?);
@@ -5105,35 +5231,15 @@ impl Compiler {
             let inventory_file = ps::join(&dir, "inventory.json");
             let mut has_inventory = false;
             if empirical {
-                // The group's own sections first (a label that repeats in another chapter resolves to the
-                // model's own table), then every other section of the book: a paper's empirical section
-                // often spans several groups (hansen2021demand: Tables 2-5 in s12-s15).
-                let names = staged_section_files(&staging, pipe(&summary["sections"]).into_iter().map(s).collect());
-                let mut found = Vec::new();
-                for name in &names {
-                    let rel = format!("sections\\{name}");
-                    let raw_opt = if let Some(cache) = self.brief_cache.as_mut() {
-                        cache.read_raw_file(&staging, &rel).ok().flatten()
-                    } else {
-                        std::fs::read_to_string(ps::join(&staging, &rel)).ok()
-                    };
-                    if let Some(text) = raw_opt {
-                        found.extend(super::tables::extract(&text, &format!("sections/{name}")));
+                if table_index.is_none() {
+                    if staging.is_empty() {
+                        bail!("{model}: empirical table indexing needs the prepared staging directory");
                     }
+                    table_index = Some(book_table_index(std::path::Path::new(&staging))?);
                 }
-                // Last, the tables the digest did not stage (a working paper sets them after its
-                // reference list, autor2004will); a label a section already has keeps the section's.
-                let back = crate::prepare::BACK_MATTER;
-                let back_opt = if let Some(cache) = self.brief_cache.as_mut() {
-                    cache.read_raw_file(&staging, back).ok().flatten()
-                } else {
-                    std::fs::read_to_string(ps::join(&staging, back)).ok()
-                };
-                if let Some(text) = back_opt {
-                    let known: Vec<String> = found.iter().map(|t| s(&t["label"])).collect();
-                    found.extend(super::tables::extract(&text, back).into_iter().filter(|t| !known.contains(&s(&t["label"]))));
-                }
-                util::write_text(&tables_file, &serde_json::to_string_pretty(&json!({ "model": model, "tables": found }))?)?;
+                let names: Vec<_> = pipe(&summary["sections"]).into_iter().filter_map(Value::as_str).collect();
+                let view = model_table_view(table_index.as_ref().expect("loaded book table index"), &model, &names);
+                util::write_atomic(&tables_file, &serde_json::to_string_pretty(&view)?)?;
             } else if !concept_brief && !is_math_unit_structure(&st) && !staging.is_empty() {
                 // Formal model staged source inventory (docs/formal-models-proposal.md §8.3):
                 // deterministic extraction of display equations, \tag{n}, named statements, spans & hashes.
@@ -5181,7 +5287,7 @@ impl Compiler {
             let level = if truthy(&st["level"]) { s(&st["level"]) } else { "未定".into() };
             let asked = if self.p.level.is_empty() { String::new() } else { format!("\n本次指定层级: {}", self.p.level) };
             let extra_file = if empirical {
-                format!("表格文件: {tables_file}\n")
+                format!("表格文件: {tables_file}\n表号重复时可用 `sections/sNN.md:行号#表 1` 指定原表。表的数字和不确定性以所选单元格为准。\n")
             } else if has_inventory {
                 format!("清单文件: {inventory_file}\n")
             } else {
@@ -6779,6 +6885,9 @@ impl Compiler {
                     "ids": assigned_ids,
                     "address_to_id": Value::Object(addr_to_id),
                 });
+                if self.p.changed && is_formal_model && !is_post_close {
+                    pending_entry["r2_formal"] = json!(true);
+                }
                 if is_post_close {
                     pending_entry["source_stage"] = json!("close");
                     pending_entry["post_close"] = json!(true);
@@ -6826,8 +6935,16 @@ impl Compiler {
                 refs.extend(list(&part[field]).into_iter().map(s));
             }
             for justification in list(&part["justifications"]) {
-                if justification["location"] == "local" {
-                    refs.push(s(&justification["ref"]));
+                let loc = s(&justification["location"]);
+                let force = s(&justification["force"]);
+                let jref = s(&justification["ref"]);
+                if loc.eq_ignore_ascii_case("local")
+                    && !force.eq_ignore_ascii_case("omitted")
+                    && !jref.is_empty()
+                    && !jref.starts_with("inline:")
+                    && !jref.starts_with('§')
+                {
+                    refs.push(jref);
                 }
             }
             for reference in refs {
@@ -7282,6 +7399,7 @@ impl Compiler {
             output: String,
             model: Option<String>,
             empirical: bool,
+            r2_formal: bool,
             expected: Vec<String>,
             address_to_id: HashMap<String, String>,
         }
@@ -7313,6 +7431,7 @@ impl Compiler {
                 output,
                 model: (!model.is_empty()).then_some(model),
                 empirical,
+                r2_formal: p["r2_formal"] == true,
                 expected,
                 address_to_id,
             });
@@ -7332,6 +7451,7 @@ impl Compiler {
                     output: full,
                     model: Some(model.clone()),
                     empirical: false,
+                    r2_formal: false,
                     expected: Vec::new(),
                     address_to_id: HashMap::new(),
                 });
@@ -7495,6 +7615,7 @@ impl Compiler {
                                     parts: parts_n,
                                     cuts: cuts_vec,
                                     reason: v["reason"].clone(),
+                                    r2_formal: t.r2_formal,
                                 });
                             }
                             None => {
@@ -7569,8 +7690,12 @@ impl Compiler {
 
     fn step_review_audit(&mut self) -> Result<i32> {
         // Ownership comes from the saved review assignments and plan IDs. This audit needs no archive read.
-        let (audit_errors, _, _, mut consumed, counts) = self.audit_and_collect_reviews(true)?;
+        let (audit_errors, _, actions, mut consumed, counts) = self.audit_and_collect_reviews(true)?;
         let verdicts = json!({ "ok": counts[0], "fix": counts[1], "split": counts[2] });
+        let mut r2_defects = BTreeMap::<&str, usize>::new();
+        for action in actions.iter().filter(|action| action.r2_formal && action.verdict != "ok") {
+            *r2_defects.entry(r2_formal_defect(&s(&action.reason))).or_default() += 1;
+        }
         let needs_split = counts[1] + counts[2] > 0;
         if !audit_errors.is_empty() || needs_split {
             // Empirical fixes are already applied by the reviewer. Formal actions still go through split.
@@ -7588,6 +7713,7 @@ impl Compiler {
                 "ok": false,
                 "step": "review-audit",
                 "verdicts": verdicts,
+                "r2_formal_defects": r2_defects,
                 "needs_split": false,
                 "audit_errors": audit_errors,
             }))?;
@@ -7597,6 +7723,7 @@ impl Compiler {
             "ok": true,
             "step": "review-audit",
             "verdicts": verdicts,
+            "r2_formal_defects": r2_defects,
             "needs_split": needs_split,
             "audit_errors": [],
         }))?;
@@ -7639,6 +7766,7 @@ impl Compiler {
                             parts: parts_n,
                             cuts: Vec::new(),
                             reason: json!("写不下"),
+                            r2_formal: false,
                         });
                     }
                 }
@@ -8485,6 +8613,17 @@ impl Compiler {
                     plan, is_math_unit_structure(&st) || truthy(&self.m(model)["math_unit"]),
                 )
             }).map(|plan| self.effective_proof_plan(model, plan));
+            let formal = proof_plan.is_some()
+                || (!is_math_unit_structure(&st) && !truthy(&self.m(model)["math_unit"])
+                    && [&st["level"], &st["build"]["level"], &self.m(model)["level"]]
+                        .iter().any(|level| ps::eq(&s(level), "formal")));
+            if formal {
+                text += "本任务内嵌快照是修复的起点。正文未变时，无需用 get_card 或 get_cards 重新读取正文。\n\n";
+                text += "将 JSON 操作列表传给以下命令。将 <ALLOW> 替换为本任务的 ALLOW 文件路径。\n\n";
+                text += "```text\nzt-digest call - -Allow <ALLOW> -OperationPrefix <run>/<unit>/<revision>/<step>\n```\n\n";
+                text += "每项 edit_card 的 arguments 填写目标地址 at、下方的 base_fingerprint 和修订后的完整 body。";
+                text += "重试同一份已接受的操作列表时复用同一个前缀。修复方案变更后提高 revision。前缀不得含尝试次数。\n\n";
+            }
             let review = plan.as_ref().map(|plan| self.recorded_source_parts(model, plan)).transpose()?.unwrap_or_default();
             let named = if let Some(effective) = &proof_plan {
                 self.planned_assumptions(model, effective)?
@@ -8516,9 +8655,22 @@ impl Compiler {
                     text += "\n\n";
                 }
                 let kinds = kinds_at(address);
-                if kinds != BTreeSet::from(["unused"]) || ps::is_in(address, &dependencies) {
-                    let card = self.repair_card(&st, address)?;
-                    text += &format!("### 当前正文\n\n{}\n\n", s(&card["body"]));
+                if formal || kinds != BTreeSet::from(["unused"]) || ps::is_in(address, &dependencies) {
+                    // The model projection omits authored metadata needed by the edit receipt guard.
+                    let card = if formal { self.card(&json!(address))? } else { self.repair_card(&st, address)? };
+                    let body = if formal {
+                        card["body"].as_str().with_context(|| format!("{address}: repair Card omitted body"))?
+                    } else {
+                        card["body"].as_str().unwrap_or_default()
+                    };
+                    if formal {
+                        if let Some(title) = card["title"].as_str() {
+                            text += &format!("title: {title}\n");
+                        }
+                        let fingerprint = calls::authored_fingerprint(&card);
+                        text += &format!("base_fingerprint: {fingerprint}\n\n");
+                    }
+                    text += &format!("### 当前正文\n\n{body}\n\n");
                 }
                 let part = affected.get(address);
                 let entry = part.and_then(|part| review.get(&s(&part["id"])));
@@ -9791,6 +9943,58 @@ pub(crate) fn cleared_title(title: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn book_table_index_keeps_chapters_scoped_and_empty_sections_authoritative() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        std::fs::create_dir(root.join("sections")).unwrap();
+        let source = |value: &str, note: &str| {
+            format!("# Chapter\n\n表 1\n\n| Variable | A |\n| --- | --- |\n| X | {value} |\n\n注：{note}。")
+        };
+        let first = "sections/s01.md";
+        let second = "sections/s02.md";
+        let empty = "sections/s03.md";
+        std::fs::write(root.join(first), source("0.42 (0.11)", "括号内为标准误")).unwrap();
+        let other = source("0.84 (3.2)", "括号内为 t 值");
+        std::fs::write(root.join(second), format!("{other}\n\n{}", other.replace("表 1", "表 III"))).unwrap();
+        std::fs::write(root.join(empty), "# Empty\n").unwrap();
+        let back = source("1.34", "");
+        std::fs::write(root.join(crate::prepare::BACK_MATTER),
+            format!("{back}\n\n{}\n\n{}", back.replace("表 1", "表 2"), back.replace("表 1", "Table iii"))).unwrap();
+
+        let index = super::book_table_index(root).unwrap();
+        let file = root.join("models/tables-index.json");
+        let saved = std::fs::read(&file).unwrap();
+        assert_eq!(super::book_table_index(root).unwrap(), index);
+        assert_eq!(index["sections"][empty], serde_json::json!([]));
+        let model_view = |names: &[&str]| super::model_table_view(&index, "test", names);
+        let first_view = model_view(&["s01.md"]);
+        let resolve = super::super::tables::resolve_cell;
+        let a = resolve(&first_view, "表 1", "X", "A").unwrap();
+        let b = resolve(&model_view(&["s02.md"]), "Table 1", "X", "A").unwrap();
+        assert_eq!((a["value"].as_str(), a["uncertainty_kind"].as_str()), (Some("0.42"), Some("se")));
+        assert_eq!((b["value"].as_str(), b["uncertainty_kind"].as_str()), (Some("0.84"), Some("t")));
+        assert_eq!(a["source"]["file"], first);
+        assert_eq!(b["source"]["file"], second);
+        assert_eq!(resolve(&first_view, "sections/s02.md:5#表 1", "X", "A").unwrap(), b);
+        assert_eq!(index["sections"][crate::prepare::BACK_MATTER].as_array().unwrap().len(), 3);
+        assert!(resolve(&first_view, "back-matter.zh.md#表 1", "X", "A").is_err());
+        assert!(resolve(&first_view, "back-matter.zh.md#Table III", "X", "A").is_err());
+        assert_eq!(resolve(&first_view, "III", "X", "A").unwrap()["file"], second);
+        assert_eq!(resolve(&first_view, "2", "X", "A").unwrap()["file"], crate::prepare::BACK_MATTER);
+        assert!(resolve(&model_view(&["s03.md"]), "1", "X", "A").unwrap_err().contains("ambiguous"));
+        let same_priority = model_view(&["s01.md", "s02.md"]);
+        assert!(resolve(&same_priority, "1", "X", "A").unwrap_err().contains("ambiguous"));
+        assert_eq!(resolve(&same_priority, "sections/s01.md:5#表 1", "X", "A").unwrap(), a);
+        assert_eq!(resolve(&same_priority, "sections/s02.md:5#表 1", "X", "A").unwrap(), b);
+        assert!(resolve(&first_view, "1", "X extra", "A").is_err());
+
+        std::fs::write(root.join(empty), source("0.99", "")).unwrap();
+        let locator = super::empirical_section_locator(root.to_str().unwrap(), Some(&first_view));
+        assert!(!locator.lines().find(|line| line.contains(empty)).unwrap().contains("表 1"));
+        assert!(super::book_table_index(root).unwrap_err().to_string().contains("fingerprint"));
+        assert_eq!(std::fs::read(file).unwrap(), saved);
+    }
     #[test]
     fn split_recovery_edits_only_the_initial_body() {
         let address = "k/1|a";
@@ -11316,10 +11520,11 @@ mod tests {
         assert_eq!(compiler.state["pending_reviews"], pending);
         assert_eq!(compiler.state["reviews"], json!([]));
 
+        let result_card = json!({"address": result, "facet": "结果：识别", "body": "条件分布可以识别。"});
         live_packet_archive(&mut compiler, json!({
             "head": {"address": model},
             "parts": [
-                {"address": result, "facet": "结果：识别", "body": "条件分布可以识别。"},
+                result_card,
                 {"address": derivation, "facet": "推导", "body": "令阈值从左侧逼近。"},
             ],
         }));
@@ -11330,6 +11535,9 @@ mod tests {
         let job = &out["jobs"][0];
         let packet = packet_markdown(&compiler, job);
         assert!(packet.contains(&result_reason) && packet.contains(&derivation_reason), "{packet}");
+        assert!(packet.contains("### 当前正文\n\n条件分布可以识别。"), "{packet}");
+        assert!(packet.contains(&format!("base_fingerprint: {}", crate::calls::authored_fingerprint(&result_card))), "{packet}");
+        assert!(!packet.lines().any(|line| line.starts_with("title:")), "{packet}");
         let allowed = &compiler.state["jobs"][job["id"].as_str().unwrap()]["addresses"];
         assert_eq!(allowed.as_array().unwrap().len(), 2);
         assert!(allowed.as_array().unwrap().contains(&json!(result)));
@@ -11790,7 +11998,7 @@ mod tests {
         compiler.archive_call = Some(Box::new(|tool, args| {
             let cards = json!([
                 {"address": "K/1|a|a", "title": "设定", "body": "PREMISE-LIVE"},
-                {"address": "K/1|a|b", "title": "结果", "body": "TARGET-LIVE"},
+                {"address": "K/1|a|b", "title": "预览标题", "body": "PREVIEW"},
                 {"address": "K/1|a|c", "title": "定义", "body": "UNRELATED-LIVE"},
                 {"address": "Other/1|a", "title": "借用", "body": "BORROWED-LIVE"},
             ]);
@@ -11798,6 +12006,10 @@ mod tests {
                 "get_model" => Ok(json!({"head": {"address": BUILD_HEAD}, "parts": cards,
                     "relations": [{"from": "K/1|a|b", "to": "K/1|a|a", "kind": "rests-on"}],
                     "build": {"level": "formal", "order": []}})),
+                "get_card" if args["at"] == "K/1|a|b" => Ok(json!({
+                    "address": "K/1|a|b", "title": "结果：准确标题", "body": "TARGET-LIVE",
+                    "type": "model", "facet": "结果：命题 1", "emphasis": "core", "bibtex": "exact metadata",
+                })),
                 "get_card" => Ok(cards.as_array().unwrap().iter()
                     .find(|card| card["address"] == args["at"]).cloned().unwrap_or_default()),
                 _ => panic!("unexpected repair call: {tool}"),
@@ -11815,11 +12027,47 @@ mod tests {
         let note = repair_packet(&jobs[0], &["K/1|a|b"]);
         assert!(note.contains("## 修正：[[K/1|a|b]]") && note.contains("核对条件 x > 0。"), "{note}");
         assert!(note.contains("### 当前正文") && note.contains("TARGET-LIVE"), "{note}");
+        let authored = json!({
+            "address": "K/1|a|b", "title": "结果：准确标题", "body": "TARGET-LIVE",
+            "type": "model", "facet": "结果：命题 1", "emphasis": "core", "bibtex": "exact metadata",
+        });
+        assert!(note.contains("title: 结果：准确标题"), "{note}");
+        assert!(note.contains(&format!("base_fingerprint: {}", crate::calls::authored_fingerprint(&authored))), "{note}");
+        assert!(note.contains("本任务内嵌快照是修复的起点") && note.contains("无需用 get_card 或 get_cards"), "{note}");
+        assert!(note.contains("zt-digest call - -Allow <ALLOW> -OperationPrefix <run>/<unit>/<revision>/<step>"), "{note}");
+        assert!(note.contains("复用同一个前缀") && note.contains("提高 revision") && note.contains("不得含尝试次数"), "{note}");
+        let follow_files = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("follow-"))
+            .collect::<Vec<_>>();
+        let packet = std::path::Path::new(jobs[0]["files"][0].as_str().unwrap());
+        assert_eq!(follow_files.len(), 2, "{follow_files:?}");
+        assert!(follow_files.contains(&packet.to_path_buf()) && follow_files.contains(&packet.with_extension("allow.txt")));
         assert!(note.contains("## 只读依赖") && note.contains("## 固定原式与原文"), "{note}");
         assert_eq!(note.matches("PREMISE-LIVE").count(), 1, "{note}");
         assert!(note.contains("[eq:s01:2]") && note.contains(r"$$y = b \tag{8}$$"), "{note}");
         assert!(!note.contains("UNRELATED-LIVE") && !note.contains("[eq:s01:3]"), "{note}");
         assert_eq!(std::fs::read_to_string(historical).unwrap(), original);
+
+        compiler.p.step = "close".into();
+        let close = compiler.follow_jobs(&follow).unwrap();
+        let close_packet = repair_packet(&close[0], &["K/1|a|b"]);
+        assert!(close[0]["id"].as_str().unwrap().contains(":mc"));
+        assert!(close_packet.contains("title: 结果：准确标题") && close_packet.contains("TARGET-LIVE"), "{close_packet}");
+        assert!(close_packet.contains(&crate::calls::authored_fingerprint(&authored)) && close_packet.contains("-OperationPrefix"), "{close_packet}");
+    }
+
+    #[test]
+    fn r2_formal_reasons_are_classified_for_evaluation() {
+        for (reason, expected) in [
+            ("Division requires strict positivity", "missing_positivity"),
+            ("循环地把 iff 当作前提", "circular_iff"),
+            ("Same decision maker is needed for the modal inference", "modal_scope"),
+            ("Differentiability fails at the boundary", "boundary_regularity"),
+            ("Notation drift between equations", "notation_drift"),
+            ("The cited theorem has another restriction", "other"),
+        ] {
+            assert_eq!(super::r2_formal_defect(reason), expected, "{reason}");
+        }
     }
 
     #[test]
@@ -13687,5 +13935,35 @@ mod tests {
         assert_eq!(pending[0]["source_stage"], json!("close"));
         assert_eq!(pending[0]["post_close"], json!(true));
         assert_eq!(compiler.state["close_rereview"], json!([]));
+    }
+
+    #[test]
+    fn review_dependencies_skips_inline_and_omitted_local_justifications() {
+        let work = tempfile::tempdir().unwrap();
+        let parts = [
+            json!({"id": "A", "line": "main", "facet": "设定", "title": "设定：市场"}),
+            json!({"id": "B", "line": "side", "of": "A", "facet": "结果：命题 1", "title": "结果：命题 1",
+                "justifications": [
+                    {"force": "omitted", "location": "local", "ref": "inline:sections/s06.md:3"},
+                    {"force": "constructive", "location": "local", "ref": "§3.2 构造"},
+                    {"force": "omitted", "location": "local", "ref": "原文未给出证明"},
+                    {"force": "proof", "location": "local", "ref": "D1"},
+                ]}),
+            json!({"id": "D1", "line": "side", "of": "B", "derive": true, "facet": "推导：证明", "title": "推导：证明"}),
+        ];
+        let mut compiler = packet_fixture(work.path(), "formal", &parts);
+        compiler.state["models"][BUILD_HEAD]["ids"]["D1"] = json!("K/1|a|b|a");
+        let mut part_map = crate::ps::CiMap::new();
+        part_map.insert("K/1|a|a", parts[0].clone());
+        part_map.insert("K/1|a|b", parts[1].clone());
+        part_map.insert("K/1|a|b|a", parts[2].clone());
+
+        let links = compiler.review_dependencies(BUILD_HEAD, &serde_json::Value::Null, &part_map);
+        let targets: Vec<&str> = links.iter().map(|(_, to)| to.as_str()).collect();
+        assert!(targets.contains(&"K/1|a|b|a"), "local proof root D1 must stay in review_dependencies: {links:?}");
+        assert!(
+            !targets.iter().any(|t| t.starts_with("inline:") || t.starts_with('§') || *t == "原文未给出证明"),
+            "inline/section/omitted justification locators must not be treated as Card addresses: {links:?}"
+        );
     }
 }

@@ -518,11 +518,14 @@ dependencies = [
 name = "zt-digest"
 version = "0.69.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "getrandom",
  "regex",
  "rusqlite",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "zt-check",
 ]

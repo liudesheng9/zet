@@ -167,9 +167,17 @@ fn typed_message(message: &str, refusal: &Option<Value>) -> String {
     }
 }
 
-pub(crate) fn identified_batch_reply(mut raw: Value, invalid_json: &'static str) -> Result<Value> {
+pub(crate) fn identified_batch_reply(raw: Value, invalid_json: &'static str) -> Result<Value> {
+    identified_batch_reply_at(raw, invalid_json, None)
+}
+
+fn recovery_message(start: usize) -> String {
+    format!("identified chunk starting at call {start}: commit status unknown; repeat the same accepted input and OperationPrefix to recover")
+}
+
+fn identified_batch_reply_at(mut raw: Value, invalid_json: &'static str, commit_start: Option<usize>) -> Result<Value> {
     if let Some(message) = reply_error(&raw) {
-        let refusal = refusal_of(&raw).or_else(|| {
+        let mut refusal = refusal_of(&raw).or_else(|| {
             if !raw["result"]["structuredContent"].is_null() {
                 return None;
             }
@@ -177,20 +185,29 @@ pub(crate) fn identified_batch_reply(mut raw: Value, invalid_json: &'static str)
                 .ok()
                 .filter(|refusal| refusal["error"].is_string())
         });
+        if let (Some(start), Some(refusal)) = (commit_start, refusal.as_mut())
+            && let Some(index) = refusal["item"]["index"].as_u64().filter(|&index| index < 64)
+        {
+            refusal["failed_op"] = json!(start as u64 + index);
+        }
         let said = typed_message(&message, &refusal);
         match refusal {
             Some(refusal) if crate::lockcheck::is_planning_stop(&refusal) => {
                 return Err(crate::lockcheck::Stopped(refusal).into());
             }
             Some(refusal) => bail!("zt: {said} {}", util::compact(&refusal)),
-            None => bail!("zt: {said}"),
+            None => match commit_start {
+                Some(start) => bail!("{}: zt: {said}", recovery_message(start)),
+                None => bail!("zt: {said}"),
+            },
         }
     }
-    let reply = match raw.get_mut("result").and_then(|result| result.get_mut("structuredContent")) {
-        Some(value) if value.is_object() => value.take(),
-        None | Some(Value::Null) => serde_json::from_str(&reply_text(&raw)).context(invalid_json)?,
-        Some(_) => bail!("apply_batch structuredContent must be a JSON object"),
+    let decoded = match raw.get_mut("result").and_then(|result| result.get_mut("structuredContent")) {
+        Some(value) if value.is_object() => Ok(value.take()),
+        None | Some(Value::Null) => serde_json::from_str(&reply_text(&raw)).context(invalid_json),
+        Some(_) => Err(anyhow::anyhow!("apply_batch structuredContent must be a JSON object")),
     };
+    let reply = if let Some(start) = commit_start { decoded.with_context(|| recovery_message(start))? } else { decoded? };
     // Previews return refusals as rows, including the archive's typed planning stops.
     if let Some(refusals) = reply["refusals"].as_array().filter(|rows| !rows.is_empty()) {
         if let Some(stop) = refusals.iter().map(|row| &row["refusal"])
@@ -484,7 +501,6 @@ fn run_calls(
             };
         }
         let reply = zt.request(&tool, arguments)?;
-        let text = reply_text(&reply);
         if let Some(message) = reply_error(&reply) {
             let refusal = refusal_of(&reply);
             let message = typed_message(&message, &refusal);
@@ -514,9 +530,14 @@ fn run_calls(
         match address.filter(|_| write) {
             Some(address) => done.push(Done { index: i, line: format!("{i} ok {address}"), value: None }),
             None => {
-                let value = serde_json::from_str::<Value>(&text).ok();
-                let shown = value.as_ref().map(util::compact).unwrap_or_else(|| text.clone());
-                let value = value.filter(|_| text.trim_start().starts_with('{'));
+                let (value, shown) = if structured.is_object() {
+                    (Some(structured.clone()), util::compact(structured))
+                } else {
+                    let text = reply_text(&reply);
+                    let value = serde_json::from_str::<Value>(&text).ok();
+                    let shown = value.as_ref().map(util::compact).unwrap_or_else(|| text.clone());
+                    (value.filter(|_| text.trim_start().starts_with('{')), shown)
+                };
                 done.push(Done { index: i, line: format!("{i} {shown}"), value });
             }
         }
@@ -1004,16 +1025,23 @@ fn execute_identified_with_keys(
         } else {
             json!({"items":items})
         };
-        let raw=zt.request("apply_batch",request).with_context(||format!("identified chunk starting at call {start}; repeat the same accepted input and OperationPrefix to recover"))?;
+        let commit_start = (!preview).then_some(start);
+        let raw = zt.request("apply_batch", request).with_context(|| match commit_start {
+            Some(start) => recovery_message(start),
+            None => format!("identified preview starting at call {start}"),
+        })?;
         drop(concept_lock);
-        let reply = identified_batch_reply(raw, "incomplete identified batch: the answer is not JSON")?;
+        let reply = identified_batch_reply_at(raw, "incomplete identified batch: the answer is not JSON", commit_start)?;
+        let incomplete = |reason| match commit_start {
+            Some(start) => format!("{}: {reason}", recovery_message(start)),
+            None => reason,
+        };
         let results = reply["results"]
             .as_array()
-            .context("incomplete identified batch: missing results")?;
+            .with_context(|| incomplete("incomplete identified batch: missing results".to_string()))?;
         if results.len() != count {
             bail!(
-                "incomplete identified batch: {} of {count} results",
-                results.len()
+                "{}", incomplete(format!("incomplete identified batch: {} of {count} results", results.len()))
             );
         }
         for (offset, result) in results.iter().enumerate() {
@@ -1023,14 +1051,14 @@ fn execute_identified_with_keys(
                 || !result["replayed"].is_boolean()
             {
                 bail!(
-                    "incomplete identified batch: result identity/order mismatch at call {index}"
+                    "{}", incomplete(format!("incomplete identified batch: result identity/order mismatch at call {index}"))
                 );
             }
             let outcome = &result["result"];
             outcome["address"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .context("incomplete identified batch: no allocated address")?;
+                .with_context(|| incomplete("incomplete identified batch: no allocated address".to_string()))?;
             // Follow the address changes in receipt order, including replays, so later chunks
             // resolve @@ references to the same Cards. Side placements also return a moved map.
             let moved = outcome["moved"].as_object().filter(|map| !map.is_empty());
@@ -1321,6 +1349,27 @@ pub(crate) fn authored_fingerprint(card: &Value) -> String {
     crate::canon::sha256_hex(crate::canon::canonical(&authored).to_string().as_bytes())
 }
 
+fn identified_success_line(index: usize, receipt: &Value, compact: bool) -> String {
+    let result = &receipt["result"];
+    let address = result["address"].as_str().expect("validated receipt address");
+    let mut line = format!("{index} ok {address}");
+    if !compact {
+        return line;
+    }
+    if let Some(fingerprint) = result["after_fingerprint"].as_str() {
+        line += &format!(" after_fingerprint={fingerprint}");
+    }
+    if let Some(revision) = result["archive_revision"].as_u64() {
+        line += &format!(" revision={revision}");
+    }
+    // The service only commits a checked result if it has no blocking diagnostics.
+    // Accepted warnings include legacy diagnostics, which are advisory too.
+    if result["check"]["complete"] == true && let Some(warnings) = result["warnings"].as_array() {
+        line += &format!(" blocking=0 advisory={}", warnings.len());
+    }
+    line
+}
+
 /// `zt-digest call` (the Literature scope) and `zt-digest open-call` (the open scope).
 pub fn cli(argv: &[String], open: bool) -> Result<i32> {
     if argv.iter().any(|arg| arg == "--help" || arg == "-h" || arg.eq_ignore_ascii_case("-Help")) {
@@ -1390,7 +1439,8 @@ pub fn cli(argv: &[String], open: bool) -> Result<i32> {
         } else {
             invoke_identified(&mut zt,&calls,&a.required("OperationPrefix")?)?
         };
-        let lines:Vec<_>=results.iter().enumerate().map(|(index,result)|format!("{index} ok {}",result["result"]["address"].as_str().unwrap())).collect();
+        // Open-call qualification consumers parse the entire address-only line.
+        let lines: Vec<_> = results.iter().enumerate().map(|(index, result)| identified_success_line(index, result, !open)).collect();
         util::print_lines(&lines)?;
         return Ok(0);
     }
@@ -1419,6 +1469,43 @@ pub fn cli(argv: &[String], open: bool) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn identified_receipt_keeps_success_prefix_and_distinguishes_missing_check_data() {
+        let receipt = json!({"result": {"address": "K/1|a", "after_fingerprint": "abc", "archive_revision": 17,
+            "check": {"complete": true}, "warnings": [{"legacy": true}, {"legacy": false}]}});
+        assert_eq!(identified_success_line(3, &receipt, true),
+            "3 ok K/1|a after_fingerprint=abc revision=17 blocking=0 advisory=2");
+        assert_eq!(identified_success_line(3, &receipt, false), "3 ok K/1|a");
+        let clean = json!({"result": {"address": "K/1|a", "check": {"complete": true}, "warnings": []}});
+        assert_eq!(identified_success_line(0, &clean, true), "0 ok K/1|a blocking=0 advisory=0");
+        let no_check = json!({"result": {"address": "K/1|a"}});
+        assert_eq!(identified_success_line(0, &no_check, true), "0 ok K/1|a");
+    }
+
+    #[test]
+    fn identified_refusals_keep_typed_errors_and_only_name_known_failed_operations() {
+        for code in ["card_locked", "card_check"] {
+            let refusal = json!({"error": code, "message": "refused",
+                "item": {"index": 2, "tool": "edit_card", "op_key": "run/u/1/fix/66"}});
+            let reply = json!({"result": {"isError": true, "structuredContent": refusal}});
+            let error = identified_batch_reply_at(reply, "invalid reply", Some(64)).unwrap_err();
+            let display = format!("{error:#}");
+            assert!(display.contains(code) && display.contains("\"failed_op\":66"), "{display}");
+            if code == "card_locked" {
+                let stopped = crate::lockcheck::stopped_refusal(&error).unwrap();
+                assert_eq!(stopped["error"], code);
+                assert_eq!(stopped["item"], refusal["item"]);
+            }
+        }
+        let reply = json!({"result": {"isError": true, "structuredContent": {"error": "card_check", "message": "refused"}}});
+        let unidentified = identified_batch_reply_at(reply, "invalid reply", Some(0)).unwrap_err().to_string();
+        assert!(unidentified.contains("card_check") && !unidentified.contains("failed_op"));
+        let lost = identified_batch_reply_at(json!({"error": {"message": "connection closed"}}),
+            "invalid reply", Some(64)).unwrap_err();
+        let display = format!("{lost:#}");
+        assert!(display.contains("commit status unknown") && display.contains("OperationPrefix"));
+        assert!(!display.contains("failed_op"), "{display}");
+    }
     use super::*;
 
     #[test]
@@ -1441,6 +1528,28 @@ mod tests {
             "expected help with the call schema:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn run_and_invoke_keep_compact_structured_reads_and_legacy_text_reads() {
+        with_preflight_test_mcp("calls::tests::run_and_invoke_keep_compact_structured_reads_and_legacy_text_reads", |_| {
+            let mut zt = crate::zt::start().unwrap();
+            assert!(zt.supports_compact_results());
+            let calls = [
+                json!({"tool":"list_workspaces"}),
+                json!({"tool":"get_card","arguments":{"at":"K/2"}}),
+            ];
+            let expected = [json!({"workspaces":["human","agent"]}), json!({"address":"K/2"})];
+            let (done, failure) = run(&mut zt, &calls, &mut Options::new()).unwrap();
+            assert!(failure.is_none());
+            assert_eq!(done.len(), expected.len());
+            for (i, (entry, value)) in done.iter().zip(&expected).enumerate() {
+                assert_eq!(entry.value.as_ref(), Some(value));
+                assert_eq!(entry.line, format!("{i} {}", util::compact(value)));
+            }
+            assert_eq!(invoke(&mut zt, &calls).unwrap(), expected);
+        });
     }
 
     #[cfg(any(unix, windows))]
@@ -1651,14 +1760,17 @@ mod tests {
     #[cfg(any(unix, windows))]
     fn record_preflight_test_edits(log: &std::path::Path) {
         use std::io::{self, BufRead, Write};
-        let mut edits = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+        let mut edits = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
         let mut stdout = io::stdout().lock();
         writeln!(stdout).unwrap();
         for line in io::stdin().lock().lines() {
             let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let Some(id) = request.get("id") else { continue };
             let result = match request["method"].as_str() {
-                Some("initialize") => json!({"serverInfo": {"version": "test"}}),
+                Some("initialize") => json!({
+                    "serverInfo": {"version": "test"},
+                    "capabilities": {"experimental": {"ztCompactResults": {"version": 1}}}
+                }),
                 Some("tools/call") => {
                     let tool = request["params"]["name"].as_str().unwrap();
                     let arguments = &request["params"]["arguments"];
@@ -1674,10 +1786,17 @@ mod tests {
                             "structuredContent": {
                                 "body": "Original paragraph.",
                                 "text": "# Test card\n\nOriginal paragraph."
-                            }
+                            },
+                            "content": [{"type": "text", "text": "Structured result."}]
+                        }),
+                        "get_card" if arguments["at"] == "K/2" => json!({
+                            "content": [{"type": "text", "text": "{\"address\":\"K/2\"}"}]
                         }),
                         "list_workspaces" if arguments == &json!({}) => {
-                            json!({"structuredContent": {"workspaces": ["human", "agent"]}})
+                            json!({
+                                "structuredContent": {"workspaces": ["human", "agent"]},
+                                "content": [{"type": "text", "text": "Structured result."}]
+                            })
                         }
                         _ => {
                             let reply = json!({"jsonrpc": "2.0", "id": id, "error": {

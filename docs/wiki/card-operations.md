@@ -10,7 +10,7 @@ paths:
   - "scripts/tree-ops-bench.mjs"
   - "tests/scoped_preview_fks.rs"
 synced: cbd3c82ebe3b
-updated: 2026-12-15
+updated: 2026-12-30
 ---
 
 # Card operations
@@ -640,4 +640,5 @@ Pitfalls:
 - `2026-12-11` — **Literature Subtree Highlighting & Station Lag Fix** (`docs/literature-subtree-highlighting-lag-proposal.en.md`): `Snapshot` adds lazy `cards_by_tree` and `card_by_id` `OnceLock` indexes (`src/ops.rs`) so `tree_cards_raw()` and UUID Card lookups skip eager `Summaries` allocation when `Summaries` is not already initialized.
 - `2026-12-15` — **Connection & Coordinate `apply_batch` support**: `ops::delete_identity_tx_into` shares the caller's `link_index::Changes` accumulator, `ops::canonical_write_args` canonicalizes `create_connection_card`, `move_placement`, `move_coordinate`, `reorder_coordinates`, `detach_coordinate`, and identity `delete_card` (`card_id`), and `src/batch.rs` executes them in `<=64`-item atomic batches (`plan_hash` confirmation for structural Coordinate items; `scoped_preview` covering `create_connection_card` and displaced cards). Tests: `tests/structural_batch.rs::connection_tree_creates_moves_reorders_detaches_and_identity_deletes_batch_cleanly`.
 - `2026-12-15` — **GUI Style & Literature Lag Redesign (`docs/gui-style-and-literature-lag-redesign.en.md`)**: split `Snapshot` into `Arc<SnapshotCore>` + `Arc<ArchiveStyles>` + 4-field `ArchiveStamp` (`Snapshot::with_reloaded_styles`); bumped `appearance_writes` in `ops::style_transaction` (returning `archive_revision`, `content_revision`, `appearance_writes`); shared `Arc<str>` Card text/body across `Card`, `ParsedCard`, and `CardSnapshot`; added single-pass `CardLinks` (with lazy `RelationKind` span scanning), single-pass framed `CardDigest` SHA-256, lazy core-owned `hub_index`, slim `summary_for_gui_tree`/`tree_cards_gui_raw`, and `CardFiling` coordinate ancestry helpers (`src/card_style.rs`, `src/ops.rs`).
+- `2026-12-30` — **Phase 5 (`P5.6`)**: `src/ops.rs` and `src/batch.rs` plumb optional `verified_quotes` provenance through `create_successor`, `edit`, and `apply_batch` items, persisting gate-validated active provenance alongside the Card row and returning it in previews/readback.
 

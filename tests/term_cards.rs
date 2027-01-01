@@ -318,6 +318,95 @@ fn has_fault(value: &Value, rule: &str, fault: &str) -> bool {
         .any(|(known_rule, known_fault, _)| known_rule == rule && known_fault == fault)
 }
 
+#[test]
+fn enforcing_gate_keeps_verified_book_quotes_through_unrelated_edits() {
+    let home = TestHome::new("enforce");
+    let mut mcp = home.mcp();
+    let (_, list) = book(&home, &mut mcp, "Test2026", TABLE);
+    let quote = format!("{}被作者列为均衡成立的条件。", "甲".repeat(41));
+    let mut draft = concept_draft();
+    draft["explanation"] = json!([
+        "均衡是双方都不改变选择的状态。",
+        "各方考虑对方的策略。",
+        "单方面改变策略会降低自己的收益。"
+    ]);
+    draft["book_definition"]["quote"] = json!(quote);
+    let rendered = render(&draft, "Test2026/1|a|a");
+    let head = &rendered.head;
+    let provenance = json!([{"quote": quote, "section": "s01.md", "source_sha256": "a".repeat(64)}]);
+    let mut args = json!({
+        "at": list, "kind": "side", "type": "term", "term": "均衡",
+        "title": head.title, "body": head.body, "verified_quotes": provenance,
+    });
+    args["verified_quotes"][0]["source_sha256"] = json!("bad hash");
+    let invalid = mcp.err("create_successor", args.clone());
+    assert!(invalid.to_string().contains("verified_quotes"), "{invalid}");
+    args["verified_quotes"] = provenance.clone();
+    let batch = mcp.ok("apply_batch", json!({"items": [{
+        "tool": "create_successor", "op_key": "term-quotes/Test2026/1/apply/r001",
+        "client_ref": "r001", "arguments": args,
+    }]}));
+    let at = batch["results"][0]["result"]["address"].as_str().expect("published address");
+    let edited = head.body.replace("双方都不改变选择", "双方都不愿改变选择");
+    mcp.ok("apply_batch", json!({"items": [{
+        "tool": "edit_card", "op_key": "term-quotes/Test2026/1/revise/r001",
+        "client_ref": "r001", "arguments": {
+            "at": at, "body": edited,
+            "base_fingerprint": batch["results"][0]["result"]["after_fingerprint"],
+        },
+    }]}));
+    let altered = edited.replace("被作者列为", "被书中作者列为");
+    let refusal = mcp.err("edit_card", json!({"at": at, "body": altered}));
+    assert!(diagnostics(&refusal).iter().any(|(rule, _, _)| rule == "R2"), "{refusal}");
+    mcp.ok("create_literature", json!({"bibtex": "@book{Other2026, title={Other Book}}"}));
+    let other_book = edited.replace("[[Test2026]]", "[[Other2026]]");
+    assert_ne!(other_book, edited);
+    let refusal = mcp.err("edit_card", json!({"at": at, "body": other_book}));
+    assert!(diagnostics(&refusal).iter().any(|(rule, _, _)| rule == "R2"), "{refusal}");
+
+    let single = mcp.ok("get_card", json!({"at": at}));
+    assert_eq!(single["verified_quotes"], provenance);
+    for view in ["text", "full"] {
+        let bulk = mcp.ok("get_cards", json!({"addresses": [at], "view": view}));
+        assert_eq!(bulk["cards"][0]["verified_quotes"], provenance);
+        assert_eq!(bulk["cards"][0]["body"], single["body"]);
+        let mut entry = term_entry(&head.title, single["body"].as_str().unwrap());
+        entry["verified_quotes"] = bulk["cards"][0]["verified_quotes"].clone();
+        let report = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "").report(&[entry]);
+        assert!(report.iter().all(|d| d.rule != "R2" && d.rule != "R4"), "{report:#?}");
+    }
+    // The standalone checker is built separately from this crate.
+    if let Some(program) = std::env::var_os("ZT_TEST_ZT_CHECK") {
+        for mode in ["--cards", "--addresses"] {
+            let result = StdCommand::new(&program)
+                .args([mode, at])
+                .env("ZT_CHECK_ZT", assert_cmd::cargo::cargo_bin("zt"))
+                .env("ZT_CONFIG_DIR", &home.config_dir)
+                .env("ZT_GUI_PORT", "0")
+                .output().expect("run standalone checker");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success(), "{mode}: {stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+            assert!(stdout.lines().any(|line| line == "faults: 0"), "{mode}: {stdout}");
+        }
+    }
+
+    let shortened = edited.replace(&format!("「{quote}」\n"), "");
+    mcp.ok("edit_card", json!({"at": at, "body": shortened}));
+    assert!(mcp.ok("get_card", json!({"at": at})).get("verified_quotes").is_none());
+    let refusal = mcp.err("edit_card", json!({"at": at, "body": edited}));
+    assert!(diagnostics(&refusal).iter().any(|(rule, _, _)| rule == "R2"), "{refusal}");
+
+    home.run(&["config", "set", "gate.stage", "advisory"]);
+    mcp.ok("edit_card", json!({"at": at, "body": edited}));
+    mcp.ok("edit_card", json!({"at": at, "verified_quotes": provenance}));
+    assert_eq!(mcp.ok("get_card", json!({"at": at}))["verified_quotes"], provenance);
+    mcp.ok("edit_card", json!({"at": at, "type": "idea"}));
+    mcp.ok("edit_card", json!({"at": at, "type": "term", "term": "均衡"}));
+    let retyped = mcp.ok("get_card", json!({"at": at}));
+    assert_eq!(retyped["body"], single["body"]);
+    assert!(retyped.get("verified_quotes").is_none());
+}
+
 /// The check entry a live read would hand the checker for this Term Card.
 fn term_entry(title: &str, body: &str) -> Value {
     json!({

@@ -108,8 +108,7 @@ pub fn lock_of(zt: &mut Zt, at: &str) -> Result<Option<Lock>> {
         // A read the archive refuses (a limit, a closed view) is not proof of a Lock.
         return Ok(None);
     }
-    let text = zt_check::mcp::reply_text(&reply);
-    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let value = zt_check::mcp::reply_json(&reply).unwrap_or(Value::Null);
     let card = value["cards"].as_array().and_then(|cards| cards.first());
     Ok(card.and_then(lock_fact))
 }
@@ -231,8 +230,7 @@ fn parse_strict_preflight_response(
     if let Some(msg) = zt_check::mcp::reply_error(reply) {
         bail!("cannot verify Lock state of `{key}`: {msg}");
     }
-    let text = zt_check::mcp::reply_text(reply);
-    let value: Value = serde_json::from_str(&text)
+    let value = zt_check::mcp::reply_json(reply)
         .with_context(|| format!("cannot verify Lock state of `{key}`: reply is not JSON"))?;
     parse_strict_preflight_reply(&value, mode, step, key, allow_absent)
 }

@@ -54,7 +54,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 pub(crate) mod extend;
@@ -108,6 +108,34 @@ fn mandatory(a: &Args, name: &str) -> Result<String> {
         bail!("Cannot bind argument to parameter '{name}' because it is an empty string.");
     }
     Ok(value)
+}
+
+/// The compact-read server keeps the full Lock projection in structuredContent.
+/// Use the same strict destination check for either reply format.
+pub(crate) fn preflight_book_lock(
+    zt: &mut crate::zt::Zt, mode: &str, step: &str, key: &str, allow_absent: bool,
+) -> Result<Option<Value>> {
+    use crate::lockcheck;
+    if !zt.supports_compact_results() {
+        return if allow_absent {
+            lockcheck::preflight_strict_allow_absent(zt, mode, step, key)
+        } else {
+            lockcheck::preflight_strict(zt, mode, step, key)
+        };
+    }
+    anyhow::ensure!(!key.trim().is_empty(), "cannot verify Lock state: empty book key");
+    let view = zt.call("get_cards", json!({"addresses":[key],"view":"text"}))
+        .with_context(|| format!("cannot verify Lock state of `{key}`"))?;
+    match (view["cards"].as_array(), view["missing"].as_array()) {
+        (Some(cards), Some(missing)) => match (cards.as_slice(), missing.as_slice()) {
+            ([card], []) if view["complete"] == true && card["address"] == key => {
+                Ok(lockcheck::strict_lock_fact(card, key)?.map(|lock| lockcheck::refusal(mode, step, key, &lock)))
+            }
+            ([], [absent]) if allow_absent && view["complete"] == false && absent.as_str() == Some(key) => Ok(None),
+            _ => bail!("cannot verify Lock state of `{key}`: incomplete or missing tree root projection"),
+        },
+        _ => bail!("cannot verify Lock state of `{key}`: missing cards or missing array"),
+    }
 }
 
 fn validate_bibtex_citation_key(mut bibtex: &str, key: &str) -> Result<()> {
@@ -739,7 +767,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             held = Some(crate::zt::start()?);
         }
         let z = held.as_mut().context("no zt mcp process for the Literature tree")?;
-        if let Some(refusal) = crate::lockcheck::preflight_strict_allow_absent(z, "prepare", "apply", &key)? {
+        if let Some(refusal) = preflight_book_lock(z, "prepare", "apply", &key, true)? {
             return crate::lockcheck::stop("prepare", &refusal);
         }
     }
@@ -1204,7 +1232,7 @@ fn digest_states(staging: &str) -> Result<Option<std::collections::BTreeMap<i64,
 }
 
 fn link_stagings(argv: &[String]) -> Result<(Args, Vec<String>, bool)> {
-    let params = ["Staging", "TitleChars", "Stagings", "StagingsFile"];
+    let params = ["Staging", "TitleChars", "Stagings", "StagingsFile", "SharedDir"];
     let args = Args::parse(&util::bind_positional(argv, &params)?, &params, &["Brief"])?;
     let batch = args.has("Stagings") || args.has("StagingsFile");
     if !batch {
@@ -1250,6 +1278,41 @@ fn render_link_catalogue(details: &[Value], title_chars: usize) -> String {
         text.push_str(NL);
     }
     text
+}
+
+struct SharedLinkCatalogue {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl SharedLinkCatalogue {
+    fn publish(shared: &Path, text: &str) -> Result<Self> {
+        let sha256 = crate::canon::sha256_hex(text.as_bytes());
+        std::fs::create_dir_all(shared)?;
+        let path = shared.canonicalize()?.join(format!("cards-all-{sha256}.md"));
+        let matches = match std::fs::read(&path) {
+            Ok(bytes) => crate::canon::sha256_hex(&bytes) == sha256,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).with_context(|| format!("read shared catalogue {}", path.display())),
+        };
+        if !matches {
+            util::write_atomic(&path, text)?;
+        }
+        Ok(Self { path, sha256 })
+    }
+
+    fn stage(&self, destination: &Path, text: &str) -> Result<()> {
+        let parent = destination.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        match tempfile::Builder::new().make_in(parent, |temporary| std::fs::hard_link(&self.path, temporary)) {
+            Ok(link) => util::replace_file_retry(link.path(), destination),
+            // A staging directory on another volume needs its own atomic copy.
+            Err(_) => util::write_atomic(destination, text),
+        }
+    }
+
+    fn evidence(&self) -> Value {
+        json!({"path":self.path,"sha256":self.sha256})
+    }
 }
 
 struct LinkBook {
@@ -1305,6 +1368,84 @@ struct LinkRankInput {
     use_body: bool,
 }
 
+struct LinkCorpus {
+    identity: Value,
+    revision: u64,
+    rows: Vec<Value>,
+}
+
+fn read_link_corpus(mut fetch: impl FnMut(Value) -> Result<Value>) -> Result<LinkCorpus> {
+    let mut view = None;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+    let mut card_ids = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut rows = Vec::new();
+    loop {
+        let mut page = fetch(json!({"profile":"link_corpus","cursor":cursor,
+            "max_rows":4096,"max_bytes":8388608}))?;
+        anyhow::ensure!(page["schema"] == 1 && page["profile"] == "link_corpus",
+            "invalid link_corpus schema or profile");
+        let identity = &page["archive_identity"];
+        anyhow::ensure!(identity["id"].as_str().is_some_and(|id| !id.is_empty())
+            && identity["path"].as_str().is_some_and(|path| !path.is_empty()),
+            "missing link_corpus archive identity");
+        let revision = page["archive_revision"].as_u64().context("missing link_corpus revision")?;
+        let total = page["total"].as_u64().context("missing link_corpus total")?;
+        let (expected_identity, expected_revision, expected_total) =
+            view.get_or_insert_with(|| (identity.clone(), revision, total));
+        anyhow::ensure!(identity == &*expected_identity && revision == *expected_revision,
+            "incomplete link_corpus: changing read view between pages");
+        anyhow::ensure!(total == *expected_total, "link_corpus total changed between pages");
+        let batch = page.get_mut("rows").and_then(Value::as_array_mut)
+            .map(std::mem::take).context("missing link_corpus rows")?;
+        anyhow::ensure!(page["returned"].as_u64() == Some(batch.len() as u64),
+            "link_corpus returned count differs from rows");
+        for row in &batch {
+            let id = row["card_id"].as_str().filter(|id| !id.is_empty()).context("missing link_corpus card_id")?;
+            let address = row["address"].as_str().filter(|at| !at.is_empty()).context("missing link_corpus address")?;
+            anyhow::ensure!(card_ids.insert(id.to_owned()), "duplicate card_id in link_corpus: {id}");
+            anyhow::ensure!(addresses.insert(ps::key(address)), "duplicate live address in link_corpus: {address}");
+            for field in ["tree", "workspace", "kind", "title", "type", "content"] {
+                anyhow::ensure!(row[field].is_string(), "missing link_corpus {field} for {address}");
+            }
+        }
+        let empty_page = batch.is_empty();
+        rows.extend(batch);
+        match page.get("next_cursor") {
+            Some(Value::Null) => {
+                anyhow::ensure!(page["complete"] == true, "incomplete final page of link_corpus");
+                anyhow::ensure!(rows.len() as u64 == total, "link_corpus final total differs from rows");
+                break;
+            }
+            Some(Value::String(next)) if !next.is_empty() => {
+                anyhow::ensure!(seen_cursors.insert(next.clone()), "link_corpus cursor loop: {next}");
+                anyhow::ensure!(page["complete"] == false && !empty_page && (rows.len() as u64) < total,
+                    "inconsistent continuation page of link_corpus");
+                cursor = Some(next.clone());
+            }
+            _ => bail!("missing or invalid link_corpus next_cursor"),
+        }
+    }
+    let (identity, revision, _) = view.unwrap();
+    rows.sort_by(|a, b| {
+        a["tree"].as_str().cmp(&b["tree"].as_str())
+            .then_with(|| a["address"].as_str().cmp(&b["address"].as_str()))
+    });
+    Ok(LinkCorpus { identity, revision, rows })
+}
+
+fn index_corpus_row(builder: &mut CompactRelatednessBuilder, row: Value) {
+    let (address, document) = corpus_rank_document(&row);
+    builder.push_doc(address, &document);
+}
+
+fn corpus_rank_document(row: &Value) -> (String, String) {
+    let title = row["title"].as_str().unwrap();
+    let content = row["content"].as_str().unwrap();
+    (s(&row["address"]), format!("{title} {title} {content}"))
+}
+
 fn index_link_card(
     builder: &mut CompactRelatednessBuilder,
     bodies: &mut BTreeMap<String, Value>,
@@ -1318,7 +1459,13 @@ fn index_link_card(
         .unwrap_or_else(|| std::borrow::Cow::Owned(s(content)));
     let address_key = ps::key(&address);
     builder.push_doc(address, &format!("{title} {title} {content}"));
-    if owned_keys.contains(&address_key) && let Value::Object(mut fields) = card {
+    if owned_keys.contains(&address_key) {
+        retain_link_body(bodies, address_key, card);
+    }
+}
+
+fn retain_link_body(bodies: &mut BTreeMap<String, Value>, address_key: String, card: Value) {
+    if let Value::Object(mut fields) = card {
         fields.retain(|field, _| matches!(field.as_str(),
             "address" | "kind" | "type" | "term" | "facet" | "tree" | "title" | "excerpt"
             | "body" | "restatement" | "parent" | "parent_address" | "edge" | "links" | "kinds"
@@ -1353,16 +1500,26 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
     let mut zt = crate::zt::start()?;
     for (staging, manifest) in &manifests {
         let key = s(&manifest["citation_key"]);
-        if let Some(refusal) = crate::lockcheck::preflight_strict(&mut zt, "prepare-link", "plan", &key)? {
+        if let Some(refusal) = preflight_book_lock(&mut zt, "prepare-link", "plan", &key, false)? {
             return crate::lockcheck::stop("prepare-link", &refusal);
         }
         crate::ledger::drain_pending_if_any(Path::new(staging))?;
     }
 
     let opening_view = batch.then(|| zt.archive_view()).transpose()?;
-    let details = snapshot::read_literature_trees(&mut zt)?;
-    let revision = details.first().and_then(|tree| tree["archive_revision"].as_u64())
-        .context("incomplete prepare-link input: changing view between titles and Card bodies")?;
+    let corpus = if zt.supports_corpus_export() {
+        Some(read_link_corpus(|args| zt.call("export_corpus", args))?)
+    } else {
+        None
+    };
+    let (details, revision) = if let Some(corpus) = &corpus {
+        (link_gap::corpus_catalogue(&corpus.rows), corpus.revision)
+    } else {
+        let details = snapshot::read_literature_trees(&mut zt)?;
+        let revision = details.first().and_then(|tree| tree["archive_revision"].as_u64())
+            .context("incomplete prepare-link input: changing view between titles and Card bodies")?;
+        (details, revision)
+    };
     let text = render_link_catalogue(&details, title_chars);
     let mut ranking_inputs = Vec::new();
     let mut candidate_labels = ByAddress::new();
@@ -1377,11 +1534,14 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
                 agent_cards.insert(ps::key(&address));
             }
             candidate_labels.set(&address, format!("{} {}", snapshot::mark(card), snapshot::cut(&title, title_chars)));
-            ranking_inputs.push(LinkRankInput { address, title, use_body });
+            if corpus.is_none() {
+                ranking_inputs.push(LinkRankInput { address, title, use_body });
+            }
         }
     }
-    if candidate_labels.0.len() != ranking_inputs.len() {
-        bail!("read {} of {} required Cards", candidate_labels.0.len(), ranking_inputs.len());
+    let corpus_count = corpus.as_ref().map_or(ranking_inputs.len(), |corpus| corpus.rows.len());
+    if candidate_labels.0.len() != corpus_count {
+        bail!("read {} of {corpus_count} required Cards", candidate_labels.0.len());
     }
     let books = manifests.into_iter().map(|(staging, manifest)| {
         link_book(staging, manifest, &candidate_labels)
@@ -1391,6 +1551,9 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
     let owned_keys: HashSet<_> = books.iter().flat_map(|book| book.owned_keys.iter().cloned()).collect();
     let links_view = zt.list_links_for(&targets, Some(revision))?;
     let archive_identity = links_view["archive_identity"].clone();
+    if corpus.as_ref().is_some_and(|corpus| corpus.identity != archive_identity) {
+        bail!("incomplete prepare-link input: changing read view between corpus and relationships");
+    }
     if opening_view.is_some_and(|view| {
         view["archive_revision"].as_u64() != Some(revision) || view["archive_identity"] != archive_identity
     }) {
@@ -1399,7 +1562,8 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
     let mut register_views = Vec::new();
     for workspace in ["agent", "human"] {
         let view = zt.call("get_register", json!({"workspace": workspace, "entry_offset": 0, "entry_limit": 1}))?;
-        if batch && (view["archive_revision"].as_u64() != Some(revision) || view["archive_identity"] != archive_identity) {
+        if (batch || corpus.is_some())
+            && (view["archive_revision"].as_u64() != Some(revision) || view["archive_identity"] != archive_identity) {
             bail!("incomplete prepare-link input: changing view while the register is read");
         }
         register_views.push(view);
@@ -1411,50 +1575,75 @@ pub fn link_cli(argv: &[String]) -> Result<i32> {
 
     let mut bodies = BTreeMap::new();
     let mut builder = CompactRelatednessBuilder::default();
-    let mut card_ids = HashSet::new();
-    let mut inputs = ranking_inputs.into_iter();
-    loop {
-        let chunk: Vec<_> = inputs.by_ref().take(200).collect();
-        if chunk.is_empty() {
-            break;
-        }
-        let addresses: Vec<_> = chunk.iter().map(|input| input.address.clone()).collect();
-        let (read, identity) = zt.cards_with_identity(&addresses, "text")?;
-        if read.archive_revision != revision {
-            bail!("incomplete prepare-link input: changing view between titles and Card bodies");
-        }
-        if identity.as_ref() != Some(&archive_identity) {
-            bail!("incomplete prepare-link input: changing read view (archive identity changed across chunks)");
-        }
-        for (input, card) in chunk.into_iter().zip(read.cards) {
-            if ps::key(&s(&card["address"])) != ps::key(&input.address)
-                || !card_ids.insert(s(&card["card_id"]))
-            {
-                bail!("incomplete prepare-link input: changing read view (card_id or address changed for `{}`)", input.address);
+    if let Some(corpus) = corpus {
+        if !targets.is_empty() {
+            let (owned, identity) = zt.cards_with_identity(&targets, "text")?;
+            if owned.archive_revision != revision || identity.as_ref() != Some(&archive_identity) {
+                bail!("incomplete prepare-link input: changing read view while reading owned Cards");
             }
-            index_link_card(&mut builder, &mut bodies, &owned_keys, input, card);
+            for card in owned.cards {
+                retain_link_body(&mut bodies, ps::key(&s(&card["address"])), card);
+            }
+        }
+        for row in corpus.rows {
+            index_corpus_row(&mut builder, row);
+        }
+    } else {
+        let mut card_ids = HashSet::new();
+        let mut inputs = ranking_inputs.into_iter();
+        loop {
+            let chunk: Vec<_> = inputs.by_ref().take(200).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let addresses: Vec<_> = chunk.iter().map(|input| input.address.clone()).collect();
+            let (read, identity) = zt.cards_with_identity(&addresses, "text")?;
+            if read.archive_revision != revision {
+                bail!("incomplete prepare-link input: changing view between titles and Card bodies");
+            }
+            if identity.as_ref() != Some(&archive_identity) {
+                bail!("incomplete prepare-link input: changing read view (archive identity changed across chunks)");
+            }
+            for (input, card) in chunk.into_iter().zip(read.cards) {
+                if ps::key(&s(&card["address"])) != ps::key(&input.address)
+                    || !card_ids.insert(s(&card["card_id"]))
+                {
+                    bail!("incomplete prepare-link input: changing read view (card_id or address changed for `{}`)", input.address);
+                }
+                index_link_card(&mut builder, &mut bodies, &owned_keys, input, card);
+            }
         }
     }
     let (probe, identity) = zt.cards_with_identity(&[], "text")?;
     if probe.archive_revision != revision || identity.as_ref() != Some(&archive_identity) {
         bail!("incomplete prepare-link input: changing view while the gap scope is read");
     }
-    drop(card_ids);
     let scopes = books.iter().map(|book| {
         let facts = link_book_facts(book, &bodies, &archive, revision);
         link_gap::classify(&facts, &book.owners)
     }).collect::<Result<Vec<_>>>()?;
     let has_gaps = scopes.iter().flatten().any(|scope| !scope.gaps.is_empty());
     let card_model = has_gaps.then(|| builder.finish(80));
+    let shared_dir = args.str("SharedDir");
+    let shared = (!shared_dir.trim().is_empty())
+        .then(|| SharedLinkCatalogue::publish(Path::new(&shared_dir), &text))
+        .transpose()?;
     let mut scratch = CompactScratch::default();
     let mut summaries = Vec::new();
     for (book, scopes) in books.into_iter().zip(scopes) {
         let unowned = agent_cards.len() - agent_cards.intersection(&book.owned_keys).count();
         let cards_all = join_path(&book.staging, "cards-all.md");
-        write(&cards_all, &text)?;
+        if let Some(shared) = &shared {
+            shared.stage(Path::new(&cards_all), &text)?;
+        } else {
+            write(&cards_all, &text)?;
+        }
         let mut summary = write_link_book(
             &book, &bodies, revision, &scopes, card_model.as_ref(), &mut scratch, &candidate_labels, &cards_all, unowned, brief,
         )?;
+        if let Some(shared) = &shared {
+            summary["cards_all"] = shared.evidence();
+        }
         if !batch {
             util::print_line(&ps::json_compact(&summary))?;
             return Ok(0);
@@ -1707,6 +1896,98 @@ fn write_link_book(
 mod tests {
     use super::*;
 
+    fn corpus_page(rows: Vec<Value>, revision: u64, next: Option<&str>, total: usize) -> Value {
+        json!({"schema":1,"profile":"link_corpus","archive_identity":{"id":"fixture","path":"box"},
+            "archive_revision":revision,"returned":rows.len(),"total":total,"rows":rows,
+            "next_cursor":next,"complete":next.is_none()})
+    }
+
+    #[test]
+    fn paged_link_corpus_preserves_binary_ties_and_score_bits() {
+        let rare: String = (0..100).map(|i| char::from_u32(0x4e00 + i).unwrap()).collect();
+        let rows = [
+            ("A", "A/10", "agent", "Market", format!("ownership incentives [[~1#2]] {rare}")),
+            ("A", "A/2", "agent", "Market", format!("ownership incentives [[~1#2]] {rare}")),
+            ("B", "B/1", "human", "Market", "ownership incentives".into()),
+        ];
+        let projection = |i: usize| {
+            let (tree, address, workspace, title, content) = &rows[i];
+            json!({"card_id":format!("id-{i}"),"address":address,"tree":tree,"workspace":workspace,
+                "title":title,"kind":"regular","type":"idea","facet":null,"content":content})
+        };
+        let mut pages = [
+            corpus_page(vec![projection(2), projection(1)], 42, Some("next"), 3),
+            corpus_page(vec![projection(0)], 42, None, 3),
+        ].into_iter();
+        let mut cursors = Vec::new();
+        let corpus = read_link_corpus(|args| {
+            assert_eq!(args["profile"], "link_corpus");
+            assert_eq!(args["max_rows"], 4096);
+            assert_eq!(args["max_bytes"], 8388608);
+            cursors.push(args["cursor"].clone());
+            Ok(pages.next().unwrap())
+        }).unwrap();
+        assert_eq!(cursors, [Value::Null, json!("next")]);
+        let mut exported = CompactRelatednessBuilder::default();
+        let export_docs: Vec<_> = corpus.rows.iter().map(corpus_rank_document).collect();
+        for row in corpus.rows {
+            index_corpus_row(&mut exported, row);
+        }
+        let mut chunked = CompactRelatednessBuilder::default();
+        let mut legacy_docs = Vec::new();
+        for (_, address, workspace, title, content) in &rows {
+            legacy_docs.push(((*address).to_owned(), format!("{title} {title} {content}")));
+            index_link_card(&mut chunked, &mut BTreeMap::new(), &HashSet::new(), LinkRankInput {
+                address: (*address).into(), title: (*title).into(), use_body: *workspace == "agent",
+            }, if *workspace == "agent" { json!({"body":content}) }
+                else { json!({"body":"unused human text","excerpt":content}) });
+        }
+        let score = |docs: &[(String, String)]| {
+            let tokenized = crate::card::relatedness::pretokenize(docs);
+            let (model, _) = CompactRelatedness::from_pretokenized(&tokenized, 80, |_| true);
+            model.rank_text_scored(&format!("Market ownership incentives [[~1#2]] {rare}"),
+                3, &mut CompactScratch::default())
+                .into_iter().map(|(address, score)| (address, score.to_bits())).collect::<Vec<_>>()
+        };
+        assert_eq!(export_docs, legacy_docs);
+        assert_eq!(exported.finish(80).find("A/10", 3, |_| false), chunked.finish(80).find("A/10", 3, |_| false));
+        let actual = score(&export_docs);
+        assert_eq!(actual, score(&legacy_docs));
+        assert_eq!(&actual.iter().map(|row| row.0.as_str()).collect::<Vec<_>>()[..2], ["A/10", "A/2"]);
+    }
+
+    #[test]
+    fn paged_link_corpus_refuses_inconsistent_pages() {
+        let row = |id: &str, address: &str| json!({"card_id":id,"address":address,"tree":"A",
+            "workspace":"agent","title":"","type":"idea","kind":"regular","facet":null,"content":""});
+        let first = corpus_page(vec![row("id-1", "A/1")], 42, Some("next"), 2);
+        let second = corpus_page(vec![row("id-2", "A/2")], 42, None, 2);
+        for (field, value, expected) in [
+            ("archive_revision", json!(43), "changing read view"),
+            ("archive_identity", json!({"id":"other","path":"box"}), "changing read view"),
+            ("rows", json!([row("id-1", "A/2")]), "duplicate card_id"),
+            ("rows", json!([row("id-2", "A/1")]), "duplicate live address"),
+            ("returned", json!(0), "returned"),
+            ("complete", json!(false), "incomplete final page"),
+            ("total", json!(3), "total changed"),
+        ] {
+            let mut last = second.clone();
+            last[field] = value;
+            let mut pages = [first.clone(), last].into_iter();
+            let error = read_link_corpus(|_| Ok(pages.next().unwrap())).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let mut looped = second;
+        looped["next_cursor"] = json!("next");
+        looped["complete"] = json!(false);
+        let mut pages = [first, looped].into_iter();
+        let error = read_link_corpus(|_| Ok(pages.next().unwrap())).err().unwrap();
+        assert!(error.to_string().contains("cursor loop"), "{error}");
+        let mut bad_total = Some(corpus_page(vec![row("id-1", "A/1")], 42, None, 2));
+        let error = read_link_corpus(|_| Ok(bad_total.take().unwrap())).err().unwrap();
+        assert!(error.to_string().contains("final total"), "{error}");
+    }
+
     #[test]
     fn prepare_link_parses_single_and_batch_stagings() {
         let parse = |args: &[&str]| link_stagings(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -1721,6 +2002,8 @@ mod tests {
         assert!(batch);
         assert!(parse(&["-Staging", "book one", "-Stagings", "book two"]).is_err());
         assert!(parse(&["-Stagings", "book one,"]).is_err());
+        let (opts, _, _) = parse(&["-Stagings", "book one,book two", "-SharedDir", "shared cache"]).unwrap();
+        assert_eq!(opts.str("SharedDir"), "shared cache");
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("paths.txt");
@@ -1729,6 +2012,39 @@ mod tests {
             let (_, paths, batch) = parse(&["-StagingsFile", file.to_str().unwrap()]).unwrap();
             assert_eq!(paths, ["book one", "book two"]);
             assert!(batch);
+        }
+    }
+
+    #[test]
+    fn prepare_link_materializes_one_verified_catalogue_for_two_books() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        let text = "# 全部卡片快照\n\n- `Book` Book title\n";
+        let first = SharedLinkCatalogue::publish(&shared, text).unwrap();
+        let original = root.path().join("original-link.md");
+        let can_hard_link = std::fs::hard_link(&first.path, &original).is_ok();
+        let second = SharedLinkCatalogue::publish(&shared, text).unwrap();
+        assert_eq!(second.evidence(), first.evidence());
+        assert_eq!(second.evidence()["sha256"], crate::canon::sha256_hex(text.as_bytes()));
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1);
+        let books = ["book-a", "book-b"].map(|book| {
+            let stage = root.path().join(book);
+            std::fs::create_dir(&stage).unwrap();
+            let path = stage.join("cards-all.md");
+            std::fs::write(&path, "superseded").unwrap();
+            second.stage(&path, text).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 1);
+            path
+        });
+        if can_hard_link {
+            // A write through the first name proves the second publish reused the inode and both
+            // staging files were hard-linked. Deliberately damage only this temporary fixture.
+            std::fs::write(original, "tampered").unwrap();
+            assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "tampered");
+            assert!(books.iter().all(|path| std::fs::read_to_string(path).unwrap() == "tampered"));
+            let repaired = SharedLinkCatalogue::publish(&shared, text).unwrap();
+            assert_eq!(std::fs::read_to_string(repaired.path).unwrap(), text);
         }
     }
 
@@ -1771,6 +2087,20 @@ mod tests {
         };
         let union = books.iter().flat_map(|book| book.owned_keys.iter().cloned()).collect();
         let (shared_model, shared_bodies) = build(&union);
+        let mut paged_builder = CompactRelatednessBuilder::default();
+        let exported_row = |(i, (address, title, body, excerpt, use_body)): (usize, (&str, &str, &str, &str, bool))| json!({
+            "tree":address.split('/').next().unwrap(),"card_id":format!("id-{i}"),"address":address,
+            "workspace":if use_body {"agent"} else {"human"},"kind":"regular","title":title,
+            "type":"idea","facet":null,"content":if use_body {body} else {excerpt}
+        });
+        let mut pages = [
+            corpus_page(rows.into_iter().enumerate().rev().take(2).map(exported_row).collect(), 42, Some("next"), 5),
+            corpus_page(rows.into_iter().enumerate().take(3).map(exported_row).collect(), 42, None, 5),
+        ].into_iter();
+        for row in read_link_corpus(|_| Ok(pages.next().unwrap())).unwrap().rows {
+            index_corpus_row(&mut paged_builder, row);
+        }
+        let paged_model = paged_builder.finish(80);
         assert_eq!(shared_bodies.len(), 4);
         assert!(shared_bodies.values().all(|body| body.get("text").is_none()));
         let archive = link_gap::Archive::new(
@@ -1795,7 +2125,9 @@ mod tests {
             };
             let single = render(&single_bodies, &single_model, &mut CompactScratch::default());
             let shared = render(&shared_bodies, &shared_model, &mut shared_scratch);
+            let paged = render(&shared_bodies, &paged_model, &mut CompactScratch::default());
             assert_eq!(shared, single);
+            assert_eq!(shared, paged);
             let gap: Value = serde_json::from_slice(&shared.1[1]).unwrap();
             let (own, other) = if book.key == "A" { ("A/1|a", "B/1|a") } else { ("B/1|a", "A/1|a") };
             assert_eq!(gap["candidates"][own], json!([other]));

@@ -25,7 +25,7 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
-use zt_check::mcp::{reply_error, reply_text};
+use zt_check::mcp::{reply_error, reply_json, reply_text};
 
 pub fn cli(argv: &[String]) -> Result<i32> {
     compiler::cli(argv)
@@ -61,15 +61,13 @@ fn read_response(i: usize, reply: &Value) -> Result<Value> {
     if let Some(message) = reply_error(reply) {
         anyhow::bail!("zt-mcp failed: {i} error {}", WS_NEWLINE.replace_all(&message, " "));
     }
-    if let Some(value) = reply["result"].get("structuredContent").filter(|v| v.is_object()) {
-        return Ok(value.clone());
+    match reply_json(reply) {
+        Ok(value) if value.is_object() => Ok(value),
+        Err(error) if reply_text(reply).trim_start().starts_with('{') => {
+            anyhow::bail!("zt-mcp failed: {i} error invalid JSON: {error}");
+        }
+        _ => anyhow::bail!("zt-mcp failed: {i} error unexpected non-object response"),
     }
-    let text = reply_text(reply);
-    if text.trim_start().starts_with('{') {
-        return serde_json::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("zt-mcp failed: {i} error invalid JSON: {e}"));
-    }
-    anyhow::bail!("zt-mcp failed: {i} error unexpected non-object response")
 }
 
 /// One read, with the same object requirement as a group of reads.

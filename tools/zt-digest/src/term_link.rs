@@ -43,11 +43,13 @@ use crate::canon;
 use crate::organize::common::{self, pstr};
 use crate::ps;
 use crate::util;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use std::time::Duration;
+use zt_check::mcp::CardRead;
 
 use card::Counts;
 use matches::Policy;
@@ -294,25 +296,25 @@ pub(crate) fn converge_relink<C>(
     let mut cards_changed = 0u64;
     let mut links_added = 0u64;
     let mut links_repaired = 0u64;
-    let mut cards_refused = 0u64;
-    let mut complete = true;
+    let mut cards_refused;
+    let mut complete;
     let mut rounds = 0usize;
     let mut applied = false;
 
-    for round in 0.. {
+    let converged_zero_change = loop {
         let planned = run_plan(ctx)?;
         cards_refused = planned.cards_refused;
         complete = planned.complete && cards_refused == 0;
         if planned.cards_changed == 0 {
-            break;
+            break complete;
         }
         if plan_only {
             cards_changed = planned.cards_changed;
             links_added = planned.links_added;
             links_repaired = planned.links_repaired;
-            break;
+            break false;
         }
-        if round == max_rounds {
+        if rounds == max_rounds {
             bail!(
                 "{max_rounds} rounds left {} Card(s) still changing",
                 planned.cards_changed
@@ -339,26 +341,30 @@ pub(crate) fn converge_relink<C>(
         cards_changed += settled.cards_changed;
         links_added += settled.links_added;
         links_repaired += settled.links_repaired;
-        rounds = round + 1;
+        rounds += 1;
         applied = true;
-    }
+    };
 
     let ok = plan_only || complete;
     let exit = if ok { 0 } else { 1 };
+    let mut summary = json!({
+        "ok": ok,
+        "complete": complete,
+        "book": book,
+        "cards_changed": cards_changed,
+        "links_added": links_added,
+        "links_repaired": links_repaired,
+        "cards_refused": cards_refused,
+        "rounds": rounds,
+        "applied": applied,
+    });
+    if converged_zero_change {
+        summary["converged_zero_change"] = json!(true);
+    }
     Ok(RelinkOutcome {
         exit,
         stopped_by_apply: false,
-        summary: json!({
-            "ok": ok,
-            "complete": complete,
-            "book": book,
-            "cards_changed": cards_changed,
-            "links_added": links_added,
-            "links_repaired": links_repaired,
-            "cards_refused": cards_refused,
-            "rounds": rounds,
-            "applied": applied,
-        }),
+        summary,
     })
 }
 
@@ -408,12 +414,13 @@ pub(crate) fn relink_with_zt(
         plan_only,
         max_rounds,
         |zt| {
-            let summary = util::retry_changing_view(
-                true,
-                &util::CHANGING_VIEW_WAITS,
-                |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)),
-                || plan_with(zt, &plan_p, true),
-            )?;
+            let summary = plan_with(zt, &plan_p, true)?;
+            ensure!(
+                summary["cards_changed"].is_u64()
+                    && summary["cards_refused"].is_u64()
+                    && summary["complete"].is_boolean(),
+                "term-link plan omitted convergence counts"
+            );
             Ok(PlanCounts::from_summary(&summary))
         },
         |zt| {
@@ -483,17 +490,7 @@ pub(crate) fn plan_with(zt: &mut crate::zt::Zt, p: &Params, quiet: bool) -> Resu
     let staging = p.staging.as_str();
     let manifest = common::manifest(staging)?;
     let key = book_key(&manifest, p)?;
-    // The tree is read once for its titles and once for the bodies of its members, and once more
-    // for the computed Term structure. `get_tree` is deliberately not used: it parses every body
-    // strictly and would refuse the whole tree on one malformed macro, while this pass must name
-    // the Card that needs correction and plan the rest.
-    let titles = read_book_titles(zt, &key)?;
-    ensure_book_tree(&titles, &key)?;
-    let addresses = tree_addresses(&titles, &key);
-    let read = zt.cards(&addresses, "text")?;
-    let terms = zt.call("get_terms", json!({"at": key}))?;
-    let built = build_plan(&manifest, &titles, read.archive_revision, &read.cards, &terms, p)?;
-    let mut built = built;
+    let (mut built, _) = acquire_plan(zt, &manifest, &key, p)?;
     let work = p.work();
     std::fs::create_dir_all(&work)
         .with_context(|| format!("cannot create the term-link work folder `{work}`"))?;
@@ -525,6 +522,82 @@ pub(crate) fn plan_with(zt: &mut crate::zt::Zt, p: &Params, quiet: bool) -> Resu
         util::print_line(&canon::canonical_json(&built.summary))?;
     }
     Ok(built.summary)
+}
+
+/// Retry only an archive read, with a fresh view on each attempt. After exhausting this budget,
+/// return a terminal error so callers that retry changing views do not rerun a term-link step.
+fn retry_archive_read<T>(
+    mut read: impl FnMut() -> Result<T>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T> {
+    const ATTEMPTS: usize = 3;
+    for _ in 1..ATTEMPTS {
+        match read() {
+            Err(error) if util::is_changing_view(&error) => sleep(Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+    match read() {
+        Err(error) if util::is_changing_view(&error) => {
+            bail!("term-link archive read drift persisted after {ATTEMPTS} attempts")
+        }
+        result => result,
+    }
+}
+
+fn ensure_same_read_view(
+    titles: &Value,
+    titles_rev: u64,
+    body_identity: &Value,
+    body_rev: u64,
+    terms: &Value,
+    allow_legacy_titles_identity: bool,
+) -> Result<()> {
+    let terms_rev = terms["archive_revision"]
+        .as_u64()
+        .context("the Term-structure read carries no archive revision")?;
+    if titles_rev != body_rev || body_rev != terms_rev {
+        bail!(
+            "changing read view: archive revision changed across titles, bodies and Term structure ({titles_rev}, {body_rev}, {terms_rev})"
+        );
+    }
+    let titles_match = match titles.get("archive_identity") {
+        Some(identity) => identity == body_identity,
+        None => allow_legacy_titles_identity,
+    };
+    if body_identity["id"].as_str().is_none_or(|id| id.trim().is_empty())
+        || &terms["archive_identity"] != body_identity
+        || !titles_match
+    {
+        bail!("changing read view: archive identity changed across titles, bodies and Term structure");
+    }
+    Ok(())
+}
+
+fn acquire_plan(
+    zt: &mut crate::zt::Zt,
+    manifest: &Value,
+    key: &str,
+    p: &Params,
+) -> Result<(Built, CardRead)> {
+    retry_archive_read(
+        || {
+            let titles = read_book_titles(zt, key)?;
+            let titles_rev = titles["archive_revision"]
+                .as_u64()
+                .context("the title read carries no archive revision")?;
+            ensure_book_tree(&titles, key)?;
+
+            let addresses = tree_addresses(&titles, key);
+            let (read, identity) = zt.cards_with_identity(&addresses, "text")?;
+            let terms = zt.call("get_terms", json!({"at": key}))?;
+            let body_identity = identity.as_ref().context("changing read view: the body read carries no archive identity")?;
+            ensure_same_read_view(&titles, titles_rev, body_identity, read.archive_revision, &terms, !zt.supports_corpus_export())?;
+            let built = build_plan(manifest, &titles, read.archive_revision, &read.cards, &terms, p)?;
+            Ok((built, read))
+        },
+        std::thread::sleep,
+    )
 }
 
 pub(crate) fn read_book_titles(zt: &mut crate::zt::Zt, key: &str) -> Result<Value> {
@@ -1408,6 +1481,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_read_view_requires_matching_identity_and_revision() {
+        let identity = json!({"id":"a","path":"/box"});
+        let view = |identity: &Value, revision| json!({"archive_identity":identity,"archive_revision":revision});
+        let matching = view(&identity, 5);
+        for titles in [json!({"archive_revision":5}), matching.clone()] {
+            assert!(ensure_same_read_view(&titles, 5, &identity, 5, &matching, true).is_ok());
+        }
+        let other_id = view(&json!({"id":"b","path":"/box"}), 5);
+        let other_path = view(&json!({"id":"a","path":"/other"}), 5);
+        let missing_identity = json!({"archive_revision":5});
+        let newer = view(&identity, 6);
+        for (titles, titles_rev, body_rev, terms, changed) in [
+            (&other_id, 5, 5, &matching, "identity"),
+            (&matching, 5, 5, &other_path, "identity"),
+            (&matching, 5, 5, &missing_identity, "identity"),
+            (&newer, 6, 5, &matching, "revision"),
+            (&matching, 5, 6, &matching, "revision"),
+            (&matching, 5, 5, &newer, "revision"),
+        ] {
+            let error = ensure_same_read_view(titles, titles_rev, &identity, body_rev, terms, true).unwrap_err();
+            assert!(util::is_changing_view(&error), "{error:#}");
+            assert!(error.to_string().contains(changed), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn modern_title_reads_require_identity_even_at_the_same_revision() {
+        let identity = json!({"id":"a","path":"/box"});
+        let terms = json!({"archive_identity":identity,"archive_revision":5});
+        assert!(ensure_same_read_view(&terms, 5, &identity, 5, &terms, false).is_ok());
+        for titles in [
+            json!({"archive_revision":5}),
+            json!({"archive_revision":5,"archive_identity":null}),
+            json!({"archive_revision":5,"archive_identity":{"id":"b","path":"/box"}}),
+        ] {
+            let error = ensure_same_read_view(&titles, 5, &identity, 5, &terms, false).unwrap_err();
+            assert!(util::is_changing_view(&error), "{error:#}");
+        }
+        let invalid = json!({"archive_identity":{"id":""},"archive_revision":5});
+        let omitted = json!({"archive_revision":5});
+        assert!(ensure_same_read_view(&omitted, 5, &invalid["archive_identity"], 5, &invalid, true).is_err());
+        assert!(ensure_same_read_view(&json!({"archive_identity":null}), 5, &identity, 5, &terms, true).is_err());
+    }
+
+    #[test]
+    fn archive_read_retries_identity_and_revision_drift_until_a_coherent_view() {
+        let titles = json!({"archive_revision":5});
+        let terms = json!({"archive_identity":{"id":"a","path":"/box"},"archive_revision":5});
+        let identity = &terms["archive_identity"];
+        let other = json!({"archive_identity":{"id":"b","path":"/box"},"archive_revision":5});
+        let mut observations = [(&other, 5), (&terms, 6), (&terms, 5)].into_iter();
+        let mut waits = Vec::new();
+        retry_archive_read(
+            || {
+                let (observed_terms, body_rev) = observations.next().unwrap();
+                ensure_same_read_view(&titles, 5, identity, body_rev, observed_terms, true)
+            },
+            |duration| waits.push(duration),
+        ).unwrap();
+        assert!(observations.next().is_none());
+        assert_eq!(waits, [Duration::from_millis(50); 2]);
+    }
+
+    #[test]
+    fn archive_read_stops_after_three_drifts_and_does_not_retry_other_errors() {
+        let mut attempts = 0;
+        let mut waits = 0;
+        let error = retry_archive_read::<()>(
+            || {
+                attempts += 1;
+                bail!("incomplete Card read: changing read view");
+            },
+            |_| waits += 1,
+        ).unwrap_err();
+        assert_eq!((attempts, waits), (3, 2));
+        assert!(error.to_string().contains("archive read drift"), "{error:#}");
+        assert!(!util::is_changing_view(&error), "{error:#}");
+
+        let error = retry_archive_read::<()>(
+            || bail!("incomplete title export"),
+            |_| panic!("a non-drift error must return immediately"),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "incomplete title export");
+    }
+
+    #[test]
     fn book_title_read_translates_only_exact_missing_tree_errors() {
         let key = "Book/1";
         for prefix in ["", "zt: "] {
@@ -2074,6 +2233,55 @@ mod tests {
     }
 
     #[test]
+    fn clean_zero_change_relink_uses_one_plan_and_no_apply() {
+        let mut plans = 0;
+        let outcome = converge_relink(
+            &mut (),
+            "K",
+            false,
+            3,
+            |_| {
+                plans += 1;
+                assert_eq!(plans, 1, "zero-change convergence needs no recheck");
+                Ok(PlanCounts { complete: true, ..PlanCounts::default() })
+            },
+            |_| panic!("zero-change plan must skip apply"),
+        ).unwrap();
+        assert_eq!(outcome.exit, 0);
+        assert_eq!(outcome.summary["cards_changed"], 0);
+        assert_eq!(outcome.summary["converged_zero_change"], true);
+    }
+
+    #[test]
+    fn relink_rechecks_after_an_edit_before_claiming_convergence() {
+        let mut edited = false;
+        let mut plans = 0;
+        let outcome = converge_relink(
+            &mut edited,
+            "K",
+            false,
+            1,
+            |edited| {
+                plans += 1;
+                Ok(PlanCounts {
+                    cards_changed: if *edited { 0 } else { 1 },
+                    complete: true,
+                    ..PlanCounts::default()
+                })
+            },
+            |edited| {
+                assert!(!*edited, "only one apply is needed");
+                *edited = true;
+                Ok((0, PlanCounts { cards_changed: 1, complete: true, ..PlanCounts::default() }))
+            },
+        ).unwrap();
+        assert!(edited);
+        assert_eq!(plans, 2);
+        assert_eq!(outcome.summary["cards_changed"], 1);
+        assert_eq!(outcome.summary["converged_zero_change"], true);
+    }
+
+    #[test]
     fn relink_convergence_stops_at_zero_plan_only_max_rounds_refusals_or_apply_stop() {
         // Multi-round convergence aggregates settled counts from apply (even if apply revised counts).
         let mut plans = vec![
@@ -2121,6 +2329,7 @@ mod tests {
         assert_eq!(refused.summary["ok"], false);
         assert_eq!(refused.summary["complete"], false);
         assert_eq!(refused.summary["cards_refused"], 2);
+        assert!(refused.summary.get("converged_zero_change").is_none());
 
         // PlanOnly never calls apply and reports planned counts.
         let mut applied_any = false;
@@ -2139,6 +2348,7 @@ mod tests {
         assert!(!applied_any);
         assert_eq!(po.summary["cards_changed"], 4);
         assert_eq!(po.summary["applied"], false);
+        assert!(po.summary.get("converged_zero_change").is_none());
 
         // Non-converging loop fails after 3 rounds.
         let err = converge_relink(

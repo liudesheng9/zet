@@ -160,9 +160,13 @@ const FUNCTIONS: [&str; 12] = [
     "log", "ln", "exp", "max", "min", "lim", "sup", "inf", "cov", "var", "corr", "Var",
 ];
 
-/// English prose keywords written inside `\text{...}` in piecewise equations, never variables.
-const TEXT_KEYWORDS: [&str; 10] = [
+/// English prose keywords written inside `\text{...}` in piecewise/optimization equations, never variables.
+const TEXT_KEYWORDS: [&str; 42] = [
     "if", "for", "and", "or", "otherwise", "where", "with", "when", "else", "not",
+    "maximize", "maximizes", "minimize", "minimizes", "argmax", "argmin",
+    "subject", "to", "such", "that", "then", "of", "in", "on", "at", "by",
+    "the", "a", "an", "is", "are", "be", "same", "all", "any", "each",
+    "both", "every", "given", "from", "as", "only",
 ];
 
 fn skip_spaces(chars: &[char], mut at: usize) -> usize {
@@ -256,10 +260,37 @@ pub fn symbols(tex: &str) -> Vec<String> {
             } else if NAMING.contains(&name.as_str()) {
                 let (next, inner) = group(&chars, skip_spaces(&chars, end));
                 let inner = inner.trim().to_string();
-                let lower = inner.to_ascii_lowercase();
-                if matches!(name.as_str(), "text" | "textrm" | "textit" | "mathrm")
-                    && TEXT_KEYWORDS.contains(&lower.as_str())
-                {
+                let is_text_cmd = matches!(name.as_str(), "text" | "textrm" | "textit" | "mathrm");
+                let trimmed_punct = inner.trim_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'));
+                let lower = trimmed_punct.to_ascii_lowercase();
+                if is_text_cmd && (lower.is_empty() || TEXT_KEYWORDS.contains(&lower.as_str())) {
+                    i = next;
+                    continue;
+                }
+                if is_text_cmd && inner.contains(char::is_whitespace) {
+                    let words: Vec<&str> = inner
+                        .split_whitespace()
+                        .map(|w| w.trim_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?')))
+                        .filter(|w| !w.is_empty())
+                        .collect();
+                    let all_lower_prose = words.len() >= 2
+                        && words.iter().all(|w| {
+                            w.len() >= 2 && w.chars().all(|c| c.is_ascii_lowercase())
+                        });
+                    if !all_lower_prose {
+                        for w in words {
+                            if TEXT_KEYWORDS.contains(&w.to_ascii_lowercase().as_str()) {
+                                continue;
+                            }
+                            if w.chars().all(|c| c.is_ascii_alphanumeric()) {
+                                push(w.to_string());
+                            } else {
+                                for symbol in symbols(w) {
+                                    push(symbol);
+                                }
+                            }
+                        }
+                    }
                     i = next;
                     continue;
                 }
@@ -661,6 +692,14 @@ mod tests {
         assert_eq!(symbols(eq1), ["V", "w", "r"]);
         let eq2 = r"r V _ {t} (n) = \max _ {z _ {i} \geq 0} \left\{ \begin{array}{c} n \pi_ {t} - w _ {t} \zeta n z _ {i} ^ {\eta} \end{array} \right\}. \tag{1.20}";
         assert_eq!(symbols(eq2), ["r", "V", "n", r"\pi", "w", r"\zeta", "z"]);
+        // Prose phrases, punctuation-suffixed keywords, and optimization verbs inside `\text{...}` are not symbols,
+        // while a symbol sharing `\text{and ASQ}` is still extracted.
+        let eq3 = r"\text {and ASQ} = c + d \mathrm{NEUT}";
+        assert_eq!(symbols(eq3), ["ASQ", "c", "d", "NEUT"]);
+        let eq4 = r"\Delta_{jr} = \begin{cases} -\partial s_r / \partial p_j, & \text {if} r \text {and} j \text {are produced by the same firm;} \\ 0, & \text {otherwise.} \end{cases}";
+        assert_eq!(symbols(eq4), [r"\Delta", "s", "p", "r", "j"]);
+        let eq5 = r"\text {Maximize } \alpha \text { subject to } \text {Minimize } \beta";
+        assert_eq!(symbols(eq5), [r"\alpha", r"\beta"]);
     }
 
     #[test]

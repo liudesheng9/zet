@@ -24,7 +24,7 @@ try{
  # Link votes), so the source is the book's own Literature Card, not a Topic Card the Links attribute.
  $source=$made[2];$target=$made[5]
  $planned=Compile @('-Step','plan','-Staging',$staging,'-CitationKey','Znew2026','-Candidates',1)
- $work=Join-Path $staging 'bridge';$plan=Get-Content -LiteralPath (Join-Path $work 'plan.json') -Raw|ConvertFrom-Json -AsHashtable -DateKind String
+ $work=Join-Path $staging 'bridge';$plan=Get-Content -LiteralPath $planned.plan_path -Raw|ConvertFrom-Json -AsHashtable -DateKind String
  if($plan.cards[$source].book -cne 'Znew2026' -or $target -cnotin @($plan.sources[0].candidates|ForEach-Object address)){throw 'weak-attribution fixture is invalid'}
  $answer=@{schema=1;plan_id=$planned.plan_id;job='br-001';sources=@(@{source=$source;none='';bridges=@(@{carrier=$source;target=$target;word='对应';sentence="对应 [[$target]]：两张卡都由控制权解释投资激励。";why='两张卡讨论同一个控制权机制。'})})}
  [IO.File]::WriteAllText((Join-Path $work 'out\br-001.json'),(ConvertTo-Json -InputObject $answer -Depth 20),[Text.UTF8Encoding]::new($false))

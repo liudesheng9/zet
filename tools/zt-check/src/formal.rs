@@ -399,6 +399,7 @@ pub fn is_local_route_clause(clause: &str) -> bool {
     let t = clause.trim();
     if t.is_empty()
         || t.contains("外部")
+        || t.contains("补写")
         || t.contains("（行内）")
         || t.contains("(行内)")
         || t.contains("inline:")
@@ -1299,5 +1300,9 @@ mod tests {
         assert!(run(formal_part("符号表与读法", unlinked_first_not)).join("\n").contains("FM5"));
         let term_link_first_not = "**怎样读卡片上的记号**\n说明。\n\n| 符号 | 含义 | 首次出现 |\n| --- | --- | --- |\n| $x$ | wealth | [[财富@K/1|a]] |\n\n**统一用语**\n\n无特殊用语约定。";
         assert!(run(formal_part("符号表与读法", term_link_first_not)).join("\n").contains("FM5"));
+
+        // 5) Supplied heuristic justification (`补写启发式推导`) is not a local route requiring a Side link.
+        assert!(!is_local_route_clause("- 补写启发式推导：直接对价值函数求导（补：书中略去）。"));
+        assert!(is_local_route_clause("- 启发式推导：见 [[K/1|a|1|a|a]]。"));
     }
 }

@@ -82,6 +82,7 @@ fn bump(counts: &mut [(&str, i64)], k: &str) {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Params {
     step: String,
     work: String,
@@ -141,6 +142,19 @@ struct AuditView {
     orphan_check: Value,
     /// The archive revision every Card of the view was read at.
     archive_revision: Value,
+}
+
+struct CardAuditInputs {
+    revision: u64,
+    identity: Value,
+    addresses: Vec<String>,
+    rows: BTreeMap<String, Value>,
+    term: Option<String>,
+    sources: Vec<Value>,
+    aliases: HashMap<String, String>,
+    literature: HashSet<String>,
+    anchors: HashMap<String, usize>,
+    legacy_known: Option<Vec<String>>,
 }
 
 impl AuditView {
@@ -329,6 +343,7 @@ struct Compiler {
     out_dir: String,
     scripts: String,
     known: Option<HashSet<String>>,
+    live_known: HashSet<String>,
 }
 
 /// The restatement resolution of this run, when the same Card cycle also reviewed restatements
@@ -451,34 +466,125 @@ fn part_file(out: &str, part: usize) -> String {
     }
 }
 
-/// Writes a job's part files as its one draft, so the check and the apply read a single file. A
-/// part that is missing or unreadable is named; a job with no parts has nothing to join.
-fn join_parts(job: &Value) -> std::result::Result<(), String> {
-    let count = job["parts"].as_u64().unwrap_or(0) as usize;
+fn part_count(job: &Value) -> usize {
+    job["parts"].as_u64().unwrap_or(0) as usize
+}
+
+#[derive(Debug)]
+struct JoinedParts {
+    draft: Value,
+    hashes: Value,
+}
+
+#[derive(Debug)]
+enum PartError {
+    Missing(String),
+    Invalid(String),
+}
+
+impl PartError {
+    fn message(self) -> String {
+        match self {
+            Self::Missing(why) | Self::Invalid(why) => why,
+        }
+    }
+}
+
+const PART_LISTS: [&str; 5] = ["cards", "adds", "skips", "links", "none"];
+
+fn parse_part(path: &str, bytes: &[u8]) -> std::result::Result<Map<String, Value>, PartError> {
+    let part: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+        .map_err(|error| PartError::Invalid(format!("unreadable JSON in {path}: {error}")))?;
+    let Value::Object(part) = part else {
+        return Err(PartError::Invalid(format!("the file {path} holds no JSON object")));
+    };
+    for key in PART_LISTS {
+        if part.get(key).is_some_and(|value| !value.is_null() && !value.is_array()) {
+            return Err(PartError::Invalid(format!("{path}: `{key}` must be an array")));
+        }
+    }
+    Ok(part)
+}
+
+/// Hash and parse the same bytes, in part-number order. Apply uses this draft directly, even
+/// when a previously joined output exists.
+fn join_parts(job: &Value) -> std::result::Result<Option<JoinedParts>, PartError> {
+    let count = part_count(job);
     if count < 2 {
-        return Ok(());
+        return Ok(None);
     }
     let out = field(job, "out");
     let mut joined = Map::new();
-    for key in ["cards", "adds", "skips", "links", "none"] {
+    let mut hashes = Vec::with_capacity(count);
+    for key in PART_LISTS {
         joined.insert(key.to_string(), json!([]));
     }
+    let mut invalid = None;
     for k in 1..=count {
         let path = part_file(&out, k);
-        if !Path::new(&path).is_file() {
-            return Err(format!("no JSON file for part {k} at {path}"));
-        }
-        let part = read_json_file(&path).map_err(|error| format!("unreadable JSON in {path}: {error:#}"))?;
-        if !part.is_object() {
-            return Err(format!("the file {path} holds no JSON object"));
-        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PartError::Missing(format!("no JSON file for part {k} at {path}")));
+            }
+            Err(error) => {
+                invalid.get_or_insert_with(|| PartError::Invalid(format!("cannot read part {k} at {path}: {error}")));
+                continue;
+            }
+        };
+        hashes.push(crate::canon::sha256_hex(&bytes));
+        let part = match parse_part(&path, &bytes) {
+            Ok(part) => part,
+            Err(error) => {
+                invalid.get_or_insert(error);
+                continue;
+            }
+        };
         for (key, list) in joined.iter_mut() {
-            if let Some(items) = list.as_array_mut() {
-                items.extend(ps_items(&part[key.as_str()]));
+            if let Some(items) = part.get(key).and_then(Value::as_array) {
+                list.as_array_mut().expect("joined list").extend(items.iter().cloned());
             }
         }
     }
-    util::write_text(&out, &ps::json_pretty(&Value::Object(joined))).map_err(|error| format!("{error:#}"))
+    if let Some(error) = invalid {
+        return Err(error);
+    }
+    Ok(Some(JoinedParts { draft: Value::Object(joined), hashes: json!(hashes) }))
+}
+
+fn bound_parts(job: &Value, retry: bool) -> std::result::Result<Option<JoinedParts>, PartError> {
+    let joined = join_parts(job)?;
+    if let Some(parts) = &joined {
+        match job.get("part_hashes") {
+            Some(hashes) if *hashes != parts.hashes => {
+                return Err(PartError::Invalid("multipart draft differs from persisted part_hashes".into()));
+            }
+            None if retry => {
+                return Err(PartError::Invalid("multipart retry has no persisted part_hashes".into()));
+            }
+            _ => {}
+        }
+    }
+    Ok(joined)
+}
+
+fn retry_allows(only: Option<&HashSet<String>>, key: &str) -> bool {
+    only.is_none_or(|keys| keys.contains(key))
+}
+
+fn retain_refused_siblings(draft: &mut Value, only: &HashSet<String>) {
+    for list in ["adds", "skips", "links", "none"] {
+        let retained = ps_items(&draft[list]).into_iter().filter(|entry| {
+            let key = match list {
+                "adds" => format!("add:{}", field(entry, "span").trim()),
+                "skips" => format!("skip:{}", field(entry, "unit").trim()),
+                "links" => format!("{}<-{}", field(entry, "to"), field(entry, "from")),
+                _ => format!("none:{}", field(entry, "orphan")),
+            };
+            only.contains(&key)
+        }).collect();
+        draft[list] = Value::Array(retained);
+    }
 }
 
 /// The groups a review job holds: none for a job that is not a group job.
@@ -658,6 +764,112 @@ fn unique_temp(prefix: &str) -> String {
     std::env::temp_dir().join(name).to_string_lossy().into_owned()
 }
 
+fn read_known_addresses(evidence: &Value) -> Result<HashSet<String>> {
+    anyhow::ensure!(evidence["format"] == 1 && evidence["scope"] == "agent_literature"
+        && evidence["observed_revision"].is_u64()
+        && evidence["archive_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "invalid known_addresses evidence");
+    let path = evidence["path"].as_str().context("missing known_addresses path")?;
+    let digest = evidence["sha256"].as_str().context("missing known_addresses SHA-256")?;
+    let bytes = std::fs::read(path).with_context(|| format!("read known_addresses evidence `{path}`"))?;
+    anyhow::ensure!(crate::canon::sha256_hex(&bytes) == digest,
+        "known_addresses SHA-256 mismatch for `{path}`");
+    let addresses: HashSet<_> = std::str::from_utf8(&bytes)?.lines().map(str::to_owned).collect();
+    anyhow::ensure!(evidence["count"].as_u64() == Some(addresses.len() as u64),
+        "known_addresses count mismatch for `{path}`");
+    Ok(addresses)
+}
+
+fn freeze_known_addresses(
+    shared: &Path,
+    archive_id: &str,
+    revision: u64,
+    addresses: impl IntoIterator<Item = String>,
+) -> Result<Value> {
+    use std::io::Write as _;
+    let pointer = known_addresses_revision_path(shared, archive_id, revision)?;
+    let addresses: BTreeSet<_> = addresses.into_iter().collect();
+    let mut bytes = String::new();
+    for at in &addresses {
+        bytes.push_str(at);
+        bytes.push('\n');
+    }
+    let sha256 = crate::canon::sha256_hex(bytes.as_bytes());
+    std::fs::create_dir_all(shared)?;
+    let path = shared.canonicalize()?.join(format!("known-addresses-{sha256}.txt"));
+    if !path.try_exists()? {
+        let mut temporary = tempfile::NamedTempFile::new_in(shared)?;
+        temporary.write_all(bytes.as_bytes())?;
+        temporary.as_file().sync_all()?;
+        if let Err(error) = temporary.persist_noclobber(&path)
+            && error.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.error).with_context(|| format!("publish known_addresses evidence `{}`", path.display()));
+        }
+    }
+    let evidence = json!({"format":1,"scope":"agent_literature","archive_id":archive_id,
+        "observed_revision":revision,"count":addresses.len(),"sha256":sha256,"path":path});
+    read_known_addresses(&evidence)?;
+    util::write_atomic(pointer, &ps::json_pretty(&json!({"evidence":evidence})))?;
+    Ok(evidence)
+}
+
+fn known_addresses_revision_path(shared: &Path, archive_id: &str, revision: u64) -> Result<std::path::PathBuf> {
+    anyhow::ensure!(!archive_id.is_empty() && archive_id.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+    }), "invalid archive id for known_addresses revision pointer");
+    Ok(shared.join(format!("known-addresses-rev-{archive_id}-{revision}.json")))
+}
+
+fn known_addresses_for_revision(
+    shared: &Path,
+    archive_id: &str,
+    revision: u64,
+    load: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Value> {
+    let pointer = known_addresses_revision_path(shared, archive_id, revision)?;
+    if let Ok(mut cached) = util::read_json(&pointer)
+        && let Some(evidence) = cached.get_mut("evidence").map(Value::take)
+    {
+        let in_shared = evidence["sha256"].as_str().zip(evidence["path"].as_str()).is_some_and(|(sha, path)| {
+            sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && shared.canonicalize().is_ok_and(|shared| {
+                    shared.join(format!("known-addresses-{sha}.txt")).as_path() == Path::new(path)
+                })
+        });
+        if in_shared && evidence["archive_id"] == archive_id
+            && evidence["observed_revision"].as_u64() == Some(revision)
+            && read_known_addresses(&evidence).is_ok()
+        {
+            return Ok(evidence);
+        }
+    }
+    freeze_known_addresses(shared, archive_id, revision, load()?)
+}
+
+/// The audit RPC returns the archive location. Pin the address-only read to that same view.
+fn audit_address_catalogue(identity: &Value, revision: u64) -> Result<Vec<String>> {
+    let path = identity["path"].as_str().context("missing Card audit archive path")?;
+    let mut conn = rusqlite::Connection::open_with_flags(Path::new(path).join("zt.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let tx = conn.transaction()?;
+    let meta = |key: &str| tx.query_row("SELECT value FROM metadata WHERE key = ?1", [key],
+        |row| row.get::<_, String>(0));
+    let archive_id = meta("archive_id")?;
+    anyhow::ensure!(identity["id"].as_str() == Some(archive_id.as_str())
+        && meta("archive_revision")?.parse::<u64>()? == revision,
+        "incomplete Card address catalogue: changing read view");
+    let mut query = tx.prepare(
+        "SELECT COALESCE(c.location, c.citation_key)
+         FROM trees home CROSS JOIN coordinates f ON f.tree_id = home.tree_id
+         CROSS JOIN card_identity i ON i.filing_coord_id = f.coord_id AND i.status = 'live'
+         CROSS JOIN cards c ON c.row_id = i.card_row
+         WHERE home.role = 'literature' AND c.workspace = 'agent'",
+    )?;
+    let addresses = query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(addresses)
+}
+
 /// Attach each catalogue Card's outgoing Links (and their kinds) from the scoped Link list. The
 /// catalogue holds the Literature trees only (docs/literature-only-digest-design.md). Skip Topic
 /// Cards and Connection Cards outside the catalogue. A missing Literature endpoint is incomplete.
@@ -707,6 +919,153 @@ fn attach_book_links(
     Ok(aliases)
 }
 
+fn unknown_card_audit_tool(error: &anyhow::Error) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    let message = message.strip_prefix("zt: ").unwrap_or(&message);
+    message.strip_prefix("unknown tool").is_some_and(|tool| {
+        matches!(tool.trim_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '`' | '\'' | '"')),
+            "" | "book_card_audit_inputs")
+    })
+}
+
+fn decode_scoped_card_inputs(
+    book: &str,
+    group_only: bool,
+    declared: &BTreeSet<String>,
+    mut view: Value,
+) -> Result<CardAuditInputs> {
+    anyhow::ensure!(view["complete"] == true && view["tree"] == book, "incomplete book Card audit inputs for `{book}`");
+    let revision = view["archive_revision"].as_u64().context("missing book Card audit revision")?;
+    let identity = view["archive_identity"].take();
+    anyhow::ensure!(identity["id"].as_str().is_some_and(|id| !id.is_empty())
+        && identity["path"].as_str().is_some_and(|path| !path.is_empty()),
+        "missing book Card audit archive identity");
+    let declared_rows = view["declared_members"].as_array().context("missing book Card audit declarations")?;
+    anyhow::ensure!(declared_rows.len() == declared.len(), "incomplete Card ownership declarations");
+    let mut declared_live = BTreeSet::new();
+    for (at, row) in declared.iter().zip(declared_rows) {
+        anyhow::ensure!(row["address"] == *at && row["exists"] == true,
+            "missing declared Card `{at}` in book Card audit");
+        anyhow::ensure!(row["workspace"] == "agent", "Card ownership includes a read-only human Card");
+        let tree = row["tree"].as_str().context("missing declared Card tree")?;
+        anyhow::ensure!(tree == book, "owned Card `{at}` belongs to another Literature tree `{tree}`");
+        declared_live.insert(row["canonical"].as_str().context("missing canonical declared Card address")?.to_owned());
+    }
+    let facts = &view["classification_facts"];
+    let mut literature: HashSet<String> = serde_json::from_value(facts["literature_trees"].clone())
+        .context("missing book Card audit Literature trees")?;
+    let anchors = serde_json::from_value(facts["anchors"].clone()).context("missing book Card audit anchor counts")?;
+    anyhow::ensure!(literature.contains(book), "no agent Literature tree `{book}`");
+    if group_only {
+        literature.retain(|tree| tree == book);
+    }
+    let mut rows = BTreeMap::new();
+    let members = view["members"].as_array_mut().map(std::mem::take).context("missing book Card audit members")?;
+    for mut card in members {
+        let at = card["address"].as_str().context("missing audit member address")?.to_owned();
+        anyhow::ensure!(card["workspace"] == "agent", "Card ownership includes a read-only human Card");
+        anyhow::ensure!(card["tree"] == book, "owned Card `{at}` belongs to another Literature tree `{}`", field(&card, "tree"));
+        card["parent"] = card["parent_address"].clone();
+        anyhow::ensure!(rows.insert(at, card).is_none(), "duplicate book Card audit member");
+    }
+    anyhow::ensure!(declared_live.iter().all(|at| rows.contains_key(at))
+        && (!group_only || declared_live.len() == rows.len()), "incomplete declared Card membership");
+    let addresses = rows.keys().cloned().collect();
+    let supplied_term = view["term_table"].take();
+    // Book members permit the legacy binary title ordering even if the RPC's selected table
+    // was picked in natural address order. A group can use its supplied out-of-scope table.
+    let term = if group_only {
+        supplied_term["address"].as_str().map(str::to_owned)
+    } else {
+        rows.iter().find(|(_, card)| TERMS_TITLE.is_match(&field(card, "title")))
+            .map(|(at, _)| at.clone())
+            .or_else(|| supplied_term["address"].as_str().map(str::to_owned))
+    };
+    if !supplied_term.is_null() {
+        let at = supplied_term["address"].as_str().context("missing Term table address")?;
+        if term.as_deref() == Some(at) {
+            rows.entry(at.to_owned()).or_insert(supplied_term);
+        }
+    }
+    for card in view["parent_context"].as_array_mut().map(std::mem::take).context("missing Card parent context")? {
+        let at = card["address"].as_str().context("missing parent context address")?;
+        rows.entry(at.to_owned()).or_insert(card);
+    }
+    let aliases = serde_json::from_value(view["link_aliases"].take()).context("missing book Card audit link aliases")?;
+    let mut sources = view["incoming_sources"].as_array_mut().map(std::mem::take)
+        .context("missing incoming Card audit sources")?;
+    sources.retain(|card| {
+        let at = field(card, "address");
+        literature.contains(&field(card, "tree"))
+            && !zt_check::mcp::scope::is_topic_address(&at)
+            && !at.contains('~')
+    });
+    sources.sort_by(|left, right| left["tree"].as_str().cmp(&right["tree"].as_str())
+        .then_with(|| left["address"].as_str().cmp(&right["address"].as_str())));
+    Ok(CardAuditInputs {revision, identity, addresses, rows, term, sources, aliases, literature, anchors, legacy_known: None})
+}
+
+fn card_audit_inbound(
+    inputs: &CardAuditInputs,
+    selected: &BTreeSet<String>,
+) -> (HashMap<String, Vec<String>>, HashMap<String, i64>) {
+    let mut inbound: HashMap<String, Vec<String>> = HashMap::new();
+    let mut kinded: HashMap<String, i64> = HashMap::new();
+    let mut seen = HashSet::new();
+    for card in &inputs.sources {
+        let targets = card.get("targets").unwrap_or(&card["links"]);
+        let Some(targets) = targets.as_array().filter(|links| !links.is_empty()) else {
+            continue;
+        };
+        let source = field(card, "address");
+        let source_card = inputs.rows.get(&source).unwrap_or(card);
+        let category = zt_check::graph::category(source_card, &inputs.literature, &inputs.anchors);
+        let carrier = if inputs.legacy_known.is_some() { source_card } else { card };
+        let kinds: Vec<_> = ps::keys(&carrier["kinds"])
+            .into_iter().map(|target| inputs.aliases.get(&target).cloned().unwrap_or(target)).collect();
+        for target in ps::select_unique(targets.iter().map(s)) {
+            if !selected.contains(&target) || !seen.insert((source.clone(), target.clone())) {
+                continue;
+            }
+            inbound.entry(target.clone()).or_default().push(source.clone());
+            if target != source && is_in(&target, &kinds) && category == "idea" {
+                *kinded.entry(target).or_default() += 1;
+            }
+        }
+    }
+    (inbound, kinded)
+}
+
+fn is_live_agent_literature_target(card: &Value) -> bool {
+    card["workspace"] == "agent"
+        && match card.get("home_role").filter(|role| !role.is_null()) {
+            Some(role) => role == "literature",
+            None => card["tree"].as_str().is_some_and(|tree| {
+                !tree.is_empty() && !tree.contains('~') && !zt_check::mcp::scope::is_topic_address(tree)
+            }),
+        }
+}
+
+fn authored_link_targets(body: &str) -> impl Iterator<Item = &str> {
+    zt_check::text::link_occurrences(body).into_iter().map(|link| link.target)
+}
+
+fn introduced_link_targets(old: &str, new: &str) -> Vec<String> {
+    let existing: HashSet<_> = authored_link_targets(old).collect();
+    authored_link_targets(new).filter(|target| !existing.contains(target)).map(str::to_owned).collect()
+}
+
+fn draft_link_targets(draft: &Value) -> Vec<String> {
+    authored_link_targets(&field(draft, "body")).map(str::to_owned).collect()
+}
+
+fn link_target_fault(missing: &[String]) -> Option<String> {
+    (!missing.is_empty()).then(|| format!(
+        "Links to Cards that do not exist: {}",
+        missing.iter().map(|target| format!("[[{target}]]")).collect::<Vec<_>>().join(" ")
+    ))
+}
+
 impl Compiler {
     fn zt(&mut self) -> Result<&mut Zt> {
         if self.zt.is_none() {
@@ -724,7 +1083,7 @@ impl Compiler {
     }
 
     fn save_state(&self) -> Result<()> {
-        util::write_text(&self.state_file, &ps::json_pretty(&self.state))
+        util::write_atomic(&self.state_file, &ps::json_pretty(&self.state))
     }
 
     fn print_last(value: &Value) -> Result<()> {
@@ -753,14 +1112,66 @@ impl Compiler {
         seq
     }
 
-    /// `Get-Known`: the addresses of before\audit-addresses.txt.
+    /// New plans pin an immutable catalogue. Older plans carry their own before copy.
     fn known(&mut self) -> Result<&HashSet<String>> {
         if self.known.is_none() {
-            let path = join_path(&self.p.work, "before\\audit-addresses.txt");
-            let set = file_lines(&path)?.into_iter().filter(|a| !a.is_empty()).map(|a| a.trim().to_string()).collect();
+            let set = if let Some(evidence) = self.state.get("known_addresses") {
+                read_known_addresses(evidence)?
+            } else {
+                let path = join_path(&self.p.work, "before\\audit-addresses.txt");
+                file_lines(&path)?.into_iter().filter(|a| !a.is_empty()).map(|a| a.trim().to_string()).collect()
+            };
             self.known = Some(set);
         }
         Ok(self.known.as_ref().unwrap())
+    }
+
+    fn read_live_link_targets(&mut self, missing: &[String]) -> Result<Vec<(String, Value)>> {
+        Ok(self.zt()?.cards_optional(missing, "text")?.resolved)
+    }
+
+    fn unknown_link_targets(&mut self, targets: Vec<String>, live: bool) -> Result<Vec<String>> {
+        self.unknown_link_targets_with(targets, live, Self::read_live_link_targets)
+    }
+
+    fn check_link_targets(
+        &mut self,
+        targets: Vec<String>,
+        live: bool,
+        fetch: impl FnOnce(&mut Self, &[String]) -> Result<Vec<(String, Value)>>,
+    ) -> Result<Option<String>> {
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        Ok(link_target_fault(&self.unknown_link_targets_with(targets, live, fetch)?))
+    }
+
+    fn unknown_link_targets_with(
+        &mut self,
+        mut targets: Vec<String>,
+        live: bool,
+        fetch: impl FnOnce(&mut Self, &[String]) -> Result<Vec<(String, Value)>>,
+    ) -> Result<Vec<String>> {
+        let scoped_live = live && self.state.get("known_addresses").is_some();
+        let frozen = self.known()?;
+        if !scoped_live {
+            targets.retain(|target| !frozen.contains(target));
+            return Ok(targets);
+        }
+        // Frozen membership proves what precheck saw. Apply must revalidate every
+        // new target against the current archive, including frozen positives.
+        targets.retain(|target| !self.live_known.contains(target));
+        if !targets.is_empty() {
+            let mut seen = HashSet::new();
+            let missing: Vec<_> = targets.iter().filter(|target| seen.insert((*target).clone())).cloned().collect();
+            for (requested, card) in fetch(self, &missing)? {
+                if is_live_agent_literature_target(&card) {
+                    self.live_known.insert(requested);
+                }
+            }
+            targets.retain(|target| !self.live_known.contains(target));
+        }
+        Ok(targets)
     }
 
     /// The precheck line of a job file, with absolute paths.
@@ -977,9 +1388,84 @@ impl Compiler {
         )
     }
 
+    fn declared_card_addresses(&self, group_only: bool) -> Result<BTreeSet<String>> {
+        if group_only {
+            return Ok(self.group_addresses()?.into_iter().collect());
+        }
+        let mut declared = BTreeSet::new();
+        let staging = field(&self.state, "staging");
+        if !staging.is_empty() {
+            let files = crate::ledger::list_manifest_files(Path::new(&staging), "owned-g")
+                .with_context(|| format!("incomplete ownership staging `{staging}`"))?;
+            // A group a settled adoption closed names Cards the reorganized tree moved.
+            let closed = closed_groups(&staging);
+            for path in files {
+                let name = path.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+                if name.trim_start_matches("owned-g").trim_end_matches(".txt").parse::<i64>().is_ok_and(|n| closed.contains(&n)) {
+                    continue;
+                }
+                declared.extend(owned_lines(&path.to_string_lossy(), &self.book_key())?);
+            }
+        }
+        Ok(declared)
+    }
+
     fn invoke_scoped_audit_once(&mut self, dir: &str, group_only: bool) -> Result<AuditView> {
         let book = field(&self.state, "book");
-        let revision = self.zt()?.cards(&[], "text")?.archive_revision;
+        let declared = self.declared_card_addresses(group_only)?;
+        let reply = self.zt()?.call("book_card_audit_inputs", json!({
+            "tree": book, "scope": if group_only { "group" } else { "book" },
+            "declared_addresses": declared, "include_orphan_context": !group_only,
+        }));
+        let inputs = match reply {
+            Ok(view) => self.scoped_card_inputs(&book, group_only, &declared, view)?,
+            Err(error) if unknown_card_audit_tool(&error) => self.legacy_card_inputs(&book, group_only, declared)?,
+            Err(error) => return Err(error),
+        };
+        self.write_card_audit(dir, &book, group_only, inputs)
+    }
+
+    fn scoped_card_inputs(
+        &mut self, book: &str, group_only: bool, declared: &BTreeSet<String>, view: Value,
+    ) -> Result<CardAuditInputs> {
+        let mut inputs = decode_scoped_card_inputs(book, group_only, declared, view)?;
+        if group_only && inputs.addresses.is_empty() {
+            // All requested groups may have been closed by adoption. There is no member
+            // left in the reply that can confirm the Workspace of the root.
+            let (read, identity) = self.zt()?.cards_with_identity(&[book.to_owned()], "text")?;
+            anyhow::ensure!(read.archive_revision == inputs.revision && identity.as_ref() == Some(&inputs.identity),
+                "incomplete Card root input: changing read view");
+            anyhow::ensure!(read.cards.first().is_some_and(|card| card["workspace"] == "agent"),
+                "no agent Literature tree `{book}`");
+        }
+        let carriers: Vec<_> = inputs.sources.iter().filter_map(|card| {
+            let at = field(card, "address");
+            // The server supplies authored kinds. Only possible Idea carriers need the text
+            // facts that distinguish substantive Ideas from prose structure and restatements.
+            let category = zt_check::graph::category(card, &inputs.literature, &inputs.anchors);
+            (matches!(category.as_str(), "idea" | "structure")
+                && inputs.rows.get(&at).is_none_or(|row| row["body"].is_null())).then_some(at)
+        }).collect();
+        if !group_only && !carriers.is_empty() {
+            let (read, identity) = self.zt()?.cards_with_identity(&carriers, "text")?;
+            anyhow::ensure!(read.archive_revision == inputs.revision && identity.as_ref() == Some(&inputs.identity),
+                "incomplete Card carrier inputs: changing read view");
+            for mut card in read.cards {
+                card["parent"] = card["parent_address"].clone();
+                let at = field(&card, "address");
+                if card["restatement"] != true || inputs.rows.contains_key(&at) {
+                    inputs.rows.insert(at, card);
+                } else if let Some(source) = inputs.sources.iter_mut().find(|source| source["address"] == at) {
+                    source["restatement"] = json!(true);
+                }
+            }
+        }
+        Ok(inputs)
+    }
+
+    fn legacy_card_inputs(&mut self, book: &str, group_only: bool, declared: BTreeSet<String>) -> Result<CardAuditInputs> {
+        let (probe, identity) = self.zt()?.cards_with_identity(&[], "text")?;
+        let revision = probe.archive_revision;
         let mut details = crate::snapshot::read_literature_trees(self.zt()?)?;
         if details
             .iter()
@@ -1005,32 +1491,17 @@ impl Compiler {
             .map(|(i, card)| (field(card, "address"), i))
             .collect();
         let catalogue_index = (!group_only).then(|| audit::book_of::book_index(&details, &metadata));
-        let mut declared = BTreeSet::new();
         let addresses: Vec<String> = if group_only {
-            self.group_addresses()?
+            declared.into_iter().collect()
         } else {
             let catalogue_index = catalogue_index.as_ref().unwrap();
-            let staging = field(&self.state, "staging");
-            if !staging.is_empty() {
-                let files = crate::ledger::list_manifest_files(Path::new(&staging), "owned-g")
-                    .with_context(|| format!("incomplete ownership staging `{staging}`"))?;
-                // A group a settled adoption closed names Cards the reorganized tree moved.
-                let closed = closed_groups(&staging);
-                for path in files {
-                    let name = path.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
-                    if name.trim_start_matches("owned-g").trim_end_matches(".txt").parse::<i64>().is_ok_and(|n| closed.contains(&n)) {
-                        continue;
-                    }
-                    declared.extend(owned_lines(&path.to_string_lossy(), &self.book_key())?);
-                }
-            }
-            let mut selected = declared.clone();
+            let mut selected = declared;
             selected.extend(
                 metadata
                     .iter()
                     .filter(|card| {
                         field(card, "workspace") == "agent"
-                            && catalogue_index.book_of.get(&field(card, "address")) == Some(&book)
+                            && catalogue_index.book_of.get(&field(card, "address")).map(String::as_str) == Some(book)
                     })
                     .map(|card| field(card, "address")),
             );
@@ -1129,7 +1600,7 @@ impl Compiler {
         let literature: HashSet<_> = details.iter()
             .filter(|tree| field(tree, "kind") == "literature")
             .map(|tree| field(tree, "tree"))
-            .filter(|tree| !group_only || tree == &book)
+            .filter(|tree| !group_only || tree == book)
             .collect();
         let mut anchors = HashMap::new();
         for card in &metadata {
@@ -1145,41 +1616,24 @@ impl Compiler {
         for card in rows.values_mut() {
             card["parent"] = card["parent_address"].clone();
         }
-        let mut inbound: HashMap<String, Vec<String>> = HashMap::new();
-        let mut kinded: HashMap<String, i64> = HashMap::new();
-        if !group_only {
-            for card in &metadata {
-                let Some(links) = card["links"].as_array().filter(|links| !links.is_empty()) else {
-                    continue;
-                };
-                let source = field(card, "address");
-                // The scoped relationship rows locate the targets. The text view carries
-                // their authored reasoning kinds, keyed by the spelling used in the body.
-                let source_card = rows.get(&source).unwrap_or(card);
-                let category = zt_check::graph::category(source_card, &literature, &anchors);
-                let kinds: Vec<_> = ps::keys(&source_card["kinds"])
-                    .into_iter()
-                    .map(|target| aliases.get(&target).cloned().unwrap_or(target))
-                    .collect();
-                for target in ps::select_unique(links.iter().map(s)) {
-                    if !selected.contains(&target) {
-                        continue;
-                    }
-                    inbound
-                        .entry(target.clone())
-                        .or_default()
-                        .push(source.clone());
-                    if target != source && is_in(&target, &kinds) && category == "idea" {
-                        *kinded.entry(target).or_default() += 1;
-                    }
-                }
-            }
+        anyhow::ensure!(rows.keys().all(|at| positions.contains_key(at)), "incomplete group category metadata");
+        if self.zt()?.cards(&[], "text")?.archive_revision != revision {
+            bail!("incomplete Card inputs: changing read view");
         }
+        let known = metadata.iter().filter(|card| card["workspace"] == "agent")
+            .map(|card| field(card, "address")).collect();
+        Ok(CardAuditInputs {revision, identity: identity.unwrap_or_default(), addresses, rows, term,
+            sources: metadata, aliases, literature, anchors, legacy_known: Some(known)})
+    }
+
+    fn write_card_audit(&mut self, dir: &str, book: &str, group_only: bool, inputs: CardAuditInputs) -> Result<AuditView> {
+        let selected: BTreeSet<_> = inputs.addresses.iter().cloned().collect();
+        let (inbound, kinded) = if group_only { Default::default() } else { card_audit_inbound(&inputs, &selected) };
+        let CardAuditInputs { revision, identity, addresses, rows, term, literature, anchors, legacy_known, .. } = inputs;
         let mut cards = Vec::new();
         let mut entries = Vec::new();
         let mut by = HashMap::new();
         for (at, mut card) in rows {
-            anyhow::ensure!(positions.contains_key(&at), "incomplete group category metadata");
             let category = zt_check::graph::category(&card, &literature, &anchors);
             let primary = selected.contains(&at);
             card["category"] = json!(if primary {
@@ -1190,12 +1644,8 @@ impl Compiler {
             card["book"] = if primary {
                 json!(book)
             } else {
-                json!(if let Some(index) = &catalogue_index {
-                    index.book_of.get(&at).map(String::as_str)
-                } else {
-                    (field(&card, "workspace") == "agent" && field(&card, "tree") == book)
-                        .then_some(book.as_str())
-                })
+                let tree = field(&card, "tree");
+                json!((card["workspace"] == "agent" && literature.contains(&tree)).then_some(tree))
             };
             card["kinds"] = json!(ps::keys(&card["kinds"]));
             if !group_only {
@@ -1269,8 +1719,18 @@ impl Compiler {
             lines.push(format!("{at} {rule} {text}"));
             faults.entry(ci(&at)).or_default().push((rule, text));
         }
-        if self.zt()?.cards(&[], "text")?.archive_revision != revision {
-            bail!("incomplete Card inputs: changing read view");
+        if dir == join_path(&self.p.work, "before") {
+            let staging = field(&self.state, "staging");
+            let base = if staging.is_empty() { &self.p.work } else { &staging };
+            let shared = Path::new(base).parent().unwrap_or(Path::new(".")).join("_shared");
+            let archive_id = identity["id"].as_str().context("missing Card audit archive id")?;
+            self.state["known_addresses"] = known_addresses_for_revision(&shared, archive_id, revision, || {
+                match legacy_known {
+                    Some(known) => Ok(known),
+                    None => audit_address_catalogue(&identity, revision),
+                }
+            })?;
+            self.known = None;
         }
         std::fs::create_dir_all(dir)?;
         util::write_text(
@@ -1278,12 +1738,6 @@ impl Compiler {
             &ps::json_pretty(&json!(cards)),
         )?;
         util::write_text(join_path(dir, "audit-faults.txt"), &lines.join(NL))?;
-        let known = metadata
-            .iter()
-            .filter(|card| field(card, "workspace") == "agent")
-            .map(|card| field(card, "address"))
-            .collect::<Vec<_>>();
-        util::write_text(join_path(dir, "audit-addresses.txt"), &known.join(NL))?;
         let scope = if group_only { "groups" } else { "book" };
         let coverage = json!({"complete":true,"scope":{"kind":scope,"groups":self.state["groups"],"addresses":addresses,"checked_addresses":entries.iter().map(|card|field(card,"address")).collect::<Vec<_>>()},"archive_revision":revision,"global_checks":"not_run","relationship_checks":if group_only{"not_run"}else{"book"},"faults":lines.len()});
         let mut coverage = coverage;
@@ -1550,6 +2004,26 @@ impl Compiler {
             .unwrap_or_default()
     }
 
+    fn prepare_fill_call(
+        &mut self,
+        job: &Value,
+        add: &Value,
+        span: &str,
+        fetch: impl FnOnce(&mut Self, &[String]) -> Result<Vec<(String, Value)>>,
+    ) -> Result<std::result::Result<Value, String>> {
+        let title = field(add, "title").trim().to_string();
+        let body = trim_end(&field(add, "body"));
+        if title.is_empty() || body.trim().is_empty() || span.is_empty() {
+            return Ok(Err("an add needs a title, a body and a span".into()));
+        }
+        let targets: Vec<_> = authored_link_targets(&body).map(str::to_owned).collect();
+        if let Some(reason) = self.check_link_targets(targets, true, fetch)? {
+            return Ok(Err(reason));
+        }
+        let parent = self.fill_parent(job, span);
+        Ok(Ok(json!({"tool":"create_successor","arguments":{"at":parent,"kind":"side","title":title,"body":body}})))
+    }
+
     /// The group of a job that a section belongs to.
     fn group_of_section(&self, job: &Value, section: &str) -> Option<i64> {
         let groups = job_groups(job);
@@ -1572,7 +2046,13 @@ impl Compiler {
     // --- what a rewrite must keep ----------------------------------------------------------------
 
     /// `Test-Rewrite`: None, or why apply refuses the rewrite.
-    fn test_rewrite(&mut self, old: &Value, entry: &Value) -> Result<Option<String>> {
+    fn test_rewrite(
+        &mut self,
+        old: &Value,
+        entry: &Value,
+        live: bool,
+        fetch: impl FnOnce(&mut Self, &[String]) -> Result<Vec<(String, Value)>>,
+    ) -> Result<Option<String>> {
         let title = field(entry, "title");
         let body = field(entry, "body");
         if title.trim().is_empty() || body.trim().is_empty() {
@@ -1591,7 +2071,7 @@ impl Compiler {
             )));
         }
         let mut new = format!("{title}\n{body}");
-        if eq(&field(entry, "verdict"), "split") {
+        let parts = if eq(&field(entry, "verdict"), "split") {
             let parts = ps_array(&entry["split"]);
             if parts.is_empty() {
                 return Ok(Some("split names no new Card".into()));
@@ -1602,7 +2082,10 @@ impl Compiler {
                 }
                 new.push_str(&format!("\n{}\n{}", field(p, "title"), field(p, "body")));
             }
-        }
+            parts
+        } else {
+            Vec::new()
+        };
         let old_text = format!("{}\n{}", field(old, "title"), field(old, "body"));
         let keep = text::keep(&old_text);
         let now = text::keep(&new);
@@ -1618,17 +2101,15 @@ impl Compiler {
         if !lost.is_empty() {
             return Ok(Some(format!("lost Links: {}", lost.iter().map(|l| format!("[[{l}]]")).collect::<Vec<_>>().join(" "))));
         }
-        let new_links: Vec<String> = now.links.iter().filter(|l| !is_in(l, &keep.links)).cloned().collect();
-        let mut made = Vec::new();
-        if !new_links.is_empty() {
-            let known = self.known()?;
-            made = new_links.into_iter().filter(|l| !known.contains(l)).collect();
-        }
-        if !made.is_empty() {
-            return Ok(Some(format!(
-                "Links to Cards that do not exist: {}",
-                made.iter().map(|l| format!("[[{l}]]")).collect::<Vec<_>>().join(" ")
-            )));
+        let new_links = if self.state.get("known_addresses").is_some() {
+            let mut targets = introduced_link_targets(&field(old, "body"), &body);
+            targets.extend(parts.iter().flat_map(draft_link_targets));
+            targets
+        } else {
+            now.links.iter().filter(|l| !is_in(l, &keep.links)).cloned().collect()
+        };
+        if let Some(reason) = self.check_link_targets(new_links, live, fetch)? {
+            return Ok(Some(reason));
         }
         if keep.figures.iter().any(|f| !is_in(f, &now.figures)) {
             return Ok(Some("lost a figure line".into()));
@@ -2362,41 +2843,69 @@ impl Compiler {
             bail!("run plan first");
         }
         let job_ids: Vec<String> = ps::keys(&self.state["jobs"]);
-        // A job's parts become its one draft as soon as they are all there.
-        for id in &job_ids {
-            let job = &self.state["jobs"][id.as_str()];
-            if !truthy(&job["applied"]) {
-                let _ = join_parts(job);
-            }
-        }
-        let exists = |job: &Value| {
-            let out = field(job, "out");
-            !out.is_empty() && Path::new(&out).exists()
-        };
-        let pending: Vec<String> =
-            job_ids.iter().filter(|id| !truthy(&self.state["jobs"][id.as_str()]["applied"]) && exists(&self.state["jobs"][id.as_str()])).cloned().collect();
-        let missing: Vec<String> =
-            job_ids.iter().filter(|id| !truthy(&self.state["jobs"][id.as_str()]["applied"]) && !exists(&self.state["jobs"][id.as_str()])).cloned().collect();
-        // A write zt refused (a conflict, a lost connection) is tried again: the job's JSON still holds it.
-        let mut retry: Vec<(String, HashSet<String>)> = Vec::new();
+        let mut retry: HashMap<String, HashSet<String>> = HashMap::new();
         for a in ps::keys(&self.state["refused"]) {
             let r = &self.state["refused"][&a];
             let job = field(r, "job");
             if ps::starts_ci(&field(r, "reason"), "zt:")
-                && !a.contains("<-")
-                && self.state["jobs"].get(&job).is_some()
-                && eq(&field(&self.state["jobs"][&job], "kind"), "fix")
+                && !a.starts_with("split:")
+                && truthy(&self.state["jobs"][&job]["applied"])
             {
-                match retry.iter_mut().find(|(k, _)| ci(k) == ci(&job)) {
-                    Some((_, set)) => {
-                        set.insert(a);
+                retry.entry(job).or_default().insert(a);
+            }
+        }
+        let mut counts: Vec<(&str, i64)> = ["fix", "split", "unfaithful", "ok", "merge", "add", "skip", "refused", "retried", "orphan_links", "orphan_none", "unread"]
+            .iter()
+            .map(|k| (*k, 0))
+            .collect();
+        let mut drafts = HashMap::new();
+        let mut pending = Vec::new();
+        let mut ready_retries = Vec::new();
+        let mut missing = Vec::new();
+        for id in &job_ids {
+            let job = &self.state["jobs"][id.as_str()];
+            let retrying = retry.contains_key(id);
+            if truthy(&job["applied"]) && !retrying {
+                continue;
+            }
+            let out = field(job, "out");
+            let draft = bound_parts(job, retrying).and_then(|parts| match parts {
+                Some(parts) => Ok((parts.draft, Some(parts.hashes))),
+                None if out.is_empty() || !Path::new(&out).exists() => Err(PartError::Missing(format!("no draft at {out}"))),
+                None => read_json_file(&out).map(|draft| (draft, None))
+                    .map_err(|e| PartError::Invalid(format!("unreadable JSON: {e:#}"))),
+            });
+            let refusal = format!("job:{id}");
+            match draft {
+                Ok(draft) => {
+                    if !draft.0.is_object() {
+                        self.state["refused"][&refusal] = json!({"job":id, "reason":format!("{out} holds no JSON object")});
+                        bump(&mut counts, "unread");
+                        continue;
                     }
-                    None => retry.push((job, HashSet::from([a]))),
+                    drafts.insert(id.clone(), draft);
+                    if retrying {
+                        ready_retries.push(id.clone());
+                    } else {
+                        pending.push(id.clone());
+                    }
+                }
+                Err(PartError::Missing(_)) if !retrying && job.get("part_hashes").is_none() => {
+                    missing.push(id.clone());
+                    if let Some(refused) = self.state["refused"].as_object_mut() {
+                        refused.shift_remove(&refusal);
+                    }
+                }
+                Err(error) => {
+                    self.state["refused"][&refusal] = json!({"job":id, "reason":error.message()});
+                    bump(&mut counts, "unread");
                 }
             }
         }
-        let mut to_apply: Vec<String> = pending.clone();
-        to_apply.extend(retry.iter().map(|(k, _)| k.clone()).filter(|k| !is_in(k, &pending)));
+        self.save_state()?;
+        let retried_jobs = ready_retries.len();
+        let mut to_apply = pending;
+        to_apply.extend(ready_retries);
         // -MaxJobs: a share of the jobs per call; the caller repeats apply until pending_jobs is 0.
         let mut later: Vec<String> = Vec::new();
         if self.p.max_jobs > 0 && to_apply.len() > self.p.max_jobs as usize {
@@ -2422,10 +2931,6 @@ impl Compiler {
                 current.insert(ci(at), card);
             }
         }
-        let mut counts: Vec<(&str, i64)> = ["fix", "split", "unfaithful", "ok", "merge", "add", "skip", "refused", "retried", "orphan_links", "orphan_none", "unread"]
-            .iter()
-            .map(|k| (*k, 0))
-            .collect();
         // Persist the operation namespace before the first write, including on legacy plans.
         if self.state["edit_operation_run"].as_str().is_none()
             && to_apply.iter().any(|id| eq(&field(&self.state["jobs"][id.as_str()], "kind"), "fix"))
@@ -2438,16 +2943,17 @@ impl Compiler {
         let edit_run = field(&self.state, "edit_operation_run");
         for id in &to_apply {
             let job = self.state["jobs"][id.as_str()].clone();
-            let only: Option<HashSet<String>> =
-                if is_in(id, &pending) { None } else { retry.iter().find(|(k, _)| k == id).map(|(_, set)| set.clone()) };
-            let result = match read_json_file(&field(&job, "out")) {
-                Ok(r) => r,
-                Err(error) => {
-                    self.state["refused"][&format!("job:{id}")] = json!({ "job": id, "reason": format!("unreadable JSON: {error:#}") });
-                    bump(&mut counts, "unread");
-                    continue;
-                }
-            };
+            let only = retry.get(id);
+            let (mut result, hashes) = drafts.remove(id).expect("every ready job has a validated draft");
+            if let Some(hashes) = hashes {
+                self.bind_part_draft(id, &job, &result, hashes)?;
+            }
+            if let Some(refused) = self.state["refused"].as_object_mut() {
+                refused.shift_remove(&format!("job:{id}"));
+            }
+            if let Some(keys) = only {
+                retain_refused_siblings(&mut result, keys);
+            }
             let job_cards: Vec<String> = ps_items(&job["cards"]).iter().map(s).collect();
             let answer = |name: &str| if result.is_object() { result[name].clone() } else { Value::Null };
             if eq(&field(&job, "kind"), "fix") {
@@ -2459,10 +2965,10 @@ impl Compiler {
                     if !is_in(&a, &job_cards) {
                         continue;
                     }
-                    if let Some(only) = &only {
-                        if !only.contains(&a) {
-                            continue;
-                        }
+                    if !retry_allows(only, &a) {
+                        continue;
+                    }
+                    if only.is_some() {
                         if let Some(m) = self.state["refused"].as_object_mut() {
                             m.shift_remove(&a);
                         }
@@ -2518,11 +3024,19 @@ impl Compiler {
                                 bail!("incomplete Card apply: changing read view for split parent `{a}`");
                             }
                             let side_titles: Vec<String> = ps_items(&full["sides"]).iter().map(|x| field(x, "title").trim().to_string()).collect();
-                            for part in ps_array(&entry["split"]) {
-                                if !is_in(field(&part, "title").trim(), &side_titles) {
-                                    late_splits.push((a.clone(), part));
-                                }
+                            let pending_parts: Vec<_> = ps_array(&entry["split"]).into_iter()
+                                .filter(|part| !is_in(field(part, "title").trim(), &side_titles)).collect();
+                            if self.state.get("known_addresses").is_some()
+                                && let Some(why) = self.check_link_targets(
+                                    pending_parts.iter().flat_map(draft_link_targets).collect(),
+                                    true,
+                                    Self::read_live_link_targets,
+                                )?
+                            {
+                                refuse(&mut self.state, &mut counts, why);
+                                continue;
                             }
+                            late_splits.extend(pending_parts.into_iter().map(|part| (a.clone(), part)));
                         }
                         self.state["applied"][&a] = json!({ "job": id, "verdict": verdict, "note": field(&entry, "note") });
                         continue;
@@ -2531,7 +3045,7 @@ impl Compiler {
                         refuse(&mut self.state, &mut counts, "the Card read has no stored text for a guarded edit".into());
                         continue;
                     }
-                    if let Some(why) = self.test_rewrite(&old, &entry)? {
+                    if let Some(why) = self.test_rewrite(&old, &entry, true, Self::read_live_link_targets)? {
                         refuse(&mut self.state, &mut counts, why);
                         continue;
                     }
@@ -2589,28 +3103,32 @@ impl Compiler {
                     for entry in ps_array(&answer("cards")) {
                         let a = field(&entry, "address");
                         let span = field(&entry, "span").trim().to_string();
-                        if !span.is_empty() && is_in(&a, &job_cards) {
+                        if !span.is_empty() && is_in(&a, &job_cards) && retry_allows(only, &a) {
                             self.set_src(&a, &span)?;
                         }
                     }
-                    let mut fills: Vec<(String, String, String, String)> = Vec::new();
+                    let mut fills = Vec::new();
                     let mut calls: Vec<Value> = Vec::new();
                     for add in ps_array(&answer("adds")) {
                         let span = field(&add, "span").trim().to_string();
-                        let title = field(&add, "title").trim().to_string();
-                        let body = trim_end(&field(&add, "body"));
-                        if title.is_empty() || body.trim().is_empty() || span.is_empty() {
-                            self.state["refused"][&format!("add:{span}")] = json!({ "job": id, "reason": "an add needs a title, a body and a span" });
-                            bump(&mut counts, "refused");
-                            continue;
+                        let key = format!("add:{span}");
+                        if let Some(refused) = self.state["refused"].as_object_mut() {
+                            refused.shift_remove(&key);
                         }
-                        let parent = self.fill_parent(&job, &span);
-                        calls.push(json!({ "tool": "create_successor", "arguments": { "at": parent, "kind": "side", "title": title, "body": body } }));
-                        fills.push((parent, span, title, body));
+                        match self.prepare_fill_call(&job, &add, &span, Self::read_live_link_targets)? {
+                            Ok(call) => {
+                                fills.push((field(&call["arguments"], "at"), span, field(&call["arguments"], "title")));
+                                calls.push(call);
+                            }
+                            Err(reason) => {
+                                self.state["refused"][&key] = json!({ "job": id, "reason": reason });
+                                bump(&mut counts, "refused");
+                            }
+                        }
                     }
                     let made = self.invoke_writes(&calls)?;
                     for (k, r) in made.iter().enumerate() {
-                        let (parent, span, title, _) = &fills[k];
+                        let (parent, span, title) = &fills[k];
                         match r {
                             Ok(address) => {
                                 push(&mut self.state["adds"], json!({ "job": id, "address": address, "span": span, "parent": parent, "title": title }));
@@ -2629,11 +3147,17 @@ impl Compiler {
                         let skips: Vec<Value> = ps_array(&answer("skips"))
                             .into_iter()
                             .filter(|skip| {
-                                let spans = coverage::parse_spans(&field(skip, "unit"));
+                                let unit = field(skip, "unit");
+                                let spans = coverage::parse_spans(&unit);
                                 spans.first().and_then(|span| self.group_of_section(&job, &span.section)) == Some(n)
                             })
                             .collect();
                         added.extend(self.record_skips(n, &skips)?);
+                        if let Some(refused) = self.state["refused"].as_object_mut() {
+                            for skip in skips {
+                                refused.shift_remove(&format!("skip:{}", field(&skip, "unit").trim()));
+                            }
+                        }
                     }
                     for skip in &added {
                         push(&mut self.state["skips"], json!({ "job": id, "unit": field(skip, "unit"), "reason": field(skip, "reason"), "names": field(skip, "names") }));
@@ -2654,9 +3178,17 @@ impl Compiler {
         self.save_state()?;
         let counts: Map<String, Value> = counts.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
         Self::print_last(&json!({
-            "applied_jobs": to_apply.len(), "pending_jobs": later.len(), "retried_jobs": retry.len(),
+            "applied_jobs": to_apply.len(), "pending_jobs": later.len(), "retried_jobs": retried_jobs,
             "waiting_jobs": missing, "counts": counts
         }))
+    }
+
+    fn bind_part_draft(&mut self, id: &str, job: &Value, draft: &Value, hashes: Value) -> Result<()> {
+        if job.get("part_hashes").is_none() {
+            self.state["jobs"][id]["part_hashes"] = hashes;
+            util::write_atomic(&self.state_file, &ps::json_pretty(&self.state))?;
+        }
+        util::write_atomic(field(job, "out"), &ps::json_pretty(draft))
     }
 
     /// The orphan-link half of a job's draft (#191): a `links` entry appends one sentence to a
@@ -2677,9 +3209,13 @@ impl Compiler {
         for l in ps_array(&answer("links")) {
             let to = field(&l, "to");
             let from = field(&l, "from");
+            let key = format!("{to}<-{from}");
             let text = field(&l, "text").trim().to_string();
             if !is_in(&to, &job_cards) {
                 continue;
+            }
+            if let Some(refused) = self.state["refused"].as_object_mut() {
+                refused.shift_remove(&key);
             }
             let cands: Vec<String> = ps_array(&job["candidates"][&to]).iter().map(s).collect();
             let mut reason = None;
@@ -2692,9 +3228,15 @@ impl Compiler {
             } else if SEMICOLON.is_match(&text) {
                 reason = Some("a semicolon".into());
             } else {
-                let raw: Vec<String> = text::LINK.captures_iter(&text).map(|c| c[1].to_string()).collect();
-                let known = self.known()?;
-                if raw.iter().any(|t| !known.contains(t) && !eq(t, &to)) {
+                let scoped_live = self.state.get("known_addresses").is_some();
+                let targets = if scoped_live {
+                    let old_body = current.get(&ci(&from)).map(|card| field(card, "body")).unwrap_or_default();
+                    introduced_link_targets(&old_body, &text)
+                } else {
+                    text::LINK.captures_iter(&text).map(|c| c[1].to_string())
+                        .filter(|target| !eq(target, &to)).collect()
+                };
+                if (!scoped_live || !targets.is_empty()) && !self.unknown_link_targets(targets, true)?.is_empty() {
                     reason = Some("a Link to a Card that does not exist".into());
                 }
             }
@@ -2715,7 +3257,11 @@ impl Compiler {
             what.push((to, from));
         }
         for n in ps_array(&answer("none")) {
-            push(&mut self.state["orphan_none"], json!({ "orphan": field(&n, "orphan"), "note": field(&n, "note") }));
+            let orphan = field(&n, "orphan");
+            if let Some(refused) = self.state["refused"].as_object_mut() {
+                refused.shift_remove(&format!("none:{orphan}"));
+            }
+            push(&mut self.state["orphan_none"], json!({ "orphan": orphan, "note": field(&n, "note") }));
             bump(counts, "orphan_none");
         }
         let done = self.invoke_writes(&calls)?;
@@ -3115,9 +3661,9 @@ impl Compiler {
         Ok(out)
     }
 
-    fn fix_draft(&mut self, the_job: &Value, result: &Value, add: &mut dyn FnMut(&str, &str, &str)) -> Result<()> {
+    fn fix_draft(&mut self, the_job: &Value, result: &Value, complete: bool, add: &mut dyn FnMut(&str, &str, &str)) -> Result<()> {
         let job = self.p.job.clone();
-        if result.get("cards").is_none() {
+        if complete && result.get("cards").is_none() {
             add(&job, "json", "the file holds no \"cards\" list");
             return Ok(());
         }
@@ -3160,7 +3706,7 @@ impl Compiler {
                 add(&a, "refuse", &format!("category {} is not writable", field(&old, "category")));
                 continue;
             }
-            if let Some(why) = self.test_rewrite(&old, &entry)? {
+            if let Some(why) = self.test_rewrite(&old, &entry, false, Self::read_live_link_targets)? {
                 add(&a, "refuse", &why);
             }
             let card = info_of(&a);
@@ -3186,7 +3732,7 @@ impl Compiler {
             }
         }
         for a in &job_cards {
-            if !seen.contains(&ci(a)) {
+            if complete && !seen.contains(&ci(a)) {
                 add(a, "entry", "no entry for this Card: write one entry per Card");
             }
         }
@@ -3223,6 +3769,14 @@ impl Compiler {
                 continue;
             }
             if let Some(why) = span_fault(&span, &sections) {
+                add(&at, "refuse", &why);
+                continue;
+            }
+            if let Some(why) = self.check_link_targets(
+                authored_link_targets(&body).map(str::to_owned).collect(),
+                false,
+                Self::read_live_link_targets,
+            )? {
                 add(&at, "refuse", &why);
                 continue;
             }
@@ -3265,7 +3819,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn orphan_draft(&mut self, the_job: &Value, result: &Value, add: &mut dyn FnMut(&str, &str, &str)) -> Result<()> {
+    fn orphan_draft(&mut self, the_job: &Value, result: &Value, complete: bool, add: &mut dyn FnMut(&str, &str, &str)) -> Result<()> {
         let job = self.p.job.clone();
         let mut rules: Vec<String> = self.rule_list().into_iter().filter(|r| (R_RULE.is_match(r) && !eq(r, "R3")) || eq(r, "L1")).collect();
         rules.push("L2".into());
@@ -3319,7 +3873,7 @@ impl Compiler {
             }
         }
         for a in &job_cards {
-            if !done.contains(&ci(a)) {
+            if complete && !done.contains(&ci(a)) {
                 add(a, "entry", "no entry for this orphan: put it in \"links\" or in \"none\"");
             }
         }
@@ -3335,6 +3889,13 @@ impl Compiler {
     }
 
     fn step_precheck(&mut self) -> Result<()> {
+        util::print_lines(&self.precheck_lines()?)
+    }
+
+    fn precheck_lines(&mut self) -> Result<Vec<String>> {
+        if self.state.get("known_addresses").is_some() {
+            self.known()?;
+        }
         let mut faults: Vec<String> = Vec::new();
         // An advisory line is printed but is not a fault: it is the checker's advice, never a
         // reason a draft stays open (#187). A review-and-fill job reaches `faults: 0` when every
@@ -3348,34 +3909,51 @@ impl Compiler {
         };
         let job = self.p.job.clone();
         let the_job = if !self.state.is_null() && !job.is_empty() { self.state["jobs"].get(&job).cloned() } else { None };
+        let mut part_only = false;
         match the_job {
             None => add(if job.is_empty() { "-" } else { &job }, "job", &format!("no job `{job}` in {}", self.state_file)),
             Some(the_job) => {
-                let path = if !self.p.file.is_empty() { self.p.file.clone() } else { field(&the_job, "out") };
-                let mut result = None;
-                let joined = if self.p.file.is_empty() { join_parts(&the_job) } else { Ok(()) };
-                if let Err(why) = joined {
-                    add(&job, "json", &why);
-                } else if !Path::new(&path).is_file() {
-                    add(&job, "json", &format!("no JSON file at {path}"));
-                } else {
-                    match read_json_file(&path) {
-                        Ok(Value::Null) => add(&job, "json", &format!("the file {path} is empty")),
-                        Ok(Value::Object(m)) => result = Some(Value::Object(m)),
-                        Ok(_) => add(&job, "json", &format!("the file {path} holds no JSON object")),
-                        Err(error) => add(&job, "json", &format!("unreadable JSON in {path}: {error:#}")),
+                let out = field(&the_job, "out");
+                let path = if self.p.file.is_empty() { out.clone() } else { self.p.file.clone() };
+                part_only = !self.p.file.is_empty() && part_count(&the_job) >= 2;
+                let parsed = if part_only {
+                    let resolved = std::fs::canonicalize(&path).ok();
+                    let declared = (1..=part_count(&the_job)).map(|i| part_file(&out, i)).any(|part| {
+                        part == path || resolved.as_ref().is_some_and(|path| std::fs::canonicalize(&part).as_ref().is_ok_and(|p| p == path))
+                    });
+                    if declared {
+                        let bytes = std::fs::read(&path).with_context(|| format!("cannot read part {path}"));
+                        bytes.and_then(|bytes| parse_part(&path, &bytes).map(Value::Object)
+                            .map_err(|error| anyhow::anyhow!("{}", error.message())))
+                    } else {
+                        Err(anyhow::anyhow!("`{path}` is not a declared part of {job}"))
                     }
-                }
+                } else {
+                    match bound_parts(&the_job, false) {
+                        Ok(Some(parts)) => {
+                            util::write_atomic(&out, &ps::json_pretty(&parts.draft))?;
+                            Ok(parts.draft)
+                        }
+                        Ok(None) => read_json_file(&path),
+                        Err(error) => Err(anyhow::anyhow!("{}", error.message())),
+                    }
+                };
+                let result = match parsed {
+                    Ok(Value::Null) => { add(&job, "json", &format!("the file {path} is empty")); None }
+                    Ok(Value::Object(m)) => Some(Value::Object(m)),
+                    Ok(_) => { add(&job, "json", &format!("the file {path} holds no JSON object")); None }
+                    Err(error) => { add(&job, "json", &format!("{error:#}")); None }
+                };
                 if let Some(result) = result {
                     if eq(&field(&the_job, "kind"), "fix") {
-                        self.fix_draft(&the_job, &result, &mut add)?;
+                        self.fix_draft(&the_job, &result, !part_only, &mut add)?;
                         // #191: a group job answers for its orphan Links in the same draft.
                         if the_job["candidates"].is_object() && !Self::orphan_cards(&the_job).is_empty() {
-                            self.orphan_draft(&the_job, &result, &mut add)?;
+                            self.orphan_draft(&the_job, &result, !part_only, &mut add)?;
                         }
                         // The job's one check also measures its groups' coverage over this draft.
                         let groups = job_groups(&the_job);
-                        if !groups.is_empty() {
+                        if !part_only && !groups.is_empty() {
                             let staging = field(&self.state, "staging");
                             for line in coverage::draft_faults(Path::new(&staging), &groups, &path, &result)? {
                                 let (at, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
@@ -3384,14 +3962,18 @@ impl Compiler {
                             }
                         }
                     } else {
-                        self.orphan_draft(&the_job, &result, &mut add)?;
+                        self.orphan_draft(&the_job, &result, !part_only, &mut add)?;
                     }
                 }
             }
         }
-        let count = blocking;
-        faults.push(format!("faults: {count}"));
-        util::print_lines(&faults)
+        if part_only {
+            faults.insert(0, format!("{job} part-only check. Run -Job {job} without -File to certify the full job."));
+            faults.push(format!("part_faults: {blocking}"));
+        } else {
+            faults.push(format!("faults: {blocking}"));
+        }
+        Ok(faults)
     }
 }
 
@@ -3490,7 +4072,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         cards: a.str("Cards"),
     };
     let out_dir = join_path(&p.work, "out");
-    // precheck writes nothing, not even the folders.
+    // Precheck opens existing work; a complete multipart check also publishes its joined draft.
     let mut zt = None;
     if p.step != "precheck" {
         // R328 (§15.2): `plan` allocates the cycle's jobs and `apply` writes their Cards. Both stop
@@ -3508,7 +4090,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
             };
             let mut client = crate::zt::start()?;
             if !key.trim().is_empty()
-                && let Some(refusal) = crate::lockcheck::preflight_strict(&mut client, "card", &p.step, &key)?
+                && let Some(refusal) = crate::prepare::preflight_book_lock(&mut client, "card", &p.step, &key, false)?
             {
                 return crate::lockcheck::stop("card", &refusal);
             }
@@ -3519,7 +4101,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     }
     let state_file = join_path(&p.work, "state.json");
     let state = if Path::new(&state_file).exists() { read_json_file(&state_file)? } else { Value::Null };
-    let mut compiler = Compiler { p, zt, state, state_file, out_dir, scripts: scripts_dir(), known: None };
+    let mut compiler = Compiler { p, zt, state, state_file, out_dir, scripts: scripts_dir(), known: None, live_known: HashSet::new() };
     match compiler.p.step.as_str() {
         "plan" => compiler.step_plan()?,
         "apply" => compiler.step_apply()?,
@@ -3873,17 +4455,141 @@ mod tests {
         assert!(part_file(&out, 2).ends_with("fix-07.p2.json"));
         let job = json!({"out": out, "parts": 2});
         std::fs::write(part_file(&out, 1), r#"{"cards":[{"address":"K/1|a","verdict":"ok"}],"skips":[{"unit":"sections/s01.md:3","reason":"版式"}]}"#).unwrap();
-        let missing = join_parts(&job).unwrap_err();
+        let missing = join_parts(&job).unwrap_err().message();
         assert!(missing.contains("part 2"), "{missing}");
         assert!(!Path::new(&out).exists());
         std::fs::write(part_file(&out, 2), r#"{"cards":[{"address":"K/1|b","verdict":"ok"}],"links":[{"to":"K/1|b"}]}"#).unwrap();
-        join_parts(&job).unwrap();
-        let draft = read_json_file(&out).unwrap();
+        let joined = join_parts(&job).unwrap().unwrap();
+        let draft = joined.draft;
         assert_eq!(draft["cards"].as_array().unwrap().len(), 2);
         assert_eq!(draft["skips"].as_array().unwrap().len(), 1);
         assert_eq!(draft["links"].as_array().unwrap().len(), 1);
         // A job that has no parts writes its draft itself.
-        assert!(join_parts(&json!({"out": "x.json"})).is_ok());
+        assert!(join_parts(&json!({"out": "x.json", "parts": 1})).unwrap().is_none());
+    }
+
+    fn multipart_fixture(work: &Path) -> (Compiler, String) {
+        let out = work.join("fix-01.json").display().to_string();
+        let work = work.display().to_string();
+        let compiler = Compiler {
+            p: Params { job: "fix-01".into(), work: work.clone(), ..Params::default() },
+            state: json!({"jobs":{"fix-01":{"out":out,"kind":"fix","parts":2,"applied":false}},
+                "refused":{}, "adds":[], "skips":[], "orphan_links":[]}),
+            state_file: join_path(&work, "state.json"),
+            out_dir: work,
+            zt: None,
+            scripts: String::new(),
+            known: None,
+            live_known: HashSet::new(),
+        };
+        (compiler, out)
+    }
+
+    #[test]
+    fn missing_or_corrupt_parts_cannot_apply_a_stale_joined_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, out) = multipart_fixture(dir.path());
+        let stale = r#"{"cards":[]}"#;
+        std::fs::write(&out, stale).unwrap();
+        std::fs::write(part_file(&out, 1), b"{}").unwrap();
+        compiler.step_apply().unwrap();
+        assert_eq!(compiler.state["jobs"]["fix-01"]["applied"], false);
+        assert!(compiler.state["refused"]["job:fix-01"].is_null());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), stale);
+        for corrupt in ["{", "[]", r#"{"cards":42}"#] {
+            std::fs::write(part_file(&out, 2), corrupt).unwrap();
+            compiler.step_apply().unwrap();
+            assert_eq!(compiler.state["jobs"]["fix-01"]["applied"], false);
+            assert!(compiler.state["refused"]["job:fix-01"]["reason"].as_str().unwrap().contains("fix-01.p2.json"));
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), stale);
+        }
+        assert!(compiler.zt.is_none());
+    }
+
+    #[test]
+    fn part_hashes_are_persisted_before_publication_and_pin_refused_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, out) = multipart_fixture(dir.path());
+        let part_one = b"\xef\xbb\xbf{\"cards\":[]}";
+        let part_two = b"{}\n";
+        std::fs::write(part_file(&out, 1), part_one).unwrap();
+        std::fs::write(part_file(&out, 2), part_two).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        assert!(compiler.step_apply().is_err(), "a directory cannot receive the joined draft");
+        let saved = read_json_file(&compiler.state_file).unwrap();
+        assert_eq!(saved["jobs"]["fix-01"]["part_hashes"], json!([
+            crate::canon::sha256_hex(part_one), crate::canon::sha256_hex(part_two),
+        ]));
+        assert_eq!(saved["jobs"]["fix-01"]["applied"], false);
+        std::fs::remove_dir(&out).unwrap();
+        compiler.step_apply().unwrap();
+        assert_eq!(compiler.state["jobs"]["fix-01"]["applied"], true);
+        compiler.state["refused"]["K/1|a"] = json!({"job":"fix-01", "reason":"zt: refused"});
+        let bound = compiler.state["jobs"]["fix-01"]["part_hashes"].clone();
+        let joined = std::fs::read(&out).unwrap();
+        for contents in [Some("{} "), None, Some("{")] {
+            let path = part_file(&out, 2);
+            match contents {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            compiler.step_apply().unwrap();
+            assert_eq!(compiler.state["jobs"]["fix-01"]["part_hashes"], bound);
+            assert!(compiler.state["refused"]["job:fix-01"]["reason"].is_string());
+            assert_eq!(compiler.state["refused"]["K/1|a"]["reason"], "zt: refused");
+            assert_eq!(std::fs::read(&out).unwrap(), joined);
+        }
+        assert!(compiler.zt.is_none());
+    }
+
+    #[test]
+    fn refused_retry_selects_only_the_refused_card_or_sibling_operation() {
+        let draft = json!({
+            "cards":[{"address":"K/1|a"},{"address":"K/1|b"}],
+            "adds":[{"span":"sections/s01.md:1"},{"span":"sections/s01.md:2"}],
+            "skips":[{"unit":"sections/s01.md:3"},{"unit":"sections/s01.md:4"}],
+            "links":[{"to":"K/1|a","from":"K/1|b"},{"to":"K/1|b","from":"K/1|a"}],
+            "none":[{"orphan":"K/1|c"}]
+        });
+        let refused = HashSet::from(["K/1|a".into()]);
+        let mut retry = draft.clone();
+        retain_refused_siblings(&mut retry, &refused);
+        let edits: Vec<_> = ps_array(&retry["cards"]).iter().map(|card| field(card, "address"))
+            .filter(|at| retry_allows(Some(&refused), at)).collect();
+        assert_eq!(edits, ["K/1|a"]);
+        for list in ["adds", "skips", "links", "none"] {
+            assert_eq!(retry[list], json!([]), "{list}");
+        }
+        let refused = HashSet::from(["add:sections/s01.md:2".into(), "skip:sections/s01.md:4".into(), "K/1|a<-K/1|b".into()]);
+        let mut retry = draft.clone();
+        retain_refused_siblings(&mut retry, &refused);
+        assert_eq!(retry["adds"], json!([draft["adds"][1]]));
+        assert_eq!(retry["skips"], json!([draft["skips"][1]]));
+        assert_eq!(retry["links"], json!([draft["links"][0]]));
+        assert_eq!(retry["none"], json!([]));
+        assert_eq!(retry["cards"], draft["cards"], "original positions supply guarded edit keys");
+    }
+
+    #[test]
+    fn multipart_file_precheck_is_part_only_with_missing_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, out) = multipart_fixture(dir.path());
+        compiler.state["jobs"]["fix-01"]["cards"] = json!(["K/1|a", "K/1|b"]);
+        compiler.p.file = part_file(&out, 1);
+        std::fs::write(&compiler.p.file, r#"{"cards":[{"address":"K/1|a","verdict":"ok"}]}"#).unwrap();
+        let part = compiler.precheck_lines().unwrap();
+        assert!(part[0].contains("part-only"));
+        assert_eq!(part.last().unwrap(), "part_faults: 0");
+        assert!(!Path::new(&out).exists());
+        compiler.p.file.clear();
+        let full = compiler.precheck_lines().unwrap();
+        assert!(full[0].contains("part 2"));
+        assert_eq!(full.last().unwrap(), "faults: 1");
+        compiler.state["jobs"]["fix-01"]["cards"] = json!(["K/1|a"]);
+        compiler.state["jobs"]["fix-01"]["parts"] = json!(1);
+        compiler.p.file = part_file(&out, 1);
+        let single = compiler.precheck_lines().unwrap();
+        assert_eq!(single, ["faults: 0"]);
     }
 
     #[test]
@@ -4006,8 +4712,296 @@ mod tests {
         // One unusable span in a list is enough to refuse the entry.
         assert!(span_fault("sections/s05.md:1-2, sections/s07.md:3-4", &sections).is_some());
     }
+    #[test]
+    fn frozen_known_addresses_reuses_membership_and_refuses_tampered_precheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, _) = multipart_fixture(dir.path());
+        let shared = dir.path().join("_shared");
+        let addresses = || ["Book/1".to_owned(), "Other/2".to_owned()];
+        let first = freeze_known_addresses(&shared, "box", 42, addresses()).unwrap();
+        let second = freeze_known_addresses(&shared, "box", 43, addresses().into_iter().rev()).unwrap();
+        assert_eq!(first["path"], second["path"]);
+        assert_eq!(first["sha256"], second["sha256"]);
+        assert_eq!(second["observed_revision"], 43);
+        assert_eq!(second["count"], 2);
+        assert_eq!(std::fs::read_dir(&shared).unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|ext| ext == "txt")).count(), 1);
+        compiler.state["known_addresses"] = first.clone();
+        assert_eq!(compiler.known().unwrap(), &HashSet::from(addresses()));
+        compiler.known = None;
+        let before = dir.path().join("before");
+        std::fs::create_dir(&before).unwrap();
+        std::fs::write(before.join("audit-addresses.txt"), "Book/1\nOther/2").unwrap();
+        let path = first["path"].as_str().unwrap();
+        for bytes in ["Book/1\n", "Book/1\nOther/3\n"] {
+            std::fs::write(path, bytes).unwrap();
+            let error = compiler.precheck_lines().unwrap_err();
+            assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+        }
+        assert!(freeze_known_addresses(&shared, "box", 44, addresses()).is_err());
+        compiler.state.as_object_mut().unwrap().remove("known_addresses");
+        assert_eq!(compiler.known().unwrap(), &HashSet::from(addresses()));
+    }
+
+    #[test]
+    fn known_addresses_revision_pointer_reuses_only_verified_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("_shared");
+        let load = || Ok(vec!["Book/1".to_owned()]);
+        let first = known_addresses_for_revision(&shared, "box", 42, load).unwrap();
+        let reused = known_addresses_for_revision(&shared, "box", 42, || panic!("same revision must not rescan")).unwrap();
+        assert_eq!(reused, first);
+        let next = known_addresses_for_revision(&shared, "box", 43, load).unwrap();
+        assert_eq!(next["path"], first["path"]);
+        assert_eq!(next["observed_revision"], 43);
+
+        let pointer = known_addresses_revision_path(&shared, "box", 42).unwrap();
+        util::write_atomic(&pointer, &json!({"evidence":next}).to_string()).unwrap();
+        let refreshed = known_addresses_for_revision(&shared, "box", 42, || Ok(vec!["Other/1".into()])).unwrap();
+        assert_ne!(refreshed["sha256"], first["sha256"]);
+        assert_eq!(util::read_json(&pointer).unwrap()["evidence"], refreshed);
+
+        std::fs::write(refreshed["path"].as_str().unwrap(), "truncated").unwrap();
+        let repaired = known_addresses_for_revision(&shared, "box", 42, load).unwrap();
+        assert_eq!(repaired, first);
+    }
+
+    #[test]
+    fn precheck_is_frozen_and_live_rewrites_resolve_new_agent_literature_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, out) = multipart_fixture(dir.path());
+        compiler.state["known_addresses"] = freeze_known_addresses(
+            &dir.path().join("_shared"), "box", 42, ["Book/1|a".to_owned()],
+        ).unwrap();
+        let old = json!({"title":"Claim","body":"Original claim.","category":"idea"});
+        let rewrite = json!({"address":"Book/1|a","verdict":"fix","title":"Claim","body":"See [[NewBook/1|a]]."});
+        compiler.state["jobs"]["fix-01"]["cards"] = json!(["Book/1|a"]);
+        compiler.state["plan"] = json!({"Book/1|a":old});
+        compiler.p.file = part_file(&out, 1);
+        util::write_text(&compiler.p.file, &json!({"cards":[rewrite]}).to_string()).unwrap();
+        let frozen_fault = "Links to Cards that do not exist: [[NewBook/1|a]]";
+        let offline = compiler.precheck_lines().unwrap();
+        assert!(offline.iter().any(|line| line.contains(frozen_fault)));
+        assert!(compiler.zt.is_none());
+
+        let targets = ["NewBook/1|a", "NewBook/1|b", "Human/1", "7/1", "~3#1", "Gone/1"];
+        let ineligible = compiler.unknown_link_targets_with(targets.map(str::to_owned).to_vec(), true, |_, missing| {
+            assert_eq!(missing, targets.map(str::to_owned).as_slice());
+            Ok([
+                ("NewBook/1|a", json!({"workspace":"agent","home_role":"literature","tree":"NewBook"})),
+                ("NewBook/1|b", json!({"workspace":"agent","tree":"NewBook"})),
+                ("Human/1", json!({"workspace":"human","home_role":"literature","tree":"Human"})),
+                ("7/1", json!({"workspace":"agent","tree":"7"})),
+                ("~3#1", json!({"workspace":"agent","home_role":"connection","tree":"~3"})),
+            ].into_iter().map(|(at, card)| (at.to_owned(), card)).collect())
+        }).unwrap();
+        assert_eq!(ineligible, ["Human/1", "7/1", "~3#1", "Gone/1"]);
+        assert_eq!(compiler.test_rewrite(&old, &rewrite, true, Compiler::read_live_link_targets).unwrap(), None);
+        assert!(compiler.zt.is_none(), "the second validation should reuse the resolved target");
+        assert_eq!(compiler.test_rewrite(&old, &rewrite, false, Compiler::read_live_link_targets).unwrap().as_deref(), Some(frozen_fault));
+        compiler.state.as_object_mut().unwrap().remove("known_addresses");
+        assert_eq!(compiler.test_rewrite(&old, &rewrite, true, Compiler::read_live_link_targets).unwrap().as_deref(), Some(frozen_fault));
+    }
+
+    #[test]
+    fn live_rewrite_rejects_a_frozen_target_recreated_as_human() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, _) = multipart_fixture(dir.path());
+        let target = "Peer/2|a";
+        compiler.state["known_addresses"] = freeze_known_addresses(
+            &dir.path().join("_shared"), "box", 42, [target.to_owned()],
+        ).unwrap();
+        let old = json!({"title":"Claim","body":"See [[Existing/1|a]]."});
+        let rewrite = json!({"title":"Revised claim","body":format!("See [[Existing/1|a]] and [[{target}]].")});
+        assert!(compiler.test_rewrite(&old, &rewrite, false, |_, _| panic!("precheck must stay offline"))
+            .unwrap().is_none());
+
+        let fetch_human = |_: &mut Compiler, missing: &[String]| -> Result<Vec<(String, Value)>> {
+            assert_eq!(missing, &[target.to_owned()]);
+            Ok(vec![(target.to_owned(), json!({
+                "card_id":"recreated","address":target,"workspace":"human","home_role":"literature","tree":"Peer"
+            }))])
+        };
+        let reason = format!("Links to Cards that do not exist: [[{target}]]");
+        assert_eq!(compiler.test_rewrite(&old, &rewrite, true, fetch_human).unwrap().as_deref(), Some(reason.as_str()));
+        assert!(!compiler.live_known.contains(target));
+
+        let old = json!({"title":"Claim","body":format!("See [[{target}]].")});
+        let mut split = old.clone();
+        split["verdict"] = json!("split");
+        split["split"] = json!([{"title":"New split","body":old["body"]}]);
+        assert_eq!(compiler.test_rewrite(&old, &split, true, fetch_human).unwrap().as_deref(), Some(reason.as_str()));
+    }
+
+    #[test]
+    fn fill_add_precheck_uses_frozen_links_and_live_apply_checks_eligibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, out) = multipart_fixture(dir.path());
+        compiler.state["known_addresses"] = freeze_known_addresses(
+            &dir.path().join("_shared"), "box", 42, ["Book/1".to_owned()],
+        ).unwrap();
+        compiler.state["book"] = json!("Book");
+        compiler.state["staging_groups"] = json!([{"n":1,"anchor":"Book/1","sections":["s01.md"]}]);
+        compiler.state["jobs"]["fix-01"]["groups"] = json!([1]);
+        let additions = [
+            ("sections/s01.md:1-2", "NewBook/1|a"),
+            ("sections/s01.md:3-4", "Human/1"),
+            ("sections/s01.md:5-6", "Gone/1"),
+        ].map(|(span, target)| json!({"title":"Fill claim","span":span,"body":format!("See [[{target}]].")}));
+        compiler.p.file = part_file(&out, 1);
+        util::write_text(&compiler.p.file, &json!({"cards":[],"adds":additions}).to_string()).unwrap();
+        let faults = compiler.precheck_lines().unwrap();
+        for (span, target) in [
+            ("sections/s01.md:1-2", "NewBook/1|a"),
+            ("sections/s01.md:3-4", "Human/1"),
+            ("sections/s01.md:5-6", "Gone/1"),
+        ] {
+            assert!(faults.iter().any(|line| line == &format!("{span} refuse Links to Cards that do not exist: [[{target}]]")));
+        }
+        assert!(compiler.zt.is_none());
+
+        let job = compiler.state["jobs"]["fix-01"].clone();
+        let fetch = |_: &mut Compiler, missing: &[String]| -> Result<Vec<(String, Value)>> {
+            assert_eq!(missing.len(), 1);
+            let target = &missing[0];
+            let card = match target.as_str() {
+                "NewBook/1|a" => json!({"workspace":"agent","home_role":"literature","tree":"NewBook"}),
+                "Human/1" => json!({"workspace":"human","home_role":"literature","tree":"Human"}),
+                "Gone/1" => return Ok(Vec::new()),
+                _ => panic!("unexpected lookup for {target}"),
+            };
+            Ok(vec![(target.clone(), card)])
+        };
+        let span = field(&additions[0], "span");
+        let approved = compiler.prepare_fill_call(&job, &additions[0], &span, fetch)
+            .unwrap().unwrap();
+        assert_eq!(approved["tool"], "create_successor");
+        assert_eq!(approved["arguments"]["at"], "Book/1");
+        assert_eq!(approved["arguments"]["body"], additions[0]["body"]);
+        for (addition, target) in additions[1..].iter().zip(["Human/1", "Gone/1"]) {
+            let span = field(addition, "span");
+            let reason = compiler.prepare_fill_call(&job, addition, &span, fetch).unwrap().unwrap_err();
+            assert_eq!(reason, format!("Links to Cards that do not exist: [[{target}]]"));
+        }
+    }
+
+    #[test]
+    fn scoped_card_audit_matches_legacy_inbound_and_orphan_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, _) = multipart_fixture(dir.path());
+        let mut view = json!({
+            "complete":true,"tree":"Book","archive_identity":{"id":"box","path":"box"},"archive_revision":42,
+            "members":[
+                {"address":"Book/1|a","workspace":"agent","tree":"Book","kind":"regular","type":"idea","title":"Linked idea","body":"正文"},
+                {"address":"Book/1|b","workspace":"agent","tree":"Book","kind":"regular","type":"idea","title":"Orphan idea","body":"正文"}
+            ],
+            "declared_members":[],
+            "incoming_sources":[
+                {"address":"Other/2|a","tree":"Other","kind":"regular","type":"idea","workspace":"human",
+                    "targets":["Book/1|a"],"kinds":{}},
+                {"address":"Other/1|a","tree":"Other","kind":"regular","type":"idea","workspace":"agent",
+                    "targets":["Book/1|a","Book/1|a"],"kinds":{"~1#2":"rests-on"}},
+                {"address":"1/1","tree":"1","kind":"regular","type":"idea","workspace":"agent",
+                    "targets":["Book/1|b"],"kinds":{"Book/1|b":"rests-on"}},
+                {"address":"Book~1#1","tree":"Book~1","kind":"regular","type":"idea","workspace":"agent",
+                    "targets":["Book/1|b"],"kinds":{}}
+            ],
+            "parent_context":[{"address":"Book/1","tree":"Book","workspace":"agent","title":"Parent title"}],
+            "term_table":null,
+            "link_aliases":{"~1#2":"Book/1|a"},
+            "classification_facts":{"literature_trees":["Book","Other","Unrelated"],"anchors":{"Book":1,"Other":2,"Unrelated":500}}
+        });
+        for card in view["members"].as_array_mut().unwrap() {
+            card["parent_address"] = json!("Book/1");
+        }
+        let scoped = decode_scoped_card_inputs("Book", false, &BTreeSet::new(), view).unwrap();
+        let mut legacy_sources = vec![
+            json!({"address":"Other/1|a","tree":"Other","kind":"regular","type":"idea","workspace":"agent"}),
+            json!({"address":"Other/2|a","tree":"Other","kind":"regular","type":"idea","workspace":"human"}),
+            scoped.rows["Book/1|a"].clone(), scoped.rows["Book/1|b"].clone(),
+        ];
+        let positions = legacy_sources.iter().enumerate().map(|(i, card)| (field(card, "address"), i)).collect();
+        let aliases = attach_book_links(&mut legacy_sources, &positions, &json!({"links":[
+            {"source":"Other/1|a","target":"~1#2","target_address":"Book/1|a","kind":"rests-on","broken":false},
+            {"source":"Other/1|a","target":"Book/1|a","kind":"rests-on","broken":false},
+            {"source":"Other/2|a","target":"Book/1|a","broken":false},
+            {"source":"1/1","target":"Book/1|b","broken":false},
+            {"source":"Book~1#1","target":"Book/1|b","broken":false}
+        ]})).unwrap();
+        let legacy = CardAuditInputs {
+            revision: scoped.revision, identity: scoped.identity.clone(), addresses: scoped.addresses.clone(),
+            rows: scoped.rows.clone(), term: None, sources: legacy_sources, aliases,
+            literature: scoped.literature.clone(), anchors: scoped.anchors.clone(), legacy_known: Some(vec![]),
+        };
+        let after = dir.path().join("after");
+        let result = compiler.write_card_audit(after.to_str().unwrap(), "Book", false, scoped).unwrap();
+        let baseline = compiler.write_card_audit(after.to_str().unwrap(), "Book", false, legacy).unwrap();
+        assert_eq!(result.orphan_check, baseline.orphan_check);
+        assert_eq!(result.orphan_check["list"], json!(["Book/1|b"]));
+        assert_eq!(result.card("Book/1|a").unwrap()["category"], "idea");
+        assert_eq!(result.card("Book/1|a").unwrap()["inbound"], json!(["Other/1|a","Other/2|a"]));
+        assert_eq!(result.card("Book/1|a").unwrap()["inbound_kinded"], 1);
+        assert_eq!(result.card("Book/1").unwrap()["category"], "context");
+        assert_eq!(result.card("Book/1").unwrap()["title"], "Parent title");
+        assert!(!after.join("audit-addresses.txt").exists());
+    }
+
+    #[test]
+    fn scoped_group_audit_checks_declarations_and_suppresses_orphan_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut compiler, _) = multipart_fixture(dir.path());
+        compiler.state["staging"] = json!(dir.path());
+        compiler.state["book"] = json!("Book");
+        compiler.state["groups"] = json!("1,2");
+        util::write_text(dir.path().join("manifest.json"), r#"{"groups":[{"n":2,"closed":true}]}"#).unwrap();
+        util::write_text(dir.path().join("owned-g01.txt"), "Book/1|a\n").unwrap();
+        util::write_text(dir.path().join("owned-g02.txt"), "Book/2|formerly-owned\n").unwrap();
+        let declared = compiler.declared_card_addresses(true).unwrap();
+        assert_eq!(declared, BTreeSet::from(["Book/1".to_owned(), "Book/1|a".to_owned()]));
+        assert_eq!(compiler.declared_card_addresses(false).unwrap(), BTreeSet::from(["Book/1|a".to_owned()]));
+        let view = json!({
+            "complete":true,"tree":"Book","archive_identity":{"id":"box","path":"box"},"archive_revision":42,
+            "members":[
+                {"address":"Book/1","workspace":"agent","tree":"Book","kind":"regular","type":"idea","title":"Anchor","parent_address":"Book"},
+                {"address":"Book/1|a","workspace":"agent","tree":"Book","kind":"regular","type":"idea","title":"Claim","parent_address":"Book/1"}
+            ],
+            "declared_members":[
+                {"address":"Book/1","canonical":"Book/1","workspace":"agent","tree":"Book","exists":true},
+                {"address":"Book/1|a","canonical":"Book/1|a","workspace":"agent","tree":"Book","exists":true}
+            ],
+            "incoming_sources":[],
+            "parent_context":[{"address":"Book","tree":"Book","workspace":"agent","title":"Book title"}],
+            "term_table":{"address":"Book/2|a","tree":"Book","workspace":"agent","title":"术语表","type":"term","body":"术语表。"},
+            "link_aliases":{},
+            "classification_facts":{"literature_trees":["Book","Other"],"anchors":{"Book":2,"Other":1}}
+        });
+        let inputs = decode_scoped_card_inputs("Book", true, &declared, view.clone()).unwrap();
+        assert_eq!(inputs.term.as_deref(), Some("Book/2|a"));
+        let after = dir.path().join("after");
+        let result = compiler.write_card_audit(after.to_str().unwrap(), "Book", true, inputs).unwrap();
+        assert_eq!(result.orphan_check["status"], "not_run");
+        assert_eq!(result.card("Book/1").unwrap()["category"], "anchor");
+        assert!(result.card("Book/1").unwrap().get("inbound").is_none());
+        assert_eq!(result.card("Book").unwrap()["title"], "Book title");
+        assert_eq!(result.card("Book/2|a").unwrap()["category"], "context");
+        for (field, value, expected) in [
+            ("workspace", "human", "read-only human Card"),
+            ("tree", "Other", "another Literature tree"),
+        ] {
+            let mut invalid = view.clone();
+            invalid["declared_members"][1][field] = json!(value);
+            let error = decode_scoped_card_inputs("Book", true, &declared, invalid).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn scoped_card_audit_falls_back_only_for_an_unknown_audit_tool() {
+        assert!(unknown_card_audit_tool(&anyhow::anyhow!("zt: unknown tool `book_card_audit_inputs`")));
+        assert!(unknown_card_audit_tool(&anyhow::anyhow!("zt: unknown tool")));
+        assert!(!unknown_card_audit_tool(&anyhow::anyhow!("zt: unknown tool `get_cards`")));
+        assert!(!unknown_card_audit_tool(&anyhow::anyhow!("zt: read_limit")));
+        assert!(!unknown_card_audit_tool(&anyhow::anyhow!("zt: tree `Book` does not exist")));
+    }
 }
-
-
-
 

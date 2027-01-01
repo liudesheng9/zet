@@ -166,21 +166,21 @@ pub(crate) fn plan_faults(plan: &Value, tables: Option<&Value>) -> Vec<String> {
                 }
                 if has_cell && let Some(tables) = tables {
                     let c = &p["cell"];
-                    match tables::cell(tables, &s(&c["table"]), &s(&c["row"]), &s(&c["col"])) {
-                        None => faults.push(format!(
-                            "{id}: cell {} / {} / {} is not in tables.json (read its table label, row label and column head there)",
+                    match evidence_cell(tables, c) {
+                        Err(error) => faults.push(format!(
+                            "{id}: cell {} / {} / {} is not in tables.json as a unique match ({error})",
                             s(&c["table"]),
                             s(&c["row"]),
                             s(&c["col"])
                         )),
-                        Some(found) if found["unresolved"] == true => faults.push(format!(
-                            "{id}: cell {} / {} / {} holds '{}' which could not be parsed cleanly as a numeric estimate (unresolved cell); verify the cell format or fix the source table",
+                        Ok(found) if found["unresolved"] == true => faults.push(format!(
+                            "{id}: cell {} / {} / {} at {} holds '{}' (unresolved cell); verify the value and uncertainty in the source table",
                             s(&c["table"]),
                             s(&c["row"]),
                             s(&c["col"]),
-                            s(&found["text"])
+                            cell_source(&found, "source"), s(&found["text"])
                         )),
-                        Some(_) => {}
+                        Ok(_) => {}
                     }
                 }
                 if line != "side" {
@@ -194,9 +194,9 @@ pub(crate) fn plan_faults(plan: &Value, tables: Option<&Value>) -> Vec<String> {
             }
             EmpiricalRole::Table => {
                 if let Some(tables) = tables
-                    && tables::find(tables, &s(&p["table"])).is_none()
+                    && let Err(error) = tables::locate(tables, &table_locator(p))
                 {
-                    faults.push(format!("{id}: table '{}' is not in tables.json", s(&p["table"])));
+                    faults.push(format!("{id}: {error}"));
                 }
                 if let Some(columns) = p["columns"].as_object() {
                     for (col, spec) in columns {
@@ -286,13 +286,40 @@ pub(crate) fn role_rests(part: &Value) -> Vec<(String, String)> {
 
 /// What a cell's parenthesized number is, in the card's words.
 fn paren_label(cell: &Value) -> &'static str {
-    match s(&cell["paren"]).as_str() {
+    match s(&cell["uncertainty_kind"]).as_str() {
         "t" => "t 统计量",
         "z" => "z 统计量",
         "ci" => "置信区间",
         "se" => "标准误",
+        "p" => "p 值",
         _ => "不确定性",
     }
+}
+
+fn table_locator(reference: &Value) -> String {
+    let label = s(&reference["table"]);
+    let file = s(&reference["file"]);
+    if label.is_empty() || file.is_empty() {
+        label
+    } else if let Some(line) = reference["table_line"].as_u64() {
+        format!("{file}:{line}#{label}")
+    } else {
+        format!("{file}#{label}")
+    }
+}
+
+fn evidence_cell(tables: &Value, reference: &Value) -> Result<Value, String> {
+    tables::resolve_cell(tables, &table_locator(reference), &s(&reference["row"]), &s(&reference["col"]))
+}
+
+fn cell_source(cell: &Value, field: &str) -> String {
+    let source = &cell[field];
+    if !source.is_object() {
+        return format!("{}:{}", s(&cell["file"]), cell["line"]);
+    }
+    let path = list(&source["header_path"]).into_iter().map(s).collect::<Vec<_>>().join(" / ");
+    format!("{}:{} [row_index={}, col_index={}] {path}", s(&source["file"]),
+        source["table_line"], source["row_index"], source["col_index"])
 }
 
 /// The number lines of an estimate: the script writes them from the cell, so the writer never
@@ -301,9 +328,9 @@ pub(crate) fn estimate_lines(part: &Value, tables: Option<&Value>, spec: &str) -
     let regressor = s(&part["regressor"]);
     let of = if regressor.is_empty() { String::new() } else { format!(" 中 {regressor}") };
     let c = &part["cell"];
-    let found = tables.and_then(|t| tables::cell(t, &s(&c["table"]), &s(&c["row"]), &s(&c["col"])));
+    let found = tables.filter(|_| c.is_object()).map(|t| evidence_cell(t, c));
     match found {
-        Some(cell) if cell["unresolved"] != true && truthy(&cell["value"]) => {
+        Some(Ok(cell)) if cell["unresolved"] != true && truthy(&cell["value"]) => {
             let mut lines = vec![format!(
                 "- 估计量：[[{spec}]]{of}，{} {}（{} 行）。",
                 s(&cell["table"]),
@@ -311,9 +338,9 @@ pub(crate) fn estimate_lines(part: &Value, tables: Option<&Value>, spec: &str) -
                 s(&cell["row"])
             )];
             lines.push(format!("- 值：{}。", s(&cell["value"])));
-            if !truthy(&cell["se"]) {
+            if cell["uncertainty_kind"] == "absent" {
                 lines.push("- 不确定性：原书未写明。".into());
-            } else if cell["paren"] == "unknown" {
+            } else if cell["uncertainty_kind"] == "unknown" {
                 lines.push(format!("- 不确定性：{}（原书未写明类型）。", s(&cell["se"])));
             } else {
                 lines.push(format!("- {}：{}。", paren_label(&cell), s(&cell["se"])));
@@ -339,12 +366,16 @@ pub(crate) fn estimate_lines(part: &Value, tables: Option<&Value>, spec: &str) -
             }
             lines.join("\n")
         }
-        Some(cell) => format!(
-            "- 估计量：[[{spec}]]{of}，{} {}（{} 行）。\n- 值：待写（原单元格「{}」未能解析，请核对原表）。\n- 不确定性：待写（标准误、t 值、置信区间或显著性，原书未写明时写 原书未写明）。",
+        Some(Ok(cell)) => format!(
+            "- 估计量：[[{spec}]]{of}，{} {}（{} 行）。\n- 值：待写（原单元格「{}」未能解析，请核对原表 `{}`）。\n- 不确定性：待写（标准误、t 值、置信区间或显著性，原书未写明时写 原书未写明）。",
             s(&cell["table"]),
             s(&cell["col"]),
             s(&cell["row"]),
-            s(&cell["text"])
+            s(&cell["text"]), cell_source(&cell, "source")
+        ),
+        Some(Err(error)) => format!(
+            "- 估计量：[[{spec}]]{of}，{}。\n- 值：待写（请核对原表：{error}）。\n- 不确定性：待写。",
+            table_locator(c)
         ),
         None if truthy(&part["figure"]) => format!(
             "- 估计量：[[{spec}]]{of}，{}。\n- 值：待写（从图和原文抄录）。\n- 不确定性：待写（置信区间或标准误，原书未写明时写 原书未写明）。",
@@ -614,39 +645,71 @@ pub(crate) fn setting_text(plan: &Value, model: &str, resolve: &dyn Fn(&str) -> 
     // The tables the plan uses, as the script read them.
     let mut used: Vec<String> = Vec::new();
     for p in &parts {
-        for label in [s(&p["cell"]["table"]), s(&p["table"])] {
+        for label in [table_locator(&p["cell"]), table_locator(p)] {
             if !label.is_empty() && !used.iter().any(|u| u.eq_ignore_ascii_case(&label)) {
                 used.push(label);
             }
         }
     }
     if let Some(tables) = tables {
+        let mut shown = BTreeSet::new();
         for label in used {
-            if let Some(t) = tables::find(tables, &label) {
-                out += &format!("\n## 原书{}（{} 第 {} 行，脚本读出）\n\n", s(&t["label"]), s(&t["file"]), s(&t["line"]));
-                if !s(&t["caption"]).is_empty() {
-                    out += &format!("{}\n\n", s(&t["caption"]));
+            let t = match tables::locate(tables, &label) {
+                Ok(table) => table,
+                Err(error) => {
+                    out += &format!("\n- [unresolved] {error}\n");
+                    continue;
                 }
-                for title in pipe(&t["titles"]) {
-                    out += &format!("{}\n\n", s(title));
+            };
+            if !shown.insert((s(&t["file"]), t["line"].as_u64())) {
+                continue;
+            }
+            out += &format!("\n## 原书{}（{} 第 {} 行，脚本读出）\n\n", s(&t["label"]), s(&t["file"]), s(&t["line"]));
+            if !s(&t["caption"]).is_empty() {
+                out += &format!("{}\n\n", s(&t["caption"]));
+            }
+            if let Some(first) = t["pre_notes_line"].as_u64() {
+                let last = t["pre_notes_end_line"].as_u64().unwrap_or(first);
+                out += &format!("表前说明（`{}:{first}-{last}`）\n\n{}\n\n", s(&t["file"]), s(&t["pre_notes"]));
+            }
+            for title in list(&t["titles"]) {
+                out += &format!("{}\n\n", s(title));
+            }
+            let header = if let Some(paths) = t["header_paths"].as_array() {
+                paths.iter().map(|path| list(path).into_iter().map(s).collect::<Vec<_>>().join(" / ")).collect()
+            } else {
+                pipe(&t["header"]).into_iter().map(s).collect::<Vec<_>>()
+            };
+            out += &format!("| 行 | {} |\n|{}\n", header.join(" | "), " --- |".repeat(header.len() + 1));
+            for row in list(&t["rows"]) {
+                let cells = pipe(&row["cells"]).into_iter().map(|c| table_cell(&s(c))).collect::<Vec<_>>();
+                out += &format!("| {} | {} |\n", table_cell(&s(&row["label"])), cells.join(" | "));
+            }
+            if !s(&t["notes"]).is_empty() {
+                if let Some(first) = t["notes_line"].as_u64() {
+                    let file = s(&t["file"]);
+                    let range = match t["notes_end_line"].as_u64() {
+                        Some(last) if last > first => format!("{first}-{last}"),
+                        _ => first.to_string(),
+                    };
+                    out += &format!("\n表注来源：`{file}:{range}`\n");
                 }
-                let header = pipe(&t["header"]).into_iter().map(s).collect::<Vec<_>>();
-                out += &format!("| 行 | {} |\n|{}\n", header.join(" | "), " --- |".repeat(header.len() + 1));
-                for row in pipe(&t["rows"]) {
-                    let cells = pipe(&row["cells"]).into_iter().map(|c| table_cell(&s(c))).collect::<Vec<_>>();
-                    out += &format!("| {} | {} |\n", table_cell(&s(&row["label"])), cells.join(" | "));
-                }
-                if !s(&t["notes"]).is_empty() {
-                    if let Some(first) = t["notes_line"].as_u64() {
-                        let file = s(&t["file"]);
-                        let range = match t["notes_end_line"].as_u64() {
-                            Some(last) if last > first => format!("{first}-{last}"),
-                            _ => first.to_string(),
-                        };
-                        out += &format!("\n表注来源：`{file}:{range}`\n");
+                out += &format!("\n{}\n", s(&t["notes"]));
+            }
+        }
+        for part in parts.iter().filter(|part| part["cell"].is_object()) {
+            let reference = &part["cell"];
+            match evidence_cell(tables, reference) {
+                Ok(cell) => {
+                    let status = if cell["unresolved"] == true { " [unresolved]" } else { "" };
+                    out += &format!("\n- {}{status}：`{}`，uncertainty_kind=`{}`", s(&part["id"]),
+                        cell_source(&cell, "source"), s(&cell["uncertainty_kind"]));
+                    if cell["uncertainty_source"].is_object() && cell["uncertainty_source"] != cell["source"] {
+                        out += &format!("，不确定性来源 `{}`", cell_source(&cell, "uncertainty_source"));
                     }
-                    out += &format!("\n{}\n", s(&t["notes"]));
+                    out += "\n";
                 }
+                Err(error) => out += &format!("\n- {} [unresolved]：{error}\n", s(&part["id"])),
             }
         }
     }
@@ -673,13 +736,13 @@ pub(crate) fn head_sections(plan: &Value, resolve: &dyn Fn(&str) -> Result<Strin
         let at = resolve(&s(&p["id"]))?;
         let spec = resolve(&s(&p["specification"]))?;
         let c = &p["cell"];
-        let found = tables.and_then(|t| tables::cell(t, &s(&c["table"]), &s(&c["row"]), &s(&c["col"])));
+        let found = tables.and_then(|t| evidence_cell(t, c).ok());
         let (value, uncertainty, place) = match &found {
             Some(cell) if cell["unresolved"] != true && truthy(&cell["value"]) => (
                 s(&cell["value"]),
-                if !truthy(&cell["se"]) {
+                if cell["uncertainty_kind"] == "absent" {
                     "表中没有给出".into()
-                } else if cell["paren"] == "unknown" {
+                } else if cell["uncertainty_kind"] == "unknown" {
                     format!("{}（原书未写明类型）", s(&cell["se"]))
                 } else {
                     format!("{} {}", paren_label(cell), s(&cell["se"]))
@@ -702,6 +765,24 @@ pub(crate) fn kept_lines(part: &Value, tables: Option<&Value>, spec: &str) -> Op
         Some(EmpiricalRole::Estimate | EmpiricalRole::Parameter) if part["cell"].is_object() => Some(estimate_lines(part, tables, spec)),
         _ => None,
     }
+}
+
+/// A table-owned estimate's numeric lines must agree with its selected cell, even when
+/// the same number occurs elsewhere in the book.
+pub(crate) fn table_evidence_issue(part: &Value, tables: &Value, estimate: &str) -> Option<String> {
+    let reference = &part["cell"];
+    let cell = match evidence_cell(tables, reference) {
+        Ok(cell) if cell["unresolved"] != true => cell,
+        Ok(cell) => return Some(format!("原表单元格未能解析，请核对 `{}`。", cell_source(&cell, "source"))),
+        Err(error) => return Some(format!("原表单元格未能定位：{error}")),
+    };
+    let expected = estimate_lines(part, Some(tables), "");
+    let mut missing = expected.lines().skip(1).filter(|expected| {
+        !estimate.lines().any(|line| line.trim() == *expected)
+    }).peekable();
+    missing.peek()?;
+    Some(format!("原表单元格 `{}`（uncertainty_kind=`{}`）要求保留数字行：{}",
+        cell_source(&cell, "source"), s(&cell["uncertainty_kind"]), missing.collect::<Vec<_>>().join(" ")))
 }
 
 /// Number fidelity (proposal §8.2 step 6): the numbers of an estimate, parameter, test or table
@@ -807,6 +888,33 @@ pub(crate) fn role_entries(model: &str, build: &Value) -> Vec<(String, String)> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scoped_estimates_preserve_unknown_and_absent_uncertainty_in_review_context() {
+        let a = "表 1\n| Variable | A |\n| --- | --- |\n| X | 0.42 |";
+        let b = "表 1\n| Variable | A |\n| --- | --- |\n| X | 0.84 (0.19) |";
+        let tables = json!({"tables": [
+            tables::extract(a, "sections/s01.md")[0],
+            tables::extract(b, "sections/s02.md")[0],
+        ]});
+        let mut part = json!({"id":"E", "facet":"估计：X", "title":"X", "specification":"S",
+            "cell": {"table":"表 1", "row":"X", "col":"A", "file":"sections/s02.md", "table_line":2}});
+        let unknown = estimate_lines(&part, Some(&tables), "K/5|c|s");
+        assert!(unknown.contains("- 值：0.84。") && unknown.contains("0.19（原书未写明类型）"), "{unknown}");
+        assert!(table_evidence_issue(&part, &tables, &unknown).is_none());
+        let wrong = unknown.replace("- 值：0.84。", "- 值：0.42。");
+        assert!(table_evidence_issue(&part, &tables, &wrong).unwrap().contains("sections/s02.md:2"));
+        let context = setting_text(&json!({"parts": [part.clone()]}), "K/5|c",
+            &|id| Ok(id.into()), Some(&tables)).unwrap();
+        assert!(context.contains("sections/s02.md:2") && context.contains("unknown"), "{context}");
+        assert!(!context.contains("0.42"), "{context}");
+
+        part["cell"]["file"] = json!("sections/s01.md");
+        let absent = estimate_lines(&part, Some(&tables), "K/5|c|s");
+        assert!(absent.contains("- 值：0.42。") && absent.contains("不确定性：原书未写明"), "{absent}");
+        part["cell"].as_object_mut().unwrap().remove("file");
+        let ambiguous = estimate_lines(&part, Some(&tables), "K/5|c|s");
+        assert!(ambiguous.contains("ambiguous") && ambiguous.contains("sections/s02.md:2"), "{ambiguous}");
+    }
     use super::*;
     use crate::model::compiler;
 
@@ -1153,7 +1261,7 @@ mod tests {
         let estimate = &p["parts"][7];
         let body = skeleton(estimate, &p, &["依赖 [[K/5|c|s0]]：这个估计由该规格得出。".into()], &resolve, Some(&tables())).unwrap();
         assert!(body.contains("- 值：0.014。"), "{body}");
-        assert!(body.contains("- 标准误：0.003。"), "{body}");
+        assert!(body.contains("- 不确定性：0.003（原书未写明类型）。"), "{body}");
         assert!(body.contains("- 显著性：p < 0.01（表中标 3 颗星）。"), "{body}");
         assert!(body.contains("- 样本量：N = 4,618。"), "{body}");
         assert!(body.contains("表 2 (1)（Log(Employment) 行）"), "{body}");

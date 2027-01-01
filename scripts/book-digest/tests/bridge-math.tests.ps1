@@ -19,7 +19,7 @@ try{
   @{tool='create_successor';arguments=@{at='Math2026/1';kind='side';type='model';form='theorem';title='不动点定理';body='连续映射在紧凸集上有不动点。'}},
   @{tool='create_successor';arguments=@{at='Math2026/1';kind='side';type='model';form='definition';title='紧集';body='每个开覆盖都有有限子覆盖。'}},
   @{tool='create_successor';arguments=@{at='Math2026/1';kind='side';type='model';form='theorem';title='未被使用的结果';body='这是没有引用者的结果。'}},
-  @{tool='create_successor';arguments=@{at='Math2026/1';kind='side';type='model';form='theory';title='不动点理论';body="**主要结果**：[[@@2]]`n`n**对象**：[[@@3]]"}},
+  @{tool='create_successor';arguments=@{at='Math2026/1';kind='side';type='model';form='theory';title='不动点理论';body="**结构**：[[@@2]]、[[@@3]]`n`n**主要结果**：[[@@2]]`n`n**对象**：[[@@3]]"}},
   @{tool='create_literature';arguments=@{bibtex='@book{Econ2020,title={Econ},year={2020}}'}},
   @{tool='create_successor';arguments=@{at='Econ2020';title='第一组';body='§1 均衡'}},
   @{tool='create_successor';arguments=@{at='Econ2020/1';kind='side';title='不动点定理保证经济均衡存在';body='经济模型把均衡表示成连续映射的不动点。'}},
@@ -33,7 +33,9 @@ try{
  )|Out-Null
  $result=Compile @('-Step','plan','-Staging',$staging,'-CitationKey','Math2026','-Profile','math')
  Assert ($result.ok -and $result.selected -eq 2) "math selects theory main results and definitions, excluding unused results and ordinary Ideas ($($result|ConvertTo-Json -Compress))"
- $work=Join-Path $staging 'bridge';$plan=Get-Content -LiteralPath (Join-Path $work 'plan.json') -Raw|ConvertFrom-Json -AsHashtable -DateKind String
+ $work=Join-Path $staging 'bridge';$plan=Get-Content -LiteralPath $result.plan_path -Raw|ConvertFrom-Json -AsHashtable -DateKind String
+ $theorem=$made[2];$theoremShape=$plan.model_shapes[$plan.cards[$theorem].model_ref]
+ Assert ($plan.schema -eq 2 -and $theoremShape.head -ceq $theorem -and @($theoremShape.members).Count -eq 1 -and -not $plan.cards[$theorem].Contains('model')) 'the theorem snapshot references its compact Model shape with one premise'
  $answer=@{schema=1;plan_id=$plan.plan_id;job='br-001';sources=@()}
  foreach($source in $plan.jobs[0].sources){
   $bridges=@(if($source -ceq $made[2]){
@@ -47,7 +49,7 @@ try{
  Assert ($Code -eq 0 -and $check.ok) "an earlier economics Model head can cite a new mathematical theorem ($($check|ConvertTo-Json -Compress))"
  $report=Compile @('-Step','report','-Staging',$staging,'-CitationKey','Math2026')
  Assert ($report.counts.earlier -eq 1 -and $report.counts.new -eq 1) 'the dependency and correspondence are published in separate acceptance sections'
- $published=Get-Content -LiteralPath (Join-Path $work 'proposals.json') -Raw|ConvertFrom-Json -AsHashtable -DateKind String
+ $published=Get-Content -LiteralPath $report.report_path -Raw|ConvertFrom-Json -AsHashtable -DateKind String
  $earlierId=@($published.proposals|Where-Object section -CEQ 'earlier')[0].id
  $bad=Compile @('-Step','apply','-Staging',$staging,'-CitationKey','Math2026','-ReportId',$report.report_id,'-Accept',$earlierId,'-Apply')
  Assert ($Code -eq 1 -and -not $bad.ok) 'new-carrier selection cannot authorize an earlier-carrier id'

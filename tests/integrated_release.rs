@@ -709,7 +709,10 @@ fn every_read_agrees_across_the_two_transports_and_writes_nothing() {
             .any(|fault| fault["fault"] == json!("anchor-title"))),
         "the hub title does not copy its anchor: {hub}"
     );
-    assert_eq!(mcp.ok("list_broken_links", json!({})), json!({ "broken": [] }));
+    let broken = mcp.ok("list_broken_links", json!({}));
+    assert_eq!(broken["broken"], json!([]));
+    assert!(broken["archive_identity"].is_object());
+    assert!(broken["archive_revision"].is_u64());
 
     // One distant Card: one candidate from another supported book, and opening it writes nothing.
     // The Idea Card already links book A's Card, so the candidate is book B's treatment of the term
@@ -1075,8 +1078,8 @@ fn moves_a_citation_change_and_a_delete_keep_the_saved_state_current() {
         "{hub_report}"
     );
     assert_eq!(
-        mcp.ok("list_broken_links", json!({})),
-        json!({ "broken": [] }),
+        mcp.ok("list_broken_links", json!({}))["broken"],
+        json!([]),
         "a rename breaks no Link"
     );
     // The Cards that named neither renamed address keep their authored text exactly.

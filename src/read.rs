@@ -174,6 +174,16 @@ pub(crate) fn text_facts(
     lock: &crate::tree_lock::LockView,
     term_links: TermLinks,
 ) -> Result<Value> {
+    text_facts_with_links(conn, card, lock, term_links, false)
+}
+
+fn text_facts_with_links(
+    conn: &Connection,
+    card: &Card,
+    lock: &crate::tree_lock::LockView,
+    term_links: TermLinks,
+    canonical_links: bool,
+) -> Result<Value> {
     let filed = if crate::coord::is_handle(&card.address) && crate::coord::installed(conn) {
         filing_tree_key(conn, card.row_id)?
     } else {
@@ -186,10 +196,15 @@ pub(crate) fn text_facts(
     value["excerpt"] = json!(crate::ops::excerpt(
         value["body"].as_str().unwrap_or_default()
     ));
-    let mut query = conn.prepare_cached(&format!(
-        "SELECT l.target, l.kind, COALESCE(t.workspace, i.owner_workspace) IS NOT NULL
-         FROM links l {LINK_TARGET_JOINS} WHERE l.source = ?1 ORDER BY l.ord",
-    ))?;
+    let sql = if canonical_links {
+        let (joins, canonical) = canonical_link_joins(conn);
+        format!("SELECT COALESCE({canonical}, l.target), l.kind, {canonical} IS NOT NULL
+                 FROM links l {joins} WHERE l.source = ?1 ORDER BY l.ord")
+    } else {
+        format!("SELECT l.target, l.kind, COALESCE(t.workspace, i.owner_workspace) IS NOT NULL
+                 FROM links l {LINK_TARGET_JOINS} WHERE l.source = ?1 ORDER BY l.ord")
+    };
+    let mut query = conn.prepare_cached(&sql)?;
     let rows = query.query_map([&card.address], link_fact_row)?;
     attach_link_facts(&mut value, rows)?;
     value["edge"] = json!(crate::ops::edge(card));
@@ -1659,6 +1674,7 @@ pub(crate) fn cards(
     addresses: &[String],
     text: bool,
     term_links: TermLinks,
+    canonical_links: bool,
     scope: &WriteScope,
 ) -> Result<Value> {
     let started = std::time::Instant::now();
@@ -1672,7 +1688,7 @@ pub(crate) fn cards(
     }
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    let (mut result, snapshot) = cards_at(&tx, addresses, text, term_links, scope)?;
+    let (mut result, snapshot) = cards_at(&tx, addresses, text, term_links, canonical_links, scope)?;
     let identity = archive_identity(&tx, root)?;
     result["check_contract"] = contract_value(&tx, &identity)?;
     result["archive_identity"] = identity;
@@ -1690,6 +1706,7 @@ fn cards_at(
     addresses: &[String],
     text: bool,
     term_links: TermLinks,
+    canonical_links: bool,
     scope: &WriteScope,
 ) -> Result<(Value, Option<Snapshot>)> {
     let scope = scope.style_scope(conn)?;
@@ -1713,7 +1730,7 @@ fn cards_at(
         let filings = crate::card_style::read_filings(conn, Some(&rows))?;
         let styles = crate::card_style::read_archive_styles(conn)?;
         for (address, card) in &cards {
-            let mut value = text_facts(conn, card, &lock, term_links)?;
+            let mut value = text_facts_with_links(conn, card, &lock, term_links, canonical_links)?;
             let filing = filings.get(&card.row_id);
             styles.decorate_station(&mut value, filing);
             decorate_style_permissions(&mut value, scope, card, filing);
@@ -1790,16 +1807,44 @@ fn tree_addresses(conn: &Connection, tree: &str) -> Result<Vec<String>> {
 pub(crate) fn tree(root: &Path, tree: &str, bodies: bool, term_links: TermLinks) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
+    let value = tree_in_tx(&tx, root, tree, bodies, term_links)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+fn tree_in_tx(tx: &Connection, root: &Path, tree: &str, bodies: bool, term_links: TermLinks) -> Result<Value> {
     let named_tree = if crate::coord::is_uuid(tree) {
-        crate::coord::resolve_any_tree(&tx, tree)?.handle()
+        crate::coord::resolve_any_tree(tx, tree)?.handle()
     } else {
         crate::tree_id(tree).to_string()
     };
     let tree = named_tree.as_str();
-    let addresses = tree_addresses(&tx, tree)?;
-    let snapshot = context(&tx, &addresses, false)?.with_card_styles(&tx)?;
+    let mut scope = Scope::new(tx)?;
+    scope.load_tree_members(tree_card_selection(tx, tree)?)?;
+    let selected = scope.cards.keys().cloned().collect::<BTreeSet<_>>();
+    let mut addresses = selected.iter().cloned().collect::<Vec<_>>();
+    addresses.sort_by(|a, b| crate::model::address_order(a, b));
+    let term_facts = tree_term_facts(tx, scope.cards.values())?;
+    let row_ids = scope.cards.values().map(|card| card.row_id).collect::<Vec<_>>();
+    let quotes = verified_quotes_many(tx, &row_ids)?;
+    scope.outgoing_many(&selected)?;
+    let incident = incoming_links(tx, &selected)?;
+    let mut side_context = incident.keys().cloned().collect::<BTreeSet<_>>();
+    let ordinary_sources = incident.iter().filter(|(_, targets)| targets.values().any(|ordinary| *ordinary))
+        .map(|(source, _)| source);
+    side_context.extend(ordinary_sources.chain(selected.iter()).filter_map(|at| crate::parent_location(at)));
+    scope.tree_children(&selected, &mut side_context)?;
+    scope.load_many(&side_context)?;
+    let revision = crate::link_index::revision(tx)?;
+    let context_rows = scope.cards.values().map(|card| card.row_id).collect::<Vec<_>>();
+    // The unfiltered active Lock view uses a fixed pair of queries even for very large trees.
+    let lock = crate::tree_lock::LockView::read(tx, None)?;
+    let snapshot = Snapshot::from_cards_aliased(scope.cards.into_values().collect(), lock, revision, scope.aliases)?
+        .with_filings(tx, Some(&context_rows))?
+        .with_literature_types(crate::literature::stored_types(tx)?)
+        .with_card_styles(tx)?;
     let root_address = crate::tree_root_address(tree);
-    let root_card = &snapshot.by_address[&root_address];
+    let root_card = snapshot.by_address.get(&root_address).context("tree root Card is missing")?;
     let mut cards = Vec::new();
     let mut styles = serde_json::Map::new();
     for at in &addresses {
@@ -1815,18 +1860,102 @@ pub(crate) fn tree(root: &Path, tree: &str, bodies: bool, term_links: TermLinks)
             value["bibtex"] = json!(card.bibtex);
         }
         term_links.mark(&mut value);
-        attach_term_facts(&tx, &mut value, card)?;
+        if let Some(facts) = term_facts.get(at) {
+            value.as_object_mut().expect("Card summary is an object").extend(facts.clone());
+        }
+        if let Some(quotes) = quotes.get(&card.row_id) {
+            value["verified_quotes"] = quotes.clone();
+        }
         cards.push(value);
     }
-    let mut value = json!({"tree":tree,"root":root_address,"workspace":root_card.workspace.id(),"zone":crate::ops::zone(root_card),"title":snapshot.title(&root_address),"cards":cards,"complete":true,"archive_revision":crate::link_index::revision(&tx)?});
-    value["archive_identity"] = archive_identity(&tx, root)?;
+    let mut value = json!({"tree":tree,"root":root_address,"workspace":root_card.workspace.id(),"zone":crate::ops::zone(root_card),"title":snapshot.title(&root_address),"cards":cards,"complete":true,"archive_revision":revision});
+    value["archive_identity"] = archive_identity(tx, root)?;
     // The root supplies the Card bindings and the Home Tree binding in separate fields.
     snapshot.decorate_station(&mut value, root_card.row_id);
     snapshot.collect_styles(&mut styles, &value);
     value["styles"] = json!(styles);
     term_links.mark(&mut value);
-    tx.commit()?;
     Ok(value)
+}
+
+fn verified_quotes_many(conn: &Connection, rows: &[i64]) -> Result<BTreeMap<i64, Value>> {
+    let has_column = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'verified_quotes')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    if !has_column {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.row_id, c.verified_quotes FROM json_each(?1) r
+         CROSS JOIN cards c ON c.row_id = r.value WHERE c.verified_quotes IS NOT NULL",
+    )?;
+    let mut quotes = BTreeMap::new();
+    for row in stmt.query_map([serde_json::to_string(rows)?], |row| {
+        Ok((row.get(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (id, raw) = row?;
+        quotes.insert(id, serde_json::from_str(&raw).context("invalid stored verified_quotes")?);
+    }
+    Ok(quotes)
+}
+
+fn tree_term_facts<'a>(
+    conn: &Connection, cards: impl Iterator<Item = &'a Card>,
+) -> Result<BTreeMap<String, serde_json::Map<String, Value>>> {
+    let cards = cards.filter(|c| c.card_type == crate::CardType::Term).collect::<Vec<_>>();
+    if cards.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let ancestors = cards.iter().filter(|card| card.term_name.is_some()).flat_map(|card| {
+        std::iter::successors(crate::parent_location(&card.address), |at| crate::parent_location(at))
+            .take(crate::term::MAX_CHAIN)
+    }).collect::<BTreeSet<_>>();
+    let terms = term_metadata_at(conn, &ancestors)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.value, COUNT(l.target) FROM json_each(?1) a
+         LEFT JOIN links l ON l.target = a.value AND l.kind = 'term' GROUP BY a.value",
+    )?;
+    let addresses = cards.iter().map(|card| &card.address).collect::<Vec<_>>();
+    let uses = stmt.query_map([serde_json::to_string(&addresses)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+    })?.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let mut facts = BTreeMap::new();
+    for card in cards {
+        let at = &card.address;
+        let (role, list) = match card.term_name.as_deref() {
+            None => (crate::term::Role::List, Some(at.clone())),
+            Some(name) => match crate::term::place(at, name, &|at| {
+                Ok(terms.get(at).map(|name| (crate::CardType::Term, name.clone())))
+            })? {
+                Some(placed) => (placed.role, Some(placed.list)),
+                None => (crate::term::Role::Unfiled, None),
+            },
+        };
+        facts.insert(at.clone(), serde_json::Map::from_iter([
+            ("term_role".into(), json!(role.id())), ("term_list".into(), json!(list)),
+            ("term_uses".into(), json!(uses[at])),
+        ]));
+    }
+    Ok(facts)
+}
+
+fn stored_terms(conn: &Connection) -> Result<BTreeMap<String, Option<String>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(location, citation_key), term_name FROM cards WHERE card_type = 'term'",
+    )?;
+    Ok(stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn term_metadata_at(conn: &Connection, addresses: &BTreeSet<String>) -> Result<BTreeMap<String, Option<String>>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.value, c.term_name FROM json_each(?1) a
+         CROSS JOIN cards c ON c.location = a.value OR c.citation_key = a.value
+         WHERE c.card_type = 'term'",
+    )?;
+    Ok(stmt.query_map([serde_json::to_string(addresses)?], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 // Both tree reads select the root and its filed Cards before projecting any Card data. The
@@ -1871,6 +2000,36 @@ fn gui_tree_card_selection(tree: &crate::coord::TreeRecord) -> (&'static str, &'
 }
 
 impl Scope<'_> {
+    fn tree_children(&self, selected: &BTreeSet<String>, context: &mut BTreeSet<String>) -> Result<()> {
+        let rows = selected.iter().map(|at| self.cards[at].row_id).collect::<Vec<_>>();
+        let filings = crate::card_style::read_filings(self.conn, Some(&rows))?;
+        let (filed, legacy): (Vec<_>, Vec<_>) = selected.iter()
+            .partition(|at| filings.contains_key(&self.cards[*at].row_id));
+        if !filed.is_empty() {
+            let mut stmt = self.conn.prepare_cached(FILING_CHILDREN)?;
+            for row in stmt.query_map([serde_json::to_string(&filed)?], filing_children_row)? {
+                let (parent, child, edge) = row?;
+                if filing_child(&self.cards, &parent, &child, &edge) {
+                    context.insert(child);
+                }
+            }
+        }
+        if !legacy.is_empty() {
+            context.extend(legacy.iter().filter_map(|at| crate::direct_successor(at).ok()));
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT p.value, c.location, 'side' FROM json_each(?1) p
+                 CROSS JOIN cards c ON c.location >= p.value || '|' AND c.location < p.value || '}'",
+            )?;
+            for row in stmt.query_map([serde_json::to_string(&legacy)?], filing_children_row)? {
+                let (parent, child, edge) = row?;
+                if filing_child(&self.cards, &parent, &child, &edge) {
+                    context.insert(child);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn load_tree_members(
         &mut self,
         (from, predicate, params): (&str, &str, Vec<String>),
@@ -2135,7 +2294,8 @@ pub(crate) fn titles(
         crate::model::address_sort_key(titles[index]["address"].as_str().unwrap())
     });
     let titles: Vec<_> = order.into_iter().map(|index| std::mem::take(&mut titles[index])).collect();
-    let value = json!({"count":titles.len(),"titles":titles,"complete":true,"archive_revision":crate::link_index::revision(&tx)?});
+    let value = json!({"count":titles.len(),"titles":titles,"complete":true,
+        "archive_revision":crate::link_index::revision(&tx)?,"archive_identity":archive_identity(&tx, root)?});
     tx.commit()?;
     Ok(value)
 }
@@ -2168,69 +2328,528 @@ pub(crate) fn trees(
 ) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
+    let value = trees_in_tx(&tx, root, workspace, zone)?;
+    tx.commit()?;
+    Ok(value)
+}
+
+fn trees_in_tx(
+    tx: &Connection, root: &Path, workspace: Option<crate::Workspace>, zone: Option<&str>,
+) -> Result<Value> {
     // List Topic and Literature trees by default. Include standalone and attached Connection
     // trees when the zone is `connection` or `all`.
-    let mut query=tx.prepare("SELECT COALESCE(location,citation_key) FROM cards WHERE (is_topic=1 OR is_lit=1 OR (?2 IN ('connection','all') AND location GLOB '*~[0-9]*' AND instr(location,'#')=0)) AND (?1 IS NULL OR workspace=?1) AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '*~*' THEN 'connection' WHEN is_lit=1 THEN 'literature' ELSE 'topic' END=?2)")?;
+    let mut query = tx.prepare(&format!(
+        "SELECT {SCOPED_CARD_COLUMNS} FROM cards c
+         WHERE (is_topic=1 OR is_lit=1 OR (?2 IN ('connection','all') AND location GLOB '*~[0-9]*' AND instr(location,'#')=0))
+           AND (?1 IS NULL OR workspace=?1)
+           AND (?2 IS NULL OR ?2='all' OR CASE WHEN location GLOB '*~*' THEN 'connection' WHEN is_lit=1 THEN 'literature' ELSE 'topic' END=?2)"
+    ))?;
     let mut roots = query
         .query_map(
             rusqlite::params![workspace.map(crate::Workspace::id), zone],
-            |r| r.get::<_, String>(0),
+            crate::card_from_row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(query);
-    roots.sort_by(|a, b| crate::model::address_order(a, b));
+    roots.sort_by(|a, b| crate::model::address_order(&a.address, &b.address));
     // The rows' Lock facts, from the same read as the tree rows they annotate (R204, S03-AC01).
-    let rows = roots
-        .iter()
-        .filter_map(|at| crate::load_card(&tx, at).ok().map(|card| card.row_id))
-        .collect::<Vec<_>>();
-    let lock = crate::tree_lock::LockView::read(&tx, Some(&rows))?;
+    let lock = crate::tree_lock::LockView::read(tx, None)?;
+    let literature = crate::literature::stored_types(tx)?;
+    let tallies = tree_tallies(tx, &roots)?;
     let mut trees = Vec::new();
-    for at in roots {
-        let card = crate::load_card(&tx, &at)?;
+    for card in roots {
+        let at = &card.address;
         let parsed = crate::parse_card_text(&card.text)?;
         let tree = crate::tree_id(&at);
-        let lower = format!("{tree}/");
-        let upper = format!("{tree}0");
-        let tally = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(u64, u64, u64, u64, u64)> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        };
-        let (count, events, findings, models, terms) = if crate::coord::is_handle(tree) && crate::coord::installed(&tx) {
-            tx.query_row(
-                "SELECT COUNT(*), COUNT(CASE WHEN c.card_type='event' THEN 1 END),
-                    COUNT(CASE WHEN c.card_type='finding' THEN 1 END),
-                    COUNT(CASE WHEN c.card_type='model' AND c.model_facet IS NULL THEN 1 END),
-                    COUNT(CASE WHEN c.card_type='term' THEN 1 END)
-                 FROM trees AS t JOIN coordinates AS p ON p.tree_id=t.tree_id
-                 JOIN card_identity AS i ON i.filing_coord_id=p.coord_id
-                 JOIN cards AS c ON c.row_id=i.card_row WHERE t.public_key=?1",
-                [tree], tally,
-            )?
-        } else {
-            let (lower, upper) = if crate::coord::is_handle(tree) { (format!("{tree}#"), format!("{tree}$")) } else { (lower, upper) };
-            tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(card_type='event' AND model_facet IS NULL),0),
-                    COALESCE(SUM(card_type='finding' AND model_facet IS NULL),0),
-                    COALESCE(SUM(card_type='model' AND model_facet IS NULL),0), COALESCE(SUM(card_type='term'),0)
-                 FROM cards WHERE (location>=?1 AND location<?2) OR citation_key=?3 OR location=?3",
-                rusqlite::params![lower, upper, tree], tally,
-            )?
-        };
-        trees.push(json!({"tree":tree,"root":at,"workspace":card.workspace.id(),"kind":crate::ops::zone(&card),"literature_type":if card.is_lit {Some(crate::literature::stored_type(&tx,card.row_id)?.id())} else {None},"title":parsed.title,"excerpt":crate::ops::excerpt(&parsed.body),"count":count,"events":events,"findings":findings,"models":models,"terms":terms,"locked":lock.is_locked(card.row_id)}));
+        let [count, events, findings, models, terms, anchors] = tallies.get(tree).copied().unwrap_or_default();
+        let literature_type = card.is_lit.then(|| literature.get(&card.row_id).copied()
+            .unwrap_or(crate::literature::LiteratureType::Others).id());
+        trees.push(json!({"tree":tree,"root":at,"workspace":card.workspace.id(),"kind":crate::ops::zone(&card),"literature_type":literature_type,"title":parsed.title,"excerpt":crate::ops::excerpt(&parsed.body),"count":count,"events":events,"findings":findings,"models":models,"terms":terms,"anchors":anchors,"locked":lock.is_locked(card.row_id)}));
     }
     let value = json!({
         "trees": trees,
-        "archive_revision": crate::link_index::revision(&tx)?,
-        "archive_identity": archive_identity(&tx, root)?,
+        "archive_revision": crate::link_index::revision(tx)?,
+        "archive_identity": archive_identity(tx, root)?,
     });
-    tx.commit()?;
     Ok(value)
+}
+
+fn tree_tallies(conn: &Connection, roots: &[Card]) -> Result<BTreeMap<String, [u64; 6]>> {
+    let indexed = crate::coord::installed(conn);
+    let ranges = roots.iter().map(|card| crate::tree_id(&card.address)).collect::<BTreeSet<_>>()
+        .into_iter().map(|tree| {
+            let handle = crate::coord::is_handle(tree);
+            let (low, high) = if handle { ('#', '$') } else { ('/', '0') };
+            json!([tree, format!("{tree}{low}"), format!("{tree}{high}"), handle && indexed])
+        }).collect::<Vec<_>>();
+    let filings = if indexed {
+        "UNION ALL
+         SELECT r.tree, c.card_type, c.model_facet, 1, c.location FROM roots r
+         CROSS JOIN trees t ON t.public_key = r.tree
+         CROSS JOIN coordinates p ON p.tree_id = t.tree_id
+         CROSS JOIN card_identity i ON i.filing_coord_id = p.coord_id AND i.status = 'live'
+         CROSS JOIN cards c ON c.row_id = i.card_row WHERE r.filed"
+    } else { "" };
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH roots(tree, lower, upper, filed) AS MATERIALIZED (
+             SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3 FROM json_each(?1)
+         ), members(tree, kind, facet, filed, location) AS (
+             SELECT r.tree, c.card_type, c.model_facet, 0, c.location FROM roots r
+             CROSS JOIN cards c ON (c.location >= r.lower AND c.location < r.upper)
+                 OR c.citation_key = r.tree OR c.location = r.tree WHERE NOT r.filed
+             {filings}
+         ), tally_rows AS (
+             SELECT *, CASE WHEN instr(location, '/') > 0
+                 THEN substr(location, instr(location, '/') + 1) END AS tail FROM members
+         )
+         SELECT tree, COUNT(*), COUNT(CASE WHEN kind = 'event' AND (filed OR facet IS NULL) THEN 1 END),
+             COUNT(CASE WHEN kind = 'finding' AND (filed OR facet IS NULL) THEN 1 END),
+             COUNT(CASE WHEN kind = 'model' AND facet IS NULL THEN 1 END),
+             COUNT(CASE WHEN kind = 'term' THEN 1 END),
+             COUNT(CASE WHEN tail <> '' AND tail NOT GLOB '*[^0-9]*' THEN 1 END)
+         FROM tally_rows GROUP BY tree",
+    ))?;
+    Ok(stmt.query_map([serde_json::to_string(&ranges)?], |row| {
+        Ok((row.get(0)?, [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?]))
+    })?.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) const LINK_TARGET_JOINS: &str = "
     LEFT JOIN cards t ON t.location = l.target OR t.citation_key = l.target
     LEFT JOIN card_handles h ON h.handle = l.target
     LEFT JOIN card_identity i ON i.card_id = h.card_id AND i.status = 'live'";
+
+fn canonical_link_joins(conn: &Connection) -> (&'static str, &'static str) {
+    if crate::coord::installed(conn) {
+        ("LEFT JOIN cards t ON t.location = l.target OR t.citation_key = l.target
+          LEFT JOIN card_handles h ON h.handle = l.target
+          LEFT JOIN card_identity i ON i.card_id = h.card_id AND i.status = 'live'
+          LEFT JOIN cards a ON a.row_id = i.card_row",
+         "COALESCE(t.location, t.citation_key, a.location, a.citation_key)")
+    } else {
+        ("LEFT JOIN cards t ON t.location = l.target OR t.citation_key = l.target",
+         "COALESCE(t.location, t.citation_key)")
+    }
+}
+
+fn incoming_spellings(conn: &Connection) -> String {
+    let aliases = if crate::coord::installed(conn) {
+        "UNION
+         SELECT a.value, h.handle FROM json_each(?1) a
+         CROSS JOIN cards c ON c.location = a.value OR c.citation_key = a.value
+         JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
+         JOIN card_handles h ON h.card_id = i.card_id"
+    } else { "" };
+    format!("WITH spellings(address, target) AS (SELECT value, value FROM json_each(?1) {aliases})")
+}
+
+const INCOMING_FROM_SPELLINGS: &str = "FROM spellings s
+    CROSS JOIN links l INDEXED BY links_by_target ON l.target = s.target
+    CROSS JOIN cards c ON c.location = l.source OR c.citation_key = l.source";
+
+/// Each source and canonical target, with a flag for at least one ordinary occurrence.
+fn incoming_links(
+    conn: &Connection, targets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeMap<String, bool>>> {
+    let mut incoming = BTreeMap::<String, BTreeMap<String, bool>>::new();
+    if targets.is_empty() {
+        return Ok(incoming);
+    }
+    let keys = incoming_spellings(conn);
+    let mut stmt = conn.prepare_cached(&format!(
+        "{keys}
+         SELECT l.source, s.address, MAX(l.kind IS NULL OR l.kind <> 'term')
+         {INCOMING_FROM_SPELLINGS} GROUP BY l.source, s.address",
+    ))?;
+    for row in stmt.query_map([serde_json::to_string(targets)?], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })? {
+        let (source, target, ordinary) = row?;
+        incoming.entry(source).or_default().insert(target, ordinary);
+    }
+    Ok(incoming)
+}
+
+const FILED_CARDS: &str = "FROM cards c
+    CROSS JOIN card_identity i ON i.card_row = c.row_id AND i.status = 'live'
+    CROSS JOIN coordinates f ON f.coord_id = i.filing_coord_id
+    CROSS JOIN trees home ON home.tree_id = f.tree_id";
+
+struct FiledCard {
+    card: Card,
+    card_id: String,
+    tree: String,
+}
+
+impl FiledCard {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self { card: crate::card_from_row(row)?, card_id: row.get(15)?, tree: row.get(16)? })
+    }
+
+    fn metadata(&self, title: &str) -> Value {
+        let card = &self.card;
+        json!({"card_id":self.card_id,"address":card.address,"workspace":card.workspace.id(),
+            "tree":self.tree,"kind":crate::ops::kind(card),"title":title,"type":card.card_type.id(),
+            "facet":card.facet.as_ref().map(crate::model::Facet::id)})
+    }
+
+    fn graph_metadata(&self, parsed: &crate::ParsedCard) -> Value {
+        let card = &self.card;
+        let mut value = self.metadata(&parsed.title);
+        value["term"] = json!(card.term_name);
+        value["parent"] = json!(crate::parent_location(&card.address));
+        value["edge"] = json!(crate::ops::edge(card));
+        value
+    }
+}
+
+fn canonical_authored_links<'a>(
+    conn: &Connection, bodies: impl Iterator<Item = &'a crate::link::LinkBody<'a>>,
+) -> Result<BTreeMap<String, String>> {
+    let targets = bodies.flat_map(|body| body.occurrences().iter().map(|link| link.target))
+        .collect::<BTreeSet<_>>();
+    if targets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (joins, canonical) = canonical_link_joins(conn);
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH authored(target) AS (SELECT value FROM json_each(?1))
+         SELECT l.target, {canonical} FROM authored l {joins} WHERE {canonical} IS NOT NULL",
+    ))?;
+    Ok(stmt.query_map([serde_json::to_string(&targets)?], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn project_authored_links(
+    value: &mut Value, body: &str, links: &crate::link::LinkBody<'_>, aliases: &BTreeMap<String, String>,
+) {
+    let mut targets = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut kinds = serde_json::Map::new();
+    for (spelling, kind, form) in crate::model::read_link_kinds_from_parsed(body, links) {
+        if let Some(target) = aliases.get(spelling) {
+            if seen.insert(target) {
+                targets.push(target);
+            }
+            if form == crate::link::LinkForm::Ordinary && kind.names_a_relation() {
+                kinds.entry(target.clone()).or_insert_with(|| json!(kind.id()));
+            }
+        }
+    }
+    value["links"] = json!(targets);
+    value["kinds"] = Value::Object(kinds);
+}
+
+fn positive_read_limit(args: &Value, field: &str, default: usize) -> Result<usize> {
+    match args.get(field) {
+        None => Ok(default),
+        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+            .with_context(|| format!("argument `{field}` must be a positive integer")),
+    }
+}
+
+struct CorpusCursor {
+    row_id: i64,
+    total_at_revision: Option<(u64, u64)>,
+}
+
+fn parse_corpus_cursor(value: &str) -> Option<CorpusCursor> {
+    fn row_id(value: &str) -> Option<i64> {
+        value.parse::<i64>().ok().filter(|id| id.to_string() == value)
+    }
+    fn unsigned(value: &str) -> Option<u64> {
+        value.parse::<u64>().ok().filter(|n| n.to_string() == value)
+    }
+    if let Some(value) = value.strip_prefix("r:") {
+        return Some(CorpusCursor { row_id: row_id(value)?, total_at_revision: None });
+    }
+    let (revision, rest) = value.strip_prefix("v1:")?.split_once(':')?;
+    let (id, total) = rest.split_once(':')?;
+    Some(CorpusCursor {
+        row_id: row_id(id)?,
+        total_at_revision: Some((unsigned(revision)?, unsigned(total)?)),
+    })
+}
+
+pub(crate) fn export_corpus(root: &Path, args: &Value) -> Result<Value> {
+    let mut conn = crate::open_existing_db(root)?;
+    let tx = conn.transaction()?;
+    let page = export_corpus_in_tx(&tx, root, args)?;
+    tx.commit()?;
+    Ok(page)
+}
+
+fn export_corpus_in_tx(tx: &Connection, root: &Path, args: &Value) -> Result<Value> {
+    let profile = args["profile"].as_str().context("argument `profile` must be a string")?;
+    let predicate = match profile {
+        "link_corpus" => "home.role = 'literature'",
+        "bridge_corpus" => "home.role IN ('topic', 'literature')",
+        _ => bail!("unknown corpus profile `{profile}`"),
+    };
+    let cursor = match args.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(cursor) => Some(cursor.as_str().and_then(parse_corpus_cursor).context("invalid corpus cursor")?),
+    };
+    let (after, bound) = cursor.as_ref().map_or((i64::MIN, ">="), |cursor| (cursor.row_id, ">"));
+    let max_rows = positive_read_limit(args, "max_rows", 4096)?.min(16_384);
+    let max_bytes = positive_read_limit(args, "max_bytes", 8_388_608)?;
+    let identity = archive_identity(tx, root)?;
+    let revision = crate::link_index::revision(tx)?;
+    let cached_total = cursor.and_then(|cursor| cursor.total_at_revision)
+        .filter(|(cursor_revision, _)| *cursor_revision == revision);
+    let total: u64 = match cached_total {
+        Some((_, total)) => total,
+        None => tx.query_row(&format!("SELECT COUNT(*) {FILED_CARDS} WHERE {predicate}"), [], |row| row.get(0))?,
+    };
+    let ids = {
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT c.row_id {FILED_CARDS} WHERE c.row_id {bound} ?1 AND {predicate}
+             ORDER BY c.row_id LIMIT ?2",
+        ))?;
+        stmt.query_map(rusqlite::params![after, max_rows + 1], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut page = json!({"schema":1,"profile":profile,"archive_identity":identity,"archive_revision":revision,
+        "rows":[],"next_cursor":null,"complete":true,"returned":0,"total":total});
+    let mut rows = Vec::new();
+    let mut row_bytes = 0;
+    let mut next_cursor = None;
+    let empty_bytes = serde_json::to_vec(&page)?.len();
+    if ids.is_empty() && empty_bytes > max_bytes {
+        return Err(Limit { kind: "max_bytes", limit: max_bytes, actual: empty_bytes }.into());
+    }
+    // Fetch only a small wave of bodies at a time. The keyset query above reads at most one
+    // extra ID to establish whether the last emitted row finishes the profile.
+    'page: for chunk in ids[..ids.len().min(max_rows)].chunks(32) {
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT {SCOPED_CARD_COLUMNS}, i.card_id, home.public_key {FILED_CARDS}
+             WHERE c.row_id IN (SELECT value FROM json_each(?1)) ORDER BY c.row_id",
+        ))?;
+        let cards = stmt.query_map([serde_json::to_string(chunk)?], FiledCard::from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let projection = corpus_rows(tx, &cards, profile == "bridge_corpus")?;
+        for (id, row) in chunk.iter().zip(projection) {
+            let count = rows.len() + 1;
+            let cursor = (count < ids.len()).then(|| format!("v1:{revision}:{id}:{total}"));
+            page["next_cursor"] = json!(cursor);
+            page["complete"] = json!(cursor.is_none());
+            page["returned"] = json!(count);
+            let addition = serde_json::to_vec(&row)?.len() + usize::from(count > 1);
+            let needed = serde_json::to_vec(&page)?.len() + row_bytes + addition;
+            if needed > max_bytes {
+                if rows.is_empty() {
+                    return Err(Limit { kind: "max_bytes", limit: max_bytes, actual: needed }.into());
+                }
+                break 'page;
+            }
+            rows.push(row);
+            row_bytes += addition;
+            next_cursor = cursor;
+        }
+    }
+    page["next_cursor"] = json!(next_cursor);
+    page["complete"] = json!(next_cursor.is_none());
+    page["returned"] = json!(rows.len());
+    page["rows"] = Value::Array(rows);
+    Ok(page)
+}
+
+fn corpus_rows(conn: &Connection, cards: &[FiledCard], bridge: bool) -> Result<Vec<Value>> {
+    let parsed = cards.iter().map(|row| crate::parse_card_text(&row.card.text))
+        .collect::<Result<Vec<_>>>()?;
+    if !bridge {
+        return Ok(cards.iter().zip(parsed).map(|(row, parsed)| {
+            let mut value = row.metadata(&parsed.title);
+            value["content"] = if row.card.workspace == crate::Workspace::Agent && !row.card.is_topic {
+                json!(parsed.body.as_ref())
+            } else {
+                json!(crate::ops::excerpt(&parsed.body))
+            };
+            value
+        }).collect());
+    }
+    let links = parsed.iter().map(|row| crate::link::LinkBody::parse(&row.body))
+        .collect::<Result<Vec<_>>>()?;
+    let aliases = canonical_authored_links(conn, links.iter())?;
+    let addresses = cards.iter().map(|row| &row.card.address).collect::<Vec<_>>();
+    let keys = incoming_spellings(conn);
+    let mut stmt = conn.prepare_cached(&format!(
+        "{keys} SELECT s.address, COUNT(DISTINCT l.source) {INCOMING_FROM_SPELLINGS} GROUP BY s.address",
+    ))?;
+    let inbound = stmt.query_map([serde_json::to_string(&addresses)?], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+    })?.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    Ok(cards.iter().zip(parsed.iter().zip(&links)).map(|(row, (parsed, links))| {
+        let mut value = row.graph_metadata(parsed);
+        let card = &row.card;
+        value["excerpt"] = json!(crate::ops::excerpt(&parsed.body));
+        value["emphasis"] = json!(card.emphasis.map(crate::model::Emphasis::id));
+        value["level"] = json!(card.level_id());
+        value["form"] = json!(card.form.map(crate::math::MathForm::id));
+        value["restatement"] = json!(crate::entry::is_restatement_entry(&parsed.body));
+        value["inbound"] = json!(inbound.get(&card.address).copied().unwrap_or(0));
+        project_authored_links(&mut value, &parsed.body, links, &aliases);
+        value
+    }).collect())
+}
+
+pub(crate) fn book_card_audit_inputs(root: &Path, args: &Value) -> Result<Value> {
+    let tree = args["tree"].as_str().context("argument `tree` must be a string")?;
+    let group = match args.get("scope").map(Value::as_str) {
+        None | Some(Some("book")) => false,
+        Some(Some("group")) => true,
+        _ => bail!("argument `scope` must be `book` or `group`"),
+    };
+    let declared = args.get("declared_addresses").map(|value| {
+        value.as_array().context("argument `declared_addresses` must be an array")?.iter()
+            .map(|value| value.as_str().context("argument `declared_addresses` must contain strings"))
+            .collect::<Result<Vec<_>>>()
+    }).transpose()?.unwrap_or_default();
+    let orphan_context = args.get("include_orphan_context").map(|value| {
+        value.as_bool().context("argument `include_orphan_context` must be a boolean")
+    }).transpose()?.unwrap_or(true);
+
+    let mut conn = crate::open_existing_db(root)?;
+    let tx = conn.transaction()?;
+    let book = crate::coord::resolve_any_tree(&tx, tree)?;
+    if book.role != crate::coord::TreeRole::Literature {
+        bail!("tree `{tree}` is not a Literature tree");
+    }
+    let ordered_book = tree_addresses(&tx, &book.public_key)?;
+    let book_addresses = ordered_book.iter().cloned().collect::<BTreeSet<_>>();
+    let resolutions = declared.iter().map(|address| resolve(&tx, address))
+        .collect::<Result<Vec<_>>>()?;
+    let declared_live = resolutions.iter().filter_map(|target| target.live().map(|(card, _)| card.address.clone()))
+        .collect::<BTreeSet<_>>();
+    let members = ordered_book.into_iter().filter(|address| !group || declared_live.contains(address))
+        .collect::<Vec<_>>();
+    let selected = members.iter().collect::<BTreeSet<_>>();
+    let parents = members.iter().filter_map(|address| crate::parent_location(address))
+        .filter(|parent| !selected.contains(parent)).collect::<BTreeSet<_>>();
+    let incoming = if orphan_context { incoming_links(&tx, &book_addresses)? } else { BTreeMap::new() };
+    let term_table = audit_term_table(&tx, &book.tree_id)?;
+    let requested = members.iter().chain(incoming.keys()).chain(parents.iter())
+        .chain(term_table.iter()).chain(declared_live.iter()).cloned().collect::<BTreeSet<_>>();
+    let cards = audit_filed_cards(&tx, &requested)?;
+    let declared_members = declared.iter().zip(&resolutions).map(|(address, target)| {
+        let card = target.live().and_then(|(live, _)| cards.get(&live.address));
+        json!({"address":address,"canonical":card.map(|row| &row.card.address),
+            "card_id":card.map(|row| &row.card_id),"workspace":card.map(|row| row.card.workspace.id()),
+            "tree":card.map(|row| &row.tree),"exists":card.is_some()})
+    }).collect::<Vec<_>>();
+
+    let full_rows = selected.iter().copied().chain(term_table.iter()).collect::<BTreeSet<_>>();
+    let row_ids = full_rows.iter().map(|address| {
+        cards.get(*address).map(|row| row.card.row_id)
+            .with_context(|| format!("audit Card `{address}` has no live Filing"))
+    }).collect::<Result<Vec<_>>>()?;
+    let lock = crate::tree_lock::LockView::read(&tx, None)?;
+    let quotes = verified_quotes_many(&tx, &row_ids)?;
+    let graph_rows = full_rows.into_iter().chain(incoming.keys()).collect::<BTreeSet<_>>();
+    let parsed = graph_rows.into_iter().map(|address| {
+        let row = cards.get(address).with_context(|| format!("audit Card `{address}` has no live Filing"))?;
+        Ok((address, crate::parse_card_text(&row.card.text)?))
+    }).collect::<Result<BTreeMap<_, _>>>()?;
+    let authored = parsed.iter().map(|(&address, parsed)| {
+        Ok((address, crate::link::LinkBody::parse(&parsed.body)?))
+    }).collect::<Result<BTreeMap<_, _>>>()?;
+    let aliases = canonical_authored_links(&tx, authored.values())?;
+    let full = |address: &String| {
+        let row = &cards[address];
+        let card = &row.card;
+        let parsed = &parsed[address];
+        let mut value = parsed_text_value(card, parsed, &row.tree, &lock, TermLinks::Raw);
+        value["card_id"] = json!(row.card_id);
+        value["parent"] = json!(crate::parent_location(address));
+        value["parent_address"] = json!(crate::parent_location(address).filter(|at| cards.contains_key(at)));
+        value["edge"] = json!(crate::ops::edge(card));
+        value["excerpt"] = json!(crate::ops::excerpt(&parsed.body));
+        project_authored_links(&mut value, &parsed.body, &authored[address], &aliases);
+        if let Some(quotes) = quotes.get(&card.row_id) {
+            value["verified_quotes"] = quotes.clone();
+        }
+        value
+    };
+    let parent_context = parents.iter().filter_map(|address| cards.get(address)).map(|row| {
+        let parsed = crate::parse_card_text(&row.card.text)?;
+        Ok(row.graph_metadata(&parsed))
+    }).collect::<Result<Vec<_>>>()?;
+    let incoming_sources = incoming.iter().map(|(address, targets)| {
+        let parsed = &parsed[address];
+        let mut value = cards[address].graph_metadata(parsed);
+        project_authored_links(&mut value, &parsed.body, &authored[address], &aliases);
+        value["targets"] = json!(targets.keys().collect::<Vec<_>>());
+        value
+    }).collect::<Vec<_>>();
+    let link_aliases = members.iter().chain(incoming.keys())
+        .flat_map(|address| authored[address].occurrences().iter().map(|link| link.target))
+        .filter_map(|spelling| aliases.get(spelling).map(|target| (spelling, target)))
+        .collect::<BTreeMap<_, _>>();
+    let value = json!({"archive_identity":archive_identity(&tx, root)?,
+        "archive_revision":crate::link_index::revision(&tx)?,"complete":true,"tree":book.public_key,
+        "members":members.iter().map(&full).collect::<Vec<_>>(),"declared_members":declared_members,
+        "incoming_sources":incoming_sources,"parent_context":parent_context,
+        "term_table":term_table.as_ref().map(&full),"classification_facts":audit_classification_facts(&tx)?,
+        "link_aliases":link_aliases});
+    tx.commit()?;
+    Ok(value)
+}
+
+fn audit_filed_cards(conn: &Connection, addresses: &BTreeSet<String>) -> Result<BTreeMap<String, FiledCard>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH requested(address) AS (SELECT value FROM json_each(?1))
+         SELECT {SCOPED_CARD_COLUMNS}, i.card_id, home.public_key {FILED_CARDS}
+         WHERE c.location IN (SELECT address FROM requested) OR c.citation_key IN (SELECT address FROM requested)",
+    ))?;
+    let mut cards = BTreeMap::new();
+    for row in stmt.query_map([serde_json::to_string(addresses)?], FiledCard::from_row)? {
+        let row = row?;
+        cards.insert(row.card.address.clone(), row);
+    }
+    Ok(cards)
+}
+
+fn audit_term_table(conn: &Connection, tree_id: &str) -> Result<Option<String>> {
+    let (from, predicate, _) = filing_tree_selection(tree_id.to_owned());
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT COALESCE(c.location, c.citation_key), c.card_title,
+                CASE WHEN c.card_title IS NULL THEN c.text END
+         {from} WHERE {predicate} AND (c.card_title IS NULL OR c.card_title GLOB '*术语表*')",
+    ))?;
+    let mut rows = stmt.query([tree_id])?;
+    let mut addresses = Vec::new();
+    while let Some(row) = rows.next()? {
+        let title = match row.get::<_, Option<String>>(1)? {
+            Some(title) => title,
+            None => crate::parse_card_text(&row.get::<_, String>(2)?)?.title,
+        };
+        if title.trim_start().starts_with("术语表") {
+            addresses.push(row.get::<_, String>(0)?);
+        }
+    }
+    Ok(addresses.into_iter().min())
+}
+
+fn audit_classification_facts(conn: &Connection) -> Result<Value> {
+    let mut stmt = conn.prepare_cached(
+        "WITH anchors AS (
+             SELECT home.tree_id, substr(c.location, instr(c.location, '/') + 1) AS tail
+             FROM trees home CROSS JOIN coordinates f ON f.tree_id = home.tree_id
+             CROSS JOIN card_identity i ON i.filing_coord_id = f.coord_id AND i.status = 'live'
+             CROSS JOIN cards c ON c.row_id = i.card_row
+             WHERE home.role = 'literature' AND instr(c.location, '/') > 0
+         ), counts AS (
+             SELECT tree_id, COUNT(*) AS n FROM anchors
+             WHERE tail <> '' AND tail NOT GLOB '*[^0-9]*' GROUP BY tree_id
+         )
+         SELECT home.public_key, COALESCE(counts.n, 0) FROM trees home
+         LEFT JOIN counts ON counts.tree_id = home.tree_id
+         WHERE home.role = 'literature' ORDER BY home.public_key",
+    )?;
+    let anchors = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    Ok(json!({"literature_trees":anchors.keys().collect::<Vec<_>>(),"anchors":anchors}))
+}
 
 // Keep requested spellings too, so the scope can include a Broken Link to an exact target.
 const MATCHED_LINK_TARGETS: &str = "
@@ -2689,9 +3308,146 @@ pub(crate) fn links(
 pub(crate) fn broken(root: &Path, workspace: Option<crate::Workspace>) -> Result<Value> {
     let mut conn = crate::open_existing_db(root)?;
     let tx = conn.transaction()?;
-    let value = broken_in_tx(&tx, workspace)?;
+    let mut value = broken_in_tx(&tx, workspace)?;
+    value["archive_revision"] = json!(crate::link_index::revision(&tx)?);
+    value["archive_identity"] = archive_identity(&tx, root)?;
     tx.commit()?;
     Ok(value)
+}
+
+pub(crate) fn broken_scoped(
+    root: &Path,
+    workspace: Option<crate::Workspace>,
+    tree: Option<&str>,
+    sources: Option<&[String]>,
+) -> Result<Value> {
+    if tree.is_none() && sources.is_none() {
+        return broken(root, workspace);
+    }
+    let mut conn = crate::open_existing_db(root)?;
+    let tx = conn.transaction()?;
+    let installed = crate::coord::installed(&tx);
+    let host = if installed {
+        tree.map(|name| {
+            let name = if crate::coord::is_uuid(name) { name } else { crate::tree_id(name) };
+            crate::coord::resolve_any_tree(&tx, name)
+        }).transpose()?
+    } else { None };
+    let mut selected = tree.map(|name| {
+        let key = host.as_ref().map_or_else(|| crate::tree_id(name).to_owned(), |host| host.handle());
+        tree_addresses(&tx, &key).map(|rows| rows.into_iter().collect::<BTreeSet<_>>())
+    }).transpose()?.unwrap_or_default();
+    let mut mount_ids = BTreeSet::new();
+    if let Some(sources) = sources {
+        let mut explicit = BTreeSet::new();
+        for spelling in sources {
+            if !installed {
+                if existing(&tx, spelling)? {
+                    explicit.insert(spelling.clone());
+                }
+                continue;
+            }
+            let target = resolve(&tx, spelling)?;
+            if let Some((card, _)) = target.live() {
+                explicit.insert(card.address.clone());
+            } else if let ReadTarget::MissingCoord { coord_id, .. } = target {
+                mount_ids.insert(coord_id);
+            }
+        }
+        if tree.is_some() {
+            selected.retain(|address| explicit.contains(address));
+        } else {
+            selected = explicit;
+        }
+    }
+    let broken = broken_occurrences(&tx, &scoped_broken_rows(&tx, workspace, &selected)?)?;
+    let mut value = json!({"broken":broken, "archive_revision":crate::link_index::revision(&tx)?,
+        "archive_identity":archive_identity(&tx, root)?});
+    let mounts = scoped_missing_mounts(&tx, workspace, host.as_ref(), sources.map(|_| &mount_ids))?;
+    if !mounts.is_empty() {
+        value["missing_mounts"] = json!(mounts);
+    }
+    tx.commit()?;
+    Ok(value)
+}
+
+type BrokenOccurrence = (String, usize, String, crate::link::BrokenReason);
+
+fn scoped_broken_rows(
+    conn: &Connection, workspace: Option<crate::Workspace>, sources: &BTreeSet<String>,
+) -> Result<Vec<BrokenOccurrence>> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (joins, canonical) = canonical_link_joins(conn);
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT l.source, l.ord, l.target, {canonical}
+         FROM json_each(?1) a CROSS JOIN cards s ON s.location = a.value OR s.citation_key = a.value
+         CROSS JOIN links l ON l.source = a.value {joins}
+         WHERE (?2 IS NULL OR s.workspace = ?2) AND ({canonical} IS NULL OR l.kind = 'term')
+         ORDER BY l.source, l.ord",
+    ))?;
+    let rows = stmt.query_map(rusqlite::params![serde_json::to_string(sources)?, workspace.map(crate::Workspace::id)], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, Option<String>>(3)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let term_targets = rows.iter().filter_map(|(_, _, _, canonical)| canonical.as_ref())
+        .flat_map(|at| std::iter::once(at.clone()).chain(crate::parent_location(at)))
+        .collect::<BTreeSet<_>>();
+    let valid_heads = if term_targets.is_empty() {
+        BTreeSet::new()
+    } else {
+        valid_term_heads(&term_metadata_at(conn, &term_targets)?)?
+    };
+    Ok(rows.into_iter().filter_map(|(source, ord, target, canonical)| {
+        let reason = match canonical {
+            None => crate::link::BrokenReason::Missing,
+            Some(at) if !valid_heads.contains(&at) => crate::link::BrokenReason::NotHead,
+            Some(_) => return None,
+        };
+        Some((source, ord, target, reason))
+    }).collect())
+}
+
+fn valid_term_heads(terms: &BTreeMap<String, Option<String>>) -> Result<BTreeSet<String>> {
+    crate::term::head_addresses(terms.iter().map(|(at, name)| {
+        (at.as_str(), crate::CardType::Term, name.as_deref())
+    }))
+}
+
+fn scoped_missing_mounts(
+    conn: &Connection, workspace: Option<crate::Workspace>, host: Option<&crate::coord::TreeRecord>,
+    placements: Option<&BTreeSet<String>>,
+) -> Result<Vec<Value>> {
+    if placements.is_some_and(BTreeSet::is_empty) || (host.is_none() && placements.is_none()) {
+        return Ok(Vec::new());
+    }
+    let (from, filter) = if placements.is_some() {
+        ("FROM json_each(?3) p CROSS JOIN coordinates c ON c.coord_id = p.value",
+         "AND (?1 IS NULL OR c.tree_id = ?1)")
+    } else {
+        ("FROM coordinates c", "AND c.tree_id = ?1")
+    };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT c.coord_id, i.last_address, i.last_title {from}
+         JOIN card_identity i ON i.card_id = c.card_id AND i.status = 'retired'
+         WHERE (?2 IS NULL OR c.host_workspace = ?2) {filter}
+         ORDER BY c.tree_id, c.coord_id",
+    ))?;
+    let params = [host.map(|host| host.tree_id.clone()), workspace.map(|w| w.id().to_owned()),
+        placements.map(serde_json::to_string).transpose()?];
+    let mut mounts = Vec::new();
+    let param_count = stmt.parameter_count();
+    for row in stmt.query_map(rusqlite::params_from_iter(&params[..param_count]), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    })? {
+        let (coord_id, last_address, last_title) = row?;
+        let row = crate::coord::coordinate(conn, &coord_id)?.context("Missing Coordinate is absent")?;
+        let tree = crate::coord::tree_by_id(conn, &row.tree_id)?.context("Missing Coordinate's Tree is missing")?;
+        mounts.push(json!({"coord_id":coord_id,"placement_id":coord_id,"host":tree.root_address(),
+            "host_workspace":row.host_workspace.id(),"coord":crate::coord::coordinate_path(conn, &row)?,
+            "card_id":row.card_id,"last_address":last_address,"last_title":last_title,"gloss":row.gloss}));
+    }
+    Ok(mounts)
 }
 
 pub(crate) fn broken_in_tx(tx: &Connection, workspace: Option<crate::Workspace>) -> Result<Value> {
@@ -2724,21 +3480,13 @@ pub(crate) fn broken_in_tx(tx: &Connection, workspace: Option<crate::Workspace>)
     drop(query);
 
     let term_targets = {
-        let mut query = tx.prepare("SELECT DISTINCT target FROM links NOT INDEXED WHERE kind = 'term'")?;
+        let mut query = tx.prepare(distinct_term_targets_sql(tx)?)?;
         query.query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut not_head_targets = Vec::new();
     if !term_targets.is_empty() {
-        let mut query = tx.prepare(
-            "SELECT COALESCE(location, citation_key), card_type, term_name FROM cards WHERE card_type = 'term'",
-        )?;
-        let terms = query.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let valid_heads = crate::term::head_addresses(terms.iter().map(|(at, card_type, name)| {
-            (at.as_str(), crate::CardType::from_stored(card_type), name.as_deref())
-        }))?;
+        let valid_heads = valid_term_heads(&stored_terms(tx)?)?;
         not_head_targets.extend(term_targets.into_iter().filter(|target| {
             resolved_canonical.get(target).is_some_and(|at| !valid_heads.contains(at))
         }));
@@ -2767,27 +3515,15 @@ pub(crate) fn broken_in_tx(tx: &Connection, workspace: Option<crate::Workspace>)
             serde_json::to_string(&not_head_targets)?,
             workspace.map(crate::Workspace::id),
         ], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?,
-                row.get::<_, String>(2)?, row.get::<_, String>(3)?))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut broken = Vec::new();
-    // Broken Links keep every occurrence, even when a source names the same target twice.
-    for group in rows.chunk_by(|a, b| a.0 == b.0) {
-        let card = crate::load_card(tx, &group[0].0)?;
-        let parsed = crate::parse_card_text(&card.text)?;
-        let body = crate::link::LinkBody::parse(&parsed.body)?;
-        for (source, ord, target, reason) in group {
-            let occurrence = body.occurrences().get(*ord).filter(|o| o.target == target)
-                .context("Link index drift in broken-link source; run `zt status --check-links`")?;
-            let reason = if reason == "missing" {
+            let reason = if row.get::<_, String>(3)? == "missing" {
                 crate::link::BrokenReason::Missing
             } else {
                 crate::link::BrokenReason::NotHead
             };
-            broken.push(json!({"source":source,"title":parsed.title,"workspace":card.workspace.id(),"target":target,"label":occurrence.label,"reason":reason.id(),"line":crate::link::line_around(&parsed.body,occurrence.macro_range.start)}));
-        }
-    }
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, reason))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let broken = broken_occurrences(tx, &rows)?;
     // Missing mounts are their own typed category: a station whose Card was deleted at its home,
     // never a Broken textual Link.
     let missing_mounts = crate::coord::missing_mounts(tx, workspace)?;
@@ -2796,6 +3532,36 @@ pub(crate) fn broken_in_tx(tx: &Connection, workspace: Option<crate::Workspace>)
         value["missing_mounts"] = json!(missing_mounts);
     }
     Ok(value)
+}
+
+fn broken_occurrences(tx: &Connection, rows: &[BrokenOccurrence]) -> Result<Vec<Value>> {
+    let mut broken = Vec::new();
+    let mut scope = Scope::empty(tx);
+    scope.load_many(&rows.iter().map(|(source, _, _, _)| source.clone()).collect())?;
+    // Broken Links keep every occurrence, even when a source names the same target twice.
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        let card = scope.cards.get(&group[0].0).context("Broken Link source Card is missing")?;
+        let parsed = crate::parse_card_text(&card.text)?;
+        let body = crate::link::LinkBody::parse(&parsed.body)?;
+        for (source, ord, target, reason) in group {
+            let occurrence = body.occurrences().get(*ord).filter(|o| o.target == target)
+                .context("Link index drift in broken-link source; run `zt status --check-links`")?;
+            broken.push(json!({"source":source,"title":parsed.title,"workspace":card.workspace.id(),"target":target,"label":occurrence.label,"reason":reason.id(),"line":crate::link::line_around(&parsed.body,occurrence.macro_range.start)}));
+        }
+    }
+    Ok(broken)
+}
+
+fn distinct_term_targets_sql(conn: &Connection) -> Result<&'static str> {
+    let indexed = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'links_term_target_source')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    Ok(if indexed {
+        "SELECT DISTINCT target FROM links WHERE kind = 'term'"
+    } else {
+        "SELECT DISTINCT target FROM links NOT INDEXED WHERE kind = 'term'"
+    })
 }
 
 /// The persisted random archive identity and its resolved path: the evidence every bulk read and
@@ -3295,6 +4061,122 @@ mod tests {
     use super::*;
 
     #[test]
+    fn export_corpus_counts_once_per_cursor_revision() {
+        thread_local! {
+            static COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn trace(sql: &str) {
+            if sql.starts_with("SELECT COUNT(*) FROM cards c") {
+                COUNTS.with(|count| count.set(count.get() + 1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        for title in ["Alpha", "Bravo", "Charlie"] {
+            crate::ops::create_literature(root, Access::Agent, crate::Workspace::Agent,
+                &format!("@book{{{title},title={{{title}}}}}"), "").unwrap();
+        }
+        let mut conn = crate::open_existing_db(root).unwrap();
+        conn.trace(Some(trace));
+        let tx = conn.transaction().unwrap();
+        let page = |cursor: Value| export_corpus_in_tx(&tx, root, &json!({
+            "profile":"link_corpus", "max_rows":1, "cursor":cursor,
+        })).unwrap();
+        let first = page(Value::Null);
+        let second = page(first["next_cursor"].clone());
+        let last = page(second["next_cursor"].clone());
+        assert_eq!(first["total"], 3);
+        assert_eq!(second["total"], first["total"]);
+        assert_eq!(last["total"], first["total"]);
+        assert_eq!(last["complete"], true);
+        assert_eq!(COUNTS.with(std::cell::Cell::get), 1);
+
+        let cursor = parse_corpus_cursor(first["next_cursor"].as_str().unwrap()).unwrap();
+        let legacy = page(json!(format!("r:{}", cursor.row_id)));
+        assert_eq!(legacy, second);
+        assert_eq!(COUNTS.with(std::cell::Cell::get), 2);
+
+        let id = cursor.row_id;
+        drop(tx);
+        crate::ops::create_literature(root, Access::Agent, crate::Workspace::Agent,
+            "@book{Delta,title={Delta}}", "").unwrap();
+        let tx = conn.transaction().unwrap();
+        let refreshed = export_corpus_in_tx(&tx, root, &json!({"profile":"link_corpus", "max_rows":1,
+            "cursor":first["next_cursor"]})).unwrap();
+        assert_eq!(refreshed["total"], 4);
+        assert_ne!(refreshed["archive_revision"], first["archive_revision"]);
+        assert_eq!(refreshed["rows"], second["rows"]);
+        assert!(parse_corpus_cursor(&format!("v1:1:{id}:+4")).is_none());
+        assert_eq!(COUNTS.with(std::cell::Cell::get), 3);
+    }
+
+    #[test]
+    fn term_targets_use_the_partial_index_with_an_old_database_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::initialize_database(dir.path()).unwrap();
+        let conn = crate::open_db(dir.path()).unwrap();
+        conn.execute("INSERT INTO links VALUES ('source', 0, 'target', 'term')", []).unwrap();
+        for indexed in [true, false] {
+            let sql = distinct_term_targets_sql(&conn).unwrap();
+            let plan: String = conn.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3)).unwrap();
+            assert_eq!(plan.contains("links_term_target_source"), indexed, "{plan}");
+            assert_eq!(sql.contains("NOT INDEXED"), !indexed);
+            assert_eq!(conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap(), "target");
+            if indexed {
+                conn.execute("DROP INDEX links_term_target_source", []).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn tree_and_catalog_statement_counts_are_bounded_as_cards_and_trees_grow() {
+        thread_local! {
+            static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        fn trace(_: &str) {
+            STATEMENTS.with(|count| count.set(count.get() + 1));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::initialize_database(root).unwrap();
+        let mut baseline = None;
+        for (tree_count, member_count) in [(2, 2), (25, 430)] {
+            for i in baseline.map_or(0, |_| 2)..tree_count {
+                let key = format!("Book{i}");
+                crate::ops::create_literature(root, Access::Agent, crate::Workspace::Agent,
+                    &format!("@book{{{key},title={{{key}}}}}"), "").unwrap();
+            }
+            let mut conn = crate::open_db(root).unwrap();
+            let tx = conn.transaction().unwrap();
+            let text = crate::card::compose_card_text("Member", "", "");
+            for i in baseline.map_or(1, |_| 2)..member_count {
+                tx.execute(
+                    "INSERT INTO cards(location, is_topic, is_lit, text, workspace, card_type)
+                     VALUES (?1, 0, 0, ?2, 'agent', 'idea')",
+                    rusqlite::params![format!("Book0/{i}"), text],
+                ).unwrap();
+            }
+            crate::coord::sync_raw_seeded_cards_for_test(&tx).unwrap();
+            tx.commit().unwrap();
+            conn.trace(Some(trace));
+            let tx = conn.transaction().unwrap();
+            STATEMENTS.with(|n| n.set(0));
+            let tree = tree_in_tx(&tx, root, "Book0", true, TermLinks::Raw).unwrap();
+            let tree_statements = STATEMENTS.with(|n| n.replace(0));
+            let catalog = trees_in_tx(&tx, root, None, None).unwrap();
+            let catalog_statements = STATEMENTS.with(std::cell::Cell::get);
+            assert_eq!(tree["cards"].as_array().unwrap().len(), member_count);
+            assert_eq!(catalog["trees"].as_array().unwrap().len(), tree_count);
+            assert_eq!(catalog["trees"][0]["count"], member_count);
+            let statements = (tree_statements, catalog_statements);
+            assert!(tree_statements < 50 && catalog_statements < 20, "{statements:?}");
+            assert_eq!(*baseline.get_or_insert(statements), statements);
+        }
+    }
+
+    #[test]
     fn book_structure_candidates_use_the_location_range_and_preserve_order() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -3495,7 +4377,7 @@ mod tests {
         let target = card(root, "~9#4", TermLinks::Raw, &scope).unwrap();
         assert_eq!(target["tree"], "~9");
         assert_eq!(target["inbound"][0]["address"], source);
-        let bulk = cards(root, &["~9#4".to_string()], false, TermLinks::Raw, &scope).unwrap();
+        let bulk = cards(root, &["~9#4".to_string()], false, TermLinks::Raw, false, &scope).unwrap();
         assert_eq!(bulk["cards"][0]["inbound"], target["inbound"]);
     }
 
@@ -3555,7 +4437,7 @@ mod tests {
         assert!(matches!(resolve(&conn, &format!("{host_key}/999")).unwrap(),
             ReadTarget::Missing { removed_coord_id: None }));
 
-        let result = cards(root, &[format!("place:{missing}"), format!("place:{removed}")], true, TermLinks::Raw, &WriteScope::default()).unwrap();
+        let result = cards(root, &[format!("place:{missing}"), format!("place:{removed}")], true, TermLinks::Raw, false, &WriteScope::default()).unwrap();
         assert_eq!(result["complete"], false);
         assert_eq!(result["missing_coordinates"][0]["coord_id"], missing);
         assert_eq!(result["missing_coordinates"][0]["style_ids"], json!([]));
@@ -3591,7 +4473,7 @@ mod tests {
         conn.trace(Some(trace));
         for text in [true, false] {
             QUERIES.with_borrow_mut(Vec::clear);
-            let (result, _) = cards_at(&conn, &requested, text, TermLinks::Raw, &WriteScope::default()).unwrap();
+            let (result, _) = cards_at(&conn, &requested, text, TermLinks::Raw, false, &WriteScope::default()).unwrap();
             let queries = QUERIES.with_borrow(std::clone::Clone::clone);
             assert_eq!(queries.iter().filter(|sql| sql.contains("bibtex, text, workspace, card_type")).count(), 1, "{queries:?}");
             assert_eq!(queries.iter().filter(|sql| sql.contains(&format!("WHERE h.handle = '{handle}'"))).count(), 1);
@@ -3887,6 +4769,7 @@ mod tests {
         // Drop the new index and columns while the tree lock is active to simulate a pre-migration DB.
         conn.execute_batch(
             "DROP INDEX IF EXISTS cards_restatement_entries;
+             ALTER TABLE cards DROP COLUMN verified_quotes;
              ALTER TABLE cards DROP COLUMN card_title;
              ALTER TABLE cards DROP COLUMN is_restatement;",
         )
@@ -3924,6 +4807,7 @@ mod tests {
         let conn = crate::open_db(root).unwrap();
         conn.execute_batch(
             "DROP INDEX IF EXISTS cards_restatement_entries;
+             ALTER TABLE cards DROP COLUMN verified_quotes;
              ALTER TABLE cards DROP COLUMN is_restatement;",
         )
         .unwrap();

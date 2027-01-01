@@ -207,6 +207,18 @@ fn managed_job(job: Value, skills: &[&str], delete_after_collect: bool) -> Value
 /// A definition sentence, as the term table's own `terms` stage looked for it.
 static DEFINES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(称为|叫做|定义为|是指|即所谓|我们把)").unwrap());
+static DERIVATION_CUE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(代入|联立|移项|化简|求导|求偏导|推导|由.{0,20}(推出|可得))").unwrap());
+
+/// Whether a source sentence defines `term` itself rather than mentioning `term` inside the
+/// predicate of another term's `定义为` / `是指` definition (for example, `平均 Tobin's $Q$
+/// 定义为资产市场价值除以资产账面价值（COMPUSTAT 项目6）` defines `Tobin's Q`, not `COMPUSTAT`).
+fn sentence_defines_term(sentence: &str, term: &str) -> bool {
+    DEFINES.find_iter(sentence).any(|m| match m.as_str() {
+        "定义为" | "是指" => sentence[..m.start()].contains(term),
+        _ => sentence.contains(term),
+    })
+}
 /// One formula span. It is a candidate signal outside a definition and evidence inside one.
 static CHAPTER_CITED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"第[0-9一二三四五六七八九十百]+[章节]").unwrap());
 /// The book as the subject of a sentence: `本书说`, `作者认为`, `书中写道`.
@@ -1184,16 +1196,27 @@ fn job_text(
             ));
         }
         sb.line(format!("- 初始分类：{kind}（依据：{why}）"));
-        let math_context = inputs.book.variant != HISTORY
-            && (math_job || !classification.setting_term_tables.is_empty() || !classification.evidence.is_empty());
         let mut sources = JobSourceEvidence {
             rendered: &mut rendered,
             row: *row_number,
             remaining: MATH_SOURCE_CHARS,
         };
-        if !math_context
-            || !write_math_evidence(&mut sb, &inputs.sections, &item.row.term, classification, &mut sources)
-        {
+        let mut has_math_excerpt = false;
+        if inputs.book.variant != HISTORY {
+            if math_job {
+                has_math_excerpt = write_math_evidence(
+                    &mut sb, &inputs.sections, &item.row.term, classification, &mut sources,
+                );
+            } else if !item.occurrences.is_empty() {
+                let notation = inputs.notation.rows.iter()
+                    .chain(inputs.settings.iter().flat_map(|setting| &setting.symbols))
+                    .collect::<Vec<_>>();
+                write_math_occurrences(
+                    &mut sb, &inputs.sections, &item.row.term, classification, &notation, &mut sources,
+                );
+            }
+        }
+        if !has_math_excerpt {
             if item.snippets.is_empty() {
                 sb.line("- 定义句：（没有找到；读下面的出现小节）");
             } else {
@@ -2075,6 +2098,35 @@ pub(crate) fn read_sections(staging: &str) -> Result<Vec<Section>> {
     Ok(sections)
 }
 
+fn quote_source<'a>(quote: &str, sections: &'a [Section]) -> Option<&'a Section> {
+    sections.iter().find(|section| section.lines.iter().any(|line| line.contains(quote)))
+}
+
+/// Verify the authored quotes using the same BOM handling and section digests
+/// as the frozen plan. Return the zero-based body lines of unmatched quotes.
+pub(crate) fn verify_term_quotes_against_staging(
+    body: &str,
+    sections: &[Section],
+) -> (Vec<Value>, Vec<usize>) {
+    let mut seen = BTreeSet::new();
+    let mut verified = Vec::new();
+    let mut unmatched = Vec::new();
+    for (line, quote) in zt_check::term::book_quote_lines(body) {
+        let Some(section) = quote_source(quote, sections) else {
+            unmatched.push(line);
+            continue;
+        };
+        if seen.insert(quote) {
+            verified.push(json!({
+                "quote": quote,
+                "section": section.file.trim_start_matches("sections/"),
+                "source_sha256": section.sha256,
+            }));
+        }
+    }
+    (verified, unmatched)
+}
+
 /// One line of evidence: white-space runs made one space, cut to `max` UTF-16 units with `…`.
 fn clip(text: &str, max: usize) -> String {
     // Preserve display fences on their original lines.
@@ -2290,8 +2342,10 @@ fn write_math_occurrences(
     sections: &[Section],
     term: &str,
     classification: &Classification,
+    local_notation: &[&NotationRow],
     sources: &mut JobSourceEvidence<'_>,
 ) -> bool {
+    let concept = classification.kind == "concept";
     let symbols: Vec<&str> = classification.evidence.iter()
         .filter_map(|item| item["symbol"].as_str())
         .map(|symbol| symbol.trim().trim_matches('$').trim())
@@ -2347,28 +2401,46 @@ fn write_math_occurrences(
                 !FOOTNOTE_MARK.is_match(formula) && !word_in_math(formula)
             });
             let defines = names_term && source_sentences(&lines[index])
-                .any(|sentence| sentence.contains(term) && DEFINES.is_match(sentence));
-            if has_equation || defines {
+                .any(|sentence| sentence_defines_term(sentence, term));
+            let has_derivation = concept && lines[from..=to].iter().any(|line| DERIVATION_CUE.is_match(line));
+            if has_equation || has_derivation || (!concept && defines) {
                 // Expand a cut edge to include the whole display, including longer displays.
                 let start = nearby_math.first().map_or(start, |span| span.start.min(start));
                 let end = nearby_math.last().map_or(end, |span| span.end.max(end));
                 let from = starts.partition_point(|&pos| pos <= start) - 1;
                 let to = starts.partition_point(|&pos| pos < end) - 1;
-                passages.push(((!names_term, !has_equation, !defines), section, from, to));
+                passages.push(((!names_term, !has_equation, !defines), section, from, to, has_derivation));
             }
         }
     }
-    passages.sort_by_key(|(rank, _, _, _)| *rank);
+    passages.sort_by_key(|(rank, _, _, _, _)| *rank);
     let mut has_excerpt = false;
     let mut written: Vec<(&str, usize, usize)> = Vec::new();
-    for ((_, lacks_equation, _), section, from, to) in passages {
+    let mut shown_symbols = BTreeSet::new();
+    for ((_, lacks_equation, _), section, from, to, has_derivation) in passages {
         if written.iter().any(|&(file, first, last)| file == section.file.as_str() && first <= to && from <= last) {
             continue;
         }
         let excerpt = section.lines[from..=to].join("\n");
         let intact = !zt_check::text::broken_display(&excerpt);
-        let rendered = write_math_span(sb, "数学语境", section, (from, to), intact.then_some(excerpt.as_str()), sources);
+        let label = if has_derivation && lacks_equation { "推导语境" } else { "数学语境" };
+        let rendered = write_math_span(sb, label, section, (from, to), intact.then_some(excerpt.as_str()), sources);
         has_excerpt |= rendered && !lacks_equation;
+        if concept && rendered && !lacks_equation && shown_symbols.len() < 3 {
+            let equations = formulas(&excerpt);
+            for row in local_notation {
+                let symbol = row.symbol.trim().trim_matches('$').trim();
+                if !symbol.is_empty()
+                    && equations.iter().any(|formula| math_span_mentions_symbol(formula, symbol))
+                    && shown_symbols.insert(symbol)
+                {
+                    sb.line(format!("  局部符号：`{}`（{}）", clip(&row.symbol, 60), clip(&row.meaning, 100)));
+                    if shown_symbols.len() == 3 {
+                        break;
+                    }
+                }
+            }
+        }
         written.push((&section.file, from, to));
         if written.len() == 3 {
             break;
@@ -2432,7 +2504,7 @@ fn write_math_evidence(
     }
 
     if equations.is_empty() {
-        return write_math_occurrences(sb, sections, term, classification, sources);
+        return write_math_occurrences(sb, sections, term, classification, &[], sources);
     }
 
     let mut excerpts = BTreeSet::new();
@@ -2542,7 +2614,7 @@ pub(crate) fn row_evidence(
                 if mentions == 0 {
                     continue;
                 }
-                if DEFINES.is_match(sentence) {
+                if sentence_defines_term(sentence, &row.term) {
                     defines = true;
                     equations.extend(formulas(sentence));
                 } else if !formulas(sentence).is_empty() {
@@ -2818,6 +2890,7 @@ struct Compiled {
     work: String,
     plan_hash: String,
     revision: i64,
+    quote_sections: std::cell::OnceCell<Vec<Section>>,
 }
 
 impl Compiled {
@@ -2843,6 +2916,7 @@ impl Compiled {
             work,
             plan_hash,
             revision,
+            quote_sections: std::cell::OnceCell::new(),
         })
     }
 
@@ -2888,6 +2962,39 @@ impl Compiled {
 
     fn book(&self) -> String {
         pstr(&self.plan["book"], "citation_key")
+    }
+
+    fn quote_sections(&self) -> Result<&[Section]> {
+        Ok(match self.quote_sections.get() {
+            Some(sections) => sections,
+            None => {
+                let source = &self.plan["source"];
+                let frozen = source["sections"].as_array().context("incomplete plan source sections")?;
+                let mut sections = read_sections(&pstr(source, "staging"))?;
+                sections.retain(|section| frozen.iter().any(|file| {
+                    file["file"] == section.file && file["sha256"] == section.sha256
+                }));
+                self.quote_sections.get_or_init(|| sections)
+            }
+        })
+    }
+
+    fn attach_matching_quotes(&self, body: &str, entry: &mut Value) -> Result<Vec<usize>> {
+        if zt_check::term::book_quote_lines(body).next().is_none() {
+            return Ok(Vec::new());
+        }
+        let (quotes, unmatched) = verify_term_quotes_against_staging(body, self.quote_sections()?);
+        if !quotes.is_empty() {
+            entry["verified_quotes"] = json!(quotes);
+        }
+        Ok(unmatched)
+    }
+
+    fn attach_verified_quotes(&self, body: &str, entry: &mut Value) -> Result<()> {
+        if let Some(&line) = self.attach_matching_quotes(body, entry)?.first() {
+            bail!("book_definition.quote on body line {} must match a staged section verbatim", line + 1);
+        }
+        Ok(())
     }
 
     fn source_fingerprint(&self) -> String {
@@ -3001,7 +3108,12 @@ fn save_state(compiled: &Compiled, state: &Value) -> Result<()> {
 
 /// One check artifact as `check/<job>.json`: the writer's exact file, every term the job owns,
 /// and what the draft schema, the renderer and the T rules said about it (S19-AC01).
-fn check_job(compiled: &Compiled, job: &Value) -> Result<Value> {
+struct CheckedJob {
+    document: Value,
+    parse_error: Option<String>,
+}
+
+fn check_job(compiled: &Compiled, job: &Value) -> Result<CheckedJob> {
     let id = pstr(job, "id");
     let output = pstr(job, "output");
     let numbers: Vec<u64> = job["rows"]
@@ -3144,7 +3256,10 @@ fn check_job(compiled: &Compiled, job: &Value) -> Result<Value> {
         .map(|check| check["term"].clone())
         .collect::<Vec<_>>());
     document["ok"] = json!(ok);
-    Ok(document)
+    Ok(CheckedJob {
+        document,
+        parse_error: parsed.and_then(|value| value.err()),
+    })
 }
 
 /// One term's entry of a check artifact before its draft is read: the frozen identity and the
@@ -3178,6 +3293,15 @@ fn term_check_document(compiled: &Compiled, row: &Value, job: &str) -> Result<Va
     }))
 }
 
+fn unmatched_quote_fault(check: &mut Value) {
+    check["status"] = json!("faulty");
+    check["blocking"] = json!(1);
+    check["schema_faults"] = json!([{
+        "path": "book_definition.quote",
+        "message": "quoted text must match a staged section verbatim",
+    }]);
+}
+
 /// One written draft's schema, render and T-rule result (S19-AC01). Every fault the checker finds
 /// is kept per term, so readiness can report the exact rejected requirement.
 fn check_draft_item(
@@ -3207,6 +3331,11 @@ fn check_draft_item(
         zt_check::term::Category::Math => "math",
         zt_check::term::Category::Concept => "concept",
     });
+    let quote = &draft.book_definition.quote;
+    if !quote.is_empty() && quote_source(quote, compiled.quote_sections()?).is_none() {
+        unmatched_quote_fault(&mut check);
+        return Ok(check);
+    }
     // A plan-classified mathematical term cannot clear its required independent review by
     // declaring itself a concept; a concept row written as math is the promotion S18 allowed.
     if planned == "math" && draft.category == zt_check::term::Category::Concept {
@@ -3286,7 +3415,13 @@ fn check_draft_item(
         zt_check::term::Category::Math => "math",
         zt_check::term::Category::Concept => "concept",
     };
-    let (entries, cards) = term_entries(job, number, &term, category, rows, &rendered);
+    let (mut entries, cards) = term_entries(job, number, &term, category, rows, &rendered);
+    for (entry, card) in entries.iter_mut().zip(rendered.cards()) {
+        if !compiled.attach_matching_quotes(&card.body, entry)?.is_empty() {
+            unmatched_quote_fault(&mut check);
+            return Ok(check);
+        }
+    }
     let diagnostics: Vec<zt_check::core::Diagnostic> = zt_check::core::Check::new(
         limits.clone(),
         false,
@@ -3420,6 +3555,21 @@ fn term_entries(
     (entries, cards)
 }
 
+fn assigned_row_ranges(mut rows: Vec<u64>) -> String {
+    rows.sort_unstable();
+    rows.dedup();
+    let mut ranges = Vec::<(u64, u64)>::new();
+    for row in rows {
+        match ranges.last_mut() {
+            Some((_, end)) if end.saturating_add(1) == row => *end = row,
+            _ => ranges.push((row, row)),
+        }
+    }
+    ranges.into_iter().map(|(start, end)| {
+        if start == end { format!("r{start:03}") } else { format!("r{start:03}-r{end:03}") }
+    }).collect::<Vec<_>>().join(",")
+}
+
 /// `-Step precheck`: the writer's exact SELF-CHECK (S27, #166, design 14.5). It runs the same
 /// `check_job` the deterministic `check` runs on the job's output file and prints the result the way
 /// every writer's check prints it: individual faults, a summary per term for advisory T4, then
@@ -3428,19 +3578,27 @@ fn term_entries(
 /// check, exactly as `zt-check`'s own contract says.
 fn precheck_step(p: &Params) -> Result<i32> {
     let compiled = Compiled::load(p)?;
-    let documents: Vec<Value> = compiled
+    let documents = compiled
         .selected(p)?
         .iter()
         .map(|job| check_job(&compiled, job))
         .collect::<Result<Vec<_>>>()?;
     let mut lines: Vec<String> = Vec::new();
     let mut blocking: usize = 0;
-    for document in &documents {
+    for CheckedJob { document, parse_error } in &documents {
         let job = pstr(document, "job");
-        for term in document["terms"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let terms = document["terms"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(error) = parse_error {
+            let ranges = assigned_row_ranges(terms.iter().filter_map(|term| term["row"].as_u64()).collect());
+            lines.push(format!("{job} json_parse rows {ranges}: {error}"));
+            blocking += 1;
+        }
+        for term in terms {
             let row = term["row"].as_u64().unwrap_or(0);
             let address = format!("{job}/r{row:03}");
-            if let Some(reason) = term["reason"].as_str().filter(|reason| !reason.is_empty()) {
+            if parse_error.is_none()
+                && let Some(reason) = term["reason"].as_str().filter(|reason| !reason.is_empty())
+            {
                 lines.push(format!("{address} missing {reason}"));
                 blocking += 1;
             }
@@ -3513,7 +3671,7 @@ fn check_step(p: &Params) -> Result<i32> {
     let mut printed = Vec::new();
     for job in &selected {
         let id = pstr(job, "id");
-        let document = check_job(&compiled, job)?;
+        let CheckedJob { document, .. } = check_job(&compiled, job)?;
         let path = compiled.check_path(&id);
         util::write_atomic(&path, &ps::json_pretty(&document))?;
         let sha = canon::sha256_hex(&std::fs::read(&path)?);
@@ -4817,7 +4975,7 @@ mod tests {
 
         let job = &compiled.jobs().unwrap()[0];
         util::write_atomic(pstr(job, "output"), example).unwrap();
-        let check = check_job(&compiled, job).unwrap();
+        let check = check_job(&compiled, job).unwrap().document;
         assert_eq!(check["ok"], true, "{check:#}");
         assert_eq!(check["terms"][0]["cards"][0]["title"], term, "{check:#}");
         assert_eq!(check["terms"][0]["blocking"], 0, "{check:#}");
@@ -4934,6 +5092,63 @@ mod tests {
             meaning: meaning.to_string(),
             defined: String::new(),
         }
+    }
+
+    #[test]
+    fn ambiguous_concept_packets_include_local_math_without_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = section("s01.md", concat!(
+            "# 市场\n",
+            "企业会调整进入壁垒。\n",
+            "将参数代入可得进入门槛。\n",
+            "$$\nq=c+1\n$$\n",
+            "# 另一节\n",
+            "独立结果为 $z=93$。\n",
+            "# 推论\n",
+            "进入壁垒由上一节的条件推出。\n",
+        ));
+        let plan = built(
+            dir.path().to_str().unwrap(),
+            &[row(1, "进入壁垒", "影响企业进入的条件")],
+            &source,
+            vec![NotationRow { symbol: "$q$".into(), meaning: "进入门槛".into(), defined: "§市场".into() }],
+        );
+        let planned = &plan.plan["rows"][0]["classification"];
+        assert_eq!(planned["kind"], "concept");
+        assert_eq!(planned["evidence"], json!([]));
+        assert_eq!(plan.plan["jobs"][0]["kind"], "concept");
+        let packet = &plan.job_files["t001"];
+        let local = packet.split("## 本书其他术语").next().unwrap();
+        for evidence in [
+            "数学语境", "q=c+1", "将参数代入", "局部符号：`$q$`（进入门槛）",
+            "推导语境", "进入壁垒由上一节的条件推出。",
+        ] {
+            assert!(local.contains(evidence), "{evidence}: {local}");
+        }
+        assert!(!local.contains("z=93"), "{local}");
+    }
+
+    #[test]
+    fn staged_term_quotes_match_exact_substrings_with_bom_free_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let sections = dir.path().join("sections");
+        std::fs::create_dir(&sections).unwrap();
+        let source = "书中原文：变量被改变。后文继续。\r\n";
+        std::fs::write(sections.join("s07.md"), format!("\u{feff}{source}")).unwrap();
+        let sections = read_sections(dir.path().to_str().unwrap()).unwrap();
+        let body = "## 释义\n\n「后文继续。」\n\n## 书中的说法\n\n「变量被改变。」\n「变量被替变。」\n";
+        let (verified, unmatched) = verify_term_quotes_against_staging(body, &sections);
+        assert_eq!(verified, vec![json!({
+            "quote": "变量被改变。",
+            "section": "s07.md",
+            "source_sha256": canon::sha256_hex(source.as_bytes()),
+        })]);
+        assert_eq!(unmatched, [7]);
+    }
+
+    #[test]
+    fn malformed_job_row_ranges_preserve_gaps() {
+        assert_eq!(assigned_row_ranges(vec![5, 3, 1, 4, 9]), "r001,r003-r005,r009");
     }
 
     #[test]
@@ -5161,6 +5376,23 @@ mod tests {
         assert_eq!(evidence.classification.kind, "math");
         assert_eq!(evidence.classification.evidence[0]["kind"], "definition_formula");
         assert_eq!(evidence.classification.promoted, false);
+
+        // A term mentioned only after `定义为` (e.g., a database cited inside another variable's
+        // definition) must not inherit that variable's formula as `definition_formula`.
+        let predicate_sections = vec![section(
+            "s14.md",
+            "* 平均 Tobin's $Q$ 定义为资产市场价值除以资产账面价值（COMPUSTAT 项目6）。\n",
+        )];
+        let db_evidence = row_evidence(
+            &row(82, "COMPUSTAT", "报告上市公司财务数据的数据库"),
+            &predicate_sections,
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(db_evidence.classification.kind, "concept");
+        assert!(db_evidence.classification.evidence.is_empty());
 
         let notation = vec![NotationRow {
             symbol: "$\\sigma$".into(),
@@ -6097,6 +6329,7 @@ mod tests {
             revision: 1,
             plan,
             work,
+            quote_sections: std::cell::OnceCell::new(),
         }
     }
 

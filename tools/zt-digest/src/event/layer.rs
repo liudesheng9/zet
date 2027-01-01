@@ -15,6 +15,8 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
 use std::sync::LazyLock;
 
 static NULL: Value = Value::Null;
@@ -242,7 +244,7 @@ fn plan_path(ctx: &Ctx) -> String {
 /// ids and source spans, and the jobs that carry them. It is keep-by-id and refuses a
 /// changed candidate enumeration after its first jobs were planned, so an accepted
 /// enumeration cannot be silently shortened by a later plan pass.
-fn write_plan(ctx: &Ctx, spec: &Spec, source: &Value, candidates: &Value, jobs: &[Value]) -> Result<Value> {
+fn write_plan(ctx: &Ctx, spec: &Spec, source: &Value, candidates: &Value, jobs: &[Value], event_index: Option<&Value>) -> Result<Value> {
     let path = plan_path(ctx);
     let staging = std::fs::canonicalize(&ctx.staging)?.to_string_lossy().into_owned();
     let mut plan = if ps::exists(&path) {
@@ -269,6 +271,12 @@ fn write_plan(ctx: &Ctx, spec: &Spec, source: &Value, candidates: &Value, jobs: 
     }
     if plan["candidate_source"]["kind"] != source["kind"] {
         bail!("the accepted plan candidate source changed; use a new output directory");
+    }
+    if let Some(index) = event_index {
+        if plan.get("event_index").is_some_and(|saved| saved != index) {
+            bail!("the frozen Event Card index changed; use a new output directory");
+        }
+        plan["event_index"] = index.clone();
     }
     let planned = plan["jobs"].as_array().map(|jobs| !jobs.is_empty()).unwrap_or(false);
     if plan["candidates"] != *candidates {
@@ -645,11 +653,52 @@ fn read_owned_metadata(zt: &mut Zt, key: &str, addresses: &[String]) -> Result<H
     })
 }
 
+fn freeze_event_index(path: &Path, expected: Option<&str>, render: impl FnOnce() -> Result<String>) -> Result<Value> {
+    if !path.exists() && expected.is_none() {
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().context("event index needs a work directory")?)?;
+        file.write_all(render()?.as_bytes())?;
+        file.as_file().sync_all()?;
+        if let Err(error) = file.persist_noclobber(path) {
+            if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.error.into());
+            }
+        }
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read frozen event index {}", path.display()))?;
+    let sha256 = canon::sha256_hex(&bytes);
+    if expected.is_some_and(|expected| expected != sha256.as_str()) {
+        bail!("frozen Event Card index fingerprint changed");
+    }
+    Ok(json!({"path":std::fs::canonicalize(path)?, "sha256":sha256}))
+}
+
+fn job_message(spec: &Spec, id: &str, doc: &str, job_file: &str, index: Option<&Value>) -> Value {
+    let mut files = vec![doc, job_file];
+    let mut prompt = spec.prompt.to_string();
+    if spec.tool == "event" && let Some(index) = index {
+        files.push(index["path"].as_str().expect("frozen event index path"));
+        prompt = format!("{} {prompt}", super::INDEX_GUIDANCE);
+    }
+    json!({"id":id, "files":files, "prompt":prompt})
+}
+
 /// `<step> plan`.
 pub(crate) fn plan(layer: &dyn Layer, ctx: &mut Ctx, per_job: i64) -> Result<()> {
     let spec = layer.spec();
     let (count, by_group) = layer.candidates(ctx)?;
     let state = ctx.load_state()?;
+    let event_index = if spec.tool == "event" {
+        let path = join_path(&ctx.work, "event-index.md");
+        let key = ctx.key.clone();
+        let plan = if ps::exists(&plan_path(ctx)) { util::read_json(plan_path(ctx))? } else { Value::Null };
+        let expected = plan["event_index"]["sha256"].as_str();
+        Some(freeze_event_index(Path::new(&path), expected, || {
+            let (revision, cards) = super::index_cards(ctx.zt()?)?;
+            Ok(super::render_event_index(&key, revision, &cards))
+        })?)
+    } else {
+        None
+    };
     let groups: Vec<i64> = by_group.iter().map(|(n, _)| *n).collect();
     // The titles of every group's own Cards, in one zt call.
     let mut owned: Vec<Vec<String>> = Vec::new();
@@ -667,6 +716,7 @@ pub(crate) fn plan(layer: &dyn Layer, ctx: &mut Ctx, per_job: i64) -> Result<()>
     };
     let doc_copy = join_path(&ctx.work, spec.doc);
     let doc = util::read_text(join_path(&scripts_dir(), spec.doc))?;
+    let doc = if spec.tool == "event" { super::indexed_instructions(&doc) } else { doc };
     util::write_text(&doc_copy, &doc.replace("{{KEY}}", &ctx.key).replace("{{STAGING}}", &ctx.staging).replace("{{HELPER}}", "zt-digest call"))?;
     if per_job <= 0 && !groups.is_empty() {
         bail!("-GroupsPerJob must be at least 1, not {per_job}");
@@ -722,11 +772,11 @@ pub(crate) fn plan(layer: &dyn Layer, ctx: &mut Ctx, per_job: i64) -> Result<()>
         let check = self_check_line(spec, &ctx.staging, &ctx.work, &id);
         let job_file = join_path(&ctx.work, &format!("{id}.md"));
         util::write_text(&job_file, &job_text(spec, &id, &book_title, &answer, &check, &ctx.key, &blocks))?;
-        jobs.push(json!({ "id": id, "files": [doc_copy, job_file], "prompt": spec.prompt }));
+        jobs.push(job_message(spec, &id, &doc_copy, &job_file, event_index.as_ref()));
     }
     let candidates = candidate_manifest(&by_group);
     let source = layer.candidate_source(ctx)?;
-    let manifest = write_plan(ctx, spec, &source, &candidates, &planned)?;
+    let manifest = write_plan(ctx, spec, &source, &candidates, &planned, event_index.as_ref())?;
     // `applied_jobs` says why `jobs` can be shorter than `expected_jobs`: a later claim's plan lists only the
     // jobs still to run (acemoglu2025nobel trial 1: a relay read `jobs: []` as an inconsistent plan).
     let applied_jobs = planned.len() - jobs.len();
@@ -1142,6 +1192,42 @@ fn refused_by_advice(entry: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_plan_freezes_and_wires_the_index_for_event_jobs_only() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("event-index.md");
+        let cards = [json!({"address":"Old/1|e","title":"Acquisition","type":"event","body":"经过：The merger closed."})];
+        let index = freeze_event_index(&path, None, || Ok(super::super::render_event_index("New", 5, &cards))).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Old/1|e") && text.contains("The merger closed."));
+        let hash = index["sha256"].as_str().unwrap();
+        assert_eq!(freeze_event_index(&path, Some(hash), || panic!("resume should not reread the archive")).unwrap(), index);
+        let ctx = Ctx {
+            staging: work.path().display().to_string(),
+            work: work.path().display().to_string(),
+            out: String::new(), state_file: String::new(), key: "New".into(),
+            manifest: Value::Null, zt: None,
+        };
+        let spec = &super::super::SPEC;
+        write_plan(&ctx, spec, &json!({"kind":"fixture"}), &json!({}), &[], Some(&index)).unwrap();
+        assert_eq!(util::read_json(plan_path(&ctx)).unwrap()["event_index"], index);
+        let event = job_message(spec, "ev-g001", "instructions", "job", Some(&index));
+        assert_eq!(event["files"], json!(["instructions", "job", index["path"]]));
+        let prompt = event["prompt"].as_str().unwrap();
+        assert!(prompt.contains("event-index.md") && prompt.contains("仅当") && prompt.contains("search_cards"));
+        let instructions = super::super::indexed_instructions(
+            "# 事件层任务说明\n\n- 一个事件只写一次。先逐个用旧的查重命令。\n\n## 你的输出\n",
+        );
+        assert!(instructions.contains(super::super::INDEX_GUIDANCE));
+        assert!(!instructions.contains("旧的查重命令"));
+        let finding_spec = Spec { tool: "finding", ..*spec };
+        let finding = job_message(&finding_spec, "fd-g001", "instructions", "job", None);
+        assert_eq!(finding["files"], json!(["instructions", "job"]));
+        assert_eq!(finding["prompt"], finding_spec.prompt);
+        std::fs::write(&path, "changed").unwrap();
+        assert!(freeze_event_index(&path, Some(hash), || panic!("a changed index must refuse")).is_err());
+    }
 
     #[test]
     fn tree_metadata_requires_a_complete_revision_and_identity() {

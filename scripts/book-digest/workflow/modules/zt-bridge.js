@@ -70,7 +70,7 @@ defineModule({
       if (!result || result.status === 'failed') return { ...summary, status: 'failed', error: `Bridge apply failed: ${(result && (result.error || result.status)) || 'no detail'}`, applied: result }
       return { ...summary, applied: result, publication: result.publication }
     }
-    const publication = await publish('bridge', { Report: `${work}\\proposals.json` })
+    const publication = await publish('bridge', { Report: summary.report_path || `${work}\\proposals.json` })
     return { ...summary, publication }
   },
 })

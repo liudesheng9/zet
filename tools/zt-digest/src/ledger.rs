@@ -5051,10 +5051,10 @@ fn publication_coverage(p: &Prepared, layer: &str) -> Result<Option<Vec<Value>>>
 /// must recompute from its own content, and every proposal must reach an explicit
 /// outcome: an open proposal is a review decision, never a missing digest write.
 fn verify_bridge_report(p: &Prepared, report_path: &str, plan: &Value) -> Result<Value> {
-    let report = util::read_json(report_path).context("invalid Bridge report")?;
+    let report = canon::read_json(report_path).context("invalid Bridge report")?;
     let key = field(&p.contract, "citation_key")?;
     let id = field(&report, "report_id").context("Bridge report has no report_id")?;
-    if report["schema"] != 1
+    if !matches!(report["schema"].as_u64(), Some(1 | 2))
         || report["citation_key"] != key
         || id.len() != 66
         || !id.starts_with("r-")
@@ -5065,6 +5065,7 @@ fn verify_bridge_report(p: &Prepared, report_path: &str, plan: &Value) -> Result
     if id != format!("r-{}", canon::content_hash(&report, &["report_id", "created_at"])) {
         bail!("the Bridge report `{id}` does not match its own content");
     }
+    crate::bridge::validate_model_refs(&report)?;
     let proposals = report["proposals"]
         .as_array()
         .context("Bridge report is missing its proposals")?;
@@ -7172,6 +7173,7 @@ fn bridge_facts(units: &[Value]) -> Result<Value> {
     let report_id = result["artifacts"]["report"]["path"]
         .as_str()
         .and_then(|path| util::read_json(path).ok())
+        .filter(|report| matches!(report["schema"].as_u64(), Some(1 | 2)))
         .and_then(|report| report["report_id"].as_str().map(str::to_string));
     Ok(json!({
         "report_id": report_id,

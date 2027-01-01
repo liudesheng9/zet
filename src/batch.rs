@@ -577,6 +577,7 @@ fn owned_paragraph(
     current: &str,
     changes: &mut crate::link_index::Changes,
     cache: &mut BTreeMap<String, crate::artifact::ArtifactStatus>,
+    gate_cache: &mut crate::gate::GateCache,
 ) -> Result<(Value, bool)> {
     for key in args
         .as_object()
@@ -728,7 +729,7 @@ fn owned_paragraph(
         };
         written.replace_range(range, &inserted);
         crate::archive::require_artifacts_tx(conn, Some(&card.text), &written, Some(cache))?;
-        accepted = crate::gate::check_proposed(
+        accepted = crate::gate::check_proposed_cached(
             conn,
             &crate::gate::Candidate::edit(
                 &card,
@@ -740,13 +741,14 @@ fn owned_paragraph(
                 card.hub_level,
                 card.form,
             ),
+            Some(gate_cache),
         )?;
         let (card_title, is_restatement) = crate::card_title_meta(&written)?;
         let card_id = crate::coord::card_id_of_row(conn, card.row_id)?;
         crate::coord::collect_card_trees(conn, &card_id, changes.dirty_trees_mut())?;
         conn.execute(
-            "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3 WHERE row_id=?4",
-            rusqlite::params![written, card_title, is_restatement, card.row_id],
+            "UPDATE cards SET text=?1, card_title=?2, is_restatement=?3, verified_quotes=?4 WHERE row_id=?5",
+            rusqlite::params![written, card_title, is_restatement, accepted.verified_quotes_json(), card.row_id],
         )?;
     } else {
         crate::gate::validate_level_and_form(card.level, card.form)?;
@@ -898,6 +900,7 @@ pub(crate) fn apply_with_patience(
     scope: &mut crate::scope::WriteScope,
     edit_patience: Duration,
 ) -> Result<Value> {
+    let restricted = args.get("restrict_allow").map(parse_restrict_allow).transpose()?;
     let preview = match args.get("preview") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -952,10 +955,11 @@ pub(crate) fn apply_with_patience(
             .as_str()
             .is_some_and(is_structural_item)
     });
-    let track_moves = needs_confirm
-        || items
-            .iter()
-            .any(|item| item["tool"] == "create_successor" && side_before(&item["arguments"]));
+    let track_moves = restricted.is_none()
+        && (needs_confirm
+            || items
+                .iter()
+                .any(|item| item["tool"] == "create_successor" && side_before(&item["arguments"])));
     let scoped_preview = preview
         && !track_moves
         && items.iter().all(|item| {
@@ -964,7 +968,7 @@ pub(crate) fn apply_with_patience(
                 Some("edit_card" | "create_successor" | "create_connection_card")
             )
         });
-    if needs_confirm && sequence {
+    if restricted.is_none() && needs_confirm && sequence {
         bail!(
             "tree operations (move_card, insert_card, delete_card) go in `items`, at most 64 per batch, not in `preview_items`"
         );
@@ -1021,7 +1025,7 @@ pub(crate) fn apply_with_patience(
     scope.bind(&tx)?;
     let archive_revision = crate::link_index::revision(&tx)?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS applied_ops(op_key TEXT NOT NULL PRIMARY KEY, request_hash TEXT NOT NULL, result_json TEXT NOT NULL, committed_at TEXT NOT NULL)")?;
-    let plan_hash = if needs_confirm {
+    let plan_hash = if restricted.is_none() && needs_confirm {
         Some(plan_hash(archive_revision, items)?)
     } else {
         None
@@ -1039,6 +1043,7 @@ pub(crate) fn apply_with_patience(
         track_moves,
         needs_confirm,
         scope,
+        restricted.as_ref(),
         scoped_preview.then_some(&mut touched_card_ids),
     );
     let preview_fks = if preview && !scoped_preview {
@@ -1106,6 +1111,20 @@ pub(crate) fn apply_with_patience(
             Ok(value)
         }
     }
+}
+
+fn parse_restrict_allow(value: &Value) -> Result<crate::scope::RestrictedEdit> {
+    let ids = value.as_array().context("restrict_allow must be an array of Card IDs")?;
+    let mut restricted = crate::scope::RestrictedEdit::empty();
+    for id in ids {
+        let id = id.as_str()
+            .filter(|id| crate::coord::is_uuid(id))
+            .context("restrict_allow entries must be canonical Card UUID strings")?;
+        if !restricted.insert(id.to_string()) {
+            bail!("restrict_allow contains duplicate Card ID `{id}`");
+        }
+    }
+    Ok(restricted)
 }
 
 fn has_receipt(conn: &rusqlite::Connection, op_key: &str) -> Result<bool> {
@@ -1304,12 +1323,14 @@ fn simulate(
     track_moves: bool,
     needs_confirm: bool,
     scope: &mut crate::scope::WriteScope,
+    restricted: Option<&crate::scope::RestrictedEdit>,
     mut touched_card_ids: Option<&mut Vec<String>>,
 ) -> Result<Simulated> {
     let mut follow = track_moves.then(|| Follow::start(tx, items)).transpose()?;
     let mut changes = crate::link_index::Changes::default();
     // Preview savepoints can roll back Card writes, but the edit lock holds throughout the batch.
     let mut artifact_cache = BTreeMap::new();
+    let mut gate_cache = crate::gate::GateCache::default();
     let mut gone = BTreeSet::new();
     let (mut replayed, mut written) = (0usize, 0usize);
     let mut made = BTreeSet::new();
@@ -1427,22 +1448,20 @@ fn simulate(
                 missing.into_iter().next().expect("a missing reference")
             );
         }
-        let canonical = request(tool, &normalized.value)?;
-        let request_hash = if legacy && needs_confirm {
-            // The old structural format recorded only the canonical request.
-            hash(&json!({"request":canonical}))
-        } else {
-            let bindings = if legacy { &historical_refs } else { &ref_ids };
-            let resolved = resolve(&canonical, bindings, chunk_start).checked()?;
-            hash(&json!({"request":canonical,"resolved":resolved}))
-        };
         let replay = prior.is_some();
-        let verified = if !replay && (tree_dispatch || shifting) {
-            verified_drafts(tx, &drafts)?
-        } else {
-            BTreeMap::new()
-        };
         let run = |conn: &rusqlite::Connection, changes: &mut crate::link_index::Changes| {
+            if !replay && let Some(restricted) = restricted {
+                restricted.check(conn, scope, tool, &arguments)?;
+            }
+            let canonical = request(tool, &normalized.value)?;
+            let request_hash = if legacy && needs_confirm {
+                // The old structural format recorded only the canonical request.
+                hash(&json!({"request":canonical}))
+            } else {
+                let bindings = if legacy { &historical_refs } else { &ref_ids };
+                let resolved = resolve(&canonical, bindings, chunk_start).checked()?;
+                hash(&json!({"request":canonical,"resolved":resolved}))
+            };
             if let Some(prior) = prior {
                 let matches = prior.request_hash == request_hash
                     || (sequence && !legacy && {
@@ -1467,6 +1486,11 @@ fn simulate(
                     coord: None,
                 });
             }
+            let verified = if tree_dispatch || shifting {
+                verified_drafts(conn, &drafts)?
+            } else {
+                BTreeMap::new()
+            };
             apply_item(
                 conn,
                 root,
@@ -1484,15 +1508,16 @@ fn simulate(
                 verified,
                 preview,
                 &mut artifact_cache,
+                &mut gate_cache,
             )
         };
         let outcome = if preview {
             let savepoint = tx.savepoint()?;
-            let mut trial = changes.clone();
-            match run(&savepoint, &mut trial) {
+            let mut item_changes = crate::link_index::Changes::preview_item();
+            match run(&savepoint, &mut item_changes) {
                 Ok(outcome) => {
                     savepoint.commit()?;
-                    changes = trial;
+                    changes.merge(item_changes);
                     Ok(outcome)
                 }
                 Err(error) => {
@@ -1513,6 +1538,18 @@ fn simulate(
                 let address = result["address"]
                     .as_str()
                     .context("stored operation result missing address")?;
+                if wrote {
+                    if tree_dispatch
+                        || shifting
+                        || is_connection_batch_tool(tool)
+                        || is_identity_delete(tool, raw)
+                    {
+                        // A structural write can refile Cards or rewrite a Term table in any book.
+                        gate_cache.clear();
+                    } else {
+                        gate_cache.invalidate_anchor(address);
+                    }
+                }
                 let card_id = result["card_id"].as_str();
                 let created = tool.starts_with("create") || tool == "insert_card";
                 if replay {
@@ -1637,7 +1674,8 @@ fn simulate(
                         if let Some(live) = receipt_address(tx, &result)? {
                             // Replay can resolve references for other items. Growing the Card still
                             // requires this connection to have scope for the original create.
-                            if created
+                            if restricted.is_none()
+                                && created
                                 && (!replay
                                     || replay_scope_args(tx, tool, raw, &result, &refs)?
                                         .is_some_and(|arguments| {
@@ -1740,7 +1778,7 @@ fn simulate(
             }
         }
     }
-    if needs_confirm && replayed > 0 && written > 0 {
+    if restricted.is_none() && needs_confirm && replayed > 0 && written > 0 {
         bail!(
             "a tree-operation batch replays completely or not at all: {replayed} item(s) replayed and {written} item(s) are new; send the original batch, or new operation keys"
         );
@@ -1826,12 +1864,18 @@ fn simulate(
             .collect::<Vec<_>>();
         let lock = crate::tree_lock::LockView::read(tx, Some(&rows))?;
         for card in previewed.values() {
-            cards.push(crate::read::text_facts(
+            let mut entry = crate::read::text_facts(
                 tx,
                 card,
                 &lock,
                 crate::read::TermLinks::Raw,
-            )?);
+            )?;
+            if card.card_type == crate::CardType::Term
+                && let Some(quotes) = crate::archive::read_verified_quotes(tx, card.row_id)?
+            {
+                entry["verified_quotes"] = quotes;
+            }
+            cards.push(entry);
         }
     }
     Ok(Simulated {
@@ -1864,6 +1908,7 @@ fn apply_item(
     verified: BTreeMap<&str, &Draft>,
     preview: bool,
     artifact_cache: &mut BTreeMap<String, crate::artifact::ArtifactStatus>,
+    gate_cache: &mut crate::gate::GateCache,
 ) -> Result<ItemOutcome> {
     let _rewrites = scope.rewrite_guard(tool);
     scope.check(conn, tool, &arguments, made)?;
@@ -1966,6 +2011,7 @@ fn apply_item(
                 before.as_deref().expect("edit base"),
                 changes,
                 artifact_cache,
+                gate_cache,
             )?
         } else {
             if tool == "edit_card" {
@@ -1975,9 +2021,14 @@ fn apply_item(
                 fields.remove("base_fingerprint");
                 fields.remove("base_receipt");
             }
-            crate::ops::write_card_as_into_cached(
-                conn, access, tool, &arguments, Some(&mut *changes), Some(artifact_cache),
-            )?
+            let mut write = || crate::ops::write_card_as_into_cached(
+                conn, access, tool, &arguments, Some(&mut *changes), Some(&mut *artifact_cache),
+            );
+            if tool == "create_successor" && side_before(&arguments) {
+                write()?
+            } else {
+                gate_cache.with_writer(write)?
+            }
         };
         if wrote && track_moves && result.get("moved").is_none() {
             let at = result["address"]

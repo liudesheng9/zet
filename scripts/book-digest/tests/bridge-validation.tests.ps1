@@ -108,7 +108,7 @@ $conflict=@{schema=1;plan_id=$plan.plan_id;job='br-003';sources=@(@{source='0/1'
 )})}
 Save (Join-Path $conflictWork 'out\br-003.json') $conflict
 $report=Compile @('-Step','report','-Staging',$scratch,'-Work',$conflictWork,'-CitationKey','New2026')
-$published=Get-Content -LiteralPath (Join-Path $conflictWork 'proposals.json') -Raw|ConvertFrom-Json -AsHashtable -DateKind String
+$published=Get-Content -LiteralPath $report.report_path -Raw|ConvertFrom-Json -AsHashtable -DateKind String
 Assert (@($published.proposals|Where-Object source -CEQ '0/1').Count -eq 0 -and $report.status -ceq 'partial') 'competing sentences for the same directed pair publish neither executable proposal'
 $missingWork=Join-Path $scratch 'missing';New-Item -ItemType Directory -Force $missingWork,(Join-Path $missingWork 'out')|Out-Null
 Copy-Item -LiteralPath $planFile -Destination (Join-Path $missingWork 'plan.json')

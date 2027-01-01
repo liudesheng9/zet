@@ -160,6 +160,132 @@ fn item(n: usize, tool: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn restrict_allow_checks_live_ids_in_addition_to_the_session_scope() {
+    let scratch = ScratchBox::up();
+    let mut open = seeded(&scratch);
+    let list = scratch.list_file("restricted.allow.txt", &[]);
+    let beneath = scratch.list_file("restricted.beneath.txt", &["Smith2024/1"]);
+    let mut writer = scratch.mcp(&["--allow", &list, "--beneath", &beneath]);
+    let created = writer.ok("apply_batch", json!({"items":[
+        item(10, "create_successor", json!({"at":"Smith2024/1","kind":"side","title":"旁注"})),
+    ]}));
+    let made = &created["results"][0]["result"];
+    let edit = item(11, "edit_card", json!({
+        "at":made["address"],"base_receipt":"run/unit/1/apply/item-10","body":"补充证据。"
+    }));
+    let anchor = open.ok("get_card", json!({"at":"Smith2024/1"}));
+    let edit_anchor = item(12, "edit_card", json!({
+        "at":"Smith2024/1","base_fingerprint":"0","body":"补充证据。"
+    }));
+    for session in [&mut open, &mut writer] {
+        let draft = session.ok("apply_batch", json!({
+            "preview":true, "restrict_allow":[anchor["card_id"]], "items":[
+                edit.clone(),
+                item(13, "create_successor", json!({"at":"Smith2024/1","title":"新一章"})),
+                item(14, "delete_card", json!({"at":made["address"]})),
+                item(15, "set_card_surface", json!({"at":made["address"],"style_id":null}))
+            ]
+        }));
+        assert_eq!(draft["complete"], false);
+        assert_eq!(draft["refusals"].as_array().unwrap().len(), 4);
+        for (i, tool) in ["edit_card", "create_successor", "delete_card", "set_card_surface"].into_iter().enumerate() {
+            let reason = if i == 0 { "restricted_card" } else { "restricted_tool" };
+            assert_refused(&draft["refusals"][i]["refusal"], tool, reason);
+        }
+    }
+    assert_refused(&open.refused("apply_batch", json!({
+        "restrict_allow":[], "items":[edit_anchor]
+    })), "edit_card", "restricted_card");
+    assert_refused(&open.refused("apply_batch", json!({
+        "restrict_allow":[anchor["card_id"]], "items":[
+            item(16, "move_card", json!({"at":made["address"],"after":"Smith2024/1"}))
+        ]
+    })), "move_card", "restricted_tool");
+    let mut read_only = scratch.mcp(&["--allow", &scratch.list_file("restricted.empty.txt", &[])]);
+    assert_refused(&read_only.refused("apply_batch", json!({
+        "restrict_allow":[made["card_id"]], "items":[edit.clone()]
+    })), "edit_card", "not_listed");
+
+    let allowed = writer.ok("apply_batch", json!({
+        "restrict_allow":[made["card_id"]], "items":[edit]
+    }));
+    assert_eq!(allowed["results"][0]["result"]["card_id"], made["card_id"]);
+}
+
+#[test]
+fn restrict_allow_requires_unique_canonical_uuid_strings() {
+    let scratch = ScratchBox::up();
+    let mut open = seeded(&scratch);
+    let id = open.ok("get_card", json!({"at":"Smith2024/1"}))["card_id"].clone();
+    for invalid in [
+        json!(null), json!("Smith2024/1"), json!([42]), json!(["Smith2024/1"]),
+        json!(["A1234567-0000-0000-0000-000000000000"]), json!([id, id]),
+    ] {
+        let refusal = open.refused("apply_batch", json!({
+            "restrict_allow":invalid, "items":[
+                item(20, "create_successor", json!({"at":"Smith2024/1","title":"新一章"}))
+            ]
+        }));
+        assert!(refusal["error"].as_str().unwrap().contains("restrict_allow"), "{refusal}");
+    }
+}
+
+#[test]
+fn restrict_allow_does_not_follow_a_reused_address() {
+    let scratch = ScratchBox::up();
+    let mut open = seeded(&scratch);
+    let old = open.ok("get_card", json!({"at":"Smith2024/1"}))["card_id"].clone();
+    open.ok("delete_card", json!({"at":"Smith2024/1","confirm":"delete"}));
+    let created = open.ok("apply_batch", json!({"items":[
+        item(30, "create_successor", json!({"at":"Smith2024","title":"替代卡"}))
+    ]}));
+    let card = &created["results"][0]["result"];
+    assert_eq!(card["address"], "Smith2024/1");
+    assert_ne!(card["card_id"], old);
+    let refusal = open.refused("apply_batch", json!({
+        "restrict_allow":[old], "items":[item(31, "edit_card", json!({
+            "at":card["address"],"base_receipt":"run/unit/1/apply/item-30","body":"替代卡正文。"
+        }))]
+    }));
+    assert_refused(&refusal, "edit_card", "restricted_card");
+}
+
+#[test]
+fn a_restricted_replay_restores_the_binding_without_granting_write_scope() {
+    let scratch = ScratchBox::up();
+    let mut open = seeded(&scratch);
+    let allowed = open.ok("get_card", json!({"at":"Smith2024/1"}))["card_id"].clone();
+    let list = scratch.list_file("restricted.replay.txt", &["Smith2024/1"]);
+    let create = item(40, "create_successor", json!({"at":"Smith2024/1","title":"第二章"}));
+    let committed = scratch.mcp(&["--allow", &list]).ok("apply_batch", json!({"items":[create]}));
+    let mut resumed = scratch.mcp(&["--allow", &list]);
+    let edit = item(41, "edit_card", json!({
+        "at":"@@i40","base_receipt":"run/unit/1/apply/item-40","body":"续写。"
+    }));
+    let draft = resumed.ok("apply_batch", json!({
+        "preview":true, "restrict_allow":[allowed], "items":[create, edit]
+    }));
+    assert_eq!(draft["results"][0]["replayed"], true);
+    assert_eq!(draft["results"][0]["result"], committed["results"][0]["result"]);
+    assert_refused(&draft["refusals"][0]["refusal"], "edit_card", "restricted_card");
+    assert_eq!(draft["blocked"], json!([]));
+
+    let failure = resumed.refused("apply_batch", json!({
+        "restrict_allow":[allowed], "items":[create, edit]
+    }));
+    assert_refused(&failure, "edit_card", "restricted_card");
+    assert_eq!(failure["item"]["index"], 1);
+
+    let replay = resumed.ok("apply_batch", json!({"restrict_allow":[], "items":[create]}));
+    assert_eq!(replay["results"][0]["replayed"], true);
+    assert_eq!(replay["results"][0]["result"], committed["results"][0]["result"]);
+    let at = &replay["results"][0]["result"]["address"];
+    assert_refused(&resumed.refused("edit_card", json!({"at":at,"body":"续写。"})),
+        "edit_card", "not_listed");
+    assert_eq!(open.ok("get_card", json!({"at":at}))["body"], "");
+}
+
+#[test]
 fn every_batch_item_is_checked_and_a_refused_batch_stores_nothing() {
     let scratch = ScratchBox::up();
     let mut open = seeded(&scratch);

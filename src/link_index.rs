@@ -411,9 +411,55 @@ pub(crate) struct Changes {
     sources: BTreeSet<String>,
     /// Sources whose chart rows still need to be checked against their stored bodies.
     rewritten_chart_sources: BTreeSet<String>,
+    /// Preview items defer effects on earlier items until their savepoint commits.
+    prior_effects: Option<Vec<PriorEffect>>,
+}
+
+#[derive(Clone)]
+enum PriorEffect {
+    Rename(BTreeMap<String, String>),
+    ChartSynced(String),
 }
 
 impl Changes {
+    pub(crate) fn preview_item() -> Self {
+        Self { prior_effects: Some(Vec::new()), ..Self::default() }
+    }
+
+    pub(crate) fn merge(&mut self, item: Self) {
+        for effect in item.prior_effects.into_iter().flatten() {
+            match effect {
+                PriorEffect::Rename(mapping) => self.remap_pending(&mapping),
+                PriorEffect::ChartSynced(address) => {
+                    self.rewritten_chart_sources.remove(&address);
+                }
+            }
+        }
+        self.affected.extend(item.affected);
+        self.sources.extend(item.sources);
+        self.rewritten_chart_sources.extend(item.rewritten_chart_sources);
+        self.dirty_trees.ids.extend(item.dirty_trees.ids);
+        self.dirty_trees.all |= item.dirty_trees.all;
+        self.dirty_trees.connection_list |= item.dirty_trees.connection_list;
+    }
+
+    fn remap_pending(&mut self, mapping: &BTreeMap<String, String>) {
+        for addresses in [&mut self.affected, &mut self.sources, &mut self.rewritten_chart_sources] {
+            // Remove all old addresses before inserting any destinations (including swaps).
+            let moved: Vec<_> = mapping.iter()
+                .filter_map(|(old, new)| addresses.remove(old).then(|| new.clone()))
+                .collect();
+            addresses.extend(moved);
+        }
+    }
+
+    fn chart_synced(&mut self, address: &str) {
+        self.rewritten_chart_sources.remove(address);
+        if let Some(effects) = &mut self.prior_effects {
+            effects.push(PriorEffect::ChartSynced(address.to_string()));
+        }
+    }
+
     pub(crate) fn dirty_trees_mut(&mut self) -> &mut DirtyTrees {
         &mut self.dirty_trees
     }
@@ -446,7 +492,7 @@ impl Changes {
         }
         if charts_ready(conn) {
             sync_chart_source(conn, &card)?;
-            self.rewritten_chart_sources.remove(at);
+            self.chart_synced(at);
         }
         Ok(())
     }
@@ -496,7 +542,7 @@ impl Changes {
                 conn.execute("DELETE FROM chart_links WHERE source=?1", [at])?;
             }
             self.sources.insert(at.clone());
-            self.rewritten_chart_sources.remove(at);
+            self.chart_synced(at);
         }
         Ok(())
     }
@@ -509,9 +555,10 @@ impl Changes {
             return Ok(());
         }
         let through = |at: &String| mapping.get(at).cloned().unwrap_or_else(|| at.clone());
-        self.affected = self.affected.iter().map(through).collect();
-        self.sources = self.sources.iter().map(through).collect();
-        self.rewritten_chart_sources = self.rewritten_chart_sources.iter().map(through).collect();
+        self.remap_pending(mapping);
+        if let Some(effects) = &mut self.prior_effects {
+            effects.push(PriorEffect::Rename(mapping.clone()));
+        }
         for old in mapping.keys() {
             for row in source_rows(conn, old)? {
                 self.affected.insert(through(&row.2));
@@ -654,8 +701,36 @@ pub(crate) fn validate(conn: &Connection, body: &str, old_body: Option<&str>) ->
 }
 
 fn refresh_reverse(conn: &Connection, affected: &BTreeSet<String>) -> Result<usize> {
+    if affected.is_empty() {
+        return Ok(0);
+    }
+    // The Link index migration can rebuild before archive startup adds title metadata.
+    let mut sources = match conn.prepare_cached(
+        "SELECT DISTINCT l.source, CASE WHEN l.kind = 'term' THEN 1 ELSE 0 END AS term, c.card_title
+         FROM links l
+         JOIN cards c ON (c.location=l.source OR c.citation_key=l.source)
+         WHERE l.target=?1 ORDER BY l.source, term",
+    ) {
+        Ok(sources) => sources,
+        Err(error) => {
+            let has_title_column: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'card_title')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_title_column {
+                return Err(error.into());
+            }
+            conn.prepare_cached(
+                "SELECT DISTINCT l.source, CASE WHEN l.kind = 'term' THEN 1 ELSE 0 END AS term, NULL AS card_title
+                 FROM links l
+                 JOIN cards c ON (c.location=l.source OR c.citation_key=l.source)
+                 WHERE l.target=?1 ORDER BY l.source, term",
+            )?
+        }
+    };
     let mut changed = 0;
-    let mut titles = std::collections::HashMap::<String, String>::new();
+    let mut titles = HashMap::<String, String>::new();
     let mut done = BTreeSet::new();
     for target in affected {
         // A target spelled with a promoted Card's handle refreshes the Card at its current address.
@@ -670,29 +745,31 @@ fn refresh_reverse(conn: &Connection, affected: &BTreeSet<String>) -> Result<usi
         };
         // One row per (source, form): ordinary Reverse links and Term uses are separate sections,
         // and a source that writes both forms to one target appears once in each (S11, #153).
-        let mut sources = conn.prepare_cached(
-            "SELECT DISTINCT l.source, CASE WHEN l.kind = 'term' THEN 1 ELSE 0 END AS term
-             FROM links l
-             JOIN cards c ON (c.location=l.source OR c.citation_key=l.source)
-             WHERE l.target=?1 ORDER BY l.source, term",
-        )?;
-        let mut rows = BTreeSet::new();
+        let mut rows = BTreeMap::new();
         for spelling in crate::coord::spellings(conn, &address)? {
             for row in sources.query_map([&spelling], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, Option<String>>(2)?,
+                ))
             })? {
-                rows.insert(row?);
+                let (source, is_term, card_title) = row?;
+                rows.entry((source, is_term)).or_insert(card_title);
             }
         }
         let mut ordinary = Vec::new();
         let mut term_uses = Vec::new();
-        for (address, is_term) in rows {
+        for ((address, is_term), card_title) in rows {
             // A refresh rewrites only generated sections, so a source's title stays put for the
-            // whole call: read and parse each source once.
+            // whole call. Parse the source text only when its cached title is missing.
             let title = match titles.get(&address) {
                 Some(title) => title.clone(),
                 None => {
-                    let title = crate::parse_card_text(&crate::load_card(conn, &address)?.text)?.title;
+                    let title = match card_title {
+                        Some(title) => title,
+                        None => crate::parse_card_text(&crate::load_card(conn, &address)?.text)?.title,
+                    };
                     titles.insert(address.clone(), title.clone());
                     title
                 }
@@ -956,6 +1033,97 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n\n");
         format!("# {title}\n\n{title}的正文。\n\n{body}\n")
+    }
+
+    #[test]
+    fn refresh_reverse_preserves_sections_with_cached_and_legacy_titles() {
+        thread_local! {
+            static STATEMENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        fn trace(sql: &str) {
+            STATEMENTS.with_borrow_mut(|statements| statements.push(sql.to_owned()));
+        }
+
+        let temp = archive(true);
+        let mut conn = crate::open_db(temp.path()).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cards(location, is_topic, is_lit, text, card_title) VALUES
+                ('9/0', 1, 0, '# Root', 'Root'),
+                ('9/1', 0, 0, '# Target', 'Target'),
+                ('9/3', 0, 0, '# Legacy source #', 'Legacy source'),
+                ('9/2', 0, 0, '# Cached source', 'Cached source');
+             UPDATE cards SET card_title = NULL WHERE location = '9/3';",
+        )
+        .unwrap();
+        crate::coord::sync_raw_seeded_cards_for_test(&conn).unwrap();
+        let target_id = crate::coord::card_id_of(&conn, "9/1").unwrap();
+        conn.execute(
+            "INSERT INTO card_handles(handle, card_id, origin_tree_id, local_seq)
+             VALUES('~7#4', ?1, '~7', 4)",
+            [&target_id],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO links(source, ord, target, kind) VALUES
+                ('9/3', 0, '9/1', NULL), ('9/3', 1, '9/1', 'term'),
+                ('9/2', 0, '9/1', NULL), ('9/2', 1, '~7#4', NULL),
+                ('9/2', 2, '9/1', 'term'), ('9/2', 3, '~7#4', 'term'),
+                ('9/2', 4, '9/1', NULL);",
+        )
+        .unwrap();
+
+        let affected = BTreeSet::from(["9/1".to_owned(), "~7#4".to_owned()]);
+        conn.trace(Some(trace));
+        let changed = refresh_reverse(&conn, &affected);
+        conn.trace(None);
+        assert_eq!(changed.unwrap(), 1);
+        let statements = STATEMENTS.with_borrow_mut(std::mem::take);
+        let body_reads = statements
+            .iter()
+            .filter(|sql| sql.contains("bibtex, text, workspace, card_type"))
+            .collect::<Vec<_>>();
+        assert_eq!(body_reads.len(), 2, "{statements:?}");
+        assert!(body_reads[0].contains("WHERE location = '9/1' OR citation_key = '9/1'"));
+        assert!(body_reads[1].contains("WHERE location = '9/3' OR citation_key = '9/3'"));
+
+        let target = crate::load_card(&conn, "9/1").unwrap();
+        assert_eq!(
+            stored_reverse(&target.text),
+            Some(concat!(
+                "## Reverse links\n\n- [[9/2]] Cached source\n- [[9/3]] Legacy source\n",
+                "\n## Term uses\n\n- [[9/2]] Cached source\n- [[9/3]] Legacy source\n",
+            )),
+        );
+    }
+
+    #[test]
+    fn link_index_migration_refreshes_reverse_before_title_column_exists() {
+        let temp = archive(false);
+        let root = temp.path();
+        let (target, _) = ops::create_topic(root, OWNER, Workspace::Agent, "# Target\n").unwrap();
+        ops::create_topic(
+            root,
+            OWNER,
+            Workspace::Agent,
+            &format!("# Legacy source\n\n[[{target}]]\n"),
+        )
+        .unwrap();
+        let mut conn = crate::open_db(root).unwrap();
+        let expected = crate::load_card(&conn, &target).unwrap().text;
+        assert!(expected.contains("## Reverse links"));
+        let cleared = crate::card::with_reverse_section(&expected, "").unwrap();
+        conn.execute(
+            "UPDATE cards SET text = ?1 WHERE location = ?2",
+            params![cleared, target],
+        )
+        .unwrap();
+        conn.execute_batch("ALTER TABLE cards DROP COLUMN card_title;")
+            .unwrap();
+
+        ensure_on_conn(root, &mut conn).unwrap();
+
+        assert_eq!(crate::load_card(&conn, &target).unwrap().text, expected);
     }
 
     /// Two Topic trees and one Literature tree with Side branches, Direct chains, cross-tree Links,

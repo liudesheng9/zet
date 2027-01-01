@@ -517,8 +517,8 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
     return;
   }}
   const reply = await ask(msg);
-  if (tool === 'get_cards' && cfg.mode === 'return_locked' && reply.result?.content?.[0]?.text) {{
-    const body = JSON.parse(reply.result.content[0].text);
+  if (tool === 'get_cards' && cfg.mode === 'return_locked' && (reply.result?.structuredContent || reply.result?.content?.[0]?.text)) {{
+    const body = reply.result.structuredContent || JSON.parse(reply.result.content[0].text);
     if (Array.isArray(body.cards) && body.cards[0]?.address === 'Guard2025') {{
       body.cards[0].lock = {{ lock_id: 99, tree: 'Guard2025', since: '2026-01-01T00:00:00Z' }};
       reply.result.content[0].text = JSON.stringify(body);

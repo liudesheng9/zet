@@ -1143,8 +1143,8 @@ fn published_body(paper: &Paper, head: &str) -> String {
 // --- the legacy list's metadata-only retype -----------------------------------------------------
 
 /// The first publication's metadata-only retype of a legacy `术语表` Idea Card (R0336, S21-AC01):
-/// one `edit_card` that changes the Card type and nothing else. The authored title, body, Links,
-/// address and row identity stay byte for byte, and the gate checks the retyped Card as a list.
+/// one `edit_card` that sets the Card type and any verified quote provenance. The authored title,
+/// body, Links, address and row identity stay byte for byte.
 fn retype_item(compiled: &Compiled, list: &ListRead, scan: &Scan) -> Result<Option<Value>> {
     if list.card_type == "term" {
         return Ok(None);
@@ -1156,6 +1156,8 @@ fn retype_item(compiled: &Compiled, list: &ListRead, scan: &Scan) -> Result<Opti
         bail!("the Term list `{address}` cannot be read for its retype; run -Step apply again");
     }
     let hash = &compiled.plan_hash;
+    let mut arguments = json!({"at": address, "type": "term", "base_fingerprint": base});
+    compiled.attach_verified_quotes(&list.body, &mut arguments)?;
     Ok(Some(json!({
         "op_key": format!(
             "term-cards-{}/{}/{}/apply/list",
@@ -1165,7 +1167,7 @@ fn retype_item(compiled: &Compiled, list: &ListRead, scan: &Scan) -> Result<Opti
         ),
         "client_ref": "list",
         "tool": "edit_card",
-        "arguments": {"at": address, "type": "term", "base_fingerprint": base},
+        "arguments": arguments,
     })))
 }
 
@@ -1340,7 +1342,7 @@ fn chain_items(
             )
         };
         let body = paper.body.replace(HEAD_REFERENCE, &format!("@@{head_ref}"));
-        let arguments = json!({
+        let mut arguments = json!({
             "at": at,
             "kind": kind,
             "type": "term",
@@ -1348,6 +1350,8 @@ fn chain_items(
             "title": paper.title,
             "body": body,
         });
+        compiled.attach_verified_quotes(&body, &mut arguments)
+            .map_err(|error| blocked(format!("{error:#}")))?;
         items.push(json!({
             "op_key": format!("{run}/{unit}/{revision}/apply/{key}"),
             "client_ref": client_ref,
@@ -1692,8 +1696,7 @@ fn send_batch(zt: &mut Zt, items: &[Value]) -> Result<Reply> {
                 || json!({"error": "refused", "message": message}),
             )));
         }
-        let text = zt_check::mcp::reply_text(&reply);
-        value = serde_json::from_str(&text)
+        value = zt_check::mcp::reply_json(&reply)
             .context("incomplete identified batch: the answer is not JSON")?;
         match (&value["applied"], value["confirm"].as_str()) {
             (Value::Bool(false), Some(hash)) if arguments.get("confirm").is_none() => {
@@ -2272,6 +2275,7 @@ mod tests {
             work: "D:\\work\\term-cards".to_string(),
             plan_hash: "a".repeat(64),
             revision: 2,
+            quote_sections: std::cell::OnceCell::new(),
         }
     }
 

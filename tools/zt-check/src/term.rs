@@ -961,6 +961,55 @@ pub fn parse_template(body: &str) -> Template {
     template
 }
 
+/// Standalone authored book quotes, with zero-based body line numbers. Match the
+/// rendered section heading and keep each quote's interior byte-for-byte.
+pub fn book_quote_lines(body: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut in_section = false;
+    let mut display = false;
+    let mut fences = crate::text::fenced_code_ranges(body).into_iter().peekable();
+    let mut offset = 0;
+    body.split_inclusive('\n').enumerate().filter_map(move |(index, raw)| {
+        let start = offset;
+        offset += raw.len();
+        while fences.peek().is_some_and(|range| range.end <= start) {
+            fences.next();
+        }
+        if fences.peek().is_some_and(|range| range.contains(&start))
+            || raw.starts_with("    ") || raw.starts_with('\t')
+        {
+            return None;
+        }
+        let line = raw.trim();
+        if line == "$$" {
+            display = !display;
+        } else if !display {
+            let heading = line.trim_start_matches('#');
+            if heading.len() != line.len()
+                && (heading.is_empty() || heading.starts_with(char::is_whitespace))
+            {
+                in_section = line == "## 书中的说法";
+            } else if in_section {
+                let quote = line.strip_prefix('「')?.strip_suffix('」')?;
+                if !quote.trim().is_empty() {
+                    return Some((index, quote));
+                }
+            }
+        }
+        None
+    })
+}
+
+/// The exact text bound by one structurally valid provenance record.
+pub fn verified_quote_text(entry: &Value) -> Option<&str> {
+    if entry.as_object()?.len() != 3 {
+        return None;
+    }
+    let quote = entry["quote"].as_str().filter(|quote| !quote.trim().is_empty())?;
+    entry["section"].as_str().filter(|section| !section.trim().is_empty())?;
+    let digest = entry["source_sha256"].as_str()?;
+    (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(quote)
+}
+
 /// The canonical section name of one `##` heading. A derivation heading is `推导：<claim>`.
 fn section_name(heading: &str) -> Option<String> {
     if heading == "推导" || heading.starts_with("推导：") {

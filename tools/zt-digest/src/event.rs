@@ -26,7 +26,7 @@ pub(crate) mod layer;
 use crate::args::Args;
 use crate::ps::{self, CiMap};
 use crate::util;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use layer::{Ctx, First, Layer, Spec, get_field, int_of, prop, supports};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -54,6 +54,109 @@ static SPEC: Spec = Spec {
 };
 
 const FIELDS: &[&str] = &["title", "time", "place", "actors", "course", "section", "role"];
+
+pub(super) const INDEX_GUIDANCE: &str = "先用只读的 event-index.md 按事件名称、别名、时间和参与者查重。同一事件已存在时，将可合并的卡片地址填入 `existing`。仅当索引与原文无法判定是否为同一事件时，才用 `search_cards` 做有针对性的只读检索。";
+
+pub(super) fn indexed_instructions(doc: &str) -> String {
+    if let Some((before, after)) = doc.split_once("- 一个事件只写一次。")
+        && let Some((_, output)) = after.split_once("## 你的输出")
+    {
+        let updated = format!("{before}- 一个事件只写一次。{INDEX_GUIDANCE}\n\n## 你的输出{output}");
+        if let Some((heading, body)) = updated.split_once("\n\n") {
+            return format!("{heading}\n\nOwner: Xingtong Chen\n\n{body}");
+        }
+        return updated;
+    }
+    format!("Owner: Xingtong Chen\n\n{INDEX_GUIDANCE}\n\n{doc}")
+}
+
+pub(super) fn index_cards(zt: &mut crate::zt::Zt) -> Result<(u64, Vec<Value>)> {
+    util::retry_changing_view(true, &[0, 0], |_| {}, || {
+        let catalogue = zt.call("export_titles", json!({"zone":"literature"}))?;
+        let titles = catalogue["titles"].as_array().context("event title export omitted titles")?;
+        let revision = catalogue["archive_revision"].as_u64().context("event title export omitted its revision")?;
+        if catalogue["complete"] != true || catalogue["count"].as_u64() != Some(titles.len() as u64) {
+            bail!("incomplete event title export");
+        }
+        let addresses = titles.iter().filter(|row| row["type"] == "event")
+            .map(|row| row["address"].as_str().map(str::to_owned).context("event title export omitted an address"))
+            .collect::<Result<Vec<_>>>()?;
+        if addresses.is_empty() {
+            return Ok((revision, Vec::new()));
+        }
+        let read = zt.cards(&addresses, "text")?;
+        if read.archive_revision != revision {
+            bail!("changing read view while freezing the Event Card index");
+        }
+        let cards = read.cards;
+        for (at, card) in addresses.iter().zip(&cards) {
+            if card["address"] != at.as_str() || card["type"] != "event" || !card["body"].is_string() {
+                bail!("incomplete frozen Event Card read for `{at}`");
+            }
+        }
+        Ok((revision, cards))
+    })
+}
+
+fn normalized_event_text(text: &str) -> String {
+    let folded: String = text.chars().map(|ch| match ch {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(u32::from(ch) - 0xfee0).unwrap_or(ch),
+        _ => ch,
+    }).collect();
+    folded.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+pub(super) fn render_event_index(key: &str, revision: u64, cards: &[Value]) -> String {
+    let mut rows: Vec<_> = cards.iter().filter(|card| card["type"] == "event").collect();
+    rows.sort_by(|a, b| a["address"].as_str().cmp(&b["address"].as_str()));
+    let mut index = format!("# Event Card index for {key}\n\nOwner: Xingtong Chen\n\nFrozen Literature archive revision {revision}.\n\n");
+    if rows.is_empty() {
+        index.push_str("No existing Event Cards were present at this revision.\n");
+    }
+    for card in rows {
+        let at = card["address"].as_str().unwrap_or_default();
+        let title = card["title"].as_str().unwrap_or_default().trim();
+        let body = card["body"].as_str().unwrap_or_default();
+        let mut date = "";
+        let mut actors = "";
+        let mut course = "";
+        let mut aliases: Vec<String> = match &card["aliases"] {
+            Value::Array(items) => items.iter().filter_map(Value::as_str).map(normalized_event_text).collect(),
+            Value::String(text) => vec![normalized_event_text(text)],
+            _ => Vec::new(),
+        };
+        for line in body.lines() {
+            if let Some((label, value)) = line.trim().trim_start_matches('*').split_once(['：', ':']) {
+                let value = value.trim_start_matches('*').trim();
+                match normalized_event_text(label.trim_matches('*')).as_str() {
+                    "时间" | "日期" | "date" => date = value,
+                    "参与者" | "actors" => actors = value,
+                    "经过" | "summary" => course = value,
+                    "别名" | "别称" | "又称" | "alias" | "aliases" => {
+                        aliases.extend(value.split(['、', '，', ',', '；', ';']).map(normalized_event_text));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let name = normalized_event_text(title);
+        aliases.retain(|alias| !alias.is_empty() && *alias != name);
+        aliases.sort();
+        aliases.dedup();
+        let date = normalized_event_text(date).replace(" 年", "年").replace(" 月", "月").replace(" 日", "日");
+        let actors = actors.split(['、', '，', ',', '；', ';']).map(normalized_event_text).filter(|actor| !actor.is_empty()).collect::<Vec<_>>();
+        let summary = if course.is_empty() {
+            body.lines().find(|line| !line.trim().is_empty() && !line.contains(['：', ':'])).unwrap_or(title)
+        } else {
+            course
+        };
+        let summary = crate::snapshot::cut(summary.trim(), 180);
+        let workspace = card["workspace"].as_str().unwrap_or_default();
+        index.push_str(&format!("- `{at}` {title} ({workspace})\n  - Name: {name}\n  - Date: {date}\n  - Actors: {}\n  - Aliases: {}\n  - Summary: {summary}\n",
+            actors.join(" / "), aliases.join(" / ")));
+    }
+    index
+}
 
 /// `Get-EventBody`: the fixed labels the E2 rule checks, then the evidence role.
 pub(crate) fn event_body(key: &str, e: &Value) -> String {
@@ -247,6 +350,25 @@ mod tests {
     fn an_event_body_has_the_labels() {
         let e = json!({ "time": "1926 年", "place": "美国", "actors": "通用汽车", "course": "收购。", "section": "§1", "role": "本事件例示 [[K/1]]。" });
         assert_eq!(event_body("K", &e), "时间：1926 年\n地点：美国\n参与者：通用汽车\n经过：收购。\n来源：[[K]] §1\n\n证据作用：本事件例示 [[K/1]]。");
+    }
+
+    #[test]
+    fn event_index_normalizes_identity_fields_and_summarizes_event_cards() {
+        let cards = [
+            json!({"address":"Other/1|e","title":"ＧＭ    Acquisition","workspace":"agent","type":"event",
+                "body":"时间：１９２６ 年\n参与者：General   Motors、Fisher Body\n别名：ＧＭ  Deal、gm deal\n经过：GM acquired Fisher Body.\n来源：[[Other]] §1",
+                "aliases":["ＦＩＳＨＥＲ deal"]}),
+            json!({"address":"Book/1|b","title":"Another event","type":"event","body":"经过：An event described in this book."}),
+            json!({"address":"Book/1","title":"Skip this idea","type":"idea"}),
+        ];
+        let index = render_event_index("Book", 17, &cards);
+        assert!(index.contains("Owner: Xingtong Chen") && index.contains("revision 17"));
+        assert!(index.contains("Name: gm acquisition") && index.contains("Date: 1926年"));
+        assert!(index.contains("Actors: general motors / fisher body"));
+        assert!(index.contains("Aliases: fisher deal / gm deal"));
+        assert!(index.contains("Summary: GM acquired Fisher Body."));
+        assert!(index.find("Book/1|b").unwrap() < index.find("Other/1|e").unwrap());
+        assert!(!index.contains("Skip this idea"));
     }
 
     #[test]

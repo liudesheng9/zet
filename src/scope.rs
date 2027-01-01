@@ -177,6 +177,55 @@ pub(crate) struct WriteScope {
     declared_beneath: Option<BTreeSet<String>>,
 }
 
+/// The per-batch edit restriction adds a live identity check to the connection's Write scope.
+pub(crate) struct RestrictedEdit {
+    allowed_ids: BTreeSet<String>,
+}
+
+impl RestrictedEdit {
+    pub(crate) fn empty() -> Self {
+        Self { allowed_ids: BTreeSet::new() }
+    }
+
+    pub(crate) fn insert(&mut self, card_id: String) -> bool {
+        self.allowed_ids.insert(card_id)
+    }
+
+    pub(crate) fn check(
+        &self,
+        conn: &Connection,
+        scope: &WriteScope,
+        tool: &str,
+        args: &Value,
+    ) -> Result<()> {
+        if tool != "edit_card" {
+            let target = ["at", "before", "from", "tree", "card_id"]
+                .iter()
+                .find_map(|field| args.get(*field).and_then(Value::as_str))
+                .unwrap_or_default();
+            return Err(scope.refuse(
+                tool,
+                target,
+                "restricted_tool",
+                "restrict_allow permits only new edit_card items".to_string(),
+            ));
+        }
+        let at = args["at"].as_str().context("missing edit at")?;
+        if !self.allowed_ids.is_empty()
+            && let Some(address) = coord::canonical(conn, at)?
+            && self.allowed_ids.contains(&coord::card_id_of(conn, &address)?)
+        {
+            return Ok(());
+        }
+        Err(scope.refuse(
+            tool,
+            at,
+            "restricted_card",
+            format!("restrict_allow does not include the live Card ID at `{at}`"),
+        ))
+    }
+}
+
 impl Default for WriteScope {
     fn default() -> Self {
         Self {

@@ -310,6 +310,169 @@ fn math_draft_with_unlisted_symbols() -> Value {
 }
 
 #[test]
+fn grouped_precheck_collapses_only_file_parse_errors() {
+    let zt = zt_with_term_table();
+    let mut mcp = zt.mcp();
+    let table = TABLE.replace(
+        "\n\n来源：",
+        "\n| 约束 | — | 选择的条件 | §3 |\n| 反应 | — | 条件变化后的选择 | §4 |\n| 权利 | — | 行动的许可 | §5 |\n\n来源：",
+    );
+    mcp.call("edit_card", json!({"at": "testbook2026/1|a", "body": table}));
+    let holder = tempfile::tempdir().unwrap();
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let stage = staged.to_str().unwrap();
+    ok_json(&zt.digest(&[
+        "term-cards", "-Step", "plan", "-Staging", stage, "-PerJob", "2",
+    ]), "plan");
+    // The first job is the math row. The remaining four concept rows form two jobs.
+    std::fs::write(work(&staged).join("out/t002.json"), "\u{feff}{bad").unwrap();
+    std::fs::write(work(&staged).join("out/t004.json"), "{\"terms\":[").unwrap();
+    let mut math = math_draft();
+    math["explanation"] = json!([
+        "状态已经确定；参与者继续行动。",
+        "参与者被要求改变选择。",
+        "每个人都权衡收益。"
+    ]);
+    write_output(&staged, "t001", &[math]);
+    let precheck = zt.digest(&[
+        "term-cards", "-Step", "precheck", "-Staging", stage, "-Jobs", "t001,t002,t004",
+    ]);
+    let lines = fault_lines(&precheck);
+    assert_eq!(precheck.status.code(), Some(0));
+    assert_eq!(fault_count(&lines), 4, "{lines:#?}");
+    assert!(lines.iter().any(|line| line.starts_with("t002 json_parse rows r002-r003: ")), "{lines:#?}");
+    assert!(lines.iter().any(|line| line.starts_with("t004 json_parse rows r004-r005: ")), "{lines:#?}");
+    assert!(!lines.iter().any(|line| line.contains(" missing ")), "{lines:#?}");
+    for rule in ["R3", "R4"] {
+        assert!(lines.iter().any(|line| line.starts_with(&format!("t001/r001 {rule} "))), "{lines:#?}");
+    }
+
+    let checked = ok_json(&zt.digest(&[
+        "term-cards", "-Step", "check", "-Staging", stage, "-Jobs", "t002,t004",
+    ]), "check");
+    for job in checked["jobs"].as_array().unwrap() {
+        let artifact: Value = serde_json::from_str(
+            &std::fs::read_to_string(job["check"].as_str().unwrap()).unwrap(),
+        ).unwrap();
+        assert_eq!(artifact["ok"], false);
+        assert_eq!(artifact["missing"].as_array().unwrap().len(), 2);
+        for row in artifact["terms"].as_array().unwrap() {
+            assert_eq!(row["status"], "missing");
+            assert!(row["draft_sha256"].is_null() && row["render_sha256"].is_null());
+        }
+    }
+
+    std::fs::write(work(&staged).join("out/t002.json"), "\u{feff} \n").unwrap();
+    let empty = zt.digest(&[
+        "term-cards", "-Step", "precheck", "-Staging", stage, "-Jobs", "t002",
+    ]);
+    let lines = fault_lines(&empty);
+    assert_eq!(empty.status.code(), Some(0));
+    assert_eq!(fault_count(&lines), 2, "{lines:#?}");
+    assert!(lines.iter().all(|line| !line.contains(" json_parse ")), "{lines:#?}");
+}
+
+#[test]
+fn precheck_uses_staged_quote_bytes_instead_of_writer_provenance() {
+    let zt = zt_with_term_table();
+    let holder = tempfile::tempdir().unwrap();
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let stage = staged.to_str().unwrap();
+    let quote = format!("{}被作者列为必要条件。", "甲".repeat(41));
+    std::fs::write(staged.join("sections/s02.md"), format!("\u{feff}{quote}\n")).unwrap();
+    ok_json(&zt.digest(&["term-cards", "-Step", "plan", "-Staging", stage]), "plan");
+    let mut math = math_draft();
+    math["book_definition"]["quote"] = json!(quote);
+    let precheck = |draft| {
+        write_output(&staged, "t001", &[draft]);
+        let output = zt.digest(&[
+            "term-cards", "-Step", "precheck", "-Staging", stage, "-Jobs", "t001",
+        ]);
+        assert_eq!(output.status.code(), Some(0));
+        fault_lines(&output)
+    };
+    let lines = precheck(math.clone());
+    assert_eq!(fault_count(&lines), 0, "{lines:#?}");
+    let altered = quote.replace("必要", "充分");
+    math["book_definition"]["quote"] = json!(altered);
+    let lines = precheck(math.clone());
+    assert_eq!(fault_count(&lines), 1, "{lines:#?}");
+    assert!(lines.iter().any(|line| line.starts_with("t001/r001 schema book_definition.quote: ")), "{lines:#?}");
+    math["verified_quotes"] = json!([{
+        "quote": altered, "section": "s02.md", "source_sha256": "a".repeat(64)
+    }]);
+    let lines = precheck(math);
+    assert!(lines.iter().any(|line| line.starts_with("t001/r001 schema ") && line.contains("verified_quotes")), "{lines:#?}");
+}
+
+#[test]
+fn short_fabricated_and_altered_quotes_block_precheck_readiness_and_audit() {
+    let zt = zt_with_term_table();
+    let holder = tempfile::tempdir().unwrap();
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let stage = staged.to_str().unwrap();
+    let genuine = "企业将收益存入统一账户。";
+    std::fs::write(staged.join("sections/s02.md"), format!("\u{feff}{genuine}\n")).unwrap();
+    ok_json(&zt.digest(&["term-cards", "-Step", "plan", "-Staging", stage]), "plan");
+
+    let mut mcp = zt.mcp();
+    let address = mcp.call("create_successor", json!({
+        "at": "testbook2026/1|a", "kind": "side", "type": "term", "term": "均衡",
+        "title": "均衡", "body": format!("## 书中的说法\n\n「{genuine}」"),
+    }));
+    let address = address["address"].as_str().unwrap();
+    let audit = || {
+        ok_json(&zt.digest(&[
+            "audit", "-Out", stage, "-CitationKey", "testbook2026", "-SkipModels",
+        ]), "audit");
+        std::fs::read_to_string(staged.join("audit-faults.txt")).unwrap()
+    };
+    assert!(!audit().contains(&format!("{address} book_quote ")));
+
+    for quote in ["企业每月重新计算成本。", "企业将收益存入同一账户。"] {
+        let mut draft = math_draft();
+        draft["book_definition"]["quote"] = json!(quote);
+        write_output(&staged, "t001", &[draft]);
+        let precheck = zt.digest(&[
+            "term-cards", "-Step", "precheck", "-Staging", stage, "-Jobs", "t001",
+        ]);
+        let lines = fault_lines(&precheck);
+        assert_eq!(precheck.status.code(), Some(0));
+        assert_eq!(fault_count(&lines), 1, "{quote}: {lines:#?}");
+        assert!(lines[0].starts_with("t001/r001 schema book_definition.quote: "), "{lines:#?}");
+
+        let checked = ok_json(&zt.digest(&[
+            "term-cards", "-Step", "check", "-Staging", stage, "-Jobs", "t001",
+        ]), "check");
+        assert_eq!(checked["jobs"][0]["faults"], 1, "{checked}");
+        assert_eq!(checked["terms"][0]["status"], "needs_fix", "{checked}");
+        let artifact: Value = serde_json::from_str(
+            &std::fs::read_to_string(checked["jobs"][0]["check"].as_str().unwrap()).unwrap(),
+        ).unwrap();
+        assert_eq!(artifact["ok"], false);
+        assert_eq!(artifact["terms"][0]["blocking"], 1);
+        assert_eq!(artifact["terms"][0]["schema_faults"][0]["path"], "book_definition.quote");
+        let readiness: Value = serde_json::from_str(
+            &std::fs::read_to_string(work(&staged).join("check/readiness.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(readiness["terms"][0]["status"], "needs_fix", "{readiness}");
+
+        mcp.call("edit_card", json!({
+            "at": address, "body": format!("## 书中的说法\n\n「{quote}」"),
+        }));
+        let faults = audit();
+        assert!(faults.lines().any(|line| line.starts_with(&format!("{address} book_quote "))), "{faults}");
+        for rule in ["R2", "R3", "R4", "R5", "R7"] {
+            assert!(!faults.lines().any(|line| line.starts_with(&format!("{address} {rule} "))), "{faults}");
+        }
+        let report: Value = serde_json::from_str(
+            &std::fs::read_to_string(staged.join("audit.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(report["books"][0]["style"]["by_rule"]["book_quote"], 1, "{report}");
+    }
+}
+
+#[test]
 fn precheck_summarizes_advisory_t4_keys_while_check_keeps_each_diagnostic() {
     let zt = zt_with_term_table();
     let holder = tempfile::tempdir().expect("work");

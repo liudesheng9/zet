@@ -12,6 +12,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::io::{self, Write};
 use std::sync::LazyLock;
 
 /// The line end of `AppendLine`, `WriteAllLines`, and `ConvertTo-Json` (Environment.NewLine).
@@ -25,129 +26,150 @@ static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{M}").unwrap());
 
 // --- JSON, as ConvertTo-Json writes it ----------------------------------------------------------
 
-fn escape_into(out: &mut String, text: &str) {
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || c == '\u{85}' || c == '\u{2028}' || c == '\u{2029}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+/// Write a JSON string using Newtonsoft's escapes, copying unescaped UTF-8 in runs.
+pub(crate) fn write_escaped_str<W: Write>(out: &mut W, text: &str) -> io::Result<()> {
+    out.write_all(b"\"")?;
+    let mut start = 0;
+    for (index, ch) in text.char_indices() {
+        let escape: &[u8] = match ch {
+            '"' => br#"\""#,
+            '\\' => br"\\",
+            '\n' => br"\n",
+            '\r' => br"\r",
+            '\t' => br"\t",
+            '\u{8}' => br"\b",
+            '\u{c}' => br"\f",
+            c if (c as u32) < 0x20 || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}') => {
+                out.write_all(&text.as_bytes()[start..index])?;
+                write!(out, "\\u{:04x}", c as u32)?;
+                start = index + c.len_utf8();
+                continue;
             }
-            c => out.push(c),
-        }
+            _ => continue,
+        };
+        out.write_all(&text.as_bytes()[start..index])?;
+        out.write_all(escape)?;
+        start = index + ch.len_utf8();
     }
-    out.push('"');
+    out.write_all(&text.as_bytes()[start..])?;
+    out.write_all(b"\"")
 }
 
 /// A double as .NET's round-trip format writes it, with Newtonsoft's `.0` for a whole number.
 pub fn dotnet_double(f: f64) -> String {
+    let mut out = Vec::new();
+    write_double(&mut out, f).expect("writing a double to a Vec cannot fail");
+    String::from_utf8(out).expect("double formatting produces ASCII")
+}
+
+fn write_double<W: Write>(out: &mut W, f: f64) -> io::Result<()> {
     if f.is_nan() {
-        return "NaN".into();
+        return out.write_all(b"NaN");
     }
     if f.is_infinite() {
-        return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        return out.write_all(if f > 0.0 { b"Infinity" } else { b"-Infinity" });
     }
     if f == 0.0 {
-        return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return out.write_all(if f.is_sign_negative() { b"-0.0" } else { b"0.0" });
     }
+
+    // The shortest round-trip digits, with either a short fixed-point placement or an exponent.
+    let mut scratch = [0; 64];
+    let mut formatted = io::Cursor::new(&mut scratch[..]);
     let exponent = f.abs().log10().floor() as i32;
-    if !(-5..15).contains(&exponent) {
-        // 1.2345678901234568E+17, 1E-07
-        let sci = format!("{f:e}");
-        let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let scientific = !(-5..15).contains(&exponent);
+    if scientific {
+        write!(formatted, "{f:e}")?;
+    } else {
+        write!(formatted, "{f}")?;
+    }
+    let len = formatted.position() as usize;
+    let text = std::str::from_utf8(&scratch[..len]).expect("double formatting produces ASCII");
+
+    if scientific {
+        let (mantissa, exp) = text.split_once('e').unwrap_or((text, "0"));
         let exp: i32 = exp.parse().unwrap_or(0);
         let sign = if exp < 0 { '-' } else { '+' };
-        return format!("{mantissa}E{sign}{:02}", exp.abs());
-    }
-    let text = format!("{f}");
-    if text.contains('.') { text } else { format!("{text}.0") }
-}
-
-fn number(n: &serde_json::Number) -> String {
-    if n.is_f64() { dotnet_double(n.as_f64().unwrap_or(0.0)) } else { n.to_string() }
-}
-
-fn write_value(out: &mut String, value: &Value, pretty: bool, indent: usize) {
-    let pad = |out: &mut String, n: usize| {
-        for _ in 0..n {
-            out.push_str("  ");
+        write!(out, "{mantissa}E{sign}{:02}", exp.abs())
+    } else {
+        out.write_all(text.as_bytes())?;
+        if !text.contains('.') {
+            out.write_all(b".0")?;
         }
+        Ok(())
+    }
+}
+
+pub(crate) fn write_number<W: Write>(out: &mut W, n: &serde_json::Number) -> io::Result<()> {
+    if n.is_f64() {
+        write_double(out, n.as_f64().unwrap_or(0.0))
+    } else {
+        write!(out, "{n}")
+    }
+}
+
+fn write_value<W: Write>(out: &mut W, value: &Value, pretty: bool, indent: usize) -> io::Result<()> {
+    let line = |out: &mut W, n: usize| -> io::Result<()> {
+        if pretty {
+            out.write_all(NL.as_bytes())?;
+            for _ in 0..n {
+                out.write_all(b"  ")?;
+            }
+        }
+        Ok(())
     };
     match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&number(n)),
-        Value::String(s) => escape_into(out, s),
+        Value::Null => out.write_all(b"null"),
+        Value::Bool(b) => out.write_all(if *b { b"true" } else { b"false" }),
+        Value::Number(n) => write_number(out, n),
+        Value::String(s) => write_escaped_str(out, s),
         Value::Array(list) => {
-            if list.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push('[');
+            out.write_all(b"[")?;
             for (i, item) in list.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_all(b",")?;
                 }
-                if pretty {
-                    out.push_str(NL);
-                    pad(out, indent + 1);
-                }
-                write_value(out, item, pretty, indent + 1);
+                line(out, indent + 1)?;
+                write_value(out, item, pretty, indent + 1)?;
             }
-            if pretty {
-                out.push_str(NL);
-                pad(out, indent);
+            if !list.is_empty() {
+                line(out, indent)?;
             }
-            out.push(']');
+            out.write_all(b"]")
         }
         Value::Object(map) => {
-            if map.is_empty() {
-                out.push_str("{}");
-                return;
-            }
-            out.push('{');
+            out.write_all(b"{")?;
             for (i, (key, item)) in map.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_all(b",")?;
                 }
-                if pretty {
-                    out.push_str(NL);
-                    pad(out, indent + 1);
-                }
-                escape_into(out, key);
-                out.push(':');
-                if pretty {
-                    out.push(' ');
-                }
-                write_value(out, item, pretty, indent + 1);
+                line(out, indent + 1)?;
+                write_escaped_str(out, key)?;
+                out.write_all(if pretty { b": " } else { b":" })?;
+                write_value(out, item, pretty, indent + 1)?;
             }
-            if pretty {
-                out.push_str(NL);
-                pad(out, indent);
+            if !map.is_empty() {
+                line(out, indent)?;
             }
-            out.push('}');
+            out.write_all(b"}")
         }
     }
 }
 
-/// `ConvertTo-Json` (indented, two spaces, Environment.NewLine).
-pub fn json_pretty(value: &Value) -> String {
-    let mut out = String::new();
-    write_value(&mut out, value, true, 0);
-    out
+fn json_text(value: &Value, pretty: bool) -> String {
+    let mut out = Vec::new();
+    write_value(&mut out, value, pretty, 0).expect("writing JSON to a Vec cannot fail");
+    String::from_utf8(out).expect("JSON writer emits UTF-8")
 }
 
-/// `ConvertTo-Json -Compress`.
+/// ConvertTo-Json (indented, two spaces, Environment.NewLine).
+pub fn json_pretty(value: &Value) -> String {
+    json_text(value, true)
+}
+
+/// ConvertTo-Json -Compress.
 pub fn json_compact(value: &Value) -> String {
-    let mut out = String::new();
-    write_value(&mut out, value, false, 0);
-    out
+    json_text(value, false)
 }
 
 /// JSON text as `ConvertFrom-Json` reads it: a BOM and surrounding white space are ignored;

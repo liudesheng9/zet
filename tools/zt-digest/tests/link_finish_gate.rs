@@ -95,6 +95,10 @@ impl Zt {
     }
 
     fn digest(&self, args: &[&str]) -> Output {
+        self.digest_with_env(args, &[])
+    }
+
+    fn digest_with_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
         let program = std::env::var("ZT_TEST_DIGEST")
             .unwrap_or_else(|_| env!("CARGO_BIN_EXE_zt-digest").to_string());
         Command::new(program)
@@ -102,6 +106,7 @@ impl Zt {
             .env("ZT_CONFIG_DIR", &self.config)
             .env("ZT_GUI_PORT", "0")
             .env("ZT_CHECK_ZT", &self.program)
+            .envs(envs.iter().copied())
             .output()
             .expect("run zt-digest")
     }
@@ -197,6 +202,76 @@ impl Drop for Mcp {
 
 fn write_json(path: &Path, value: &Value) {
     std::fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn scoped_card_cycle_and_link_preparation_skip_global_title_exports() {
+    let zt = Zt::new(zt_program().expect("zt binary on PATH or ZT_TEST_ZT"));
+    let mut mcp = zt.mcp();
+    let root = zt._dir.path();
+    for key in ["ScopedBook", "PeerBook", "UnrelatedBook"] {
+        mcp.call("create_literature", json!({"bibtex":format!("@book{{{key},title={{{key}}}}}")}));
+    }
+    for tree in ["ScopedBook", "PeerBook"] {
+        mcp.call("create_successor", json!({"at":tree,"kind":"direct","title":"金融约束"}));
+    }
+    mcp.call("create_successor", json!({"at":"ScopedBook/1","kind":"side","title":"融资约束限制设备投入",
+        "body":"融资成本决定设备投入。贷款条件收紧时，企业减少设备购置。设备投资下降限制下一期产能。来源：[[ScopedBook/1]]"}));
+    mcp.call("create_successor", json!({"at":"PeerBook/1","kind":"side","title":"信用市场限制企业投资",
+        "body":"依据 [[ScopedBook/1|a]]：贷款收紧减少设备支出。企业因此缩小投资规模。"}));
+
+    let seam = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/book-digest/tests/seam-zt-mcp.cmd")
+        .canonicalize().unwrap();
+    let path = std::env::join_paths(std::iter::once(zt.program.parent().unwrap().to_owned())
+        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
+    let trace = root.join("scoped-tools.jsonl");
+    let run = |args: &[&str]| {
+        let output = zt.digest_with_env(args, &[
+            ("PATH", path.to_str().unwrap()),
+            ("ZT_CHECK_ZT", seam.to_str().unwrap()),
+            ("ZT_TRACE_TOOLS", trace.to_str().unwrap()),
+            ("ZT_FAIL_EXPORT_TITLES", "1"),
+        ]);
+        assert!(output.status.success(), "{args:?}\n{}\n{}", String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr));
+    };
+    let read = |path: &Path| -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
+    let work = root.join("cards");
+    let work_arg = work.to_str().unwrap();
+    run(&["card", "-Step", "plan", "-Work", work_arg, "-Book", "ScopedBook", "-NoOrphans"]);
+    let before = read(&work.join("before/audit-cards.json"));
+    let target = before.as_array().unwrap().iter().find(|card| card["address"] == "ScopedBook/1|a").unwrap();
+    assert_eq!(target["category"], "idea");
+    assert_eq!(target["inbound"], json!(["PeerBook/1|a"]));
+    assert_eq!(target["inbound_kinded"], 1);
+    let state = read(&work.join("state.json"));
+    let catalogue = std::fs::read_to_string(state["known_addresses"]["path"].as_str().unwrap()).unwrap();
+    assert!(catalogue.lines().any(|at| at == "UnrelatedBook"));
+    assert!(!before.as_array().unwrap().iter().any(|card| card["tree"] == "UnrelatedBook"));
+
+    mcp.call("edit_card", json!({"at":"ScopedBook/1|a","title":"贷款约束限制设备投入"}));
+    run(&["card", "-Step", "check", "-Work", work_arg, "-NoOrphans"]);
+    let after = read(&work.join("after/audit.json"));
+    assert_eq!(after["orphan_check"]["changed_cards"], json!(["ScopedBook/1|a"]));
+    assert_eq!(read(&work.join("state.json"))["known_addresses"], state["known_addresses"]);
+    assert!(!work.join("after/audit-addresses.txt").exists());
+
+    let stage = root.join("link-prepared");
+    std::fs::create_dir(&stage).unwrap();
+    write_json(&stage.join("manifest.json"), &json!({"citation_key":"ScopedBook","groups":[
+        {"n":1,"id":"g01","anchor":"ScopedBook/1","headings":[],"sections":[]}
+    ]}));
+    std::fs::write(stage.join("owned-g01.txt"), "ScopedBook/1|a\n").unwrap();
+    run(&["prepare-link", "-Staging", stage.to_str().unwrap(), "-Brief"]);
+    assert!(stage.join("link-gap-g01.json").is_file());
+    let tools: Vec<Value> = std::fs::read_to_string(trace).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(tools.iter().filter(|row| row["tool"] == "book_card_audit_inputs").count(), 2);
+    assert_eq!(tools.iter().filter(|row| row["tool"] == "export_corpus").count(), 1);
+    assert!(tools.iter().all(|row| row["tool"] != "export_titles"));
+    assert!(tools.iter().filter(|row| row["tool"] == "get_cards")
+        .all(|row| row["address_count"].as_u64().is_some_and(|count| count <= 2)));
 }
 
 #[test]

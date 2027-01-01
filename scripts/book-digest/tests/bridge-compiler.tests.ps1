@@ -29,9 +29,29 @@ function Compile($arguments) {
     try { $result = $lines[-1] | ConvertFrom-Json -AsHashtable -DateKind String } catch { throw "compiler returned no final JSON: $($lines -join ' | ')" }
     $result
 }
+# Give each apply scenario its own report generation and journal while sharing the frozen plan.
+function Copy-BridgeReport([string]$Work, $Plan, $Report) {
+    $reportDir = Join-Path $Work "reports\$($Report.report_id)"
+    New-Item -ItemType Directory -Force -Path $reportDir, (Join-Path $Work 'tmp') | Out-Null
+    $reportFile = Join-Path $reportDir 'proposals.json'
+    Copy-Item -LiteralPath $Report.report_path -Destination $reportFile
+    $stateFile = Join-Path $reportDir 'state.json'
+    if ($Report.state_path -and (Test-Path -LiteralPath $Report.state_path)) {
+        Copy-Item -LiteralPath $Report.state_path -Destination $stateFile
+    }
+    $pointer = @{
+        plan_id = $Plan.plan_id
+        plan_path = $Plan.plan_path
+        report_id = $Report.report_id
+        report_path = $reportFile
+        state_path = $stateFile
+        history = @()
+    }
+    [IO.File]::WriteAllText((Join-Path $Work 'current.json'), (ConvertTo-Json -InputObject $pointer), [Text.UTF8Encoding]::new($false))
+}
 # Publication writes an empty apply journal (P2-D6). Before an accepted apply it records no selection, attempt or outcome.
 function Journal-Empty($report) {
-    $file = Join-Path $staging "bridge\reports\$($report.report_id)\state.json"
+    $file = $report.state_path
     if (-not (Test-Path -LiteralPath $file)) { return $false }
     $s = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     $s.report_id -ceq $report.report_id -and @($s.attempts).Count -eq 0 -and $s.outcomes.Count -eq 0 -and @($s.accepted.new).Count -eq 0 -and @($s.accepted.earlier).Count -eq 0
@@ -51,9 +71,9 @@ try {
     )
     $source = $made[4]; $target = $made[5]
     $before = @(Invoke-Zt @(@{ tool='get_card'; arguments=@{at=$source} }, @{tool='get_card';arguments=@{at=$target}}))
-    $result = Compile @('-Step','plan','-Staging',$staging,'-CitationKey','New2026','-MaxSources',1,'-Candidates',1)
-    Assert ($CompilerExit -eq 0 -and $result.ok -and @($result.jobs).Count -eq 1) "an existing book produces one bounded candidate job without old section files ($($result | ConvertTo-Json -Depth 5 -Compress))"
-    $plan = Get-Content -LiteralPath (Join-Path $staging 'bridge\plan.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
+    $planned = Compile @('-Step','plan','-Staging',$staging,'-CitationKey','New2026','-MaxSources',1,'-Candidates',1)
+    Assert ($CompilerExit -eq 0 -and $planned.ok -and @($planned.jobs).Count -eq 1) "an existing book produces one bounded candidate job without old section files ($($planned | ConvertTo-Json -Depth 5 -Compress))"
+    $plan = Get-Content -LiteralPath $planned.plan_path -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
     Assert ($plan.sources[0].address -ceq $source -and $plan.sources[0].candidates[0].address -ceq $target -and $plan.cards[$source].fingerprint -match '^sha256:[a-f0-9]{64}$') 'the plan freezes the selected source and eligible earlier-book target'
     $after = @(Invoke-Zt @(@{ tool='get_card'; arguments=@{at=$source} }, @{tool='get_card';arguments=@{at=$target}}))
     Assert ($before[0].body -ceq $after[0].body -and $before[1].body -ceq $after[1].body) 'planning changes no Card body'
@@ -65,7 +85,7 @@ try {
     )
     $termWork = Join-Path $staging 'term-bridge'
     $result = Compile @('-Step','plan','-Staging',$staging,'-Work',$termWork,'-CitationKey','New2026','-MaxSources',1,'-Candidates',1)
-    $termPlan = Get-Content -LiteralPath (Join-Path $termWork 'plan.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
+    $termPlan = Get-Content -LiteralPath $result.plan_path -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
     Assert (@($termPlan.sources[0].candidates | Where-Object { $_.address -ceq $termCards[1] -and 'term' -cin $_.via }).Count -eq 1) 'a book term in the source adds a target beyond the similarity candidate'
     Assert (-not @($termPlan.sources[0].candidates | Where-Object { $_.address -ceq $termCards[2] }).Count) 'a book term that the source does not use offers no target (term matches are per source)'
     $termAnswer=@{schema=1;plan_id=$termPlan.plan_id;job='br-001';sources=@(@{source=$source;none='';bridges=@(
@@ -85,11 +105,14 @@ try {
     $resume=Compile @('-Step','plan','-Staging',$staging,'-CitationKey','New2026','-MaxSources',1,'-Candidates',1)
     Assert ($resume.plan_id -ceq $plan.plan_id -and @($resume.jobs).Count -eq 0) 'resuming a checked judge answer retains its snapshot and dispatches no completed job'
 
-    $result = Compile @('-Step','report','-Staging',$staging,'-CitationKey','New2026')
-    Assert ($CompilerExit -eq 0 -and $result.ok -and $result.report_id -match '^r-[a-f0-9]{64}$' -and $result.counts.proposals -eq 1) "a checked answer becomes an identified read-only review report ($($result | ConvertTo-Json -Compress))"
-    $publishedFile = Join-Path $staging 'bridge\proposals.json'
+    $report = Compile @('-Step','report','-Staging',$staging,'-CitationKey','New2026')
+    Assert ($CompilerExit -eq 0 -and $report.ok -and $report.report_id -match '^r-[a-f0-9]{64}$' -and $report.counts.proposals -eq 1) "a checked answer becomes an identified read-only review report ($($report | ConvertTo-Json -Compress))"
+    $publishedFile = $report.report_path
     $published = Get-Content -LiteralPath $publishedFile -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
     Assert ($published.proposals[0].id -ceq 'b001' -and $published.proposals[0].sentence -ceq $sentence -and $published.cards[$target].body -ceq $before[1].body) 'published review data retains exact text and self-contained endpoint snapshots'
+    $pointer = Get-Content -LiteralPath (Join-Path $staging 'bridge\current.json') -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+    Assert ($plan.schema -eq 2 -and $published.schema -eq 2 -and $pointer.plan_path -ceq $planned.plan_path -and $pointer.report_path -ceq $publishedFile) 'current.json selects the canonical schema 2 plan and report'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $staging 'bridge\plan.json')) -and -not (Test-Path -LiteralPath (Join-Path $staging 'bridge\proposals.json'))) 'schema 2 publishes no root plan or report copy'
 
     $publishedHash = (Get-FileHash -LiteralPath $publishedFile -Algorithm SHA256).Hash
     $goodAnswer = ConvertTo-Json -InputObject $answer -Depth 15 -Compress
@@ -123,8 +146,15 @@ try {
     Write-Cards @(@{tool='edit_card';arguments=@{at=$target;title=$before[1].title}},@{tool='create_successor';arguments=@{at=$target;kind='side';title='另一张卡引用旧卡';body="来源：[[$target]]"}})|Out-Null
     $reverseOnly=Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001')
     Assert ($reverseOnly.ok -and $reverseOnly.outcomes[0].status -ceq 'ready') 'generated Reverse-link and inbound-count churn does not invalidate a reviewed endpoint'
-    $linkedWork=Join-Path $staging 'externally-linked';New-Item -ItemType Directory -Force $linkedWork,(Join-Path $linkedWork 'tmp')|Out-Null
-    Copy-Item -LiteralPath $publishedFile -Destination (Join-Path $linkedWork 'proposals.json')
+    # Copy the published journals before the main apply records any attempts.
+    $linkedWork=Join-Path $staging 'externally-linked'
+    Copy-BridgeReport $linkedWork $planned $report
+    $faultWork=Join-Path $staging 'written-review'
+    Copy-BridgeReport $faultWork $planned $report
+    $raceWork=Join-Path $staging 'race-review'
+    Copy-BridgeReport $raceWork $planned $report
+    $movedWork=Join-Path $staging 'moved-review'
+    Copy-BridgeReport $movedWork $planned $report
     $externalBody=$before[0].body+"`n`n对照 [[$target]]：这是另一位作者留下的独立说明。"
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$externalBody}})|Out-Null
     $linked=Compile @('-Step','apply','-Staging',$staging,'-Work',$linkedWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
@@ -132,21 +162,21 @@ try {
     Assert ($linked.ok -and $linked.outcomes[0].status -ceq 'already_linked' -and $preserved.body -ceq $externalBody -and -not $linked.changed_carriers.Count) 'an external existing Link preserves its prose and is not claimed as an applied explanation'
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}})|Out-Null
     $preview = Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001')
-    Assert ($CompilerExit -eq 0 -and $preview.ok -and $preview.preview -and $preview.outcomes[0].status -ceq 'ready' -and (Journal-Empty $published)) "an identified accepted selection can be previewed without recording apply state ($($preview | ConvertTo-Json -Depth 5 -Compress))"
+    Assert ($CompilerExit -eq 0 -and $preview.ok -and $preview.preview -and $preview.outcomes[0].status -ceq 'ready' -and (Journal-Empty $report)) "an identified accepted selection can be previewed without recording apply state ($($preview | ConvertTo-Json -Depth 5 -Compress))"
     foreach($bad in @(@{report='r-other';ids='b001'},@{report=$published.report_id;ids='b999'},@{report=$published.report_id;ids='b001,b001'},@{report=$published.report_id;ids='true'})){
         $denied=Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$bad.report,'-Accept',$bad.ids,'-Apply')
-        Assert ($CompilerExit -eq 1 -and -not $denied.ok -and (Journal-Empty $published)) "invalid report or selection $($bad.ids) records nothing in the apply journal"
+        Assert ($CompilerExit -eq 1 -and -not $denied.ok -and (Journal-Empty $report)) "invalid report or selection $($bad.ids) records nothing in the apply journal"
     }
     $held=[IO.File]::Open((Join-Path $staging 'bridge\apply.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     try{$contended=Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
-        Assert ($CompilerExit -eq 1 -and -not $contended.ok -and (Journal-Empty $published)) 'a second process cannot apply while the report lock handle is held'
+        Assert ($CompilerExit -eq 1 -and -not $contended.ok -and (Journal-Empty $report)) 'a second process cannot apply while the report lock handle is held'
     }finally{$held.Dispose()}
 
     $applied = Compile @('-Step','apply','-Staging',$staging,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
     Assert ($CompilerExit -eq 0 -and $applied.ok -and $applied.outcomes[0].status -ceq 'verified') "explicit acceptance writes and verifies the selected agent carrier ($($applied | ConvertTo-Json -Depth 5 -Compress))"
     $actual = @(Invoke-Zt @(@{tool='get_card';arguments=@{at=$source}},@{tool='get_card';arguments=@{at=$target}}))
     Assert ($actual[0].body.Contains("跨书关联：$sentence") -and $actual[1].body -ceq $before[1].body -and @($actual[1].inbound | Where-Object address -CEQ $source).Count -eq 1) 'only the accepted carrier body changes and the earlier target gains a generated Reverse link'
-    $stateFile = Join-Path $staging "bridge\reports\$($published.report_id)\state.json"
+    $stateFile = $report.state_path
     $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     # Reconstruct the durable state of a process that saved intent but did not confirm its edit.
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}}) | Out-Null
@@ -174,8 +204,6 @@ try {
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}})|Out-Null
     # zt-digest reads and writes in-process: the seam stands in for its zt mcp (ZT_CHECK_ZT).
     $env:ZT_CHECK_ZT=$seam;$env:ZT_SEAM_BATCH='1';$env:ZT_FAIL_AFTER_EDIT=$source;$env:ZT_FAIL_CARD=$target;$env:ZT_FAIL_FLAG=Join-Path $scratch 'written.flag'
-    $faultWork=Join-Path $staging 'written-review';New-Item -ItemType Directory -Force $faultWork,(Join-Path $faultWork 'tmp')|Out-Null
-    Copy-Item -LiteralPath $publishedFile -Destination (Join-Path $faultWork 'proposals.json')
     $unverified=Compile @('-Step','apply','-Staging',$staging,'-Work',$faultWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
     $written=(Invoke-Zt @(@{tool='get_card';arguments=@{at=$source}}))[0]
     Assert (-not $unverified.ok -and $unverified.outcomes[0].status -ceq 'written_unverified' -and $source -cin $unverified.changed_carriers -and $written.body.Contains("跨书关联：$sentence")) 'failed post-write verification names the persisted carrier and retains written_unverified'
@@ -188,8 +216,6 @@ try {
     # The zt mcp seam injects a real concurrent edit after the compiler read.
     Write-Cards @(@{tool='edit_card';arguments=@{at=$source;body=$before[0].body}})|Out-Null
     $env:ZT_CHECK_ZT=$seam;$env:ZT_SEAM_BATCH='1';$env:ZT_RACE_TARGET=$source;$env:ZT_RACE_FLAG=Join-Path $scratch 'raced';$env:ZT_RACE_LINE='并行编辑保留这句话。'
-    $raceWork=Join-Path $staging 'race-review';New-Item -ItemType Directory -Force $raceWork,(Join-Path $raceWork 'tmp')|Out-Null
-    Copy-Item -LiteralPath $publishedFile -Destination (Join-Path $raceWork 'proposals.json')
     $raced=Compile @('-Step','apply','-Staging',$staging,'-Work',$raceWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001','-Apply')
     $raceBody=(Invoke-Zt @(@{tool='get_card';arguments=@{at=$source}}))[0].body
     Assert (-not $raced.ok -and $raced.outcomes[0].status -ceq 'conflict' -and $raceBody.Contains($env:ZT_RACE_LINE) -and -not $raceBody.Contains('跨书关联：')) 'a raw-base race preserves concurrent prose and reports conflict without an overwrite'
@@ -198,8 +224,6 @@ try {
     Remove-Item Env:ZT_CHECK_ZT,Env:ZT_SEAM_BATCH,Env:ZT_RACE_TARGET,Env:ZT_RACE_FLAG,Env:ZT_RACE_LINE
     # A Literature Card cannot leave its tree (docs/literature-only-digest-design.md): move it within the book's tree.
     Write-Cards @(@{tool='move_card';arguments=@{at=$source;to='New2026/1|c'}},@{tool='move_card';arguments=@{at=$source;to='New2026/1|c';confirm='move'}})|Out-Null
-    $movedWork=Join-Path $staging 'moved-review';New-Item -ItemType Directory -Force $movedWork,(Join-Path $movedWork 'tmp')|Out-Null
-    Copy-Item -LiteralPath $publishedFile -Destination (Join-Path $movedWork 'proposals.json')
     $moved=Compile @('-Step','apply','-Staging',$staging,'-Work',$movedWork,'-CitationKey','New2026','-ReportId',$published.report_id,'-Accept','b001')
     Assert (-not $moved.ok -and $moved.outcomes[0].status -ceq 'stale' -and $moved.outcomes[0].detail -match 'missing endpoint') 'a moved source is refused at its accepted address without title relocation'
 } finally {

@@ -198,6 +198,7 @@ async function handle(line) {
     return send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data, isError: true } })
   }
   if (tool === 'get_tree' && env.ZT_FAIL_TREE && at.tree === env.ZT_FAIL_TREE) return send(fault(message.id, 'simulated unavailable tree'))
+  if (tool === 'export_corpus' && env.ZT_FAIL_TREE && at.profile === 'bridge_corpus') return send(fault(message.id, 'simulated unavailable tree'))
   if (tool === 'export_titles' && env.ZT_FAIL_EXPORT_TITLES) return send(fault(message.id, 'simulated unavailable title export'))
   if (tool === 'get_model' && env.ZT_FAIL_MODEL && at.at === env.ZT_FAIL_MODEL) return send(fault(message.id, 'simulated unavailable model'))
   if (tool === 'get_tree_models' && env.ZT_FAIL_MODEL && (!Array.isArray(at.heads) || at.heads.includes(env.ZT_FAIL_MODEL))) return send(fault(message.id, 'simulated unavailable model'))
@@ -208,7 +209,7 @@ async function handle(line) {
   if (env.ZT_RACE_TARGET && ((tool === 'edit_card' && at.at === env.ZT_RACE_TARGET) || batchEdits.includes(env.ZT_RACE_TARGET)) && env.ZT_RACE_FLAG && !flag(env.ZT_RACE_FLAG)) {
     fs.writeFileSync(env.ZT_RACE_FLAG, '')
     const read = await call('get_card', { at: env.ZT_RACE_TARGET })
-    const card = JSON.parse(read.result.content.map(c => c.text).join('\n'))
+    const card = read.result.structuredContent || JSON.parse(read.result.content.map(c => c.text).join('\n'))
     await call('edit_card', { at: env.ZT_RACE_TARGET, body: card.body.trimEnd() + '\n\n' + env.ZT_RACE_LINE })
   }
   if (tool === 'apply_batch' && !at.preview && env.ZT_FAIL_BATCH_BEFORE_WRITE) return send(fault(message.id, 'injected failure before the archive write'))
@@ -224,7 +225,7 @@ async function handle(line) {
       && (at.items || []).some(item => item.tool === 'create_successor')) {
     fs.writeFileSync(env.ZT_RACE_FLAG, '')
     const read = await call('get_card', { at: env.ZT_RACE_TARGET })
-    const card = JSON.parse(read.result.content.map(c => c.text).join('\n'))
+    const card = read.result.structuredContent || JSON.parse(read.result.content.map(c => c.text).join('\n'))
     await call('edit_card', { at: env.ZT_RACE_TARGET, body: card.body.trimEnd() + '\n\n' + env.ZT_RACE_LINE })
   }
   if (tool === 'apply_batch' && !at.preview && env.ZT_HANG_BATCH_REPLY_FLAG && !flag(env.ZT_HANG_BATCH_REPLY_FLAG) && !failed(reply)) await hangBatch(env.ZT_HANG_BATCH_REPLY_FLAG)
@@ -265,13 +266,13 @@ async function handle(line) {
   if (tool === 'get_cards' && at.addresses.length && env.ZT_RACE_AFTER_READ && env.ZT_RACE_TARGET && env.ZT_RACE_FLAG && !flag(env.ZT_RACE_FLAG) && !failed(reply)) {
     fs.writeFileSync(env.ZT_RACE_FLAG, '')
     const read = await call('get_card', { at: env.ZT_RACE_TARGET })
-    const card = JSON.parse(read.result.content.map(c => c.text).join('\n'))
+    const card = read.result.structuredContent || JSON.parse(read.result.content.map(c => c.text).join('\n'))
     await call('edit_card', { at: env.ZT_RACE_TARGET, body: card.body.trimEnd() + '\n\n' + env.ZT_RACE_LINE })
   }
   if (tool === 'get_cards' && at.addresses.length && env.ZT_RACE_AFTER_BULK_REPLY && env.ZT_RACE_TARGET && env.ZT_RACE_FLAG && !flag(env.ZT_RACE_FLAG) && !failed(reply)) {
     fs.writeFileSync(env.ZT_RACE_FLAG, '')
     const read = await call('get_card', { at: env.ZT_RACE_TARGET })
-    const card = JSON.parse(read.result.content.map(c => c.text).join('\n'))
+    const card = read.result.structuredContent || JSON.parse(read.result.content.map(c => c.text).join('\n'))
     await call('edit_card', { at: env.ZT_RACE_TARGET, body: card.body.trimEnd() + '\n\n' + env.ZT_RACE_LINE })
   }
   if (env.ZT_FAIL_AFTER_EDIT && ((tool === 'edit_card' && at.at === env.ZT_FAIL_AFTER_EDIT) || batchEdits.includes(env.ZT_FAIL_AFTER_EDIT)) && env.ZT_FAIL_FLAG && !failed(reply)) fs.writeFileSync(env.ZT_FAIL_FLAG, '')

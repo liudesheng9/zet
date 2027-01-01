@@ -499,6 +499,11 @@ pub fn render_packet_md(packet: &Value) -> String {
         ));
     }
     md.push('\n');
+    let anchors: Vec<_> = packet["group_anchors"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).map(|anchor| format!("`{anchor}`")).collect();
+    if !anchors.is_empty() {
+        md.push_str(&format!("Valid `group_anchors`: {}\n\n", anchors.join(", ")));
+    }
 
     let zeros = packet["zero_fragment_sections"]
         .as_array()
@@ -514,6 +519,71 @@ pub fn render_packet_md(packet: &Value) -> String {
             }
         }
     }
+    md.push_str(r#"
+## 4. model-map.json output schema
+
+Write one UTF-8 JSON object without a BOM.
+
+| Field | Type and rules |
+| --- | --- |
+| `schema_version` | Integer `1`. |
+| `citation_key` | String equal to the packet's citation key. |
+| `models` | Array of canonical model objects. Use `[]` if the book has no models. |
+| `discarded_fragments` | Array of objects with `fragment_id` (a packet ID) and `reason` (non-empty string). |
+| `zero_fragment_sections` | Array of objects with `section`, `disposition`, and `reason` (all strings). |
+
+Each model object has the following fields.
+
+| Field | Type and rules |
+| --- | --- |
+| `canonical_id` | Unique string matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`. |
+| `level` | One of `formal`, `concept`, or `empirical`. Keep theory and empirical tests in separate models and relate them with `secondary_refs`. |
+| `title`, `question` | Non-empty strings naming the model and the question it answers. |
+| `anchor` | One of the packet's `group_anchors`. |
+| `spans` | Non-empty array of canonical source span strings. |
+| `fragments` | Array of packet fragment IDs. May be empty for a model discovered in a zero-fragment section. Each packet fragment must appear exactly once across all model ownership and discards. |
+| `secondary_refs` | Optional array of existing canonical IDs. References do not claim ownership of another model's fragments. |
+| `needs_owner_decision`, `owner_question` | Optional boolean and string. Set the flag to true and give the specific question if the owner's decision is needed. Validation then reports `owner_decision_needed` after all other faults are cleared. |
+
+### Canonical spans
+
+Use a listed section path such as `sections/s02.md` for a whole section, or append
+`:7` for one line or `:7-12` for an inclusive range. Line numbers start at 1
+and must be ordered and within the section's line count. Use source lines from
+each section covered by a claimed fragment. A model may also cite additional
+sections, such as an appendix that supplies the proof.
+
+### Zero-fragment dispositions
+
+Use one row per section listed under Zero-Fragment Sections and give a non-empty
+reason grounded in the source. Use `no_model` for a section with no model,
+`absorbed_into:<id>` or `attach_to:<id>` for material belonging to an existing
+canonical model, or `new_model:<id>` for an independently discovered model.
+Every referenced ID must occur in `models`, whose `spans` must include that
+section. Use an empty disposition array when the packet lists no such sections.
+
+### Minimal valid example
+
+For an example packet with one fragment `g001-f1` and no zero-fragment sections
+
+```json
+{
+  "schema_version": 1,
+  "citation_key": "Example2026",
+  "models": [{
+    "canonical_id": "investment",
+    "level": "concept",
+    "title": "Investment incentives",
+    "question": "How does control affect investment?",
+    "anchor": "Example2026/1",
+    "spans": ["sections/s01.md:1"],
+    "fragments": ["g001-f1"]
+  }],
+  "discarded_fragments": [],
+  "zero_fragment_sections": []
+}
+```
+"#);
     md
 }
 
@@ -788,7 +858,7 @@ pub fn validate_map(packet: &Value, map: &Value) -> Value {
         };
         if !disp_valid {
             faults.push(format!(
-                "zero_fragment_sections[{idx}] (`{sec}`): invalid disposition `{disp}` (expected no_model | absorbed_into:<id> | new_model:<id>)"
+                "zero_fragment_sections[{idx}] (`{sec}`): invalid disposition `{disp}` (expected no_model | absorbed_into:<id> | attach_to:<id> | new_model:<id>)"
             ));
         }
         disposed_zeros.insert(sec.to_string());
@@ -929,26 +999,30 @@ fn load_or_build_packet(staging: &Path, _out_dir: &Path) -> Result<Value> {
     build_packet(staging)
 }
 
-fn step_validate(staging: &Path, out_dir: &Path, map_path: &Path) -> Result<i32> {
-    if has_utf8_bom(map_path) {
-        let res = json!({
-            "ok": false,
-            "status": "invalid",
-            "faults": [format!("UTF-8 BOM detected in {}; rewrite without BOM", map_path.display())],
-        });
-        util::print_line(&util::compact(&res))?;
-        return Ok(1);
+fn validate_file(staging: &Path, out_dir: &Path, map_path: &Path) -> Result<(i32, Value)> {
+    let invalid = |fault: String| (1, json!({"ok":false, "status":"invalid", "faults":[fault]}));
+    let bytes = std::fs::read(map_path).with_context(|| format!("failed to read {}", map_path.display()))?;
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        return Ok(invalid(format!("UTF-8 BOM detected in {}; rewrite without BOM", map_path.display())));
     }
+    let map = match serde_json::from_slice(&bytes) {
+        Ok(map) => map,
+        Err(error) => return Ok(invalid(format!("failed to parse model-map JSON {}: {error}", map_path.display()))),
+    };
     let packet = load_or_build_packet(staging, out_dir)?;
-    let map = util::read_json(map_path)
-        .with_context(|| format!("failed to parse model-map JSON {}", map_path.display()))?;
-    let res = validate_map(&packet, &map);
-    util::print_line(&util::compact(&res))?;
-    match res["status"].as_str() {
-        Some("valid") => Ok(0),
-        Some("owner_decision_needed") => Ok(3),
-        _ => Ok(1),
-    }
+    let result = validate_map(&packet, &map);
+    let code = match result["status"].as_str() {
+        Some("valid") => 0,
+        Some("owner_decision_needed") => 3,
+        _ => 1,
+    };
+    Ok((code, result))
+}
+
+fn step_validate(staging: &Path, out_dir: &Path, map_path: &Path) -> Result<i32> {
+    let (code, result) = validate_file(staging, out_dir, map_path)?;
+    util::print_line(&util::compact(&result))?;
+    Ok(code)
 }
 
 fn step_allocate(staging: &Path, out_dir: &Path, map_path: &Path, apply: bool) -> Result<i32> {
@@ -1123,13 +1197,18 @@ fn step_allocate(staging: &Path, out_dir: &Path, map_path: &Path, apply: bool) -
         }
     }
 
+    // Load authorized trailing backlink lines recorded by `events` / `findings` layers if they ran
+    // before `model-map -Step allocate`, so drift checking stays SHA-256 exact while accepting
+    // strictly proven sibling-layer backlinks.
+    let authorized_layer_links = load_authorized_layer_links(staging);
+
     // Apply deferred reading-note link bindings exactly once and record before/after fingerprints.
     let mut applied_bindings = Vec::new();
     let bind_prefix = format!("model-map-{key}/allocate/1/bind");
     let mut edit_calls = Vec::new();
     let mut bind_meta = Vec::new();
     let mut recovered_bindings: BTreeMap<String, (String, String, Vec<(String, String, String)>)> = BTreeMap::new();
-    let mut staged_bodies: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut staged_bodies: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
     for b in packet["note_bindings"].as_array().into_iter().flatten() {
         let Some(note_addr) = b["address"].as_str().filter(|s| !s.is_empty()) else {
             continue;
@@ -1140,7 +1219,7 @@ fn step_allocate(staging: &Path, out_dir: &Path, map_path: &Path, apply: bool) -
         let Some((cid, canon_addr)) = frag_to_canon.get(fid) else {
             continue;
         };
-        let (orig_fp, current_body) = if let Some(entry) = staged_bodies.get(note_addr) {
+        let (orig_fp, current_body, stripped_fp) = if let Some(entry) = staged_bodies.get(note_addr) {
             entry.clone()
         } else {
             let read = zt.cards(&[note_addr.to_string()], "text")?;
@@ -1149,8 +1228,14 @@ fn step_allocate(staging: &Path, out_dir: &Path, map_path: &Path, apply: bool) -
             };
             let orig_fp = crate::calls::authored_fingerprint(card);
             let body = card["body"].as_str().unwrap_or("").to_string();
-            staged_bodies.insert(note_addr.to_string(), (orig_fp.clone(), body.clone()));
-            (orig_fp, body)
+            let stripped_fp = authorized_layer_links
+                .get(note_addr)
+                .and_then(|allowed| stripped_layer_fingerprint(card, allowed));
+            staged_bodies.insert(
+                note_addr.to_string(),
+                (orig_fp.clone(), body.clone(), stripped_fp.clone()),
+            );
+            (orig_fp, body, stripped_fp)
         };
         let expected_before = b["before_fingerprint"].as_str().unwrap_or("").trim();
         let prev_authorized_to = merged_bindings
@@ -1159,13 +1244,20 @@ fn step_allocate(staging: &Path, out_dir: &Path, map_path: &Path, apply: bool) -
             .unwrap_or("");
         let rk = b["relation_kind"].as_str().unwrap_or("refers");
         let note_text = b["note"].as_str().unwrap_or("");
+        let before_ok = expected_before.is_empty()
+            || orig_fp == expected_before
+            || orig_fp == prev_authorized_to
+            || stripped_fp.as_deref() == Some(expected_before);
         if let Some(next_body) = apply_note_binding_text(&current_body, canon_addr, rk, note_text) {
-            if !expected_before.is_empty() && orig_fp != expected_before && orig_fp != prev_authorized_to {
+            if !before_ok {
                 bail!(
                     "note_binding_drift: card `{note_addr}` changed since group completion (expected `{expected_before}`, live `{orig_fp}`)"
                 );
             }
-            staged_bodies.insert(note_addr.to_string(), (orig_fp.clone(), next_body.clone()));
+            staged_bodies.insert(
+                note_addr.to_string(),
+                (orig_fp.clone(), next_body.clone(), stripped_fp),
+            );
             bind_meta.push((note_addr.to_string(), fid.to_string(), cid.clone(), canon_addr.clone(), orig_fp));
         } else if !expected_before.is_empty() && orig_fp != expected_before && !merged_bindings.contains_key(note_addr) {
             // Crash-recovery path: canonical link was committed in an earlier interrupted allocate
@@ -1389,6 +1481,60 @@ mod tests {
     }
 
     #[test]
+    fn packet_documents_the_whole_map_and_its_example_validates() {
+        let md = render_packet_md(&json!({"citation_key":"Example2026"}));
+        for field in [
+            "schema_version", "citation_key", "models", "discarded_fragments", "zero_fragment_sections",
+            "canonical_id", "level", "title", "question", "anchor", "spans", "fragments",
+            "secondary_refs", "needs_owner_decision", "owner_question", "fragment_id", "section",
+            "disposition", "reason", "no_model", "absorbed_into:<id>", "attach_to:<id>", "new_model:<id>",
+            "inclusive range", "Line numbers start at 1",
+        ] {
+            assert!(md.contains(field), "missing {field}");
+        }
+        let example = md.split_once("```json\n").unwrap().1.split_once("\n```").unwrap().0;
+        let example: Value = serde_json::from_str(example).unwrap();
+        let packet = json!({
+            "citation_key":"Example2026",
+            "group_anchors":["Example2026/1"],
+            "sections":[{"section":"sections/s01.md","file":"s01.md","lines":1}],
+            "fragments":[{"fragment_id":"g001-f1","level":"concept","spans":["sections/s01.md:1"]}],
+            "zero_fragment_sections":[]
+        });
+        assert_eq!(validate_map(&packet, &example)["status"], "valid");
+    }
+
+    #[test]
+    fn validate_file_reports_bom_and_malformed_json_and_preserves_owner_exit() {
+        let dir = sample_staging();
+        let path = dir.path().join("map.json");
+        for (bytes, diagnostic) in [(b"\xef\xbb\xbf{}".as_slice(), "UTF-8 BOM"), (b"{".as_slice(), "failed to parse model-map JSON")] {
+            std::fs::write(&path, bytes).unwrap();
+            let (code, result) = validate_file(dir.path(), dir.path(), &path).unwrap();
+            assert_eq!(code, 1);
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["status"], "invalid");
+            assert!(result["faults"][0].as_str().unwrap().contains(diagnostic));
+        }
+        let map = json!({
+            "schema_version":1, "citation_key":"bergin2026exchange",
+            "models":[{"canonical_id":"main","level":"formal","title":"汇率传导","question":"汇率如何传导？",
+                "anchor":"bergin2026exchange/2","spans":["sections/s02.md"],"fragments":["g002-f1"],
+                "needs_owner_decision":true,"owner_question":"是否拆分模型？"}],
+            "discarded_fragments":[{"fragment_id":"g003-e1","reason":"example excludes the empirical model"}],
+            "zero_fragment_sections":[
+                {"section":"sections/s01.md","disposition":"no_model","reason":"引言"},
+                {"section":"sections/s04.md","disposition":"no_model","reason":"本例单列附录"}
+            ]
+        });
+        std::fs::write(&path, map.to_string()).unwrap();
+        let (code, result) = validate_file(dir.path(), dir.path(), &path).unwrap();
+        assert_eq!(code, 3, "{result}");
+        assert_eq!(result["status"], "owner_decision_needed");
+        assert_eq!(result["questions"][0]["question"], "是否拆分模型？");
+    }
+
+    #[test]
     fn validate_map_enforces_coverage_no_mixed_level_zero_section_recall_and_owner_stop() {
         let dir = sample_staging();
         let pkt = build_packet(dir.path()).unwrap();
@@ -1606,4 +1752,124 @@ mod tests {
         assert!(!crate::util::writes_cards("model-map", &s_vec(&["-Step", "allocate", "-Staging", "x", "-Map", "m"])));
         assert!(crate::util::writes_cards("model-map", &s_vec(&["-Step", "allocate", "-Staging", "x", "-Map", "m", "-Apply"])));
     }
+
+    #[test]
+    fn authorized_layer_links_strip_only_recorded_event_and_finding_backlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let f_dir = dir.path().join("findings");
+        let e_dir = dir.path().join("events");
+        std::fs::create_dir_all(&f_dir).unwrap();
+        std::fs::create_dir_all(&e_dir).unwrap();
+        std::fs::write(
+            f_dir.join("state.json"),
+            serde_json::to_string_pretty(&json!({
+                "applied": {
+                    "fd-g001": {
+                        "entries": [
+                            {"card": "K/1|d", "title": "82% 受访者偏好确定收益", "supports": ["K/1|c|8"]}
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            e_dir.join("state.json"),
+            serde_json::to_string_pretty(&json!({
+                "applied": {
+                    "ev-g001": {
+                        "entries": [
+                            {"card": "K/1|e", "title": "1979 年实验室决策实验", "supports": ["K/1|c|8"]}
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let base_body = "核心结论。\n\n来源：[[K/1]] §2";
+        let base_card = json!({"title": "确定性效应", "body": base_body, "type": "idea"});
+        let expected_fp = crate::calls::authored_fingerprint(&base_card);
+
+        let allowed = load_authorized_layer_links(dir.path());
+        let set = allowed.get("K/1|c|8").expect("expected authorized lines");
+
+        // Live card with both authorized Event and Finding trailing backlink paragraphs matches exact SHA-256.
+        let with_both = format!(
+            "{base_body}\n\n案例 [[K/1|e]]：1979 年实验室决策实验。\n\n印证 [[K/1|d]]：82% 受访者偏好确定收益。"
+        );
+        let live_ok = json!({"title": "确定性效应", "body": with_both, "type": "idea"});
+        assert_eq!(stripped_layer_fingerprint(&live_ok, set).as_deref(), Some(expected_fp.as_str()));
+
+        // Any unauthorized 1-character body edit fails to match expected_fp.
+        let tampered = format!(
+            "核心结论！\n\n来源：[[K/1]] §2\n\n印证 [[K/1|d]]：82% 受访者偏好确定收益。"
+        );
+        let live_tampered = json!({"title": "确定性效应", "body": tampered, "type": "idea"});
+        assert_ne!(stripped_layer_fingerprint(&live_tampered, set).as_deref(), Some(expected_fp.as_str()));
+
+        // An unrecorded backlink paragraph is NOT stripped.
+        let unrecorded = format!(
+            "{base_body}\n\n印证 [[K/1|z]]：未登记发现。"
+        );
+        let live_unrecorded = json!({"title": "确定性效应", "body": unrecorded, "type": "idea"});
+        assert_eq!(stripped_layer_fingerprint(&live_unrecorded, set), None);
+    }
+}
+
+/// Loads exact backlink lines (`案例 [[card]]：title。` / `印证 [[card]]：title。`) recorded in
+/// `<staging>/events/state.json` and `<staging>/findings/state.json` keyed by supported Idea Card address.
+fn load_authorized_layer_links(staging: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (dir, kind) in [("events", "案例"), ("findings", "印证")] {
+        let path = staging.join(dir).join("state.json");
+        let Ok(doc) = util::read_json(&path) else {
+            continue;
+        };
+        let Some(applied) = doc["applied"].as_object() else {
+            continue;
+        };
+        for job in applied.values() {
+            for entry in job["entries"].as_array().into_iter().flatten() {
+                let Some(card) = entry["card"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let title = entry["title"].as_str().unwrap_or("");
+                let line = crate::event::layer::link_line(kind, card, title);
+                for sup in entry["supports"].as_array().into_iter().flatten() {
+                    if let Some(addr) = sup.as_str().filter(|s| !s.is_empty()) {
+                        out.entry(addr.to_string()).or_default().insert(line.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Strips trailing `\n\n`-separated paragraphs whose non-empty lines are ALL in `allowed_lines`
+/// (matching `event/layer.rs`'s `format!("{}\n\n{joined}", body.trim_end())`), then returns the
+/// SHA-256 `authored_fingerprint` of the stripped Card if at least one authorized paragraph was removed.
+fn stripped_layer_fingerprint(card: &Value, allowed_lines: &BTreeSet<String>) -> Option<String> {
+    let orig = card["body"].as_str()?;
+    let mut trimmed = orig.trim_end();
+    let mut stripped_any = false;
+    while let Some(idx) = trimmed.rfind("\n\n") {
+        let tail = &trimmed[idx + 2..];
+        let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
+        if !lines.is_empty() && lines.iter().all(|l| allowed_lines.contains(*l)) {
+            trimmed = trimmed[..idx].trim_end();
+            stripped_any = true;
+        } else {
+            break;
+        }
+    }
+    if !stripped_any {
+        return None;
+    }
+    let mut cloned = card.clone();
+    cloned["body"] = json!(trimmed);
+    Some(crate::calls::authored_fingerprint(&cloned))
 }

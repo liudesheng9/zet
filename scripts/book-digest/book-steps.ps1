@@ -559,7 +559,7 @@ switch ($Step) {
         $r = Run @('bridge', '-Step', 'report', '-Staging', $Out, '-CitationKey', (Book-Key "$(Opt 'CitationKey')"), '-Work', $work)
         if (-not $r.json) { Fail 'bridge report' "the Bridge report printed no line: $($r.tail)"; break }
         $b = $r.json
-        Reply @{ ok = ($b.ok -ne $false); step = "$($b.step)"; report_id = "$($b.report_id)"; proposals = (Count-Of $b.proposals); new = [int]$b.counts.new; earlier = [int]$b.counts.earlier; refused = [int]$b.counts.refused } $b
+        Reply @{ ok = ($b.ok -ne $false); step = "$($b.step)"; report_id = "$($b.report_id)"; report_path = "$($b.report_path)"; proposals = (Count-Of $b.proposals); new = [int]$b.counts.new; earlier = [int]$b.counts.earlier; refused = [int]$b.counts.refused } $b
     }
     'bridge-apply' {
         $work = At "$(Opt 'Work')"

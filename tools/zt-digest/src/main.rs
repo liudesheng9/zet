@@ -146,28 +146,43 @@ fn service_wait_cli(argv: &[String]) -> Result<i32> {
 }
 
 fn main() {
+    let started = std::env::var("ZT_TELEMETRY")
+        .is_ok_and(|value| value == "1")
+        .then(std::time::Instant::now);
     let mut argv = std::env::args().skip(1);
     let tool = argv.next().unwrap_or_default();
     let rest: Vec<String> = argv.collect();
-    if tool.eq_ignore_ascii_case("batch") {
-        let code = match batch_runner::cli(&rest) {
+    let code = if tool.eq_ignore_ascii_case("batch") {
+        match batch_runner::cli(&rest) {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("zt-digest batch: {error:#}");
                 1
             }
-        };
-        std::process::exit(code);
+        }
+    } else {
+        // A run on a copy of the box names it in its staging folder (zt-box.txt, zt_check::mcp::boxpin):
+        // bind tool positional parameters once before pin discovery so relative positional paths like
+        // `model-explain plan K/1 relativeWork` discover the exact same pin as `-Work relativeWork` (H2).
+        let pin_args = util::bind_tool_args(&tool, &rest);
+        match zt_check::mcp::boxpin::apply(&pin_args) {
+            Ok(_) => run_one(&tool, &rest),
+            Err(error) => {
+                eprintln!("zt-digest {tool}: {error:#}");
+                1
+            }
+        }
+    };
+    if let Some(started) = started {
+        use std::io::Write;
+        let wall_ms = started.elapsed().as_millis();
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{{\"telemetry\":\"zt-digest\",\"command\":{},\"wall_ms\":{wall_ms},\"exit_code\":{code}}}",
+            serde_json::Value::String(tool),
+        );
     }
-    // A run on a copy of the box names it in its staging folder (zt-box.txt, zt_check::mcp::boxpin):
-    // bind tool positional parameters once before pin discovery so relative positional paths like
-    // `model-explain plan K/1 relativeWork` discover the exact same pin as `-Work relativeWork` (H2).
-    let pin_args = util::bind_tool_args(&tool, &rest);
-    if let Err(error) = zt_check::mcp::boxpin::apply(&pin_args) {
-        eprintln!("zt-digest {tool}: {error:#}");
-        std::process::exit(1);
-    }
-    std::process::exit(run_one(&tool, &rest));
+    std::process::exit(code);
 }
 
 pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
@@ -275,9 +290,10 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
         }
     };
     // Share the retry waits between dispatch and its read helpers, including reads inside write steps.
+    // Term-link owns a shorter retry around its archive reads, before publishing its plan or edits.
     let result = util::RetryBudget::with(&util::CHANGING_VIEW_WAITS, || {
         util::retry_changing_view(
-            util::rereads_on_changing_view(tool, rest),
+            !tool.eq_ignore_ascii_case("term-link") && util::rereads_on_changing_view(tool, rest),
             &util::CHANGING_VIEW_WAITS,
             |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)),
             dispatch,

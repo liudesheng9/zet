@@ -1,9 +1,11 @@
-//! CLI boundary coverage for Release B checker options.
+//! Release B checker boundary and report coverage.
 //! Owner: Xingtong Chen
 
 #![cfg(feature = "cli")]
 
+use serde_json::json;
 use zt_check::check::run;
+use zt_check::post_digest::tree::{check_tree_data, format_text};
 
 #[test]
 fn triage_rejects_conflicting_options_before_opening_the_archive() {
@@ -24,4 +26,31 @@ fn triage_rejects_conflicting_options_before_opening_the_archive() {
         };
         assert!(error.to_string().contains(expected), "{args:?}: {error:#}");
     }
+}
+
+#[test]
+fn tree_report_preserves_top_line_and_snapshot_diagnostic_order() {
+    let cards = vec![
+        json!({"address": "K", "edge": "root", "type": "idea"}),
+        json!({"address": "K/1", "edge": "direct", "parent": "K", "type": "model", "title": "Chapter 1"}),
+        json!({"address": "K/2", "edge": "direct", "parent": "K/1", "type": "idea", "title": "Chapter 2"}),
+        json!({"address": "K/9", "edge": "direct", "parent": "K/1", "type": "idea"}),
+        json!({"address": "K/1|a", "edge": "side", "parent": "K/1", "type": "model", "title": "Nested"}),
+        json!({"address": "K/1|a|a", "edge": "side", "parent": "K/1|a", "type": "idea"}),
+    ];
+    let link = json!({"source": "K/1", "target": "missing"});
+    let broken = [json!({"source": "Other/1", "target": "K/1"}), link.clone()];
+    let report = check_tree_data("K", &cards, &broken, Some(&cards[..5]));
+    assert!(!report.ok);
+    assert_eq!(
+        format_text(&report),
+        vec![
+            "   1 model      4 Chapter 1".to_owned(),
+            "   2 idea       1 Chapter 2".to_owned(),
+            format!("broken: {link}"),
+            "5 Cards before, 6 now".to_owned(),
+            "Chapter 1: 2 Cards before, 3 now".to_owned(),
+            "Nested: 1 Cards before, 2 now".to_owned(),
+        ]
+    );
 }

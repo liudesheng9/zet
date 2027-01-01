@@ -81,7 +81,7 @@ try {
     )
     $source = $made[4]; $target = $made[5]
     $result = Compile @('-Step', 'plan', '-Staging', $staging, '-Work', $work, '-CitationKey', 'New2026', '-MaxSources', 1, '-Candidates', 1)
-    $plan = Get-Content -LiteralPath (Join-Path $work 'plan.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
+    $plan = Get-Content -LiteralPath $result.plan_path -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable -DateKind String
     $sentence = "对应 [[$target]]：两处都由控制权决定事后议价。"
     $answer = @{ schema = 1; plan_id = $plan.plan_id; job = 'br-001'; sources = @(@{ source = $source; bridges = @(
                     @{ carrier = $source; target = $target; word = '对应'; sentence = $sentence; why = '两张卡片讨论同一控制权机制。' }
@@ -91,7 +91,7 @@ try {
     New-Item -ItemType Directory -Force (Join-Path $work 'out') | Out-Null
     [IO.File]::WriteAllText((Join-Path $work 'out\br-001.json'), (ConvertTo-Json -InputObject $answer -Depth 20), $utf8)
     $published = Compile @('-Step', 'report', '-Staging', $staging, '-Work', $work, '-CitationKey', 'New2026')
-    $reportFile = Join-Path $work 'proposals.json'
+    $reportFile = $published.report_path
     $reportId = $published.report_id
     Assert ($published.ok -and $published.counts.proposals -eq 1) 'the fixture publishes one exact Bridge proposal'
 

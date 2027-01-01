@@ -3,7 +3,7 @@
 //! Mirrors `skills/zt-literature-organize/scripts/check.mjs`, using the core Term list role
 //! (`term_role == "list"`), strict `source` broken-link attribution, and cycle-safe snapshot checks.
 
-use crate::mcp::Zt;
+use crate::mcp::{ToolFault, Zt};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,16 +39,6 @@ fn is_top_address(addr: &str) -> bool {
     !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn build_children<'a>(list: &'a [Value]) -> HashMap<&'a str, Vec<&'a Value>> {
-    let mut kids: HashMap<&'a str, Vec<&'a Value>> = HashMap::new();
-    for c in list {
-        if let Some(parent) = c.get("parent").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            kids.entry(parent).or_default().push(c);
-        }
-    }
-    kids
-}
-
 /// Validate that a tree/snapshot array is non-empty, has unique non-empty addresses, exactly one
 /// root (`edge == "root"` with no parent), connected parent pointers for every non-root node,
 /// and no parent cycles (M8). Returns the validated single root address.
@@ -56,7 +46,8 @@ pub fn validate_tree_nodes(list: &[Value], label: &str) -> Result<String> {
     if list.is_empty() {
         bail!("{label} is empty (expected a tree with a root card)");
     }
-    let mut parent_of: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut by_addr = HashMap::with_capacity(list.len());
+    let mut nodes = Vec::with_capacity(list.len());
     let mut roots: Vec<&str> = Vec::new();
     for (idx, item) in list.iter().enumerate() {
         let Some(obj) = item.as_object() else {
@@ -83,91 +74,179 @@ pub fn validate_tree_nodes(list: &[Value], label: &str) -> Result<String> {
         } else if parent.is_none() {
             bail!("{label} non-root node `{addr}` lacks a `parent`");
         }
-        if parent_of.insert(addr, parent).is_some() {
+        if by_addr.insert(addr, idx).is_some() {
             bail!("{label} contains duplicate address `{addr}`");
         }
+        nodes.push((addr, parent));
     }
     if roots.len() != 1 {
         bail!("{label} must have exactly one root card, found {}", roots.len());
     }
     let root_addr = roots[0];
-    for (&addr, &parent) in &parent_of {
-        if let Some(p) = parent
-            && !parent_of.contains_key(p)
+    for (&addr, &idx) in &by_addr {
+        if let Some(p) = nodes[idx].1
+            && !by_addr.contains_key(p)
         {
             bail!("{label} node `{addr}` references missing parent `{p}`");
         }
     }
-    for &start in parent_of.keys() {
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut cur = Some(start);
-        let mut reached_root = false;
-        while let Some(node) = cur {
-            if !seen.insert(node) {
-                bail!("{label} contains a parent cycle involving `{node}`");
+    #[derive(Clone, Copy)]
+    enum Color {
+        Unvisited,
+        Visiting,
+        ReachedRoot,
+    }
+
+    let mut colors = vec![Color::Unvisited; list.len()];
+    colors[by_addr[root_addr]] = Color::ReachedRoot;
+    let mut path = Vec::new();
+    for (&start, &start_idx) in &by_addr {
+        let mut cur = start_idx;
+        loop {
+            let (addr, parent) = nodes[cur];
+            match colors[cur] {
+                Color::ReachedRoot => break,
+                Color::Visiting => bail!("{label} contains a parent cycle involving `{addr}`"),
+                Color::Unvisited => {
+                    colors[cur] = Color::Visiting;
+                    path.push(cur);
+                }
             }
-            if node == root_addr {
-                reached_root = true;
-                break;
-            }
-            cur = parent_of.get(node).copied().flatten();
+            let Some(parent) = parent else {
+                bail!("{label} node `{start}` is not connected to root `{root_addr}`");
+            };
+            cur = by_addr[parent];
         }
-        if !reached_root {
-            bail!("{label} node `{start}` is not connected to root `{root_addr}`");
+        for idx in path.drain(..) {
+            colors[idx] = Color::ReachedRoot;
         }
     }
     Ok(root_addr.to_string())
 }
 
-fn subtree_size<'a>(
-    kids: &HashMap<&'a str, Vec<&'a Value>>,
-    address: &'a str,
-    visited: &mut HashSet<&'a str>,
-) -> usize {
-    if !visited.insert(address) {
-        return 0;
-    }
-    1 + kids
-        .get(address)
-        .map(|list| {
-            list.iter()
-                .map(|k| {
-                    let a = k.get("address").and_then(Value::as_str).unwrap_or("");
-                    subtree_size(kids, a, visited)
-                })
-                .sum::<usize>()
-        })
-        .unwrap_or(0)
+struct TreeIndex<'a> {
+    cards: &'a [Value],
+    by_addr: HashMap<&'a str, &'a Value>,
+    children: HashMap<&'a str, Vec<usize>>,
+    sizes: Option<Vec<usize>>,
 }
 
-fn unit_size<'a>(kids: &HashMap<&'a str, Vec<&'a Value>>, c: &'a Value) -> usize {
-    let addr = c.get("address").and_then(Value::as_str).unwrap_or("");
-    let on_top = is_top_address(addr);
-    let mut visited = HashSet::from([addr]);
-    1 + kids
-        .get(addr)
-        .map(|list| {
-            list.iter()
-                .filter(|k| !(on_top && k.get("edge").and_then(Value::as_str) == Some("direct")))
-                .map(|k| {
-                    let a = k.get("address").and_then(Value::as_str).unwrap_or("");
-                    subtree_size(kids, a, &mut visited)
-                })
-                .sum::<usize>()
-        })
-        .unwrap_or(0)
+impl<'a> TreeIndex<'a> {
+    fn new(cards: &'a [Value]) -> Self {
+        let mut by_addr = HashMap::with_capacity(cards.len());
+        let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, card) in cards.iter().enumerate() {
+            if let Some(addr) = card["address"].as_str() {
+                by_addr.insert(addr, card);
+            }
+            if let Some(parent) = card["parent"].as_str().filter(|s| !s.is_empty()) {
+                children.entry(parent).or_default().push(idx);
+            }
+        }
+        let mut index = Self {
+            cards,
+            by_addr,
+            children,
+            sizes: None,
+        };
+        index.sizes = index.collect_subtree_sizes();
+        index
+    }
+
+    fn children(&self, address: &str) -> &[usize] {
+        self.children
+            .get(address)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn address(&self, idx: usize) -> &'a str {
+        self.cards[idx]["address"].as_str().unwrap_or("")
+    }
+
+    fn collect_subtree_sizes(&self) -> Option<Vec<usize>> {
+        if self.by_addr.contains_key("") || self.by_addr.len() != self.cards.len() {
+            return None;
+        }
+        let mut order = Vec::with_capacity(self.cards.len());
+        for (idx, card) in self.cards.iter().enumerate() {
+            if card["parent"]
+                .as_str()
+                .is_none_or(|parent| !self.by_addr.contains_key(parent))
+            {
+                order.push(idx);
+            }
+        }
+        let mut next = 0;
+        while let Some(&idx) = order.get(next) {
+            order.extend_from_slice(self.children(self.address(idx)));
+            next += 1;
+        }
+        if order.len() != self.cards.len() {
+            return None;
+        }
+
+        // Reverse parent-first order so every child's size is ready before its parent's.
+        let mut sizes = vec![1; self.cards.len()];
+        for idx in order.into_iter().rev() {
+            let descendants: usize = self.children(self.address(idx))
+                .iter()
+                .map(|&child| sizes[child])
+                .sum();
+            sizes[idx] = 1 + descendants;
+        }
+        Some(sizes)
+    }
+
+    fn subtree_size(&self, idx: usize) -> usize {
+        match &self.sizes {
+            Some(sizes) => sizes[idx],
+            None => self.count_unique(vec![idx], HashSet::new()),
+        }
+    }
+
+    fn unit_size(&self, idx: usize) -> usize {
+        let addr = self.address(idx);
+        if !is_top_address(addr) {
+            return self.subtree_size(idx);
+        }
+        let side_children = self.children(addr).iter().copied()
+            .filter(|&child| self.cards[child]["edge"].as_str() != Some("direct"));
+        1 + match &self.sizes {
+            Some(sizes) => side_children.map(|child| sizes[child]).sum(),
+            None => self.count_unique(side_children.collect(), HashSet::from([addr])),
+        }
+    }
+
+    fn count_unique(&self, mut pending: Vec<usize>, mut visited: HashSet<&'a str>) -> usize {
+        // The public data-only helpers also accept unvalidated arrays. Keep their
+        // address deduplication for duplicate or cyclic input.
+        pending.reverse();
+        let mut count = 0;
+        while let Some(idx) = pending.pop() {
+            let addr = self.address(idx);
+            if visited.insert(addr) {
+                count += 1;
+                pending.extend(self.children(addr).iter().rev().copied());
+            }
+        }
+        count
+    }
 }
 
 /// Whole units whose size changed between two snapshots.
 /// Units are matched by `(type, title)` as sorted size multisets.
 pub fn unit_changes(old: &[Value], list: &[Value]) -> Vec<String> {
-    fn sizes(cards: &[Value]) -> BTreeMap<(String, String), Vec<usize>> {
-        let kids = build_children(cards);
+    indexed_unit_changes(&TreeIndex::new(old), &TreeIndex::new(list))
+}
+
+fn indexed_unit_changes(old: &TreeIndex<'_>, list: &TreeIndex<'_>) -> Vec<String> {
+    fn sizes(index: &TreeIndex<'_>) -> BTreeMap<(String, String), Vec<usize>> {
         let mut out: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
-        for c in cards.iter().filter(|c| is_whole(c)) {
+        for (idx, c) in index.cards.iter().enumerate().filter(|(_, c)| is_whole(c)) {
             let typ = c.get("type").and_then(Value::as_str).unwrap_or("").to_string();
             let title = c.get("title").and_then(Value::as_str).unwrap_or("").to_string();
-            out.entry((typ, title)).or_default().push(unit_size(&kids, c));
+            out.entry((typ, title)).or_default().push(index.unit_size(idx));
         }
         for v in out.values_mut() {
             v.sort_unstable();
@@ -240,42 +319,38 @@ pub fn check_tree_data(
     broken: &[Value],
     snapshot: Option<&[Value]>,
 ) -> TreeReport {
-    let kids = build_children(list);
-    let by_addr: HashMap<&str, &Value> = list
-        .iter()
-        .filter_map(|c| c.get("address").and_then(Value::as_str).map(|a| (a, c)))
-        .collect();
+    let index = TreeIndex::new(list);
+    let by_addr = &index.by_addr;
 
-    let mut top_cards: Vec<&Value> = Vec::new();
+    let mut top_cards = Vec::new();
     let mut visited_top: HashSet<&str> = HashSet::new();
     let mut cur = list
         .iter()
-        .find(|x| x.get("edge").and_then(Value::as_str) == Some("root"));
-    while let Some(c) = cur {
-        let addr = c.get("address").and_then(Value::as_str).unwrap_or("");
+        .position(|x| x.get("edge").and_then(Value::as_str) == Some("root"));
+    while let Some(idx) = cur {
+        let addr = index.address(idx);
         if !visited_top.insert(addr) {
             break;
         }
-        if c.get("edge").and_then(Value::as_str) == Some("direct") {
-            top_cards.push(c);
+        if list[idx]["edge"].as_str() == Some("direct") {
+            top_cards.push(idx);
         }
-        cur = kids.get(addr).and_then(|ks| {
-            ks.iter()
-                .copied()
-                .find(|k| k.get("edge").and_then(Value::as_str) == Some("direct"))
-        });
+        cur = index.children(addr).iter().copied()
+            .find(|&child| list[child]["edge"].as_str() == Some("direct"));
     }
 
     let mut top = Vec::with_capacity(top_cards.len());
-    for (i, c) in top_cards.iter().enumerate() {
-        let addr = c.get("address").and_then(Value::as_str).unwrap_or("");
+    let prefix = format!("{key}/");
+    for (i, &idx) in top_cards.iter().enumerate() {
+        let c = &list[idx];
+        let addr = index.address(idx);
         let next_size = top_cards
             .get(i + 1)
-            .and_then(|n| n.get("address").and_then(Value::as_str))
-            .map(|a| subtree_size(&kids, a, &mut HashSet::new()))
+            .filter(|&&next| list[next]["address"].is_string())
+            .map(|&next| index.subtree_size(next))
             .unwrap_or(0);
-        let own = subtree_size(&kids, addr, &mut HashSet::new()).saturating_sub(next_size);
-        let loc = addr.strip_prefix(&format!("{key}/")).unwrap_or(addr);
+        let own = index.subtree_size(idx).saturating_sub(next_size);
+        let loc = addr.strip_prefix(prefix.as_str()).unwrap_or(addr);
         top.push(json!({
             "address": addr,
             "location": loc,
@@ -285,6 +360,7 @@ pub fn check_tree_data(
         }));
     }
 
+    let top_cards: Vec<&Value> = top_cards.into_iter().map(|idx| &list[idx]).collect();
     let mut faults = Vec::new();
     let top_addrs: HashSet<&str> = top_cards
         .iter()
@@ -292,7 +368,7 @@ pub fn check_tree_data(
         .collect();
     let list_heads: Vec<&str> = list
         .iter()
-        .filter(|c| is_list_head(c, &by_addr))
+        .filter(|c| is_list_head(c, by_addr))
         .filter_map(|c| c.get("address").and_then(Value::as_str))
         .collect();
     for addr in &list_heads {
@@ -300,16 +376,16 @@ pub fn check_tree_data(
             faults.push(format!("a list ({addr}) is not on the top line"));
         }
     }
-    if let Some(first) = top_cards.iter().position(|c| is_list_head(c, &by_addr))
-        && top_cards[first..].iter().any(|c| !is_list_head(c, &by_addr))
+    if let Some(first) = top_cards.iter().position(|c| is_list_head(c, by_addr))
+        && top_cards[first..].iter().any(|c| !is_list_head(c, by_addr))
     {
         faults.push("a content Card stands after a list".to_string());
     }
     let first_cited = top_cards.iter().position(|c| {
-        is_list_head(c, &by_addr) && c.get("type").and_then(Value::as_str) == Some("cited")
+        is_list_head(c, by_addr) && c.get("type").and_then(Value::as_str) == Some("cited")
     });
     let last_term = top_cards.iter().rposition(|c| {
-        is_list_head(c, &by_addr) && c.get("type").and_then(Value::as_str) == Some("term")
+        is_list_head(c, by_addr) && c.get("type").and_then(Value::as_str) == Some("term")
     });
     if let (Some(fc), Some(lt)) = (first_cited, last_term)
         && fc < lt
@@ -334,7 +410,7 @@ pub fn check_tree_data(
         if old.len() != list.len() {
             faults.push(format!("{} Cards before, {} now", old.len(), list.len()));
         }
-        faults.extend(unit_changes(old, list));
+        faults.extend(indexed_unit_changes(&TreeIndex::new(old), &index));
     }
 
     let ok = faults.is_empty();
@@ -420,36 +496,108 @@ pub fn validate_tree_envelope(tree_reply: &Value, requested: &str) -> Result<(u6
     Ok((rev_before, canonical_key, list))
 }
 
+/// Retry a drifting view (`None`) while returning other read errors immediately.
+fn retry_read_view<T>(mut read: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if let Some(inputs) = read()? {
+            return Ok(inputs);
+        }
+        if attempt < MAX_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    bail!("incomplete checker inputs: changing read view");
+}
+
+fn tree_view_matches(
+    tree_revision: u64,
+    tree_identity: Option<&Value>,
+    broken_reply: &Value,
+    closing_revision: u64,
+    closing_identity: Option<&Value>,
+) -> bool {
+    // Older broken-link replies omit both fields, so the closing read still fences the view.
+    tree_revision == closing_revision
+        && broken_reply
+            .get("archive_revision")
+            .is_none_or(|revision| revision.as_u64() == Some(tree_revision))
+        && tree_identity.is_none_or(|identity| Some(identity) == closing_identity)
+        && broken_reply
+            .get("archive_identity")
+            .is_none_or(|identity| Some(identity) == closing_identity)
+}
+
+fn rejects_tree_argument(error: &anyhow::Error) -> bool {
+    let Some(fault) = error.downcast_ref::<ToolFault>() else {
+        return false;
+    };
+    if fault.rpc_code == Some(-32602) {
+        return true;
+    }
+    let message = fault.message.to_ascii_lowercase();
+    [
+        "invalid params",
+        "invalid parameter",
+        "invalid argument",
+        "invalid_params",
+        "unknown parameter",
+        "unknown argument",
+        "unknown field",
+        "unexpected parameter",
+        "unexpected argument",
+        "unexpected field",
+        "unrecognized parameter",
+        "unrecognized argument",
+        "unrecognized field",
+        "additional properties",
+    ]
+    .into_iter()
+    .any(|pattern| message.contains(pattern))
+}
+
 pub fn run_live(
     zt: &mut Zt,
     key: &str,
     snapshot: Option<&str>,
     json_out: bool,
 ) -> Result<(Vec<String>, u8, usize)> {
-    let tree_reply = zt.call("get_tree", json!({ "tree": key }))?;
-    let (rev_before, canonical_key, list) = validate_tree_envelope(&tree_reply, key)?;
-    let broken_reply = zt.call("list_broken_links", json!({}))?;
-    let broken = broken_reply["broken"]
-        .as_array()
-        .cloned()
-        .context("list_broken_links answer lacks `broken` array")?;
-    for (idx, b) in broken.iter().enumerate() {
-        let Some(obj) = b.as_object() else {
-            bail!("list_broken_links broken[{idx}] must be a JSON object");
+    let (canonical_key, list, broken) = retry_read_view(|| {
+        let tree_reply = zt.call("get_tree", json!({ "tree": key }))?;
+        let (rev_before, canonical_key, list) = validate_tree_envelope(&tree_reply, key)?;
+        let tree_identity = tree_reply
+            .get("archive_identity")
+            .filter(|id| !id.is_null());
+        let broken_reply = match zt.call("list_broken_links", json!({"tree": canonical_key})) {
+            Err(error) if rejects_tree_argument(&error) => zt.call("list_broken_links", json!({}))?,
+            reply => reply?,
         };
-        let has_src = obj
-            .get("source")
-            .or_else(|| obj.get("from"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if !has_src {
-            bail!("list_broken_links broken[{idx}] lacks a string `source`");
+        let broken = broken_reply["broken"]
+            .as_array()
+            .context("list_broken_links answer lacks `broken` array")?;
+        for (idx, b) in broken.iter().enumerate() {
+            let Some(obj) = b.as_object() else {
+                bail!("list_broken_links broken[{idx}] must be a JSON object");
+            };
+            let has_src = obj
+                .get("source")
+                .or_else(|| obj.get("from"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !has_src {
+                bail!("list_broken_links broken[{idx}] lacks a string `source`");
+            }
         }
-    }
-    let after = zt.cards(&[], "text")?.archive_revision;
-    if after != rev_before {
-        bail!("incomplete checker inputs: changing read view");
-    }
+        let (after, after_identity) = zt.cards_with_identity(&[], "text")?;
+        let matches = tree_view_matches(
+            rev_before,
+            tree_identity,
+            &broken_reply,
+            after.archive_revision,
+            after_identity.as_ref(),
+        );
+        Ok(matches.then(|| (canonical_key, list, broken.to_vec())))
+    })?;
     let snap_cards = match snapshot {
         Some(path) => {
             let raw = std::fs::read_to_string(path)
@@ -485,7 +633,177 @@ pub fn run_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::stub_tool_exchange;
     use serde_json::json;
+
+    fn stub_tree(mut broken: impl FnMut(&Value) -> Value + Send + 'static) -> Zt {
+        stub_tool_exchange(move |request| {
+            assert_eq!(request["method"], "tools/call");
+            let args = &request["params"]["arguments"];
+            let result = match request["params"]["name"].as_str() {
+                Some("get_tree") => {
+                    assert_eq!(*args, json!({"tree": "K/1"}));
+                    json!({
+                        "tree": "K", "root": "K", "zone": "literature", "complete": true,
+                        "archive_revision": 7, "archive_identity": {"id": "A"},
+                        "cards": [card("K", None, "root", "idea", "Book")]
+                    })
+                }
+                Some("list_broken_links") => return broken(args),
+                Some("get_cards") => {
+                    assert_eq!(*args, json!({"addresses": [], "view": "text"}));
+                    json!({
+                        "cards": [], "missing": [], "complete": true,
+                        "archive_revision": 7, "archive_identity": {"id": "A"}
+                    })
+                }
+                name => panic!("unexpected MCP tool {name:?}"),
+            };
+            json!({"result": {"structuredContent": result}})
+        })
+    }
+
+    #[test]
+    fn live_tree_scopes_broken_links_to_the_canonical_tree() {
+        let mut zt = stub_tree(|args| {
+            assert_eq!(*args, json!({"tree": "K"}));
+            json!({"result": {"structuredContent": {
+                "broken": [], "archive_revision": 7, "archive_identity": {"id": "A"}
+            }}})
+        });
+        assert_eq!(run_live(&mut zt, "K/1", None, false).unwrap(),
+            (vec!["no fault".to_owned()], 0, 0));
+    }
+
+    #[test]
+    fn live_tree_falls_back_when_legacy_server_rejects_tree_argument() {
+        for refusal in [
+            json!({"error": {"code": -32602, "message": "Invalid params"}}),
+            json!({"error": {"code": -32000, "message": "Unknown parameter `tree`"}}),
+            json!({"result": {"isError": true, "content": [{
+                "type": "text", "text": "{\"error\":\"unknown parameter: tree\"}"
+            }]}}),
+            json!({"result": {"isError": true,
+                "content": [{"type": "text", "text": "Structured result."}],
+                "structuredContent": {"error": "unknown parameter: tree"}
+            }}),
+        ] {
+            let link = json!({"source": "K", "target": "Missing/1"});
+            let expected = format!("broken: {link}");
+            let mut scoped = false;
+            let mut zt = stub_tree(move |args| {
+                if !scoped {
+                    assert_eq!(*args, json!({"tree": "K"}));
+                    scoped = true;
+                    return refusal.clone();
+                }
+                assert_eq!(*args, json!({}));
+                let result = json!({"broken": [{"source": "Other/1", "target": "K"}, link]});
+                json!({"result": {"content": [{"type": "text", "text": result.to_string()}]}})
+            });
+            assert_eq!(run_live(&mut zt, "K/1", None, false).unwrap(), (vec![expected], 1, 1));
+        }
+    }
+
+    #[test]
+    fn live_tree_returns_unrelated_broken_link_errors() {
+        let mut zt = stub_tree(|args| {
+            assert_eq!(*args, json!({"tree": "K"}));
+            json!({"error": {"code": -32603, "message": "archive unavailable"}})
+        });
+        assert_eq!(run_live(&mut zt, "K/1", None, false).unwrap_err().to_string(),
+            "zt: archive unavailable");
+    }
+
+    fn read_test_views(
+        broken: &[Value],
+        closing_revision: u64,
+        closing_identity: &Value,
+    ) -> (Result<usize>, usize) {
+        let tree_identity = json!({"id": "A"});
+        let mut attempts = 0;
+        let result = retry_read_view(|| {
+            let broken_reply = &broken[attempts];
+            attempts += 1;
+            let matches = tree_view_matches(
+                7,
+                Some(&tree_identity),
+                broken_reply,
+                closing_revision,
+                Some(closing_identity),
+            );
+            Ok(matches.then_some(attempts))
+        });
+        (result, attempts)
+    }
+
+    #[test]
+    fn coherent_tree_reads_succeed_on_the_first_attempt() {
+        let identity = json!({"id": "A"});
+        let broken = [json!({"archive_revision": 7, "archive_identity": identity})];
+
+        let (result, attempts) = read_test_views(&broken, 7, &identity);
+
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn tree_read_retries_transient_revision_drift() {
+        let identity = json!({"id": "A"});
+        let broken = [
+            json!({"archive_revision": 6, "archive_identity": identity}),
+            json!({"archive_revision": 7, "archive_identity": identity}),
+        ];
+
+        let (result, attempts) = read_test_views(&broken, 7, &identity);
+
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn tree_read_reports_persistent_drift_after_three_attempts() {
+        let identity = json!({"id": "A"});
+        let reply = json!({"archive_revision": 7, "archive_identity": identity});
+        let broken = [reply.clone(), reply.clone(), reply];
+
+        let (result, attempts) = read_test_views(&broken, 8, &identity);
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "incomplete checker inputs: changing read view"
+        );
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn tree_read_retries_identity_drift_at_the_same_revision() {
+        let identity = json!({"id": "A"});
+        let other_identity = json!({"id": "B"});
+        let broken = [
+            json!({"archive_revision": 7, "archive_identity": other_identity}),
+            json!({"archive_revision": 7, "archive_identity": identity}),
+        ];
+
+        let (result, attempts) = read_test_views(&broken, 7, &identity);
+
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn tree_read_uses_closing_view_for_legacy_broken_links_reply() {
+        let identity = json!({"id": "A"});
+        let other_identity = json!({"id": "B"});
+        let legacy = json!({"broken": []});
+        let (result, attempts) = read_test_views(std::slice::from_ref(&legacy), 7, &identity);
+
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(attempts, 1);
+        assert!(!tree_view_matches(7, Some(&identity), &legacy, 8, Some(&identity)));
+        assert!(!tree_view_matches(7, Some(&identity), &legacy, 7, Some(&other_identity)));
+    }
 
     #[test]
     fn attached_connection_requests_use_the_subtree_id() {
@@ -496,6 +814,49 @@ mod tests {
 
     fn card(address: &str, parent: Option<&str>, edge: &str, typ: &str, title: &str) -> Value {
         json!({ "address": address, "parent": parent, "edge": edge, "type": typ, "title": title })
+    }
+
+    #[test]
+    fn deep_tree_validation_preserves_parent_diagnostics() {
+        const DEPTH: usize = 20_000;
+        let mut cards = vec![card("K", None, "root", "idea", "Book")];
+        for i in 1..=DEPTH {
+            let address = format!("K/{i}");
+            let parent = if i == 1 { "K".to_owned() } else { format!("K/{}", i - 1) };
+            cards.push(card(&address, Some(&parent), "direct", "idea", "Chapter"));
+        }
+        assert_eq!(validate_tree_nodes(&cards, "snap").unwrap(), "K");
+
+        cards[1]["parent"] = json!("K/1");
+        assert_eq!(validate_tree_nodes(&cards, "snap").unwrap_err().to_string(),
+            "snap contains a parent cycle involving `K/1`");
+
+        cards[1]["parent"] = json!("K/missing");
+        assert_eq!(validate_tree_nodes(&cards, "snap").unwrap_err().to_string(),
+            "snap node `K/1` references missing parent `K/missing`");
+
+        cards[1]["parent"] = Value::Null;
+        assert_eq!(validate_tree_nodes(&cards, "snap").unwrap_err().to_string(),
+            "snap non-root node `K/1` lacks a `parent`");
+    }
+
+    #[test]
+    fn deep_direct_chain_reports_each_top_card_with_its_own_size() {
+        const DEPTH: usize = 20_000;
+        let mut cards = vec![card("K", None, "root", "idea", "Book")];
+        for i in 1..=DEPTH {
+            let address = format!("K/{i}");
+            let parent = if i == 1 { "K".to_owned() } else { format!("K/{}", i - 1) };
+            cards.push(card(&address, Some(&parent), "direct", "model", "Chapter"));
+        }
+        let report = check_tree_data("K", &cards, &[], Some(&cards));
+        assert!(report.ok, "{:?}", report.faults);
+        assert_eq!(report.top.len(), DEPTH);
+        for (i, row) in report.top.iter().enumerate() {
+            let location = (i + 1).to_string();
+            assert_eq!(row["location"].as_str(), Some(location.as_str()));
+            assert_eq!(row["own"], 1);
+        }
     }
 
     fn unit(address: &str, parent: &str, n: usize) -> Vec<Value> {

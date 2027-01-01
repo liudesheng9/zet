@@ -3,6 +3,7 @@
 
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -70,9 +71,21 @@ impl Scratch {
         success(self.digest().arg("open-call").arg("-File").arg(file).output().unwrap());
     }
 
+    fn tool_json(&self, tool: &str, arguments: Value) -> Value {
+        let output = self.digest().args(["open-call", "-Tool", tool, "-Json", &arguments.to_string()])
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{tool}: {stdout} {}", String::from_utf8_lossy(&output.stderr));
+        let line = stdout.lines().next().unwrap().strip_prefix("0 ").unwrap();
+        serde_json::from_str(line).unwrap_or_else(|err| panic!("{tool}: {line}: {err}"))
+    }
+
     fn bridge(&self, step: &str, key: &str) -> Command {
         let mut cmd = self.digest();
         cmd.args(["bridge", "-Step", step, "-CitationKey", key, "-Staging"]).arg(self.path(key));
+        if step == "lookup" {
+            cmd.arg("-Work").arg(self.work(key));
+        }
         cmd
     }
 
@@ -86,8 +99,8 @@ impl Scratch {
 
     fn write_answers(&self, key: &str, pairs: &[(&str, &str)], jobs: std::ops::Range<usize>) {
         let pointer = self.pointer(key);
-        let plan_path = Path::new(pointer["plan_path"].as_str().unwrap());
-        let plan = load(plan_path);
+        let plan_path = self.work(key).join(pointer["plan_path"].as_str().unwrap());
+        let plan = load(&plan_path);
         let work = if pointer["history"].as_array().unwrap().is_empty() {
             self.work(key)
         } else {
@@ -141,10 +154,29 @@ impl Scratch {
         // Both hooks still execute against the real scratch archive through the existing server.
         let anchor = "  const reply = await ask(message)";
         assert!(source.contains(anchor));
+        let dispatch = "  const tool = message.method === 'tools/call' ? message.params.name : ''";
+        assert!(source.contains(dispatch));
+        let source = source.replacen(dispatch, concat!(
+            "  if (message.method === 'initialize' && env.BRIDGE_LEGACY) {\n",
+            "    delete message.params.capabilities.experimental.ztRestrictedBatch\n",
+            "    delete message.params.capabilities.experimental.ztCorpusExport\n",
+            "    return send(await ask(message))\n",
+            "  }\n",
+            "  const tool = message.method === 'tools/call' ? message.params.name : ''",
+        ), 1);
         let source = source.replacen(anchor, concat!(
             "  if (tool === 'get_tree') fs.appendFileSync(env.BRIDGE_READS, at.tree + '\\n')\n",
             "  if (tool === 'get_tree_models') fs.appendFileSync(env.BRIDGE_READS, 'models ' + at.tree + ' ' + at.heads.join(',') + '\\n')\n",
             "  if (tool === 'get_card') fs.appendFileSync(env.BRIDGE_READS, 'card ' + at.at + '\\n')\n",
+            "  if (tool === 'export_corpus') {\n",
+            "    fs.appendFileSync(env.BRIDGE_READS, 'corpus ' + at.profile + '\\n')\n",
+            "    if (env.BRIDGE_PAGE_ROWS) at.max_rows = Number(env.BRIDGE_PAGE_ROWS)\n",
+            "  }\n",
+            "  if (tool === 'get_cards' || tool === 'apply_batch') {\n",
+            "    const ids = at.items?.map(item => item.arguments.card_id)\n",
+            "    const entry = {tool, ids, restrict:at.restrict_allow, args:process.argv.slice(2), pid:process.pid}\n",
+            "    fs.appendFileSync(env.BRIDGE_SCOPES, JSON.stringify(entry) + '\\n')\n",
+            "  }\n",
             "  if (tool === 'get_cards' && at.addresses.includes(env.BRIDGE_FAIL_CARD))\n",
             "    return send(fault(message.id, 'simulated Bridge endpoint RPC failure'))\n",
             "  if (tool === 'get_cards' && env.BRIDGE_UNREADABLE_AFTER_WRITE && flag(env.BRIDGE_WRITE_FLAG))\n",
@@ -156,6 +188,13 @@ impl Scratch {
             "    if (failed(edit)) return send(fault(message.id, 'concurrent edit fixture failed'))\n",
             "  }\n",
             "  const reply = await ask(message)\n",
+            "  if (tool === 'export_corpus' && at.cursor && env.BRIDGE_CORRUPT_PAGE && !failed(reply)) {\n",
+            "    const value = reply.result.structuredContent\n",
+            "    if (env.BRIDGE_CORRUPT_PAGE === 'total') value.total += 1\n",
+            "    if (env.BRIDGE_CORRUPT_PAGE === 'duplicate') value.rows[1].card_id = value.rows[0].card_id\n",
+            "    if (env.BRIDGE_CORRUPT_PAGE === 'cursor') value.next_cursor = at.cursor\n",
+            "    reply.result.content = [{type:'text', text:JSON.stringify(value)}]\n",
+            "  }\n",
             // The planner may reconnect on retry, so share the one-shot marker across children.
             "  if (tool === 'get_cards' && at.addresses.length && env.BRIDGE_DRIFT_REVISION && !failed(reply)) {\n",
             "    const value = reply.result.structuredContent\n",
@@ -166,6 +205,10 @@ impl Scratch {
             "    }\n",
             "  }\n",
             "  if (tool === 'apply_batch' && !failed(reply)) fs.writeFileSync(env.BRIDGE_WRITE_FLAG, '')\n",
+            "  if (tool === 'get_cards' && env.BRIDGE_CAPTURE_AT && flag(env.BRIDGE_WRITE_FLAG) && !failed(reply)) {\n",
+            "    const card = reply.result.structuredContent.cards.find(card => card.address === env.BRIDGE_CAPTURE_AT)\n",
+            "    if (card) fs.writeFileSync(env.BRIDGE_CAPTURE_VIEW, JSON.stringify({canonical: at.canonical_links, links: card.links, kinds: card.kinds}))\n",
+            "  }\n",
             "  if (tool === 'get_cards' && flag(env.BRIDGE_WRITE_FLAG) && env.BRIDGE_REPLACED_CARD && !failed(reply)) {\n",
             "    const value = reply.result.structuredContent\n",
             "    const card = value.cards.find(card => card.address === env.BRIDGE_REPLACED_CARD)\n",
@@ -190,7 +233,8 @@ impl Scratch {
         };
         cmd.env("ZT_CHECK_ZT", wrapper).env("BRIDGE_REAL_ZT", &self.zt)
             .env("BRIDGE_READS", self.path("reads.txt")).env("BRIDGE_RACE_FLAG", self.path("raced"))
-            .env("BRIDGE_WRITE_FLAG", self.path("written")).env("BRIDGE_DRIFT_FLAG", self.path("drifted"));
+            .env("BRIDGE_WRITE_FLAG", self.path("written")).env("BRIDGE_DRIFT_FLAG", self.path("drifted"))
+            .env("BRIDGE_SCOPES", self.path("scope.jsonl"));
     }
 }
 
@@ -268,9 +312,8 @@ fn bridge_batch_and_stale_only_renewal_keep_immutable_report_and_live_pairs() {
     let batch_result = success(command.output().unwrap());
     assert_eq!(batch_result["books"].as_array().unwrap().len(), 2);
     let reads = fs::read_to_string(scratch.path("reads.txt")).unwrap();
-    for tree in ["New2026", "Old2020", "Third2022"] {
-        assert_eq!(reads.lines().filter(|name| *name == tree).count(), 1);
-    }
+    assert_eq!(reads.lines().filter(|line| *line == "corpus bridge_corpus").count(), 1);
+    assert!(!reads.lines().any(|line| ["New2026", "Old2020", "Third2022"].contains(&line)));
 
     let pairs = [
         ("New2026/1|a", "Old2020/1|a"),
@@ -320,6 +363,12 @@ fn bridge_batch_and_stale_only_renewal_keep_immutable_report_and_live_pairs() {
     assert_eq!(plan["sources"][0]["candidates"], json!([{"address":pairs[1].1,"via":["renewal"]}]));
     assert_eq!(plan["renewal"]["proposals"][0]["id"], state["stale_proposals"][0]["id"]);
     assert_eq!(plan["renewal"]["verified_prior"].as_array().unwrap().len(), 1);
+    let prior = &plan["renewal"]["verified_prior"][0];
+    let previous = load(&report_path);
+    assert_eq!(prior["carrier"], pairs[0].0);
+    assert_eq!(prior["target"], pairs[0].1);
+    assert_eq!(prior["carrier_id"], previous["cards"][pairs[0].0]["card_id"]);
+    assert_eq!(prior["target_id"], previous["cards"][pairs[0].1]["card_id"]);
 
     let next = scratch.report("New2026", &pairs[1..2]);
     let second = success(scratch.apply("New2026", &next).output().unwrap());
@@ -604,4 +653,377 @@ fn source_books_share_a_plan_batch_with_tree_model_projections() {
     assert_eq!(batch.len(), 1, "{reads}");
     assert!(batch[0].contains("New2026/1|a") && batch[0].contains("New2026/1|b"));
     assert!(!reads.lines().any(|line| line.starts_with("card New2026/1|")));
+}
+
+#[test]
+fn paged_bridge_corpus_matches_legacy_ranking_and_refuses_bad_pages() {
+    let scratch = Scratch::new();
+    let key = "New2026";
+    for (fault, expected) in [
+        ("total", "inconsistent Bridge corpus page"),
+        ("duplicate", "duplicate Bridge corpus"),
+        ("cursor", "Bridge corpus cursor did not advance"),
+    ] {
+        let mut command = scratch.bridge("plan", key);
+        scratch.seam(&mut command);
+        let output = command.env("BRIDGE_PAGE_ROWS", "2").env("BRIDGE_CORRUPT_PAGE", fault).output().unwrap();
+        assert!(!output.status.success());
+        assert!(reply(&output)["errors"][0].as_str().unwrap().contains(expected));
+        assert!(!scratch.work(key).join("current.json").exists());
+    }
+
+    let mut paged = scratch.bridge("plan", key);
+    scratch.seam(&mut paged);
+    let paged = success(paged.env("BRIDGE_PAGE_ROWS", "2").output().unwrap());
+    let mut legacy = scratch.bridge("plan", key);
+    legacy.arg("-Work").arg(scratch.path("legacy-corpus"));
+    scratch.seam(&mut legacy);
+    let legacy = success(legacy.env("BRIDGE_LEGACY", "1").output().unwrap());
+    let read_plan = |result: &Value| load(Path::new(result["plan_path"].as_str().unwrap()));
+    for field in ["counts", "jobs", "sources", "no_candidates", "omitted_sources", "book_title", "read_coverage"] {
+        assert_eq!(read_plan(&paged)[field], read_plan(&legacy)[field], "{field}");
+    }
+    let reads = fs::read_to_string(scratch.path("reads.txt")).unwrap();
+    assert!(reads.lines().filter(|line| *line == "corpus bridge_corpus").count() > 3);
+    for tree in ["New2026", "Old2020", "Third2022"] {
+        assert_eq!(reads.lines().filter(|line| *line == tree).count(), 1);
+    }
+}
+
+#[test]
+fn current_pointer_resolves_relative_paths_and_binds_the_whole_generation() {
+    let scratch = Scratch::new();
+    let key = "New2026";
+    let work = scratch.work(key);
+    let current_path = work.join("current.json");
+    let pair = ("New2026/1|a", "Old2020/1|a");
+    success(scratch.bridge("plan", key).output().unwrap());
+    let first = scratch.report(key, &[pair]);
+    let mut active = scratch.pointer(key);
+    for name in ["plan_path", "report_path", "state_path"] {
+        let relative = Path::new(active[name].as_str().unwrap()).strip_prefix(&work).unwrap();
+        active[name] = json!(relative);
+    }
+    let custom = work.join("relative-journal.json");
+    let mut state = load(&work.join(active["state_path"].as_str().unwrap()));
+    state["status"] = json!("partial");
+    save(&custom, &state);
+    active["state_path"] = json!("relative-journal.json");
+    save(&current_path, &active);
+    let reported = success(scratch.bridge("report", key).current_dir(scratch.root.path()).output().unwrap());
+    assert_eq!(reported["report_id"], first["report_id"]);
+    assert_eq!(reported["status"], "partial");
+    assert_eq!(Path::new(reported["state_path"].as_str().unwrap()), custom.as_path());
+
+    let legacy = work.join("state.json");
+    assert_eq!(load(&legacy)["report_id"], first["report_id"]);
+    let legacy_before = fs::read(&legacy).unwrap();
+    let mut missing = active.clone();
+    missing["state_path"] = json!("missing-journal.json");
+    save(&current_path, &missing);
+    let apply = scratch.apply(key, &first).output().unwrap();
+    let missing_path = work.join("missing-journal.json");
+    assert!(!apply.status.success());
+    assert!(reply(&apply)["errors"][0].as_str().unwrap()
+        .contains(&format!("Bridge apply journal is missing: {}", missing_path.display())));
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
+    assert!(!missing_path.exists());
+
+    let mut wrong_report = active.clone();
+    wrong_report["report_id"] = json!("r-another-report");
+    save(&current_path, &wrong_report);
+    let report = scratch.bridge("report", key).output().unwrap();
+    assert!(!report.status.success());
+    assert!(reply(&report)["errors"][0].as_str().unwrap().contains("report_id differs"));
+
+    let second = success(scratch.bridge("plan", key).args(["-MaxSources", "1"])
+        .arg("-Work").arg(scratch.path("other-work")).output().unwrap());
+    assert_ne!(first["plan_id"], second["plan_id"]);
+    fs::copy(second["plan_path"].as_str().unwrap(), work.join("other-plan.json")).unwrap();
+    let mut mixed = active.clone();
+    mixed["plan_path"] = json!("other-plan.json");
+    save(&current_path, &mixed);
+    let lookup = scratch.bridge("lookup", key).args(["-Addresses", pair.0]).output().unwrap();
+    assert!(!lookup.status.success());
+    assert!(reply(&lookup)["errors"][0].as_str().unwrap().contains("mismatched Bridge generation"));
+
+    mixed["plan_id"] = second["plan_id"].clone();
+    save(&current_path, &mixed);
+    let apply = scratch.apply(key, &first).output().unwrap();
+    assert!(!apply.status.success());
+    assert!(reply(&apply)["errors"][0].as_str().unwrap().contains("report plan_id differs"));
+    mixed.as_object_mut().unwrap().shift_remove("plan_id");
+    save(&current_path, &mixed);
+    let report = scratch.bridge("report", key).output().unwrap();
+    assert!(!report.status.success());
+    assert!(reply(&report)["errors"][0].as_str().unwrap().contains("report belongs to a different plan"));
+
+    let stale_root = work.join("proposals.json");
+    fs::copy(first["report_path"].as_str().unwrap(), &stale_root).unwrap();
+    let plan_only = json!({"plan_id":second["plan_id"],"plan_path":"other-plan.json","history":[]});
+    save(&current_path, &plan_only);
+    let apply = scratch.apply(key, &first).output().unwrap();
+    assert!(!apply.status.success());
+    assert!(reply(&apply)["errors"][0].as_str().unwrap().contains("no published report"));
+    scratch.write_answers(key, &[], 0..usize::MAX);
+    let new = success(scratch.bridge("report", key).output().unwrap());
+    assert_eq!(new["status"], "done");
+    assert_eq!(new["plan_id"], second["plan_id"]);
+    assert_ne!(new["report_id"], first["report_id"]);
+    assert_eq!(load(&stale_root)["report_id"], first["report_id"]);
+}
+
+#[test]
+fn apply_keeps_full_tree_category_and_canonical_first_relation_in_readback() {
+    let scratch = Scratch::new();
+    let key = "New2026";
+    let pair = ("New2026/1|a", "Old2020/1|a");
+    let anchors: Vec<_> = (1..7).map(|n| json!({"tool":"create_successor","arguments":{
+        "at":format!("Old2020/{n}"), "title":format!("章节 {}", n + 1),
+    }})).collect();
+    scratch.calls(&anchors);
+    let body = "控制权改变企业投资的激励。见 [[Old2020/1]]、[[Old2020/2]]、[[Old2020/3]]。";
+    scratch.calls(&[json!({"tool":"edit_card","arguments":{"at":pair.1,"body":body}})]);
+    scratch.calls(&[
+        json!({"tool":"create_topic","arguments":{"title":"投资的旁证"}}),
+        json!({"tool":"create_connection_tree","arguments":{"title":"永久引用的来源"}}),
+    ]);
+    let connection = scratch.tool_json("get_tree_coordinates", json!({"tree":"~1"}));
+    let handle = "~1#1";
+    scratch.calls(&[json!({"tool":"create_connection_card","arguments":{
+        "tree":"~1", "parent_coord_id":connection["root_coord_id"], "title":"控制权的实际案例",
+    }})]);
+    let home = "0/1";
+    let promote = scratch.tool_json("promote_card", json!({"at":handle,"to":home}));
+    let promoted = scratch.tool_json("promote_card", json!({"at":handle,"to":home,"confirm":promote["confirm"],
+        "plan_hash":promote["plan_hash"],"expected_revision":promote["expected_revision"]}));
+    assert_eq!(promoted["applied"], true);
+
+    let planned = success(scratch.bridge("plan", key).output().unwrap());
+    let plan = load(Path::new(planned["plan_path"].as_str().unwrap()));
+    assert_eq!(plan["cards"][pair.1]["category"], "idea");
+    assert!(plan["cards"].get("Old2020/1").is_none());
+    let report = scratch.report(key, &[pair]);
+    let edited = format!("{body}\n\n跨书关联：例示 [[{handle}]]：控制权改变投资激励。\n\n跨书关联：对照 [[{home}]]：控制权的安排不同。");
+    scratch.calls(&[json!({"tool":"edit_card","arguments":{"at":pair.1,"body":edited}})]);
+    let captured = scratch.path("endpoint-view.json");
+    let mut apply = scratch.apply(key, &report);
+    scratch.seam(&mut apply);
+    apply.env("BRIDGE_CAPTURE_AT", pair.1).env("BRIDGE_CAPTURE_VIEW", &captured);
+    let applied = success(apply.output().unwrap());
+    assert_eq!(applied["counts"]["verified_new"], 1, "{applied}");
+    let observed = load(&captured);
+    let tree = scratch.tool_json("get_tree", json!({"tree":"Old2020"}));
+    let full = tree["cards"].as_array().unwrap().iter().find(|card| card["address"] == pair.1).unwrap();
+    assert_eq!(observed["canonical"], true);
+    assert_eq!(observed["links"], full["links"]);
+    assert_eq!(observed["kinds"], full["kinds"]);
+    assert_eq!(observed["kinds"][home], "illustrates");
+    assert!(!observed["links"].as_array().unwrap().contains(&json!(handle)));
+}
+
+#[test]
+fn schema_two_keeps_only_reachable_evidence_and_publishes_generation_paths() {
+    let scratch = Scratch::new();
+    let key = "New2026";
+    let head = "Old2020/1|a";
+    let part = "Old2020/1|a|a";
+    let terms = (0..420).map(|row| format!("| 术语{row} | 不用的词{row} |\n")).collect::<String>();
+    let table = format!("术语表\n\n| 术语 | 不使用的词 |\n| --- | --- |\n{terms}");
+    scratch.calls(&[
+        json!({"tool":"edit_card","arguments":{"at":head,"type":"model","level":"concept"}}),
+        json!({"tool":"create_successor","arguments":{"at":head,"kind":"side","type":"model","facet":"设定",
+            "title":"控制权和投资决策的设定","body":"控制权改变企业投资的激励。"}}),
+        json!({"tool":"create_successor","arguments":{
+            "at":"Third2022/1","kind":"side","title":"术语表：外书","body":table,
+        }}),
+    ]);
+    let planned = success(scratch.bridge("plan", key).output().unwrap());
+    let plan_path = Path::new(planned["plan_path"].as_str().unwrap());
+    let plan = load(plan_path);
+    assert_eq!(plan["schema"], 2);
+    assert!(plan.get("book_of").is_none());
+    assert_eq!(plan["cards"][head]["model_ref"], head);
+    assert_eq!(plan["cards"][part]["model_ref"], head);
+    assert!(plan["cards"][part].get("model").is_none());
+    assert_eq!(plan["model_shapes"].as_object().unwrap().len(), 1);
+    assert_eq!(plan["model_shapes"][head]["members"], json!([part]));
+    assert_eq!(plan["term_tables"], json!({}));
+    assert_eq!(plan["read_coverage"]["term_tables"], 1);
+    assert!(plan["cards"].as_object().unwrap().len() > 2);
+    assert!(plan["cards"].get("Third2022/1|b").is_none());
+    assert!(!scratch.work(key).join("plan.json").exists());
+    assert!(fs::metadata(plan_path).unwrap().len() < table.len() as u64);
+    let lookup = scratch.bridge("lookup", key).args(["-Addresses", "Third2022/1|b"]).output().unwrap();
+    assert!(!lookup.status.success());
+    assert!(reply(&lookup)["errors"][0].as_str().unwrap().contains("not in the frozen plan"));
+
+    let result = scratch.report(key, &[("New2026/1|a", part)]);
+    let report_path = Path::new(result["report_path"].as_str().unwrap());
+    let report = load(report_path);
+    assert_eq!(report["schema"], 2);
+    assert!(!scratch.work(key).join("proposals.json").exists());
+    assert_eq!(scratch.pointer(key)["report_path"], result["report_path"]);
+    assert_eq!(report["cards"].as_object().unwrap().len(), 2);
+    assert!(report["cards"].get(head).is_none());
+    assert_eq!(report["model_shapes"], plan["model_shapes"]);
+    assert_eq!(report["term_tables"], json!({}));
+    assert_eq!(report["proposals"][0]["term_check"], "unavailable");
+    assert_eq!(report["plan_sources"], json!([{"address":"New2026/1|a",
+        "candidates":[{"address":part,"direction":"new"}]}]));
+    let none = report["sources"].as_array().unwrap().iter().find(|source| source["source"] == "New2026/1|b").unwrap();
+    assert_eq!(none["title"], plan["cards"]["New2026/1|b"]["title"]);
+    assert!(fs::metadata(report_path).unwrap().len() < fs::metadata(plan_path).unwrap().len());
+    let mut apply = scratch.apply(key, &result);
+    scratch.seam(&mut apply);
+    let applied = success(apply.output().unwrap());
+    assert_eq!(applied["counts"]["verified_new"], 1, "{applied}");
+    let reads = fs::read_to_string(scratch.path("reads.txt")).unwrap();
+    assert_eq!(reads.lines().filter(|line| *line == format!("models Old2020 {head}")).count(), 2);
+    assert!(!reads.lines().any(|line| line == "Old2020" || line.starts_with("card ")));
+}
+
+#[test]
+fn legacy_root_plan_and_report_still_read_and_apply() {
+    fn legacy(value: &mut Value, id: &str, prefix: &str) {
+        value["schema"] = json!(1);
+        let root = value.as_object_mut().unwrap();
+        root.shift_remove("model_shapes");
+        root.shift_remove(id);
+        root.shift_remove("created_at");
+        for card in root.get_mut("cards").unwrap().as_object_mut().unwrap().values_mut() {
+            assert!(card.as_object_mut().unwrap().shift_remove("model_ref").unwrap().is_null());
+            card["model"] = Value::Null;
+        }
+        let mut canonical = value.clone();
+        canonical.sort_all_objects();
+        let hash = Sha256::digest(serde_json::to_vec(&canonical).unwrap());
+        value[id] = json!(format!("{prefix}-{hash:x}"));
+    }
+
+    let scratch = Scratch::new();
+    let key = "New2026";
+    let pair = ("New2026/1|a", "Old2020/1|a");
+    let planned = success(scratch.bridge("plan", key).output().unwrap());
+    let mut plan = load(Path::new(planned["plan_path"].as_str().unwrap()));
+    let published = scratch.report(key, &[pair]);
+    let mut report = load(Path::new(published["report_path"].as_str().unwrap()));
+    legacy(&mut plan, "plan_id", "p");
+    report["plan_id"] = plan["plan_id"].clone();
+    report["plan_sources"] = plan["sources"].clone();
+    for entry in report["sources"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().shift_remove("title");
+    }
+    legacy(&mut report, "report_id", "r");
+    let work = scratch.work(key);
+    save(&work.join("plan.json"), &plan);
+    save(&work.join("proposals.json"), &report);
+    fs::remove_file(work.join("current.json")).unwrap();
+    fs::remove_file(work.join("state.json")).unwrap();
+
+    let looked_up = success(scratch.bridge("lookup", key).args(["-Addresses", pair.0]).output().unwrap());
+    assert_eq!(looked_up["plan_id"], plan["plan_id"]);
+    let applied = success(scratch.apply(key, &report).output().unwrap());
+    assert_eq!(applied["report_id"], report["report_id"]);
+    assert_eq!(applied["counts"]["verified_new"], 1);
+    assert_eq!(load(Path::new(applied["state_path"].as_str().unwrap()))["schema"], 1);
+}
+
+#[test]
+fn schema_two_foreign_math_carrier_retains_its_setting_and_term_fallback() {
+    let scratch = Scratch::new();
+    let key = "New2026";
+    let source = "New2026/1|a";
+    let carrier = "Old2020/1|a";
+    let setting = "Old2020/1|a|a";
+    let fallback = "Old2020/1|d";
+    scratch.calls(&[
+        json!({"tool":"edit_card","arguments":{"at":source,"type":"model","form":"definition","level":"formal"}}),
+        json!({"tool":"edit_card","arguments":{"at":carrier,"type":"model","level":"concept"}}),
+        json!({"tool":"create_successor","arguments":{"at":carrier,"kind":"side","type":"model","facet":"设定",
+            "title":"投资的设定","body":"企业投资依赖控制权配置。"}}),
+        json!({"tool":"create_successor","arguments":{"at":"Old2020/1","kind":"side","title":"术语表：投资",
+            "body":"术语表\n\n| 术语 | 不使用的词 |\n| --- | --- |\n| 控制权 | 支配权 |"}}),
+    ]);
+    let planned = success(scratch.bridge("plan", key).args(["-Profile", "math", "-Books", "Old2020"]).output().unwrap());
+    let plan = load(Path::new(planned["plan_path"].as_str().unwrap()));
+    assert_eq!(plan["cards"][carrier]["model_ref"], carrier);
+    assert_eq!(plan["model_shapes"][carrier]["setting"], setting);
+    assert_eq!(plan["model_shapes"][carrier]["members"], json!([setting]));
+    assert_eq!(plan["term_tables"], json!({"Old2020":fallback}));
+    assert_eq!(plan["jobs"][0]["sources"], json!([source]));
+    save(&scratch.work(key).join("out/br-001.json"), &json!({
+        "schema":1, "plan_id":plan["plan_id"], "job":"br-001", "sources":[{
+            "source":source, "none":"", "bridges":[{
+                "carrier":carrier, "target":source, "word":"依赖", "why":"投资模型使用控制权的定义。",
+                "sentence":format!("依赖 [[{source}]]：用控制权的定义刻画投资激励。"),
+            }],
+        }],
+    }));
+    let published = success(scratch.bridge("report", key).output().unwrap());
+    let report = load(Path::new(published["report_path"].as_str().unwrap()));
+    assert_eq!(report["schema"], 2);
+    assert_eq!(report["proposals"][0]["section"], "earlier");
+    assert_eq!(report["proposals"][0]["term_check"], "passed");
+    assert_eq!(report["cards"].as_object().unwrap().len(), 4);
+    assert_eq!(report["model_shapes"].as_object().unwrap().len(), 2);
+    assert_eq!(report["cards"][setting]["model_ref"], Value::Null);
+    assert_eq!(report["term_tables"], json!({"Old2020":fallback}));
+    assert_eq!(report["plan_sources"], json!([{"address":source,"candidates":[{
+        "address":carrier, "direction":"earlier",
+    }]}]));
+    let mut apply = scratch.bridge("apply", key);
+    apply.args(["-ReportId", published["report_id"].as_str().unwrap(), "-AcceptEarlier", "all", "-Apply"]);
+    scratch.seam(&mut apply);
+    let applied = success(apply.output().unwrap());
+    assert_eq!(applied["counts"]["verified_new"], 1, "{applied}");
+    let reads = fs::read_to_string(scratch.path("reads.txt")).unwrap();
+    for tree in ["Old2020", "New2026"] {
+        assert_eq!(reads.lines().filter(|line| line.starts_with(&format!("models {tree} "))).count(), 2, "{reads}");
+        assert!(!reads.lines().any(|line| line == tree));
+    }
+}
+
+#[test]
+fn bridge_restricts_each_retry_on_the_pooled_client_and_falls_back_for_legacy_servers() {
+    for legacy in [false, true] {
+        let scratch = Scratch::new();
+        let key = "New2026";
+        success(scratch.bridge("plan", key).output().unwrap());
+        let carrier = "New2026/1|a";
+        let report = scratch.report(key, &[(carrier, "Old2020/1|a"), ("New2026/1|b", "Old2020/1|b")]);
+        let mut apply = scratch.apply(key, &report);
+        scratch.seam(&mut apply);
+        apply.env("BRIDGE_RACE_CARD", carrier);
+        if legacy {
+            apply.env("BRIDGE_LEGACY", "1");
+        }
+        let result = success(apply.output().unwrap());
+        assert_eq!(result["counts"]["verified_new"], 1, "{result}");
+        assert_eq!(result["outcomes"][0]["status"], "conflict");
+        let trace: Vec<Value> = fs::read_to_string(scratch.path("scope.jsonl")).unwrap()
+            .lines().map(|row| serde_json::from_str(row).unwrap()).collect();
+        let reader = trace.iter().find(|event| event["tool"] == "get_cards").unwrap();
+        let writes: Vec<_> = trace.iter().filter(|event| event["tool"] == "apply_batch").collect();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0]["ids"].as_array().unwrap().len(), 2);
+        assert_eq!(writes[1]["ids"].as_array().unwrap().len(), 1);
+        for write in writes {
+            let args = write["args"].as_array().unwrap();
+            if legacy {
+                assert!(args.iter().any(|arg| arg == "--allow"));
+                assert!(write.get("restrict").is_none());
+                assert_ne!(write["pid"], reader["pid"]);
+            } else {
+                assert!(args.iter().all(|arg| arg != "--allow"));
+                let mut ids = write["ids"].as_array().unwrap().clone();
+                ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                ids.dedup();
+                assert_eq!(write["restrict"], json!(ids));
+                assert_eq!(write["pid"], reader["pid"]);
+            }
+        }
+        let reads = fs::read_to_string(scratch.path("reads.txt")).unwrap_or_default();
+        assert!(!reads.lines().any(|line| ["New2026", "Old2020"].contains(&line)));
+    }
 }

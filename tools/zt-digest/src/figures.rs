@@ -82,8 +82,30 @@ pub(crate) fn image_name(line: &str) -> Option<String> {
 
 /// The explanation the Scholar Archive holds for these exact bytes.
 pub(crate) fn current_explanation(figure: &Figure) -> Option<&Value> {
-    let held = &figure.explanation;
-    (held["image_sha256"] == figure.sha256 && !s(&held["explanation"]).trim().is_empty()).then_some(held)
+    explanation_for(&figure.sha256, &figure.explanation)
+}
+
+fn explanation_for<'a>(sha256: &Value, explanation: &'a Value) -> Option<&'a Value> {
+    (sha256.as_str().is_some_and(|sha| !sha.trim().is_empty())
+        && explanation.is_object()
+        && &explanation["image_sha256"] == sha256
+        && !s(&explanation["explanation"]).trim().is_empty())
+        .then_some(explanation)
+}
+
+fn decorative_logo(sha256: &Value, explanation: &Value, has_printed_label: bool) -> bool {
+    !has_printed_label
+        && explanation_for(sha256, explanation).is_some_and(|held| held["kind"].as_str() == Some("logo"))
+}
+
+/// A prepared figure is decorative only when its current explanation calls it an unlabelled logo.
+pub(crate) fn is_decorative_logo_value(figure: &Value) -> bool {
+    let has_printed_label = ps::ps_items(&figure["labels"]).iter().any(|label| !s(label).trim().is_empty());
+    decorative_logo(&figure["sha256"], &figure["explanation"], has_printed_label)
+}
+
+fn is_decorative_logo(figure: &Figure) -> bool {
+    decorative_logo(&figure.sha256, &figure.explanation, figure.labels.iter().any(|label| !label.trim().is_empty()))
 }
 
 /// Each `<details>` block that follows an image: (the image's file name, the block's text). MinerU writes its OCR
@@ -330,12 +352,14 @@ pub(crate) fn figures_from_text(text: &str, kept: &Value) -> Result<CiMap<Figure
 /// no label goes by its place in the book, and its alt text is the title of its explanation; a mark or ornament
 /// is no figure for a reader.
 fn set_alt(figure: &mut Figure) {
-    if !figure.labels.is_empty() && figure.position != usize::MAX {
+    let has_printed_label = figure.labels.iter().any(|label| !label.trim().is_empty());
+    if has_printed_label && figure.position != usize::MAX {
         figure.cite = format!("F{}", figure.position + 1);
     }
-    if figure.labels.is_empty()
+    if !has_printed_label
         && figure.position != usize::MAX
-        && let Some(held) = current_explanation(figure).filter(|held| s(&held["kind"]) != "logo").cloned()
+        && !is_decorative_logo(figure)
+        && let Some(held) = current_explanation(figure).cloned()
     {
         figure.cite = format!("F{}", figure.position + 1);
         figure.alt = s(&held["title"]).replace(['[', ']'], "");
@@ -935,11 +959,16 @@ fn updated_bodies<'a>(
     bodies
 }
 
-/// The figures a Card body shows (its artifact sha256 appears there), and the figures the digested text
-/// never holds (when the run's digested text is known), each by sha256 in the figures' order.
-fn figure_presence(figures: &CiMap<Figure>, bodies: &HashMap<&str, &str>, digested: Option<&str>) -> (Vec<String>, Vec<String>) {
+/// Shown artifacts, outside artifacts, and the explicit dispositions of unshown decorative logos.
+fn figure_presence(
+    figures: &CiMap<Figure>,
+    bodies: &HashMap<&str, &str>,
+    digested: Option<&str>,
+) -> (Vec<String>, Vec<String>, Vec<Value>) {
     let mut shown = Vec::new();
     let mut outside = Vec::new();
+    let mut logos = Vec::new();
+    let mut classified = HashSet::new();
     for (_, figure) in figures.iter() {
         let sha = s(&figure.sha256);
         if sha.is_empty() {
@@ -948,11 +977,23 @@ fn figure_presence(figures: &CiMap<Figure>, bodies: &HashMap<&str, &str>, digest
         let artifact = format!("artifact:{sha}");
         if bodies.values().any(|body| body.contains(&artifact)) {
             shown.push(sha);
-        } else if digested.is_some_and(|text| !text.contains(&artifact)) {
-            outside.push(sha);
+        } else {
+            if digested.is_some_and(|text| !text.contains(&artifact)) {
+                outside.push(sha.clone());
+            }
+            if is_decorative_logo(figure) && classified.insert(sha.clone()) {
+                logos.push(sha);
+            }
         }
     }
-    (shown, outside)
+    let mut outside_shas: HashSet<_> = outside.iter().cloned().collect();
+    let classifications = logos.into_iter().map(|sha| {
+        if outside_shas.insert(sha.clone()) {
+            outside.push(sha.clone());
+        }
+        json!({"sha256":sha,"outcome":"outside","reason":"decorative_logo"})
+    }).collect();
+    (shown, outside, classifications)
 }
 
 /// `zt-digest figures` (attach-figures.ps1).
@@ -1003,7 +1044,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
                     sha256: f["sha256"].clone(),
                     path: f["path"].clone(),
                     explanation: f["explanation"].clone(),
-                    cite: s(&f["cite"]),
+                    cite: if is_decorative_logo_value(f) { String::new() } else { s(&f["cite"]) },
                     stored: String::new(),
                     labels: ps::ps_items(&f["labels"]).iter().map(s).collect(),
                     alt: s(&f["alt"]),
@@ -1066,9 +1107,10 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     // attach), and which lie outside the digested range: the stage publication counts neither as a gap.
     let bodies = updated_bodies(&cards, plan.iter().chain(root_change.iter()));
     let digested = if staging.is_empty() { None } else { util::read_text(ps::join_path(&staging, "book.zh.md")).ok() };
-    let (already, outside) = figure_presence(&figures, &bodies, digested.as_deref());
+    let (already, outside, classifications) = figure_presence(&figures, &bodies, digested.as_deref());
     if !report.is_empty() {
-        let value = json!({ "citation_key": key, "file_id": file_id, "cards": plan, "literature": root_change, "shown": already, "outside": outside });
+        let value = json!({ "citation_key": key, "file_id": file_id, "cards": plan, "literature": root_change,
+            "shown": already, "outside": outside, "classifications": classifications });
         std::fs::write(&report, ps::json_pretty(&value)).with_context(|| format!("failed to write {report}"))?;
     }
     let labelled = figures.iter().filter(|(_, f)| !f.labels.is_empty()).count();
@@ -1157,11 +1199,31 @@ mod tests {
         }
         let bodies = HashMap::from([("K/1", "图 1.1 ![图 1.1](artifact:aa)"), ("K/1|a", "planned ![图 2](artifact:bb)")]);
         let digested = "![](artifact:aa)\n![](artifact:bb)\n![](artifact:dd)";
-        let (shown, outside) = figure_presence(&figures, &bodies, Some(digested));
+        let (shown, outside, classifications) = figure_presence(&figures, &bodies, Some(digested));
         assert_eq!(shown, vec!["aa", "bb"]);
         assert_eq!(outside, vec!["cc"], "the barcode after the end heading is outside; the unshown in-range figure is not");
-        let (_, unknown) = figure_presence(&figures, &bodies, None);
+        assert!(classifications.is_empty());
+        let (_, unknown, _) = figure_presence(&figures, &bodies, None);
         assert!(unknown.is_empty(), "with no digested text nothing is called outside");
+    }
+
+    #[test]
+    fn unshown_decorative_logos_publish_an_outside_reason_and_shown_logos_win() {
+        let mut figures: CiMap<Figure> = CiMap::new();
+        for (file, sha) in [("first.jpg", "aa"), ("copy.jpg", "aa"), ("shown.jpg", "bb")] {
+            figures.insert(file, Figure {
+                sha256: json!(sha),
+                explanation: json!({"image_sha256":sha,"kind":"logo","explanation":"Publisher mark."}),
+                ..Figure::default()
+            });
+        }
+        let bodies = HashMap::from([("K/1", "![](artifact:bb)")]);
+        for digested in [None, Some("![](artifact:aa)\n![](artifact:bb)")] {
+            let (shown, outside, classifications) = figure_presence(&figures, &bodies, digested);
+            assert_eq!(shown, ["bb"]);
+            assert_eq!(outside, ["aa"]);
+            assert_eq!(classifications, [json!({"sha256":"aa","outcome":"outside","reason":"decorative_logo"})]);
+        }
     }
 
     fn book_card(address: &str, title: &str, body: &str, editable: bool) -> BookCard {
@@ -1244,7 +1306,7 @@ mod tests {
         assert_eq!(updated, fresh);
         let presence = figure_presence(&figures, &updated, digested);
         assert_eq!(presence, figure_presence(&figures, &fresh, digested));
-        assert_eq!(presence, (["root", "anchor", "new"].map(str::to_owned).to_vec(), vec!["outside".to_owned()]));
+        assert_eq!(presence, (["root", "anchor", "new"].map(str::to_owned).to_vec(), vec!["outside".to_owned()], vec![]));
     }
 
     #[test]
@@ -1454,6 +1516,41 @@ mod tests {
         assert_eq!(strip_converter_blocks(text), "![](i/a.jpg)\n\n\n图 1\n\n<details>\n正文的折叠块\n</details>\n\n![](i/b.jpg)\n结束");
         assert_eq!(converter_blocks(text)[0], ("a.jpg".to_string(), "OCR 一\nOCR 二".to_string()));
         assert_eq!(converter_blocks(text).len(), 2);
+    }
+
+    #[test]
+    fn decorative_logo_requires_current_explanation_and_no_printed_label() {
+        let logo = json!({
+            "labels": [], "sha256": "aa",
+            "explanation": {"image_sha256": "aa", "kind": "logo", "explanation": "Publisher mark."},
+        });
+        for (field, value, decorative, cite) in [
+            ("/labels", json!([]), true, ""),
+            ("/labels", json!([" "]), true, ""),
+            ("/labels", json!(["1"]), false, "F1"),
+            ("/explanation/image_sha256", json!("old"), false, ""),
+            ("/explanation/kind", json!("photo"), false, "F1"),
+            ("/explanation/explanation", json!(" "), false, ""),
+            ("/explanation", json!("logo"), false, ""),
+        ] {
+            let mut value_logo = logo.clone();
+            *value_logo.pointer_mut(field).unwrap() = value;
+            assert_eq!(is_decorative_logo_value(&value_logo), decorative, "{field}");
+            let mut figure = Figure {
+                sha256: value_logo["sha256"].clone(),
+                explanation: value_logo["explanation"].clone(),
+                labels: ps::ps_items(&value_logo["labels"]).iter().map(s).collect(),
+                ..Figure::default()
+            };
+            assert_eq!(is_decorative_logo(&figure), decorative, "{field}");
+            set_alt(&mut figure);
+            assert_eq!(figure.cite, cite, "{field}");
+        }
+
+        let mut unhashed = logo;
+        unhashed["sha256"] = json!("");
+        unhashed["explanation"]["image_sha256"] = json!("");
+        assert!(!is_decorative_logo_value(&unhashed));
     }
 
     #[test]

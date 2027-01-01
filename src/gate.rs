@@ -14,9 +14,10 @@ use crate::artifact::{self, ArtifactStatus};
 use crate::link_index;
 use crate::model::{Emphasis, Facet, FilingNode, Level};
 use crate::{Card, CardType, Workspace};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use zt_check::core::{Check, Diagnostic, Limits, Severity};
@@ -378,6 +379,7 @@ pub(crate) struct Candidate {
     pub(crate) form: Option<crate::math::MathForm>,
     /// The Term Card's exact name, or `None` for a candidate Term list (S07, #149).
     pub(crate) term: Option<String>,
+    verified_quotes: Option<Value>,
     pub(crate) before: Option<Card>,
 }
 
@@ -403,6 +405,7 @@ impl Candidate {
             hub_level: None,
             form: None,
             term: None,
+            verified_quotes: None,
             before: None,
         }
     }
@@ -427,6 +430,7 @@ impl Candidate {
             hub_level: meta.hub_level,
             form: meta.form,
             term: meta.term.clone(),
+            verified_quotes: None,
             before: None,
         }
     }
@@ -435,6 +439,11 @@ impl Candidate {
     /// the checker sees the Card that will be stored.
     pub(crate) fn with_term(mut self, term: Option<&str>) -> Self {
         self.term = term.map(str::to_string);
+        self
+    }
+
+    pub(crate) fn with_verified_quotes(mut self, quotes: Option<&Value>) -> Self {
+        self.verified_quotes = quotes.cloned();
         self
     }
 
@@ -464,6 +473,7 @@ impl Candidate {
             // An omitted term field preserves the stored name; the shared edit path overrides this
             // with the final resolved value.
             term: card.term_name.clone(),
+            verified_quotes: None,
             before: Some(card.clone()),
         }
     }
@@ -482,6 +492,7 @@ impl Candidate {
             hub_level: card.hub_level,
             form: card.form,
             term: card.term_name.clone(),
+            verified_quotes: None,
             before: None,
         }
     }
@@ -530,9 +541,14 @@ pub(crate) struct Accepted {
     report: Option<CheckReport>,
     policy_hash: String,
     stage: Option<Stage>,
+    verified_quotes: Option<Value>,
 }
 
 impl Accepted {
+    pub(crate) fn verified_quotes_json(&self) -> Option<String> {
+        self.verified_quotes.as_ref().map(Value::to_string)
+    }
+
     /// No check ran: an operation that changed no authored content.
     pub(crate) fn none() -> Self {
         Self::default()
@@ -779,7 +795,7 @@ impl BeforeSnapshot {
 
 pub(crate) fn capture_before(conn: &Connection, card: &Card) -> Result<BeforeSnapshot> {
     let policies = policies_for(conn, &card.address)?;
-    let (old_report, old_applicability) = check_before(conn, card, &policies)?;
+    let (old_report, old_applicability) = check_before(conn, card, &policies, None)?;
     Ok(BeforeSnapshot {
         old_report,
         old_applicability,
@@ -791,11 +807,17 @@ fn check_before(
     conn: &Connection,
     card: &Card,
     policies: &PolicySet,
+    cache: Option<&mut GateCache>,
 ) -> Result<(Vec<Diagnostic>, Applicability)> {
     let stored = Candidate::stored(card);
     let parsed = crate::parse_card_text(&card.text)?;
-    let facts = gather(conn, &stored, &parsed)?;
-    let entry = entry(conn, &stored, &parsed, &facts);
+    let facts = gather(conn, &stored, &parsed, cache)?;
+    let stored_quotes = if card.card_type == CardType::Term {
+        crate::archive::read_verified_quotes(conn, card.row_id)?
+    } else {
+        None
+    };
+    let entry = entry(conn, &stored, &parsed, &facts, stored_quotes.as_ref());
     Ok((
         check_with(&facts, &entry, policies)?,
         Applicability::of(&entry),
@@ -812,14 +834,91 @@ fn policies_for(conn: &Connection, address: &str) -> Result<PolicySet> {
     })
 }
 
+#[derive(Default)]
+pub(crate) struct GateCache {
+    term_tables: HashMap<String, Option<(String, String)>>,
+    anchor_counts: HashMap<String, usize>,
+}
+
+thread_local! {
+    // Shared writers call check_proposed through their existing entry points. The batch lends
+    // its cache only for the duration of that writer, on the thread holding the transaction.
+    static WRITER_CACHE: RefCell<Option<GateCache>> = const { RefCell::new(None) };
+}
+
+struct CacheBinding<'a> {
+    cache: &'a mut GateCache,
+    previous: Option<GateCache>,
+}
+
+impl Drop for CacheBinding<'_> {
+    fn drop(&mut self) {
+        *self.cache = WRITER_CACHE.with(|slot| slot.replace(self.previous.take()))
+            .expect("the writer has a bound gate cache");
+    }
+}
+
+impl GateCache {
+    pub(crate) fn with_writer<T>(&mut self, write: impl FnOnce() -> T) -> T {
+        let previous = WRITER_CACHE.with(|slot| slot.replace(Some(std::mem::take(self))));
+        let _binding = CacheBinding { cache: self, previous };
+        write()
+    }
+
+    pub(crate) fn invalidate_anchor(&mut self, address: &str) {
+        let Some((book, path)) = address.split_once('/') else { return };
+        if is_anchor_path(path) {
+            self.anchor_counts.remove(book);
+        }
+    }
+
+    fn invalidate_term_table(&mut self, address: &str, title: &str) {
+        let Some((book, path)) = address.split_once('/') else { return };
+        if path.starts_with("1|")
+            && (title.trim_start().starts_with("术语表")
+                || self.term_tables.get(book).and_then(Option::as_ref)
+                    .is_some_and(|(at, _)| at.as_str() == address))
+        {
+            self.term_tables.remove(book);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.term_tables.clear();
+        self.anchor_counts.clear();
+    }
+}
+
 pub(crate) fn check_proposed(conn: &Connection, candidate: &Candidate) -> Result<Accepted> {
-    check_proposed_with_before(conn, candidate, None)
+    check_proposed_cached(conn, candidate, None)
+}
+
+pub(crate) fn check_proposed_cached(
+    conn: &Connection,
+    candidate: &Candidate,
+    cache: Option<&mut GateCache>,
+) -> Result<Accepted> {
+    match cache {
+        Some(cache) => check_proposed_inner(conn, candidate, None, Some(cache)),
+        None => WRITER_CACHE.with(|slot| {
+            check_proposed_inner(conn, candidate, None, slot.borrow_mut().as_mut())
+        }),
+    }
 }
 
 pub(crate) fn check_proposed_with_before(
     conn: &Connection,
     candidate: &Candidate,
     snapshot: Option<&BeforeSnapshot>,
+) -> Result<Accepted> {
+    check_proposed_inner(conn, candidate, snapshot, None)
+}
+
+fn check_proposed_inner(
+    conn: &Connection,
+    candidate: &Candidate,
+    snapshot: Option<&BeforeSnapshot>,
+    mut cache: Option<&mut GateCache>,
 ) -> Result<Accepted> {
     validate_level_and_form(candidate.level, candidate.form)?;
     let old_text = snapshot
@@ -837,17 +936,23 @@ pub(crate) fn check_proposed_with_before(
             }));
         }
     };
-    let facts = gather(conn, candidate, &parsed)?;
-    let proposed = entry(conn, candidate, &parsed, &facts);
+    let facts = gather(conn, candidate, &parsed, cache.as_deref_mut())?;
+    let verified_quotes = active_verified_quotes(conn, candidate, &parsed)?;
+    let proposed = entry(conn, candidate, &parsed, &facts, verified_quotes.as_ref());
     let proposed_report = check_with(&facts, &proposed, &policies)?;
     let before = match (snapshot, &candidate.before) {
         (Some(snapshot), _) => Some((
             snapshot.old_report.clone(),
             snapshot.old_applicability.clone(),
         )),
-        (None, Some(card)) => Some(check_before(conn, card, &policies)?),
+        (None, Some(card)) => Some(check_before(conn, card, &policies, cache.as_deref_mut())?),
         (None, None) => None,
     };
+    if let Some(cache) = cache {
+        // The shared writer may now store this title and body. A rolled-back item can safely
+        // leave this entry empty: the next check reads whichever row survived the savepoint.
+        cache.invalidate_term_table(&candidate.address, &parsed.title);
+    }
     let mut report = match before {
         None => CheckReport::of(proposed_report),
         Some((mut old_report, old_applicability)) => {
@@ -886,6 +991,7 @@ pub(crate) fn check_proposed_with_before(
         report: Some(report),
         policy_hash,
         stage: Some(stage),
+        verified_quotes,
     })
 }
 
@@ -901,8 +1007,72 @@ fn check_with(
     Ok(policies.apply(&entries, diagnostics))
 }
 
+fn active_verified_quotes(
+    conn: &Connection,
+    candidate: &Candidate,
+    parsed: &crate::ParsedCard,
+) -> Result<Option<Value>> {
+    if let Some(supplied) = &candidate.verified_quotes {
+        let items = supplied.as_array().context("verified_quotes must be an array")?;
+        if items.iter().any(|item| zt_check::term::verified_quote_text(item).is_none()) {
+            bail!("verified_quotes entries require a non-empty quote and section, and a 64-hex source_sha256");
+        }
+        if candidate.card_type != CardType::Term && !items.is_empty() {
+            bail!("verified_quotes require a Term Card");
+        }
+        return Ok(retain_verified_quotes(supplied, &parsed.body));
+    }
+    if candidate.card_type != CardType::Term {
+        return Ok(None);
+    }
+    let Some(card) = &candidate.before else { return Ok(None) };
+    let Some(stored) = crate::archive::read_verified_quotes(conn, card.row_id)? else {
+        return Ok(None);
+    };
+    let old = crate::parse_card_text(&card.text)?;
+    if card.card_type != CardType::Term
+        || crate::tree_id(&card.address) != crate::tree_id(&candidate.address)
+        || term_quote_source(&old.body) != term_quote_source(&parsed.body)
+    {
+        return Ok(None);
+    }
+    Ok(retain_verified_quotes(&stored, &old.body)
+        .and_then(|previous| retain_verified_quotes(&previous, &parsed.body)))
+}
+
+fn retain_verified_quotes(quotes: &Value, body: &str) -> Option<Value> {
+    let on_card = zt_check::term::book_quote_lines(body)
+        .map(|(_, quote)| quote)
+        .collect::<BTreeSet<_>>();
+    let active = quotes.as_array()?.iter().filter(|item| {
+        zt_check::term::verified_quote_text(item).is_some_and(|quote| on_card.contains(quote))
+    })
+        .cloned()
+        .collect::<Vec<_>>();
+    (!active.is_empty()).then_some(Value::Array(active))
+}
+
+fn term_quote_source(body: &str) -> BTreeSet<String> {
+    let mut books = BTreeSet::new();
+    for line in source_lines(body, &["来源"]) {
+        for occurrence in crate::link::LinkBody::for_rendering(&line).occurrences() {
+            let key = crate::tree_id(occurrence.target);
+            if crate::is_literature_tree_id(key) {
+                books.insert(key.to_ascii_lowercase());
+            }
+        }
+    }
+    books
+}
+
 /// The proposed entry in the checker's existing JSON Card shape (R0094, R0097).
-fn entry(conn: &Connection, candidate: &Candidate, parsed: &crate::ParsedCard, facts: &Facts) -> Value {
+fn entry(
+    conn: &Connection,
+    candidate: &Candidate,
+    parsed: &crate::ParsedCard,
+    facts: &Facts,
+    verified_quotes: Option<&Value>,
+) -> Value {
     // The Link scans and the checker's Artifact rules read the authored text.
     let links = link_targets(&parsed.body);
     let relations = relations(&parsed.body);
@@ -920,6 +1090,9 @@ fn entry(conn: &Connection, candidate: &Candidate, parsed: &crate::ParsedCard, f
         "kinds": relations.keys().cloned().collect::<Vec<_>>(),
         "relations": relations,
     });
+    if let Some(quotes) = verified_quotes {
+        value["verified_quotes"] = quotes.clone();
+    }
     if let Some(root) = conn.path()
         .filter(|path| !path.is_empty() && *path != ":memory:")
         .and_then(|path| Path::new(path).parent())
@@ -1022,6 +1195,7 @@ fn gather(
     conn: &Connection,
     candidate: &Candidate,
     parsed: &crate::ParsedCard,
+    mut cache: Option<&mut GateCache>,
 ) -> Result<Facts> {
     let mut facts = Facts::new(&candidate.address);
     facts.targets = link_targets(&parsed.body).into_iter().collect();
@@ -1066,9 +1240,12 @@ fn gather(
     if is_formal_model && head.as_deref() == Some(candidate.address.as_str()) {
         facts.has_parts = has_filed_parts(conn, candidate)?;
     }
-    facts.terms = term_table(conn, candidate, parsed, head.as_deref(), is_formal_model, facts.book.as_deref())?;
+    facts.terms = term_table(
+        conn, candidate, parsed, head.as_deref(), is_formal_model, facts.book.as_deref(),
+        cache.as_deref_mut(),
+    )?;
     facts.term = term_facts(conn, candidate, parsed)?;
-    facts.category = category(conn, candidate, parsed, &facts)?;
+    facts.category = category(conn, candidate, parsed, &facts, cache)?;
     Ok(facts)
 }
 
@@ -1260,6 +1437,7 @@ fn term_table(
     head: Option<&str>,
     is_formal_model: bool,
     book: Option<&str>,
+    cache: Option<&mut GateCache>,
 ) -> Result<Option<String>> {
     let card_at = |address: &str| -> Result<Option<(crate::ParsedCard, Option<Facet>)>> {
         if address == candidate.address {
@@ -1320,24 +1498,62 @@ fn term_table(
     let Some(book) = book else { return Ok(None) };
     let lower = format!("{book}/1|");
     let upper = format!("{book}/1}}");
+    if let Some(cache) = cache {
+        if !cache.term_tables.contains_key(book) {
+            let table = scan_book_term_table(conn, &lower, &upper, |address| {
+                load_optional(conn, address)?
+                    .map(|card| crate::parse_card_text(&card.text))
+                    .transpose()
+            })?;
+            cache.term_tables.insert(book.to_string(), table);
+        }
+        let stored = cache.term_tables[book].as_ref();
+        if candidate.address.starts_with(&lower)
+            && stored.is_none_or(|(at, _)| candidate.address.as_str() <= at.as_str())
+        {
+            let replaces = stored.is_some_and(|(at, _)| at == &candidate.address);
+            if parsed.title.trim_start().starts_with("术语表") {
+                // A create that has not been inserted is absent from the original range scan.
+                if replaces || load_optional(conn, &candidate.address)?.is_some() {
+                    return Ok(Some(parsed.body.to_string()));
+                }
+            } else if replaces {
+                // The first stored Term table is being retitled. Find the next matching row.
+                return book_term_table_with_candidate(conn, &lower, &upper, card_at);
+            }
+        }
+        return Ok(stored.map(|(_, body)| body.clone()));
+    }
+    book_term_table_with_candidate(conn, &lower, &upper, card_at)
+}
+
+fn book_term_table_with_candidate(
+    conn: &Connection,
+    lower: &str,
+    upper: &str,
+    card_at: impl Fn(&str) -> Result<Option<(crate::ParsedCard, Option<Facet>)>>,
+) -> Result<Option<String>> {
+    Ok(scan_book_term_table(conn, lower, upper, |address| {
+        Ok(card_at(address)?.map(|(parsed, _)| parsed))
+    })?.map(|(_, body)| body))
+}
+
+fn scan_book_term_table(
+    conn: &Connection,
+    lower: &str,
+    upper: &str,
+    card_at: impl Fn(&str) -> Result<Option<crate::ParsedCard>>,
+) -> Result<Option<(String, String)>> {
     let mut statement = conn.prepare_cached(
         "SELECT location FROM cards WHERE location >= ?1 AND location < ?2 ORDER BY location",
     )?;
-    let addresses = statement.query_map([&lower, &upper], |row| row.get::<_, String>(0))?;
+    let addresses = statement.query_map([lower, upper], |row| row.get::<_, String>(0))?;
     for address in addresses {
         let address = address?;
-        if address == candidate.address {
-            if parsed.title.trim_start().starts_with("术语表") {
-                return Ok(Some(parsed.body.to_string()));
-            }
-            continue;
-        }
-        let Some(card) = load_optional(conn, &address)? else {
-            continue;
-        };
-        let card_parsed = crate::parse_card_text(&card.text)?;
-        if card_parsed.title.trim_start().starts_with("术语表") {
-            return Ok(Some(card_parsed.body.to_string()));
+        if let Some(parsed) = card_at(&address)?
+            && parsed.title.trim_start().starts_with("术语表")
+        {
+            return Ok(Some((address, parsed.body.to_string())));
         }
     }
     Ok(None)
@@ -1350,27 +1566,24 @@ fn category(
     candidate: &Candidate,
     parsed: &crate::ParsedCard,
     facts: &Facts,
+    cache: Option<&mut GateCache>,
 ) -> Result<String> {
     let mut literature = std::collections::HashSet::new();
     let mut anchors = HashMap::new();
     if let Some(book) = &facts.book {
         literature.insert(book.clone());
-        let own = format!("{book}/");
-        let upper = format!("{book}0");
-        let mut statement = conn.prepare_cached(
-            "SELECT location FROM cards WHERE location >= ?1 AND location < ?2 AND instr(location, '|') = 0",
-        )?;
-        let rows = statement.query_map([&own, &upper], |row| row.get::<_, String>(0))?;
-        let is_anchor = |address: &str| address.strip_prefix(&own).is_some_and(|rest| {
-            !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
-        });
-        let mut count = 0usize;
-        for row in rows {
-            let address = row?;
-            if is_anchor(&address) {
-                count += 1;
+        let count = if let Some(cache) = cache {
+            match cache.anchor_counts.get(book) {
+                Some(count) => *count,
+                None => {
+                    let count = book_anchor_count(conn, book)?;
+                    cache.anchor_counts.insert(book.clone(), count);
+                    count
+                }
             }
-        }
+        } else {
+            book_anchor_count(conn, book)?
+        };
         anchors.insert(book.clone(), count);
     }
     let card = json!({
@@ -1393,6 +1606,26 @@ fn category(
         &anchors,
         &std::collections::HashSet::new(),
     ))
+}
+
+fn is_anchor_path(path: &str) -> bool {
+    !path.is_empty() && path.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn book_anchor_count(conn: &Connection, book: &str) -> Result<usize> {
+    let own = format!("{book}/");
+    let upper = format!("{book}0");
+    let mut statement = conn.prepare_cached(
+        "SELECT location FROM cards WHERE location >= ?1 AND location < ?2 AND instr(location, '|') = 0",
+    )?;
+    let rows = statement.query_map([&own, &upper], |row| row.get::<_, String>(0))?;
+    let mut count = 0;
+    for row in rows {
+        if row?.strip_prefix(&own).is_some_and(is_anchor_path) {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// The edge a Card has at its Location: a root, a Side successor, or a Direct successor.
@@ -1747,10 +1980,10 @@ mod write_gate_tests {
         };
         let candidate = finding(&figure);
         let parsed = crate::parse_card_text(&candidate.text).unwrap();
-        let facts = gather(&conn, &candidate, &parsed).unwrap();
+        let facts = gather(&conn, &candidate, &parsed, None).unwrap();
         assert_eq!(facts.book, None);
         assert!(facts.targets.contains("FakeBook"));
-        let proposed = entry(&conn, &candidate, &parsed, &facts);
+        let proposed = entry(&conn, &candidate, &parsed, &facts, None);
         assert_eq!(proposed["body"], figure);
         assert_eq!(proposed["links"], json!(["FakeBook"]));
         assert_eq!(proposed["relations"]["FakeBook"], "rests-on");
@@ -1821,7 +2054,7 @@ mod write_gate_tests {
         let candidate = regular("0/1", Workspace::Agent, &text);
         let parsed = crate::parse_card_text(&candidate.text).unwrap();
         let facts = Facts::new(&candidate.address);
-        let proposed = entry(&conn, &candidate, &parsed, &facts);
+        let proposed = entry(&conn, &candidate, &parsed, &facts, None);
         assert!(proposed.get("verified_artifact_image").is_none());
     }
 
@@ -2165,18 +2398,18 @@ mod write_gate_tests {
         let text = "# 设定\n\n内容。";
         let proposed = |at| Candidate::create(at, Kind::Regular, workspace, text, CardType::Model, Some(&part));
         let parsed = crate::parse_card_text(text).unwrap();
-        assert_eq!(gather(&conn, &proposed("0/1|a|a"), &parsed).unwrap().level, "");
+        assert_eq!(gather(&conn, &proposed("0/1|a|a"), &parsed, None).unwrap().level, "");
         assert_eq!(head_model(&conn, &proposed("0/1|b|a")).unwrap().as_deref(), Some("0/1|b"));
         assert_eq!(head_model(&conn, &proposed("0/2")).unwrap().as_deref(), Some("0/1"));
         assert_eq!(head_model(&conn, &proposed("~2#1")).unwrap(), None);
 
         let head = Candidate::stored(&crate::load_card(&conn, "0/1").unwrap());
-        assert!(!gather(&conn, &head, &parsed).unwrap().has_parts);
+        assert!(!gather(&conn, &head, &parsed, None).unwrap().has_parts);
         conn.execute(
             "UPDATE cards SET card_type = 'model', model_facet = '设定' WHERE location = '0/2'",
             [],
         ).unwrap();
-        assert!(gather(&conn, &head, &parsed).unwrap().has_parts);
+        assert!(gather(&conn, &head, &parsed, None).unwrap().has_parts);
     }
 
     #[test]
@@ -2200,7 +2433,7 @@ mod write_gate_tests {
         }
         let borrowed = "沿用 [[0/12]] 的全部符号。沿用 [[0/11]] 的全部符号。";
         legacy(&conn, notation, Workspace::Agent, &format!("# 符号表\n\n{borrowed}\n\n{}", table("本地")));
-        let selected = || term_table(&conn, &candidate, &parsed, Some(head), true, None).unwrap().unwrap();
+        let selected = || term_table(&conn, &candidate, &parsed, Some(head), true, None, None).unwrap().unwrap();
         let update_notation = |content| conn.execute(
             "UPDATE cards SET text = ?1 WHERE location = ?2",
             params![format!("# 符号表\n\n{content}"), notation],
@@ -2239,7 +2472,7 @@ mod write_gate_tests {
         assert_eq!(load_optional(&conn, "~7#4").unwrap().unwrap().address, "0/1|a");
         assert!(load_optional(&conn, "~7#5").unwrap().is_none());
         assert_eq!(
-            term_table(&conn, &proposed, &parsed, Some("0/2"), true, None).unwrap().as_deref(),
+            term_table(&conn, &proposed, &parsed, Some("0/2"), true, None, None).unwrap().as_deref(),
             Some(table),
         );
 
@@ -2248,7 +2481,7 @@ mod write_gate_tests {
         let proposed = Candidate::create("0/1|a", Kind::Regular, workspace, &revised, CardType::Model, Some(&part));
         let parsed = crate::parse_card_text(&revised).unwrap();
         assert_eq!(
-            term_table(&conn, &proposed, &parsed, Some("0/2"), true, None).unwrap().as_deref(),
+            term_table(&conn, &proposed, &parsed, Some("0/2"), true, None, None).unwrap().as_deref(),
             Some(parsed.body.as_ref()),
         );
     }
@@ -2261,9 +2494,27 @@ mod write_gate_tests {
         let candidate = regular("Book_A/2", Workspace::Agent, "# 标题\n\n内容。");
         let parsed = crate::parse_card_text(&candidate.text).unwrap();
         assert_eq!(
-            term_table(&conn, &candidate, &parsed, None, false, Some("Book_A")).unwrap().as_deref(),
+            term_table(&conn, &candidate, &parsed, None, false, Some("Book_A"), None).unwrap().as_deref(),
             Some("本书。"),
         );
+    }
+
+    #[test]
+    fn cached_book_term_table_uses_the_proposed_text_at_its_own_address() {
+        let (_temp, conn) = archive();
+        legacy(&conn, "Book_A/1|a", Workspace::Agent, "# 术语表\n\n原先用语。");
+        legacy(&conn, "Book_A/1|b", Workspace::Agent, "# 术语表\n\n后备用语。");
+        let lookup = |address: &str, text: &str, cache: &mut GateCache| {
+            let candidate = Candidate::create(address, Kind::Regular, Workspace::Agent, text, CardType::Idea, None);
+            let parsed = crate::parse_card_text(text).unwrap();
+            term_table(&conn, &candidate, &parsed, None, false, Some("Book_A"), Some(cache))
+                .unwrap().unwrap()
+        };
+        let mut cache = GateCache::default();
+        assert_eq!(lookup("Book_A/2", "# 第二章\n\n正文。", &mut cache).trim(), "原先用语。");
+        assert_eq!(lookup("Book_A/1|a", "# 术语表\n\n改用。", &mut cache).trim(), "改用。");
+        assert_eq!(lookup("Book_A/1|a", "# 用语备忘\n\n改用。", &mut cache).trim(), "后备用语。");
+        assert_eq!(lookup("Book_A/2", "# 第二章\n\n正文。", &mut cache).trim(), "原先用语。");
     }
 
     /// S04-AC03/S04-AC08: a Literature title is checked, while a pure Citation-key remap keeps

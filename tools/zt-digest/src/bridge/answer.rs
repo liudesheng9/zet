@@ -14,7 +14,7 @@ static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]\r\n]+)\]\
 static LINE_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\r\n]").unwrap());
 pub(super) static NOT_PLAIN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[\r\n]|(?m)^\s*#|<!--|```|~~~|(?i:<(?:figure|div|script|svg|table)\b)").unwrap());
-static DRAFT_FAULT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^bridge-draft (L1|L2|R2|R3|R4|R5|R6|R7|R9)\b").unwrap());
+static DRAFT_FAULT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^bridge-draft (L1|L2|R2|R3|R4|R5|R6|R7|R9) ").unwrap());
 
 const UNIT_FORMS: &[&str] = &["definition", "axiom", "theorem", "proposition", "lemma", "corollary"];
 
@@ -38,7 +38,7 @@ pub fn unit_head(card: &Value) -> bool {
 }
 
 /// `Carrier-Allowed`.
-fn carrier_allowed(card: &Value) -> bool {
+pub(super) fn carrier_allowed(card: &Value) -> bool {
     ceq(get(card, "workspace"), "agent")
         && ceq(get(card, "kind"), "regular")
         && cin(get(card, "category"), &["idea", "event", "finding", "model"])
@@ -50,8 +50,34 @@ fn carrier_allowed(card: &Value) -> bool {
 /// What `Test-BridgeAnswer` returns.
 pub struct Checked {
     pub faults: Vec<String>,
+    pub advisories: Vec<String>,
     pub proposals: Vec<Value>,
     pub none: Vec<Value>,
+}
+
+#[derive(Default)]
+pub(super) struct SentenceCheck {
+    pub blocking: Vec<String>,
+    pub advisories: Vec<String>,
+}
+
+/// The checker emits `<address> <rule> [(advisory) ]<message>`.
+pub(super) fn checker_advisory(line: &str) -> bool {
+    line.splitn(3, ' ').nth(2).is_some_and(|message| message.starts_with("(advisory) "))
+}
+
+fn classify_sentence_lines(lines: Vec<String>) -> SentenceCheck {
+    let mut check = SentenceCheck::default();
+    for line in lines {
+        if DRAFT_FAULT.is_match(&line) {
+            if checker_advisory(&line) {
+                check.advisories.push(line);
+            } else {
+                check.blocking.push(line);
+            }
+        }
+    }
+    check
 }
 
 fn contains(list: &[Value], value: &str) -> bool {
@@ -61,7 +87,7 @@ fn contains(list: &[Value], value: &str) -> bool {
 /// `Sentence-Faults`: the Card checks of the Bridge sentence as a draft Card (with the term
 /// table of the carrier's model setting, else of the carrier's book), as `bridge-draft` fault
 /// lines. Sets `term_check` on the Bridge.
-pub fn sentence_faults(work: &str, bridge: &mut Map<String, Value>, plan: &Value) -> Result<Vec<String>> {
+pub(super) fn sentence_faults(bridge: &mut Map<String, Value>, plan: &Value) -> Result<SentenceCheck> {
     let sentence = bridge.get("sentence").cloned().unwrap_or(Value::Null);
     let target = bridge.get("target").cloned().unwrap_or(Value::Null);
     let mut entries = vec![json!({
@@ -71,7 +97,7 @@ pub fn sentence_faults(work: &str, bridge: &mut Map<String, Value>, plan: &Value
     let cards = get(plan, "cards");
     let carrier = cards.get(s(bridge.get("carrier").unwrap_or(&Value::Null))).unwrap_or(&Value::Null);
     let has_terms = |at: &str| !at.is_empty() && cards.get(at).is_some_and(|c| s(get(c, "body")).contains("术语表"));
-    let mut at = s(&carrier["model"]["build"]["setting"]);
+    let mut at = super::model_setting(super::frozen_model(plan, carrier)).to_owned();
     if !has_terms(&at) {
         at = String::new();
     }
@@ -86,18 +112,36 @@ pub fn sentence_faults(work: &str, bridge: &mut Map<String, Value>, plan: &Value
         entries.push(json!({ "address": at, "title": get(card, "title"), "body": get(card, "body"), "category": "terms" }));
     }
     bridge.insert("term_check".into(), json!(if setting.is_empty() { "unavailable" } else { "passed" }));
-    let dir = std::path::Path::new(work).join("tmp");
-    std::fs::create_dir_all(&dir)?;
-    let draft = dir.join(format!("precheck-draft-{}.json", std::process::id())).display().to_string();
-    super::canon::save_json(&draft, &Value::Array(entries))?;
-    let lines = zt_check_json(&draft, &setting)?;
-    Ok(lines.into_iter().filter(|l| DRAFT_FAULT.is_match(l)).collect())
+    #[cfg(test)]
+    if let Some(lines) = TEST_SENTENCE_LINES.with(|lines| lines.borrow().clone()) {
+        return Ok(classify_sentence_lines(lines));
+    }
+    let lines = zt_check_json(entries, &setting)?;
+    Ok(classify_sentence_lines(lines))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SENTENCE_LINES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_sentence_lines<T>(lines: &[&str], check: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Vec<String>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SENTENCE_LINES.with(|lines| lines.replace(self.0.take()));
+        }
+    }
+    let _reset = Reset(TEST_SENTENCE_LINES.with(|slot| slot.replace(Some(lines.iter().map(|s| s.to_string()).collect()))));
+    check()
 }
 
 /// `Test-BridgeAnswer`: the faults of one answer, and its proposals and none reasons when its
 /// envelope holds.
-pub fn test_answer(work: &str, answer: &Value, plan: &Value, assignment: &Value) -> Result<Checked> {
+pub fn test_answer(answer: &Value, plan: &Value, assignment: &Value) -> Result<Checked> {
     let mut faults: Vec<String> = Vec::new();
+    let mut advisories = Vec::new();
     let mut proposals: Vec<Map<String, Value>> = Vec::new();
     let mut none: Vec<Value> = Vec::new();
     let envelope = match answer.as_object() {
@@ -112,7 +156,7 @@ pub fn test_answer(work: &str, answer: &Value, plan: &Value, assignment: &Value)
         }
     };
     if !envelope {
-        return Ok(Checked { faults: vec!["BR1 invalid answer envelope, schema, plan, or job".into()], proposals: Vec::new(), none: Vec::new() });
+        return Ok(Checked { faults: vec!["BR1 invalid answer envelope, schema, plan, or job".into()], advisories, proposals: Vec::new(), none: Vec::new() });
     }
     let assigned = ps_array(get(assignment, "sources"));
     let cards = get(plan, "cards");
@@ -154,7 +198,11 @@ pub fn test_answer(work: &str, answer: &Value, plan: &Value, assignment: &Value)
             continue;
         }
         let source_plan = ps_items(get(plan, "sources")).into_iter().find(|p| ceq(get(p, "address"), &source)).unwrap_or(Value::Null);
-        let targets: Vec<Value> = ps_items(get(&source_plan, "candidates")).iter().map(|c| get(c, "address").clone()).collect();
+        let candidates = ps_items(get(&source_plan, "candidates"));
+        let supports = |at: &str, direction: &str| candidates.iter().any(|candidate| {
+            ceq(&candidate["address"], at) && (plan["schema"] != 2 || candidate["direction"].as_str()
+                .is_none_or(|directions| directions.split(',').any(|name| name == direction)))
+        });
         for answer_bridge in bridges {
             let start = faults.len();
             let Some(m) = answer_bridge.as_object() else {
@@ -177,8 +225,8 @@ pub fn test_answer(work: &str, answer: &Value, plan: &Value, assignment: &Value)
             for (k, v) in [("source", &source), ("carrier", &carrier_at), ("target", &target_at), ("word", &word), ("sentence", &sentence), ("why", &why)] {
                 bridge.insert(k.into(), json!(v));
             }
-            let new = carrier_at == source && contains(&targets, &target_at);
-            let earlier = target_at == source && contains(&targets, &carrier_at);
+            let new = carrier_at == source && supports(&target_at, "new");
+            let earlier = target_at == source && supports(&carrier_at, "earlier");
             if !new && !earlier {
                 faults.push(format!("BR2 {source} pair is not a supplied candidate in either direction"));
             }
@@ -272,9 +320,9 @@ pub fn test_answer(work: &str, answer: &Value, plan: &Value, assignment: &Value)
                 faults.push(format!("BR8 {source} sentence and why must be plain single lines"));
             }
             if faults.len() == start {
-                for fault in sentence_faults(work, &mut bridge, plan)? {
-                    faults.push(format!("BR9 {source} {fault}"));
-                }
+                let check = sentence_faults(&mut bridge, plan)?;
+                faults.extend(check.blocking.into_iter().map(|line| format!("BR9 {source} {line}")));
+                advisories.extend(check.advisories.into_iter().map(|line| format!("BR9 {source} {line}")));
             }
             if faults.len() == start {
                 proposals.push(bridge);
@@ -287,6 +335,7 @@ pub fn test_answer(work: &str, answer: &Value, plan: &Value, assignment: &Value)
     }
     Ok(Checked {
         faults,
+        advisories,
         proposals: if envelope_ok { proposals.into_iter().map(Value::Object).collect() } else { Vec::new() },
         none: if envelope_ok { none } else { Vec::new() },
     })
@@ -319,7 +368,77 @@ mod tests {
 
     fn faults(answer: &Value, sources: &[&str]) -> Vec<String> {
         let assignment = json!({ "id": "br-001", "sources": sources });
-        test_answer("unused", answer, &plan(), &assignment).unwrap().faults
+        test_answer(answer, &plan(), &assignment).unwrap().faults
+    }
+
+    #[test]
+    fn sentence_check_matches_offline_blocking_and_advisory_lines() {
+        let reference = tempfile::tempdir().unwrap();
+        let path = reference.path().join("draft.json").display().to_string();
+        let setting = "New2026/terms";
+        let terms = "术语表\n\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n| 清算 | 卖资产 | 变现 | §1 |\n";
+        let sentence = "对应 [[Old/1|a]]：双方卖资产；双方买资产。";
+        let table = json!({"address":setting, "title":"设定", "body":terms, "category":"terms"});
+        super::super::canon::save_json(&path, &json!([
+            {"address":"bridge-draft", "title":"跨书关联", "body":sentence, "category":"idea",
+             "parent":"", "links":["Old/1|a"], "kinds":["Old/1|a"]},
+            table,
+        ])).unwrap();
+        let args = crate::check::Check { json: path, setting: setting.into(), ..Default::default() }.args();
+        let expected = classify_sentence_lines(crate::check::run_lines_offline(&args).unwrap());
+        assert!(expected.blocking.iter().any(|line| line.starts_with("bridge-draft R3 ")));
+        assert!(expected.advisories.iter().any(|line| line.starts_with("bridge-draft R6 (advisory) ")));
+
+        let mut plan = plan();
+        plan["cards"][setting] = table;
+        plan["term_tables"]["New2026"] = json!(setting);
+        let mut bridge = json!({"carrier":"0/1", "target":"Old/1|a", "sentence":sentence}).as_object().unwrap().clone();
+        let checked = sentence_faults(&mut bridge, &plan).unwrap();
+        assert_eq!(checked.blocking, expected.blocking);
+        assert_eq!(checked.advisories, expected.advisories);
+        assert_eq!(bridge["term_check"], "passed");
+    }
+
+    #[test]
+    fn schema_two_term_check_uses_the_model_setting_then_the_carriers_table() {
+        let mut plan = plan();
+        let carrier = "Old/1|a";
+        let target = "0/2";
+        let setting = "Old/1|a|a";
+        let fallback = "Old/1|t";
+        plan["schema"] = json!(2);
+        plan["cards"][carrier]["model_ref"] = json!(carrier);
+        plan["model_shapes"] = json!({(carrier):{"head":carrier,"members":[setting],"faults":[],"setting":setting}});
+        plan["term_tables"] = json!({"Old":fallback});
+        plan["cards"][setting] = json!({"body":"术语表"});
+        plan["cards"][fallback] = json!({"body":"一般说明"});
+        let mut bridge = json!({"carrier":carrier, "target":target, "sentence":"依赖 [[0/2]]：两处使用同一定义。"})
+            .as_object().unwrap().clone();
+        let check = |bridge: &mut Map<String, Value>, plan: &Value| {
+            with_sentence_lines(&[], || sentence_faults(bridge, plan)).unwrap();
+            bridge["term_check"].clone()
+        };
+        assert_eq!(check(&mut bridge, &plan), "passed");
+        plan["cards"][setting]["body"] = json!("缺少术语证据");
+        assert_eq!(check(&mut bridge, &plan), "unavailable");
+        plan["cards"][fallback]["body"] = json!("术语表");
+        assert_eq!(check(&mut bridge, &plan), "passed");
+    }
+
+    #[test]
+    fn r6_advice_admits_a_proposal_and_only_a_severity_prefix_counts() {
+        let assignment = json!({"id":"br-001", "sources":["0/1"]});
+        let answer = one("0/1", "0/1", "Old/1|a", "对应", "对应 [[Old/1|a]]：两张卡解释同一项价格机制。");
+        for (line, advisory) in [
+            ("bridge-draft R6 (advisory) uses another term", true),
+            ("bridge-draft R6 uses another term", false),
+            ("bridge-draft R6 uses another term: sentence (advisory) text", false),
+        ] {
+            let check = with_sentence_lines(&[line], || test_answer(&answer, &plan(), &assignment)).unwrap();
+            assert_eq!(check.proposals.len(), advisory as usize, "{:?}", check.faults);
+            assert_eq!(check.faults.len(), (!advisory) as usize);
+            assert_eq!(check.advisories.len(), advisory as usize);
+        }
     }
 
     #[test]

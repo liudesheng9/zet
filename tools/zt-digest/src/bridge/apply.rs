@@ -2,9 +2,9 @@
 //! fast), `Selection-States`, `Verify-Attempt`, and `Apply-Selected` (the journal in state.json,
 //! guarded edits in one batch and one read after all writes).
 
-use super::answer::{NOT_PLAIN, kind_of};
+use super::answer::{NOT_PLAIN, checker_advisory, kind_of};
 use super::canon::{self, sort_unique_cs};
-use super::{Bridge, body_text, ceq, ceqv, cin, endpoint, field_of, get, message, zt_check_json};
+use super::{Bridge, body_text, ceq, ceqv, cin, endpoint, endpoint_fingerprint, field_of, frozen_model, get, message, zt_check_json};
 use crate::audit::book_of::{self, BookIndex};
 use crate::calls;
 use crate::ps::{self, ps_array, ps_items, s, truthy};
@@ -24,7 +24,7 @@ static AFTER_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^after 
 /// What `Current-Context` returns.
 pub(super) struct Context {
     pub index: BookIndex,
-    /// address -> get_tree summary.
+    /// Address to the fenced Link and Relation facts.
     pub summaries: HashMap<String, Value>,
     /// Canonical address to the fenced text projection and any needed model facts.
     pub cards: HashMap<String, Value>,
@@ -87,13 +87,14 @@ fn prepared_targets_changed(attempt: &Value, snapshots: &Value, attempts: &[Valu
 
 /// `Body-Fingerprint`: the fingerprint the snapshot would have with `body`.
 fn body_fingerprint(snapshot: &Value, body: &str) -> String {
-    let mut values: Vec<Value> = ["workspace", "tree", "kind", "type", "facet", "emphasis", "level", "form", "title"].iter().map(|k| get(snapshot, k).clone()).collect();
-    values.push(json!(body_text(&json!(body))));
-    format!("sha256:{}", canon::hash_value(&Value::Array(values)))
+    endpoint_fingerprint(snapshot, &json!(body_text(&json!(body))))
 }
 
 /// `Model-Shape`: the members of a Card's model and its build faults.
-fn model_shape(model: &Value) -> Value {
+pub(super) fn model_shape(model: &Value) -> Value {
+    if model["head"].is_string() {
+        return json!({"members": model["members"], "faults": model["faults"]});
+    }
     if !truthy(model) {
         return json!({ "members": [], "faults": [] });
     }
@@ -111,7 +112,13 @@ fn model_shape(model: &Value) -> Value {
 }
 
 /// A read-only target may have acquired Bridge paragraphs at the writer's insertion slot.
-fn compatible_target(baseline: &Value, current_card: &Value, current_endpoint: &Value, carrier: &str) -> bool {
+fn same_frozen_head(frozen: &Value, current: &Value) -> bool {
+    !frozen["head"].is_string() || (frozen["head"] == current["head"]["address"]
+        && (frozen["head_card_id"].is_null() || current["head"]["card_id"].is_null()
+            || frozen["head_card_id"] == current["head"]["card_id"]))
+}
+
+fn compatible_target(baseline: &Value, frozen: &Value, current_card: &Value, current_endpoint: &Value, carrier: &str) -> bool {
     if !baseline["card_id"].as_str().is_some_and(|id| !id.is_empty())
         || current_endpoint["address"] != baseline["address"]
         || current_endpoint["card_id"] != baseline["card_id"]
@@ -121,8 +128,10 @@ fn compatible_target(baseline: &Value, current_card: &Value, current_endpoint: &
         return false;
     }
     if (ceq(&baseline["type"], "model") || ceq(&current_endpoint["type"], "model"))
-        && (!baseline["model"].is_object() || !current_card["model"].is_object()
-            || model_shape(&baseline["model"]) != model_shape(&current_card["model"]))
+        && (!frozen.is_object() || !current_card["model"].is_object()
+            || !same_frozen_head(frozen, &current_card["model"])
+            || (frozen["head"].is_string() && super::model_setting(frozen) != super::model_setting(&current_card["model"]))
+            || model_shape(frozen) != model_shape(&current_card["model"]))
     {
         return false;
     }
@@ -184,6 +193,15 @@ pub(super) fn directed_relation(carrier: &Value, pair: &Value) -> bool {
     pair["kind"].is_string()
         && ps_array(&carrier["links"]).iter().any(|link| ceq(link, &target))
         && ceqv(property(&carrier["kinds"], &target), &pair["kind"])
+}
+
+pub(super) fn prior_relation<'a>(pair: &Value, mut card_at: impl FnMut(&str) -> Option<&'a Value>) -> bool {
+    let carrier = field_of(pair, "carrier");
+    let target = field_of(pair, "target");
+    let (Some(carrier), Some(target)) = (card_at(&carrier), card_at(&target)) else { return false };
+    [("carrier", "carrier_id", carrier), ("target", "target_id", target)].into_iter().all(|(role, id, card)| {
+        card["address"] == pair[role] && pair[id].as_str().is_none_or(|expected| card["card_id"] == expected)
+    }) && directed_relation(carrier, pair)
 }
 
 fn verified_endpoint_ids_match(proposal: &Value, snapshots: &Value, attempts: &[Value], ctx: &Context) -> bool {
@@ -267,14 +285,34 @@ impl Bridge {
         let fence = self.read_fence()?;
         fence.pin(archive_id)?;
         let trees = self.list_trees(&fence)?;
-        let reads = self.read_endpoints(addresses, &fence, false, true)?;
-        let known: HashSet<&str> = trees.iter().filter_map(|tree| tree["tree"].as_str()).collect();
-        let wanted = sort_unique_cs(reads.iter().filter_map(|card| card["tree"].as_str())
-            .filter(|tree| known.contains(tree)).map(str::to_string));
-        let summaries = self.read_trees(&wanted.iter().map(String::as_str).collect::<Vec<_>>(), &fence)?;
+        let mut reads = self.read_endpoints(addresses, &fence, false, true)?;
+        let index = if book_of::tree_anchor_counts(&trees).is_some() {
+            book_of::book_index(&trees, &reads)
+        } else {
+            // Older tree lists omit anchor counts. Their full summaries also supply
+            // canonical Link targets and kinds when the text projection omits them.
+            let names: Vec<_> = {
+                let touched: HashSet<_> = reads.iter().filter_map(|card| card["tree"].as_str()).collect();
+                trees.iter().filter_map(|tree| tree["tree"].as_str())
+                    .filter(|tree| touched.contains(tree)).collect()
+            };
+            let summaries = self.read_trees(&names, &fence)?;
+            let index = book_of::book_index(&trees, &summaries);
+            let by_address: HashMap<_, _> = summaries.iter().filter_map(|card| {
+                Some((card["address"].as_str()?, card))
+            }).collect();
+            for card in &mut reads {
+                if let Some(row) = card["address"].as_str().and_then(|at| by_address.get(at)) {
+                    card["links"] = row["links"].clone();
+                    card["kinds"] = row["kinds"].clone();
+                }
+            }
+            index
+        };
         self.close_fence(&fence)?;
-        let index = book_of::book_index(&trees, &summaries);
-        let by_address = summaries.into_iter().map(|card| (field_of(&card, "address"), card)).collect();
+        let by_address = reads.iter().map(|card| (field_of(card, "address"), json!({
+            "links": card["links"], "kinds": card["kinds"],
+        }))).collect();
         let cards = reads.into_iter().map(|card| (field_of(&card, "requested"), card)).collect();
         Ok(Context { index, summaries: by_address, cards, revision: fence.revision, archive_identity: fence.identity })
     }
@@ -314,6 +352,10 @@ impl Bridge {
                 if !ceqv(get(&now, "book"), &expected_book(&snapshot, &attempts)) {
                     status = "stale".into();
                     detail = format!("changed endpoint {address} book");
+                }
+                if !same_frozen_head(frozen_model(published, &snapshot), &card["model"]) {
+                    status = "stale".into();
+                    detail = format!("changed or unavailable model evidence at {address}");
                 }
                 expected.insert(address.clone(), snapshot);
                 actual.insert(address.clone(), now);
@@ -367,7 +409,7 @@ impl Bridge {
                             baseline["fingerprint"] = attempt["intended_fingerprint"].clone();
                             baseline["book"] = expected_book(snapshot, &attempts);
                         }
-                        if compatible_target(&baseline, &ctx.cards[address], current, &carrier) {
+                        if compatible_target(&baseline, frozen_model(published, snapshot), &ctx.cards[address], current, &carrier) {
                             continue;
                         }
                     }
@@ -385,45 +427,47 @@ impl Bridge {
     fn verify(
         &self, attempt: &Value, published: &Value, attempts: &[Value], ctx: &Context,
         confirmed: &HashMap<String, Value>,
-    ) -> Result<Value> {
+    ) -> Result<(Value, Vec<Value>)> {
         ctx.check_archive(published)?;
         let carrier = field_of(attempt, "carrier");
         let current = confirm_intent(attempt, published, ctx)?;
         let cards = get(published, "cards");
-        let before = cards.get(&carrier).cloned().unwrap_or(Value::Null);
+        let before = cards.get(&carrier).unwrap_or(&Value::Null);
         let after_kinds = match ctx.summaries.get(&carrier).map(|c| get(c, "kinds")) {
             Some(Value::Object(map)) => json!(map.keys().collect::<Vec<_>>()),
             _ => json!([null]),
         };
-        let drafts = json!([
-            { "address": "before", "title": get(&before, "title"), "body": get(&before, "body"), "category": "idea", "parent": "",
-              "links": ps_array(get(&before, "links")), "kinds": keys_of(get(&before, "kinds")) },
-            { "address": "after", "title": get(&current, "title"), "body": get(&current, "body"), "category": "idea", "parent": "",
-              "links": ps_array(get(&current, "links")), "kinds": after_kinds },
-        ]);
-        let file = std::path::Path::new(&self.work).join("tmp").join(format!("changed-card-{}.json", std::process::id())).display().to_string();
-        canon::save_json(&file, &drafts)?;
-        let checks = zt_check_json(&file, "")?;
-        let old: Vec<String> = checks.iter().filter(|l| BEFORE.is_match(l)).map(|l| BEFORE_PREFIX.replace(l, "").into_owned()).collect();
-        for fault in checks.iter().filter(|l| AFTER.is_match(l)).map(|l| AFTER_PREFIX.replace(l, "").into_owned()) {
+        let drafts = vec![
+            json!({ "address": "before", "title": get(before, "title"), "body": get(before, "body"), "category": "idea", "parent": "",
+                    "links": ps_array(get(before, "links")), "kinds": keys_of(get(before, "kinds")) }),
+            json!({ "address": "after", "title": get(&current, "title"), "body": get(&current, "body"), "category": "idea", "parent": "",
+                    "links": ps_array(get(&current, "links")), "kinds": after_kinds }),
+        ];
+        let checks = zt_check_json(drafts, "")?;
+        let old: Vec<String> = checks.iter().filter(|l| BEFORE.is_match(l) && !checker_advisory(l))
+            .map(|l| BEFORE_PREFIX.replace(l, "").into_owned()).collect();
+        for fault in checks.iter().filter(|l| AFTER.is_match(l) && !checker_advisory(l))
+            .map(|l| AFTER_PREFIX.replace(l, "").into_owned())
+        {
             if !old.contains(&fault) {
                 bail!("new changed-Card fault: {fault}");
             }
         }
         let proposals = ps_items(get(published, "proposals"));
+        let mut advisories = Vec::new();
         for id in ids_of(attempt) {
             let bridge = proposals.iter().find(|p| ceq(get(p, "id"), &id)).cloned().unwrap_or(Value::Null);
             let target_at = field_of(&bridge, "target");
             let Some(target_card) = ctx.cards.get(&target_at) else { bail!("target cannot be reread: {target_at}") };
             let target = endpoint(target_card, &ctx.index);
-            let snapshot = cards.get(&target_at).cloned().unwrap_or(Value::Null);
+            let snapshot = cards.get(&target_at).unwrap_or(&Value::Null);
             let target_id = attempt["target_ids"].get(&target_at).unwrap_or(&snapshot["card_id"]);
             require_card_identity(&target, target_id, &target_at)?;
             if snapshot["card_id"].is_string() {
                 require_card_identity(&target, &snapshot["card_id"], &target_at)?;
             }
             let fingerprint = confirmed.get(&target_at).cloned().unwrap_or_else(|| {
-                let mut expected = prepared_target_fingerprint(attempt, &target_at, &snapshot, attempts);
+                let mut expected = prepared_target_fingerprint(attempt, &target_at, snapshot, attempts);
                 // A target may have verified as a carrier before this attempt could be
                 // recovered. Follow only verified edits based on the saved read or its successors.
                 let mut hops = 0;
@@ -450,25 +494,36 @@ impl Bridge {
             if !reverse.lines().any(|line| line.strip_prefix(&reference).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))) {
                 bail!("generated Reverse link is missing");
             }
-            let view = json!({ "cards": cards, "term_tables": get(published, "term_tables") });
             let mut map = bridge.as_object().cloned().unwrap_or_default();
-            if !super::answer::sentence_faults(&self.work, &mut map, &view)?.is_empty() {
-                bail!("accepted sentence no longer passes the Card checks");
+            let check = super::answer::sentence_faults(&mut map, published)?;
+            if !check.blocking.is_empty() {
+                bail!("accepted sentence no longer passes the Card checks: {}", check.blocking.join(" | "));
             }
+            advisories.extend(check.advisories.into_iter().map(|line| json!({"id": id, "advisory": line})));
         }
         let mut addresses = vec![carrier.clone()];
         addresses.extend(ps_array(get(attempt, "targets")).iter().map(s));
         for address in addresses {
             let saved = attempt.get("model_before").and_then(|m| m.get(&address));
-            let baseline = match saved {
-                Some(shape) => shape.clone(),
-                None => model_shape(&cards.get(&address).cloned().unwrap_or(Value::Null)["model"]),
+            let frozen = frozen_model(published, &cards[&address]);
+            let actual_model = &ctx.cards.get(&address).unwrap_or(&Value::Null)["model"];
+            if !same_frozen_head(frozen, actual_model) {
+                bail!("changed or unavailable model evidence at {address}");
+            }
+            let legacy_shape;
+            let baseline = if let Some(saved) = saved {
+                saved
+            } else if frozen["head"].is_string() {
+                frozen
+            } else {
+                legacy_shape = model_shape(frozen);
+                &legacy_shape
             };
-            let actual = model_shape(&ctx.cards.get(&address).cloned().unwrap_or(Value::Null)["model"]);
-            if canon::canonical_json(get(&baseline, "members")) != canon::canonical_json(get(&actual, "members")) {
+            let actual = model_shape(actual_model);
+            if canon::canonical_json(get(baseline, "members")) != canon::canonical_json(get(&actual, "members")) {
                 bail!("model membership changed at {address}");
             }
-            let known = ps_array(get(&baseline, "faults"));
+            let known = ps_array(get(baseline, "faults"));
             for fault in ps_items(get(&actual, "faults")) {
                 if !known.iter().any(|k| ceqv(k, &fault)) {
                     bail!("new model fault at {address}: {}", s(&fault));
@@ -477,7 +532,7 @@ impl Bridge {
         }
         // Accepted Links can change the heuristic vote. Remember only a fully verified
         // result, alongside the exact intended body fingerprint, for later retries.
-        Ok(get(&current, "book").clone())
+        Ok((get(&current, "book").clone(), advisories))
     }
 
     /// `Verify-Attempt` on attempt `i` of the state, then its status and outcomes.
@@ -487,8 +542,11 @@ impl Bridge {
     ) {
         let attempts = ps_items(get(state, "attempts"));
         match self.verify(&attempts[i], published, &attempts, ctx, confirmed) {
-            Ok(book) => {
+            Ok((book, advisories)) => {
                 state["attempts"][i]["intended_book"] = book;
+                if !advisories.is_empty() {
+                    state["attempts"][i]["advisories"] = json!(advisories);
+                }
                 set_attempt(state, i, "verified", ok_detail);
             }
             Err(e) => {
@@ -681,9 +739,8 @@ impl Bridge {
         let prior = ps_items(&published["verified_prior"]);
         let addresses = sort_unique_cs(chosen.iter().chain(&verified).chain(&prior)
             .flat_map(|pair| [field_of(pair, "carrier"), field_of(pair, "target")]));
-        let live_prior = |ctx: &Context| super::report::distinct_pairs(prior.iter().filter(|pair| {
-            ctx.summaries.get(&field_of(pair, "carrier")).is_some_and(|card| directed_relation(card, pair))
-        }).cloned());
+        let live_prior = |ctx: &Context| super::report::distinct_pairs(prior.iter()
+            .filter(|pair| prior_relation(pair, |at| ctx.cards.get(at))).cloned());
         let mut ctx = self.current_context(&addresses)?;
         ctx.check_archive(published)?;
         revalidate_verified(&mut state, &verified, published, &ctx);
@@ -698,11 +755,16 @@ impl Bridge {
                 ps_items(&state["attempts"][i]["targets"]).iter().map(s).collect::<Vec<_>>()
             }).collect();
             prepared.sort_by_key(|&i| !targeted.contains(&field_of(&state["attempts"][i], "carrier")));
-            let allow = std::path::Path::new(&self.work).join("tmp").join("accepted-carriers.allow.txt");
-            let carriers: Vec<_> = prepared.iter().map(|&i| field_of(&state["attempts"][i], "carrier")).collect();
-            std::fs::write(&allow, carriers.join("\n") + "\n")?;
-            let mut writer = crate::zt::start_with(&calls::scope_lists(&allow.display().to_string(), "")?)?;
-            let mut request = |tool: &str, args| writer.request(tool, args);
+            let restricted = self.zt.as_ref().context("Bridge archive client is missing")?
+                .supports_restricted_batch();
+            let mut legacy_writer = if restricted {
+                None
+            } else {
+                let allow = std::path::Path::new(&self.work).join("tmp").join("accepted-carriers.allow.txt");
+                let carriers: Vec<_> = prepared.iter().map(|&i| field_of(&state["attempts"][i], "carrier")).collect();
+                std::fs::write(&allow, carriers.join("\n") + "\n")?;
+                Some(crate::zt::start_with(&calls::scope_lists(&allow.display().to_string(), "")?)?)
+            };
             let mut written = Vec::new();
             let mut start = 0;
             while start < prepared.len() {
@@ -716,7 +778,14 @@ impl Bridge {
                     bytes += body_bytes;
                     end += 1;
                 }
-                write_chunk(&mut request, &mut state, &prepared[start..end], &mut written);
+                {
+                    let writer = match legacy_writer.as_mut() {
+                        Some(writer) => writer,
+                        None => self.zt.as_mut().context("Bridge archive client is missing")?,
+                    };
+                    let mut request = |tool: &str, args| writer.request(tool, args);
+                    write_chunk(&mut request, restricted, &mut state, &prepared[start..end], &mut written);
+                }
                 self.save_state(published, &state)?;
                 start = end;
             }
@@ -774,9 +843,13 @@ fn edit_item(published: &Value, work: &str, i: usize, attempt: &Value, observed:
 
 /// A failed unseen item rolls back its chunk. Isolate the rejected edit and keep
 /// the same operation keys and original guards for all retryable siblings.
-fn write_chunk(request: &mut impl FnMut(&str, Value) -> Result<Value>, state: &mut Value, indices: &[usize], written: &mut Vec<usize>) {
+fn write_chunk(request: &mut impl FnMut(&str, Value) -> Result<Value>, restricted: bool, state: &mut Value, indices: &[usize], written: &mut Vec<usize>) {
     let items: Vec<Value> = indices.iter().map(|&i| state["attempts"][i]["edit"].clone()).collect();
-    let raw = match request("apply_batch", json!({"items": items})) {
+    let mut args = json!({"items": items});
+    if restricted {
+        args["restrict_allow"] = json!(sort_unique_cs(items.iter().map(|item| field_of(&item["arguments"], "card_id"))));
+    }
+    let raw = match request("apply_batch", args) {
         Ok(raw) => raw,
         Err(error) => {
             for &i in indices {
@@ -797,13 +870,13 @@ fn write_chunk(request: &mut impl FnMut(&str, Value) -> Result<Value>, state: &m
             set_attempt(state, indices[position], status, &format!("{code}: {error}"));
             for rest in [&indices[..position], &indices[position + 1..]] {
                 if !rest.is_empty() {
-                    write_chunk(request, state, rest, written);
+                    write_chunk(request, restricted, state, rest, written);
                 }
             }
         } else if indices.len() > 1 {
             let (first, rest) = indices.split_at(indices.len() / 2);
-            write_chunk(request, state, first, written);
-            write_chunk(request, state, rest, written);
+            write_chunk(request, restricted, state, first, written);
+            write_chunk(request, restricted, state, rest, written);
         } else {
             set_attempt(state, indices[0], status, &format!("{code}: {error}"));
         }
@@ -948,6 +1021,16 @@ mod tests {
             self.report["cards"][at]["kinds"] = json!({});
         }
 
+        fn compact_report(&mut self) {
+            let mut shapes = Map::new();
+            for card in self.report["cards"].as_object_mut().unwrap().values_mut() {
+                super::super::freeze_model(card, &Value::Null, &mut shapes).unwrap();
+            }
+            self.report["schema"] = json!(2);
+            self.report["model_shapes"] = Value::Object(shapes);
+            super::super::validate_model_refs(&self.report).unwrap();
+        }
+
         fn add_pair(&mut self, id: &str, carrier: &str, target: &str) {
             let pair = json!({
                 "id":id, "source":carrier, "carrier":carrier, "target":target, "section":"new", "kind":"corresponds",
@@ -1009,7 +1092,7 @@ mod tests {
             }
         }
 
-        fn verify(&self, state: &Value, i: usize, confirmed: &HashMap<String, Value>) -> Result<Value> {
+        fn verify(&self, state: &Value, i: usize, confirmed: &HashMap<String, Value>) -> Result<(Value, Vec<Value>)> {
             self.bridge.verify(&state["attempts"][i], &self.report, &ps_items(&state["attempts"]), &self.ctx, confirmed)
         }
 
@@ -1022,6 +1105,38 @@ mod tests {
             let category = if facet.is_empty() { "model" } else { "part" };
             self.ctx.index.category.insert(TARGET.into(), category.into());
             self.snapshot(TARGET);
+        }
+    }
+
+    #[test]
+    fn live_verification_needs_no_checker_files() {
+        let mut f = Fixture::pair();
+        let tmp = f._dir.path().join("tmp");
+        std::fs::remove_dir(&tmp).unwrap();
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        assert_eq!(f.prepare(&mut state), vec![0]);
+        f.persist(&ps_items(&state["attempts"]));
+        f.verify(&state, 0, &HashMap::new()).unwrap();
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn live_verification_accepts_r6_advice_and_refuses_blocking_r6() {
+        let mut f = Fixture::pair();
+        let mut state = json!({"attempts":[], "outcomes":{}});
+        assert_eq!(f.prepare(&mut state), vec![0]);
+        f.persist(&ps_items(&state["attempts"]));
+        for (line, passes) in [
+            ("bridge-draft R6 (advisory) uses another term", true),
+            ("bridge-draft R6 uses another term", false),
+            ("bridge-draft R6 uses another term: sentence (advisory) text", false),
+        ] {
+            let verified = crate::bridge::answer::with_sentence_lines(&[line], || f.verify(&state, 0, &HashMap::new()));
+            if passes {
+                assert_eq!(verified.unwrap().1[0]["advisory"], line);
+            } else {
+                assert!(verified.unwrap_err().to_string().contains(line));
+            }
         }
     }
 
@@ -1441,7 +1556,7 @@ mod tests {
             }}))
         };
         let mut written = Vec::new();
-        write_chunk(&mut request, &mut state, &indices, &mut written);
+        write_chunk(&mut request, false, &mut state, &indices, &mut written);
         assert!(written.is_empty());
         assert_eq!(state["attempts"][0]["status"], "blocked");
         assert_eq!(state["outcomes"]["b001"]["status"], "blocked");
@@ -1467,8 +1582,7 @@ mod tests {
         assert_ne!(item["arguments"]["base_fingerprint"], calls::authored_fingerprint(&edited));
     }
 
-    #[test]
-    fn simultaneous_carrier_cycle_verifies_all_persisted_intents() {
+    fn carrier_cycle(schema_two: bool) {
         let mut f = Fixture::new();
         let addresses = ["New/1|a", "Old/1|a", "New/1|b", "Old/1|b"];
         for at in addresses {
@@ -1481,11 +1595,33 @@ mod tests {
         }
         // The first carrier also writes a Bridge to a read-only target modified by a sibling.
         f.add_pair("b005", addresses[0], THIRD);
+        if schema_two {
+            let at = addresses[1];
+            f.card_mut(at)["type"] = json!("model");
+            f.card_mut(at)["model"] = json!({"head":{"address":at},"parts":[],"build":{}});
+            f.ctx.index.category.insert(at.into(), "model".into());
+            f.snapshot(at);
+            f.compact_report();
+        }
         f.append(THIRD, SIBLING);
-        let mut state = json!({"attempts":[], "outcomes":{}});
+        let mut state = json!({"schema":1,"report_id":f.report["report_id"],"attempts":[], "outcomes":{}});
         let indices = f.prepare(&mut state);
         assert_eq!(indices.len(), addresses.len());
         f.persist(&ps_items(&state["attempts"]));
+        if schema_two {
+            for &i in &indices {
+                set_attempt(&mut state, i, "written_unverified", "lost the receipt after persistence");
+            }
+            f.bridge.save_state(&f.report, &state).unwrap();
+            state = f.bridge.get_state(&f.report).unwrap();
+            assert_eq!(state["schema"], 1);
+            assert!(f.prepare(&mut state).is_empty(), "persisted carrier edits must never be resent");
+            for attempt in ps_items(&state["attempts"]) {
+                assert_eq!(attempt["status"], "verified");
+            }
+            assert_eq!(state["outcomes"]["b005"]["status"], "verified");
+            return;
+        }
         let confirmed = confirmed_intents(&state, &indices, &f.report, &f.ctx);
         assert_eq!(confirmed.len(), addresses.len());
         assert!(!confirmed.contains_key(THIRD));
@@ -1495,6 +1631,36 @@ mod tests {
             assert_eq!(state["attempts"][i]["status"], "verified", "{}", state["outcomes"][id]);
         }
         assert_eq!(state["outcomes"]["b005"]["status"], "verified");
+    }
+
+    #[test]
+    fn simultaneous_carrier_cycle_verifies_all_persisted_intents() {
+        carrier_cycle(false);
+    }
+
+    #[test]
+    fn schema_two_simultaneous_carrier_cycle_recovers_the_schema_one_journal() {
+        carrier_cycle(true);
+    }
+
+    #[test]
+    fn schema_two_unavailable_model_evidence_cannot_authorize_target_reuse() {
+        for missing_frozen in [true, false] {
+            let mut f = Fixture::pair();
+            f.model_target("推导");
+            f.card_mut(TARGET)["model"]["head"] = json!({"address":"Old/1"});
+            f.snapshot(TARGET);
+            if missing_frozen {
+                f.report["cards"][TARGET]["model"] = Value::Null;
+            }
+            f.compact_report();
+            if !missing_frozen {
+                f.card_mut(TARGET)["model"] = Value::Null;
+                f.assert_status(&Value::Null, "stale");
+            }
+            f.append(TARGET, SIBLING);
+            f.assert_status(&Value::Null, "stale");
+        }
     }
 
     #[test]

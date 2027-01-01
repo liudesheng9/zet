@@ -51,7 +51,7 @@ use crate::zt::Zt;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use zt_check::mcp::{reply_error, reply_text};
+use zt_check::mcp::{reply_error, reply_json};
 
 // --- the fixed bounds (§12.2; reported so a comparison is reproducible) ---------------------------
 
@@ -1903,7 +1903,7 @@ impl Run {
             }
             return Ok(Write::Refused(message));
         }
-        let value: Value = match serde_json::from_str(&reply_text(&reply)) {
+        let value = match reply_json(&reply) {
             Ok(value) => value,
             Err(error) => return Ok(Write::Failed(format!("the answer is not JSON: {error}"))),
         };

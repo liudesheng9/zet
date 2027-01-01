@@ -51,19 +51,17 @@ static ASSUMP_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static INLINE_DOLLAR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$([^$]+)\$").expect("inline dollar regex"));
-static FORMULA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\$?([^$]+)\$\$?").expect("formula regex"));
 static DISPLAY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\$\$[\s\S]*?\$\$").expect("display regex"));
 static TEX_ENV_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\\begin\s*\{[^{}]*\}(?:\s*\{[^{}]*\})?|\\end\s*\{[^{}]*\}").expect("tex env regex")
 });
 static TEX_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\(?:text|textrm|textit|mathrm|operatorname|mbox|tag|label)\s*\{[^{}]*\}")
+    Regex::new(r"\\(?:text|textrm|textit|operatorname|mbox|tag|label)\s*\{[^{}]*\}")
         .expect("tex text regex")
 });
 static TEX_TOK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\[A-Za-z]+|\\.|[^\s]").expect("tex tok regex"));
+    LazyLock::new(|| Regex::new(r"\\mathrm\s*\{[^{}]*\}|\\[A-Za-z]+|\\.|[^\s]").expect("tex tok regex"));
 static TEX_SKIP_TOK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\\[ ,;:!]$|^\\(?:left|right|big|Big|bigg|Bigg|quad|qquad|displaystyle|limits)$")
         .expect("tex skip tok regex")
@@ -330,8 +328,7 @@ pub fn notation_rows(body: &str) -> Vec<NotationRow> {
             continue;
         }
         let mut symbols = Vec::new();
-        for cap in INLINE_DOLLAR_RE.captures_iter(cells[0]) {
-            let tex = cap.get(1).map_or("", |m| m.as_str());
+        for tex in formulas(cells[0]) {
             for part in split_top(tex) {
                 let sym = compact_tex_symbol(&part);
                 if !sym.is_empty() && !symbols.contains(&sym) {
@@ -377,9 +374,17 @@ fn is_letter(t: &str) -> bool {
 }
 
 fn formulas(body: &str) -> Vec<&str> {
-    FORMULA_RE
-        .captures_iter(body)
-        .filter_map(|c| c.get(1).map(|m| m.as_str()))
+    crate::text::math_ranges(body)
+        .into_iter()
+        .filter_map(|range| {
+            let span = &body[range];
+            let inner = if let Some(rest) = span.strip_prefix("$$").and_then(|s| s.strip_suffix("$$")) {
+                rest
+            } else {
+                span.strip_prefix('$').and_then(|s| s.strip_suffix('$'))?
+            };
+            (!inner.is_empty()).then_some(inner)
+        })
         .collect()
 }
 
@@ -388,7 +393,14 @@ pub fn tokens(tex: &str) -> Vec<String> {
     let s2 = TEX_TEXT_RE.replace_all(&s1, " ");
     let mut out: Vec<String> = TEX_TOK_RE
         .find_iter(&s2)
-        .map(|m| m.as_str().to_string())
+        .map(|m| {
+            let raw = m.as_str();
+            if raw.starts_with("\\mathrm") {
+                raw.chars().filter(|c| !c.is_whitespace()).collect()
+            } else {
+                raw.to_string()
+            }
+        })
         .filter(|t| !TEX_SKIP_TOK_RE.is_match(t))
         .collect();
     let mut changed = true;
@@ -2530,5 +2542,16 @@ mod tests {
         let mut formal_ok = formal_no_relations.clone();
         formal_ok["relations"] = json!([{ "kind": "rests-on", "from": "K/7|a|a|b", "to": "K/7|a|a" }]);
         assert!(validate_settings_payload(&formal_ok, "K/7|a").is_ok());
+    }
+
+    #[test]
+    fn formulas_preserve_escaped_dollar_and_tokens_preserve_mathrm() {
+        let covar = r"$$ \Delta^{\$}CoVaR_{95,t}^{i} = \alpha + \mathbf{d}\mathbf{L}_{t-h}^{i} $$";
+        assert!(uses_symbol(covar, r"\mathbf{d}", &[]));
+        assert!(uses_symbol(covar, r"\mathbf{L}", &[]));
+        let sq = r"$\mathrm{SQ} = 1 - \mathrm{ASQ}$";
+        assert!(uses_symbol(sq, r"\mathrm{SQ}", &[]));
+        assert!(uses_symbol(sq, r"\mathrm{ASQ}", &[]));
+        assert!(base_symbols(r"\mathrm{SQ}").is_empty());
     }
 }

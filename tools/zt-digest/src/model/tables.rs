@@ -2,9 +2,8 @@
 //! source's tables, read by script from the section files of the model's group, so every number
 //! of an estimate comes from its cell and never from a writer's copy.
 //!
-//! A table is an HTML `<table>` (MinerU writes one line per table) or a Markdown pipe table.
-//! Its caption is the nearest `表 n` / `Table n` line above it. Its notes are a bounded region
-//! below the table, including paragraphs between recognized notes. Each row keeps its label and cells.
+//! Tables come from HTML or Markdown pipe tables. The rectangular grid retains the origin of
+//! spanned cells and the surrounding prose supplies the conventions used to interpret values.
 //!
 //! `cell` resolves an estimate's `{table, row, col}`: the value, its stars, its standard error
 //! or other uncertainty (in the same cell or in the row below), the significance
@@ -17,14 +16,15 @@ use std::sync::LazyLock;
 
 // A caption: 表 2, Table 3.1, A1, or a Roman numeral (表 VI, autor2004will).
 static CAPTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:\*\*)?(表|Table|TABLE)\s*([A-Za-z]?\d+(?:[.\-]\d+)*[A-Za-z]?|[IVXLC]+\b)").unwrap()
+    Regex::new(r"(?i)^\s*(?:\*\*)?(表|Table)\s*([A-Za-z]?\d+(?:[.\-]\d+)*[A-Za-z]?|[A-Z]?[IVXLCDM]+)(?:\b|[：:])").unwrap()
 });
 static NOTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:(?:表注|注|附注|说明|资料来源|数据来源|来源|Notes?|Source)\s*[：:.]|[（(]?括号(?:内|中)|被解释变量|因变量|标准误|稳健标准误|置信区间|(?:robust\s+|clustered\s+)?standard\s+errors?\b|[tz][ -]stat(?:istic)?s?\b|[tz]\s*(?:统计量|值)|confidence intervals?\b|(?:the\s+)?dependent variable\b|p\s*[<＜≤])").unwrap()
 });
-static ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").unwrap());
+static ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr\s*>").unwrap());
 static CELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<t([dh])([^>]*)>(.*?)</t[dh]>"#).unwrap());
-static COLSPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)colspan\s*=\s*"?(\d+)"#).unwrap());
+static SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|\s)(rowspan|colspan)\s*=\s*["']?(\d+)"#).unwrap());
+static SUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<sup\b[^>]*>\s*([a-z*†‡])\s*</sup\s*>").unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
 const NUMBER_MAGNITUDE: &str =
     r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?";
@@ -39,7 +39,7 @@ static INTERVAL_BOUNDS: LazyLock<Regex> = LazyLock::new(|| {
 static VALUE: LazyLock<Regex> = LazyLock::new(|| {
     let uncertainty = format!(r"(?:{}|{})", *INTERVAL_PAIR, *PAREN_NUMBER);
     Regex::new(&format!(
-        r"^\s*({})\s*(%?)\s*(?:\\?[*†‡](?:\\?[*†‡])*)?\s*(\[\s*{uncertainty}\s*\]|\(\s*{uncertainty}\s*\))?\s*(?:\\?[*†‡](?:\\?[*†‡])*)?\s*$",
+        r"^\s*({})\s*(%?)\s*(?P<before>(?:\\?[*†‡])+|[A-Za-z])?\s*(?P<uncertainty>\[\s*{uncertainty}\s*\]|\(\s*{uncertainty}\s*\))?\s*(?P<after>(?:\\?[*†‡])+|[A-Za-z])?\s*$",
         *PAREN_NUMBER,
     )).unwrap()
 });
@@ -50,10 +50,21 @@ static PAREN_ONLY: LazyLock<Regex> = LazyLock::new(|| {
 static LEGEND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(\*+|[†‡])\s*(?:表示|代表|denotes|:|：)?\s*(?:在)?\s*(?:p\s*([<＜≤])\s*(\d*\.?\d+)|(\d*\.?\d+)\s*(%?))").unwrap()
 });
+static LETTER_LEGEND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s,，;；(（])([a-z])(?:[)）])?\s*(?:表示|代表|denotes\b|indicates\b|[:：=]|significan\w*\b)\s*(?:significan\w*\s*|at\s+|在\s*)*(?:the\s+)?(?:p\s*([<＜≤])\s*(\d*\.?\d+)|(\d*\.?\d+)\s*%)").unwrap()
+});
+static LETTER_LIST_LEGEND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s:：])([a-z](?:\s*(?:[,，、]\s*(?:and\s+)?|and\s+|和\s*)[a-z])+?)\s*(?:indicate\b|denote\b|分别(?:表示|代表))\s*(?:significance\s*|at\s+|在\s*)*(?:the\s+)?((?:\d*\.?\d+\s*%\s*(?:[,，、]\s*(?:and\s+)?|and\s+|和\s*)?){2,})\s*(?:(?:significance\s+)?levels?|水平)?(?:[\s,，]*respectively\b|上显著)").unwrap()
+});
+static LEVEL_PERCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d*\.?\d+)\s*%").unwrap());
+static LETTER_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*(?:[,，、]\s*(?:and\s+)?|and\s+|和\s*)\s*").unwrap()
+});
 static T_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"t\s*(统计量|值|比率)|\bt[- ]?(?:stat|ratio)\b|\bt[- ]statistics?\b|\bt[- ]stats\b").unwrap());
 static Z_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"z\s*(统计量|值)|\bz[- ]?(?:stat|stats|statistic|statistics)\b").unwrap());
 static CONFIDENCE_INTERVAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"置信区间|\bconfidence intervals?\b").unwrap());
 static STANDARD_ERROR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"标准误|\bstandard errors?\b|\bstd\.?\s*err\b|\bs\.?e\.?\b").unwrap());
+static P_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bp[- ]?values?\b|p\s*值").unwrap());
 static UNCERTAINTY_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[。，；;\r\n]|\.\s+|(?:,\s*|\s+)(?:and|while|whereas)\s+").unwrap()
 });
@@ -66,8 +77,8 @@ static BRACKETS_NOTE: LazyLock<Regex> = LazyLock::new(|| {
 static BARE_SE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^\s*[\(\[]?\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]]?\s*$")).unwrap()
 });
-static SE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:(?:bootstrap(?:ped)?|robust|clustered|asymptotic)\s+)?(?:standard\s+errors?|std\.?\s*err\.?s?|s\.?e\.?s?|标准误|自助法标准误|稳健标准误|t[- ]?stat(?:istic)?s?|t\s*统计量|z[- ]?stat(?:istic)?s?|z\s*统计量)(?:\s*[\(（][^\)）]*[\)）])?\s*$").unwrap()
+static STAT_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:(?:bootstrap(?:ped)?|robust|clustered|asymptotic)\s+)?(?:standard\s+errors?|std\.?\s*err\.?s?|s\.?e\.?s?|标准误|自助法标准误|稳健标准误|t|z|[tz][- ]?stat(?:istic)?s?|[tz]\s*(?:统计量|值)|p[- ]?values?|p\s*值|(?:\d+%\s*)?confidence intervals?|(?:\d+%\s*)?置信区间)(?:\s*[\(（][^\)）]*[\)）])?\s*$").unwrap()
 });
 // Scan the entire digit run before deciding whether its commas group thousands.
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
@@ -79,6 +90,10 @@ static GROUPED_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 // MinerU OCR sometimes inserts ASCII spaces inside decimal literals in LaTeX math (e.g. `- 0. 5 6`, `0. 0 2 5`).
 static MATH_SPACED_DECIMAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"([-−–][ ]*)?(\d+(?:[ ]+\d+)*)?[ ]*\.[ ]*(\d(?:[ ]+\d)*)(?:[eE][+\-−–]?\d+)?").unwrap()
+});
+// MinerU OCR sometimes inserts ASCII spaces inside multi-digit integers in LaTeX math (e.g. `N = 7 2`, `[ 1 8 ]`).
+static MATH_SPACED_INT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([-−–][ ]*)?(\d(?:[ ]+\d)+)").unwrap()
 });
 static OBSERVATIONS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(observations|obs\.?|n|no\. of obs|number of observations|样本量|观测值|观测数|观测值数|样本数)\s*$").unwrap()
@@ -98,31 +113,72 @@ fn decode(text: &str) -> String {
         .join(" ")
 }
 
-/// One table's rows from its HTML: each `<td>`/`<th>` text, a `colspan` cell followed by empty
-/// cells so the columns stay aligned.
-fn html_rows(html: &str) -> Vec<Vec<String>> {
-    ROW.captures_iter(html)
-        .map(|row| {
-            let mut cells = Vec::new();
-            for cell in CELL.captures_iter(&row[1]) {
-                cells.push(decode(&cell[3]));
-                let span = COLSPAN.captures(&cell[2]).and_then(|c| c[1].parse::<usize>().ok()).unwrap_or(1);
-                for _ in 1..span.min(64) {
-                    cells.push(String::new());
+#[derive(Clone)]
+struct GridCell {
+    text: String,
+    row: usize,
+    col: usize,
+    heading: bool,
+}
+
+type Grid = Vec<Vec<Option<GridCell>>>;
+
+fn html_rows(html: &str) -> Grid {
+    let rows: Vec<_> = ROW.captures_iter(html).collect();
+    let mut grid = vec![Vec::new(); rows.len()];
+    for (row, cells) in rows.iter().enumerate() {
+        let mut col = 0usize;
+        for cell in CELL.captures_iter(&cells[1]) {
+            let (mut height, mut width) = (1, 1);
+            for span in SPAN.captures_iter(&cell[2]) {
+                let count = span[2].parse::<usize>().unwrap_or(1);
+                if span[1].eq_ignore_ascii_case("rowspan") {
+                    height = if count == 0 { grid.len() - row } else { count.clamp(1, grid.len() - row) };
+                } else {
+                    width = count.clamp(1, 1000);
                 }
             }
-            cells
-        })
+            while grid[row].get(col..col.saturating_add(width).min(grid[row].len()))
+                .is_some_and(|cells| cells.iter().any(Option::is_some))
+            {
+                col += 1;
+            }
+            let origin = GridCell {
+                text: decode(&SUP.replace_all(&cell[3], "$1")),
+                row, col, heading: cell[1].eq_ignore_ascii_case("h"),
+            };
+            for target in &mut grid[row..row + height] {
+                if target.len() < col + width {
+                    target.resize(col + width, None);
+                }
+                for slot in &mut target[col..col + width] {
+                    *slot = Some(origin.clone());
+                }
+            }
+            col += width;
+        }
+    }
+    grid
+}
+
+fn pipe_rows(lines: &[&str]) -> Grid {
+    let declared_headers = lines.iter().position(|line| pipe_separator(line)).unwrap_or_default();
+    lines
+        .iter()
+        .filter(|line| !pipe_separator(line))
+        .enumerate()
+        .map(|(row, line)| zt_check::formal::split_table_cells(line).into_iter().enumerate().map(|(col, cell)| {
+            Some(GridCell { text: decode(cell.trim()), row, col, heading: row < declared_headers })
+        }).collect())
         .collect()
 }
 
-fn pipe_rows(lines: &[&str]) -> Vec<Vec<String>> {
-    lines
-        .iter()
-        .map(|line| line.trim().trim_start_matches('|').trim_end_matches('|'))
-        .filter(|line| !line.chars().all(|c| matches!(c, '-' | ':' | '|' | ' ')))
-        .map(|line| line.split('|').map(|cell| decode(cell.trim())).collect())
-        .collect()
+fn pipe_separator(line: &str) -> bool {
+    line.trim().chars().all(|c| matches!(c, '-' | ':' | '|' | ' '))
+}
+
+fn grid_text(cell: &Option<GridCell>) -> &str {
+    cell.as_ref().map_or("", |cell| cell.text.as_str())
 }
 
 /// A short form of a label or a column head for matching: no spaces, no brackets, lower case.
@@ -259,6 +315,21 @@ pub(crate) fn numbers(text: &str) -> Vec<String> {
                 numbers.push(value);
             }
         }
+        for cap in MATH_SPACED_INT.captures_iter(slice) {
+            let m = cap.get(0).unwrap();
+            let prev = m.start().checked_sub(1).and_then(|i| slice.as_bytes().get(i)).copied();
+            let next = slice.as_bytes().get(m.end()).copied();
+            if prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+                || next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.')
+            {
+                continue;
+            }
+            let compact: String = m.as_str().chars().filter(|c| *c != ' ').collect();
+            let value = canonical(&compact);
+            if !numbers.contains(&value) {
+                numbers.push(value);
+            }
+        }
     }
     numbers
 }
@@ -274,8 +345,7 @@ fn note_region(lines: &[&str], start: usize) -> (String, Option<usize>, Option<u
         .filter(|(_, line)| !line.is_empty())
         .take(12);
     for (i, line) in candidates {
-        let plain = plain_note(line);
-        if NOTE.is_match(&plain) || legend_levels(&plain).next().is_some() {
+        if is_table_note(line) {
             first.get_or_insert(i);
             last = Some(i);
         } else if i.checked_sub(1).is_some_and(|previous| last == Some(previous)) {
@@ -299,9 +369,10 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
     let mut tables = Vec::new();
     let mut i = 0;
     let mut untitled = 0;
+    let mut previous_end = 0;
     while i < lines.len() {
         let line = lines[i];
-        let (rows, end) = if line.contains("<table") {
+        let (mut rows, end, pipe) = if line.contains("<table") {
             // A table may span lines; it ends on the line that closes it.
             let mut end = i;
             let mut html = String::new();
@@ -313,7 +384,7 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
                 }
                 end += 1;
             }
-            (html_rows(&html), end)
+            (html_rows(&html), end, false)
         } else if line.trim_start().starts_with('|') {
             let mut end = i;
             while end + 1 < lines.len() && lines[end + 1].trim_start().starts_with('|') {
@@ -323,17 +394,17 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
                 i += 1;
                 continue;
             }
-            (pipe_rows(&lines[i..=end]), end)
+            (pipe_rows(&lines[i..=end]), end, true)
         } else {
             i += 1;
             continue;
         };
-        // The caption: the nearest 表 n line within four lines above.
-        let caption = (i.saturating_sub(4)..i)
+        let above = (i.saturating_sub(12).max(previous_end)..i)
             .rev()
-            .map(|k| lines[k])
-            .find(|text| CAPTION.is_match(text))
-            .unwrap_or("");
+            .take_while(|&k| !lines[k].trim_start().starts_with(['#', '|']))
+            .collect::<Vec<_>>();
+        let caption_at = above.iter().copied().find(|&k| CAPTION.is_match(lines[k]));
+        let caption = caption_at.map_or("", |k| lines[k]);
         let label = match CAPTION.captures(caption) {
             Some(c) => format!("表 {}", &c[2]),
             None => {
@@ -343,72 +414,212 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
             }
         };
         let (notes, notes_line, notes_end_line) = note_region(&lines, end + 1);
+        let paragraph_start = |at| above.iter().copied().filter(|&k| k < at)
+            .skip_while(|&k| lines[k].trim().is_empty())
+            .take_while(|&k| !lines[k].trim().is_empty() && !CAPTION.is_match(lines[k]))
+            .last().unwrap_or(at);
+        let prose_start = paragraph_start(caption_at.unwrap_or(i));
+        let pre_lines: Vec<_> = above.iter().copied().rev()
+            .filter(|&k| caption_at != Some(k) && !lines[k].trim().is_empty())
+            .filter(|&k| match CAPTION.captures(lines[k]) {
+                // Explanatory prose can begin with the same table number as the caption.
+                Some(reference) => table_label(&reference[2]) == table_label(&label) && is_table_note(lines[k]),
+                None => k >= prose_start || is_table_note(lines[k]),
+            })
+            .collect();
+        let pre_notes = pre_lines.iter().map(|&k| lines[k].trim()).collect::<Vec<_>>().join("\n");
+        previous_end = notes_end_line.unwrap_or(end + 1).max(end + 1);
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
-        // The head row: the first row that fills the width and holds no estimate.
-        let head = rows.iter().position(|row| {
-            row.len() == width && row.iter().skip(1).filter(|c| !c.is_empty()).count() >= 1 && !row.iter().skip(1).any(|c| VALUE.is_match(c) && c.contains('*'))
+        for row in &mut rows {
+            row.resize(width, None);
+        }
+        let title_count = if pipe { 0 } else { rows.iter().take_while(|row| {
+            row.len() > 1 && row[0].as_ref().is_some_and(|first| {
+                row.iter().all(|slot| slot.as_ref().is_some_and(|c| c.col == first.col && c.row == first.row))
+            })
+        }).count() };
+        let remaining = &rows[title_count..];
+        let head_count = title_count + remaining.iter().position(|row| is_data_row(row)).unwrap_or_else(|| {
+            remaining.iter().take_while(|row| row.iter().flatten().any(|cell| cell.heading)).count()
+                .max(usize::from(!remaining.is_empty()))
         });
-        let header = head.map(|k| rows[k].clone()).unwrap_or_default();
-        // Rows above the head are the table's titles (the dependent variable, a panel name).
-        let titles = head
-            .map(|h| rows[..h].iter().map(|row| row.iter().filter(|c| !c.is_empty()).cloned().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        let body = rows
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| Some(*k) != head && head.is_none_or(|h| *k > h))
-            .map(|(_, row)| json!({ "label": row.first().cloned().unwrap_or_default(), "cells": row.iter().skip(1).cloned().collect::<Vec<_>>() }))
-            .collect::<Vec<_>>();
-        tables.push(json!({
+        let titles = rows[..title_count].iter().map(|row| grid_text(&row[0])).collect::<Vec<_>>();
+        let paths: Vec<Vec<&str>> = (0..width).map(|col| {
+            let mut path = Vec::new();
+            for row in &rows[title_count..head_count] {
+                let value = grid_text(&row[col]);
+                if !value.is_empty() && path.last() != Some(&value) {
+                    path.push(value);
+                }
+            }
+            path
+        }).collect();
+        let source = |row, col| json!({
+            "file": file, "table_line": i + 1, "row_index": row,
+            "col_index": col, "header_path": paths.get(col).map(Vec::as_slice).unwrap_or_default(),
+        });
+        let grid: Vec<Vec<Value>> = rows.iter().enumerate().map(|(r, row)| {
+            row.iter().enumerate().map(|(c, cell)| {
+                let (origin_row, origin_col) = cell.as_ref().map_or((r, c), |cell| (cell.row, cell.col));
+                let mut origin = source(origin_row, origin_col);
+                origin["header_path"] = json!(paths[c]);
+                json!({ "text": grid_text(cell), "source": origin, "present": cell.is_some() })
+            }).collect()
+        }).collect();
+        let body = rows.iter().enumerate().skip(head_count).map(|(r, row)| json!({
+            "label": row.first().map_or("", grid_text),
+            "cells": row.iter().skip(1).map(grid_text).collect::<Vec<_>>(),
+            "source": source(r, 0),
+        })).collect::<Vec<_>>();
+        let mut table = json!({
             "label": label,
             "caption": caption.trim(),
             "file": file,
             "line": i + 1,
+            "pre_notes": pre_notes,
+            "pre_notes_line": pre_lines.first().map(|k| k + 1),
+            "pre_notes_end_line": pre_lines.last().map(|k| k + 1),
             "notes": notes,
             "notes_line": notes_line,
             "notes_end_line": notes_end_line,
             "titles": titles,
-            "header": header.iter().skip(1).cloned().collect::<Vec<_>>(),
+            "header": paths.iter().skip(1).map(|p| p.last().copied().unwrap_or("")).collect::<Vec<_>>(),
+            "header_paths": paths.iter().skip(1).collect::<Vec<_>>(),
+            "grid": grid,
             "rows": body,
-        }));
+        });
+        for r in head_count..rows.len() {
+            for c in 1..width {
+                let evidence = read_cell(&table, r - head_count, c - 1);
+                table["grid"][r][c]["uncertainty_kind"] = evidence["uncertainty_kind"].clone();
+                table["grid"][r][c]["unresolved"] = evidence["unresolved"].clone();
+            }
+        }
+        tables.push(table);
         i = end + 1;
     }
     tables
 }
 
-/// The table a plan names (`表 2`, `Table 2`, `2`).
-pub(crate) fn find<'a>(tables: &'a Value, label: &str) -> Option<&'a Value> {
-    let wanted = norm(label).trim_start_matches("表").trim_start_matches("table").to_string();
-    tables["tables"].as_array()?.iter().find(|table| {
-        let have = norm(table["label"].as_str().unwrap_or_default());
-        have.trim_start_matches("表") == wanted || have == norm(label)
+fn is_table_note(line: &str) -> bool {
+    let plain = plain_note(line);
+    let lower = plain.to_lowercase();
+    NOTE.is_match(&plain) || legend_levels(&plain).next().is_some()
+        || PARENTHESES_NOTE.is_match(&lower) || BRACKETS_NOTE.is_match(&lower)
+        || STANDARD_ERROR.is_match(&lower) || T_STAT.is_match(&lower) || Z_STAT.is_match(&lower)
+        || CONFIDENCE_INTERVAL.is_match(&lower) || P_STAT.is_match(&lower)
+}
+
+fn is_data_row(row: &[Option<GridCell>]) -> bool {
+    let values: Vec<_> = row.iter().skip(1).map(grid_text).filter(|text| !text.is_empty()).collect();
+    if values.is_empty() {
+        return false;
+    }
+    let label = row.first().map_or("", grid_text);
+    let explicit_header = row.iter().skip(1).flatten().all(|cell| cell.heading || cell.text.is_empty());
+    let numbered_header = label.is_empty() && values.iter().enumerate().all(|(i, text)| {
+        text.strip_prefix('(').and_then(|text| text.strip_suffix(')'))
+            .and_then(|text| text.parse::<usize>().ok()) == Some(i + 1)
+    });
+    !explicit_header && !numbered_header && values.iter().any(|text| {
+        !STAT_HEADER.is_match(text)
+            && (VALUE.is_match(text) || parenthetical(text).is_some() || NUMBER.find(text).is_some_and(|m| m.start() == 0))
     })
+}
+
+pub(super) fn table_label(label: &str) -> String {
+    let label = norm(label);
+    label.strip_prefix("表").or_else(|| label.strip_prefix("table")).unwrap_or(&label).to_string()
+}
+
+/// Resolve an exact label at the first available priority. An explicit file or file:line
+/// selects across priorities. The same tier may contain several chapters with the same label.
+pub(crate) fn locate<'a>(tables: &'a Value, locator: &str) -> Result<&'a Value, String> {
+    let (scope, label) = locator.rsplit_once('#').map_or((None, locator), |(scope, label)| (Some(scope), label));
+    let wanted = table_label(label);
+    let explicit = scope.map(|scope| {
+        let (file, line) = scope.rsplit_once(':').and_then(|(file, line)| {
+            line.parse::<u64>().ok().map(|line| (file, Some(line)))
+        }).unwrap_or((scope, None));
+        (file.replace('\\', "/"), line)
+    });
+    let mut matches: Vec<_> = tables["tables"].as_array().into_iter().flatten().filter(|table| {
+        !wanted.is_empty() && table_label(table["label"].as_str().unwrap_or_default()) == wanted
+            && explicit.as_ref().is_none_or(|(file, line)| {
+                table["file"].as_str().is_some_and(|actual| actual.replace('\\', "/") == *file)
+                    && line.is_none_or(|line| table["line"].as_u64() == Some(line))
+            })
+    }).collect();
+    if explicit.is_none() && let Some(tier) = matches.iter().map(|table| table["priority"].as_u64().unwrap_or(0)).min() {
+        matches.retain(|table| table["priority"].as_u64().unwrap_or(0) == tier);
+    }
+    match matches.as_slice() {
+        [table] => Ok(*table),
+        [] => Err(format!("table '{locator}' is not in tables.json")),
+        competing => Err(format!(
+            "ambiguous table '{locator}'; use file:line#label ({})",
+            competing.iter().map(|table| format!("{}:{}#{}", table["file"].as_str().unwrap_or_default(),
+                table["line"], table["label"].as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "),
+        )),
+    }
 }
 
 /// The index of a column in a table's data cells: a head that matches (`1` matches `(1)`), or a
 /// 1-based position.
-fn column(table: &Value, col: &str) -> Option<usize> {
+fn column(table: &Value, col: &str) -> Result<usize, String> {
     let wanted = norm(col);
-    let header = table["header"].as_array()?;
-    if let Some(k) = header.iter().position(|h| norm(h.as_str().unwrap_or_default()) == wanted) {
-        return Some(k);
+    let header = table["header"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !wanted.is_empty() {
+        let matching = header.iter().enumerate().filter(|(i, h)| {
+            norm(h.as_str().unwrap_or_default()) == wanted
+                || table["header_paths"].get(*i).and_then(Value::as_array).is_some_and(|path| {
+                    norm(&path.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" / ")) == wanted
+                })
+        }).map(|(i, _)| i);
+        if let Some(index) = unique(matching, "column", col)? {
+            return Ok(index);
+        }
     }
-    let n = wanted.trim_start_matches("第").trim_end_matches("列").parse::<usize>().ok()?;
-    let width = table["rows"].as_array()?.iter().map(|r| r["cells"].as_array().map_or(0, Vec::len)).max().unwrap_or(0);
-    (n >= 1 && n <= width.max(header.len())).then(|| n - 1)
+    let width = table["rows"].as_array().into_iter().flatten()
+        .map(|r| r["cells"].as_array().map_or(0, Vec::len)).max().unwrap_or(0);
+    wanted.trim_start_matches("第").trim_end_matches("列").parse::<usize>().ok()
+        .filter(|&n| n >= 1 && n <= width.max(header.len())).map(|n| n - 1)
+        .ok_or_else(|| format!("column '{col}' was not found"))
 }
 
-fn row_index(table: &Value, row: &str) -> Option<usize> {
-    let rows = table["rows"].as_array()?;
+fn unique(mut matches: impl Iterator<Item = usize>, kind: &str, label: &str) -> Result<Option<usize>, String> {
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(format!("ambiguous {kind} '{label}'"));
+    }
+    Ok(first)
+}
+
+fn row_label_origin(table: &Value, row: &Value) -> Option<u64> {
+    let index = row["source"]["row_index"].as_u64()? as usize;
+    table["grid"].get(index)?.get(0)?["source"]["row_index"].as_u64()
+}
+
+fn row_index(table: &Value, row: &str, col: usize) -> Result<usize, String> {
     let wanted = norm(row);
-    rows.iter()
-        .position(|r| norm(r["label"].as_str().unwrap_or_default()) == wanted)
-        .or_else(|| {
-            rows.iter().position(|r| {
-                let have = norm(r["label"].as_str().unwrap_or_default());
-                !have.is_empty() && (have.contains(&wanted) || wanted.contains(&have))
-            })
-        })
+    let labels = table["rows"].as_array().into_iter().flatten().enumerate()
+        .filter_map(|(index, r)| {
+            let carried_label = row_label_origin(table, r).is_some_and(|origin| r["source"]["row_index"] != origin);
+            let statistic = r["cells"].get(col).and_then(Value::as_str).and_then(parenthetical).is_some();
+            (!(carried_label && statistic)).then_some((index, r["label"].as_str().unwrap_or_default()))
+        });
+    let exact = labels.clone().filter_map(|(index, label)| (norm(label) == wanted).then_some(index));
+    if let Some(index) = unique(exact, "row", row)? {
+        return Ok(index);
+    }
+    // A plan may abbreviate a long row label with its leading words.
+    let requested = row.to_lowercase();
+    let words: Vec<_> = requested.split_whitespace().collect();
+    let prefixes = labels.filter_map(|(index, label)| {
+        let label = label.to_lowercase();
+        (!words.is_empty() && label.split_whitespace().take(words.len()).eq(words.iter().copied())).then_some(index)
+    });
+    unique(prefixes, "row", row)?.ok_or_else(|| format!("row '{row}' was not found"))
 }
 
 fn stars_in(text: &str) -> usize {
@@ -421,7 +632,7 @@ fn plain_note(notes: &str) -> String {
 }
 
 fn legend_levels(notes: &str) -> impl Iterator<Item = (&str, String)> {
-    LEGEND.captures_iter(notes).filter_map(|c| {
+    let stars = LEGEND.captures_iter(notes).filter_map(|c| {
         let mark = c.get(1)?.as_str();
         let level = if let Some(op) = c.get(2) {
             format!("p {} {}", if op.as_str() == "＜" { "<" } else { op.as_str() }, &c[3])
@@ -433,24 +644,46 @@ fn legend_levels(notes: &str) -> impl Iterator<Item = (&str, String)> {
             return None;
         };
         Some((mark, level))
-    })
+    });
+    let letters = LETTER_LEGEND.captures_iter(notes).filter_map(|c| {
+        let mark = c.get(1)?.as_str();
+        let level = if let Some(op) = c.get(2) {
+            format!("p {} {}", if op.as_str() == "＜" { "<" } else { op.as_str() }, &c[3])
+        } else {
+            format!("{}% 水平", &c[4])
+        };
+        Some((mark, level))
+    });
+    let grouped = LETTER_LIST_LEGEND.captures_iter(notes).flat_map(|c| {
+        let symbols = LETTER_SEPARATOR.split(c.get(1).expect("legend symbols").as_str()).collect::<Vec<_>>();
+        let levels: Vec<_> = LEVEL_PERCENT.captures_iter(c.get(2).expect("legend levels").as_str())
+            .map(|percent| format!("{}% 水平", &percent[1])).collect();
+        if symbols.len() == levels.len() { symbols.into_iter().zip(levels).collect() } else { Vec::new() }
+    });
+    stars.chain(letters).chain(grouped)
 }
 
 /// Use the table's stated mapping, including conventions where more stars mean a lower level.
 fn significance(notes: &str, stars: usize, mark: &str) -> Option<String> {
     let plain = plain_note(notes);
-    legend_levels(&plain).find_map(|(symbol, level)| {
-        let applies = if stars == 0 { symbol == mark } else { symbol.starts_with('*') && symbol.len() == stars };
+    let mut levels = legend_levels(&plain).filter_map(|(symbol, level)| {
+        let applies = if stars == 0 { symbol.eq_ignore_ascii_case(mark) } else { symbol.starts_with('*') && symbol.len() == stars };
         applies.then_some(level)
-    })
+    });
+    let first = levels.next()?;
+    levels.all(|level| level == first).then_some(first)
 }
 
 /// Resolve the convention for a scalar using its delimiter. A confidence interval described
 /// for a different delimiter does not change the meaning of the scalar.
 fn paren_kind(notes: &str, delimiter: char) -> &'static str {
+    uncertainty_convention(notes, delimiter).0
+}
+
+fn uncertainty_convention(notes: &str, delimiter: char) -> (&'static str, bool) {
     let lower = plain_note(notes).to_lowercase();
-    let mut fallback = "unknown";
-    let mut has_convention = false;
+    let mut scoped = Vec::new();
+    let mut fallback = Vec::new();
     for clause in UNCERTAINTY_CLAUSE.split(&lower) {
         let kind = if T_STAT.is_match(clause) {
             "t"
@@ -460,10 +693,11 @@ fn paren_kind(notes: &str, delimiter: char) -> &'static str {
             "se"
         } else if CONFIDENCE_INTERVAL.is_match(clause) {
             "ci"
+        } else if P_STAT.is_match(clause) {
+            "p"
         } else {
             continue;
         };
-        has_convention = true;
         let scope = if PARENTHESES_NOTE.is_match(clause) {
             Some('(')
         } else if BRACKETS_NOTE.is_match(clause) {
@@ -472,17 +706,17 @@ fn paren_kind(notes: &str, delimiter: char) -> &'static str {
             None
         };
         if scope == Some(delimiter) {
-            return kind;
+            scoped.push(kind);
         }
-        if scope.is_none() && kind != "ci" && fallback == "unknown" {
-            fallback = kind;
+        if scope.is_none() && kind != "ci" {
+            fallback.push(kind);
         }
     }
-    if !has_convention && legend_levels(&lower).next().is_some() {
-        // Preserve the established convention for tables whose only note is a significance legend.
-        "se"
-    } else {
-        fallback
+    let kinds = if scoped.is_empty() { fallback } else { scoped };
+    match kinds.first().copied() {
+        Some(kind) if kinds.iter().all(|&other| other == kind) => (kind, false),
+        Some(_) => ("unknown", true),
+        None => ("unknown", false),
     }
 }
 
@@ -504,74 +738,121 @@ fn parenthetical(text: &str) -> Option<(String, UncertaintyShape)> {
 
 /// One cell of an estimate: `{text, value, stars, se, significance, n, table, row, col, file, line}`,
 /// or none when the table, the row or the column is not there.
+#[cfg(test)]
 pub(crate) fn cell(tables: &Value, table: &str, row: &str, col: &str) -> Option<Value> {
-    let found = find(tables, table)?;
-    let r = row_index(found, row)?;
+    resolve_cell(tables, table, row, col).ok()
+}
+
+pub(crate) fn resolve_cell(tables: &Value, table: &str, row: &str, col: &str) -> Result<Value, String> {
+    let found = locate(tables, table)?;
     let c = column(found, col)?;
-    let rows = found["rows"].as_array()?;
+    let r = row_index(found, row, c)?;
+    let mut evidence = read_cell(found, r, c);
+    let mut sample_sizes = found["rows"].as_array().into_iter().flatten()
+        .filter(|row| OBSERVATIONS.is_match(row["label"].as_str().unwrap_or_default()))
+        .filter_map(|row| row["cells"].get(c).and_then(Value::as_str))
+        .filter(|n| !n.trim().is_empty());
+    evidence["n"] = json!(sample_sizes.next().filter(|n| sample_sizes.all(|other| other == *n)));
+    Ok(evidence)
+}
+
+fn read_cell(found: &Value, r: usize, c: usize) -> Value {
+    let rows = found["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
     let text = rows[r]["cells"].get(c).and_then(Value::as_str).unwrap_or_default().to_string();
     let parsed = VALUE.captures(&text);
     let value = parsed.as_ref().map(|p| format!("{}{}", expand_sci(&p[1]), &p[2]));
     let stars = stars_in(&text);
-    let mark: String = text.chars().filter(|ch| matches!(ch, '†' | '‡')).collect();
-    let notes = found["notes"].as_str().unwrap_or_default();
-    let mut uncertainty = parsed.as_ref().and_then(|p| p.get(3)).and_then(|m| parenthetical(m.as_str()));
+    let mark: String = parsed.as_ref().into_iter().flat_map(|p| [p.name("before"), p.name("after")])
+        .flatten().flat_map(|m| m.as_str().chars()).filter(|&ch| ch != '*' && ch != '\\').collect();
+    let notes = format!("{}\n{}\n{}", found["caption"].as_str().unwrap_or_default(),
+        found["pre_notes"].as_str().unwrap_or_default(), found["notes"].as_str().unwrap_or_default());
+    let source_at = |r: usize, c: usize| {
+        rows[r]["source"]["row_index"].as_u64().and_then(|row| {
+            found["grid"].get(row as usize)?.get(c + 1).map(|cell| cell["source"].clone())
+        }).unwrap_or(Value::Null)
+    };
+    let mut uncertainty_source = (r, c);
+    let mut unparsed_uncertainty = false;
+    let mut uncertainty = parsed.as_ref().and_then(|p| p.name("uncertainty")).and_then(|m| parenthetical(m.as_str()));
     // An unlabeled row below the coefficient can hold either a statistic or an interval.
     if uncertainty.is_none()
         && let Some(next) = rows.get(r + 1)
-        && next["label"].as_str().unwrap_or_default().trim().is_empty()
+        && (next["label"].as_str().unwrap_or_default().trim().is_empty()
+            || row_label_origin(found, next).is_some_and(|origin| rows[r]["source"]["row_index"] == origin))
         && let Some(below) = next["cells"].get(c).and_then(Value::as_str)
     {
         uncertainty = parenthetical(below);
+        if uncertainty.is_some() || below.trim_start().starts_with(['(', '[']) {
+            uncertainty_source = (r + 1, c);
+            unparsed_uncertainty = uncertainty.is_none();
+        }
     }
-    // Prefer the attached uncertainty, then look for a labeled SE/t/z column to the right.
-    let (se, paren) = if let Some((value, shape)) = uncertainty {
-        let kind = match shape {
-            UncertaintyShape::Interval => "ci",
-            UncertaintyShape::Scalar(delimiter) => paren_kind(notes, delimiter),
+    // An adjacent statistic column belongs to the estimate only within its header group.
+    let parent_header = |index: usize| found["header_paths"].get(index).and_then(Value::as_array)
+        .and_then(|path| path.split_last().map(|(_, parents)| parents));
+    let (se, mut kind, ambiguous) = if let Some((value, shape)) = uncertainty {
+        let (kind, ambiguous) = match shape {
+            UncertaintyShape::Interval => ("ci", false),
+            UncertaintyShape::Scalar(delimiter) => uncertainty_convention(&notes, delimiter),
         };
-        (Some(value), kind)
+        (Some(value), kind, ambiguous)
     } else if let Some(next_head) = found["header"].get(c + 1).and_then(Value::as_str)
-        && SE_HEADER.is_match(next_head)
+        && !unparsed_uncertainty
+        && parent_header(c) == parent_header(c + 1)
+        && STAT_HEADER.is_match(next_head)
         && let Some(adj) = rows[r]["cells"].get(c + 1).and_then(Value::as_str)
-        && let Some(p) = BARE_SE.captures(adj)
+        && !adj.trim().is_empty()
     {
-        let kind = paren_kind(next_head, '(');
-        (Some(expand_sci(&p[1])), if kind == "unknown" { "se" } else { kind })
+        uncertainty_source = (r, c + 1);
+        let header = next_head.to_lowercase();
+        let kind = if header == "t" || header.starts_with("t(") { "t" }
+            else if header == "z" || header.starts_with("z(") { "z" }
+            else if CONFIDENCE_INTERVAL.is_match(&header) { "ci" }
+            else { paren_kind(next_head, '(') };
+        let value = if kind == "ci" {
+            parenthetical(adj).and_then(|(value, shape)| matches!(shape, UncertaintyShape::Interval).then_some(value))
+        } else {
+            BARE_SE.captures(adj).map(|p| expand_sci(&p[1]))
+        };
+        unparsed_uncertainty = value.is_none();
+        (value, kind, false)
     } else {
-        (None, paren_kind(notes, '('))
+        (None, "absent", false)
     };
-    let paren = if paren == "se" && se.as_deref().is_some_and(|value| canonical(value).starts_with('-')) {
-        "unknown"
-    } else {
-        paren
-    };
+    if unparsed_uncertainty || (kind == "se" && se.as_deref().is_some_and(|value| canonical(value).starts_with('-'))) {
+        kind = "unknown";
+    }
     // Never silently truncate an unparsed nonempty cell with a substring regex (jones2009burden Table 4:
     // `-3.4e-3(0.19e-3)` fell back to `-3.4` and dropped the standard error).
-    let unresolved = parsed.is_none() && !text.trim().is_empty();
-    let n = rows
-        .iter()
-        .find(|row| OBSERVATIONS.is_match(row["label"].as_str().unwrap_or_default()))
-        .and_then(|row| row["cells"].get(c).and_then(Value::as_str))
-        .filter(|n| !n.trim().is_empty())
-        .map(str::to_string);
+    let level = significance(&notes, stars, &mark);
+    let unparsed_suffix = level.is_none() && mark.chars().any(|c| c.is_ascii_alphabetic());
+    let unresolved = parsed.is_none() || unparsed_uncertainty || ambiguous || unparsed_suffix;
+    if (parsed.is_none() || unparsed_suffix) && !text.trim().is_empty() {
+        kind = "unknown";
+    }
     let head = found["header"].get(c).and_then(Value::as_str).unwrap_or_default().to_string();
-    Some(json!({
+    json!({
         "text": text,
         "value": value,
         "unresolved": unresolved,
         "stars": stars,
         "se": se,
-        "paren": paren,
+        "paren": if kind == "absent" { paren_kind(&notes, '(') } else { kind },
+        "uncertainty_kind": kind,
         "mark": mark,
-        "significance": significance(notes, stars, &mark),
-        "n": n,
+        "significance": level,
         "table": found["label"],
         "row": rows[r]["label"],
         "col": if head.is_empty() { format!("第 {} 列", c + 1) } else { head },
         "file": found["file"],
         "line": found["line"],
-    }))
+        "source": source_at(r, c),
+        "uncertainty_source": if se.is_some() || unparsed_uncertainty {
+            source_at(uncertainty_source.0, uncertainty_source.1)
+        } else {
+            Value::Null
+        },
+    })
 }
 
 /// Every number the model's tables hold, canonical: cells, heads, row labels and notes.
@@ -579,7 +860,7 @@ pub(crate) fn table_numbers(tables: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for table in tables["tables"].as_array().into_iter().flatten() {
         let mut text = String::new();
-        for field in ["caption", "notes"] {
+        for field in ["caption", "pre_notes", "notes"] {
             text.push_str(table[field].as_str().unwrap_or_default());
             text.push('\n');
         }
@@ -594,7 +875,7 @@ pub(crate) fn table_numbers(tables: &Value) -> Vec<String> {
                 let cell = cell.as_str().unwrap_or_default();
                 text.push_str(cell);
                 text.push(' ');
-                let interval = VALUE.captures(cell).and_then(|c| c.get(3)).map_or(cell, |matched| matched.as_str());
+                let interval = VALUE.captures(cell).and_then(|c| c.name("uncertainty")).map_or(cell, |matched| matched.as_str());
                 if let Some((normalized, UncertaintyShape::Interval)) = parenthetical(interval) {
                     // An en dash between interval bounds is a separator, even though the
                     // general number reader also recognizes it as a unary minus sign.
@@ -611,6 +892,84 @@ pub(crate) fn table_numbers(tables: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_spans_keep_two_level_headers_and_source_cells_aligned() {
+        let raw = r#"表 AI
+<table><tr><th rowspan='2'>Variable</th><th rowspan="2">N</th><th colspan=2>Model A</th></tr>
+<tr><th>b</th><th>t(b)</th></tr><tr><td>Employment</td><td>1,234</td><td>0.42</td><td>2.41</td></tr></table>"#;
+        let tables = json!({"tables": extract(raw, "sections/s14.md")});
+        let table = &tables["tables"][0];
+        assert_eq!(table["header"], json!(["N", "b", "t(b)"]));
+        assert_eq!(table["grid"][1][1]["text"], "N");
+        assert_eq!(table["grid"][1][1]["source"]["row_index"], 0);
+        assert_eq!(table["grid"][0][3]["text"], "Model A");
+        let estimate = cell(&tables, "AI", "Employment", "Model A / b").unwrap();
+        assert_eq!(estimate["value"], "0.42");
+        assert_eq!(estimate["source"], json!({
+            "file": "sections/s14.md", "table_line": 2, "row_index": 2,
+            "col_index": 2, "header_path": ["Model A", "b"],
+        }));
+        assert_eq!(estimate["uncertainty_kind"], "t");
+        assert_eq!(estimate["uncertainty_source"]["col_index"], 3);
+
+        let raw = "表 2\n<table><tr><th>Variable</th><th>A</th></tr><tr><td rowspan='2'>X</td><td>0.42</td></tr><tr><td>(0.11)</td></tr></table>\n注：括号内是标准误。";
+        let data_span = json!({"tables": extract(raw, "sections/s14.md")});
+        let estimate = cell(&data_span, "2", "X", "A").unwrap();
+        assert_eq!(estimate["source"]["row_index"], 1);
+        assert_eq!(estimate["uncertainty_source"]["row_index"], 2);
+        assert_eq!(estimate["uncertainty_kind"], "se");
+    }
+
+    #[test]
+    fn first_starless_numeric_row_is_data_even_without_a_header() {
+        let raw = "表 1\n<table><tr><td>Baseline</td><td>0.42</td><td>(0.11)</td><td>1,234</td></tr></table>";
+        let tables = json!({"tables": extract(raw, "sections/s05.md")});
+        assert_eq!(tables["tables"][0]["rows"][0]["cells"], json!(["0.42", "(0.11)", "1,234"]));
+        assert_eq!(cell(&tables, "1", "Baseline", "1").unwrap()["value"], "0.42");
+    }
+
+    #[test]
+    fn before_table_prose_and_after_table_letter_legend_supply_cell_evidence() {
+        for legend in [
+            "a denotes significance at the 5% level.",
+            "a, b, and c denote significance at the 5%, 1%, and 10% levels, respectively.",
+        ] {
+            let raw = format!("表 VIII：所有权\n\nThe estimates use percentage points. Parentheses contain t statistics.\n\n<table><tr><td>Variable</td><td>Effect</td></tr><tr><td>Ownership</td><td>0.42<sup>a</sup>(2.11)</td></tr></table>\n\n{legend}");
+            let tables = json!({"tables": extract(&raw, "sections/s11.md")});
+            let table = &tables["tables"][0];
+            assert_eq!(table["caption"], "表 VIII：所有权");
+            assert_eq!(table["pre_notes_line"], 3);
+            assert_eq!(table["notes_line"], 7);
+            assert_eq!(table["grid"][1][1]["uncertainty_kind"], "t");
+            let estimate = cell(&tables, "VIII", "Ownership", "Effect").unwrap();
+            assert_eq!(estimate["value"], "0.42");
+            assert_eq!(estimate["uncertainty_kind"], "t");
+            assert_eq!(estimate["significance"], "5% 水平", "{legend}");
+            assert_eq!(estimate["mark"], "a");
+        }
+    }
+
+    #[test]
+    fn uncertainty_kind_distinguishes_absence_unknown_and_unparsed_text() {
+        for (raw, note, kind, unresolved) in [
+            ("0.42", "", "absent", false),
+            ("0.42 (0.11)", "", "unknown", false),
+            ("0.42 (0.11)", "注：括号内为标准误。", "se", false),
+            ("0.42 (2.5)", "注：括号内为 t 统计量。", "t", false),
+            ("0.42 [0.1, 0.7]", "", "ci", false),
+            ("0.42 (0.03)", "注：括号内为 p 值。", "p", false),
+            ("0.42 (0.11)", "注：括号内为标准误；括号内为 t 值。", "unknown", true),
+            ("0.42 (OCR)", "", "unknown", true),
+            ("0.42e", "", "unknown", true),
+        ] {
+            let source = format!("表 1\n| Variable | A |\n| --- | --- |\n| X | {raw} |\n\n{note}");
+            let tables = json!({"tables": extract(&source, "sections/s01.md")});
+            let estimate = cell(&tables, "1", "X", "A").unwrap();
+            assert_eq!(estimate["uncertainty_kind"], kind, "{raw}: {estimate}");
+            assert_eq!(estimate["unresolved"], unresolved, "{raw}: {estimate}");
+        }
+    }
 
     #[test]
     fn numbers_keep_valid_thousands_groups_and_split_comma_lists() {
@@ -704,6 +1063,45 @@ mod tests {
         assert_eq!(b["value"], "0.62");
     }
 
+    #[test]
+    fn stacked_pipe_headers_resolve_repeated_model_subcolumns() {
+        let model = "| Variable | (1) | (1) | (2) | (2) |";
+        let columns = "| | Coef | SE | Coef | SE |";
+        let divider = "| --- | --- | --- | --- | --- |";
+        for headers in [[model, divider, columns], [model, columns, divider]] {
+            let raw = format!("表 1\n{}\n| Exposure | 0.42 | 0.03 | 0.84 | 0.07 |", headers.join("\n"));
+            let tables = json!({"tables": extract(&raw, "sections/s01.md")});
+            assert_eq!(tables["tables"][0]["header_paths"], json!([
+                ["(1)", "Coef"], ["(1)", "SE"], ["(2)", "Coef"], ["(2)", "SE"]
+            ]));
+            assert_eq!(tables["tables"][0]["rows"].as_array().unwrap().len(), 1);
+            assert!(resolve_cell(&tables, "表 1", "Exposure", "Coef").unwrap_err().contains("ambiguous column"));
+            let estimate = resolve_cell(&tables, "表 1", "Exposure", "(2) / Coef").unwrap();
+            assert_eq!(estimate["value"], "0.84");
+            assert_eq!(estimate["uncertainty_kind"], "se");
+            assert_eq!(estimate["se"], "0.07");
+            assert_eq!(estimate["source"]["row_index"], 2);
+            assert_eq!(estimate["source"]["col_index"], 3);
+            assert_eq!(estimate["uncertainty_source"]["col_index"], 4);
+        }
+    }
+
+    #[test]
+    fn significance_only_legends_leave_parenthesized_uncertainty_unknown() {
+        let raw = "表 1：基准估计\n\n| Variable | A |\n| --- | --- |\n| X | 0.42*(0.03) |\n| Y | 0.19**(0.03) |\n\n* p < 0.10, ** p < 0.05";
+        let tables = json!({"tables": extract(raw, "sections/s01.md")});
+        for (row, significance) in [("X", "p < 0.10"), ("Y", "p < 0.05")] {
+            let estimate = resolve_cell(&tables, "表 1", row, "A").unwrap();
+            assert_eq!(estimate["uncertainty_kind"], "unknown");
+            assert_eq!(estimate["se"], "0.03");
+            assert_eq!(estimate["significance"], significance);
+        }
+
+        let with_convention = format!("表 1 报告各项估计。所有回归的标准误均按企业聚类。\n\n{raw}");
+        let tables = json!({"tables": extract(&with_convention, "sections/s01.md")});
+        assert_eq!(resolve_cell(&tables, "表 1", "X", "A").unwrap()["uncertainty_kind"], "se");
+    }
+
     /// ebrill2001modern Table 4.2 (pilot 2026-11-09): the parentheses hold t statistics, as the notes say,
     /// and the legend reads 「\* 表示在 5% 水平上显著」.
     #[test]
@@ -715,7 +1113,7 @@ mod tests {
         assert_eq!(c["paren"], "t");
         assert_eq!(c["significance"], "5% 水平");
         let plain = json!({ "tables": extract(HANSEN, "sections/s12.md") });
-        assert_eq!(cell(&plain, "表 2", "MNE", "2").unwrap()["paren"], "se");
+        assert_eq!(cell(&plain, "表 2", "MNE", "2").unwrap()["paren"], "unknown");
     }
 
     /// ebrill2001modern Table 16.2 (live backfill 2026-11-09): the notes write the t in TeX,
@@ -912,6 +1310,11 @@ mod tests {
         assert_eq!(c["se"], "0.0091");
         assert_eq!(c["paren"], "se");
         assert_eq!(c["unresolved"], false);
+
+        let competing = text.replace("New varieties by entrants", "Creative destruction by entrants");
+        let tables = json!({ "tables": extract(&competing, "sections/s14.md") });
+        assert!(resolve_cell(&tables, "表 XVII", "Creative destruction", "Coefficient").unwrap_err().contains("ambiguous row"));
+        assert!(resolve_cell(&tables, "表 XVII", "destruction", "Coefficient").is_err());
     }
 
     /// A nonempty cell that cannot be parsed cleanly must be flagged `unresolved: true` rather than
@@ -936,5 +1339,11 @@ mod tests {
         }
         // `\left. 1` must not fabricate `.1` from a LaTeX delimiter period.
         assert!(!numbers("$\\left. 1 \\right|$").contains(&".1".to_string()));
+        // MinerU OCR can also emit spaces inside integer literals in display math (e.g. kahneman2013prospect).
+        let spaced_int = "$$N = 7 2 \\quad [ 1 8 ] \\quad [ 8 3 ] ^ {*} \\tag {17}$$";
+        let got_int = numbers(spaced_int);
+        for expected in ["72", "18", "83", "17"] {
+            assert!(got_int.contains(&expected.to_string()), "missing {expected} in {got_int:?}");
+        }
     }
 }

@@ -31,7 +31,7 @@ paths:
   - "scripts/verify-release.ps1"
   - "scripts/release-live.ps1"
 synced: cbd3c82ebe3b
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 # Service, CLI and storage
@@ -980,6 +980,7 @@ Gaps:
 - `2026-09-30` `316b454`, `4e4141a` — Markdown Cards with the `ensure_markdown_cards` conversion and backup, the GUI, Literature trees.
 - `2026-07-08`–`2026-07-22` `b7bf74d`, `8454199`, `2e2f420`, `28e1319`, and others — Literature Cards, `zt dp` and atomic `zt clear`, the PTY test harness, Session fixes.
 - `2026-10-16` — Wiki doc created.
+- `2026-12-30` — **Phase 5 (`P5.6`)**: `src/archive.rs` adds an idempotent nullable `verified_quotes TEXT` column to `cards` for Term Card quotation provenance; `src/gate.rs` (`active_verified_quotes`) validates shape/hex fingerprints, retains provenance across unrelated edits only when the exact standalone `「…」` quote remains under `## 书中的说法` with unchanged Term type and source book, and passes it into `gate::entry`. Tests: `startup_adds_verified_quotes_to_an_existing_archive_once`, `enforcing_gate_keeps_verified_book_quotes_through_unrelated_edits`.
 
 
 

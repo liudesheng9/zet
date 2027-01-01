@@ -443,6 +443,7 @@ pub fn sentence_fits(sentence: &str) -> bool {
 pub(crate) struct ProseLine {
     pub(crate) text: String,
     pub(crate) step: bool,
+    pub(crate) index: usize,
 }
 
 /// The lines of prose in a body, each with whether it is a numbered step.
@@ -476,7 +477,7 @@ pub(crate) fn prose_lines(body: &str) -> Vec<ProseLine> {
     let mut out = Vec::new();
     let mut fence = false;
     let mut display = false;
-    for raw in body.split('\n') {
+    for (index, raw) in body.split('\n').enumerate() {
         let trim = raw.trim_end().trim();
         if FENCE.is_match(trim) {
             fence = !fence;
@@ -504,6 +505,7 @@ pub(crate) fn prose_lines(body: &str) -> Vec<ProseLine> {
         out.push(ProseLine {
             text: MARKER.replace(trim, "").into_owned(),
             step: STEP.is_match(trim),
+            index,
         });
     }
     out

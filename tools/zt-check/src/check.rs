@@ -557,7 +557,7 @@ fn card_entry(card: &Value) -> Value {
     {
         entry["workspace"] = json!(workspace);
     }
-    for name in ["type", "term", "term_role", "term_list"] {
+    for name in ["type", "term", "term_role", "term_list", "verified_quotes"] {
         if card.get(name).is_some_and(|value| !value.is_null()) {
             entry[name] = card[name].clone();
         }
@@ -1134,7 +1134,7 @@ fn term_entry_fields(
     context: &TermContext,
 ) {
     if ps_eq(&ps_string(card.get("type")), "term") {
-        for name in ["type", "term", "term_role"] {
+        for name in ["type", "term", "term_role", "verified_quotes"] {
             if card.get(name).is_some_and(|value| !value.is_null()) {
                 item.insert(name.to_string(), card[name].clone());
             }
@@ -2734,6 +2734,56 @@ fn write_lines(lines: &[String]) -> Result<()> {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stored_verified_quotes_reach_both_live_checker_modes() {
+        let options = Options::default();
+        let served = Served {
+            contract: crate::contract::Contract::built_in(&options.limits),
+            revision: 7,
+            identity: json!({"id": "archive"}),
+        };
+        let quote = format!("{}被作者列为均衡条件。", "甲".repeat(41));
+        let body = format!("## 释义\n\n价格保持稳定。\n\n## 书中的说法\n\n「{quote}」");
+        let mut zt = crate::mcp::stub_tool(move |params| {
+            let args = &params["arguments"];
+            match params["name"].as_str().unwrap() {
+                "get_cards" => {
+                    let cards = args["addresses"].as_array().unwrap().iter().map(|at| {
+                        let mut card = json!({
+                            "address": at, "card_id": at, "tree": "5", "workspace": "agent",
+                            "type": "term", "title": "均衡", "term": "均衡", "term_role": "card",
+                            "body": body,
+                        });
+                        if at == "5/2" {
+                            card["verified_quotes"] = json!([{
+                                "quote": quote, "section": "s01.md", "source_sha256": "a".repeat(64),
+                            }]);
+                        }
+                        card
+                    }).collect::<Vec<_>>();
+                    json!({"cards": cards, "missing": [], "complete": true,
+                        "archive_revision": 7, "archive_identity": {"id": "archive"}})
+                }
+                "get_register" => json!({"register_missing": true, "archive_revision": 7,
+                    "archive_identity": {"id": "archive"}}),
+                other => panic!("unexpected tool {other}"),
+            }
+        });
+        let addresses = ["5/2".to_string(), "5/3".to_string()];
+        for checked in [
+            check_cards(&mut zt, &addresses, &options, &served, None).unwrap(),
+            check_addresses(&mut zt, &addresses, &options, &served).unwrap(),
+        ] {
+            for rule in ["R2", "R4"] {
+                let reported = checked.diagnostics.iter()
+                    .filter(|item| item.rule == rule)
+                    .map(|item| item.address.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(reported, ["5/3"]);
+            }
+        }
+    }
 
     #[test]
     fn global_titles_are_needed_only_for_i6_eligible_ideas() {

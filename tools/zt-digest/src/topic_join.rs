@@ -585,7 +585,7 @@ fn preview_move(zt: &mut Zt, at: &str, to: &str, alone: bool) -> Result<std::res
     if let Some(message) = zt_check::mcp::reply_error(&reply) {
         return Ok(Err(message));
     }
-    let value: Value = serde_json::from_str(&zt_check::mcp::reply_text(&reply)).context("move_card preview is not JSON")?;
+    let value = zt_check::mcp::reply_json(&reply).context("move_card preview is not JSON")?;
     if value["applied"].as_bool() == Some(true) {
         return Err(refuse("a move preview applied a Card; the plan step must never write"));
     }

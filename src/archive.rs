@@ -243,7 +243,8 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
         let before_terms = [&before_math[..], &["math_form"]].concat();
         let before_title_meta = [&before_terms[..], &["term_name"]].concat();
         let mid_title_meta = [&before_title_meta[..], &["card_title"]].concat();
-        let current = [&before_title_meta[..], &["card_title", "is_restatement"]].concat();
+        let before_verified_quotes = [&before_title_meta[..], &["card_title", "is_restatement"]].concat();
+        let current = [&before_verified_quotes[..], &["verified_quotes"]].concat();
         if columns != before_workspaces
             && columns != before_card_types
             && columns != before_facets
@@ -254,6 +255,7 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
             && columns != before_terms
             && columns != before_title_meta
             && columns != mid_title_meta
+            && columns != before_verified_quotes
             && columns != current
         {
             bail!("unsupported cards schema; database was not modified");
@@ -317,11 +319,35 @@ pub(crate) fn initialize_database(root: &Path) -> Result<()> {
     // inspects the protection catalog BEFORE repairing it, so an accidentally missing or altered
     // trigger is recorded and latched rather than silently restored (R290, R296–R298).
     ensure_title_metadata_columns(&conn, root)?;
+    let has_verified_quotes: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cards') WHERE name = 'verified_quotes')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_verified_quotes {
+        conn.execute("ALTER TABLE cards ADD COLUMN verified_quotes TEXT", [])?;
+    }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS cards_restatement_entries
          ON cards(row_id)
          WHERE is_restatement = 1;",
     )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS cards_term_metadata
+         ON cards(card_type, location, citation_key, term_name) WHERE card_type = 'term';
+         CREATE INDEX IF NOT EXISTS cards_cited_location
+         ON cards(card_type, location, citation_key) WHERE card_type = 'cited';",
+    )?;
+    // Startup has already ensured the Link table on this connection.
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'links')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS links_term_target_source
+             ON links(target, source) WHERE kind = 'term';",
+        )?;
+    }
     literature::ensure_type_table(&conn)?;
     {
         // R051/R304 (S07-AC05): the rebuilds above dropped the triggers that belong to `cards`.
@@ -398,6 +424,7 @@ fn cards_table(name: &str) -> String {
             term_name TEXT CHECK(term_name IS NULL OR length(term_name) BETWEEN 1 AND {}),
             card_title TEXT,
             is_restatement INTEGER CHECK(is_restatement IS NULL OR is_restatement IN (0, 1)),
+            verified_quotes TEXT,
             CHECK(
                 (is_lit = 0 AND location IS NOT NULL AND citation_key IS NULL AND bibtex IS NULL)
                 OR
@@ -1866,6 +1893,56 @@ mod startup_and_topic_tests {
     }
 
     #[test]
+    fn startup_adds_verified_quotes_to_an_existing_archive_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        initialize_database(root).unwrap();
+        let mut conn = open_db(root).unwrap();
+        create_topic(&mut conn, Workspace::Human, "# Topic\n\nBody.").unwrap();
+        conn.execute("ALTER TABLE cards DROP COLUMN verified_quotes", []).unwrap();
+        drop(conn);
+
+        for _ in 0..2 {
+            initialize_database(root).unwrap();
+            let conn = open_db(root).unwrap();
+            let card = load_card(&conn, "0/0").unwrap();
+            assert!(card.text.contains("Body."));
+            assert!(read_verified_quotes(&conn, card.row_id).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn startup_installs_partial_read_indexes_without_advancing_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let indexes = ["cards_term_metadata", "cards_cited_location", "links_term_target_source"];
+        initialize_database(root).unwrap();
+        crate::ops::create_topic(root, crate::Access::Owner, Workspace::Human, "# Legacy\n\nBody.").unwrap();
+        let conn = open_db(root).unwrap();
+        for name in indexes {
+            let ddl: String = conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [name], |row| row.get(0),
+            ).unwrap();
+            assert!(ddl.contains("WHERE"), "{ddl}");
+            conn.execute(&format!("DROP INDEX {name}"), []).unwrap();
+        }
+        let before = link_index::revision(&conn).unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            initialize_database(root).unwrap();
+            let conn = open_db(root).unwrap();
+            assert_eq!(link_index::revision(&conn).unwrap(), before);
+            for name in indexes {
+                assert!(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                    [name], |row| row.get::<_, bool>(0),
+                ).unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn a_legacy_archive_without_topic_evidence_can_allocate_zero() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -2906,6 +2983,20 @@ pub(crate) fn insert_card_tx_with_meta_cached(
     text: &str,
     cache: Option<&mut BTreeMap<String, crate::artifact::ArtifactStatus>>,
 ) -> Result<gate::Accepted> {
+    insert_card_tx_with_quotes_cached(conn, location, is_topic, workspace, meta, text, None, cache)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_card_tx_with_quotes_cached(
+    conn: &Connection,
+    location: &str,
+    is_topic: bool,
+    workspace: Workspace,
+    meta: &CreateMeta,
+    text: &str,
+    verified_quotes: Option<&serde_json::Value>,
+    cache: Option<&mut BTreeMap<String, crate::artifact::ArtifactStatus>>,
+) -> Result<gate::Accepted> {
     if !is_valid_location(location) {
         bail!("invalid location `{location}`");
     }
@@ -2954,14 +3045,15 @@ pub(crate) fn insert_card_tx_with_meta_cached(
     };
     let accepted = gate::check_proposed(
         conn,
-        &gate::Candidate::create_with_meta(location, kind, workspace, text, meta),
+        &gate::Candidate::create_with_meta(location, kind, workspace, text, meta)
+            .with_verified_quotes(verified_quotes),
     )?;
     let restatement = i64::from(entry::is_restatement_entry(&parsed.body));
     conn.execute(
         "INSERT INTO cards(location, citation_key, is_topic, is_lit, bibtex, text, workspace,
                            card_type, model_facet, model_emphasis, model_level, hub_level, math_form,
-                           term_name, card_title, is_restatement)
-         VALUES(?1, NULL, ?2, 0, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                           term_name, card_title, is_restatement, verified_quotes)
+         VALUES(?1, NULL, ?2, 0, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             location,
             if is_topic { 1 } else { 0 },
@@ -2975,7 +3067,8 @@ pub(crate) fn insert_card_tx_with_meta_cached(
             meta.form.map(math::MathForm::id),
             term_name,
             parsed.title,
-            restatement
+            restatement,
+            accepted.verified_quotes_json(),
         ],
     )?;
     if is_topic {
@@ -2989,6 +3082,16 @@ pub(crate) fn insert_card_tx_with_meta_cached(
         coord::register_regular_card_tx(conn, conn.last_insert_rowid(), location, workspace, &parsed.title)?;
     }
     Ok(accepted)
+}
+
+pub(crate) fn read_verified_quotes(conn: &Connection, row_id: i64) -> Result<Option<serde_json::Value>> {
+    let raw: Option<String> = conn.query_row(
+        "SELECT verified_quotes FROM cards WHERE row_id = ?1",
+        [row_id],
+        |row| row.get(0),
+    )?;
+    raw.map(|text| serde_json::from_str(&text).context("invalid stored verified_quotes"))
+        .transpose()
 }
 
 /// Create a Topic in `workspace` at the next Topic number.

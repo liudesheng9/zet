@@ -35,6 +35,8 @@ pub(crate) enum Protection {
     Source,
     /// A Term head metadata line (`术语：`, `类别：`, `自动链接：` …).
     Metadata,
+    /// A standalone verbatim quotation in a Term Card's book-definition section.
+    BookQuote,
     /// Generated Reverse text, from its marker to the end.
     Generated,
     /// The current Term Card's own exact term.
@@ -59,6 +61,7 @@ impl Protection {
             Protection::Table => "table",
             Protection::Source => "source",
             Protection::Metadata => "metadata",
+            Protection::BookQuote => "book_quote",
             Protection::Generated => "generated",
             Protection::OwnTerm => "own_term",
             Protection::IncompleteCode => "incomplete_code",
@@ -113,6 +116,12 @@ impl Layout {
 /// The protected spans and eligible runs of one authored body.
 pub(crate) fn layout(body: &str, profile: &Profile<'_>) -> Layout {
     let mut set = SpanSet::new(body.len());
+    let lines = line_ranges(body);
+    if profile.term_card {
+        for (index, _) in zt_check::term::book_quote_lines(body) {
+            set.add(lines[index].clone(), Protection::BookQuote);
+        }
+    }
     let code = zt_check::text::code_ranges(body);
     let fenced = zt_check::text::fenced_code_ranges(body);
 
@@ -164,7 +173,6 @@ pub(crate) fn layout(body: &str, profile: &Profile<'_>) -> Layout {
     }
 
     // 7. Generated Reverse text: never part of the authored body, and never relinked.
-    let lines = line_ranges(body);
     for range in &lines {
         if body[range.clone()].trim() == REVERSE_MARKER {
             set.add(range.start..body.len(), Protection::Generated);
@@ -885,6 +893,20 @@ fn subtract(range: Range<usize>, cut: &Range<usize>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn term_link_preserves_verbatim_book_quote_bytes() {
+        let body = "## 释义\r\n\r\n「均衡仍然成立。」\r\n\r\n## 书中的说法\r\n\r\n「均衡与[[弹性@K/1|a]]仍然成立。」\r\n";
+        let profile = Profile { own_term: None, term_card: true };
+        let layout = lay(body, &profile);
+        let occurrences = body.match_indices("均衡").map(|(index, _)| index).collect::<Vec<_>>();
+        assert_eq!(layout.protection_at(occurrences[0]), None);
+        assert_eq!(layout.protection_at(occurrences[1]), Some(Protection::BookQuote));
+        let span = layout.spans.iter().find(|span| span.protection == Protection::BookQuote).unwrap();
+        assert_eq!(&body[span.range.clone()], "「均衡与[[弹性@K/1|a]]仍然成立。」");
+        assert_eq!(layout.protection_at(body.find("[[").unwrap()), Some(Protection::BookQuote));
+        assert_eq!(lay(body, &Profile::default()).protection_at(occurrences[1]), None);
+    }
 
     /// The scanner under test, under a name the tests' own `Layout` bindings cannot shadow.
     fn lay(body: &str, profile: &Profile<'_>) -> Layout {

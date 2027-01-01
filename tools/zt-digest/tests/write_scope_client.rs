@@ -6,9 +6,10 @@
 //!
 //! The commands run over a real scratch archive with its own service. The test needs a `zt` with
 //! the Write scope (0.50.0 or later); `ZT_TEST_ZT` names it.
+//! Owner: Xingtong Chen
 
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -194,6 +195,60 @@ fn an_identified_write_outside_its_allow_list_stops_before_any_chunk_is_written(
     assert_eq!(last["error"], "scope_refused", "{last}");
     // The first 64-item chunk was never committed: the book still has its two Cards.
     assert_eq!(scratch.read("get_tree", json!({"tree":"Smith2024"}))["cards"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn restricted_batches_narrow_only_one_request_on_a_literature_connection() {
+    let scratch = Scratch::seeded();
+    let mut child = Command::new(&scratch.program)
+        .args(["mcp", "--scope", "literature"])
+        .env("ZT_CONFIG_DIR", &scratch.config)
+        .env("ZT_GUI_PORT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |message: Value| -> Value {
+        writeln!(input, "{message}").unwrap();
+        if message.get("id").is_none() {
+            return Value::Null;
+        }
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let init = exchange(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18", "capabilities":{"experimental":{"ztRestrictedBatch":{"version":1}}},
+    }}));
+    assert_eq!(init["result"]["capabilities"]["experimental"]["ztRestrictedBatch"]["version"], 1);
+    exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let mut call = |id, name, args| {
+        exchange(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}))
+    };
+    let seed_key = "scope/book/1/seed/a";
+    let create = json!({"op_key":seed_key,"client_ref":"seed","tool":"create_successor",
+        "arguments":{"at":"Smith2024/1","title":"投资与控制权"}});
+    let seeded = call(1, "apply_batch", json!({"items":[create]}));
+    let made = &seeded["result"]["structuredContent"]["results"][0]["result"];
+    assert!(made["card_id"].is_string(), "{seeded}");
+    let edit = json!({"op_key":"scope/book/1/edit/a","client_ref":"edit","tool":"edit_card","arguments":{
+        "at":made["address"],"card_id":made["card_id"],"base_receipt":seed_key,
+        "body":"控制权配置改变投资激励。",
+    }});
+    let denied = call(2, "apply_batch", json!({"restrict_allow":[],"items":[edit]}));
+    assert_eq!(denied["result"]["structuredContent"]["reason"], "restricted_card", "{denied}");
+    let illegal = json!({"op_key":"scope/book/1/seed/b","client_ref":"later","tool":"create_successor",
+        "arguments":{"at":made["address"],"title":"下一节"}});
+    let denied = call(3, "apply_batch", json!({"restrict_allow":[made["card_id"]],"items":[illegal]}));
+    assert_eq!(denied["result"]["structuredContent"]["reason"], "restricted_tool", "{denied}");
+    let allowed = call(4, "apply_batch", json!({"restrict_allow":[made["card_id"]],"items":[edit]}));
+    assert_eq!(allowed["result"]["structuredContent"]["results"][0]["result"]["card_id"], made["card_id"], "{allowed}");
+    let next = call(5, "apply_batch", json!({"items":[illegal]}));
+    assert_eq!(next["result"]["structuredContent"]["results"][0]["result"]["address"], "Smith2024/3", "{next}");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(scratch.body("Smith2024/2"), "控制权配置改变投资激励。");
 }
 
 #[test]

@@ -410,11 +410,27 @@ fn avoid_observations(
         })
         .filter(|(_, word)| !word.trim().is_empty())
         .collect();
-    let mut total = 0i64;
-    let mut occurrences: Vec<Value> = Vec::new();
     if words.is_empty() {
         return json!({"count": 0, "list": []});
     }
+    let mut ids = HashMap::new();
+    let mut patterns = Vec::new();
+    let mut word_indices = Vec::<Vec<usize>>::new();
+    for (index, (_, word)) in words.iter().enumerate() {
+        let id = *ids.entry(word.as_str()).or_insert_with(|| {
+            let id = patterns.len();
+            patterns.push(word.as_str());
+            word_indices.push(Vec::new());
+            id
+        });
+        word_indices[id].push(index);
+    }
+    // A size limit in the automaton builder must not suppress audit observations.
+    let matcher = aho_corasick::AhoCorasick::new(&patterns).ok();
+    let mut per_pattern = vec![(0usize, 0usize); patterns.len()];
+    let mut matched = Vec::new();
+    let mut line_counts = Vec::new();
+    let mut occurrences = Vec::new();
     let mut ordered: Vec<&Value> = book.iter().copied().collect();
     ordered.sort_by(|a, b| ps::culture_cmp(&field(a, "address"), &field(b, "address")));
     for card in ordered {
@@ -424,10 +440,34 @@ fn avoid_observations(
         }
         let Some((_, body)) = bodies.get(&ci(&address)) else { continue };
         for (line, text) in prose_lines(body) {
-            for (term, word) in &words {
-                let mut from = 0usize;
-                while let Some(at) = text[from..].find(word.as_str()) {
-                    total += 1;
+            if let Some(matcher) = &matcher {
+                for hit in matcher.find_overlapping_iter(&text) {
+                    let pattern = hit.pattern().as_usize();
+                    let (end, count) = &mut per_pattern[pattern];
+                    // The old scan advanced to the end of each match independently for each word.
+                    if hit.start() >= *end {
+                        if *count == 0 {
+                            matched.push(pattern);
+                        }
+                        *end = hit.end();
+                        *count += 1;
+                    }
+                }
+                for pattern in matched.drain(..) {
+                    let (_, count) = std::mem::take(&mut per_pattern[pattern]);
+                    line_counts.extend(word_indices[pattern].iter().map(|&index| (index, count)));
+                }
+                // Reports are grouped by the original vocabulary order, including repeated words.
+                line_counts.sort_unstable_by_key(|&(index, _)| index);
+            } else {
+                line_counts.extend(words.iter().enumerate().filter_map(|(index, (_, word))| {
+                    let count = text.match_indices(word.as_str()).count();
+                    (count != 0).then_some((index, count))
+                }));
+            }
+            for (index, count) in line_counts.drain(..) {
+                let (term, word) = &words[index];
+                for _ in 0..count {
                     occurrences.push(json!({
                         "address": address,
                         "line": line,
@@ -435,12 +475,11 @@ fn avoid_observations(
                         "word": word,
                         "text": text.trim(),
                     }));
-                    from += at + word.len();
                 }
             }
         }
     }
-    json!({"count": total, "list": occurrences})
+    json!({"count": occurrences.len(), "list": occurrences})
 }
 
 /// The prose lines of one authored body: no fenced code, inline code or math, and none of the
@@ -775,6 +814,29 @@ mod tests {
         assert_eq!(found["count"], json!(1), "{found}");
         assert_eq!(found["list"][0]["address"], json!("k/2|a"));
         assert_eq!(found["list"][0]["line"], json!(2));
+    }
+
+    #[test]
+    fn avoid_observations_preserve_pattern_order_case_and_independent_overlaps() {
+        let cards = book(&["k/2"]);
+        let refs: Vec<_> = cards.iter().collect();
+        let bodies = HashMap::from([(
+            "k/2".into(),
+            ("Title".into(), "aaaaa ABab 甲甲甲".into()),
+        )]);
+        let rows = [
+            json!({"term": "first", "avoid": ["aa", "aaa", "ab", "甲甲"]}),
+            json!({"term": "second", "avoid": ["aa"]}),
+        ];
+        let result = avoid_observations("k/1", &rows, &refs, &bodies);
+        assert_eq!(result["count"], 7);
+        let labels: Vec<_> = result["list"].as_array().unwrap().iter().map(|hit| {
+            (hit["term"].as_str().unwrap(), hit["word"].as_str().unwrap())
+        }).collect();
+        assert_eq!(labels, [
+            ("first", "aa"), ("first", "aa"), ("first", "aaa"),
+            ("first", "ab"), ("first", "甲甲"), ("second", "aa"), ("second", "aa"),
+        ]);
     }
 
     #[test]

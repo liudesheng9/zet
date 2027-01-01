@@ -110,7 +110,7 @@ fn read_rows(zt: &mut Zt, key: &str, title: &str) -> Result<Option<Book>> {
     if zt_check::mcp::reply_error(&reply).is_some() {
         return Ok(None);
     }
-    let terms: Value = serde_json::from_str(&zt_check::mcp::reply_text(&reply)).context("get_terms is not JSON")?;
+    let terms = zt_check::mcp::reply_json(&reply).context("get_terms is not JSON")?;
     let uses: HashMap<String, i64> = terms["heads"]
         .as_array()
         .into_iter()

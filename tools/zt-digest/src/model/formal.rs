@@ -258,7 +258,18 @@ pub(crate) fn proof_body_faults(
                         proof_links_to(clause, &resolve(&reference))
                     }
                 }
-                "external" => disposition.contains("外部") && compact(clause).contains(&compact(&reference)),
+                "external" => {
+                    disposition.contains("外部") && {
+                        let clause_compact = compact(clause);
+                        let parts: Vec<&str> = reference
+                            .split([';', '；'])
+                            .map(str::trim)
+                            .filter(|seg| !seg.is_empty())
+                            .collect();
+                        !parts.is_empty()
+                            && parts.iter().all(|seg| clause_compact.contains(&compact(seg)))
+                    }
+                }
                 "supplied" => disposition.contains("补写") || super::source_review::supplied_marked(clause),
                 _ => true,
             }
@@ -1555,7 +1566,11 @@ fn append_proof_obligation_fields(
         let mut line = format!("- {prefix}论证依据：{force}（{location}）");
         if !reference.trim().is_empty() {
             line.push(' ');
-            if location.eq_ignore_ascii_case("local") && !reference.starts_with("inline:") && !reference.starts_with('§') {
+            if location.eq_ignore_ascii_case("local")
+                && !force.eq_ignore_ascii_case("omitted")
+                && !reference.starts_with("inline:")
+                && !reference.starts_with('§')
+            {
                 line.push_str(&format!("[[{}]]", resolve(&reference)?));
             } else {
                 line.push_str(&reference);
@@ -2103,6 +2118,18 @@ $$E[z_t (y_t - \\beta x_t)] = 0 \\tag{2}$$
         assert!(skel.contains("外部数值实验：见 Online Appendix Table 2"), "{skel}");
         assert!(!skel.contains("外部证明"), "{skel}");
         assert!(skel.contains("局部构造（行内）：见 §3.2 构造"), "{skel}");
+
+        // External justification ref containing semicolons matches R3-compliant punctuation.
+        let ext_part = json!({
+            "id": "R2", "line": "side", "of": "C1", "facet": "结果：命题 2",
+            "source_kind": "proposition", "source_label": "Proposition 2", "logical_force": "identification",
+            "justifications": [
+                {"force": "proof", "location": "external", "ref": "Chamberlain (1986); Newey (1990); Pakes (1994) Theorem 32"}
+            ]
+        });
+        let ext_body = "**陈述**\n命题 2。\n\n**为什么**\n直观说明。\n\n**依据**\n- 外部证明：见 Chamberlain (1986)、Newey (1990) 与 Pakes (1994) Theorem 32。";
+        let ext_faults = proof_body_faults(&ext_part, FormalRole::Result, ext_body, false, None, &|id| vec![id.to_string()]);
+        assert!(ext_faults.is_empty(), "semicolon external ref should match R3-clean clause: {ext_faults:?}");
 
         // Astra #14: Side proof step resting on a later step in the same Side branch is rejected.
         let mut p = arro_plan();

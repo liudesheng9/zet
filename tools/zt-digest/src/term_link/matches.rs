@@ -9,7 +9,7 @@
 
 use crate::canon;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The occurrence policy of one pass.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,11 +97,13 @@ impl Vocabulary {
     /// that publish no row (a part or an unfiled Card still protects its own spelling).
     pub(crate) fn build(terms: &[Term], unrowed: &[String]) -> Vocabulary {
         let mut words: Vec<Word> = Vec::new();
+        let mut word_index: HashMap<String, usize> = HashMap::new();
         let mut insert = |text: &str, link: Option<usize>, blocker: Option<&'static str>| {
             if text.trim().is_empty() {
                 return;
             }
-            if let Some(existing) = words.iter_mut().find(|word| word.text == text) {
+            if let Some(&index) = word_index.get(text) {
+                let existing = &mut words[index];
                 // A blocker always wins its exact tie with a link word, and the first row order
                 // decides between two blockers. A link word never displaces a blocker.
                 if existing.blocker.is_none() && blocker.is_some() {
@@ -112,6 +114,7 @@ impl Vocabulary {
                 }
                 return;
             }
+            word_index.insert(text.to_string(), words.len());
             words.push(Word {
                 text: text.to_string(),
                 link,
@@ -126,7 +129,7 @@ impl Vocabulary {
         }
         // A rejected word is no Term use: it neither links nor blocks the Terms in and around it. Only a
         // row's own name that another row rejects stays blocked, because that spelling has two readings.
-        let names: BTreeSet<&str> = terms.iter().map(|term| term.term.as_str()).collect();
+        let names: HashSet<&str> = terms.iter().map(|term| term.term.as_str()).collect();
         for term in terms {
             for avoid in term.avoid.iter().filter(|avoid| names.contains(avoid.as_str())) {
                 insert(avoid, None, Some("avoid_word"));

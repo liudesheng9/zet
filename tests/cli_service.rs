@@ -607,6 +607,7 @@ fn service_bootstraps_configured_archive_root_and_reports_status() {
             "term_name",
             "card_title",
             "is_restatement",
+            "verified_quotes",
         ]
     );
     assert!(

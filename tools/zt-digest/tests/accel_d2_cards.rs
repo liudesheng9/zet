@@ -488,8 +488,8 @@ readline.createInterface({{ input: process.stdin }}).on('line', async line => {{
     st.seen_tree = true;
     fs.writeFileSync({:?}, JSON.stringify(st));
   }}
-  if (tool === 'get_cards' && Array.isArray(args.addresses) && args.addresses.length === 0 && st.seen_tree && reply.result?.content?.[0]?.text) {{
-    const body = JSON.parse(reply.result.content[0].text);
+  if (tool === 'get_cards' && Array.isArray(args.addresses) && args.addresses.length === 0 && st.seen_tree && (reply.result?.structuredContent || reply.result?.content?.[0]?.text)) {{
+    const body = reply.result.structuredContent || JSON.parse(reply.result.content[0].text);
     if (st.mode === 'swap_identity') {{
       body.archive_identity = {{ ...body.archive_identity, id: 'swapped-other-box', archive_id: 'swapped-other-box' }};
       reply.result.content[0].text = JSON.stringify(body);

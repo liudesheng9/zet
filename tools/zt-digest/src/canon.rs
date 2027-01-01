@@ -4,9 +4,12 @@
 
 use crate::ps;
 use anyhow::Result;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::io::{self, Write};
 
 // --- errors ---------------------------------------------------------------------------------------
 
@@ -33,57 +36,29 @@ pub fn is_refusal(error: &anyhow::Error) -> bool {
 
 // --- SHA-256 --------------------------------------------------------------------------------------
 
-const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be,
-    0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa,
-    0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85,
-    0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
-    0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
-    0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-/// SHA-256 of `data`, as lower-case hex (`[Convert]::ToHexStringLower(SHA256.HashData(...))`).
+/// SHA-256 of `data`, as lower-case hex.
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let mut message = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
+    format!("{:x}", Sha256::digest(data))
+}
+
+#[derive(Default)]
+struct Sha256Writer(Sha256);
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
     }
-    message.extend_from_slice(&bits.to_be_bytes());
-    for block in message.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(add);
-        }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+impl Sha256Writer {
+    fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
 }
 
 // --- canonical JSON -------------------------------------------------------------------------------
@@ -110,123 +85,152 @@ pub fn canonical(value: &Value) -> Value {
     }
 }
 
+/// Write compact JSON with each object's keys in UTF-16 ordinal order.
+pub fn write_canonical_value<W: Write>(value: &Value, out: &mut W) -> io::Result<()> {
+    match value {
+        Value::Null => out.write_all(b"null"),
+        Value::Bool(boolean) => out.write_all(if *boolean { b"true" } else { b"false" }),
+        Value::Number(number) => ps::write_number(out, number),
+        Value::String(text) => ps::write_escaped_str(out, text),
+        Value::Array(items) => {
+            out.write_all(b"[")?;
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(b",")?;
+                }
+                write_canonical_value(item, out)?;
+            }
+            out.write_all(b"]")
+        }
+        Value::Object(map) => write_canonical_except(map, &[], out),
+    }
+}
+
+/// Omit keys from this object only. Most objects fit in the stack array of borrowed keys.
+fn write_canonical_except<W: Write>(
+    map: &Map<String, Value>,
+    except: &[&str],
+    out: &mut W,
+) -> io::Result<()> {
+    let mut stack = [""; 32];
+    let mut overflow;
+    let keys: &mut [&str] = if map.len() <= stack.len() {
+        for (slot, key) in stack.iter_mut().zip(map.keys()) {
+            *slot = key.as_str();
+        }
+        &mut stack[..map.len()]
+    } else {
+        overflow = map.keys().map(String::as_str).collect::<Vec<_>>();
+        &mut overflow
+    };
+    keys.sort_unstable_by(|a, b| ordinal_cmp(a, b));
+    out.write_all(b"{")?;
+    let mut first = true;
+    for &key in keys.iter() {
+        if except.contains(&key) {
+            continue;
+        }
+        if !first {
+            out.write_all(b",")?;
+        }
+        first = false;
+        ps::write_escaped_str(out, key)?;
+        out.write_all(b":")?;
+        write_canonical_value(&map[key], out)?;
+    }
+    out.write_all(b"}")
+}
+
 /// `Canonical-Json`: `ConvertTo-Json -Compress` of the canonical value.
 pub fn canonical_json(value: &Value) -> String {
-    ps::json_compact(&canonical(value))
+    let mut out = Vec::new();
+    write_canonical_value(value, &mut out).expect("writing canonical JSON to a Vec cannot fail");
+    String::from_utf8(out).expect("JSON writer emits UTF-8")
 }
 
 /// `Hash-Value`: SHA-256 of the UTF-8 canonical JSON.
 pub fn hash_value(value: &Value) -> String {
-    sha256_hex(canonical_json(value).as_bytes())
+    let mut out = Sha256Writer::default();
+    write_canonical_value(value, &mut out).expect("writing canonical JSON to SHA-256 cannot fail");
+    out.finish()
 }
 
 /// `Content-Hash`: the hash of an object without the keys in `except`.
 pub fn content_hash(value: &Value, except: &[&str]) -> String {
-    let mut copy = Map::new();
+    let mut out = Sha256Writer::default();
     if let Some(map) = value.as_object() {
-        for (k, v) in map {
-            if !except.contains(&k.as_str()) {
-                copy.insert(k.clone(), v.clone());
-            }
-        }
+        write_canonical_except(map, except, &mut out)
+            .expect("writing canonical JSON to SHA-256 cannot fail");
+    } else {
+        out.0.update(b"{}");
     }
-    hash_value(&Value::Object(copy))
+    out.finish()
 }
 
 // --- Read-Json ------------------------------------------------------------------------------------
 
-/// The first object key that repeats (keys compared after unescaping), in document order.
-/// `text` is valid JSON.
-fn repeated_key(text: &str) -> Option<String> {
-    struct Scan<'a> {
-        b: &'a [u8],
-        i: usize,
-        text: &'a str,
+/// Parse the value and remember the first duplicate so malformed JSON still takes precedence.
+struct StrictValue<'a>(&'a mut Option<String>);
+
+impl<'de> DeserializeSeed<'de> for StrictValue<'_> {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_any(self)
     }
-    impl Scan<'_> {
-        fn ws(&mut self) {
-            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
-                self.i += 1;
-            }
-        }
-        fn string(&mut self) -> String {
-            let start = self.i;
-            self.i += 1;
-            while self.i < self.b.len() {
-                match self.b[self.i] {
-                    b'\\' => self.i += 2,
-                    b'"' => {
-                        self.i += 1;
-                        break;
-                    }
-                    _ => self.i += 1,
-                }
-            }
-            serde_json::from_str::<String>(&self.text[start..self.i]).unwrap_or_default()
-        }
-        fn value(&mut self) -> Option<String> {
-            self.ws();
-            match self.b.get(self.i) {
-                Some(b'{') => {
-                    self.i += 1;
-                    let mut keys = HashSet::new();
-                    loop {
-                        self.ws();
-                        match self.b.get(self.i) {
-                            Some(b'}') => {
-                                self.i += 1;
-                                return None;
-                            }
-                            Some(b',') => self.i += 1,
-                            Some(b'"') => {
-                                let key = self.string();
-                                if !keys.insert(key.clone()) {
-                                    return Some(key);
-                                }
-                                self.ws();
-                                self.i += 1; // ':'
-                                if let Some(found) = self.value() {
-                                    return Some(found);
-                                }
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
-                Some(b'[') => {
-                    self.i += 1;
-                    loop {
-                        self.ws();
-                        match self.b.get(self.i) {
-                            Some(b']') => {
-                                self.i += 1;
-                                return None;
-                            }
-                            Some(b',') => self.i += 1,
-                            None => return None,
-                            _ => {
-                                if let Some(found) = self.value() {
-                                    return Some(found);
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(b'"') => {
-                    self.string();
-                    None
-                }
-                Some(_) => {
-                    while self.i < self.b.len() && !matches!(self.b[self.i], b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
-                        self.i += 1;
-                    }
-                    None
-                }
-                None => None,
-            }
-        }
+}
+
+impl<'de> Visitor<'de> for StrictValue<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any valid JSON value")
     }
-    Scan { b: text.as_bytes(), i: 0, text }.value()
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(StrictValue(&mut *self.0))? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Value, A::Error> {
+        let mut keys = HashSet::new();
+        let mut map = Map::new();
+        while let Some(key) = object.next_key::<String>()? {
+            if !keys.insert(key.clone()) && self.0.is_none() {
+                *self.0 = Some(key.clone());
+            }
+            let item = object.next_value_seed(StrictValue(&mut *self.0))?;
+            map.insert(key, item);
+        }
+        Ok(Value::Object(map))
+    }
 }
 
 /// `Read-Json`: the file as JSON (a BOM is ignored). A missing file fails as Get-Content did;
@@ -262,9 +266,13 @@ pub(crate) fn parse_json(text: &str) -> Result<Value> {
             "invalid JSON: Value cannot be null. (Parameter 'json')",
         ));
     }
-    let value: Value =
-        serde_json::from_str(text).map_err(|e| refuse(format!("invalid JSON: {e}")))?;
-    if let Some(key) = repeated_key(text) {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let mut duplicate = None;
+    let value = StrictValue(&mut duplicate)
+        .deserialize(&mut deserializer)
+        .map_err(|e| refuse(format!("invalid JSON: {e}")))?;
+    deserializer.end().map_err(|e| refuse(format!("invalid JSON: {e}")))?;
+    if let Some(key) = duplicate {
         return Err(refuse(format!("invalid JSON: duplicate JSON key {key}")));
     }
     Ok(value)
@@ -272,10 +280,7 @@ pub(crate) fn parse_json(text: &str) -> Result<Value> {
 
 /// `Save-Json`: `ConvertTo-Json` text (UTF-8, no BOM) through a temporary file and a move.
 pub fn save_json(path: &str, value: &Value) -> Result<()> {
-    let temp = format!("{path}.{}.tmp", std::process::id());
-    std::fs::write(&temp, ps::json_pretty(value)).map_err(|e| anyhow::anyhow!("{e}: {temp}"))?;
-    std::fs::rename(&temp, path).map_err(|e| anyhow::anyhow!("{e}: {path}"))?;
-    Ok(())
+    crate::util::write_atomic(path, &ps::json_pretty(value))
 }
 
 // --- options and order ----------------------------------------------------------------------------
@@ -382,10 +387,67 @@ mod tests {
     }
 
     #[test]
-    fn repeated_keys_are_found_after_unescaping() {
-        assert_eq!(repeated_key(r#"{"a":1,"b":{"c":[1,{"d":2,"d":3}]}}"#).as_deref(), Some("d"));
-        assert_eq!(repeated_key(r#"{"a":1,"a":2}"#).as_deref(), Some("a"));
-        assert_eq!(repeated_key(r#"[{"a":"}\"{"},{"a":1}]"#), None);
+    fn streaming_json_matches_the_legacy_serializer() {
+        let value = json!({
+            "\u{e000}": [null, true, false, {}, []],
+            "\u{10000}": {
+                "z": [0.0, -0.0, 1.0, 1e20, 1e-7, 1234567890123456.0, 1e-5, 1e15],
+                "a": [i64::MIN, u64::MAX, 0],
+            },
+            "escape\u{85}": "\"\\\n\r\t\u{8}\u{c}\u{1}\u{1f}\u{85}\u{2028}\u{2029}文",
+        });
+        let legacy = ps::json_compact(&canonical(&value));
+        let mut bytes = Vec::new();
+        write_canonical_value(&value, &mut bytes).unwrap();
+        assert_eq!(bytes, legacy.as_bytes());
+        assert_eq!(canonical_json(&value), legacy);
+        assert_eq!(hash_value(&value), sha256_hex(&bytes));
+        assert!(legacy.find('\u{10000}').unwrap() < legacy.find('\u{e000}').unwrap());
+        assert!(legacy.contains(r#"\u0001\u001f\u0085\u2028\u2029文"#));
+        assert!(legacy.contains("[0.0,-0.0,1.0,1E+20,1E-07,1.234567890123456E+15,0.00001,1E+15]"));
+
+        let wide = Value::Object((0..40).rev().map(|n| (format!("key{n:02}"), json!(n))).collect());
+        assert_eq!(canonical_json(&wide), ps::json_compact(&canonical(&wide)));
+    }
+
+    #[test]
+    fn content_hash_filters_only_the_top_level_object() {
+        let value = json!({"omit": 1, "keep": [{"omit": 2}, "omit"]});
+        let kept = json!({"keep": [{"omit": 2}, "omit"]});
+        let legacy = ps::json_compact(&canonical(&kept));
+        assert_eq!(content_hash(&value, &["omit"]), sha256_hex(legacy.as_bytes()));
+        assert_eq!(content_hash(&json!([value]), &["omit"]), hash_value(&json!({})));
+    }
+
+    #[test]
+    fn strict_parse_rejects_decoded_duplicate_keys() {
+        for (text, key) in [
+            (r#"{"a":1,"\u0061":2}"#, "a"),
+            (r#"{"a":1,"b":{"c":[1,{"d":2,"d":3}]}}"#, "d"),
+        ] {
+            let error = parse_json(text).unwrap_err();
+            assert!(is_refusal(&error));
+            assert_eq!(error.to_string(), format!("invalid JSON: duplicate JSON key {key}"));
+        }
+        assert!(parse_json(r#"[{"a":"}\"{"},{"a":1}]"#).is_ok());
+    }
+
+    #[test]
+    fn strict_parse_preserves_bom_empty_trailing_and_insertion_order_behavior() {
+        let value = parse_json("\u{FEFF}{\"z\":{\"b\":-0.0,\"a\":null},\"a\":true}").unwrap();
+        assert_eq!(ps::json_compact(&value), r#"{"z":{"b":-0.0,"a":null},"a":true}"#);
+        for text in ["", "\u{FEFF}"] {
+            assert_eq!(
+                parse_json(text).unwrap_err().to_string(),
+                "invalid JSON: Value cannot be null. (Parameter 'json')"
+            );
+        }
+        for text in [r#"{"z":1} trailing"#, r#"{"z":1,"z":2} trailing"#] {
+            assert_eq!(
+                parse_json(text).unwrap_err().to_string(),
+                format!("invalid JSON: {}", serde_json::from_str::<Value>(text).unwrap_err())
+            );
+        }
     }
 
     /// A JSON argument accepts the text the workflow modules pass and the file the tests and the

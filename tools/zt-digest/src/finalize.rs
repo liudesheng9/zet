@@ -412,12 +412,19 @@ fn verified_audit_companions(source: &Path, report: &str) -> Result<Vec<(&'stati
     if !metadata["sidecars"].is_null() && !metadata["sidecars"].is_object() {
         bail!("invalid audit companion metadata");
     }
+    if let Some(certified) = audit::RetainedBookComputation::read(source, &metadata)? {
+        return Ok(certified.into_companions());
+    }
     let mut companions = Vec::new();
+    let shared_addresses = audit::read_shared_addresses(&metadata)?.is_some();
     for (name, field, required) in [
         ("audit-faults.txt", "faults_sha256", true),
         ("audit-cards.json", "cards_sha256", true),
         ("audit-addresses.txt", "addresses_sha256", false),
     ] {
+        if name == "audit-addresses.txt" && shared_addresses {
+            continue;
+        }
         let expected = metadata["sidecars"].get(field);
         if !required && expected.is_none() {
             continue;
@@ -1408,8 +1415,8 @@ fn run_refresh(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
 
 /// The Figures coverage a stage publication supplies: every figure the prepared run recognized,
 /// `shown` when a Card of the figures report names it (by its alt text `图 III` or `图 ` + a label),
-/// otherwise `unmatched` with its reason. The prepared figures file and the stage's own report are the
-/// only sources; nothing is asserted by a caller.
+/// `outside` for decorative logos or images outside the digested range, or `unmatched` with a reason.
+/// The prepared figures file and the stage's own report supply the evidence.
 fn figures_coverage(recognized: &[Value], report: &Value) -> Vec<Value> {
     // A figure some Card of the book already shows, and one outside the digested range, as the stage's
     // report lists them by sha256 (ebrill2001modern: four figures reported unmatched, three of them shown).
@@ -1432,11 +1439,12 @@ fn figures_coverage(recognized: &[Value], report: &Value) -> Vec<Value> {
             }
             let sha = ps::s(&figure["sha256"]);
             let is_shown = names.iter().any(|name| shown.contains(name)) || already.contains(&sha);
-            if outside.contains(&sha) && !is_shown {
-                return json!({"ref": figure["name"], "outcome": "outside", "reason": "the image lies outside the digested range of the source"});
-            }
             if is_shown {
                 json!({"ref": figure["name"], "outcome": "shown", "path": figure["path"], "sha256": figure["sha256"]})
+            } else if crate::figures::is_decorative_logo_value(figure) {
+                json!({"ref": figure["name"], "outcome": "outside", "reason": "decorative_logo"})
+            } else if outside.contains(&sha) {
+                json!({"ref": figure["name"], "outcome": "outside", "reason": "the image lies outside the digested range of the source"})
             } else {
                 json!({
                     "ref": figure["name"],
@@ -1523,10 +1531,81 @@ fn check_bridge_journal(report: &Value, state: &Value) -> Result<()> {
     Ok(())
 }
 
+fn read_publication_journal(report_path: &Path, report: &Value) -> Result<Value> {
+    let report_id = must(report, "report_id")?;
+    if Path::new(&report_id).file_name().and_then(|name| name.to_str()) != Some(report_id.as_str()) {
+        bail!("invalid Bridge report id `{report_id}`");
+    }
+    let report_dir = report_path.parent().context("Bridge report has no parent directory")?;
+    let work = report_dir.parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "reports"))
+        .and_then(Path::parent)
+        .unwrap_or(report_dir);
+    // The shared reader finds the canonical generation and the work-root legacy journal.
+    let fallback = || crate::bridge::read_publication_journal(&work.join("proposals.json"), &report_id);
+    let current_path = work.join("current.json");
+    if !current_path.try_exists()? {
+        return fallback();
+    }
+    let current = util::read_json(&current_path).context("the Bridge current.json is not readable")?;
+    let active = match current.get("report_id") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(id)) if id.trim().is_empty() => false,
+        Some(Value::String(id)) if id == &report_id => true,
+        _ => return fallback(),
+    };
+    let state_path = current["state_path"].as_str().filter(|path| !path.trim().is_empty());
+    if !active && state_path.is_none() {
+        return fallback();
+    }
+    let disagree = |message: &str| {
+        if active {
+            bail!("{message}");
+        }
+        fallback()
+    };
+    let report_plan_id = report["plan_id"].as_str().filter(|id| !id.trim().is_empty());
+    let plan_id = current["plan_id"].as_str().filter(|id| !id.trim().is_empty());
+    let plan_path = current["plan_path"].as_str().filter(|path| !path.trim().is_empty());
+    if let (Some(expected), Some(actual)) = (plan_id, report_plan_id)
+        && actual != expected
+    {
+        return disagree("Bridge report plan_id disagrees with current.json");
+    }
+    if let Some(plan_path) = plan_path {
+        let plan_path = work.join(plan_path);
+        if !plan_path.try_exists()? {
+            return disagree("Bridge active plan_path disagrees with current.json");
+        }
+        let plan = util::read_json(&plan_path)?;
+        if plan_id.into_iter().chain(report_plan_id).any(|id| plan["plan_id"] != id) {
+            return disagree("Bridge active plan_path disagrees with current.json");
+        }
+    }
+    let Some(state_path) = state_path else {
+        return fallback();
+    };
+    let state_path = work.join(state_path);
+    if !state_path.try_exists()? {
+        return disagree(&format!("Bridge apply journal is missing at {}", state_path.display()));
+    }
+    let state = util::read_json(&state_path)
+        .with_context(|| format!("the Bridge apply journal is not readable at {}", state_path.display()))?;
+    if state["report_id"] != report_id {
+        return disagree(&format!("the Bridge apply journal at {} belongs to a different report", state_path.display()));
+    }
+    if let (Some(expected), Some(actual)) = (plan_id, state["plan_id"].as_str())
+        && !actual.is_empty() && actual != expected
+    {
+        return disagree("Bridge apply journal plan_id disagrees with current.json");
+    }
+    Ok(state)
+}
+
 fn bridge_stage_inputs(report_path: &Path, coverage_path: &str) -> Result<(Value, Vec<Value>)> {
     let report = util::read_json(report_path).context("the Bridge report is not readable")?;
     let report_id = must(&report, "report_id")?;
-    let state = crate::bridge::read_publication_journal(report_path, &report_id)?;
+    let state = read_publication_journal(report_path, &report)?;
     check_bridge_journal(&report, &state)?;
     let coverage = bridge_coverage(&report, &state);
     if !coverage_path.trim().is_empty() {
@@ -1753,13 +1832,30 @@ fn retained_scheduling_audit(
         let bytes = std::fs::read(dir.join(name)).ok()?;
         (canon::sha256_hex(&bytes) == report["sidecars"][field].as_str()?).then_some(bytes)
     };
-    verified("audit-addresses.txt", "addresses_sha256")?;
+    if audit::read_shared_addresses(&report).ok()?.is_none() {
+        verified("audit-addresses.txt", "addresses_sha256")?;
+    }
     verified("audit-faults.txt", "faults_sha256")?;
     let cards: Vec<Value> = serde_json::from_slice(&verified("audit-cards.json", "cards_sha256")?).ok()?;
     let coverage = audit::coverage_inputs(&p.out, &cards).ok()?;
     // archive_view is the validated empty get_cards(text) read, including the check contract.
     let live = zt.archive_view().ok()?;
     reusable_audit(changed, key, &report, &live, &coverage).then_some(path)
+}
+
+fn scheduling_computation(plan: &Value) -> Result<Option<audit::RetainedBookComputation>> {
+    let binding = &plan["audit"]["report"];
+    let path = PathBuf::from(must(binding, "path")?);
+    let text = std::fs::read_to_string(&path).context("read retained scheduling audit")?;
+    if canon::sha256_hex(text.as_bytes()) != must(binding, "sha256")? {
+        bail!("retained scheduling audit SHA-256 mismatch for {}", path.display());
+    }
+    let report = canon::parse_json(&text).context("invalid retained scheduling audit")?;
+    let computation = audit::RetainedBookComputation::read(&path, &report)?;
+    if plan["graph_revision"] != report["archive_revision"] || plan["audit"]["graph_revision"] != report["archive_revision"] {
+        return Ok(None);
+    }
+    Ok(computation)
 }
 
 fn final_audit_entry(published: &Value, graph_revision: u64, reused: bool) -> Result<Value> {
@@ -1782,7 +1878,7 @@ fn materialize_final_audit(dir: &Path, source: &Path, report: &str) -> Result<()
 }
 
 fn final_audit_scope(report: &Value, changes: &Value, scheduled_revision: i64) -> Value {
-    json!({
+    let mut scope = json!({
         "kind": "finalize_refresh",
         "schema_version": 1,
         "layer": "audit",
@@ -1794,7 +1890,11 @@ fn final_audit_scope(report: &Value, changes: &Value, scheduled_revision: i64) -
         "coverage_inputs": report["coverage_inputs"],
         "gate": report["gate"],
         "limits": report["limits"],
-    })
+    });
+    if let Some(binding) = report.get("effective_input_certificate") {
+        scope["effective_input_certificate_sha256"] = binding["sha256"].clone();
+    }
+    scope
 }
 
 fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
@@ -1824,8 +1924,12 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     let plan_revision = plan["graph_revision"].as_u64().unwrap_or(0);
     let changed = ps::ps_items(&changes["changed"]).len();
     let key = must(&p.contract, "citation_key")?;
-    let reusable = if a.report.trim().is_empty() {
+    // Validate bound artifacts before considering any of the semantic reuse predicates. A
+    // failed integrity check is an error even when a current input would force a fresh audit.
+    let retained = if a.report.trim().is_empty() { scheduling_computation(&plan)? } else { None };
+    let reusable = if retained.as_ref().is_some_and(|old| old.reuse_eligible) {
         retained_scheduling_audit(p, zt, &plan, &key, changed)
+            .filter(|_| retained.as_ref().is_some_and(|old| old.matches_staging(&p.out)))
     } else {
         None
     };
@@ -1866,7 +1970,8 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
             run_report: String::new(),
             task_sheet: String::new(),
         };
-        audit::run_rereading_in_staging(zt, &params, &p.out, &mut |line| {
+        let candidate = retained.as_ref().filter(|_| changed == 0 && branch != "fix");
+        audit::run_rereading_in_staging(zt, &params, &p.out, candidate, &mut |line| {
             let _ = util::print_line(line);
         })?;
         std::fs::canonicalize(dir.join("audit.json"))?
@@ -1898,14 +2003,26 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
         retain_audit(&p.out, &report_path, &report_text, final_revision, false)?
     };
     let mut artifacts = BTreeMap::new();
-    artifacts.insert("report".to_string(), immutable_report);
+    artifacts.insert("report".to_string(), immutable_report.clone());
     let published = complete_publication(p, zt, "audit", scope, &artifacts, &[])?;
     let bound_path = PathBuf::from(must(&published["artifacts"]["report"], "path")?);
-    let audit_entry = final_audit_entry(&published, final_revision, reused && bound_path == report_path)?;
+    let mut audit_entry = final_audit_entry(&published, final_revision, reused && bound_path == report_path)?;
     let bound_text = std::fs::read_to_string(&bound_path).context("read the final audit bound by the ledger")?;
     if canon::sha256_hex(bound_text.as_bytes()) != must(&audit_entry, "audit_sha256")? {
         bail!("the final audit bound by the ledger failed its SHA-256 check");
     }
+    let bound_report = canon::parse_json(&bound_text)?;
+    if bound_path != immutable_report && bound_report.get("effective_input_certificate").is_some() {
+        verified_audit_companions(&bound_path, &bound_text)?;
+    }
+    let reused_book = audit_entry["reused_scheduling_audit"] != true && bound_report["reused_book_computation"] == true;
+    audit_entry["reused_book_computation"] = json!(reused_book);
+    audit_entry["computed_at_revision"] = if reused_book {
+        json!(bound_report["computed_at_revision"].as_u64().context("missing computation revision")?)
+    } else {
+        json!(final_revision)
+    };
+    audit_entry["attested_at_revision"] = json!(final_revision);
     let final_view = AuditView::open(&bound_path)?;
     if final_view.graph_revision() != final_revision {
         bail!("the final audit bound by the ledger has a different archive revision");
@@ -2260,6 +2377,21 @@ mod stage_tests {
     }
 
     #[test]
+    fn bridge_stage_reads_schema_two_report_and_its_canonical_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("reports/round-two");
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = dir.join("report.json");
+        std::fs::write(&report, json!({"schema":2, "report_id":"round-two", "model_shapes":{},
+            "proposals":[{"id":"b001", "carrier":"A/1|a", "target":"B/1|a"}]}).to_string()).unwrap();
+        std::fs::write(dir.join("state.json"), json!({"report_id":"round-two", "accepted":{"new":["b001"]},
+            "outcomes":{"b001":{"status":"verified"}}}).to_string()).unwrap();
+        let (scope, coverage) = super::bridge_stage_inputs(&report, "").unwrap();
+        assert_eq!(coverage, [json!({"ref":"b001", "outcome":"accepted"})]);
+        assert_eq!(scope["bridge_counts"]["verified_total"], 1);
+    }
+
+    #[test]
     fn a_stage_scope_changes_with_its_coverage_only() {
         let unmatched = vec![json!({"ref":"a.jpg","outcome":"unmatched","reason":"no label"})];
         let shown = vec![json!({"ref":"a.jpg","outcome":"shown","path":"p","sha256":"aa"})];
@@ -2295,6 +2427,33 @@ mod stage_tests {
         assert_eq!(coverage[1], json!({"ref":"b.jpg","outcome":"outside","reason":"the image lies outside the digested range of the source"}));
         assert_eq!(coverage[2]["outcome"], json!("shown"));
         assert_eq!(coverage[3]["outcome"], json!("shown"));
+    }
+
+    #[test]
+    fn figures_coverage_classifies_decorative_logos_after_shown_figures() {
+        let logo = |sha: &str| json!({
+            "image_sha256": sha, "kind": "logo", "explanation": "Publisher mark.",
+        });
+        let recognized = vec![
+            json!({"name":"logo.jpg","labels":[],"sha256":"aa","explanation":logo("aa")}),
+            json!({"name":"stale.jpg","labels":[],"sha256":"bb","explanation":logo("old")}),
+            json!({"name":"labelled.jpg","labels":["IV"],"sha256":"cc","explanation":logo("cc")}),
+            json!({"name":"shown.jpg","labels":[],"path":"p/shown.jpg","sha256":"dd","explanation":logo("dd")}),
+            json!({"name":"photo.jpg","labels":[],"sha256":"ee","explanation":{
+                "image_sha256":"ee","kind":"photo","explanation":"A caravan."
+            }}),
+        ];
+        let report = json!({"shown":["dd"],"outside":["aa","dd"]});
+        let coverage = figures_coverage(&recognized, &report);
+        assert_eq!(coverage.len(), recognized.len());
+        for (entry, figure) in coverage.iter().zip(&recognized) {
+            assert_eq!(entry["ref"], figure["name"]);
+        }
+        assert_eq!(coverage[0], json!({"ref":"logo.jpg","outcome":"outside","reason":"decorative_logo"}));
+        assert_eq!(coverage[1]["outcome"], "unmatched");
+        assert_eq!(coverage[2]["outcome"], "unmatched");
+        assert_eq!(coverage[3], json!({"ref":"shown.jpg","outcome":"shown","path":"p/shown.jpg","sha256":"dd"}));
+        assert_eq!(coverage[4]["outcome"], "unmatched");
     }
 }
 
@@ -2460,6 +2619,75 @@ mod tests {
         assert!(check_bridge_journal(&report, &json!({"report_id": "round-1", "attempts": [{"status": "blocked"}]})).is_err());
         assert!(check_bridge_journal(&report, &Value::Null).is_err());
         assert!(check_bridge_journal(&report, &json!({"report_id": "round-2", "attempts": [{"status": "verified"}]})).is_ok());
+    }
+
+    #[test]
+    fn bridge_publication_journal_prefers_an_explicit_relative_state_path() {
+        let work = tempfile::tempdir().unwrap();
+        let canonical = work.path().join("reports/round-2");
+        std::fs::create_dir_all(&canonical).unwrap();
+        let report_path = canonical.join("proposals.json");
+        let report = json!({"report_id":"round-2", "plan_id":"p-current", "proposals":[{"id":"b001"}]});
+        std::fs::write(&report_path, report.to_string()).unwrap();
+        let canonical_state = json!({"report_id":"round-2", "attempts":[{"status":"written_unverified"}]});
+        std::fs::write(canonical.join("state.json"), canonical_state.to_string()).unwrap();
+        let explicit_state = json!({"report_id":"round-2", "outcomes":{"b001":{"status":"verified"}}});
+        std::fs::write(work.path().join("custom-state.json"), explicit_state.to_string()).unwrap();
+        std::fs::write(work.path().join("selected-plan.json"), r#"{"plan_id":"p-current"}"#).unwrap();
+        let current_path = work.path().join("current.json");
+        let mut current = json!({"report_id":"round-2", "state_path":"custom-state.json",
+            "plan_id":"p-current", "plan_path":"selected-plan.json"});
+        for report_id in [json!("round-2"), Value::Null, json!("another-report")] {
+            current["report_id"] = report_id.clone();
+            std::fs::write(&current_path, current.to_string()).unwrap();
+            let read = super::read_publication_journal(&report_path, &report).unwrap();
+            let expected = if report_id == "another-report" { &canonical_state } else { &explicit_state };
+            assert_eq!(&read, expected);
+        }
+        current["report_id"] = json!("round-2");
+        std::fs::write(&current_path, current.to_string()).unwrap();
+        let (_, coverage) = bridge_stage_inputs(&report_path, "").unwrap();
+        assert_eq!(coverage, [json!({"ref":"b001", "outcome":"accepted"})]);
+
+        let assert_refused = |pointer: &Value, expected: &str| {
+            std::fs::write(&current_path, pointer.to_string()).unwrap();
+            let error = super::read_publication_journal(&report_path, &report).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+        };
+        let mut invalid = current.clone();
+        invalid["plan_id"] = json!("p-mismatched");
+        invalid["plan_path"] = Value::Null;
+        assert_refused(&invalid, "Bridge report plan_id disagrees with current.json");
+
+        invalid = current.clone();
+        invalid["plan_path"] = json!("missing-plan.json");
+        assert_refused(&invalid, "Bridge active plan_path disagrees with current.json");
+        let selected_plan = work.path().join("selected-plan.json");
+        std::fs::write(&selected_plan, r#"{"plan_id":"p-mismatched"}"#).unwrap();
+        assert_refused(&current, "Bridge active plan_path disagrees with current.json");
+        invalid = current.clone();
+        invalid["plan_id"] = Value::Null;
+        assert_refused(&invalid, "Bridge active plan_path disagrees with current.json");
+
+        // The same broken active pointer is irrelevant when publishing a historical report.
+        let history = work.path().join("reports/round-1");
+        std::fs::create_dir_all(&history).unwrap();
+        let historical_report = json!({"report_id":"round-1", "plan_id":"p-earlier"});
+        let historical_state = json!({"report_id":"round-1", "plan_id":"p-earlier", "status":"done"});
+        std::fs::write(history.join("state.json"), historical_state.to_string()).unwrap();
+        std::fs::write(&current_path, current.to_string()).unwrap();
+        assert_eq!(super::read_publication_journal(&history.join("proposals.json"), &historical_report).unwrap(), historical_state);
+
+        std::fs::write(&selected_plan, r#"{"plan_id":"p-current"}"#).unwrap();
+        invalid = current.clone();
+        invalid["state_path"] = json!("missing-state.json");
+        assert_refused(&invalid, "Bridge apply journal is missing at");
+        std::fs::write(work.path().join("custom-state.json"), r#"{"report_id":"round-2","plan_id":"p-mismatched"}"#).unwrap();
+        assert_refused(&current, "Bridge apply journal plan_id disagrees with current.json");
+
+        invalid["state_path"] = Value::Null;
+        std::fs::write(&current_path, invalid.to_string()).unwrap();
+        assert_eq!(super::read_publication_journal(&report_path, &report).unwrap(), canonical_state);
     }
 
     #[test]

@@ -30,12 +30,12 @@ use crate::calls;
 use crate::canon;
 use crate::ledger::CommitRelocation;
 use crate::lockcheck;
-use crate::ps::{self, CiMap, eq, field};
+use crate::ps::{self, eq, field};
 use crate::util;
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -57,49 +57,154 @@ fn substring16(text: &str, start: usize) -> String {
     out
 }
 
-/// `Get-Now`: the address today, through every rename so far, longest old address first (a
-/// moved subtree).
-fn get_now(map: &CiMap<String>, address: &str) -> String {
-    let mut olds = map.keys();
-    ps::ps_sort(&mut olds, |a, b| (-(ps::len16(a) as i64)).cmp(&-(ps::len16(b) as i64)));
-    for old in &olds {
-        let now = map.get(old).cloned().unwrap_or_default();
-        if eq(address, old) {
-            return now;
-        }
-        if ps::starts_with(address, &format!("{old}|")) || ps::starts_with(address, &format!("{old}/")) {
-            return now + &substring16(address, ps::len16(old));
-        }
-    }
-    address.to_string()
+/// Keep checkpoint order while indexing both original addresses and current targets.
+#[derive(Default)]
+struct Relocations {
+    entries: Vec<(String, String)>,
+    by_original: HashMap<String, usize>,
+    by_target: HashMap<String, HashSet<usize>>,
+    net_count: usize,
 }
 
-/// The next free Side successor slot of `under`, from the addresses of its tree.
-fn free_side(under: &str, addresses: &[String]) -> String {
-    let mut max = 0i64;
-    for c in addresses {
-        if !ps::starts_with(c, &format!("{under}|")) {
-            continue;
-        }
-        let rest = substring16(c, ps::len16(under) + 1);
-        let label = rest.split('|').next().unwrap_or_default();
-        if !LABEL.is_match(label) {
-            continue;
-        }
-        let mut n = 0i64;
-        for ch in label.encode_utf16() {
-            n = n * 26 + (ch as i64 - 96);
-        }
-        max = max.max(n);
+impl Relocations {
+    fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.entries.iter().map(|(old, new)| (old, new))
     }
-    let mut n = max + 1;
-    let mut label = String::new();
-    while n > 0 {
-        n -= 1;
-        label.insert(0, char::from_u32(97 + (n % 26) as u32).unwrap_or('a'));
-        n /= 26;
+
+    fn len(&self) -> usize {
+        self.entries.len()
     }
-    format!("{under}|{label}")
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn insert(&mut self, old: &str, new: String) {
+        let index = match self.by_original.entry(ps::key(old)) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let index = *entry.get();
+                let (original, previous) = &mut self.entries[index];
+                self.net_count -= (original != previous) as usize;
+                let old_targets = self.by_target.get_mut(previous).expect("indexed relocation");
+                old_targets.remove(&index);
+                if old_targets.is_empty() {
+                    self.by_target.remove(previous);
+                }
+                previous.clone_from(&new);
+                index
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let index = self.entries.len();
+                entry.insert(index);
+                self.entries.push((old.to_owned(), new.clone()));
+                index
+            }
+        };
+        self.net_count += (self.entries[index].0 != new) as usize;
+        self.by_target.entry(new).or_default().insert(index);
+    }
+
+    /// Resolve one simultaneous receipt against the targets held before it.
+    fn changes<'a>(
+        &'a self, moved: &'a BTreeMap<String, String>,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        moved.iter().flat_map(move |(old, new)| {
+            let targets = self.by_target.get(old);
+            let added = (targets.is_none() && !self.by_original.contains_key(&ps::key(old)))
+                .then_some((old.as_str(), new.as_str()));
+            targets.into_iter().flatten().map(move |&index| {
+                (self.entries[index].0.as_str(), new.as_str())
+            }).chain(added)
+        })
+    }
+
+    fn net_count_after(&self, moved: &BTreeMap<String, String>) -> usize {
+        let mut count = self.net_count;
+        for (old, new) in self.changes(moved) {
+            if let Some(&index) = self.by_original.get(&ps::key(old)) {
+                count -= (old != self.entries[index].1.as_str()) as usize;
+            }
+            count += (old != new) as usize;
+        }
+        count
+    }
+}
+
+/// Translate an exact address or its longest moved ancestor in the original decision.
+fn get_now(map: &Relocations, address: &str) -> String {
+    let normalized = ps::culture(address);
+    if let Some(&index) = map.by_original.get(&ps::key(&normalized)) {
+        return map.entries[index].1.clone();
+    }
+    for (end, delimiter) in normalized.rmatch_indices(['|', '/']) {
+        let prefix = &normalized[..end];
+        if let Some(&index) = map.by_original.get(&ps::key(prefix)) {
+            let (old, now) = &map.entries[index];
+            if old.as_str() == prefix && ps::starts_with(address, &format!("{old}{delimiter}")) {
+                return now.clone() + &substring16(address, ps::len16(old));
+            }
+        }
+    }
+    address.to_owned()
+}
+
+#[derive(Debug)]
+struct TreeRow {
+    address: String,
+    side: bool,
+}
+
+#[derive(Debug)]
+struct TreeIndex {
+    rows: Vec<TreeRow>,
+    children: HashMap<String, Vec<usize>>,
+    last_side: HashMap<String, i64>,
+}
+
+impl TreeIndex {
+    fn new(cards: &[Value]) -> Self {
+        let mut index = Self {
+            rows: Vec::with_capacity(cards.len()),
+            children: HashMap::new(),
+            last_side: HashMap::new(),
+        };
+        for card in cards {
+            let address = pstr(card, "address");
+            let parent = ps::culture(&pstr(card, "parent")).to_lowercase();
+            index.children.entry(parent).or_default().push(index.rows.len());
+            // Count every address below a side slot, even if no row for the slot itself was read.
+            let normalized = ps::culture(&address);
+            for (end, _) in normalized.match_indices('|') {
+                let prefix = &normalized[..end];
+                let rest;
+                let suffix = if normalized.as_ref() == address {
+                    &address[end + 1..]
+                } else {
+                    rest = substring16(&address, ps::len16(prefix) + 1);
+                    &rest
+                };
+                let label = suffix.split('|').next().unwrap_or_default();
+                if LABEL.is_match(label) {
+                    let number = label.encode_utf16().fold(0, |n, ch| n * 26 + (ch as i64 - 96));
+                    let last = index.last_side.entry(prefix.to_owned()).or_default();
+                    *last = (*last).max(number);
+                }
+            }
+            index.rows.push(TreeRow { address, side: eq(&pstr(card, "edge"), "side") });
+        }
+        index
+    }
+
+    fn destination(&self, under: &str) -> String {
+        let mut n = self.last_side.get(under).copied().unwrap_or(0) + 1;
+        let mut label = String::new();
+        while n > 0 {
+            n -= 1;
+            label.insert(0, char::from_u32(97 + (n % 26) as u32).unwrap_or('a'));
+            n /= 26;
+        }
+        format!("{under}|{label}")
+    }
 }
 
 /// `Test-Movable`: why a Card may not move, or None.
@@ -241,12 +346,12 @@ struct Organizer {
     work: String,
     dry_run: bool,
     /// Old address → address now ([ordered]@{}: keys ignore case).
-    map: CiMap<String>,
+    map: Relocations,
     zt: Lazy,
     /// `get_card` answers, by exact address (an address is case significant once read).
     cards: HashMap<String, Option<Value>>,
-    /// `get_tree` rows by tree id.
-    trees: HashMap<String, Vec<Value>>,
+    /// Structural indexes keyed by tree id for the current read view.
+    trees: HashMap<String, TreeIndex>,
     /// The Lock and pin facts every read answered, one read each.
     facts: HashMap<String, lockcheck::Facts>,
     done: Vec<Value>,
@@ -262,7 +367,7 @@ impl Organizer {
         Self {
             work,
             dry_run,
-            map: CiMap::new(),
+            map: Relocations::default(),
             zt: Lazy::new(),
             cards: HashMap::new(),
             trees: HashMap::new(),
@@ -345,7 +450,7 @@ impl Organizer {
 
     /// The Cards of one tree, read once. Every row's Lock and pin facts are kept with the read, so
     /// a member or a pinned target is known without another call.
-    fn tree_cards(&mut self, tree: &str) -> Result<Vec<Value>> {
+    fn tree_cards(&mut self, tree: &str) -> Result<&TreeIndex> {
         self.tree_cards_with(tree, |zt| {
             super::common::read_first(zt.get()?, "get_tree", json!({"tree": tree}))
         })
@@ -353,18 +458,18 @@ impl Organizer {
 
     fn tree_cards_with(
         &mut self, tree: &str, read: impl FnOnce(&mut Lazy) -> Result<Value>,
-    ) -> Result<Vec<Value>> {
-        if let Some(hit) = self.trees.get(tree) {
-            return Ok(hit.clone());
-        }
+    ) -> Result<&TreeIndex> {
+        let slot = match self.trees.entry(tree.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => return Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
         let value = read(&mut self.zt).with_context(|| format!("read Organize tree `{tree}`"))?;
         let cards = prop(&value, "cards").as_array()
             .with_context(|| format!("Organize tree `{tree}` has no cards array"))?;
         for card in cards {
             self.facts.insert(pstr(card, "address"), lockcheck::facts_in(card));
         }
-        self.trees.insert(tree.to_string(), cards.clone());
-        Ok(cards.clone())
+        Ok(slot.insert(TreeIndex::new(cards)))
     }
 
     /// One Card's Lock and pin facts.
@@ -377,17 +482,16 @@ impl Organizer {
         facts
     }
 
-    /// The addresses of `at` and every Card below or beside it: a Card's successors are the Cards
     /// The addresses of the Cards that stay and link `at`: the Links an `into` re-pointing would
     /// rewrite.
-    fn inbound(&mut self, at: &str) -> Vec<String> {        self.get_card(at).map(|card| lockcheck::strings(&card["inbound"])).unwrap_or_default()
+    fn inbound(&mut self, at: &str) -> Vec<String> {
+        self.get_card(at).map(|card| lockcheck::strings(&card["inbound"])).unwrap_or_default()
     }
 
     /// The next free Side successor slot of `under`: this tool's own destination.
     fn destination(&mut self, under: &str) -> Result<String> {
         let tree = lockcheck::tree_id(under);
-        let addresses: Vec<String> = self.tree_cards(&tree)?.iter().map(|card| pstr(card, "address")).collect();
-        Ok(free_side(under, &addresses))
+        Ok(self.tree_cards(&tree)?.destination(under))
     }
 
     /// The complete mapping of moving `at` to `to`: `at` lands at `to` and each of its successors
@@ -395,17 +499,19 @@ impl Organizer {
     /// successor keeps its label), exactly as the archive's own move plan renames them.
     fn move_mapping(&mut self, at: &str, to: &str) -> Result<Map<String, Value>> {
         let tree = lockcheck::tree_id(at);
-        let rows = self.tree_cards(&tree)?;
+        let tree = self.tree_cards(&tree)?;
         let mut mapping = Map::new();
         mapping.insert(at.to_string(), Value::String(to.to_string()));
         let mut queue = vec![(at.to_string(), to.to_string())];
         while let Some((old_parent, new_parent)) = queue.pop() {
-            for row in &rows {
-                let address = pstr(row, "address");
-                if !eq(&pstr(row, "parent"), &old_parent) || mapping.contains_key(&address) {
+            let parent_key = ps::culture(&old_parent).to_lowercase();
+            for &index in tree.children.get(&parent_key).into_iter().flatten() {
+                let row = &tree.rows[index];
+                let address = &row.address;
+                if mapping.contains_key(address) {
                     continue;
                 }
-                let new = if eq(&pstr(row, "edge"), "side") {
+                let new = if row.side {
                     match address.strip_prefix(&format!("{old_parent}|")) {
                         Some(rest) => format!("{new_parent}|{}", rest.split('|').next().unwrap_or_default()),
                         None => continue,
@@ -414,7 +520,7 @@ impl Organizer {
                     next_direct(&new_parent)
                 };
                 mapping.insert(address.clone(), Value::String(new.clone()));
-                queue.push((address, new));
+                queue.push((address.clone(), new));
             }
         }
         Ok(mapping)
@@ -515,7 +621,7 @@ impl Organizer {
             let moved = serde_json::from_value(effects["moved"].clone())
                 .context("invalid Organize preview move map")?;
             let primary = primary_move(item, &row["result"])?;
-            let net_count = self.composed_moves(&step_moves(moved, primary)).iter().filter(|(old, new)| old != new).count();
+            let net_count = self.map.net_count_after(&step_moves(moved, primary));
             if net_count > 2000 {
                 return Ok(Some(json!({
                     "error": "move_limit",
@@ -629,15 +735,10 @@ impl Organizer {
         Ok(WriteOutcome::Applied(primary_move.map(|(_, to)| to.to_owned())))
     }
 
-    fn composed_moves(&self, moved: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-        let mut accumulated: BTreeMap<String, String> =
-            self.map.iter().map(|(old, new)| (old.clone(), new.clone())).collect();
-        crate::ledger::compose_moves(&mut accumulated, moved);
-        accumulated
-    }
-
     fn compose_write_moves(&mut self, moved: &BTreeMap<String, String>) {
-        for (old, new) in self.composed_moves(moved) {
+        let changes: Vec<_> = self.map.changes(moved)
+            .map(|(old, new)| (old.to_owned(), new.to_owned())).collect();
+        for (old, new) in changes {
             self.map.insert(&old, new);
         }
         // The commit changed addresses and bodies: every read taken for the plan is stale.
@@ -882,7 +983,7 @@ impl Organizer {
                 return Ok(());
             }
         };
-        let left = cards.iter().filter(|c| !eq(&pstr(c, "address"), drop)).count();
+        let left = cards.rows.iter().filter(|card| !eq(&card.address, drop)).count();
         if left > 0 {
             self.refuse("merge", drop, format!("the dropped Topic still holds {left} Cards; its root stays"));
             return Ok(());
@@ -1332,7 +1433,7 @@ mod tests {
         assert!(!organizer.trees.contains_key("15"));
         let cards = json!([{"address": "15/0"}, {"address": "15/2"}]);
         let found = organizer.tree_cards_with("15", |_| Ok(json!({"cards": cards}))).unwrap();
-        assert_eq!(found, cards.as_array().unwrap().clone());
+        assert_eq!(found.rows.iter().map(|row| row.address.as_str()).collect::<Vec<_>>(), ["15/0", "15/2"]);
     }
 
     #[test]
@@ -1499,7 +1600,7 @@ mod tests {
         assert_eq!(saved["merge_move_done"], true);
         resumed.cards.insert("15/0".into(), None);
         resumed.cards.insert("12/0".into(), None);
-        resumed.trees.insert("15".into(), vec![json!({"address": "15/2"})]);
+        resumed.trees.insert("15".into(), TreeIndex::new(&[json!({"address": "15/2"})]));
 
         resumed.merge(&decision, Some(MergeCheckpoint { path: &path, value: &mut saved, step })).unwrap();
         assert_eq!(get_now(&resumed.map, "15/1"), "12/1|a");
@@ -1519,7 +1620,7 @@ mod tests {
 
     #[test]
     fn addresses_follow_the_renames_longest_first() {
-        let mut map = CiMap::new();
+        let mut map = Relocations::default();
         map.insert("15/1", "12/1|a".to_string());
         map.insert("15/1|b", "12/3|a".to_string());
         assert_eq!(get_now(&map, "15/1|b|a"), "12/3|a|a");
@@ -1530,13 +1631,71 @@ mod tests {
     }
 
     #[test]
+    fn subtree_moves_and_side_compaction_preserve_plans_and_original_addresses() {
+        let mut organizer = Organizer::new(String::new(), false);
+        let rows = json!([
+            {"address": "15/0"},
+            {"address": "15/1", "parent": "15/0", "edge": "direct"},
+            {"address": "15/1|a", "parent": "15/1", "edge": "side"},
+            {"address": "15/1|a|1", "parent": "15/1|a", "edge": "direct"},
+            {"address": "15/2", "parent": "15/1", "edge": "direct"}
+        ]);
+        organizer.tree_cards_with("15", |_| Ok(json!({"cards": rows}))).unwrap();
+        let rows = json!([
+            {"address": "12/1"}, {"address": "12/1|a"}, {"address": "12/1|b"}
+        ]);
+        organizer.tree_cards_with("12", |_| Ok(json!({"cards": rows}))).unwrap();
+        let to = organizer.destination("12/1").unwrap();
+        assert_eq!(to, "12/1|c");
+        let first = organizer.move_mapping("15/1", &to).unwrap();
+        assert_eq!(
+            first.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["15/1", "15/1|a", "15/2", "15/1|a|1"]
+        );
+        assert_eq!(Value::Object(first.clone()), json!({
+            "15/1": "12/1|c", "15/1|a": "12/1|c|a", "15/2": "12/1|c|1",
+            "15/1|a|1": "12/1|c|a|1"
+        }));
+        let first = serde_json::from_value(Value::Object(first)).unwrap();
+        let compact = [
+            ("12/1|a", "12/2|a"), ("12/1|b", "12/1|a"), ("12/1|c", "12/1|b"),
+            ("12/1|c|a", "12/1|b|a"), ("12/1|c|1", "12/1|b|1"),
+            ("12/1|c|a|1", "12/1|b|a|1"),
+        ].into_iter().map(|(old, new)| (old.to_owned(), new.to_owned())).collect();
+        let mut legacy = BTreeMap::new();
+        for moved in [&first, &compact] {
+            crate::ledger::compose_moves(&mut legacy, moved);
+            assert_eq!(organizer.map.net_count_after(moved),
+                legacy.iter().filter(|(old, new)| old != new).count());
+            organizer.compose_write_moves(moved);
+            assert_eq!(organizer.map.iter().map(|(old, new)| (old.clone(), new.clone()))
+                .collect::<BTreeMap<_, _>>(), legacy);
+        }
+        assert_eq!(get_now(&organizer.map, "15/1|a|1"), "12/1|b|a|1");
+        assert_eq!(get_now(&organizer.map, "15/1|a|2"), "12/1|b|a|2");
+        assert_eq!(get_now(&organizer.map, "12/1|a"), "12/2|a");
+        assert_eq!(get_now(&organizer.map, "12/1|b"), "12/1|a");
+        let rows = json!([
+            {"address": "12/1"}, {"address": "12/1|a"}, {"address": "12/1|b"},
+            {"address": "12/1|b|a"}, {"address": "12/1|b|a|1"},
+            {"address": "12/1|b|1"}
+        ]);
+        organizer.tree_cards_with("12", |_| Ok(json!({"cards": rows}))).unwrap();
+        assert_eq!(organizer.destination("12/1").unwrap(), "12/1|c");
+        assert_eq!(organizer.destination("12/1|b").unwrap(), "12/1|b|b");
+    }
+
+    #[test]
     fn the_next_side_slot_counts_letters_as_digits() {
-        let tree = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(free_side("12/1", &tree(&["12/0", "12/1", "12/2|a"])), "12/1|a");
-        assert_eq!(free_side("12/1", &tree(&["12/1|a", "12/1|b|a", "12/1|c/1", "12/10|z"])), "12/1|c");
-        assert_eq!(free_side("12/1", &tree(&["12/1|z"])), "12/1|aa");
-        assert_eq!(free_side("12/1", &tree(&["12/1|az"])), "12/1|ba");
-        assert_eq!(free_side("12/1", &tree(&["12/1|1"])), "12/1|a");
+        let destination = |list: &[&str]| {
+            let rows: Vec<_> = list.iter().map(|at| json!({"address": at})).collect();
+            TreeIndex::new(&rows).destination("12/1")
+        };
+        assert_eq!(destination(&["12/0", "12/1", "12/2|a"]), "12/1|a");
+        assert_eq!(destination(&["12/1|a", "12/1|b|a", "12/1|c/1", "12/10|z"]), "12/1|c");
+        assert_eq!(destination(&["12/1|z"]), "12/1|aa");
+        assert_eq!(destination(&["12/1|az"]), "12/1|ba");
+        assert_eq!(destination(&["12/1|1"]), "12/1|a");
     }
 
     #[test]

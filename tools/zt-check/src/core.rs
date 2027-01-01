@@ -720,11 +720,19 @@ impl Check {
         }
         let projected_title = utf16_form(&without_images(&raw_title));
         let title = projected_title.trim();
-        let authored_body = text(prop(card, "body"));
+        let raw_body = ps_string(prop(card, "body"));
+        let authored_body = utf16_form(&raw_body);
         let body = without_images_or_definitions(&authored_body);
         // A Term Card reports its balanced-formula fault as T10, the Term-facing label of R22
         // (design 11.3): one fault, not two labels for one predicate.
         let is_term = ps_eq(&text(prop(card, "type")), "term");
+        let mut verified_lines = BTreeSet::new();
+        if is_term && let Some(entries) = card["verified_quotes"].as_array() {
+            let quotes = entries.iter().filter_map(crate::term::verified_quote_text)
+                .collect::<BTreeSet<_>>();
+            verified_lines.extend(crate::term::book_quote_lines(&raw_body)
+                .filter_map(|(index, quote)| quotes.contains(quote).then_some(index)));
+        }
         // A Cited Card reads like a Literature note and is navigation for the referent rules (#218).
         let is_cited = ps_eq(&text(prop(card, "type")), "cited");
         let formula_rule = if is_term { "T10" } else { "R22" };
@@ -957,8 +965,11 @@ impl Check {
             }
             // acemoglu2007equilibrium: the Bridge judge measured its sentence without the label it is applied under.
             let line_text = BRIDGE_LABEL.replace(&line_text, "").into_owned();
+            let verified_quote = verified_lines.contains(&line.index);
             for sentence in split_sentences(&line_text) {
-                self.sentence(faults, address, shared, &sentence, is_step, literature, model);
+                self.sentence(
+                    faults, address, shared, &sentence, is_step, literature, model, verified_quote,
+                );
                 // A source locator (`来源：[[book]] §11.D`) may carry the number.
                 if !navigation && !SOURCE_LINE.is_match(&line.text) {
                     local_reference(faults, address, &sentence);
@@ -1856,6 +1867,7 @@ impl Check {
         step: bool,
         literature: bool,
         model: bool,
+        verified_quote: bool,
     ) {
         let plain = plain(sentence);
         let measure = measure(sentence);
@@ -1868,7 +1880,7 @@ impl Check {
             },
             model,
         );
-        if measure.size > limit {
+        if !verified_quote && measure.size > limit {
             faults.add_row(
                 address,
                 "R2",
@@ -1878,14 +1890,14 @@ impl Check {
                 literature,
             );
         }
-        if SEMICOLON.is_match(&plain) {
+        if !verified_quote && SEMICOLON.is_match(&plain) {
             faults.add_row(address, "R3", "semicolon", sentence, sentence, literature);
         }
         // `被收购方`, `被投资方`: a party, not a passive (and a 被 that names the party has its actor).
-        if passive(&plain) {
+        if !verified_quote && passive(&plain) {
             faults.add_row(address, "R4", "passive", sentence, sentence, literature);
         }
-        if LIGHT_VERB.is_match(&plain) {
+        if !verified_quote && LIGHT_VERB.is_match(&plain) {
             faults.add_row(address, "R5", "light_verb", sentence, sentence, literature);
         }
         if !shared {
@@ -1913,7 +1925,7 @@ impl Check {
                 }
             }
         }
-        if NOUN_PHRASE.is_match(&plain) {
+        if !verified_quote && NOUN_PHRASE.is_match(&plain) {
             faults.add_row(address, "R7", "noun_phrase", sentence, sentence, literature);
         }
         if let Some(word) = HEDGES.iter().find(|word| plain.contains(*word)) {
@@ -4083,7 +4095,7 @@ mod tests {
         let check = Check::new(Limits::default(), false, "").with_terms(Some(body));
         let r6 = |sentence: &str| {
             let mut faults = Faults::default();
-            check.sentence(&mut faults, "K/1", false, sentence, false, false, false);
+            check.sentence(&mut faults, "K/1", false, sentence, false, false, false, false);
             faults
                 .diagnostics
                 .iter()
@@ -4106,7 +4118,7 @@ mod tests {
         let check = Check::new(Limits::default(), false, "").with_terms(Some(table));
         let rules = |sentence: &str| {
             let mut faults = Faults::default();
-            check.sentence(&mut faults, "K/1", false, sentence, false, false, false);
+            check.sentence(&mut faults, "K/1", false, sentence, false, false, false, false);
             faults
                 .diagnostics
                 .iter()
@@ -4886,6 +4898,55 @@ mod tests {
             "the fixture still exercises a real prose rule: {before:#?}"
         );
     }
+    #[test]
+    fn verified_term_quotes_exempt_only_the_five_sentence_rules() {
+        let quote = format!(
+            "{}。这一条使用了分号；它在同一句里。这一句被改写成了被动语态。作者对这一组数据进行了处理。这一种的甲的那个的形式已经出现。值得注意的是平衡仍然成立。这里有 $x",
+            "甲".repeat(41)
+        );
+        let wrapped = format!("「{quote}」");
+        let limits = Limits { max_term_prose: 40, ..Limits::default() };
+        let setting = "术语表\n\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n| 均衡 | 平衡 | 稳定 | §1 |";
+        let check = Check::new(limits, false, "").with_terms(Some(setting));
+        let entry = |book_quote: &str, explanation: &str, hash: &str| {
+            let body = format!("术语：均衡\n不用：平衡\n类别：概念\n首次定义：§1\n\n## 释义\n\n{explanation}\n\n## 书中的说法\n\n{book_quote}\n\n来源：[[Test2026]] §1\n");
+            let mut card = term_entry("均衡", &body);
+            card["verified_quotes"] = json!([{"quote": quote, "section": "s01.md", "source_sha256": hash}]);
+            card
+        };
+        let hash = "a".repeat(64);
+        let verified = entry(&wrapped, "价格保持稳定。", &hash);
+        let report = check.report(&[verified.clone()]);
+        for rule in ["R6", "R9", "T9", "T10"] {
+            assert!(report.iter().any(|item| item.rule == rule && item.blocking()), "{rule}: {report:#?}");
+        }
+        assert!(report.iter().all(|item| item.rule != "R22"), "{report:#?}");
+        for rule in ["R2", "R3", "R4", "R5", "R7"] {
+            assert!(!report.iter().any(|item| item.rule == rule), "{rule}: {report:#?}");
+        }
+
+        let mut idea = verified.clone();
+        idea["type"] = json!("idea");
+        let mut missing = verified.clone();
+        missing.as_object_mut().unwrap().remove("verified_quotes");
+        let mut empty_section = verified;
+        empty_section["verified_quotes"][0]["section"] = json!(" ");
+        for card in [
+            entry(&wrapped, &wrapped, &hash),
+            entry(&wrapped.replace("仍然成立", "依然成立"), "价格保持稳定。", &hash),
+            entry(&wrapped, "价格保持稳定。", &"g".repeat(64)),
+            entry(&format!("- {wrapped}"), "价格保持稳定。", &hash),
+            idea,
+            missing,
+            empty_section,
+        ] {
+            let report = check.report(&[card]);
+            for rule in ["R2", "R3", "R4", "R5", "R7"] {
+                assert!(report.iter().any(|item| item.rule == rule), "{rule}: {report:#?}");
+            }
+        }
+    }
+
     #[test]
     fn term_prose_over_a_set_limit_reports_t9() {
         let long = "甲".repeat(1700);

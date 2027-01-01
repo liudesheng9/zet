@@ -29,6 +29,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::LazyLock;
 
 const INSTRUCTION: &str = "dsh-cited-card-instructions.zh.md";
@@ -44,7 +45,8 @@ const MESSAGES_PER_CONVERSATION: usize = 4;
 /// The most locations one Cited Card lists.
 const MAX_LOCATIONS: usize = 12;
 const MAX_EXCERPTS: usize = 6;
-const MAX_EXCERPT_CHARS: usize = 240;
+const MAX_EXCERPT_CHARS: usize = 560;
+const MAX_ADJACENT_CHARS: usize = 112;
 static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"[。！？!?]+[”’"'」』）)]*|[.]+[”’"'」』）)]*(?:\s+|$)"#).unwrap()
 });
@@ -166,8 +168,7 @@ fn term_body(zt: &mut Zt, key: &str) -> Option<String> {
     if reply["result"]["isError"] == true {
         return None;
     }
-    let text = reply["result"]["content"][0]["text"].as_str()?;
-    let terms: Value = serde_json::from_str(text).ok()?;
+    let terms = zt_check::mcp::reply_json(&reply).ok()?;
     let list = terms["list"].as_str()?;
     zt.call("get_card", json!({ "at": list })).ok().map(|card| pstr(&card, "body"))
 }
@@ -395,51 +396,146 @@ fn reference_number(book: &Book, row: &Value) -> Option<String> {
     })
 }
 
-/// The sentence carrying the citation, clipped around the occurrence if the sentence is long.
-fn citation_excerpt(line: &str, reference: Option<&str>, surname: &[String], year: &str) -> String {
-    let mut anchor = reference
-        .and_then(|number| cited::bracket_reference_span(line, number))
-        .or_else(|| {
-            let date = cited::cited_year_span(line, year);
-            let name = cited::surname_span(line, surname, date.as_ref().map(|date| date.start));
-            if let (Some(name), Some(date)) = (&name, &date) {
-                let combined = name.start.min(date.start)..name.end.max(date.end);
-                if line[combined.clone()].chars().count() <= MAX_EXCERPT_CHARS / 2 {
-                    return Some(combined);
-                }
-            }
-            name.or(date)
-        })
-        .unwrap_or(0..0);
+fn citation_spans(line: &str, find: impl Fn(&str) -> Option<Range<usize>>) -> Vec<Range<usize>> {
+    let mut offset = 0;
+    let mut spans = Vec::new();
+    while let Some(span) = find(&line[offset..]) {
+        spans.push(offset + span.start..offset + span.end);
+        offset += span.end;
+    }
+    spans
+}
+
+struct CitationWindow {
+    span: Range<usize>,
+    anchor: Range<usize>,
+    clipped_left: bool,
+    clipped_right: bool,
+    ambiguous: bool,
+}
+
+fn citation_windows(line: &str, reference: Option<&str>, surname: &[String], year: &str) -> Vec<CitationWindow> {
+    static EXPLANATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:however\b|because\b|thus\b|therefore\b|in particular\b|that is\b|this (?:means|implies)\b|但|因此|也就是说|具体而言|这是因为)").unwrap()
+    });
     static PAGE_QUALIFIER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s*[)）]?\s*[,，]?\s*(?:pp?\.\s*\d+(?:\s*[-–—]\s*\d+)?|第\s*\d+\s*页)[)）]?").unwrap()
     });
-    if let Some(page) = PAGE_QUALIFIER.find(&line[anchor.end..]) {
-        anchor.end += page.end();
-    }
-    let mut start = 0;
-    let mut end = line.len();
-    for boundary in SENTENCE_END.find_iter(line) {
-        if boundary.end() <= anchor.start {
-            start = boundary.end();
-        } else if boundary.start() >= anchor.end {
-            end = boundary.end();
-            break;
+    let cuts: Vec<_> = SENTENCE_END.find_iter(line).filter(|boundary| {
+        let token = line[..boundary.start()].split_whitespace().next_back().unwrap_or_default();
+        !boundary.as_str().starts_with('.') || !(matches!(token, "al" | "e.g" | "i.e" | "p" | "pp" | "cf" | "Fig" | "No")
+            || (token.len() == 1 && token.as_bytes()[0].is_ascii_uppercase()))
+    }).map(|boundary| boundary.end()).collect();
+    let mut anchors: Vec<_> = citation_spans(line, |tail| reference.and_then(|num| cited::bracket_reference_span(tail, num)))
+        .into_iter().map(|span| (span, false)).collect();
+    let names = citation_spans(line, |tail| cited::surname_span(tail, surname, None));
+    let dates = citation_spans(line, |tail| cited::cited_year_span(tail, year));
+    let mut matched = HashSet::new();
+    for date in dates {
+        if anchors.iter().any(|(anchor, _)| anchor.start <= date.start && date.end <= anchor.end) {
+            continue;
+        }
+        let next = names.partition_point(|name| name.start < date.start);
+        let nearest = next.checked_sub(1).into_iter().chain([next]).filter_map(|index| Some((index, names.get(index)?)))
+            .filter(|(_, name)| name.start.abs_diff(date.start) <= 160
+                && cuts.partition_point(|&cut| cut <= name.start) == cuts.partition_point(|&cut| cut <= date.start))
+            .min_by_key(|(_, name)| name.start.abs_diff(date.start));
+        if let Some((index, name)) = nearest {
+            matched.insert(index);
+            anchors.push((name.start.min(date.start)..name.end.max(date.end), false));
+        } else if names.is_empty() {
+            anchors.push((date, true));
         }
     }
-    let sentence = &line[start..end];
-    let length = sentence.chars().count();
-    if length <= MAX_EXCERPT_CHARS {
-        return sentence.trim().to_string();
+    for (index, name) in names.into_iter().enumerate() {
+        if !matched.contains(&index) && !anchors.iter().any(|(anchor, _)| {
+            cuts.partition_point(|&cut| cut <= anchor.start) == cuts.partition_point(|&cut| cut <= name.start)
+        }) {
+            anchors.push((name, true));
+        }
     }
+    anchors.sort_by_key(|(span, _)| (span.start, span.end));
+    let mut windows: Vec<CitationWindow> = Vec::new();
+    for (mut anchor, ambiguous) in anchors {
+        if let Some(page) = PAGE_QUALIFIER.find(&line[anchor.end..]) {
+            anchor.end += page.end();
+        }
+        let first = cuts.partition_point(|&cut| cut <= anchor.start);
+        let last = cuts.partition_point(|&cut| cut < anchor.end);
+        let start = first.checked_sub(1).map_or(0, |index| cuts[index]);
+        let sentence_end = cuts.get(last).copied().unwrap_or(line.len());
+        let mut end = sentence_end;
+        let adjacent_end = cuts.get(last + 1).copied().unwrap_or(line.len());
+        let adjacent = &line[end..adjacent_end];
+        if adjacent.chars().take(MAX_ADJACENT_CHARS + 1).count() <= MAX_ADJACENT_CHARS
+            && EXPLANATION.is_match(adjacent.trim_start())
+            && line[start..adjacent_end].chars().take(MAX_EXCERPT_CHARS + 1).count() <= MAX_EXCERPT_CHARS
+        {
+            end = adjacent_end;
+        }
+        let mut span = start..end;
+        let sentence = &line[span.clone()];
+        if sentence.chars().take(MAX_EXCERPT_CHARS + 1).count() > MAX_EXCERPT_CHARS {
+            span = clip_window(line, span, &anchor);
+        }
+        let mut window = CitationWindow {
+            clipped_left: span.start > start, clipped_right: span.end < sentence_end, span, anchor, ambiguous,
+        };
+        if let Some(previous) = windows.last_mut() && window.span.start < previous.span.end {
+            let union = previous.span.start.min(window.span.start)..window.span.end.max(previous.span.end);
+            let left = if window.span.start < previous.span.start { window.clipped_left } else { previous.clipped_left };
+            let right = if window.span.end > previous.span.end { window.clipped_right } else { previous.clipped_right };
+            let cap = MAX_EXCERPT_CHARS - usize::from(left) - usize::from(right);
+            if line[union.clone()].chars().take(cap + 1).count() <= cap {
+                previous.clipped_left = left;
+                previous.clipped_right = right;
+                previous.span = union;
+                previous.anchor.end = previous.anchor.end.max(window.anchor.end);
+                previous.ambiguous |= window.ambiguous;
+                continue;
+            }
+            // Keep both occurrences when their full union would exceed the cap.
+            let split = window.span.start.max(previous.anchor.end).min(previous.span.end);
+            if split <= window.anchor.start {
+                previous.span.end = split;
+                previous.clipped_right = true;
+                window.span.start = split;
+                window.clipped_left = true;
+            } else {
+                previous.ambiguous |= window.ambiguous;
+                continue;
+            }
+        }
+        windows.push(window);
+    }
+    windows
+}
+
+fn clip_window(line: &str, sentence: Range<usize>, anchor: &Range<usize>) -> Range<usize> {
     let width = MAX_EXCERPT_CHARS - 2;
-    let before = line[start..anchor.start].chars().count();
-    let citation = line[anchor].chars().count();
-    let first = before.saturating_sub(width.saturating_sub(citation) / 2).min(length - width);
-    let excerpt: String = sentence.chars().skip(first).take(width).collect();
-    let left = if first > 0 { "…" } else { "" };
-    let right = if first + width < length { "…" } else { "" };
-    format!("{left}{}{right}", excerpt.trim())
+    let cite = &line[anchor.clone()];
+    let left = &line[sentence.start..anchor.start];
+    let right = &line[anchor.end..sentence.end];
+    let padding = width - cite.chars().take(width).count();
+    let before = left.chars().rev().take(padding).count();
+    let after = right.chars().take(padding).count();
+    let retain_left = before.min((padding / 2).max(padding.saturating_sub(after)));
+    let mut start = retain_left.checked_sub(1).and_then(|offset| left.char_indices().rev().nth(offset))
+        .map_or(anchor.start, |(i, _)| sentence.start + i);
+    let mut end = if padding == 0 {
+        cite.char_indices().nth(width).map_or(anchor.end, |(i, _)| anchor.start + i)
+    } else {
+        right.char_indices().nth(padding - retain_left).map_or(sentence.end, |(i, _)| anchor.end + i)
+    };
+    if start > sentence.start && let Some((offset, space)) = line[start..anchor.start].char_indices().take(24).find(|(_, c)| c.is_whitespace()) {
+        start += offset + space.len_utf8();
+    }
+    if end < sentence.end && end >= anchor.end
+        && let Some((offset, _)) = line[anchor.end..end].char_indices().rev().take(24).find(|(_, c)| c.is_whitespace())
+    {
+        end = anchor.end + offset;
+    }
+    start..end
 }
 
 /// Render at most six ranked excerpts, pairing adjacent English and Chinese hits in each slot.
@@ -447,12 +543,18 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
     let candidates = discovery["candidates"].as_array().map(Vec::as_slice).unwrap_or_default();
     let is_weak = |hit: &Value| matches!(hit["match"].as_str(), Some("surname" | "weak" | "year_mismatch"));
     let mut missing_line = false;
+    let mut unreadable = Vec::new();
+    // Discovery ranks lines. Read each once, then deduplicate the resulting spans within it.
     let mut seen = HashSet::new();
     let hits: Vec<_> = candidates.iter()
         .filter_map(|hit| {
-            let number = hit["line"].as_u64().and_then(|n| usize::try_from(n).ok())
+            let supplied = hit["line"].as_u64().and_then(|n| usize::try_from(n).ok());
+            let number = supplied
                 .filter(|&n| n > 0 && n <= book.lines.len());
             missing_line |= number.is_none();
+            if number.is_none() && let Some(line) = supplied {
+                unreadable.push(format!("`{}:{line}`", book.source_path));
+            }
             number.filter(|&n| seen.insert(n)).map(|n| (n, is_weak(hit), hit["observed_year"].as_str()))
         })
         .collect();
@@ -469,20 +571,23 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
                 && !reference.as_deref().is_some_and(|num| names_bracket_ref(line, num))
         }));
     if unparseable {
-        text.push_str("本条文献的作者姓氏缺失或无法解析。请用题名或编号补查。\n");
+        text.push_str(&format!("[unresolved] 本条文献的作者姓氏缺失或无法解析。请在 `{}` 用题名或编号补查。\n", book.source_path));
     }
     if truncated {
-        text.push_str("候选行已截断或部分行号无法读取。请在全书原文中补查本条文献。\n");
+        text.push_str(&format!("[clipped] 候选行已截断或部分行号无法读取。请在全书原文 `{}` 中补查本条文献。\n", book.source_path));
+        if !unreadable.is_empty() {
+            text.push_str(&format!("[unresolved] 无法读取的候选位置 {}。\n", unreadable.join("、")));
+        }
     }
     if ambiguous {
-        text.push_str("候选行有歧义。请在全书原文中核实本条文献的指代。\n");
+        text.push_str(&format!("[ambiguous] 候选行有歧义。请在全书原文 `{}` 中核实本条文献的指代。\n", book.source_path));
     }
     if hits.is_empty() {
         if !unparseable && !truncated && !ambiguous {
             if year.is_empty() && reference.is_none() {
-                text.push_str("本条文献缺少年份，也没有找到候选行。请用题名或作者补查。\n");
+                text.push_str(&format!("[unresolved] 本条文献缺少年份，也没有找到候选行。请在 `{}` 用题名或作者补查。\n", book.source_path));
             } else {
-                text.push_str("没有找到候选行。请在全书原文中检索本条文献。\n");
+                text.push_str(&format!("[unresolved] 没有找到候选行。请在全书原文 `{}` 中检索本条文献。\n", book.source_path));
             }
         }
         text.push('\n');
@@ -506,38 +611,64 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
     }
 
     let tiers: HashMap<_, _> = hits.iter().map(|&(number, weak, _)| (number, weak)).collect();
-    let mut shown = HashSet::new();
-    let excerpt = |number: usize, weak: bool| {
+    let windows: HashMap<_, _> = hits.iter().map(|&(number, weak, _)| {
         let date = observed_years.get(&number).copied().unwrap_or(if weak { "" } else { year.as_str() });
-        citation_excerpt(&book.lines[number - 1].1, reference.as_deref(), &surname, date)
+        (number, citation_windows(&book.lines[number - 1].1, reference.as_deref(), &surname, date))
+    }).collect();
+    let mut shown = HashSet::new();
+    let render = |number: usize, occurrence: usize, unaligned: bool| {
+        let pointer = || format!("（核对 `{}:{number}`）", book.source_path);
+        let Some(window) = windows[&number].get(occurrence) else {
+            return format!("[unresolved]{}", pointer());
+        };
+        let excerpt = book.lines[number - 1].1[window.span.clone()].trim();
+        let left = if window.clipped_left { "…" } else { "" };
+        let right = if window.clipped_right { "…" } else { "" };
+        let clipped = window.clipped_left || window.clipped_right;
+        let ambiguous = window.ambiguous || unaligned || tiers[&number] || discovery["ambiguous"] == true;
+        let status = match (clipped, ambiguous) {
+            (true, true) => " [clipped] [ambiguous]",
+            (true, false) => " [clipped]",
+            (false, true) => " [ambiguous]",
+            (false, false) => " [complete]",
+        };
+        let escalate = if clipped || ambiguous { pointer() } else { String::new() };
+        format!("{left}{excerpt}{right}{status}{escalate}")
     };
     text.push_str("候选行摘录：\n");
     let mut slots = 0;
-    for &(number, weak, _) in &hits {
-        if shown.contains(&number) {
-            continue;
-        }
+    'lines: for &(number, weak, _) in &hits {
         let partner = bilingual_partner(&book.lines, number, |other| {
-            tiers.get(&other) == Some(&weak) && !shown.contains(&other)
-                && observed_years.get(&number) == observed_years.get(&other)
+            tiers.get(&other) == Some(&weak) && observed_years.get(&number) == observed_years.get(&other)
         });
-        text.push_str(&format!("- 第 {number} 行：{}\n", excerpt(number, weak)));
-        shown.insert(number);
-        if let Some(partner) = partner {
-            text.push_str(&format!("  第 {partner} 行：{}\n", excerpt(partner, weak)));
-            shown.insert(partner);
-        }
-        slots += 1;
-        if slots == MAX_EXCERPTS {
-            break;
+        let equal_windows = |other| !windows[&number].is_empty() && windows[&number].len() == windows[&other].len();
+        let unaligned = partner.is_some_and(|other| !equal_windows(other));
+        for occurrence in 0..windows[&number].len().max(1) {
+            if !shown.insert((number, occurrence)) {
+                continue;
+            }
+            text.push_str(&format!("- 第 {number} 行：{}\n", render(number, occurrence, unaligned)));
+            if let Some(partner) = partner.filter(|&other| equal_windows(other))
+                && shown.insert((partner, occurrence))
+            {
+                text.push_str(&format!("  第 {partner} 行：{}\n", render(partner, occurrence, false)));
+            }
+            slots += 1;
+            if slots == MAX_EXCERPTS {
+                break 'lines;
+            }
         }
     }
-    if hits.len() > shown.len() {
-        let index = hits.iter().filter(|(number, _, _)| !shown.contains(number)).map(|&(number, weak, _)| {
+    let overflow: Vec<_> = hits.iter().filter(|(number, _, _)| {
+        (0..windows[number].len().max(1)).any(|occurrence| !shown.contains(&(*number, occurrence)))
+    }).collect();
+    if !overflow.is_empty() {
+        let index = overflow.iter().map(|&&(number, weak, _)| {
             let tier = if weak { "surname" } else { "strong" };
             format!("{number}:{tier}")
         }).collect::<Vec<_>>().join(", ");
         text.push_str(&format!("其余候选行索引：{index}\n"));
+        text.push_str(&format!("[clipped] 其余窗口请查 `{}` 的索引行号。\n", book.source_path));
     }
     text.push('\n');
 }
@@ -1112,7 +1243,7 @@ fn write_in_batches(zt: &mut Zt, cards: &[(usize, Value)]) -> Result<Vec<(Vec<us
         if let Some(message) = zt_check::mcp::reply_error(&reply) {
             bail!("apply_batch refused the Cited Cards {}: {message}", pstr(items[0], "client_ref"));
         }
-        let value: Value = serde_json::from_str(&zt_check::mcp::reply_text(&reply))
+        let value = zt_check::mcp::reply_json(&reply)
             .context("the apply_batch answer is not JSON")?;
         let results = value["results"].as_array().cloned().unwrap_or_default();
         if results.len() != items.len() {
@@ -1268,7 +1399,7 @@ fn apply_step(p: &Params, book: &Book, zt: &mut Zt) -> Result<i32> {
             if let Some(message) = zt_check::mcp::reply_error(&planned) {
                 bail!("apply_batch refused deleting {}: {message}", chunk[0]);
             }
-            let plan: Value = serde_json::from_str(&zt_check::mcp::reply_text(&planned)).context("the apply_batch preview is not JSON")?;
+            let plan = zt_check::mcp::reply_json(&planned).context("the apply_batch preview is not JSON")?;
             if plan["complete"] != true {
                 bail!("deleting {} is blocked: {}", chunk[0], plan["refusals"]);
             }
@@ -1333,6 +1464,68 @@ fn apply_step(p: &Params, book: &Book, zt: &mut Zt) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adaptive_windows_complete_long_arguments_and_escalate_oversized_text() {
+        let sentence = format!("Smith (1999) finds that {}the aggregate effect vanishes after the reform. However, the local effect remains.",
+            "the estimated effect depends on the available comparison group, ".repeat(4));
+        assert!(sentence.chars().count() > 240);
+        let oversized = format!("{}Smith (1999) {}.", "baseline sample ".repeat(90), "does not identify the effect ".repeat(90));
+        let source = format!("{sentence}\n{oversized}");
+        let book = cited_job_book(&source, json!([]));
+        let row = json!({"entry": "Smith (1999). Effects.", "surname": "Smith", "year": "1999",
+            "candidates": [{"line": 1}, {"line": 2}]});
+        let mut text = String::new();
+        write_candidate_windows(&mut text, &book, &row, &row);
+        assert!(text.contains(&format!("第 1 行：{sentence} [complete]")), "{text}");
+        let clipped = text.lines().find(|line| line.starts_with("- 第 2 行")).unwrap();
+        assert!(clipped.contains("Smith (1999)") && clipped.contains("…")
+            && clipped.contains("[clipped]") && clipped.contains("book.md:2"), "{clipped}");
+        assert!(clipped.split_once(" [").unwrap().0.split_once('：').unwrap().1.chars().count() <= MAX_EXCERPT_CHARS);
+    }
+
+    #[test]
+    fn citation_windows_merge_by_occurrence_and_keep_distinct_windows_on_one_line() {
+        let line = "Smith (1999) defines the comparison, and Smith (1999) motivates the first test. Smith (1999) reports a separate result.";
+        let book = cited_job_book(line, json!([]));
+        let row = json!({"entry": "Smith (1999). Effects.", "surname": "Smith", "year": "1999",
+            "candidates": [{"line": 1}, {"line": 1}]});
+        let mut text = String::new();
+        write_candidate_windows(&mut text, &book, &row, &row);
+        assert_eq!(text.matches("- 第 1 行：").count(), 2, "{text}");
+        assert!(text.contains("motivates the first test. [complete]") && text.contains("a separate result. [complete]"), "{text}");
+    }
+
+    #[test]
+    fn merged_citation_window_keeps_the_ambiguity_of_an_adjacent_surname_only_mention() {
+        let line = "Smith (1999) estimates the average effect. However, Smith qualifies the result for rural markets.";
+        let surname = cited::surname_tokens("Smith");
+        let windows = citation_windows(line, None, &surname, "1999");
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].ambiguous);
+
+        let book = cited_job_book(line, json!([]));
+        let row = json!({"entry": "Smith (1999). Effects.", "surname": "Smith", "year": "1999",
+            "candidates": [{"line": 1}]});
+        let mut text = String::new();
+        write_candidate_windows(&mut text, &book, &row, &row);
+        assert!(text.contains(&format!("{line} [ambiguous]（核对 `book.md:1`）")), "{text}");
+    }
+
+    #[test]
+    fn bilingual_occurrences_align_and_weak_or_unresolved_hits_keep_exact_pointers() {
+        let source = "Smith (1999) describes the sample. Smith (1999) qualifies the estimate.\nSmith（1999）描述研究样本。Smith（1999）限定估计的适用范围。\nSmith outlines a different estimate.\nOCR unreadable.";
+        let book = cited_job_book(source, json!([]));
+        let row = json!({"entry": "Smith (1999). Effects.", "surname": "Smith", "year": "1999",
+            "candidates": [{"line": 1}, {"line": 2}, {"line": 3, "match": "surname"}, {"line": 4}]});
+        let mut text = String::new();
+        write_candidate_windows(&mut text, &book, &row, &row);
+        let paired = text.split("\n- 第 1 行：").skip(1).collect::<Vec<_>>();
+        assert_eq!(paired.len(), 2, "{text}");
+        assert!(paired[0].contains("describes the sample") && paired[0].contains("  第 2 行：Smith（1999）描述"), "{text}");
+        assert!(paired[1].contains("qualifies the estimate") && paired[1].contains("  第 2 行：Smith（1999）限定"), "{text}");
+        assert!(text.lines().any(|line| line.contains("[ambiguous]") && line.contains("book.md:3")), "{text}");
+        assert!(text.lines().any(|line| line.contains("[unresolved]") && line.contains("book.md:4")), "{text}");
+    }
     use super::*;
 
     /// 2026-11-08 (docs/digest-job-messages-proposal.md): nine writer jobs of twelve works are three conversations
@@ -1645,7 +1838,7 @@ mod tests {
             previous = position;
         }
         assert!(row_text.lines().filter_map(|line| line.strip_prefix("- 第 ").and_then(|line| line.split_once('：')))
-            .all(|(_, excerpt)| excerpt.chars().count() <= MAX_EXCERPT_CHARS));
+            .all(|(_, excerpt)| excerpt.split_once(" [").unwrap().0.chars().count() <= MAX_EXCERPT_CHARS));
         for (line, _, sentence) in &ranked[6..] {
             assert!(!row_text.contains(sentence.as_str()), "overflow line {line} includes an excerpt");
         }

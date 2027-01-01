@@ -560,7 +560,16 @@ fn apply_publishes_every_ready_row_as_side_children_with_their_parts_and_verifie
     );
     let zt = Zt::new(program);
     let mut mcp = zt.mcp();
-    let (_holder, staged, list) = ready_book_with(&zt, &mut mcp, math_draft_with_steps(20));
+    let list = book(&mut mcp);
+    let holder = tempfile::tempdir().expect("work");
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let quote = format!("{}被作者列为必要条件。", "甲".repeat(41));
+    let source = format!("{quote}\n");
+    std::fs::write(staged.join("sections/s04.md"), format!("\u{feff}{source}")).unwrap();
+    let mut math = math_draft_with_steps(20);
+    math["book_definition"]["quote"] = json!(quote);
+    ready_with(&staged, &zt, math);
+    assert!(zt.run(&["config", "set", "gate.stage", "enforce"]).status.success());
     let revision = mcp.revision();
 
     let applied = ok_json(&digest(&zt, &staged, "apply", true), "apply");
@@ -585,6 +594,15 @@ fn apply_publishes_every_ready_row_as_side_children_with_their_parts_and_verifie
     let second = sides[1]["address"].as_str().unwrap().to_string();
     assert!(first.starts_with(&format!("{list}|")), "{first}");
     assert!(second.starts_with(&format!("{list}|")), "{second}");
+    let published = mcp.card(&first);
+    assert!(published["body"].as_str().unwrap().contains(&format!("「{quote}」")));
+    let plan = read_json(&work(&staged).join("plan.json"));
+    let section = plan["source"]["sections"].as_array().unwrap().iter()
+        .find(|section| section["file"] == "sections/s04.md").unwrap();
+    assert_eq!(published["verified_quotes"], json!([{
+        "quote": quote, "section": "s04.md",
+        "source_sha256": section["sha256"],
+    }]));
 
     // The mathematical term's continuation parts are the head's Direct chain, and each names its
     // head with an ordinary Link in the `续：` line.

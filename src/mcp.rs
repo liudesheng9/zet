@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use crate::artifact;
 use crate::connection::optional_plan_hash;
@@ -23,6 +25,7 @@ use crate::{Access, McpArtifactPathPolicy};
 const ACCESS: Access = Access::Agent;
 const SERVER_NAME: &str = "zt";
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const COMPACT_RESULT_TEXT: &str = "Structured result.";
 
 /// How long a write waits for a busy edit lock before refusing (R269/R315).
 ///
@@ -224,29 +227,36 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut input = stdin.lock();
     let mut stdout = io::stdout().lock();
     let mut server = Server {
-        state: State::New,
         scope,
+        ..Server::default()
     };
+    let limit = reply_limit();
+    let mut buffer = Vec::new();
     loop {
-        let reply = match read_bounded_line(&mut input, MAX_JSONRPC_LINE_BYTES) {
+        buffer.clear();
+        match read_bounded_line(&mut input, MAX_JSONRPC_LINE_BYTES) {
             Ok(LineRead::Eof) => break,
             Ok(LineRead::Line(line)) if line.trim().is_empty() => continue,
-            Ok(LineRead::Line(line)) => server.handle_line(&line),
-            Ok(LineRead::TooLong) => Some(
-                error_response(
+            Ok(LineRead::Line(line)) => server.write_line(&line, &mut buffer, limit)?,
+            Ok(LineRead::TooLong) => serde_json::to_writer(
+                &mut buffer,
+                &error_response(
                     Value::Null,
                     -32600,
                     "invalid request: message exceeds byte limit (16 MiB)",
-                )
-                .to_string(),
-            ),
+                ),
+            )?,
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                Some(error_response(Value::Null, -32700, "parse error: invalid UTF-8").to_string())
+                serde_json::to_writer(
+                    &mut buffer,
+                    &error_response(Value::Null, -32700, "parse error: invalid UTF-8"),
+                )?;
             }
             Err(error) => return Err(error).context("failed to read an MCP message"),
-        };
-        if let Some(reply) = reply {
-            writeln!(stdout, "{reply}")?;
+        }
+        if !buffer.is_empty() {
+            stdout.write_all(&buffer)?;
+            stdout.write_all(b"\n")?;
             stdout.flush()?;
         }
     }
@@ -288,17 +298,32 @@ struct Server {
     state: State,
     /// This connection's Write scope and the Cards it has made.
     scope: crate::scope::WriteScope,
+    compact_results: bool,
+    restricted_batch: bool,
+    corpus_export: bool,
 }
 
 impl Server {
-    /// Answer one line: a request, a notification, or a batch of them.
+    #[cfg(test)]
     fn handle_line(&mut self, line: &str) -> Option<String> {
+        let mut buffer = Vec::new();
+        self.write_line(line, &mut buffer, reply_limit()).unwrap();
+        (!buffer.is_empty()).then(|| String::from_utf8(buffer).unwrap())
+    }
+
+    /// Encode one request or legacy JSON-RPC batch, leaving notifications unanswered.
+    fn write_line(
+        &mut self,
+        line: &str,
+        buffer: &mut Vec<u8>,
+        limit: usize,
+    ) -> serde_json::Result<()> {
         let message: Value = match serde_json::from_str(line) {
             Ok(message) => message,
             Err(error) => {
-                return Some(
-                    error_response(Value::Null, -32700, &format!("parse error: {error}"))
-                        .to_string(),
+                return serde_json::to_writer(
+                    buffer,
+                    &error_response(Value::Null, -32700, &format!("parse error: {error}")),
                 );
             }
         };
@@ -308,38 +333,48 @@ impl Server {
                     self.state,
                     State::AwaitInitialized("2025-03-26") | State::Ready("2025-03-26")
                 ) {
-                    return Some(
-                        error_response(
+                    return serde_json::to_writer(
+                        buffer,
+                        &error_response(
                             Value::Null,
                             -32600,
                             "invalid request: JSON-RPC batches require protocol version 2025-03-26",
-                        )
-                        .to_string(),
+                        ),
                     );
                 }
                 if batch.is_empty() {
-                    return Some(
-                        error_response(Value::Null, -32600, "invalid request: empty JSON-RPC batch")
-                            .to_string(),
+                    return serde_json::to_writer(
+                        buffer,
+                        &error_response(Value::Null, -32600, "invalid request: empty JSON-RPC batch"),
                     );
                 }
-                let replies = batch
-                    .into_iter()
-                    .filter_map(|message| self.handle(message))
-                    .collect::<Vec<_>>();
-                (!replies.is_empty()).then(|| Value::Array(replies).to_string())
+                for message in batch {
+                    if let Some(reply) = self.handle(message) {
+                        let separator = if buffer.is_empty() { b'[' } else { b',' };
+                        buffer.push(separator);
+                        reply.write(buffer, limit)?;
+                    }
+                }
+                if !buffer.is_empty() {
+                    buffer.push(b']');
+                }
             }
-            message => self.handle(message).map(|reply| reply.to_string()),
+            message => {
+                if let Some(reply) = self.handle(message) {
+                    reply.write(buffer, limit)?;
+                }
+            }
         }
+        Ok(())
     }
 
-    fn handle(&mut self, message: Value) -> Option<Value> {
+    fn handle(&mut self, message: Value) -> Option<Reply> {
         let Some(object) = message.as_object() else {
             return Some(error_response(
                 Value::Null,
                 -32600,
                 "invalid request: expected a JSON object",
-            ));
+            ).into());
         };
         let id = object.get("id");
         let valid_id = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64());
@@ -348,7 +383,7 @@ impl Server {
                 valid_id.cloned().unwrap_or(Value::Null),
                 -32600,
                 message,
-            ))
+            ).into())
         };
         if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return invalid("invalid request: jsonrpc must be \"2.0\"");
@@ -374,9 +409,31 @@ impl Server {
             }
             return None;
         };
-        Some(match self.request(method, params.unwrap_or(&Value::Null)) {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(RpcError { code, message }) => error_response(id.clone(), code, &message),
+        let params = params.unwrap_or(&Value::Null);
+        let telemetry = if method == "tools/call" && telemetry_enabled() {
+            params["name"].as_str().map(|name| ToolTelemetry { name: name.to_owned(), started: Instant::now() })
+        } else {
+            None
+        };
+        Some(match self.request(method, params) {
+            Ok(result) => {
+                let bounded_version = match self.state {
+                    State::Ready(version)
+                        if method == "tools/call"
+                            && result["isError"] == false
+                            && bounded_read_call(
+                                params["name"].as_str().unwrap_or_default(),
+                                &params["arguments"],
+                            ) => Some(version),
+                    _ => None,
+                };
+                let mut value = json!({ "jsonrpc": "2.0", "id": id });
+                value["result"] = result;
+                Reply { value, bounded_version, telemetry }
+            }
+            Err(RpcError { code, message }) => Reply {
+                value: error_response(id.clone(), code, &message), bounded_version: None, telemetry,
+            },
         })
     }
 
@@ -396,9 +453,26 @@ impl Server {
             .find(|version| *version == requested)
             .unwrap_or(PROTOCOL_VERSIONS[0]);
         self.state = State::AwaitInitialized(version);
+        let experimental = &params.get("capabilities").unwrap_or(&Value::Null)["experimental"];
+        let mut negotiated = Map::new();
+        for (key, enabled) in [
+            ("ztCompactResults", &mut self.compact_results),
+            ("ztRestrictedBatch", &mut self.restricted_batch),
+            ("ztCorpusExport", &mut self.corpus_export),
+        ] {
+            *enabled = experimental[key].is_object()
+                && experimental[key]["version"].as_u64() == Some(1);
+            if *enabled {
+                negotiated.insert(key.to_string(), json!({"version":1}));
+            }
+        }
+        let mut capabilities = json!({ "tools": { "listChanged": false } });
+        if !negotiated.is_empty() {
+            capabilities["experimental"] = Value::Object(negotiated);
+        }
         Ok(json!({
             "protocolVersion": version,
-            "capabilities": { "tools": { "listChanged": false } },
+            "capabilities": capabilities,
             "serverInfo": {
                 "name": SERVER_NAME,
                 "title": "ZT slip-box",
@@ -460,41 +534,17 @@ impl Server {
                         "edit_card argument `base` must be a string",
                     ));
                 }
-                if !tool_definitions()
-                    .iter()
-                    .any(|tool| tool["name"].as_str() == Some(name))
-                {
+                let definitions = tool_definitions();
+                let Some(tool) = definitions.iter().find(|tool| tool["name"].as_str() == Some(name)) else {
                     return Err(RpcError::invalid_params(&format!("unknown tool `{name}`")));
-                }
+                };
                 Ok(match call_tool(name, arguments, &mut self.scope) {
                     Ok(value) => {
-                        let result = tool_result(version, value, false);
-                        if matches!(name, "get_cards" | "get_tree" | "get_tree_models" | "export_titles" | "get_terms" | "book_audit_edges") || (name == "apply_batch" && arguments["preview"] == true) {
-                            let size = serde_json::to_vec(&result)
-                                .map_err(|e| {
-                                    RpcError::invalid_params(&format!(
-                                        "cannot encode read reply: {e}"
-                                    ))
-                                })?
-                                .len();
-                            let limit = reply_limit();
-                            if size > limit {
-                                tool_result(
-                                    version,
-                                    crate::read::Limit {
-                                        kind: "reply_bytes",
-                                        limit,
-                                        actual: size,
-                                    }
-                                    .value(),
-                                    true,
-                                )
-                            } else {
-                                result
-                            }
-                        } else {
-                            result
-                        }
+                        let preview = is_batch_preview(name, arguments);
+                        let compact = self.compact_results
+                            && (tool["annotations"]["readOnlyHint"] == true
+                                || (preview && value["complete"] != false));
+                        tool_result(version, value, false, compact)
                     }
                     Err(error) => tool_result(
                         version,
@@ -513,6 +563,7 @@ impl Server {
                             .or_else(|| error.downcast_ref::<crate::card_style::SurfaceStyleConflict>().map(crate::card_style::SurfaceStyleConflict::value))
                             .unwrap_or_else(|| json!({ "error": format!("{error:#}") })),
                         true,
+                        false,
                     ),
                 })
             }
@@ -525,6 +576,79 @@ impl Server {
             }),
         }
     }
+}
+
+struct Reply {
+    value: Value,
+    bounded_version: Option<&'static str>,
+    telemetry: Option<ToolTelemetry>,
+}
+
+impl From<Value> for Reply {
+    fn from(value: Value) -> Self {
+        Self { value, bounded_version: None, telemetry: None }
+    }
+}
+
+impl Reply {
+    fn write(mut self, buffer: &mut Vec<u8>, limit: usize) -> serde_json::Result<()> {
+        let start = buffer.len();
+        serde_json::to_writer(&mut *buffer, &self.value)?;
+        let actual = buffer.len() - start;
+        if let Some(version) = self.bounded_version
+            && actual > limit
+        {
+            buffer.truncate(start);
+            self.value["result"] = tool_result(
+                version,
+                crate::read::Limit { kind: "reply_bytes", limit, actual }.value(),
+                true,
+                false,
+            );
+            serde_json::to_writer(&mut *buffer, &self.value)?;
+        }
+        if let Some(telemetry) = self.telemetry {
+            telemetry.emit(&self.value["result"], buffer.len() - start);
+        }
+        Ok(())
+    }
+}
+
+fn telemetry_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZT_TELEMETRY").is_some_and(|value| value == "1"))
+}
+
+struct ToolTelemetry {
+    name: String,
+    started: Instant,
+}
+
+impl ToolTelemetry {
+    fn emit(self, result: &Value, reply_bytes: usize) {
+        let event = json!({
+            "telemetry": "zt",
+            "version": env!("CARGO_PKG_VERSION"),
+            "tool": self.name,
+            "elapsed_ms": self.started.elapsed().as_millis(),
+            "reply_bytes": reply_bytes,
+            "compact": result["content"][0]["text"] == COMPACT_RESULT_TEXT,
+            "archive_revision": result["structuredContent"]["archive_revision"],
+        });
+        let _ = writeln!(io::stderr().lock(), "{event}");
+    }
+}
+
+fn is_batch_preview(name: &str, args: &Value) -> bool {
+    name == "apply_batch" && args["preview"] == true
+}
+
+fn bounded_read_call(name: &str, args: &Value) -> bool {
+    matches!(
+        name,
+        "export_corpus" | "book_card_audit_inputs" | "list_broken_links" | "get_cards"
+            | "get_tree" | "get_tree_models" | "export_titles" | "get_terms" | "book_audit_edges"
+    ) || is_batch_preview(name, args)
 }
 
 struct RpcError {
@@ -552,13 +676,18 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn tool_result(version: &str, value: Value, is_error: bool) -> Value {
-    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+fn tool_result(version: &str, value: Value, is_error: bool, compact: bool) -> Value {
+    let structured = matches!(version, "2025-06-18" | "2025-11-25") && value.is_object();
+    let text = if compact && structured && !is_error {
+        COMPACT_RESULT_TEXT.to_string()
+    } else {
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+    };
     let mut result = json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
     });
-    if matches!(version, "2025-06-18" | "2025-11-25") && value.is_object() {
+    if structured {
         result["structuredContent"] = value;
     }
     result
@@ -763,6 +892,8 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
         "apply_batch" => {
             crate::batch::apply_with_patience(&root, ACCESS, args, scope, edit_patience())
         }
+        "export_corpus" => crate::read::export_corpus(&root, args),
+        "book_card_audit_inputs" => crate::read::book_card_audit_inputs(&root, args),
         "list_workspaces" => crate::read::workspaces(&root),
         "list_card_styles" => ops::list_card_styles(&root, ops::optional_workspace(args)?),
         "create_card_style" => {
@@ -977,7 +1108,20 @@ fn call_tool(name: &str, args: &Value, scope: &mut crate::scope::WriteScope) -> 
                 limit,
             )
         }
-        "list_broken_links" => crate::read::broken(&root, ops::optional_workspace(args)?),
+        "list_broken_links" => {
+            let tree = match args.get("tree") {
+                None => None,
+                Some(tree) => Some(tree.as_str().context("tree must be a string")?),
+            };
+            let sources = args.get("sources").map(|sources| {
+                sources.as_array().context("sources must be an array")?.iter().map(|source| {
+                    source.as_str().map(str::to_string).context("sources must contain strings")
+                }).collect::<Result<Vec<_>>>()
+            }).transpose()?;
+            crate::read::broken_scoped(
+                &root, ops::optional_workspace(args)?, tree, sources.as_deref(),
+            )
+        }
         "create_topic" | "create_literature" | "create_successor" | "edit_card" => {
             // R316: the wait line names the tool that waited.
             let operation = match name {
@@ -1136,7 +1280,13 @@ fn card_read(
 ) -> Result<Value> {
     if name == "get_card" {
         let at = ops::string_arg(args, "at")?;
-        return crate::read::card(root, &at, term_links_arg(args)?, scope);
+        let mut card = crate::read::card(root, &at, term_links_arg(args)?, scope)?;
+        if card["type"] == "term" {
+            let identity = card["archive_identity"]["id"].clone();
+            let revision = card["archive_revision"].clone();
+            attach_verified_quotes(root, &identity, &revision, std::slice::from_mut(&mut card))?;
+        }
+        return Ok(card);
     }
     let addresses = args
         .get("addresses")
@@ -1155,7 +1305,47 @@ fn card_read(
         "text" => true,
         other => bail!("unknown Card view `{other}`; expected full or text"),
     };
-    crate::read::cards(root, &addresses, text, term_links_arg(args)?, scope)
+    let canonical_links = args.get("canonical_links").map(|value| {
+        value.as_bool().context("argument `canonical_links` must be a boolean")
+    }).transpose()?.unwrap_or(false);
+    let mut result = crate::read::cards(root, &addresses, text, term_links_arg(args)?, canonical_links, scope)?;
+    let identity = result["archive_identity"]["id"].clone();
+    let revision = result["archive_revision"].clone();
+    if let Some(cards) = result["cards"].as_array_mut() {
+        attach_verified_quotes(root, &identity, &revision, cards)?;
+    }
+    Ok(result)
+}
+
+// Keep the supplemental read pinned to the same archive revision as the Card projection.
+fn attach_verified_quotes(
+    root: &std::path::Path,
+    identity: &Value,
+    revision: &Value,
+    cards: &mut [Value],
+) -> Result<()> {
+    if !cards.iter().any(|card| card["type"] == "term") {
+        return Ok(());
+    }
+    let mut conn = crate::open_existing_db(root)?;
+    let tx = conn.transaction()?;
+    let archive_id: String = tx.query_row(
+        "SELECT value FROM metadata WHERE key = 'archive_id'", [], |row| row.get(0),
+    )?;
+    if identity.as_str() != Some(archive_id.as_str())
+        || revision.as_u64() != Some(crate::link_index::revision(&tx)?)
+    {
+        bail!("incomplete verified_quotes read: changing archive view");
+    }
+    let mut stmt = tx.prepare_cached("SELECT row_id FROM cards WHERE location = ?1")?;
+    for card in cards.iter_mut().filter(|card| card["type"] == "term") {
+        let address = card["address"].as_str().context("missing Term Card address")?;
+        let row_id = stmt.query_row([address], |row| row.get(0))?;
+        if let Some(quotes) = crate::archive::read_verified_quotes(&tx, row_id)? {
+            card["verified_quotes"] = quotes;
+        }
+    }
+    Ok(())
 }
 
 /// R0273 (S12, #154): the optional label projection of `get_card`, `get_cards` and `get_tree`. An
@@ -1319,6 +1509,20 @@ fn tool_definitions() -> Vec<Value> {
             "description": description,
         })
     };
+    let verified_quotes = json!({
+        "type": "array",
+        "description": "Compiler-verified book quote provenance for this Term Card. On edit, omit to retain eligible records or pass [] to clear.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "quote": {"type": "string", "minLength": 1},
+                "section": {"type": "string", "minLength": 1},
+                "source_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}
+            },
+            "required": ["quote", "section", "source_sha256"],
+            "additionalProperties": false
+        }
+    });
     let term = |description: &str| {
         json!({
             "type": ["string", "null"],
@@ -1428,7 +1632,7 @@ fn tool_definitions() -> Vec<Value> {
             "get_cards",
             "Get cards",
             "Read ordered Card addresses, Handles, Coordinate paths, or place: bookmarks in one archive revision. Each found row carries its requested spelling, canonical address, Card id, Home Tree, and the Coordinate id when the request names an occurrence. Missing and removed Coordinates have their own details. The full view includes model, hub and navigation facts. The text view includes authored targets, announced Relation kinds, and Term-use targets. Both views include restatement, statement_fingerprint, lock, pinned_by and writable. The default retains authored Term links. Pass term_links: \"label\" for visible prose in body, text and excerpts. archive_identity identifies the archive even with an empty address list.",
-            json!({"addresses":{"type":"array","items":{"type":"string"},"maxItems":200},"view":{"type":"string","enum":["full","text"],"default":"full"},"term_links":term_links()}),
+            json!({"addresses":{"type":"array","items":{"type":"string"},"maxItems":200},"view":{"type":"string","enum":["full","text"],"default":"full"},"term_links":term_links(),"canonical_links":{"type":"boolean","default":false,"description":"Resolve Link targets to canonical addresses in the text view."}}),
             &["addresses"],
             true,
             false,
@@ -1603,10 +1807,42 @@ fn tool_definitions() -> Vec<Value> {
             false,
         ),
         tool(
+            "export_corpus",
+            "Export a corpus page",
+            "Read one bounded page of the link or bridge corpus.",
+            json!({
+                "profile": {"type":"string","enum":["link_corpus","bridge_corpus"]},
+                "cursor": {"type":["string","null"]},
+                "max_rows": {"type":"integer"},
+                "max_bytes": {"type":"integer"},
+            }),
+            &["profile"],
+            true,
+            false,
+        ),
+        tool(
+            "book_card_audit_inputs",
+            "Read book Card audit inputs",
+            "Read the Card inputs for a book or group audit.",
+            json!({
+                "tree": {"type":"string"},
+                "scope": {"type":"string","enum":["book","group"]},
+                "declared_addresses": {"type":"array","items":{"type":"string"}},
+                "include_orphan_context": {"type":"boolean"},
+            }),
+            &["tree"],
+            true,
+            false,
+        ),
+        tool(
             "list_broken_links",
             "List broken links",
             "Links whose target Card no longer exists, and Term uses whose target row is not a Term head. A Term row carries the authored `label` and `reason` (`missing` or `not_head`).",
-            json!({ "workspace": workspace_filter }),
+            json!({
+                "workspace": workspace_filter,
+                "tree": {"type":"string"},
+                "sources": {"type":"array","items":{"type":"string"}},
+            }),
             &[],
             true,
             false,
@@ -1621,6 +1857,11 @@ fn tool_definitions() -> Vec<Value> {
                 false,
                 false,
             );
+            batch["inputSchema"]["properties"]["restrict_allow"] = json!({
+                "type":"array",
+                "items":{"type":"string"},
+                "description":"Allow new edit_card items only for these live Card IDs, within the session's Write scope. An empty list permits only receipt replays."
+            });
             batch["inputSchema"]["oneOf"] = json!([{"required":["items"],"not":{"required":["preview_items"]}},{"required":["preview","preview_items"],"properties":{"preview":{"const":true}},"not":{"required":["items"]}}]);
             batch
         },
@@ -1665,6 +1906,7 @@ fn tool_definitions() -> Vec<Value> {
                 "facet": facet("Make the new Card a Model part presenting this facet of its model (implies type model)."),
                 "emphasis": emphasis("For a Model part: core (the heart of the model, what a reader must see first) or aside (detail a reader may skip); omit for a regular part."),
                 "term": term("For a Term Card (type term): its exact term name, one line of at most 40 characters. Omit or null for a candidate Term list."),
+                "verified_quotes": verified_quotes,
                 "level": level("For a Model Card (type model, no facet): concept (level 1, a concept model: stated in words, no Derivation parts), formal (level 2, a formal model: self-sufficient, with a derivation and Derivation parts), or empirical (level 3, an empirical model: estimated from data, its parts in the empirical roles 数据/设计/规格/估计/检验 read from their facet prefixes); omit when not yet decided. For a Hub Card (type hub): line, topic, field, or register."),
                 "form": form("For a Model Card (type model, no facet) that states a mathematical unit: definition, axiom, theorem, proposition, lemma, or corollary; or theory for a Theory Card, the way into one theory. Omit for an ordinary model."),
             }),
@@ -1684,6 +1926,7 @@ fn tool_definitions() -> Vec<Value> {
                 "facet": facet("New Model facet (implies type model); empty for none."),
                 "emphasis": emphasis("New emphasis of a Model part: core, aside, or empty for a regular part."),
                 "term": term("New exact term name of a Term Card; null or an empty string clears it, and a type change away from term clears it. Omit to keep it."),
+                "verified_quotes": verified_quotes,
                 "level": level("New elaboration level of a Model Card (concept, formal or empirical), or new hub level of a Hub Card (line, topic, field, or register); empty for none."),
                 "form": form("New Math form of a Model Card: theory, definition, axiom, theorem, proposition, lemma, or corollary; empty for none."),
                 "text": { "type": "string", "description": "The whole Card Markdown; overrides title and body." },
@@ -2612,11 +2855,16 @@ mod tests {
             .unwrap()
             .keys()
         {
-            if !["at", "kind"].contains(&field.as_str()) {
+            if !["at", "kind", "verified_quotes"].contains(&field.as_str()) {
                 assert!(insert_fields.contains_key(field), "insert_card is missing `{field}`");
             }
         }
         assert!(insert_fields.contains_key("hub_level"));
+        let edit = find("edit_card");
+        assert_eq!(
+            create["inputSchema"]["properties"]["verified_quotes"],
+            edit["inputSchema"]["properties"]["verified_quotes"],
+        );
     }
 
     #[test]
@@ -2819,7 +3067,7 @@ mod tests {
                 (json!({ "ok": true }), false),
                 (json!({ "error": "failed" }), true),
             ] {
-                let result = tool_result(version, payload.clone(), is_error);
+                let result = tool_result(version, payload.clone(), is_error, false);
                 assert_eq!(result["isError"], is_error, "{version}");
                 let text = result["content"][0]["text"].as_str().unwrap();
                 assert_eq!(serde_json::from_str::<Value>(text).unwrap(), payload);
@@ -2830,6 +3078,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn experimental_capabilities_negotiate_only_version_one_objects() {
+        let mut server = Server::default();
+        let response = reply(&mut server, json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize", "params": {
+                "protocolVersion":"2025-11-25", "capabilities":{"experimental":{
+                    "ztCompactResults":{"version":1},
+                    "ztRestrictedBatch":{"version":1},
+                    "ztCorpusExport":{"version":1},
+                    "unknown":{"version":1}
+                }}
+            }
+        }));
+        assert_eq!(response["result"]["capabilities"]["experimental"], json!({
+            "ztCompactResults":{"version":1}, "ztRestrictedBatch":{"version":1},
+            "ztCorpusExport":{"version":1}
+        }));
+
+        let response = reply(&mut Server::default(), json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize", "params": {
+                "protocolVersion":"2025-06-18", "capabilities":{"experimental":{
+                    "ztCompactResults":true, "ztRestrictedBatch":{"version":1.0},
+                    "ztCorpusExport":{"version":2}
+                }}
+            }
+        }));
+        assert_eq!(response["result"]["capabilities"], json!({"tools":{"listChanged":false}}));
+    }
+
+    #[test]
+    fn compact_content_requires_a_successful_structured_object() {
+        let object = json!({"value":"正文"});
+        let compact = tool_result("2025-06-18", object.clone(), false, true);
+        assert_eq!(compact, json!({
+            "content":[{"type":"text","text":"Structured result."}],
+            "structuredContent":object,
+            "isError":false,
+        }));
+        for (version, value, is_error) in [
+            ("2025-03-26", object.clone(), false),
+            ("2025-06-18", object.clone(), true),
+            ("2025-11-25", json!(["正文"]), false),
+            ("2025-11-25", json!(null), false),
+        ] {
+            assert_eq!(
+                tool_result(version, value.clone(), is_error, true),
+                tool_result(version, value, is_error, false),
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_reply_measures_encoded_json_rpc_bytes() {
+        let value = json!({
+            "jsonrpc":"2.0", "id":"正文",
+            "result":tool_result("2025-06-18", json!({"body":"正文\n".repeat(50)}), false, true),
+        });
+        let mut buffer = Vec::new();
+        let expected = value.to_string();
+        let size = expected.len();
+        let reply = || Reply { value: value.clone(), bounded_version: Some("2025-06-18"), telemetry: None };
+        reply().write(&mut buffer, size).unwrap();
+        assert_eq!(buffer.as_slice(), expected.as_bytes());
+        buffer.clear();
+        reply().write(&mut buffer, size - 1).unwrap();
+        let smaller: Value = serde_json::from_slice(&buffer).unwrap();
+        assert_eq!(smaller["id"], "正文");
+        assert_eq!(smaller["result"]["isError"], true);
+        let error = &smaller["result"]["structuredContent"];
+        assert_eq!(error["code"], "read_limit");
+        assert_eq!(error["limit_kind"], "reply_bytes");
+        assert_eq!(error["actual"], size);
+        assert_eq!(error["limit"], size - 1);
     }
 
     #[test]

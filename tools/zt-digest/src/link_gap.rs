@@ -80,6 +80,24 @@ pub(crate) struct Facts {
     pub revision: u64,
 }
 
+/// Recreate the title view used by the gap classifier and snapshot renderer from sorted
+/// Literature corpus rows. Keep bodies in the ranking input only.
+pub(crate) fn corpus_catalogue(rows: &[Value]) -> Vec<Value> {
+    rows.chunk_by(|left, right| left["tree"] == right["tree"])
+        .map(|rows| {
+            let tree = &rows[0]["tree"];
+            let root = rows.iter().find(|row| row["address"] == *tree);
+            let workspace = &root.unwrap_or(&rows[0])["workspace"];
+            let cards = rows.iter().map(|row| {
+                let root = row["address"] == *tree;
+                json!({"address":row["address"],"tree":tree,"workspace":row["workspace"],
+                    "title":row["title"],"type":row["type"],"facet":row["facet"],
+                    "kind":row["kind"],"edge":if root {"root"} else {"direct"}})
+            }).collect::<Vec<_>>();
+            json!({"tree":tree,"workspace":workspace,"kind":"literature","zone":"literature","cards":cards})
+        }).collect()
+}
+
 impl Facts {
     pub(crate) fn new(
         book: &str,

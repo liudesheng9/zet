@@ -38,6 +38,13 @@ pub fn book_index(trees: &[Value], cards: &[Value]) -> BookIndex {
     book_index_with_parts(trees, cards, &HashSet::new())
 }
 
+pub(crate) fn tree_anchor_counts(trees: &[Value]) -> Option<HashMap<String, usize>> {
+    trees.iter().filter(|tree| tree["kind"] == "literature").map(|tree| {
+        let count = usize::try_from(tree["anchors"].as_u64()?).ok()?;
+        Some((field(tree, "tree"), count))
+    }).collect()
+}
+
 /// The same index, with the addresses a register root declares under 词条分册 (§8.5, D188).
 pub fn book_index_with_parts<T: Borrow<Value>>(trees: &[Value], cards: &[T], register_parts: &HashSet<String>) -> BookIndex {
     let mut books = HashSet::new();
@@ -50,12 +57,15 @@ pub fn book_index_with_parts<T: Borrow<Value>>(trees: &[Value], cards: &[T], reg
             }
         }
     }
-    let mut anchors: HashMap<String, usize> = HashMap::new();
-    for card in cards.iter().map(T::borrow) {
-        if literature.contains(&field(card, "tree")) && ANCHOR.is_match(&field(card, "address")) {
-            *anchors.entry(field(card, "tree")).or_default() += 1;
+    let anchors = tree_anchor_counts(trees).unwrap_or_else(|| {
+        let mut anchors = HashMap::new();
+        for card in cards.iter().map(T::borrow) {
+            if literature.contains(&field(card, "tree")) && ANCHOR.is_match(&field(card, "address")) {
+                *anchors.entry(field(card, "tree")).or_default() += 1;
+            }
         }
-    }
+        anchors
+    });
     let mut category_of = HashMap::new();
     let mut book_of = HashMap::new();
     for card in cards.iter().map(T::borrow) {

@@ -124,6 +124,10 @@ impl Home {
     }
 
     fn mcp(&self) -> Mcp {
+        self.mcp_with_capabilities(json!({}))
+    }
+
+    fn mcp_with_capabilities(&self, capabilities: Value) -> Mcp {
         let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("zt"))
             .arg("mcp")
             .env("ZT_CONFIG_DIR", &self.config_dir)
@@ -143,7 +147,7 @@ impl Home {
         };
         mcp.request(
             "initialize",
-            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "zt-tests", "version": "1" } }),
+            json!({ "protocolVersion": "2025-06-18", "capabilities": capabilities, "clientInfo": { "name": "zt-tests", "version": "1" } }),
         );
         mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
         mcp
@@ -249,6 +253,39 @@ fn topic(mcp: &mut Mcp, title: &str) -> String {
         .to_string()
 }
 
+#[test]
+fn stdio_compacts_negotiated_reads_and_successful_previews_only() {
+    let home = Home::new();
+    let mut legacy = home.mcp();
+    let mut compact = home.mcp_with_capabilities(json!({"experimental":{"ztCompactResults":{"version":1}}}));
+    let read = json!({"name":"list_workspaces","arguments":{}});
+    let full = legacy.request("tools/call", read.clone());
+    let short = compact.request("tools/call", read);
+    assert_eq!(short["result"]["content"][0]["text"], "Structured result.");
+    assert_eq!(short["result"]["structuredContent"], full["result"]["structuredContent"]);
+    assert_eq!(full["result"]["content"][0]["text"],
+        serde_json::to_string_pretty(&full["result"]["structuredContent"]).unwrap());
+
+    let at = topic(&mut legacy, "批卡协商");
+    let items = chain_items(&at, 1, "mcp/preview", 1);
+    for (args, expected_compact, error) in [
+        (json!({"preview":true,"items":items}), true, false),
+        (json!({"preview":true,"items":items,"restrict_allow":[]}), false, false),
+        (json!({"items":items,"restrict_allow":[]}), false, true),
+        (json!({"items":items}), false, false),
+    ] {
+        let response = compact.request("tools/call", json!({"name":"apply_batch","arguments":args}));
+        let result = &response["result"];
+        assert_eq!(result["isError"], error);
+        if expected_compact {
+            assert_eq!(result["content"][0]["text"], "Structured result.");
+        } else {
+            assert_eq!(result["content"][0]["text"],
+                serde_json::to_string_pretty(&result["structuredContent"]).unwrap());
+        }
+    }
+}
+
 /// R0553: the design's correction of the proposal's invalid 200-item real batch. A 200-item
 /// preview sequence is legal (the bound is 1024), it checks every item, and it persists nothing.
 #[test]
@@ -285,6 +322,74 @@ fn a_two_hundred_item_preview_sequence_is_a_legal_plan_and_stores_nothing() {
     assert_eq!(home.cards(), cards, "the preview stored no Card");
     assert_eq!(home.revision(), revision, "the preview moved no revision");
     assert_eq!(home.receipts(), receipts, "the preview kept no receipt");
+}
+
+#[test]
+fn batch_checks_see_term_table_edits_and_anchor_creates_like_single_writes() {
+    let seed = |mcp: &mut Mcp| {
+        let book = "Cache2026";
+        mcp.ok("create_literature", json!({"bibtex":"@book{Cache2026, title={Book}}"}));
+        mcp.ok("apply_batch", json!({"items":chain_items(book, 6, "gate/anchors", 1)}));
+        let anchor = "Cache2026/1";
+        let table = "## 术语表\n\n| 术语 | 不用 | 意思 | 首次定义 |\n| --- | --- | --- | --- |\n| 均衡 | 平衡 | 双方都不改变策略 | §1 |";
+        mcp.ok("apply_batch", json!({"items":[
+            {"op_key":"gate/seed/1/apply/table","client_ref":"table","tool":"create_successor",
+                "arguments":{"at":anchor,"kind":"side","title":"术语表","body":table}},
+            {"op_key":"gate/seed/1/apply/before","client_ref":"before","tool":"create_successor",
+                "arguments":{"at":anchor,"kind":"side","title":"术语示例","body":BODY}},
+            {"op_key":"gate/seed/1/apply/after","client_ref":"after","tool":"create_successor",
+                "arguments":{"at":anchor,"kind":"side","title":"替换示例","body":BODY}},
+            {"op_key":"gate/seed/1/apply/outline","client_ref":"outline","tool":"create_successor",
+                "arguments":{"at":anchor,"kind":"side","title":"章节概览","body":BODY}}
+        ]}))
+    };
+    let home = Home::new();
+    let mut mcp = home.mcp();
+    let initial = seed(&mut mcp);
+    let address = |i: usize| initial["results"][i]["result"]["address"].clone();
+    let outline = "对照 [[Cache2026/1]]、[[Cache2026/2]] 和 [[Cache2026/3]]。";
+    let edit = |name: &str, args: Value| json!({
+        "op_key":format!("gate/cache/1/apply/{name}"), "client_ref":name,
+        "tool":"edit_card", "arguments":args,
+    });
+    let items = vec![
+        edit("before", json!({"at":address(1),"body":"两方达到平衡。","base_receipt":"gate/seed/1/apply/before"})),
+        edit("table", json!({"at":address(0),"title":"用语备忘","base_receipt":"gate/seed/1/apply/table"})),
+        edit("after", json!({"at":address(2),"body":"两方达到平衡。","base_receipt":"gate/seed/1/apply/after"})),
+        edit("outline", json!({"at":address(3),"body":outline,"base_receipt":"gate/seed/1/apply/outline"})),
+        json!({"op_key":"gate/cache/1/apply/anchor","client_ref":"anchor","tool":"create_successor",
+            "arguments":{"at":"Cache2026/6","title":"第七章"}}),
+        edit("short", json!({"at":address(3),"body":format!("{outline}参看。"),"base_receipt":"gate/cache/1/apply/outline"})),
+    ];
+    let revision = home.revision();
+    let receipts = home.receipts();
+    let draft = mcp.ok("apply_batch", json!({"preview":true,"items":items}));
+    assert_eq!(draft["complete"], true, "{draft}");
+    assert_eq!(home.revision(), revision);
+    assert_eq!(home.receipts(), receipts);
+    let results = draft["results"].as_array().unwrap();
+    let warned = |index: usize, rule: &str| results[index]["result"]["warnings"].as_array().unwrap()
+        .iter().any(|warning| warning["rule"] == rule);
+    assert!(warned(0, "R6"), "{draft}");
+    assert!(!warned(2, "R6"), "{draft}");
+    assert!(!warned(3, "I2"), "{draft}");
+    assert!(warned(5, "I2"), "{draft}");
+
+    let committed = mcp.ok("apply_batch", json!({"items":items}));
+    let standalone_home = Home::new();
+    let mut standalone = standalone_home.mcp();
+    seed(&mut standalone);
+    let stored = committed["results"].as_array().unwrap();
+    assert_eq!(stored.len(), results.len());
+    for ((item, row), commit) in items.iter().zip(results).zip(stored) {
+        let mut args = item["arguments"].clone();
+        args.as_object_mut().unwrap().remove("base_receipt");
+        let single = standalone.ok(item["tool"].as_str().unwrap(), args);
+        for field in ["address", "warnings", "check"] {
+            assert_eq!(row["result"][field], single[field], "{item} {field}");
+            assert_eq!(commit["result"][field], single[field], "{item} {field}");
+        }
+    }
 }
 
 /// R0553: a legal 64-item real batch publishes one revision and one combined Link refresh, and

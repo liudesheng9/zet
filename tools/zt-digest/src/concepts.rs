@@ -450,7 +450,7 @@ pub(crate) fn read_cards(zt: &mut Zt, addresses: &[String], revision: u64, unrea
             }
             bail!("incomplete {what} evidence: {message}");
         }
-        let value: Value = serde_json::from_str(&zt_check::mcp::reply_text(&reply))
+        let value = zt_check::mcp::reply_json(&reply)
             .with_context(|| format!("incomplete {what} evidence: the Card answer is not JSON"))?;
         let rows: Vec<Value> = ps::ps_items(&value["cards"]);
         let current = value["archive_revision"]
