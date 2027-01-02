@@ -403,7 +403,7 @@ fn ready_with(staged: &Path, zt: &Zt, math: Value) -> (Value, Value) {
         "review-plan",
     );
     if let Some(job) = review["jobs"].as_array().and_then(|jobs| jobs.first()) {
-        std::fs::write(review_answer_path(job), "{\"ok\":true}").expect("write the review answer");
+        std::fs::write(review_answer_path(job), json!({"ok":true,"binding":job["binding"]}).to_string()).expect("write the review answer");
     }
     let readiness = ok_json(
         &zt.digest(&["term-cards", "-Step", "review-plan", "-Staging", stage]),
@@ -681,7 +681,7 @@ fn three_row_book(zt: &Zt, mcp: &mut Mcp, second: Value) -> (tempfile::TempDir, 
         "review-plan",
     );
     for job in review["jobs"].as_array().into_iter().flatten() {
-        std::fs::write(review_answer_path(job), "{\"ok\":true}").expect("write the review answer");
+        std::fs::write(review_answer_path(job), json!({"ok":true,"binding":job["binding"]}).to_string()).expect("write the review answer");
     }
     ok_json(
         &zt.digest(&["term-cards", "-Step", "review-plan", "-Staging", stage]),

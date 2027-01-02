@@ -281,13 +281,14 @@ fn fingerprints(gui: &Gui) -> BTreeMap<String, String> {
 
 /// The archive state a read must leave exactly as it found it.
 fn state(gui: &Gui) -> Value {
+    let broken = gui.get("/api/broken"); // Warm the revision-bound count before reading overview.
     json!({
         "overview": gui.get("/api/overview"),
         "graph": gui.get("/api/graph"),
         "spreads": gui.get("/api/spreads"),
         "register_agent": gui.get("/api/register?ws=agent"),
         "register_human": gui.get("/api/register?ws=human"),
-        "broken": gui.get("/api/broken"),
+        "broken": broken,
     })
 }
 

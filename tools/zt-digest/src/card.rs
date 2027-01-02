@@ -828,21 +828,21 @@ fn known_addresses_for_revision(
     load: impl FnOnce() -> Result<Vec<String>>,
 ) -> Result<Value> {
     let pointer = known_addresses_revision_path(shared, archive_id, revision)?;
-    if let Ok(mut cached) = util::read_json(&pointer)
-        && let Some(evidence) = cached.get_mut("evidence").map(Value::take)
-    {
+    if pointer.try_exists()? {
+        let mut cached = util::read_json(&pointer).context("invalid known_addresses revision pointer")?;
+        let evidence = cached.get_mut("evidence").map(Value::take)
+            .context("missing known_addresses revision evidence")?;
         let in_shared = evidence["sha256"].as_str().zip(evidence["path"].as_str()).is_some_and(|(sha, path)| {
             sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
                 && shared.canonicalize().is_ok_and(|shared| {
                     shared.join(format!("known-addresses-{sha}.txt")).as_path() == Path::new(path)
                 })
         });
-        if in_shared && evidence["archive_id"] == archive_id
-            && evidence["observed_revision"].as_u64() == Some(revision)
-            && read_known_addresses(&evidence).is_ok()
-        {
-            return Ok(evidence);
-        }
+        anyhow::ensure!(in_shared && evidence["archive_id"] == archive_id
+            && evidence["observed_revision"].as_u64() == Some(revision),
+            "invalid known_addresses binding at {}", pointer.display());
+        read_known_addresses(&evidence)?;
+        return Ok(evidence);
     }
     freeze_known_addresses(shared, archive_id, revision, load()?)
 }
@@ -4757,13 +4757,19 @@ mod tests {
 
         let pointer = known_addresses_revision_path(&shared, "box", 42).unwrap();
         util::write_atomic(&pointer, &json!({"evidence":next}).to_string()).unwrap();
-        let refreshed = known_addresses_for_revision(&shared, "box", 42, || Ok(vec!["Other/1".into()])).unwrap();
-        assert_ne!(refreshed["sha256"], first["sha256"]);
-        assert_eq!(util::read_json(&pointer).unwrap()["evidence"], refreshed);
-
-        std::fs::write(refreshed["path"].as_str().unwrap(), "truncated").unwrap();
-        let repaired = known_addresses_for_revision(&shared, "box", 42, load).unwrap();
-        assert_eq!(repaired, first);
+        let refuse = || assert!(known_addresses_for_revision(&shared, "box", 42,
+            || panic!("corrupt evidence must not be regenerated")).is_err());
+        refuse();
+        for bad in ["not JSON", "{}"] {
+            std::fs::write(&pointer, bad).unwrap();
+            refuse();
+        }
+        util::write_atomic(&pointer, &json!({"evidence":first}).to_string()).unwrap();
+        let path = first["path"].as_str().unwrap();
+        std::fs::write(path, "truncated").unwrap();
+        refuse();
+        std::fs::remove_file(path).unwrap();
+        refuse();
     }
 
     #[test]

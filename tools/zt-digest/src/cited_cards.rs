@@ -135,7 +135,7 @@ fn read_book(staging: &str) -> Result<Book> {
         _ => pstr(&manifest, "source"),
     };
     let source = if cited["source_sha256"].is_string() {
-        cited::bound_source(&cited)?
+        cited::checked_source(&cited, &manifest)?
     } else {
         let bytes = std::fs::read(&source_path).with_context(|| format!("failed to read the source {source_path}"))?;
         String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}').to_string()

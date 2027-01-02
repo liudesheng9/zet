@@ -417,26 +417,19 @@ fn verified_audit_companions(source: &Path, report: &str) -> Result<Vec<(&'stati
     }
     let mut companions = Vec::new();
     let shared_addresses = audit::read_shared_addresses(&metadata)?.is_some();
-    for (name, field, required) in [
-        ("audit-faults.txt", "faults_sha256", true),
-        ("audit-cards.json", "cards_sha256", true),
-        ("audit-addresses.txt", "addresses_sha256", false),
+    for (name, field) in [
+        ("audit-faults.txt", "faults_sha256"),
+        ("audit-cards.json", "cards_sha256"),
+        ("audit-addresses.txt", "addresses_sha256"),
     ] {
-        if name == "audit-addresses.txt" && shared_addresses {
-            continue;
-        }
-        let expected = metadata["sidecars"].get(field);
-        if !required && expected.is_none() {
-            continue;
-        }
+        if name == "audit-addresses.txt" && shared_addresses { continue; }
+        let expected = metadata["sidecars"][field].as_str()
+            .with_context(|| format!("missing SHA-256 for audit sidecar {name}"))?;
         let path = source_dir.join(name);
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("missing or unreadable audit companion {}", path.display()))?;
-        if let Some(expected) = expected {
-            let actual = canon::sha256_hex(text.as_bytes());
-            if expected.as_str() != Some(actual.as_str()) {
-                bail!("audit companion SHA-256 mismatch for {}", path.display());
-            }
+        if expected != canon::sha256_hex(text.as_bytes()) {
+            bail!("audit companion SHA-256 mismatch for {}", path.display());
         }
         companions.push((name, text));
     }
@@ -1417,7 +1410,39 @@ fn run_refresh(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
 /// `shown` when a Card of the figures report names it (by its alt text `图 III` or `图 ` + a label),
 /// `outside` for decorative logos or images outside the digested range, or `unmatched` with a reason.
 /// The prepared figures file and the stage's own report supply the evidence.
-fn figures_coverage(recognized: &[Value], report: &Value) -> Vec<Value> {
+pub(crate) fn figures_coverage(recognized: &[Value], report: &Value) -> Result<Vec<Value>> {
+    let mut names = BTreeSet::new();
+    let mut counts = BTreeMap::new();
+    for figure in recognized {
+        let name = must(figure, "name")?;
+        if !names.insert(name.clone()) { bail!("duplicate prepared figure reference {name}"); }
+        *counts.entry(ps::s(&figure["sha256"])).or_insert(0usize) += 1;
+    }
+    if let Some(rows) = report.get("reference_classifications") {
+        let mut by_name = BTreeMap::new();
+        for row in rows.as_array().context("expected reference_classifications array")? {
+            let name = must(row, "ref")?;
+            if !names.contains(&name) || by_name.insert(name.clone(), row).is_some() {
+                bail!("unknown or duplicate figure classification {name}");
+            }
+        }
+        return recognized.iter().map(|figure| {
+            let name = must(figure, "name")?;
+            let row = by_name.get(&name).with_context(|| format!("missing figure classification {name}"))?;
+            if row.get("sha256") != figure.get("sha256") || row["sha256"].as_str().is_none_or(str::is_empty) {
+                bail!("changed SHA-256 for figure {name}");
+            }
+            let reason = must(row, "reason")?;
+            match (row["outcome"].as_str(), reason.as_str()) {
+                (Some("shown"), "card_image") => Ok(json!({"ref":name, "outcome":"shown",
+                    "path":figure["path"], "sha256":figure["sha256"]})),
+                (Some("outside"), "decorative_logo") if crate::figures::is_decorative_logo_value(figure) => Ok((*row).clone()),
+                (Some("outside"), "outside_digested_range") | (Some("unmatched"), "no_matching_card") => Ok((*row).clone()),
+                _ => bail!("invalid figure classification for {name}"),
+            }
+        }).collect();
+    }
+
     // A figure some Card of the book already shows, and one outside the digested range, as the stage's
     // report lists them by sha256 (ebrill2001modern: four figures reported unmatched, three of them shown).
     let already: BTreeSet<String> = ps::ps_items(&report["shown"]).iter().map(ps::s).collect();
@@ -1426,7 +1451,7 @@ fn figures_coverage(recognized: &[Value], report: &Value) -> Vec<Value> {
         .into_iter()
         .flat_map(|card| ps::ps_items(&card["figures"]).into_iter().map(|label| ps::s(&label).trim().to_string()))
         .collect();
-    recognized
+    Ok(recognized
         .iter()
         .map(|figure| {
             let mut names: Vec<String> = Vec::new();
@@ -1438,12 +1463,12 @@ fn figures_coverage(recognized: &[Value], report: &Value) -> Vec<Value> {
                 names.push(format!("图 {}", ps::s(&label).trim()));
             }
             let sha = ps::s(&figure["sha256"]);
-            let is_shown = names.iter().any(|name| shown.contains(name)) || already.contains(&sha);
+            let is_shown = names.iter().any(|name| shown.contains(name)) || (counts[&sha] == 1 && already.contains(&sha));
             if is_shown {
                 json!({"ref": figure["name"], "outcome": "shown", "path": figure["path"], "sha256": figure["sha256"]})
             } else if crate::figures::is_decorative_logo_value(figure) {
                 json!({"ref": figure["name"], "outcome": "outside", "reason": "decorative_logo"})
-            } else if outside.contains(&sha) {
+            } else if counts[&sha] == 1 && outside.contains(&sha) {
                 json!({"ref": figure["name"], "outcome": "outside", "reason": "the image lies outside the digested range of the source"})
             } else {
                 json!({
@@ -1453,7 +1478,7 @@ fn figures_coverage(recognized: &[Value], report: &Value) -> Vec<Value> {
                 })
             }
         })
-        .collect()
+        .collect())
 }
 
 /// The Bridge coverage: every proposal of the report once, `accepted` when the apply state of this report
@@ -1651,7 +1676,7 @@ fn run_stage(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
                     let prepared = util::read_json(must(&p.contract["artifacts"]["figures_file"], "path")?)?;
                     let recognized = ps::ps_items(&prepared["figures"]);
                     let report = util::read_json(&a.report).context("the figures report is not readable")?;
-                    figures_coverage(&recognized, &report)
+                    figures_coverage(&recognized, &report)?
                 }
                 // The ledger checks each rewritten Theory Card against its dependency order and members.
                 "theory" => {
@@ -1817,6 +1842,7 @@ fn retained_scheduling_audit(
         return None;
     }
     let report: Value = serde_json::from_slice(&report).ok()?;
+    if report["profile"] != "book_validation" { return None; }
     if plan["graph_revision"] != report["archive_revision"] || plan["audit"]["graph_revision"] != report["archive_revision"] {
         return None;
     }
@@ -1853,7 +1879,7 @@ fn scheduling_computation(plan: &Value) -> Result<Option<audit::RetainedBookComp
     let report = canon::parse_json(&text).context("invalid retained scheduling audit")?;
     let computation = audit::RetainedBookComputation::read(&path, &report)?;
     if plan["graph_revision"] != report["archive_revision"] || plan["audit"]["graph_revision"] != report["archive_revision"] {
-        return Ok(None);
+        bail!("retained scheduling audit revision mismatch");
     }
     Ok(computation)
 }
@@ -1926,8 +1952,40 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     let key = must(&p.contract, "citation_key")?;
     // Validate bound artifacts before considering any of the semantic reuse predicates. A
     // failed integrity check is an error even when a current input would force a fresh audit.
-    let retained = if a.report.trim().is_empty() { scheduling_computation(&plan)? } else { None };
-    let reusable = if retained.as_ref().is_some_and(|old| old.reuse_eligible) {
+    let check_revision = |final_report: &Value| -> Result<u64> {
+        let final_revision = final_report["archive_revision"].as_u64()
+            .context("the final audit report omitted its archive revision")?;
+        if changed > 0 && final_revision <= plan_revision {
+            bail!(
+                "the final audit describes graph revision {final_revision}, which is not after the corrections and refreshes of revision {plan_revision}: a stale report can never be the final audit (R300)"
+            );
+        }
+        if changed == 0 && final_revision < plan_revision {
+            bail!("the final audit describes graph revision {final_revision}, older than the scheduling audit's {plan_revision}");
+        }
+        if final_revision < changes["graph_revision"].as_u64().context("missing correction revision")? {
+            bail!("the final audit precedes the correction revision");
+        }
+        Ok(final_revision)
+    };
+    let supplied = if a.report.trim().is_empty() { None } else {
+        let path = std::fs::canonicalize(&a.report)
+            .with_context(|| format!("the final audit report {} does not exist", a.report))?;
+        let report = util::read_json(&path)?;
+        check_revision(&report)?;
+        if report["profile"] != "book_validation" || report["scope"] != key
+            || report["complete"] != true || report["skip_models"] != false {
+            bail!("supplied final audit must be a complete book-validation report for {key} including models");
+        }
+        audit::RetainedBookComputation::read(&path, &report)?
+            .context("supplied final audit requires an effective input certificate")?;
+        Some(report)
+    };
+    let retained = scheduling_computation(&plan)?;
+    if plan["graph_revision"] != plan["audit"]["graph_revision"] || plan_revision == 0 || scheduled_revision <= 0 {
+        bail!("invalid scheduling audit revision");
+    }
+    let reusable = if supplied.is_none() && retained.as_ref().is_some_and(|old| old.reuse_eligible) {
         retained_scheduling_audit(p, zt, &plan, &key, changed)
             .filter(|_| retained.as_ref().is_some_and(|old| old.matches_staging(&p.out)))
     } else {
@@ -1947,12 +2005,12 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     } else {
         false
     };
-    let private_audit = (legacy_reference && reusable.is_none())
+    let private_audit = (supplied.is_some() || (legacy_reference && reusable.is_none()))
         .then(|| tempfile::tempdir_in(p.out.join("finalize"))).transpose()?;
     let reused = reusable.is_some();
     let report_path = if let Some(path) = reusable {
         path
-    } else if a.report.trim().is_empty() {
+    } else {
         let dir = private_audit.as_ref().map_or(latest_dir.as_path(), tempfile::TempDir::path);
         let params = audit::Params {
             citation_key: key.clone(),
@@ -1970,27 +2028,26 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
             run_report: String::new(),
             task_sheet: String::new(),
         };
-        let candidate = retained.as_ref().filter(|_| changed == 0 && branch != "fix");
+        let candidate = retained.as_ref().filter(|_| supplied.is_none() && changed == 0 && branch != "fix");
         audit::run_rereading_in_staging(zt, &params, &p.out, candidate, &mut |line| {
             let _ = util::print_line(line);
         })?;
         std::fs::canonicalize(dir.join("audit.json"))?
-    } else {
-        std::fs::canonicalize(&a.report)
-            .with_context(|| format!("the final audit report {} does not exist", a.report))?
     };
     let report_text = std::fs::read_to_string(&report_path)?;
     let final_report: Value = serde_json::from_str(report_text.trim_start_matches('\u{feff}'))
         .context("invalid final audit JSON")?;
-    let final_revision = final_report["archive_revision"].as_u64()
-        .context("the final audit report omitted its archive revision")?;
-    if changed > 0 && final_revision <= plan_revision {
-        bail!(
-            "the final audit describes graph revision {final_revision}, which is not after the corrections and refreshes of revision {plan_revision}: a stale report can never be the final audit (R300)"
-        );
-    }
-    if changed == 0 && final_revision < plan_revision {
-        bail!("the final audit describes graph revision {final_revision}, older than the scheduling audit's {plan_revision}");
+    let final_revision = check_revision(&final_report)?;
+    if let Some(given) = &supplied {
+        // A caller can author both a certificate and its payload. Only the native
+        // reread is publishable. Require the supplied evidence to agree with it.
+        for field in ["archive_identity", "reset_gen", "archive_revision", "scope", "profile",
+            "complete", "skip_models", "orphan_targets", "gate", "limits", "coverage_inputs",
+            "effective_input_certificate", "sidecars", "attested_at_revision"] {
+            if given.get(field) != final_report.get(field) {
+                bail!("supplied final audit disagrees with current {field}");
+            }
+        }
     }
     let scope = final_audit_scope(&final_report, &changes, scheduled_revision);
     let immutable_report = if reused {
@@ -2004,6 +2061,19 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
     };
     let mut artifacts = BTreeMap::new();
     artifacts.insert("report".to_string(), immutable_report.clone());
+    if std::fs::read(&immutable_report)? != report_text.as_bytes() {
+        bail!("the retained final audit changed before publication");
+    }
+    let closing = audit::RetainedBookComputation::read(&immutable_report, &final_report)?
+        .context("missing publication certificate")?;
+    if !closing.matches_staging(&p.out) {
+        bail!("final audit staging changed before publication");
+    }
+    let live = zt.archive_view()?;
+    if live["archive_identity"] != final_report["archive_identity"] || live["archive_revision"] != final_revision
+        || live["check_contract"] != final_report["gate"] || live["reset_gen"] != final_report["reset_gen"] {
+        bail!("final audit archive or checker changed before publication");
+    }
     let published = complete_publication(p, zt, "audit", scope, &artifacts, &[])?;
     let bound_path = PathBuf::from(must(&published["artifacts"]["report"], "path")?);
     let mut audit_entry = final_audit_entry(&published, final_revision, reused && bound_path == report_path)?;
@@ -2012,7 +2082,12 @@ fn run_final(p: &Prepared, zt: &mut Zt, a: &Params) -> Result<Value> {
         bail!("the final audit bound by the ledger failed its SHA-256 check");
     }
     let bound_report = canon::parse_json(&bound_text)?;
-    if bound_path != immutable_report && bound_report.get("effective_input_certificate").is_some() {
+    if bound_report["effective_input_certificate"] != final_report["effective_input_certificate"]
+        || bound_report["archive_identity"] != final_report["archive_identity"]
+        || bound_report["gate"] != final_report["gate"] || bound_report["profile"] != "book_validation" {
+        bail!("the final audit bound by the ledger differs from the attested computation");
+    }
+    if bound_path != immutable_report {
         verified_audit_companions(&bound_path, &bound_text)?;
     }
     let reused_book = audit_entry["reused_scheduling_audit"] != true && bound_report["reused_book_computation"] == true;
@@ -2412,7 +2487,7 @@ mod stage_tests {
             json!({"name":"d.jpg","labels":["IV"],"alt":"图 IV","path":"p/d.jpg","sha256":"dd"}),
         ];
         let report = json!({"cards":[{"figures":["图 III"]},{"figures":["图 VI"]}]});
-        let coverage = figures_coverage(&recognized, &report);
+        let coverage = figures_coverage(&recognized, &report).unwrap();
         assert_eq!(coverage[0], json!({"ref":"a.jpg","outcome":"shown","path":"p/a.jpg","sha256":"aa"}));
         assert_eq!(coverage[1]["outcome"], json!("shown"));
         assert_eq!(coverage[2]["outcome"], json!("unmatched"));
@@ -2422,11 +2497,31 @@ mod stage_tests {
         // ebrill2001modern: a figure a Card already shows is shown, and one outside the digested range is
         // not a gap, whatever its labels.
         let report = json!({"cards":[], "shown":["cc","dd"], "outside":["bb"]});
-        let coverage = figures_coverage(&recognized, &report);
+        let coverage = figures_coverage(&recognized, &report).unwrap();
         assert_eq!(coverage[0]["outcome"], json!("unmatched"));
         assert_eq!(coverage[1], json!({"ref":"b.jpg","outcome":"outside","reason":"the image lies outside the digested range of the source"}));
         assert_eq!(coverage[2]["outcome"], json!("shown"));
         assert_eq!(coverage[3]["outcome"], json!("shown"));
+    }
+
+    #[test]
+    fn figure_report_binds_names_even_with_identical_bytes() {
+        let recognized = vec![
+            json!({"name":"mark","sha256":"a","labels":[],
+                "explanation":{"kind":"logo","image_sha256":"a","explanation":"Mark"}}),
+            json!({"name":"plot","sha256":"a","labels":["IV"]}),
+        ];
+        let report = json!({"outside":["a"],"reference_classifications":[
+            {"ref":"plot","sha256":"a","outcome":"unmatched","reason":"no_matching_card"},
+            {"ref":"mark","sha256":"a","outcome":"outside","reason":"decorative_logo"}
+        ]});
+        let rows = figures_coverage(&recognized, &report).unwrap();
+        assert_eq!(rows[1]["outcome"], "unmatched");
+        for (key, value) in [("ref","mark"), ("ref","unknown"), ("sha256","b"), ("reason","decorative_logo")] {
+            let mut bad = report.clone();
+            bad["reference_classifications"][0][key] = json!(value);
+            assert!(figures_coverage(&recognized, &bad).is_err());
+        }
     }
 
     #[test]
@@ -2444,7 +2539,7 @@ mod stage_tests {
             }}),
         ];
         let report = json!({"shown":["dd"],"outside":["aa","dd"]});
-        let coverage = figures_coverage(&recognized, &report);
+        let coverage = figures_coverage(&recognized, &report).unwrap();
         assert_eq!(coverage.len(), recognized.len());
         for (entry, figure) in coverage.iter().zip(&recognized) {
             assert_eq!(entry["ref"], figure["name"]);
@@ -2528,7 +2623,13 @@ mod tests {
     fn published_audits_retain_both_companions_and_refuse_missing_evidence() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("audit.json");
-        let report = r#"{"archive_revision":42,"complete":true}"#;
+        let text = json!({"archive_revision":42,"complete":true,"sidecars":{
+            "faults_sha256":crate::canon::sha256_hex(b"K/1 R2 a fault\n"),
+            "cards_sha256":crate::canon::sha256_hex(b"[]"),
+            "addresses_sha256":crate::canon::sha256_hex(b"K/1\n")
+        }}).to_string();
+        let report = text.as_str();
+        std::fs::write(dir.path().join("audit-addresses.txt"), "K/1\n").unwrap();
         let faults = dir.path().join("audit-faults.txt");
         let cards = dir.path().join("audit-cards.json");
         std::fs::write(&source, report).unwrap();

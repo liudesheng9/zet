@@ -69,6 +69,8 @@ pub(crate) struct Figure {
     pub line: String,
     /// Where the image first appears in the book's text (0, 1, …); an image the text never holds sorts last.
     pub position: usize,
+    // Only needed while attaching images that have multiple source references.
+    pub(crate) shared_bytes: bool,
 }
 
 /// `Get-FigureImageName`: the file name an image line refers to, or None for a line that is not
@@ -515,11 +517,14 @@ fn read_book(zt: &mut Zt, key: &str) -> Result<Vec<BookCard>> {
 /// label and image: a figure of several panels (图 1.1 as two maps) names every panel under its label, in order.
 /// The attach step had kept one image per label, the first by file path (a hash), so later panels were lost.
 fn attach_order(figures: &CiMap<Figure>) -> (Vec<(Figure, Vec<Mention>)>, Vec<(String, usize)>) {
+    let counts = reference_counts(figures);
     let mut ordered: Vec<(Figure, Vec<Mention>)> = figures
         .iter()
         .map(|(_, f)| {
             let patterns = f.labels.iter().map(|l| Mention::new(l)).collect();
-            (f.clone(), patterns)
+            let mut figure = f.clone();
+            figure.shared_bytes = counts[&s(&f.sha256)] > 1;
+            (figure, patterns)
         })
         .collect();
     ps::ps_sort(&mut ordered, |a, b| a.0.position.cmp(&b.0.position).then_with(|| ps::culture_cmp(&s(&a.0.path), &s(&b.0.path))));
@@ -612,14 +617,14 @@ fn add_figures(card: &Card, by_label: &[(String, usize)], figures: &[(Figure, Ve
     }
     let mut after: HashMap<i64, Vec<String>> = HashMap::new();
     let mut added: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen = HashSet::new();
     for (_, at_figure) in by_label {
         let (figure, patterns) = &figures[*at_figure];
         let sha = s(&figure.sha256);
-        if !seen.insert(sha.clone()) {
+        if !seen.insert((sha.clone(), &figure.alt)) {
             continue;
         }
-        if body.contains(&format!("artifact:{sha}")) {
+        if shows_reference(body, figure, &format!("artifact:{sha}"), figure.shared_bytes) {
             continue;
         }
         let named = |t: &str| patterns.iter().any(|p| p.is_in(t));
@@ -959,41 +964,58 @@ fn updated_bodies<'a>(
     bodies
 }
 
-/// Shown artifacts, outside artifacts, and the explicit dispositions of unshown decorative logos.
+fn reference_counts(figures: &CiMap<Figure>) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for (_, figure) in figures.iter() {
+        *counts.entry(s(&figure.sha256)).or_insert(0usize) += 1;
+    }
+    counts
+}
+
+fn shows_reference(body: &str, figure: &Figure, artifact: &str, shared: bool) -> bool {
+    if !body.contains(artifact) { return false; }
+    !shared || ((!figure.alt.is_empty() || figure.labels.is_empty())
+        && body.contains(&format!("![{}]({artifact})", figure.alt)))
+        || figure.labels.iter().any(|label| body.contains(&format!("![图 {label}]({artifact})")))
+}
+
+/// Legacy SHA lists and the authoritative disposition of each source reference.
 fn figure_presence(
     figures: &CiMap<Figure>,
     bodies: &HashMap<&str, &str>,
     digested: Option<&str>,
-) -> (Vec<String>, Vec<String>, Vec<Value>) {
+) -> (Vec<String>, Vec<String>, Vec<Value>, Vec<Value>) {
     let mut shown = Vec::new();
     let mut outside = Vec::new();
     let mut logos = Vec::new();
+    let mut references = Vec::new();
+    let counts = reference_counts(figures);
     let mut classified = HashSet::new();
-    for (_, figure) in figures.iter() {
+    for (name, figure) in figures.iter() {
         let sha = s(&figure.sha256);
-        if sha.is_empty() {
-            continue;
-        }
         let artifact = format!("artifact:{sha}");
-        if bodies.values().any(|body| body.contains(&artifact)) {
-            shown.push(sha);
-        } else {
-            if digested.is_some_and(|text| !text.contains(&artifact)) {
+        // The bytes alone cannot tell a publisher mark from a labelled use of it.
+        let visible = !sha.is_empty() && bodies.values().any(|body| {
+            shows_reference(body, figure, &artifact, counts[&sha] > 1)
+        });
+        let (outcome, reason) = if visible {
+            shown.push(sha.clone());
+            ("shown", "card_image")
+        } else if is_decorative_logo(figure) {
+            if classified.insert(sha.clone()) {
                 outside.push(sha.clone());
+                logos.push(json!({"sha256":sha,"outcome":"outside","reason":"decorative_logo"}));
             }
-            if is_decorative_logo(figure) && classified.insert(sha.clone()) {
-                logos.push(sha);
-            }
-        }
-    }
-    let mut outside_shas: HashSet<_> = outside.iter().cloned().collect();
-    let classifications = logos.into_iter().map(|sha| {
-        if outside_shas.insert(sha.clone()) {
+            ("outside", "decorative_logo")
+        } else if !sha.is_empty() && digested.is_some_and(|text| !text.contains(&artifact)) {
             outside.push(sha.clone());
-        }
-        json!({"sha256":sha,"outcome":"outside","reason":"decorative_logo"})
-    }).collect();
-    (shown, outside, classifications)
+            ("outside", "outside_digested_range")
+        } else {
+            ("unmatched", "no_matching_card")
+        };
+        references.push(json!({"ref":name,"sha256":figure.sha256,"outcome":outcome,"reason":reason}));
+    }
+    (shown, outside, logos, references)
 }
 
 /// `zt-digest figures` (attach-figures.ps1).
@@ -1038,14 +1060,19 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     if !figures_file.is_empty() {
         let listed = ps::parse_json(&util::read_text(&figures_file)?)?;
         for (index, f) in ps::each(&listed["figures"]).into_iter().enumerate() {
+            let name = s(&f["name"]);
+            if name.trim().is_empty() || figures.contains(&name) {
+                bail!("missing or duplicate prepared figure reference: {name}");
+            }
             figures.insert(
-                &s(&f["name"]),
+                &name,
                 Figure {
                     sha256: f["sha256"].clone(),
                     path: f["path"].clone(),
                     explanation: f["explanation"].clone(),
                     cite: if is_decorative_logo_value(f) { String::new() } else { s(&f["cite"]) },
                     stored: String::new(),
+                    shared_bytes: false,
                     labels: ps::ps_items(&f["labels"]).iter().map(s).collect(),
                     alt: s(&f["alt"]),
                     line: s(&f["line"]),
@@ -1107,10 +1134,10 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     // attach), and which lie outside the digested range: the stage publication counts neither as a gap.
     let bodies = updated_bodies(&cards, plan.iter().chain(root_change.iter()));
     let digested = if staging.is_empty() { None } else { util::read_text(ps::join_path(&staging, "book.zh.md")).ok() };
-    let (already, outside, classifications) = figure_presence(&figures, &bodies, digested.as_deref());
+    let (already, outside, classifications, references) = figure_presence(&figures, &bodies, digested.as_deref());
     if !report.is_empty() {
         let value = json!({ "citation_key": key, "file_id": file_id, "cards": plan, "literature": root_change,
-            "shown": already, "outside": outside, "classifications": classifications });
+            "shown": already, "outside": outside, "classifications": classifications, "reference_classifications":references });
         std::fs::write(&report, ps::json_pretty(&value)).with_context(|| format!("failed to write {report}"))?;
     }
     let labelled = figures.iter().filter(|(_, f)| !f.labels.is_empty()).count();
@@ -1199,12 +1226,39 @@ mod tests {
         }
         let bodies = HashMap::from([("K/1", "图 1.1 ![图 1.1](artifact:aa)"), ("K/1|a", "planned ![图 2](artifact:bb)")]);
         let digested = "![](artifact:aa)\n![](artifact:bb)\n![](artifact:dd)";
-        let (shown, outside, classifications) = figure_presence(&figures, &bodies, Some(digested));
+        let (shown, outside, classifications, _) = figure_presence(&figures, &bodies, Some(digested));
         assert_eq!(shown, vec!["aa", "bb"]);
         assert_eq!(outside, vec!["cc"], "the barcode after the end heading is outside; the unshown in-range figure is not");
         assert!(classifications.is_empty());
-        let (_, unknown, _) = figure_presence(&figures, &bodies, None);
+        let (_, unknown, _, _) = figure_presence(&figures, &bodies, None);
         assert!(unknown.is_empty(), "with no digested text nothing is called outside");
+    }
+
+    #[test]
+    fn shared_image_bytes_do_not_merge_a_logo_and_a_printed_figure() {
+        let mut figures = CiMap::new();
+        let mut mark = Figure {
+            sha256: json!("aa"),
+            explanation: json!({"image_sha256":"aa","kind":"logo","explanation":"Publisher mark."}),
+            ..Figure::default()
+        };
+        figures.insert("logo.jpg", mark.clone());
+        mark.labels.push("IV".into());
+        mark.alt = "图 IV".into();
+        mark.line = "![图 IV](artifact:aa)".into();
+        figures.insert("chart.jpg", mark);
+        let (ordered, by_label) = attach_order(&figures);
+        let card = Card { address: "K/1".into(), title: "示例".into(),
+            body: "图 IV 给出结果。\n\n![](artifact:aa)".into(), text: String::new() };
+        let (body, added) = add_figures(&card, &by_label, &ordered, &HashSet::new()).unwrap();
+        assert_eq!(added, ["图 IV"]);
+        assert!(body.contains("![图 IV](artifact:aa)"));
+        for (body, logo, chart) in [("", "outside", "unmatched"), ("![图 IV](artifact:aa)", "outside", "shown"),
+            ("![](artifact:aa)", "shown", "unmatched")] {
+            let (_, _, _, rows) = figure_presence(&figures, &HashMap::from([("B", body)]), None);
+            assert_eq!(rows[0]["outcome"], logo);
+            assert_eq!(rows[1]["outcome"], chart);
+        }
     }
 
     #[test]
@@ -1219,7 +1273,7 @@ mod tests {
         }
         let bodies = HashMap::from([("K/1", "![](artifact:bb)")]);
         for digested in [None, Some("![](artifact:aa)\n![](artifact:bb)")] {
-            let (shown, outside, classifications) = figure_presence(&figures, &bodies, digested);
+            let (shown, outside, classifications, _) = figure_presence(&figures, &bodies, digested);
             assert_eq!(shown, ["bb"]);
             assert_eq!(outside, ["aa"]);
             assert_eq!(classifications, [json!({"sha256":"aa","outcome":"outside","reason":"decorative_logo"})]);
@@ -1306,7 +1360,7 @@ mod tests {
         assert_eq!(updated, fresh);
         let presence = figure_presence(&figures, &updated, digested);
         assert_eq!(presence, figure_presence(&figures, &fresh, digested));
-        assert_eq!(presence, (["root", "anchor", "new"].map(str::to_owned).to_vec(), vec!["outside".to_owned()], vec![]));
+        assert_eq!((presence.0, presence.1, presence.2), (["root", "anchor", "new"].map(str::to_owned).to_vec(), vec!["outside".to_owned()], vec![]));
     }
 
     #[test]

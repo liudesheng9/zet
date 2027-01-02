@@ -413,6 +413,10 @@ impl Bridge {
 
     /// `Load-Published`.
     pub(super) fn load_published(&self) -> Result<Value> {
+        self.load_published_with_plan(None)
+    }
+
+    pub(super) fn load_published_with_plan(&self, plan: Option<&Value>) -> Result<Value> {
         if self.pointer_has_plan && self.proposal_file.is_empty() {
             return Err(refuse("Bridge current generation has no published report"));
         }
@@ -427,7 +431,8 @@ impl Bridge {
         if !self.pointer_plan_id.is_empty() && value["plan_id"] != self.pointer_plan_id {
             return Err(refuse("mismatched Bridge generation: report plan_id differs from current.json"));
         }
-        if self.pointer_has_plan && value["plan_id"] != self.load_plan()?["plan_id"] {
+        let loaded = (self.pointer_has_plan && plan.is_none()).then(|| self.load_plan()).transpose()?;
+        if self.pointer_has_plan && plan.or(loaded.as_deref()).is_none_or(|p| value["plan_id"] != p["plan_id"]) {
             return Err(refuse("mismatched Bridge generation: report belongs to a different plan"));
         }
         Ok(value)
@@ -521,15 +526,15 @@ impl Bridge {
     }
 
     pub(super) fn report_history_entry(&self) -> Result<Value> {
-        let published = self.load_published()?;
+        let plan = ps::exists(&self.plan_file).then(|| self.load_plan()).transpose()?;
+        let published = self.load_published_with_plan(plan.as_deref())?;
         let path = self.immutable_report_path(&published)?;
         let state = self.get_state(&published)?;
         if !ps::exists(&self.state_path(&published)) {
             self.save_state(&published, &state)?;
         }
         let plan_id = field_of(&published, "plan_id");
-        let plan_path = if ps::exists(&self.plan_file) {
-            let plan = self.load_plan()?;
+        let plan_path = if let Some(plan) = plan {
             if plan["plan_id"] != published["plan_id"] {
                 return Err(refuse("Bridge report history does not match its plan"));
             }

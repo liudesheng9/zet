@@ -193,6 +193,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "empirical-tables-index-v1",
     "formal-authored-base-v1",
     "cited-completeness-v1",
+    "cited-absence-verification-v1",
     "bridge-v3-projection-v1",
 ];
 
@@ -408,6 +409,7 @@ mod version_tests {
             "empirical-tables-index-v1",
             "formal-authored-base-v1",
             "cited-completeness-v1",
+            "cited-absence-verification-v1",
             "bridge-v3-projection-v1",
         ] {
             assert!(capabilities.iter().any(|capability| capability == required), "{required}: {version}");

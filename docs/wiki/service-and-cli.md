@@ -312,6 +312,10 @@ Location helpers (all pure except where a `conn` is taken):
 | `location_exists`, `citation_key_exists`, `target_exists` | Existence checks. |
 | `next_topic_location`, `next_topic_id`, `bump_next_topic_id` | Topic numbering. |
 
+### Digest read contracts
+
+Inspect the negotiated MCP experimental objects `ztCompactResults`, `ztRestrictedBatch` and `ztCorpusExport` before relying on each feature. A v2 `export_corpus` cursor is opaque and valid only for the same archive, profile and revision. The first request counts the profile and subsequent pages use indexed row-ID bounds. A failed continuation requires a fresh first page. `book_card_audit_inputs` returns one snapshot of the book or declared group with the context used by the Card checker. Use `zt-digest version` to check for `cited-absence-verification-v1` before allowing the cached no-bibliography path.
+
 ## Behaviour
 
 `validate_card_text` refuses a newly authored body/title combination whose first nonblank body line repeats its Card title. The check runs after the legitimate envelope is parsed and is shared by ordinary, GUI/terminal and identified writes. An unchanged legacy authored title/body may survive an unrelated type/metadata update; a new bad content edit is refused. The ordinary transaction and identified batch roll back their prior writes/allocation on this error. The guard does not remove old text or rewrite repeated Chinese characters. The GUI boundary is public too: `tests/cli_service.rs` `gui_serves_a_token_guarded_api_backed_by_the_same_card_rules` sends `/api/create` and `/api/edit` a body that repeats its own title, gets HTTP 400 with `duplicate leading title`, and sees no allocated address or changed Card. S02 (#144) keeps this allowance out of the checker's legacy ratchet: it is a storage envelope refusal, so the ratchet can never inherit it, and the unit test `the_leading_title_allowance_follows_the_authored_change` in `src/main.rs` pins both sides — an unchanged old body survives a metadata edit, a real authored change is refused, a new Card is refused, and multiple `<!-- zt:reverse-links -->` markers keep their refusal either way. The checker's structured diagnostics and `before` bundle are described in [zt-check](zt-check.md#structured-diagnostics-and-the-legacy-ratchet-s02); S04 (#146) calls the same ratchet inside the write transaction (`gate::check_proposed`, above).
@@ -870,6 +874,8 @@ Gaps:
 - **Case:** a Citation key is unique case-insensitively but found case-sensitively; `[[deletelit]]` does not reach `DeleteLit`.
 
 ## Change history
+
+- `2027-01-01` — Documented digest read contracts.
 
 - `2026-12-25` — Added the Artifact CLI and MCP path policy to the command catalogue. Dumps stage verified blobs and source records under the shared Artifact lock. Portable exports can embed local images offline.
 

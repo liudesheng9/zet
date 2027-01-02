@@ -346,14 +346,13 @@ $env:TS_REBIND = '1'
 $null = Step (@('-Step', 'finish') + $common)
 Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: a verdict from before this review round is never carried over'
 
-# The full draft/render hash pair is also an explicit row identity.
+# Draft/render hashes alone omit the plan and source.
 $env:TS_REBIND = 'check_file'
 Set-Content -LiteralPath $oldAnswer -Value (@{
     ok = $true; draft_sha256 = ('cccc0000' + ('c' * 56)); render_sha256 = ('dddd0000' + ('d' * 56))
 } | ConvertTo-Json -Compress) -Encoding utf8
 $null = Step (@('-Step', 'finish') + $common)
-Assert (Test-Path -LiteralPath $newAnswer) 'finish: full draft and render hashes from the native check bind a verdict without a binding field'
-Remove-Item -LiteralPath $newAnswer
+Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: two hashes cannot replace a full binding'
 $env:TS_REBIND = '1'
 Set-Content -LiteralPath $oldAnswer -Value (@{
     ok = $true; binding = $rowBinding; draft_sha256 = ('cccc0000' + ('c' * 56)); render_sha256 = ('f' * 64)
@@ -383,7 +382,20 @@ Set-Content -LiteralPath $oldAnswer -Value (@{ ok = $true; binding = $rowBinding
 Set-Content -LiteralPath $newAnswer -Value '{"ok":true}' -Encoding utf8
 $null = Step (@('-Step', 'finish') + $common)
 $env:TS_REBIND = ''
-Assert ((Get-Content -LiteralPath $newAnswer -Raw).Trim() -ceq '{"ok":true}') 'finish: a legacy independent approval at the exact current answer path is preserved'
+Assert ((Get-Content -Raw $newAnswer | ConvertFrom-Json).binding -eq $rowBinding) 'finish: bare answer replaced by bound approval'
+$env:TS_REBIND = '1'
+Set-Content $newAnswer (@{ ok = $false; binding = $rowBinding; faults = @(@{ what = 'wrong' }) } | ConvertTo-Json -Depth 4)
+$null = Step (@('-Step', 'finish') + $common)
+Assert ((Get-Content -Raw $newAnswer | ConvertFrom-Json).ok -eq $false) 'finish: current refusal survives'
+$other = Join-Path $answersDir 't001-r001-zz.json'
+Move-Item -LiteralPath $newAnswer -Destination $other
+$conflict = Step (@('-Step', 'finish') + $common)
+Assert ($conflict.json.ok -eq $false -and -not (Test-Path $newAnswer)) 'finish: conflicting bound verdicts refused'
+Set-Content $other (@{ ok = $true; binding = ('e' * 64) } | ConvertTo-Json)
+$null = Step (@('-Step', 'finish') + $common)
+Assert (Test-Path $newAnswer) 'finish: a newer stale verdict cannot hide a valid sibling-safe approval'
+Remove-Item -LiteralPath $other
+$env:TS_REBIND = ''
 Remove-Item -LiteralPath $oldAnswer, $newAnswer
 
 # 2c. B3: 4-digit Term row numbers (r1000+, e.g. mascolell1995microeconomic 1,266 terms) bind cleanly with job-prefixed `-self.json` filenames and two-way r100/r1000 isolation.

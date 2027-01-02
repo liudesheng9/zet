@@ -501,6 +501,10 @@ fn a_genuine_no_bibliography_source_records_scan_evidence_in_plan_and_apply() {
     }
     assert_eq!(cited_artifact(&staging, "apply.json")["applied"], true);
     assert!(merged_rows(&staging).is_empty());
+    let verify = ["cited", "-Step", "verify-absence", "-Staging", s];
+    assert_eq!(last_json(&zt.digest(&verify))["verified"], true);
+    std::fs::write(staging.join("book.md"), "changed").unwrap();
+    assert!(!zt.digest(&verify).status.success());
     assert_eq!(before, mcp.revision());
 }
 

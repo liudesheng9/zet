@@ -692,12 +692,25 @@ fn bundle_project(spec: &Value, out_dir: &Path) -> Result<Value> {
     let mut distinct: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut job_packets = Vec::new();
     let mut job_files = Vec::new();
+    // Pin one verified generation per work folder for this bundle only. A new
+    // invocation always reads and hashes the file even when length/mtime match.
+    let last_job: HashMap<_, _> = jobs.iter().enumerate().filter_map(|(i, job)| {
+        Some(((job["work"].as_str()?, job["book"].as_str()?), i))
+    }).collect();
+    let mut generations = HashMap::new();
     for (i, job) in jobs.iter().enumerate() {
         let required = |key: &str| job[key].as_str().filter(|value| !value.trim().is_empty())
             .with_context(|| format!("bundle job {} needs {key}", i + 1));
         let (book, work, id) = (required("book")?, required("work")?, required("job")?);
-        let bridge = Bridge::frozen_work(work, book)?;
-        let plan = bridge.load_plan()?;
+        let (bridge, plan) = match generations.entry((work, book)) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let bridge = Bridge::frozen_work(work, book)?;
+                let plan = bridge.load_plan()?;
+                entry.insert((bridge, plan))
+            }
+        };
+        let plan = plan.as_ref();
         let plan_id = field_of(&plan, "plan_id");
         if job.get("plan_id").is_some_and(|expected| expected != &json!(plan_id)) {
             return Err(refuse(format!("bundle job {book}/{id} plan_id does not match active plan `{plan_id}`")));
@@ -749,6 +762,7 @@ fn bundle_project(spec: &Value, out_dir: &Path) -> Result<Value> {
         let file = out_dir.join(format!("job-{:02}-{id}.md", i + 1));
         job_files.push(json!({"book":book, "work":bridge.work, "job":id, "plan_id":plan_id, "file":file, "bytes":packet.len()}));
         job_packets.push((file, packet));
+        if last_job[&(work, book)] == i { generations.remove(&(work, book)); }
     }
 
     let mut metadata = HashMap::new();
@@ -1010,6 +1024,7 @@ struct Corpus {
     fence: ReadFence,
     tree_count: usize,
     summaries: Vec<Value>,
+    sources_by_book: HashMap<String, Vec<usize>>,
     index: BookIndex,
     by_address: HashMap<String, usize>,
     eligible: HashSet<String>,
@@ -1028,6 +1043,7 @@ impl Corpus {
         let mut eligible = HashSet::new();
         let mut facets = HashSet::new();
         let mut adjacent: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut sources_by_book: HashMap<String, Vec<usize>> = HashMap::new();
         let mut texts = Vec::with_capacity(summaries.len());
         let mut relatedness = CompactRelatednessBuilder::default();
         for (i, card) in summaries.iter().enumerate() {
@@ -1040,6 +1056,10 @@ impl Corpus {
             }
             if truthy(get(card, "facet")) {
                 facets.insert(address.clone());
+            }
+            if card["workspace"] == "agent" && eligible.contains(&address) && !facets.contains(&address)
+                && let Some(book) = index.book_of.get(&address) {
+                sources_by_book.entry(book.clone()).or_default().push(i);
             }
             let folded_address = address.to_lowercase();
             for link in ps_items(get(card, "links")) {
@@ -1079,7 +1099,7 @@ impl Corpus {
                         .filter_map(|card| model_name(card["title"].as_str()?))),
                 &texts,
             )?,
-            fence, tree_count, summaries, index, by_address, eligible, facets, adjacent,
+            fence, tree_count, summaries, sources_by_book, index, by_address, eligible, facets, adjacent,
             terms_by_book, term_tables, term_cards, relatedness: relatedness.finish(80),
         })
     }
@@ -1790,7 +1810,7 @@ impl Bridge {
     fn plan_result(&self, plan: &Value) -> Result<Value> {
         let mut jobs: Vec<Value> = Vec::new();
         let resume_judges = if ps::exists(&self.proposal_file) {
-            let report = self.load_published()?;
+            let report = self.load_published_with_plan(Some(plan))?;
             report::judge_incomplete(&report) && !report::has_apply_journal(&self.get_state(&report)?)
         } else {
             true
@@ -1883,14 +1903,10 @@ impl Bridge {
         };
 
         let mut ordered = Vec::new();
-        for card in &corpus.summaries {
+        for &i in corpus.sources_by_book.get(&self.key).into_iter().flatten() {
+            let card = &corpus.summaries[i];
             let at = card["address"].as_str().unwrap_or_default();
-            if card["workspace"] != "agent" || corpus.index.book_of.get(at) != Some(&self.key)
-                || !corpus.eligible.contains(at) || corpus.facets.contains(at)
-                || (!renewal.is_null() && !renewal_sources.contains(at))
-            {
-                continue;
-            }
+            if !renewal.is_null() && !renewal_sources.contains(at) { continue; }
             let order = if math && renewal.is_null() {
                 let Some(rank) = priority.get(at).filter(|_| answer::unit_head(card)) else { continue };
                 format!("{rank:02}|{at}")
@@ -2258,9 +2274,11 @@ impl Bridge {
         }
         if self.step == "report" {
             let published = if ps::exists(&self.proposal_file) {
-                let report = self.load_published()?;
+                let plan = self.pointer_has_plan.then(|| self.load_plan()).transpose()?;
+                let report = self.load_published_with_plan(plan.as_deref())?;
                 if report::judge_incomplete(&report) && !report::has_apply_journal(&self.get_state(&report)?) {
-                    self.publish_report(self.load_plan()?.as_ref())?
+                    let plan = match plan { Some(plan) => plan, None => self.load_plan()? };
+                    self.publish_report(&plan)?
                 } else {
                     report
                 }

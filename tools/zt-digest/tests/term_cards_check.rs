@@ -428,10 +428,14 @@ fn the_term_drafts_become_ready_only_after_their_exact_review_and_never_publish(
     assert_eq!(said["jobs"][0]["skills"], json!(["asd-ste100-zh"]));
     assert_eq!(said["jobs"][0]["delete_after_collect"], true);
 
+    // The filename contains short hashes, never enough to authorize approval.
+    std::fs::write(review_answer_path(&said["jobs"][0]), r#"{"ok":true}"#).unwrap();
+    let unbound = zt.digest(&["term-cards", "-Step", "review-plan", "-Staging", stage]);
+    assert_eq!(ok_json(&unbound, "review-plan")["complete"], false);
     // A stand-in reviewer approves the exact draft.
     std::fs::write(
         review_answer_path(&said["jobs"][0]),
-        "{\"ok\":true}",
+        json!({"ok":true,"binding":said["jobs"][0]["binding"]}).to_string(),
     )
     .expect("write the review answer");
     let again = zt.digest(&["term-cards", "-Step", "review-plan", "-Staging", stage]);

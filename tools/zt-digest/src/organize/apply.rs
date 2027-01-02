@@ -673,7 +673,7 @@ impl Organizer {
         }
         let mut options = calls::Options::new();
         options.moves = moves_file.clone();
-        let (_, failure) = calls::run(self.zt.get()?, &[call], &mut options)?;
+        let (_, failure) = calls::run(self.zt.get()?, std::slice::from_ref(&call), &mut options)?;
         if let Some(failure) = failure {
             match failure.refusal.clone().filter(is_lock) {
                 Some(refusal) => return Ok(WriteOutcome::Refused(refusal)),
@@ -690,7 +690,7 @@ impl Organizer {
                 }
             }
         }
-        self.compose_write_moves(&step_moves(moved, primary_move));
+        self.compose_write_moves(&step_moves(moved, primary_move), &call);
         Ok(WriteOutcome::Applied(primary_move.map(|(_, to)| to.to_owned())))
     }
 
@@ -726,7 +726,7 @@ impl Organizer {
             .context("invalid Organize receipt move map")?;
         let primary_move = primary_move(item, result)?;
         let moved = step_moves(moved, primary_move);
-        self.compose_write_moves(&moved);
+        self.compose_write_moves(&moved, item);
         if !moved.is_empty() {
             let steps = checkpoint["commit_relocations"].as_array_mut().context("missing Organize commit relocations")?;
             let step = CommitRelocation { moves: moved, archive_revision: result["archive_revision"].as_u64() };
@@ -735,16 +735,40 @@ impl Organizer {
         Ok(WriteOutcome::Applied(primary_move.map(|(_, to)| to.to_owned())))
     }
 
-    fn compose_write_moves(&mut self, moved: &BTreeMap<String, String>) {
+    fn compose_write_moves(&mut self, moved: &BTreeMap<String, String>, item: &Value) {
         let changes: Vec<_> = self.map.changes(moved)
             .map(|(old, new)| (old.to_owned(), new.to_owned())).collect();
         for (old, new) in changes {
             self.map.insert(&old, new);
         }
-        // The commit changed addresses and bodies: every read taken for the plan is stale.
-        self.cards.clear();
-        self.trees.clear();
-        self.facts.clear();
+        // A move can rewrite inbound links and reverse links in either direction.
+        // TreeIndex stores only membership and order. Lock facts also depend on pins.
+        let args = &item["arguments"];
+        let mut affected = std::collections::HashSet::new();
+        let endpoints = match item["tool"].as_str() {
+            Some("move_card") if !moved.is_empty() => Some(vec![args["at"].as_str()]),
+            Some("delete_card") => Some(vec![args["at"].as_str(), args["into"].as_str()]),
+            _ => None,
+        };
+        if let Some(points) = endpoints && points.iter().all(Option::is_some) {
+            for at in points.into_iter().flatten().chain(moved.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()])) {
+                affected.insert(lockcheck::tree_id(at));
+            }
+        }
+        if affected.is_empty() || affected.contains("") {
+            self.cards.clear();
+            self.trees.clear();
+            self.facts.clear();
+            return;
+        }
+        let touched = |at: &str| affected.contains(&lockcheck::tree_id(at));
+        self.trees.retain(|tree, _| !affected.contains(tree));
+        self.facts.retain(|at, facts| !touched(at) && !facts.pinned_by.iter().any(|source| touched(source)));
+        self.cards.retain(|at, card| !touched(at) && card.as_ref().is_none_or(|card| {
+            ["inbound", "links", "pinned_by"].iter().all(|key| {
+                card[key].as_array().is_some_and(|links| links.iter().all(|link| link.as_str().is_some_and(|at| !touched(at))))
+            })
+        }));
     }
 
     fn refuse(&mut self, decision: &str, address: &str, reason: String) {
@@ -1425,6 +1449,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commit_keeps_unaffected_tree_indexes_and_drops_dependent_reads() {
+        let mut o = Organizer::new(String::new(), false);
+        for tree in ["A", "B", "C"] {
+            o.trees.insert(tree.into(), TreeIndex::new(&[]));
+        }
+        o.cards.insert("C/1".into(), Some(json!({"links":["A/1"],"inbound":[],"pinned_by":[]})));
+        o.compose_write_moves(&BTreeMap::from([("A/1".into(), "B/1".into())]),
+            &json!({"tool":"move_card","arguments":{"at":"A/1"}}));
+        assert_eq!(o.trees.len(), 1);
+        assert!(o.trees.contains_key("C") && o.cards.is_empty());
+        o.compose_write_moves(&BTreeMap::new(), &Value::Null);
+        assert!(o.trees.is_empty());
+    }
+
+    #[test]
     fn failed_tree_read_does_not_cache_an_empty_tree() {
         let mut organizer = Organizer::new(String::new(), false);
         let error = organizer.tree_cards_with("15", |_| anyhow::bail!("transient tree read"))
@@ -1667,7 +1706,7 @@ mod tests {
             crate::ledger::compose_moves(&mut legacy, moved);
             assert_eq!(organizer.map.net_count_after(moved),
                 legacy.iter().filter(|(old, new)| old != new).count());
-            organizer.compose_write_moves(moved);
+            organizer.compose_write_moves(moved, &Value::Null);
             assert_eq!(organizer.map.iter().map(|(old, new)| (old.clone(), new.clone()))
                 .collect::<BTreeMap<_, _>>(), legacy);
         }

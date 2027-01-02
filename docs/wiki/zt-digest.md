@@ -1600,6 +1600,16 @@ A digested book's collected notes (`注释`, `尾注`, `notes`, ...) stand outsi
 | `check::Check { .. }.run(zt)` | `Invoke-ZtCheck`: zt-check's lines; fails with `zt-check did not run: …` when no `faults: N` line comes back |
 | `util::print_last(value)` | the last line of a compiler step |
 
+### Phase 6 evidence and publication
+
+Use `zt-digest cited -Step verify-absence -Staging <dir>` before reusing a zero-row apply. The read-only verifier requires a matching applied report and a source-bound plan. It reopens the selected input and any automatic comparison source. Planning compares full normalized bibliography lines with multiplicity, prefers an original strict superset and refuses incomparable lists. Explicit `-Source` selects one file. A short suspicious terminal list blocks absence without becoming an extraction. Numbered references exclude mathematical and structural labels. A unique base year can support a suffix variant even alongside an exact mention.
+
+`term-cards -Step precheck` emits `review_bindings` before the fault count. Approval requires the complete row binding. Figure reports add `reference_classifications` keyed by `(ref, sha256)`. A shown image wins over a decorative classification. A current logo explanation with no printed label is required for `outside/decorative_logo`. Legacy `shown` and `outside` arrays cannot disambiguate shared bytes.
+
+Public audit produces the full report. `audit -Profile book-validation -CitationKey <key>` emits `profile=book_validation` with shared address evidence. Effective-Input Certificate v1 binds archive, scope mode, book, observed revision and algorithm. Its ten digests cover contract, members, relations, classification, models, terms, checker inputs, staging, options and payload. Only the observed archive revision is removed from the semantic gate digest. Options retain reset generation. Cross-revision reuse recomputes current peers and broken links. A supplied `finalize -Step final -Report` must match a fresh native book-validation audit. The scheduling hash, companion hashes, changes, live identity, policy and staging are fenced before publication. The historical 25-book evidence is documented in `tools/zt-digest/tests/fixtures/historical-step6-25/`.
+
+Bridge Schema v2 plans and proposals carry a shared `model_shapes` table and Card `model_ref` values. Source selection uses book-indexed summary positions. Bundled jobs reuse a verified plan within the operation. Independent loads rehash file bytes. Verification borrows journal rows and follows verified carrier fingerprint transitions. Organize invalidates trees affected by relocations and dependent Card reads, clearing caches when the affected set is unknown. Bound catalogue or known-address corruption stops the operation.
+
 ## Behaviour
 
 ### A tool run
@@ -1723,6 +1733,8 @@ A DeepSeek run or a script calls the helper as `zt-digest call - -Log <file>` wi
 - **Error texts are not PowerShell's.** A PowerShell runtime error (a null hashtable index, a failed `[int]` cast) had a localized message; the tool writes an English one. Errors on stderr are `zt-digest model: <error>`, not a PowerShell error record.
 
 ## Change history
+
+- `2027-01-01` — Documented phase 6 evidence and publication.
 
 - `2026-12-19` — **zt-digest 0.69.0**: P2-D3–P2-D8 accelerate Skeleton, Audit and Finalize, Event and Finding reads, Bridge, Link planning and Card edits.
 

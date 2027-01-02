@@ -119,7 +119,9 @@ function Test-NoBibliography($Report) {
     if (-not (Test-Path -LiteralPath $planPath -PathType Leaf)) { return $false }
     try { $saved = Get-Content -LiteralPath $planPath -Raw -Encoding utf8 | ConvertFrom-Json -Depth 64 }
     catch { return $false }
-    return ($saved.kind -is [string] -and $saved.kind -ceq 'cited_plan' -and
+    $verified = Run @('cited', '-Step', 'verify-absence', '-Staging', $Out)
+    return ($verified.code -eq 0 -and $verified.json.ok -eq $true -and $verified.json.verified -eq $true -and
+        $verified.json.plan_hash -ceq $Report.plan_hash -and $saved.kind -is [string] -and $saved.kind -ceq 'cited_plan' -and
         (Test-RowCount $saved.schema_version) -and $saved.schema_version -eq 2 -and
         $saved.parts -is [array] -and $saved.parts.Count -eq 0 -and
         $saved.plan_hash -is [string] -and -not [string]::IsNullOrWhiteSpace($saved.plan_hash) -and

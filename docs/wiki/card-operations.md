@@ -229,6 +229,12 @@ The planners read addresses, never Card text: `crate::addresses` (`SELECT COALES
 
 The GUI returns `Outcome::into_value()` as it is: `{confirm, lines}` or the result. MCP wraps it with `plan_or_done`: `{applied: false, confirm, plan, next}` or the result plus `applied: true`. The Session and the shell do not use `ops` for writes. They take the edit lock without patience (`acquire_edit_lock`), print the same plan lines, and read the confirmation word from the user (`read_confirmation` in `src/main.rs`, `interaction.confirm` in the Session).
 
+### Restricted batches and anchor counts
+
+Negotiated `ztRestrictedBatch` permits `apply_batch.restrict_allow`, an array of distinct canonical live Card UUIDs. Only new `edit_card` items may pass, and ordinary connection scope must also allow each edit. Created Cards, earlier batch items and `beneath` grants cannot widen the array. An empty array allows only matching receipt replays. A replay does not authorize a new write. Complete previews can use the compact envelope. Refused previews retain detailed evidence.
+
+The transaction-local gate keeps each book’s anchor count across membership-neutral edits. Term table facts still invalidate on relevant edits. Creation invalidates affected anchor counts and structural changes clear broader cached facts.
+
 ## Behaviour
 
 ### The Lock gate
@@ -570,6 +576,8 @@ Pitfalls:
 - `rustfmt --check --edition 2024 src/place.rs` already reports drift (the long `set(&[...])` lines in its tests). Format only what you change.
 
 ## Change history
+
+- `2027-01-01` — Documented restricted batches and anchor counts.
 
 - `2026-12-25` — Added transactional image occurrence edits, artifact verification with a legacy ratchet, and image-aware excerpts.
 

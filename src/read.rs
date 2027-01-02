@@ -2548,27 +2548,19 @@ fn positive_read_limit(args: &Value, field: &str, default: usize) -> Result<usiz
     }
 }
 
-struct CorpusCursor {
-    row_id: i64,
-    total_at_revision: Option<(u64, u64)>,
+// Opaque continuation, scoped to one immutable export. The checksum detects
+// corruption and cross-profile reuse. It is not an authentication credential.
+fn corpus_cursor(archive: &str, profile: &str, revision: u64, id: i64, total: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let payload = format!("v2:{archive}:{profile}:{revision}:{id}:{total}");
+    format!("{payload}:{:x}", Sha256::digest(payload.as_bytes()))
 }
 
-fn parse_corpus_cursor(value: &str) -> Option<CorpusCursor> {
-    fn row_id(value: &str) -> Option<i64> {
-        value.parse::<i64>().ok().filter(|id| id.to_string() == value)
-    }
-    fn unsigned(value: &str) -> Option<u64> {
-        value.parse::<u64>().ok().filter(|n| n.to_string() == value)
-    }
-    if let Some(value) = value.strip_prefix("r:") {
-        return Some(CorpusCursor { row_id: row_id(value)?, total_at_revision: None });
-    }
-    let (revision, rest) = value.strip_prefix("v1:")?.split_once(':')?;
-    let (id, total) = rest.split_once(':')?;
-    Some(CorpusCursor {
-        row_id: row_id(id)?,
-        total_at_revision: Some((unsigned(revision)?, unsigned(total)?)),
-    })
+fn parse_corpus_cursor(value: &str, archive: &str, profile: &str, revision: u64) -> Option<(i64, u64)> {
+    let mut fields = value.split(':').skip(4);
+    let id = fields.next()?.parse().ok()?;
+    let total = fields.next()?.parse().ok()?;
+    (value == corpus_cursor(archive, profile, revision, id, total)).then_some((id, total))
 }
 
 pub(crate) fn export_corpus(root: &Path, args: &Value) -> Result<Value> {
@@ -2586,18 +2578,18 @@ fn export_corpus_in_tx(tx: &Connection, root: &Path, args: &Value) -> Result<Val
         "bridge_corpus" => "home.role IN ('topic', 'literature')",
         _ => bail!("unknown corpus profile `{profile}`"),
     };
+    let identity = archive_identity(tx, root)?;
+    let archive = identity["id"].as_str().context("missing archive id")?;
+    let revision = crate::link_index::revision(tx)?;
     let cursor = match args.get("cursor") {
         None | Some(Value::Null) => None,
-        Some(cursor) => Some(cursor.as_str().and_then(parse_corpus_cursor).context("invalid corpus cursor")?),
+        Some(cursor) => Some(cursor.as_str().and_then(|value| parse_corpus_cursor(value, archive, profile, revision))
+            .context("invalid corpus cursor or changed archive, profile or revision; restart export")?),
     };
-    let (after, bound) = cursor.as_ref().map_or((i64::MIN, ">="), |cursor| (cursor.row_id, ">"));
+    let (after, bound) = cursor.map_or((i64::MIN, ">="), |(id, _)| (id, ">"));
     let max_rows = positive_read_limit(args, "max_rows", 4096)?.min(16_384);
     let max_bytes = positive_read_limit(args, "max_bytes", 8_388_608)?;
-    let identity = archive_identity(tx, root)?;
-    let revision = crate::link_index::revision(tx)?;
-    let cached_total = cursor.and_then(|cursor| cursor.total_at_revision)
-        .filter(|(cursor_revision, _)| *cursor_revision == revision);
-    let total: u64 = match cached_total {
+    let total: u64 = match cursor {
         Some((_, total)) => total,
         None => tx.query_row(&format!("SELECT COUNT(*) {FILED_CARDS} WHERE {predicate}"), [], |row| row.get(0))?,
     };
@@ -2630,7 +2622,7 @@ fn export_corpus_in_tx(tx: &Connection, root: &Path, args: &Value) -> Result<Val
         let projection = corpus_rows(tx, &cards, profile == "bridge_corpus")?;
         for (id, row) in chunk.iter().zip(projection) {
             let count = rows.len() + 1;
-            let cursor = (count < ids.len()).then(|| format!("v1:{revision}:{id}:{total}"));
+            let cursor = (count < ids.len()).then(|| corpus_cursor(archive, profile, revision, *id, total));
             page["next_cursor"] = json!(cursor);
             page["complete"] = json!(cursor.is_none());
             page["returned"] = json!(count);
@@ -2789,7 +2781,7 @@ pub(crate) fn book_card_audit_inputs(root: &Path, args: &Value) -> Result<Value>
         "archive_revision":crate::link_index::revision(&tx)?,"complete":true,"tree":book.public_key,
         "members":members.iter().map(&full).collect::<Vec<_>>(),"declared_members":declared_members,
         "incoming_sources":incoming_sources,"parent_context":parent_context,
-        "term_table":term_table.as_ref().map(&full),"classification_facts":audit_classification_facts(&tx)?,
+        "term_table":term_table.as_ref().map(&full),"classification_facts":audit_classification_facts(&tx, &book.public_key, &cards)?,
         "link_aliases":link_aliases});
     tx.commit()?;
     Ok(value)
@@ -2830,23 +2822,25 @@ fn audit_term_table(conn: &Connection, tree_id: &str) -> Result<Option<String>> 
     Ok(addresses.into_iter().min())
 }
 
-fn audit_classification_facts(conn: &Connection) -> Result<Value> {
+fn audit_classification_facts(conn: &Connection, book: &str, cards: &BTreeMap<String, FiledCard>) -> Result<Value> {
+    let trees: BTreeSet<_> = cards.values().map(|c| c.tree.as_str()).chain([book]).collect();
     let mut stmt = conn.prepare_cached(
-        "WITH anchors AS (
+        "WITH relevant AS MATERIALIZED (
+             SELECT home.public_key, home.tree_id FROM json_each(?1) requested
+             CROSS JOIN trees home ON home.public_key = requested.value WHERE home.role = 'literature'
+         ), anchors AS (
              SELECT home.tree_id, substr(c.location, instr(c.location, '/') + 1) AS tail
-             FROM trees home CROSS JOIN coordinates f ON f.tree_id = home.tree_id
+             FROM relevant home CROSS JOIN coordinates f ON f.tree_id = home.tree_id
              CROSS JOIN card_identity i ON i.filing_coord_id = f.coord_id AND i.status = 'live'
-             CROSS JOIN cards c ON c.row_id = i.card_row
-             WHERE home.role = 'literature' AND instr(c.location, '/') > 0
+             CROSS JOIN cards c ON c.row_id = i.card_row WHERE instr(c.location, '/') > 0
          ), counts AS (
              SELECT tree_id, COUNT(*) AS n FROM anchors
              WHERE tail <> '' AND tail NOT GLOB '*[^0-9]*' GROUP BY tree_id
          )
-         SELECT home.public_key, COALESCE(counts.n, 0) FROM trees home
-         LEFT JOIN counts ON counts.tree_id = home.tree_id
-         WHERE home.role = 'literature' ORDER BY home.public_key",
+         SELECT home.public_key, COALESCE(counts.n, 0) FROM relevant home
+         LEFT JOIN counts ON counts.tree_id = home.tree_id ORDER BY home.public_key",
     )?;
-    let anchors = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)))?
+    let anchors = stmt.query_map([serde_json::to_string(&trees)?], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)))?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     Ok(json!({"literature_trees":anchors.keys().collect::<Vec<_>>(),"anchors":anchors}))
 }
@@ -4093,23 +4087,20 @@ mod tests {
         assert_eq!(last["complete"], true);
         assert_eq!(COUNTS.with(std::cell::Cell::get), 1);
 
-        let cursor = parse_corpus_cursor(first["next_cursor"].as_str().unwrap()).unwrap();
-        let legacy = page(json!(format!("r:{}", cursor.row_id)));
-        assert_eq!(legacy, second);
-        assert_eq!(COUNTS.with(std::cell::Cell::get), 2);
-
-        let id = cursor.row_id;
+        let token = first["next_cursor"].as_str().unwrap();
+        let archive = first["archive_identity"]["id"].as_str().unwrap();
+        let revision = first["archive_revision"].as_u64().unwrap();
+        for bad in ["r:1", "v1:1:1:3", &token.replace(":3:", ":4:")] {
+            assert!(parse_corpus_cursor(bad, archive, "link_corpus", revision).is_none());
+        }
+        assert!(parse_corpus_cursor(token, "different", "link_corpus", revision).is_none());
+        assert!(parse_corpus_cursor(token, archive, "bridge_corpus", revision).is_none());
         drop(tx);
         crate::ops::create_literature(root, Access::Agent, crate::Workspace::Agent,
             "@book{Delta,title={Delta}}", "").unwrap();
         let tx = conn.transaction().unwrap();
-        let refreshed = export_corpus_in_tx(&tx, root, &json!({"profile":"link_corpus", "max_rows":1,
-            "cursor":first["next_cursor"]})).unwrap();
-        assert_eq!(refreshed["total"], 4);
-        assert_ne!(refreshed["archive_revision"], first["archive_revision"]);
-        assert_eq!(refreshed["rows"], second["rows"]);
-        assert!(parse_corpus_cursor(&format!("v1:1:{id}:+4")).is_none());
-        assert_eq!(COUNTS.with(std::cell::Cell::get), 3);
+        assert!(export_corpus_in_tx(&tx, root, &json!({"profile":"link_corpus", "cursor":token})).is_err());
+        assert_eq!(COUNTS.with(std::cell::Cell::get), 1);
     }
 
     #[test]

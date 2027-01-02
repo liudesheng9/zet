@@ -3880,7 +3880,10 @@ fn read_answer(path: &str, binding: &str, draft_sha: &str, render_sha: &str) -> 
     let Some(object) = value.as_object() else {
         return Answer::Invalid("the answer is no JSON object".to_string());
     };
-    // Hash-named answers can omit these fields. Any explicit field must match the current row.
+    // A hash prefix in a filename cannot attest the plan, source or full row identity.
+    if value["ok"] == true && object.get("binding").and_then(Value::as_str) != Some(binding) {
+        return Answer::Invalid("review binding does not match current draft/render".to_string());
+    }
     for (field, expected) in [("binding", binding), ("draft_sha256", draft_sha), ("render_sha256", render_sha)] {
         if object.get(field).is_some_and(|value| value.as_str() != Some(expected)) {
             return Answer::Invalid("review binding does not match current draft/render".to_string());
@@ -4358,7 +4361,9 @@ fn review_request_text(
         "把审查结果写入：`{}`（UTF-8，只写这一个文件）。",
         pstr(review, "answer")
     ));
-    sb.line("通过：`{\"ok\":true}`。不通过：`{\"ok\":false,\"faults\":[{\"where\":\"derivations[0].steps[4]\",\"what\":\"一句话说错在哪\",\"fix\":\"一句话说怎么改\"}]}`。")
+    sb.line(format!("通过时必须原样复制本行完整 binding：`{}`。不通过：`{}`。",
+        json!({"ok":true, "binding":review["binding"]}),
+        json!({"ok":false,"faults":[{"where":"derivations[0].steps[4]","what":"一句话说错在哪","fix":"一句话说怎么改"}]})))
         .blank();
     sb.line(format!(
         "再次强调：你只按 `{}` 逐项核对这张草稿，不改草稿，不写卡。",
@@ -6597,7 +6602,7 @@ mod tests {
     }
 
     #[test]
-    fn verdict_checks_each_explicit_hash_and_accepts_hash_named_legacy_answers() {
+    fn verdict_checks_each_explicit_hash_and_rejects_unbound_hash_named_answers() {
         let dir = tempfile::tempdir().unwrap();
         let stem = review_stem("t001", 1, "12345678-draft", "87654321-render");
         let path = dir.path().join(format!("{stem}.json"));
@@ -6606,7 +6611,8 @@ mod tests {
             read_answer(path.to_str().unwrap(), "current", "12345678-draft", "87654321-render")
         };
         let complete = json!({"ok": true, "binding": "current", "draft_sha256": "12345678-draft", "render_sha256": "87654321-render"});
-        for verdict in [json!({"ok": true}), complete.clone()] {
+        assert!(matches!(read(&json!({"ok": true})), Answer::Invalid(_)));
+        for verdict in [json!({"ok": true, "binding":"current"}), complete.clone()] {
             assert!(matches!(read(&verdict), Answer::Verdict { ok: true, .. }), "{verdict}");
         }
         for field in ["binding", "draft_sha256", "render_sha256"] {
@@ -6649,7 +6655,8 @@ mod tests {
             &ps::join(&compiled.review_dir(), "answers"),
             &format!("{stem}.json"),
         );
-        util::write_atomic(&answer, "{\"ok\":true}").unwrap();
+        let binding = review_of(&compiled, "t001", 1, &pstr(term, "term"), &draft_sha, &render_sha);
+        util::write_atomic(&answer, &json!({"ok":true, "binding":binding["binding"]}).to_string()).unwrap();
         assert_eq!(review_plan_step(&review).unwrap(), 0);
         let readiness = s19_readiness(&compiled);
         assert_eq!(readiness["terms"][0]["status"], "ready");

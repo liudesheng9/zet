@@ -220,7 +220,14 @@ try {
     # --- final: a fresh read-only audit after the corrections, never the stale one ------------------------
     $stale = Try-Digest @('finalize', '-Step', 'final', '-Out', $out, '-Report', (Join-Path $out 'audit.json'))
     Assert ($stale.code -eq 1 -and $stale.text -match 'stale report can never be the final audit') "final: the report that scheduled the corrections is refused ($($stale.code))"
-    $final = Finalize 'final' $out
+    $wrong = Read-Json (Join-Path $out 'audit.json')
+$wrong.archive_revision = $scheduledRevision + 1
+$wrong.scope = 'AnotherBook'
+$badPath = Join-Path $out 'wrong-book.json'
+$wrong | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $badPath -Encoding utf8
+$refused = Try-Digest @('finalize', '-Step', 'final', '-Out', $out, '-Report', $badPath)
+Assert ($refused.code -eq 1 -and $refused.text -match 'book-validation') 'final: a supplied report cannot override the prepared book'
+$final = Finalize 'final' $out
     Assert ($final.audit.final.revision -eq ($scheduledAuditRevision + 1) -and $final.audit.final.unit -match '^audit/book@\d+$') "final: the final audit is published as the next audit revision ($($final.audit.final.unit))"
     Assert ($final.graph_revision -gt $scheduledRevision) "final: the final report names the new graph revision ($($final.graph_revision) > $scheduledRevision)"
     Assert ($final.status -ceq 'partial' -and $final.complete -eq $false) "final: residual hard faults leave the branch partial, never claiming the scheduling audit ($($final.status))"

@@ -1290,13 +1290,16 @@ impl SharedLinkCatalogue {
         let sha256 = crate::canon::sha256_hex(text.as_bytes());
         std::fs::create_dir_all(shared)?;
         let path = shared.canonicalize()?.join(format!("cards-all-{sha256}.md"));
-        let matches = match std::fs::read(&path) {
-            Ok(bytes) => crate::canon::sha256_hex(&bytes) == sha256,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error).with_context(|| format!("read shared catalogue {}", path.display())),
-        };
-        if !matches {
-            util::write_atomic(&path, text)?;
+        if !path.try_exists()? {
+            let mut file = tempfile::NamedTempFile::new_in(shared)?;
+            std::io::Write::write_all(&mut file, text.as_bytes())?;
+            if let Err(error) = file.persist_noclobber(&path)
+                && error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.error.into());
+            }
+        }
+        if crate::canon::sha256_hex(&std::fs::read(&path)?) != sha256 {
+            bail!("shared catalogue SHA-256 mismatch for {}", path.display());
         }
         Ok(Self { path, sha256 })
     }
@@ -2043,9 +2046,18 @@ mod tests {
             std::fs::write(original, "tampered").unwrap();
             assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "tampered");
             assert!(books.iter().all(|path| std::fs::read_to_string(path).unwrap() == "tampered"));
-            let repaired = SharedLinkCatalogue::publish(&shared, text).unwrap();
-            assert_eq!(std::fs::read_to_string(repaired.path).unwrap(), text);
+            assert!(SharedLinkCatalogue::publish(&shared, text).is_err());
+            assert_eq!(std::fs::read_to_string(second.path).unwrap(), "tampered");
         }
+    }
+
+    #[test]
+    fn corrupt_shared_catalogue_is_never_an_ordinary_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = SharedLinkCatalogue::publish(dir.path(), "first").unwrap();
+        std::fs::write(&original.path, "other").unwrap();
+        assert!(SharedLinkCatalogue::publish(dir.path(), "first").is_err());
+        assert_eq!(std::fs::read_to_string(&original.path).unwrap(), "other");
     }
 
     #[test]

@@ -62,6 +62,7 @@ fn last_verified_attempt<'a>(snapshot: &Value, attempts: &'a [Value]) -> Option<
 }
 
 /// `Expected-Book`.
+#[cfg(test)]
 fn expected_book(snapshot: &Value, attempts: &[Value]) -> Value {
     let address = get(snapshot, "address");
     match attempts
@@ -204,7 +205,7 @@ pub(super) fn prior_relation<'a>(pair: &Value, mut card_at: impl FnMut(&str) -> 
     }) && directed_relation(carrier, pair)
 }
 
-fn verified_endpoint_ids_match(proposal: &Value, snapshots: &Value, attempts: &[Value], ctx: &Context) -> bool {
+fn verified_endpoint_ids_match(proposal: &Value, snapshots: &Value, attempts: &[Value], index: &VerifyIndex<'_>, ctx: &Context) -> bool {
     let id = field_of(proposal, "id");
     let carrier = field_of(proposal, "carrier");
     let target = field_of(proposal, "target");
@@ -215,25 +216,24 @@ fn verified_endpoint_ids_match(proposal: &Value, snapshots: &Value, attempts: &[
     let matches_id = |current: &Value, stored: Option<&Value>| stored.is_none_or(|id| current["card_id"] == *id);
     matches_id(live_carrier, snapshots[&carrier].get("card_id"))
         && matches_id(live_target, snapshots[&target].get("card_id"))
-        && attempts.iter().filter(|attempt| {
-            attempt["status"] == "verified" && ceq(&attempt["carrier"], &carrier)
-                && ids_of(attempt).contains(&id)
-        }).all(|attempt| {
+        && index.by_id.get(&id).into_iter().flatten().map(|&i| &attempts[i])
+            .filter(|attempt| ceq(&attempt["carrier"], &carrier)).all(|attempt| {
             matches_id(live_carrier, attempt["edit"]["arguments"].get("card_id"))
                 && matches_id(live_target, attempt["target_ids"].get(&target))
         })
 }
 
 fn revalidate_verified(state: &mut Value, proposals: &[Value], published: &Value, ctx: &Context) {
-    let attempts = ps_items(&state["attempts"]);
+    let index = VerifyIndex::new(published, state);
     for proposal in proposals {
         let id = field_of(proposal, "id");
         let carrier = field_of(proposal, "carrier");
-        let outcome = &mut state["outcomes"][&id];
-        if outcome["status"] != "verified" {
+        if state["outcomes"][&id]["status"] != "verified" {
             continue;
         }
-        if !verified_endpoint_ids_match(proposal, &published["cards"], &attempts, ctx) {
+        let same = verified_endpoint_ids_match(proposal, &published["cards"], attempts_of(state), &index, ctx);
+        let outcome = &mut state["outcomes"][&id];
+        if !same {
             outcome["status"] = json!("stale");
             outcome["detail"] = json!("A previously verified endpoint changed identity or is missing.");
         } else if !ctx.summaries.get(&carrier).is_some_and(|card| directed_relation(card, proposal)) {
@@ -273,6 +273,55 @@ fn confirmed_intents(state: &Value, indices: &[usize], published: &Value, ctx: &
         let current = confirm_intent(&state["attempts"][i], published, ctx).ok()?;
         Some((field_of(&current, "address"), current["fingerprint"].clone()))
     }).collect()
+}
+
+// Borrow immutable proposals and index positions in the mutable journal.
+// Recovery may verify a predecessor during the same pass.
+struct VerifyIndex<'a> {
+    proposals: HashMap<&'a str, &'a Value>,
+    by_id: HashMap<String, Vec<usize>>,
+    latest_book: HashMap<String, usize>,
+    latest: HashMap<String, usize>,
+    successors: HashMap<String, HashMap<String, usize>>,
+}
+
+impl<'a> VerifyIndex<'a> {
+    fn new(published: &'a Value, state: &Value) -> Self {
+        let proposals = ps::list(&published["proposals"]).into_iter()
+            .filter_map(|p| Some((p["id"].as_str()?, p))).collect();
+        let mut index = Self {
+            proposals, by_id: HashMap::new(), latest_book: HashMap::new(),
+            latest: HashMap::new(), successors: HashMap::new(),
+        };
+        for (i, attempt) in attempts_of(state).iter().enumerate() {
+            if attempt["status"] == "verified" { index.record(i, attempt); }
+        }
+        index
+    }
+
+    fn record(&mut self, i: usize, attempt: &Value) {
+        let carrier = field_of(attempt, "carrier");
+        for id in ids_of(attempt) {
+            self.by_id.entry(id).or_default().push(i);
+        }
+        if attempt.get("intended_book").is_some() {
+            self.latest_book.entry(carrier.clone()).and_modify(|n| *n = (*n).max(i)).or_insert(i);
+        }
+        self.latest.entry(carrier.clone()).and_modify(|n| *n = (*n).max(i)).or_insert(i);
+        if let Some(from) = attempt["expected_fingerprint"].as_str()
+            && attempt["intended_fingerprint"] != from {
+            self.successors.entry(carrier).or_default().entry(from.to_owned())
+                .and_modify(|n| *n = (*n).min(i)).or_insert(i);
+        }
+    }
+}
+
+fn attempts_of(state: &Value) -> &[Value] {
+    match &state["attempts"] {
+        Value::Array(items) => items,
+        Value::Null => &[],
+        one => std::slice::from_ref(one),
+    }
 }
 
 impl Bridge {
@@ -319,15 +368,25 @@ impl Bridge {
 
     /// `Selection-States`: per accepted Bridge, ready, stale, already_linked, or verified.
     pub(super) fn selection_states(&self, chosen: &[Value], published: &Value, state: &Value, ctx: &Context) -> Vec<Value> {
-        let attempts = ps_items(get(state, "attempts"));
+        self.indexed_selection(chosen, published, state, ctx, &VerifyIndex::new(published, state))
+    }
+
+    fn indexed_selection(&self, chosen: &[Value], published: &Value, state: &Value, ctx: &Context, index: &VerifyIndex<'_>) -> Vec<Value> {
+        let attempts = attempts_of(state);
         let outcomes = get(state, "outcomes");
+        let book = |address: &str| index.latest_book.get(address).map(|&i| &attempts[i]["intended_book"])
+            .unwrap_or(&published["cards"][address]["book"]);
+        let verified = |id: &str| outcomes.get(id).is_some_and(|o| ceq(get(o, "status"), "verified"))
+            || index.by_id.contains_key(id);
+        let verified_pairs: HashSet<_> = index.proposals.values()
+            .filter(|p| verified(&field_of(p, "id")))
+            .map(|p| (field_of(p, "carrier"), field_of(p, "target"))).collect();
         let snapshots = get(published, "cards");
         let mut results = Vec::new();
         for bridge in chosen {
             let (carrier, target) = (field_of(bridge, "carrier"), field_of(bridge, "target"));
             let mut status = "ready".to_string();
             let mut detail = String::new();
-            let mut expected: HashMap<String, Value> = HashMap::new();
             let mut actual: HashMap<String, Value> = HashMap::new();
             for address in [&carrier, &target] {
                 let Some(card) = ctx.cards.get(address) else {
@@ -335,7 +394,7 @@ impl Bridge {
                     detail = format!("missing endpoint {address}");
                     continue;
                 };
-                let snapshot = snapshots.get(address).cloned().unwrap_or(Value::Null);
+                let snapshot = &snapshots[address];
                 let now = endpoint(card, &ctx.index);
                 if !ceq(get(&now, "address"), address)
                     || (snapshot.get("card_id").is_some() && snapshot["card_id"] != now["card_id"])
@@ -349,7 +408,7 @@ impl Bridge {
                         detail = format!("changed endpoint {address} {name}");
                     }
                 }
-                if !ceqv(get(&now, "book"), &expected_book(&snapshot, &attempts)) {
+                if !ceqv(get(&now, "book"), book(address)) {
                     status = "stale".into();
                     detail = format!("changed endpoint {address} book");
                 }
@@ -357,7 +416,6 @@ impl Bridge {
                     status = "stale".into();
                     detail = format!("changed or unavailable model evidence at {address}");
                 }
-                expected.insert(address.clone(), snapshot);
                 actual.insert(address.clone(), now);
             }
             let outcome = |status: &str, detail: &str| {
@@ -367,17 +425,13 @@ impl Bridge {
                 results.push(outcome(&status, &detail));
                 continue;
             }
-            let verified = |id: &str| outcomes.get(id).is_some_and(|o| ceq(get(o, "status"), "verified"))
-                || attempts.iter().any(|a| a["status"] == "verified" && ids_of(a).iter().any(|saved| saved == id));
             let id = field_of(bridge, "id");
             let journal = verified(&id);
-            let known_pair = ps_items(get(published, "proposals"))
-                .iter()
-                .any(|p| verified(&field_of(p, "id")) && field_of(p, "carrier") == carrier && field_of(p, "target") == target);
+            let known_pair = verified_pairs.contains(&(carrier.clone(), target.clone()));
             let linked = ps_array(get(&actual[&carrier], "links")).iter().any(|l| ceq(l, &target))
                 || ps_array(get(&actual[&target], "links")).iter().any(|l| ceq(l, &carrier));
             if journal {
-                if !verified_endpoint_ids_match(bridge, snapshots, &attempts, ctx) {
+                if !verified_endpoint_ids_match(bridge, snapshots, attempts, index, ctx) {
                     status = "stale".into();
                     detail = "A previously verified endpoint changed identity or is missing.".into();
                 } else if ctx.summaries.get(&carrier).is_some_and(|card| directed_relation(card, bridge)) {
@@ -397,17 +451,19 @@ impl Bridge {
                 detail = "An existing Link is preserved; this is not evidence of an applied explanation.".into();
             } else {
                 for address in [&carrier, &target] {
-                    let snapshot = &expected[address];
+                    let snapshot = &snapshots[address];
                     let current = &actual[address];
-                    if ceqv(&current["fingerprint"], &expected_fingerprint(snapshot, &attempts)) {
+                    let prior = index.latest.get(address).map(|&i| &attempts[i]);
+                    let expected = prior.map_or(&snapshot["fingerprint"], |a| &a["intended_fingerprint"]);
+                    if ceqv(&current["fingerprint"], expected) {
                         continue;
                     }
                     if address == &target {
                         let mut baseline = snapshot.clone();
-                        if let Some(attempt) = last_verified_attempt(snapshot, &attempts) {
+                        if let Some(attempt) = prior {
                             baseline["body"] = attempt["intended_body"].clone();
                             baseline["fingerprint"] = attempt["intended_fingerprint"].clone();
-                            baseline["book"] = expected_book(snapshot, &attempts);
+                            baseline["book"] = book(address).clone();
                         }
                         if compatible_target(&baseline, frozen_model(published, snapshot), &ctx.cards[address], current, &carrier) {
                             continue;
@@ -426,7 +482,7 @@ impl Bridge {
     /// and the model boundaries. Returns the carrier's inferred book (`intended_book`).
     fn verify(
         &self, attempt: &Value, published: &Value, attempts: &[Value], ctx: &Context,
-        confirmed: &HashMap<String, Value>,
+        confirmed: &HashMap<String, Value>, index: &VerifyIndex<'_>,
     ) -> Result<(Value, Vec<Value>)> {
         ctx.check_archive(published)?;
         let carrier = field_of(attempt, "carrier");
@@ -453,10 +509,9 @@ impl Bridge {
                 bail!("new changed-Card fault: {fault}");
             }
         }
-        let proposals = ps_items(get(published, "proposals"));
         let mut advisories = Vec::new();
         for id in ids_of(attempt) {
-            let bridge = proposals.iter().find(|p| ceq(get(p, "id"), &id)).cloned().unwrap_or(Value::Null);
+            let bridge = *index.proposals.get(id.as_str()).context("unknown attempt proposal")?;
             let target_at = field_of(&bridge, "target");
             let Some(target_card) = ctx.cards.get(&target_at) else { bail!("target cannot be reread: {target_at}") };
             let target = endpoint(target_card, &ctx.index);
@@ -466,24 +521,18 @@ impl Bridge {
             if snapshot["card_id"].is_string() {
                 require_card_identity(&target, &snapshot["card_id"], &target_at)?;
             }
-            let fingerprint = confirmed.get(&target_at).cloned().unwrap_or_else(|| {
-                let mut expected = prepared_target_fingerprint(attempt, &target_at, snapshot, attempts);
-                // A target may have verified as a carrier before this attempt could be
-                // recovered. Follow only verified edits based on the saved read or its successors.
-                let mut hops = 0;
-                while hops < attempts.len() {
-                    let Some(next) = attempts.iter().find(|a| {
-                        ceq(get(a, "carrier"), &target_at)
-                            && ceq(get(a, "status"), "verified")
-                            && ceqv(get(a, "expected_fingerprint"), &expected)
-                            && !ceqv(get(a, "intended_fingerprint"), &expected)
-                    }) else { break };
-                    expected = get(next, "intended_fingerprint").clone();
-                    hops += 1;
-                }
-                expected
+            let mut fingerprint = confirmed.get(&target_at).unwrap_or_else(|| {
+                attempt["target_fingerprints"].get(&target_at)
+                    .or_else(|| index.latest.get(&target_at).map(|&i| &attempts[i]["intended_fingerprint"]))
+                    .unwrap_or(&snapshot["fingerprint"])
             });
-            if !ceqv(get(&target, "fingerprint"), &fingerprint) {
+            if !confirmed.contains_key(&target_at) && let Some(edges) = index.successors.get(&target_at) {
+                for _ in 0..edges.len() {
+                    let Some(&next) = fingerprint.as_str().and_then(|fp| edges.get(fp)) else { break };
+                    fingerprint = &attempts[next]["intended_fingerprint"];
+                }
+            }
+            if !ceqv(get(&target, "fingerprint"), fingerprint) {
                 bail!("target changed: {target_at}");
             }
             if !ctx.summaries.get(&carrier).is_some_and(|card| directed_relation(card, &bridge)) {
@@ -494,7 +543,8 @@ impl Bridge {
             if !reverse.lines().any(|line| line.strip_prefix(&reference).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))) {
                 bail!("generated Reverse link is missing");
             }
-            let mut map = bridge.as_object().cloned().unwrap_or_default();
+            let mut map = ["sentence", "target", "carrier"].into_iter()
+                .map(|k| (k.to_owned(), bridge[k].clone())).collect();
             let check = super::answer::sentence_faults(&mut map, published)?;
             if !check.blocking.is_empty() {
                 bail!("accepted sentence no longer passes the Card checks: {}", check.blocking.join(" | "));
@@ -536,18 +586,19 @@ impl Bridge {
     }
 
     /// `Verify-Attempt` on attempt `i` of the state, then its status and outcomes.
-    fn verify_into(
+    fn verify_indexed(
         &self, state: &mut Value, i: usize, published: &Value, ctx: &Context,
-        confirmed: &HashMap<String, Value>, ok_detail: &str,
+        confirmed: &HashMap<String, Value>, ok_detail: &str, index: &mut VerifyIndex<'_>,
     ) {
-        let attempts = ps_items(get(state, "attempts"));
-        match self.verify(&attempts[i], published, &attempts, ctx, confirmed) {
+        let attempts = attempts_of(state);
+        match self.verify(&attempts[i], published, attempts, ctx, confirmed, index) {
             Ok((book, advisories)) => {
                 state["attempts"][i]["intended_book"] = book;
                 if !advisories.is_empty() {
                     state["attempts"][i]["advisories"] = json!(advisories);
                 }
                 set_attempt(state, i, "verified", ok_detail);
+                index.record(i, &state["attempts"][i]);
             }
             Err(e) => {
                 set_attempt(state, i, "written_unverified", &message(&e));
@@ -555,13 +606,21 @@ impl Bridge {
         }
     }
 
+    #[cfg(test)]
+    fn verify_into(&self, state: &mut Value, i: usize, published: &Value, ctx: &Context,
+        confirmed: &HashMap<String, Value>, detail: &str) {
+        let mut index = VerifyIndex::new(published, state);
+        self.verify_indexed(state, i, published, ctx, confirmed, detail, &mut index);
+    }
+
     /// Reconcile the journal and prepare guarded edits against one fenced read.
     fn prepare_writes(&self, chosen: &[Value], published: &Value, state: &mut Value, ctx: &Context) -> Result<Vec<usize>> {
         let snapshots = &published["cards"];
-        let chosen_carriers: Vec<String> = chosen.iter().map(|b| field_of(b, "carrier")).collect();
-        let chosen_ids: Vec<String> = chosen.iter().map(|b| field_of(b, "id")).collect();
+        let chosen_carriers: HashSet<String> = chosen.iter().map(|b| field_of(b, "carrier")).collect();
+        let chosen_ids: HashSet<String> = chosen.iter().map(|b| field_of(b, "id")).collect();
         // Reconcile saved intents before considering another paragraph on the same carrier.
-        let open: Vec<usize> = ps_items(&state["attempts"])
+        let mut index = VerifyIndex::new(published, state);
+        let open: Vec<usize> = attempts_of(state)
             .iter()
             .enumerate()
             .filter(|(_, a)| !cin(get(a, "status"), &["verified", "abandoned"]))
@@ -573,7 +632,7 @@ impl Bridge {
         let confirmed = confirmed_intents(state, &open, published, ctx);
         let mut retryable = HashSet::new();
         for i in open {
-            let attempt = state["attempts"][i].clone();
+            let attempt = &state["attempts"][i];
             let carrier = field_of(&attempt, "carrier");
             if !chosen_carriers.contains(&carrier) {
                 continue;
@@ -589,7 +648,7 @@ impl Bridge {
             let is = |key: &str| now_fp.as_ref().is_some_and(|fp| ceqv(fp, get(&attempt, key)));
             if ids_of(&attempt).iter().any(|id| !chosen_ids.contains(id)) {
                 if is("intended_fingerprint") {
-                    self.verify_into(state, i, published, ctx, &confirmed, "Recovered persisted accepted paragraph.");
+                    self.verify_indexed(state, i, published, ctx, &confirmed, "Recovered persisted accepted paragraph.", &mut index);
                 } else if originally_prepared.contains(&i) && is("expected_fingerprint") {
                     state["attempts"][i]["status"] = json!("abandoned");
                     set_outcomes(state, i, "open", "A saved intent was never written and the new selection differs; it was dropped.");
@@ -599,7 +658,7 @@ impl Bridge {
                 continue;
             }
             if is("intended_fingerprint") {
-                self.verify_into(state, i, published, ctx, &confirmed, "Recovered persisted accepted paragraph.");
+                self.verify_indexed(state, i, published, ctx, &confirmed, "Recovered persisted accepted paragraph.", &mut index);
             } else if now.is_none() || !is("expected_fingerprint") {
                 set_attempt(state, i, "conflict", "Current carrier matches neither saved expected nor intended content.");
             } else {
@@ -610,17 +669,25 @@ impl Bridge {
         }
         // Prepare every carrier's intent from the one read above. No write happened since it.
         let mut prepared: Vec<usize> = Vec::new();
-        for carrier in sort_unique_cs(chosen_carriers.iter().cloned()) {
-            let mut group: Vec<Value> = chosen.iter().filter(|b| field_of(b, "carrier") == carrier).cloned().collect();
+        let mut groups: HashMap<String, Vec<&Value>> = HashMap::new();
+        for proposal in chosen {
+            groups.entry(field_of(proposal, "carrier")).or_default().push(proposal);
+        }
+        let mut outcomes_by_carrier: HashMap<String, Vec<Value>> = HashMap::new();
+        for outcome in self.indexed_selection(chosen, published, state, ctx, &index) {
+            outcomes_by_carrier.entry(field_of(&outcome, "carrier")).or_default().push(outcome);
+        }
+        let mut pending_by_carrier: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, attempt) in attempts_of(state).iter().enumerate() {
+            if !cin(get(attempt, "status"), &["verified", "abandoned"]) {
+                pending_by_carrier.entry(field_of(attempt, "carrier")).or_default().push(i);
+            }
+        }
+        for carrier in sort_unique_cs(chosen_carriers) {
+            let mut group = groups.remove(&carrier).unwrap_or_default();
             ps::ps_sort(&mut group, |a, b| canon::culture_cmp_cs(&field_of(a, "id"), &field_of(b, "id")));
-            let outcomes = self.selection_states(&group, published, state, ctx);
-            let attempts = ps_items(&state["attempts"]);
-            let pending: Vec<usize> = attempts
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| field_of(a, "carrier") == carrier && !cin(get(a, "status"), &["verified", "abandoned"]))
-                .map(|(i, _)| i)
-                .collect();
+            let outcomes = outcomes_by_carrier.remove(&carrier).unwrap_or_default();
+            let pending = pending_by_carrier.remove(&carrier).unwrap_or_default();
             if pending.iter().any(|&i| !retryable.contains(&i) && cin(&state["attempts"][i]["status"], &["conflict", "written_unverified"])) {
                 // C9. Every accepted id gets an outcome: a blocked carrier names the reason.
                 for bridge in &group {
@@ -637,9 +704,10 @@ impl Bridge {
                 let id = field_of(&outcome, "id");
                 state["outcomes"][id] = outcome;
             }
-            let mut ready: Vec<Value> = group.iter().filter(|b| ceq(&state["outcomes"][field_of(b, "id")]["status"], "ready")).cloned().collect();
+            let mut ready: Vec<&Value> = group.iter().filter(|b| ceq(&state["outcomes"][field_of(b, "id")]["status"], "ready")).cloned().collect();
             let mut resume = pending.last().copied();
             if let Some(last) = resume {
+                let attempts = attempts_of(state);
                 let attempt = &attempts[last];
                 let saved = ids_of(attempt);
                 if saved.iter().any(|id| !ready.iter().any(|b| ceq(get(b, "id"), id)))
@@ -801,8 +869,9 @@ impl Bridge {
                         state["verified_prior"] = json!(live_prior(&ctx));
                         let done = "Persisted text, Relation, Reverse link, and model boundaries verified.";
                         let confirmed = confirmed_intents(&state, &written, published, &ctx);
+                        let mut index = VerifyIndex::new(published, &state);
                         for i in written {
-                            self.verify_into(&mut state, i, published, &ctx, &confirmed, done);
+                            self.verify_indexed(&mut state, i, published, &ctx, &confirmed, done, &mut index);
                         }
                         revalidate_verified(&mut state, &verified, published, &ctx);
                     }
@@ -911,12 +980,13 @@ fn retain_unresolved_attempt(state: &mut Value, i: usize) {
 
 /// `Set-Outcomes`: one outcome per id of the attempt.
 fn set_outcomes(state: &mut Value, i: usize, status: &str, detail: &str) {
-    let attempt = state["attempts"][i].clone();
+    let ids = ids_of(&state["attempts"][i]);
+    let carrier = state["attempts"][i]["carrier"].clone();
     if !state["outcomes"].is_object() {
         state["outcomes"] = json!({});
     }
-    for id in ps_items(get(&attempt, "ids")) {
-        state["outcomes"][s(&id)] = json!({ "id": id, "carrier": get(&attempt, "carrier"), "status": status, "detail": detail });
+    for id in ids {
+        state["outcomes"][&id] = json!({ "id": id, "carrier": carrier, "status": status, "detail": detail });
     }
 }
 
@@ -1093,7 +1163,7 @@ mod tests {
         }
 
         fn verify(&self, state: &Value, i: usize, confirmed: &HashMap<String, Value>) -> Result<(Value, Vec<Value>)> {
-            self.bridge.verify(&state["attempts"][i], &self.report, &ps_items(&state["attempts"]), &self.ctx, confirmed)
+            self.bridge.verify(&state["attempts"][i], &self.report, attempts_of(state), &self.ctx, confirmed, &VerifyIndex::new(&self.report, state))
         }
 
         fn model_target(&mut self, facet: &str) {

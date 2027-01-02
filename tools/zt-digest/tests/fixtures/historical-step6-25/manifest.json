@@ -1,0 +1,1447 @@
+{
+  "schema_version": 1,
+  "archive_id": "806009944a966daad513b2aacabddc5f",
+  "pairs": [
+    {
+      "citation_key": "acemoglu2005unbundling",
+      "run_id": "fc3e143feaa75abdc3fa31a2c56db683",
+      "plan": {
+        "sha256": "d51cd1a4b854b8143ec079bc50fe2309e2d43069d5686f0f0bea306932958a28",
+        "bytes": 36387
+      },
+      "final_report": {
+        "sha256": "44e8b3319d72f15efd6eac6f8d501ce8ca7dc9f827d4eab7a25aeed54c5c816f",
+        "bytes": 3393
+      },
+      "scheduled": {
+        "directory": "acemoglu2005unbundling/finalize/audits/schedule-rev-506967-3057934c56a4",
+        "revision": 506967,
+        "files": {
+          "audit.json": {
+            "sha256": "ea3ad4a5e2096d4788ed3c930fe27bd4ce55198a9b332aa05a527e1f292c14c1",
+            "bytes": 6089777
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "ea83ce6b68591039f8763e791b7aca209049460dbe56a167deccb347920fd603",
+            "bytes": 711855
+          },
+          "audit-faults.txt": {
+            "sha256": "19da9c99c38da2a991c67f3c6e228063a53a3ec468e16fe003c0e6cef0fef7f6",
+            "bytes": 9526
+          }
+        }
+      },
+      "final": {
+        "directory": "acemoglu2005unbundling/finalize/audits/rev-506977-f9cf3e116e78",
+        "revision": 506977,
+        "files": {
+          "audit.json": {
+            "sha256": "f2a4bf54f3383b790af413629c48631d0e8a22a048ec8b9626829c0a32ad9844",
+            "bytes": 6089837
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "ea83ce6b68591039f8763e791b7aca209049460dbe56a167deccb347920fd603",
+            "bytes": 711855
+          },
+          "audit-faults.txt": {
+            "sha256": "19da9c99c38da2a991c67f3c6e228063a53a3ec468e16fe003c0e6cef0fef7f6",
+            "bytes": 9526
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "acemoglu2019automation",
+      "run_id": "2368532a372d356905b668944210a1a6",
+      "plan": {
+        "sha256": "911240e45654e27fbabdb41bd982860f1a0f64eec5839a046c7887dec7580842",
+        "bytes": 136605
+      },
+      "final_report": {
+        "sha256": "8334770c5aadbd8830b856ca347544a4f40f5870427b91429a28cc1d66d81be0",
+        "bytes": 3395
+      },
+      "scheduled": {
+        "directory": "acemoglu2019automation/finalize/audits/schedule-rev-506969-cd8dde18591d",
+        "revision": 506969,
+        "files": {
+          "audit.json": {
+            "sha256": "85382b5db74138d1763b7b9a9f6cf2f7875e069d0e3d8362f1fa3d833f04aed4",
+            "bytes": 6057755
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "b1a56243cffa1996d7d4315816d585e9e515532560d8f9657a53b5c2a52adae0",
+            "bytes": 1079641
+          },
+          "audit-faults.txt": {
+            "sha256": "35986344f31181bbc01f00f5efb0295464305b538ce209b9166a7f88ae25cf6d",
+            "bytes": 34416
+          }
+        }
+      },
+      "final": {
+        "directory": "acemoglu2019automation/finalize/audits/rev-506978-91c096d41de7",
+        "revision": 506978,
+        "files": {
+          "audit.json": {
+            "sha256": "ce64c993b607b48a45d77bf230521dfd5172e1e04d3735ea443d7702e6ad29c0",
+            "bytes": 6057815
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "b1a56243cffa1996d7d4315816d585e9e515532560d8f9657a53b5c2a52adae0",
+            "bytes": 1079641
+          },
+          "audit-faults.txt": {
+            "sha256": "35986344f31181bbc01f00f5efb0295464305b538ce209b9166a7f88ae25cf6d",
+            "bytes": 34416
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "aghion1997formal",
+      "run_id": "5fdafb7db3af121a327d3f5f65331086",
+      "plan": {
+        "sha256": "5482cdd5ab67753c702c04eb4d113db0f7fd8e1c117b105d3475272a497eac34",
+        "bytes": 48447
+      },
+      "final_report": {
+        "sha256": "d243810b590d4f9bc50445756a800915d291b7caa0d8f4e5e87447c73908173e",
+        "bytes": 3376
+      },
+      "scheduled": {
+        "directory": "aghion1997formal/finalize/audits/schedule-rev-506967-b30cee6f2df5",
+        "revision": 506967,
+        "files": {
+          "audit.json": {
+            "sha256": "8d045bccaee2d938d4ba26e4dacac08a9a29814d96fb3ba3dd2287d32131a4ec",
+            "bytes": 5923128
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "3bc00f20d1906001d28d78cda19db6519de34c311e931b2013cf4f256f3cbd5f",
+            "bytes": 668452
+          },
+          "audit-faults.txt": {
+            "sha256": "98653fb1e82347d47e802975c46c7f118c4bbd88ed06e243515ff418a45a1dbd",
+            "bytes": 10341
+          }
+        }
+      },
+      "final": {
+        "directory": "aghion1997formal/finalize/audits/rev-506977-19fa14106010",
+        "revision": 506977,
+        "files": {
+          "audit.json": {
+            "sha256": "499a3ec1b2d7b9c27702acd7fbb76ae65fa67b95dd57d3d3af3106d26adca582",
+            "bytes": 5923188
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "3bc00f20d1906001d28d78cda19db6519de34c311e931b2013cf4f256f3cbd5f",
+            "bytes": 668452
+          },
+          "audit-faults.txt": {
+            "sha256": "98653fb1e82347d47e802975c46c7f118c4bbd88ed06e243515ff418a45a1dbd",
+            "bytes": 10341
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "benabou2006incentives",
+      "run_id": "2034d8d118de4b780620f649c7304ddb",
+      "plan": {
+        "sha256": "7104c655aa18b8674473e68122787cbd991141a33e526705af5efef6756be434",
+        "bytes": 45067
+      },
+      "final_report": {
+        "sha256": "f1b791b400771657734c4ecfdaab8f830ae5f1cb92545f109cc1997f75af072d",
+        "bytes": 3390
+      },
+      "scheduled": {
+        "directory": "benabou2006incentives/finalize/audits/schedule-rev-506964-d1152eb4b0b3",
+        "revision": 506964,
+        "files": {
+          "audit.json": {
+            "sha256": "c4073cec5cd1930389c94baaf311060d8ae9d37b082fa56cea2dbf1b18adf7a3",
+            "bytes": 5956722
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "bc2181bb03dbf47a1aa74d259d29507db37535463c1721bafa31b6de68193e4f",
+            "bytes": 1063717
+          },
+          "audit-faults.txt": {
+            "sha256": "2b11ddfd13973f97725b7dea1f0b395d36f6f8109505a77b7e95c7a7c17fc1a0",
+            "bytes": 10858
+          }
+        }
+      },
+      "final": {
+        "directory": "benabou2006incentives/finalize/audits/rev-506975-7af2f557e8eb",
+        "revision": 506975,
+        "files": {
+          "audit.json": {
+            "sha256": "5e60b148d367cad7ce3d0aea31de405f248e9262e19f662948209a3f7c3cc4dd",
+            "bytes": 5956782
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "bc2181bb03dbf47a1aa74d259d29507db37535463c1721bafa31b6de68193e4f",
+            "bytes": 1063717
+          },
+          "audit-faults.txt": {
+            "sha256": "2b11ddfd13973f97725b7dea1f0b395d36f6f8109505a77b7e95c7a7c17fc1a0",
+            "bytes": 10858
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "berry1994estimating",
+      "run_id": "3c16517358a14916385666ca3f09ba88",
+      "plan": {
+        "sha256": "d68fdbd9ec0aed1881ce9c8ce40e630f129112e028afc8c60acf4e41054d470d",
+        "bytes": 59132
+      },
+      "final_report": {
+        "sha256": "c7b4e45e70b82fc09617591ebaca6eda258b04420831e3309759a8502c66e7ee",
+        "bytes": 3386
+      },
+      "scheduled": {
+        "directory": "berry1994estimating/finalize/audits/schedule-rev-506964-925f39032fc2",
+        "revision": 506964,
+        "files": {
+          "audit.json": {
+            "sha256": "d785660eb05c12e5e4172bfc89f333a7da8e335e3ae85a39ccbc57e7d4c0988e",
+            "bytes": 5947567
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "bbe030f65230847ed49990f7d43efa0021b82dcc006de2cd5bdea8f45c786580",
+            "bytes": 800891
+          },
+          "audit-faults.txt": {
+            "sha256": "d4cf367f6c7fdfc3b1a33ca924d80c4b7e7a0591bdd0c804e65760d70c2f4673",
+            "bytes": 14075
+          }
+        }
+      },
+      "final": {
+        "directory": "berry1994estimating/finalize/audits/rev-506976-2c717604c326",
+        "revision": 506976,
+        "files": {
+          "audit.json": {
+            "sha256": "61717d7f41e4982eb8f53ee7bc3216d465cce54aab6c1af42f8297d608ec1fc1",
+            "bytes": 5947627
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "bbe030f65230847ed49990f7d43efa0021b82dcc006de2cd5bdea8f45c786580",
+            "bytes": 800891
+          },
+          "audit-faults.txt": {
+            "sha256": "d4cf367f6c7fdfc3b1a33ca924d80c4b7e7a0591bdd0c804e65760d70c2f4673",
+            "bytes": 14075
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "bolton2021investors",
+      "run_id": "7bc3f62184474af6d3db64292fc4e7c3",
+      "plan": {
+        "sha256": "5a0837e99ab582983a684446bff04cce5306474c11eb23e847e94fe64ac81bb0",
+        "bytes": 37462
+      },
+      "final_report": {
+        "sha256": "b90e0ca9f242952dc133998bee37275cc9c922ba11b7ca59dac09caaf43901e3",
+        "bytes": 3385
+      },
+      "scheduled": {
+        "directory": "bolton2021investors/finalize/audits/schedule-rev-506968-35163712dd37",
+        "revision": 506968,
+        "files": {
+          "audit.json": {
+            "sha256": "9391ba2df797c412150d8ff055f310fa538918e7adb2d1ea44f0f0d079aa2062",
+            "bytes": 6122442
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "f0c3cf4f03ea3dea765fe8532843defe56243bada8ddac3f8bbb4cce1ee84e6e",
+            "bytes": 824031
+          },
+          "audit-faults.txt": {
+            "sha256": "6de6b72eab383b7afa0520466cca099da2228d6d8dbcec08a4864a7202289eee",
+            "bytes": 9309
+          }
+        }
+      },
+      "final": {
+        "directory": "bolton2021investors/finalize/audits/rev-506981-d057a9d12167",
+        "revision": 506981,
+        "files": {
+          "audit.json": {
+            "sha256": "ca7fa2601e8d44681084da74ed0c684a05f9f9bb1b1b1383349f141ad7f47d69",
+            "bytes": 6122502
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "f0c3cf4f03ea3dea765fe8532843defe56243bada8ddac3f8bbb4cce1ee84e6e",
+            "bytes": 824031
+          },
+          "audit-faults.txt": {
+            "sha256": "6de6b72eab383b7afa0520466cca099da2228d6d8dbcec08a4864a7202289eee",
+            "bytes": 9309
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "broock1996test",
+      "run_id": "6fbed70a9c7377e4661c79fd876f50c9",
+      "plan": {
+        "sha256": "b17fadb39901635b71678fc7bd006910f246de1bf271a920ae12ec177a9a4762",
+        "bytes": 19691
+      },
+      "final_report": {
+        "sha256": "f43655d1e2a7be3c5db9323d66bcc5244ac2ff1c786d0dfb09dab13407715b9d",
+        "bytes": 3369
+      },
+      "scheduled": {
+        "directory": "broock1996test/finalize/audits/schedule-rev-506968-6a8658655036",
+        "revision": 506968,
+        "files": {
+          "audit.json": {
+            "sha256": "20e8c0c1513fcfb14cf074f4d4597880b9d67cc408ea448ea7633177ef053ba2",
+            "bytes": 5954787
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "d21369405f76182707151d61ac09eea517e12226930793a8271e36843992f0c2",
+            "bytes": 958288
+          },
+          "audit-faults.txt": {
+            "sha256": "40a232a6a101d942775dd230216bdc4762371a39b83c3da29d42d8039919167a",
+            "bytes": 3997
+          }
+        }
+      },
+      "final": {
+        "directory": "broock1996test/finalize/audits/rev-506978-175a19053a12",
+        "revision": 506978,
+        "files": {
+          "audit.json": {
+            "sha256": "cb097503dee4f70f8028e2add23c3e38233a4737901df4a62c5069a32032db8a",
+            "bytes": 5954847
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "d21369405f76182707151d61ac09eea517e12226930793a8271e36843992f0c2",
+            "bytes": 958288
+          },
+          "audit-faults.txt": {
+            "sha256": "40a232a6a101d942775dd230216bdc4762371a39b83c3da29d42d8039919167a",
+            "bytes": 3997
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "chetty2014where",
+      "run_id": "a774485bc678459a53ea3aa5f99b05aa",
+      "plan": {
+        "sha256": "ff8ca4323c79ca37c5e2a70da341ec8ecea2df65fc0e5db5155eab970e7c803d",
+        "bytes": 15192
+      },
+      "final_report": {
+        "sha256": "e5651fa4594c13baec055dc031197d89ce08430b550210f68253a7c1357c6d14",
+        "bytes": 3373
+      },
+      "scheduled": {
+        "directory": "chetty2014where/finalize/audits/schedule-rev-506967-a89ca7124fd2",
+        "revision": 506967,
+        "files": {
+          "audit.json": {
+            "sha256": "a5524bf6ab77b504a721426ab63bd91aa8720d622bb36f8e14475b61673808eb",
+            "bytes": 5966721
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "fb71f98357e18d5b2f171f5a77d81d912ade6c226c9a9b9561dab5baed3f630c",
+            "bytes": 955044
+          },
+          "audit-faults.txt": {
+            "sha256": "a6830aa920003fb797c330caacb084ab6f59364802d903abe58311ff5e80baf9",
+            "bytes": 2756
+          }
+        }
+      },
+      "final": {
+        "directory": "chetty2014where/finalize/audits/rev-506977-a8d7cea2045e",
+        "revision": 506977,
+        "files": {
+          "audit.json": {
+            "sha256": "9d020a3ceaf893df0855b77fba1cf79be9ef5171f5bd4906d7a500484d71e44a",
+            "bytes": 5966781
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "fb71f98357e18d5b2f171f5a77d81d912ade6c226c9a9b9561dab5baed3f630c",
+            "bytes": 955044
+          },
+          "audit-faults.txt": {
+            "sha256": "a6830aa920003fb797c330caacb084ab6f59364802d903abe58311ff5e80baf9",
+            "bytes": 2756
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "cho1987signaling",
+      "run_id": "71b7c7a57ed4cc08188dd1095bce4c13",
+      "plan": {
+        "sha256": "4a6d675c98ecedef70c97a4e24c91d69d161e6e38b891aa86ec8747c23bd7788",
+        "bytes": 29818
+      },
+      "final_report": {
+        "sha256": "ea640776954eb4b38a3d17a5928bc9635b8af8da4c75f876bce2d26178708a4c",
+        "bytes": 3375
+      },
+      "scheduled": {
+        "directory": "cho1987signaling/finalize/audits/schedule-rev-506968-b6b60e8bb208",
+        "revision": 506968,
+        "files": {
+          "audit.json": {
+            "sha256": "b7a83f4df71a4a625c3861ab6014c21d610e5078ce365a818373b48c317ff09c",
+            "bytes": 5920521
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "7a6dbb5abd6b3bb631e8f81e543ecff8f984806fef41c5f143b0c2e9171c4601",
+            "bytes": 783429
+          },
+          "audit-faults.txt": {
+            "sha256": "4ba65e06d6188088e43f492a4685f7851335f8f3ceb23fff484ada8fb9d9a35a",
+            "bytes": 6595
+          }
+        }
+      },
+      "final": {
+        "directory": "cho1987signaling/finalize/audits/rev-506978-2e7ffc6a8451",
+        "revision": 506978,
+        "files": {
+          "audit.json": {
+            "sha256": "cdbd9852d4c7512f0975d54dcc2e1bed4e49fbec7459e1bd5434250703a5a272",
+            "bytes": 5920581
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "7a6dbb5abd6b3bb631e8f81e543ecff8f984806fef41c5f143b0c2e9171c4601",
+            "bytes": 783429
+          },
+          "audit-faults.txt": {
+            "sha256": "4ba65e06d6188088e43f492a4685f7851335f8f3ceb23fff484ada8fb9d9a35a",
+            "bytes": 6595
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "hanushek1986economics",
+      "run_id": "128069a51711a1df9c1127e8f36fd23f",
+      "plan": {
+        "sha256": "af079142b69886daa15bf089bd47e36329163dea21ab03d955f9233d71bde962",
+        "bytes": 25447
+      },
+      "final_report": {
+        "sha256": "60ab84d57c429acb9ad72269cdd5a47d197d9a4e2971d330e7877f1546c0374a",
+        "bytes": 3389
+      },
+      "scheduled": {
+        "directory": "hanushek1986economics/finalize/audits/schedule-rev-506964-04a43f9b7f0b",
+        "revision": 506964,
+        "files": {
+          "audit.json": {
+            "sha256": "0968f4e2dad4f12a88666e1b3a9f0c121a00e6e994d42aa82291a309fa29469c",
+            "bytes": 5931997
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "14c7ebe822527c97cd8b683a77910a9cb69d4480a3fc059c4bb3e6e7167f65fc",
+            "bytes": 777288
+          },
+          "audit-faults.txt": {
+            "sha256": "1dbe3fbf370ea51fe89a6d20e54095e51cc904a93bfe5181f1ca8cdb5efc8c0c",
+            "bytes": 5522
+          }
+        }
+      },
+      "final": {
+        "directory": "hanushek1986economics/finalize/audits/rev-506975-bc95913b4647",
+        "revision": 506975,
+        "files": {
+          "audit.json": {
+            "sha256": "42306a877ec5f62646d436bd3cfc390b3010bbe0f0dd7144763635b397cfabe8",
+            "bytes": 5932057
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "14c7ebe822527c97cd8b683a77910a9cb69d4480a3fc059c4bb3e6e7167f65fc",
+            "bytes": 777288
+          },
+          "audit-faults.txt": {
+            "sha256": "1dbe3fbf370ea51fe89a6d20e54095e51cc904a93bfe5181f1ca8cdb5efc8c0c",
+            "bytes": 5522
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "harrison1979martingales",
+      "run_id": "d586e74121dd28ca7b58e16d3eaf9d5b",
+      "plan": {
+        "sha256": "bda98a6d789dcaa2b68c7524a841b71ce797cecaffc51f5129e52153ad130666",
+        "bytes": 77039
+      },
+      "final_report": {
+        "sha256": "c92175582b4749697e9ed51bf5e6d1d727eb934a9a44618e1429e66b511da25d",
+        "bytes": 3399
+      },
+      "scheduled": {
+        "directory": "harrison1979martingales/finalize/audits/schedule-rev-506964-6e643e6ccdb6",
+        "revision": 506964,
+        "files": {
+          "audit.json": {
+            "sha256": "09110c74580ebfd19df39d5aff9650fbb1433478852ef835d66ff1b452817149",
+            "bytes": 6011816
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "40a356ce4d8810fb9b71724253c20a22a74efe4fd160ecf76f7764215eb91601",
+            "bytes": 866543
+          },
+          "audit-faults.txt": {
+            "sha256": "2218eaf80caddc2bd87f3aa1653ae482a6ee4b508ded4ccaade4779fb65deacc",
+            "bytes": 19791
+          }
+        }
+      },
+      "final": {
+        "directory": "harrison1979martingales/finalize/audits/rev-506975-6393f0e41ee0",
+        "revision": 506975,
+        "files": {
+          "audit.json": {
+            "sha256": "7ea4980dc6fc10e98ca59f0d1d431022cb6ccba0d027bb931905c2ee4a6367d4",
+            "bytes": 6011876
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "40a356ce4d8810fb9b71724253c20a22a74efe4fd160ecf76f7764215eb91601",
+            "bytes": 866543
+          },
+          "audit-faults.txt": {
+            "sha256": "2218eaf80caddc2bd87f3aa1653ae482a6ee4b508ded4ccaade4779fb65deacc",
+            "bytes": 19791
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "holmstrom1997financial",
+      "run_id": "825bed422ebe431f485e048875a6b868",
+      "plan": {
+        "sha256": "0874ffa899a62146ffb03d3ca4f12aa90875959d4673db45fafd5f9288bc3352",
+        "bytes": 89150
+      },
+      "final_report": {
+        "sha256": "5df6bf4146b8fe773c9c482834eebae0d3a2b0eced78dec2416c3d8e045d2b1c",
+        "bytes": 3396
+      },
+      "scheduled": {
+        "directory": "holmstrom1997financial/finalize/audits/schedule-rev-506964-7cb0aaf634bc",
+        "revision": 506964,
+        "files": {
+          "audit.json": {
+            "sha256": "d5126ce556654bc0b70c315f70d094e93e5469abae080052c3920b5a6d83f8ac",
+            "bytes": 5960332
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "c7c6c9ec42955ff256bc626f9012826e779723e37196cb3ccbe3767ec0049b0b",
+            "bytes": 769441
+          },
+          "audit-faults.txt": {
+            "sha256": "77e214870d0e9e4a9e49737136d22b755691f3258fb90b890668999afe9d0037",
+            "bytes": 23036
+          }
+        }
+      },
+      "final": {
+        "directory": "holmstrom1997financial/finalize/audits/rev-506975-4b9c4b482f99",
+        "revision": 506975,
+        "files": {
+          "audit.json": {
+            "sha256": "8524922aabe2776d1ba4cdfdd068480cd004f1ab64ed06f11fd750bfb8d4b13f",
+            "bytes": 5960392
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "c7c6c9ec42955ff256bc626f9012826e779723e37196cb3ccbe3767ec0049b0b",
+            "bytes": 769441
+          },
+          "audit-faults.txt": {
+            "sha256": "77e214870d0e9e4a9e49737136d22b755691f3258fb90b890668999afe9d0037",
+            "bytes": 23036
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "johnson2000tunneling",
+      "run_id": "1dade396cf67078014810647be33ffd2",
+      "plan": {
+        "sha256": "e2560fb365b20fd5e2a1e2b66c62d31a559f7f326d3364fe7ac913dc836d8817",
+        "bytes": 8598
+      },
+      "final_report": {
+        "sha256": "da2d8f6f0ab51b4e3076ef63bf063f65ee4bc3bcadf8d35937ff3bd2acc6c3b8",
+        "bytes": 3389
+      },
+      "scheduled": {
+        "directory": "johnson2000tunneling/finalize/audits/schedule-rev-506965-2c04a989a4e8",
+        "revision": 506965,
+        "files": {
+          "audit.json": {
+            "sha256": "0f3e4159cbaeef1bcbd102e60e991ae2ca703ed45e89359fb48354f34ee9621d",
+            "bytes": 5879561
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "59f0b90cfbbe722bebc1cf2ff12c37691cf7332edf566cf6aa89641bce53ad83",
+            "bytes": 216080
+          },
+          "audit-faults.txt": {
+            "sha256": "1cab142469f5a6e9671b2a1340f7e59eed5902e4cd0718f97129aabe46789693",
+            "bytes": 1270
+          }
+        }
+      },
+      "final": {
+        "directory": "johnson2000tunneling/finalize/audits/rev-506976-ddaaf8b289ae",
+        "revision": 506976,
+        "files": {
+          "audit.json": {
+            "sha256": "13b4c44442db77c05ec4cef205414353f4c7b6698c4862180806cc37d7a78a9c",
+            "bytes": 5879527
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "15a162e0d31f26c8d016a9804d2c03289aac247e2104c6a6fab034b634d81183",
+            "bytes": 216065
+          },
+          "audit-faults.txt": {
+            "sha256": "e67bb0566ed8b1c0ee267795286726c4300598d62d5a921912da6965a024bc0c",
+            "bytes": 1124
+          }
+        }
+      },
+      "changed_cards": [
+        {
+          "card_id": "3d973bc5-a231-4f30-b0f9-2681af4a59ee",
+          "address": "johnson2000tunneling",
+          "fields": [
+            "body"
+          ]
+        }
+      ]
+    },
+    {
+      "citation_key": "jovanovic1979job",
+      "run_id": "f870a228dc53f179b42ecad0a8b2ca04",
+      "plan": {
+        "sha256": "1dadcb326cc58cffb109f144342bd4df0d1801762ed305e724111a78181652d0",
+        "bytes": 26231
+      },
+      "final_report": {
+        "sha256": "51a912c15f2d55f3b01e10f23067a746c43d02dbc9fe38806389a87009afdfd7",
+        "bytes": 3375
+      },
+      "scheduled": {
+        "directory": "jovanovic1979job/finalize/audits/schedule-rev-506965-b3c24649d31d",
+        "revision": 506965,
+        "files": {
+          "audit.json": {
+            "sha256": "aa4f055bdb560537db321ee1d60e706dd5b965501f569c987db454b68ea64c27",
+            "bytes": 5905495
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "74e629c6b2a42785f46e154f8bf6f5a949990d00ed89455f268b60dce6d09c01",
+            "bytes": 642538
+          },
+          "audit-faults.txt": {
+            "sha256": "ba405b2e7950531ac6f8c98126cb145ee5a29fd0b366778c658df975ea02e553",
+            "bytes": 5785
+          }
+        }
+      },
+      "final": {
+        "directory": "jovanovic1979job/finalize/audits/rev-506976-2a1ee06e87ac",
+        "revision": 506976,
+        "files": {
+          "audit.json": {
+            "sha256": "9fc4cb663d1352d73e32b69cc3fca8b31ea0df73ce305c3261e09eafababff9b",
+            "bytes": 5905555
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "74e629c6b2a42785f46e154f8bf6f5a949990d00ed89455f268b60dce6d09c01",
+            "bytes": 642538
+          },
+          "audit-faults.txt": {
+            "sha256": "ba405b2e7950531ac6f8c98126cb145ee5a29fd0b366778c658df975ea02e553",
+            "bytes": 5785
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "kahneman2006developments",
+      "run_id": "71bc365577582451550bf6765d80cd29",
+      "plan": {
+        "sha256": "73fc729b039c4d15c9fbadc26040915b3560ad2473dc6b27bf47e5821468f100",
+        "bytes": 7737
+      },
+      "final_report": {
+        "sha256": "f9f626581313afc7698668e3eaa89ac076ffea43cdce29f8496b818d4eaca703",
+        "bytes": 3397
+      },
+      "scheduled": {
+        "directory": "kahneman2006developments/finalize/audits/schedule-rev-506966-887011f6e4d9",
+        "revision": 506966,
+        "files": {
+          "audit.json": {
+            "sha256": "14214eee1ba7561e05a9c2a90d3a103e62420eb37f3dc55351e9d89a225b18d3",
+            "bytes": 5928703
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "6453ef3979065d16f9a0804c984b95a68967a00dc97afa2e92360c4e0bcac2d0",
+            "bytes": 507681
+          },
+          "audit-faults.txt": {
+            "sha256": "c92ea2e37b818abed7a788e88e8dce5397f1eee1c9393e26989bcaccc6df74bd",
+            "bytes": 1129
+          }
+        }
+      },
+      "final": {
+        "directory": "kahneman2006developments/finalize/audits/rev-506977-63ca877415c8",
+        "revision": 506977,
+        "files": {
+          "audit.json": {
+            "sha256": "9e3b7cd75bee77d6af6f41ebece8cc2d88bfbbaf57bd408b0e98d44c1759004e",
+            "bytes": 5928763
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "6453ef3979065d16f9a0804c984b95a68967a00dc97afa2e92360c4e0bcac2d0",
+            "bytes": 507681
+          },
+          "audit-faults.txt": {
+            "sha256": "c92ea2e37b818abed7a788e88e8dce5397f1eee1c9393e26989bcaccc6df74bd",
+            "bytes": 1129
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "kahneman2010high",
+      "run_id": "dab4d46f878e807e194ddab42b6918bc",
+      "plan": {
+        "sha256": "0498578c3773e6a6214369e59e3a29f5aee38d53a1c2ab2e128dda74d34539ef",
+        "bytes": 8539
+      },
+      "final_report": {
+        "sha256": "f403a2d65a6a42ba1d8f2381b0e6ad088b6be8ad347ae5647403b202afdc9972",
+        "bytes": 3375
+      },
+      "scheduled": {
+        "directory": "kahneman2010high/finalize/audits/schedule-rev-506966-efd5b25a3098",
+        "revision": 506966,
+        "files": {
+          "audit.json": {
+            "sha256": "4b4d0d91b5e3a6667b61afe744df0f55041b581d0bd289eace9135545969d671",
+            "bytes": 5903016
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "05311870b5ff73dc3e6e4a0ad047ef134c12c2e208de68176a48368cc755768f",
+            "bytes": 194650
+          },
+          "audit-faults.txt": {
+            "sha256": "0675f0a420fd5ee9519bac87cb55f885dd1db76a96b53cade236378de7ac37c2",
+            "bytes": 1413
+          }
+        }
+      },
+      "final": {
+        "directory": "kahneman2010high/finalize/audits/rev-506976-7c5e22131178",
+        "revision": 506976,
+        "files": {
+          "audit.json": {
+            "sha256": "7228afb6cd5bbfc29007e3ec7dc4009d1a79aa5a2de6f27d7cec0137bc74b290",
+            "bytes": 5903076
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "05311870b5ff73dc3e6e4a0ad047ef134c12c2e208de68176a48368cc755768f",
+            "bytes": 194650
+          },
+          "audit-faults.txt": {
+            "sha256": "0675f0a420fd5ee9519bac87cb55f885dd1db76a96b53cade236378de7ac37c2",
+            "bytes": 1413
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "kreps1982reputation",
+      "run_id": "b7ceabfed3e371d34c1acb637960df8b",
+      "plan": {
+        "sha256": "90a02ea26b5ecf0dd0dd9530e42ffe4790e492a42dcfcec0613fa2c97954970a",
+        "bytes": 26415
+      },
+      "final_report": {
+        "sha256": "2f8bd51c9df18293da9d5a6d0105bd81f3aaefe05109123c20956a7057ad4e37",
+        "bytes": 3384
+      },
+      "scheduled": {
+        "directory": "kreps1982reputation/finalize/audits/schedule-rev-506967-1d855d256cd9",
+        "revision": 506967,
+        "files": {
+          "audit.json": {
+            "sha256": "ef78c6a26f8db24029cb5a55afa296bd711c38638b8150995ec45b7f1f89fb61",
+            "bytes": 5899313
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "234760df58fa629dd6e5a9b8a2d807ec1dc8e21101971f448e225e918b8413cb",
+            "bytes": 505511
+          },
+          "audit-faults.txt": {
+            "sha256": "9de61d5838e1cb7ef261be33e6edfb4bce91710dc2a5381c27fd93b4dae87e0f",
+            "bytes": 5514
+          }
+        }
+      },
+      "final": {
+        "directory": "kreps1982reputation/finalize/audits/rev-506977-7054c7484a20",
+        "revision": 506977,
+        "files": {
+          "audit.json": {
+            "sha256": "9a8d366151c0ce3979e576cc8c3f591a4e2967d1704f34f77df5691c40dc2c1c",
+            "bytes": 5899373
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "234760df58fa629dd6e5a9b8a2d807ec1dc8e21101971f448e225e918b8413cb",
+            "bytes": 505511
+          },
+          "audit-faults.txt": {
+            "sha256": "9de61d5838e1cb7ef261be33e6edfb4bce91710dc2a5381c27fd93b4dae87e0f",
+            "bytes": 5514
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "laporta2000agency",
+      "run_id": "446abaffda0765a5332a15cbff8b6fa3",
+      "plan": {
+        "sha256": "227449f0d3111a4b3ddd8029d0b1022517ece3a3cbbc1e3ffb13e1732a947035",
+        "bytes": 27927
+      },
+      "final_report": {
+        "sha256": "d795ac7112c48afbb23ef48c63f8523069e3ff1165b9d791a30190960c989edc",
+        "bytes": 3378
+      },
+      "scheduled": {
+        "directory": "laporta2000agency/finalize/audits/schedule-rev-506966-e10b4e893a5d",
+        "revision": 506966,
+        "files": {
+          "audit.json": {
+            "sha256": "6db879bfdea5ee4ebe169dd453fb441b29f4afd019f95f6d6a1e88517952ca45",
+            "bytes": 5957966
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "e4da703909fbf4b8769e215e1a8ce26fba3aa193400fcc0594062ff5241b6501",
+            "bytes": 604056
+          },
+          "audit-faults.txt": {
+            "sha256": "fbdcd4949ff9796ad412bcf618798368003b0244ac109e2421025cc71bb364c9",
+            "bytes": 5901
+          }
+        }
+      },
+      "final": {
+        "directory": "laporta2000agency/finalize/audits/rev-506977-b6c83b571343",
+        "revision": 506977,
+        "files": {
+          "audit.json": {
+            "sha256": "cb8ef13103c729b6e9dd7ace6081c781d27745e08a580f418d9ff1ba7dde58fc",
+            "bytes": 5958026
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "e4da703909fbf4b8769e215e1a8ce26fba3aa193400fcc0594062ff5241b6501",
+            "bytes": 604056
+          },
+          "audit-faults.txt": {
+            "sha256": "fbdcd4949ff9796ad412bcf618798368003b0244ac109e2421025cc71bb364c9",
+            "bytes": 5901
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "mccarthy1977resource",
+      "run_id": "df6d1f37a9d271e1fd0ed5c9a09eaf0f",
+      "plan": {
+        "sha256": "709f4e4ab3c6e129d42bd0f34eb71ee714aff11c2400889e34cacc31f2592151",
+        "bytes": 40479
+      },
+      "final_report": {
+        "sha256": "192db36c0a749bd86f8e1595a997aec30a56da6d019b26baa8e78d75cd4ab705",
+        "bytes": 3386
+      },
+      "scheduled": {
+        "directory": "mccarthy1977resource/finalize/audits/schedule-rev-506964-b28189576303",
+        "revision": 506964,
+        "files": {
+          "audit.json": {
+            "sha256": "32e18828260b31ad4457b1d006dc22401860360c03997fa09b4c43d79071e6fd",
+            "bytes": 5912522
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "db9a2bad2a161645acec9198c5d70dc6b95d3fd0114cb5cd451bf59c06b1bb9f",
+            "bytes": 659586
+          },
+          "audit-faults.txt": {
+            "sha256": "9abeed3a333ad360025fdc1d5d8e493d08eb626da10ea38c5ab51cef6274c929",
+            "bytes": 8948
+          }
+        }
+      },
+      "final": {
+        "directory": "mccarthy1977resource/finalize/audits/rev-506979-a06f382a8984",
+        "revision": 506979,
+        "files": {
+          "audit.json": {
+            "sha256": "d4c6fc162785a6788770bba2922ab4302d4261acd5e8e30685ff0b9755b7f5be",
+            "bytes": 5912582
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "db9a2bad2a161645acec9198c5d70dc6b95d3fd0114cb5cd451bf59c06b1bb9f",
+            "bytes": 659586
+          },
+          "audit-faults.txt": {
+            "sha256": "9abeed3a333ad360025fdc1d5d8e493d08eb626da10ea38c5ab51cef6274c929",
+            "bytes": 8948
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "obermeyer2019dissecting",
+      "run_id": "b60317549b3552b23ca0bba88957fe57",
+      "plan": {
+        "sha256": "00fb8c58e04e5ddc84a9a8470b6bc95ff15449af6399b6961ef475c40fb303ef",
+        "bytes": 36416
+      },
+      "final_report": {
+        "sha256": "c899674e6ecb33fc7f2ab7f6e35929a4fbe8578b2adb1b09100256cf2156c788",
+        "bytes": 3395
+      },
+      "scheduled": {
+        "directory": "obermeyer2019dissecting/finalize/audits/schedule-rev-506964-d72d767cf043",
+        "revision": 506964,
+        "files": {
+          "audit.json": {
+            "sha256": "e1c01dade459c575bbe5d1ef2008cd796714b8f781ce0744acc968d06d9fc69c",
+            "bytes": 5908878
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "ab4d5bd94de1e1e809dc30e52e1ce13b2a219f68eda21552cbb2d2d8d0df5711",
+            "bytes": 301892
+          },
+          "audit-faults.txt": {
+            "sha256": "7f152c9f8d796edd97283ffc225b91c628c36bd332260c0a14ca12e21d71594f",
+            "bytes": 8403
+          }
+        }
+      },
+      "final": {
+        "directory": "obermeyer2019dissecting/finalize/audits/rev-506975-f56e1a143ce1",
+        "revision": 506975,
+        "files": {
+          "audit.json": {
+            "sha256": "9b42d7c8dec9dad6a8d5c394ee2c5eb1753a8e6fa94a06b0540e41ad10a83c41",
+            "bytes": 5908938
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "ab4d5bd94de1e1e809dc30e52e1ce13b2a219f68eda21552cbb2d2d8d0df5711",
+            "bytes": 301892
+          },
+          "audit-faults.txt": {
+            "sha256": "7f152c9f8d796edd97283ffc225b91c628c36bd332260c0a14ca12e21d71594f",
+            "bytes": 8403
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "rajan2003great",
+      "run_id": "35eb470c11ace0dbeba8c7bcd823bd78",
+      "plan": {
+        "sha256": "65cdcdb1fe0c66e37374b5e7c2004b263fe635a36999e469d26a2ea50272719a",
+        "bytes": 42888
+      },
+      "final_report": {
+        "sha256": "547b5fb209e5213214e41f9ba8cdf8f32e0375eeabe353722438ebe94e6cb7e3",
+        "bytes": 3373
+      },
+      "scheduled": {
+        "directory": "rajan2003great/finalize/audits/schedule-rev-506966-b2b1c6ef03d8",
+        "revision": 506966,
+        "files": {
+          "audit.json": {
+            "sha256": "e6482ddaa928b8c343613f3398e0baec7013caf23792065b95dc3d328748641e",
+            "bytes": 5982893
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "73a413805f7e7b5cd8af18b7047dd9d250728046083f72ce58941aaa06741c07",
+            "bytes": 967348
+          },
+          "audit-faults.txt": {
+            "sha256": "eb0bf3f2a5c081a629e670f9f17335a5dd5600af6d60d026756b62c6d8a4d8d6",
+            "bytes": 10157
+          }
+        }
+      },
+      "final": {
+        "directory": "rajan2003great/finalize/audits/rev-506976-445d04a29ce4",
+        "revision": 506976,
+        "files": {
+          "audit.json": {
+            "sha256": "c4e9d0b4eb47ac37159e832997059b3ca35780633c6d9abf9ec86d8a7d040f69",
+            "bytes": 5982953
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "73a413805f7e7b5cd8af18b7047dd9d250728046083f72ce58941aaa06741c07",
+            "bytes": 967348
+          },
+          "audit-faults.txt": {
+            "sha256": "eb0bf3f2a5c081a629e670f9f17335a5dd5600af6d60d026756b62c6d8a4d8d6",
+            "bytes": 10157
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "rochet2006two",
+      "run_id": "5859d85e7ce323e42e8ced198b2a9751",
+      "plan": {
+        "sha256": "d00bb870e5c02761f8a2010bbd2b51b6dd9d9fc275399a36e94afd4576f353df",
+        "bytes": 59053
+      },
+      "final_report": {
+        "sha256": "6de68dbaabe9500403fd2cc949b3729589e056a28c4874cc4b4e53d2dcb6de9e",
+        "bytes": 3368
+      },
+      "scheduled": {
+        "directory": "rochet2006two/finalize/audits/schedule-rev-506968-c323dca0bd53",
+        "revision": 506968,
+        "files": {
+          "audit.json": {
+            "sha256": "2d193c4a5f77edfcb52b8243f8e6dff6351ca6ce056cccff7c39c6c2b11cc0e4",
+            "bytes": 5941078
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "97c357cae9a33ef7d58b55a625e7025c9aef5a1019a4cac3a57c8c3582ccfc08",
+            "bytes": 820570
+          },
+          "audit-faults.txt": {
+            "sha256": "6768901303e3ecedfdbe6f68b64d61b661efff86443426d0f096d827ea929f98",
+            "bytes": 13669
+          }
+        }
+      },
+      "final": {
+        "directory": "rochet2006two/finalize/audits/rev-506978-6d1c872b1ff8",
+        "revision": 506978,
+        "files": {
+          "audit.json": {
+            "sha256": "275fbd08fc06154bf90bfb278fb3415eb44702b28cb014fa46af7838da4b78ba",
+            "bytes": 5941138
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "97c357cae9a33ef7d58b55a625e7025c9aef5a1019a4cac3a57c8c3582ccfc08",
+            "bytes": 820570
+          },
+          "audit-faults.txt": {
+            "sha256": "6768901303e3ecedfdbe6f68b64d61b661efff86443426d0f096d827ea929f98",
+            "bytes": 13669
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "schlenker2009nonlinear",
+      "run_id": "be29fbfe6d839441bc0531870404aa6a",
+      "plan": {
+        "sha256": "dd4c66233fd55a1b97ac86466665dc4feab82bba5630bdf4496c68cf61aa60ad",
+        "bytes": 14693
+      },
+      "final_report": {
+        "sha256": "d904567da0d0531c22d22ebe9acdf5989c3afdf9cf860d8b7d6e916c756085e5",
+        "bytes": 3393
+      },
+      "scheduled": {
+        "directory": "schlenker2009nonlinear/finalize/audits/schedule-rev-506965-bab7cb88dd3e",
+        "revision": 506965,
+        "files": {
+          "audit.json": {
+            "sha256": "f8c023cf868675cde55b12d71f125ad3091239897d8c1e91140241cf41a1cc2d",
+            "bytes": 5912372
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "dbb37e3650cacd12e56c38a8bda69a15ed30944f4ef4126b8a1ed4e549037e7e",
+            "bytes": 361042
+          },
+          "audit-faults.txt": {
+            "sha256": "ef59cb674d2f0e5cc3d142742cf22a10e7658c34163b26ed60b49f9831084925",
+            "bytes": 3112
+          }
+        }
+      },
+      "final": {
+        "directory": "schlenker2009nonlinear/finalize/audits/rev-506976-7712a8bca9e8",
+        "revision": 506976,
+        "files": {
+          "audit.json": {
+            "sha256": "fde7caa8ae09732130c8c64f73d806f8926b1100e6f1bb9e5128bbf5425c134b",
+            "bytes": 5912432
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "dbb37e3650cacd12e56c38a8bda69a15ed30944f4ef4126b8a1ed4e549037e7e",
+            "bytes": 361042
+          },
+          "audit-faults.txt": {
+            "sha256": "ef59cb674d2f0e5cc3d142742cf22a10e7658c34163b26ed60b49f9831084925",
+            "bytes": 3112
+          }
+        }
+      },
+      "changed_cards": []
+    },
+    {
+      "citation_key": "syverson2011what",
+      "run_id": "032782cb47e8b5efa800fc39f71e81c6",
+      "plan": {
+        "sha256": "3dfa011981009f1745f936c2a27305229e09a02d809c2d65efabb35bf73e8d0f",
+        "bytes": 51711
+      },
+      "final_report": {
+        "sha256": "f3bafbd9ad00d4847bbd25005269d44c10d80a53d12d18f7f34d737bd422a5e2",
+        "bytes": 3384
+      },
+      "scheduled": {
+        "directory": "syverson2011what/finalize/audits/schedule-rev-506968-d1840867e23a",
+        "revision": 506968,
+        "files": {
+          "audit.json": {
+            "sha256": "c0ad104ff5f3a5393c6a5dc98be68b6188ef4da12d53e9119a112995975a9792",
+            "bytes": 5957088
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "f19b10d9432546fc3c68bc40d2100780cc5f5cd9e57840232715fad56ff5fedc",
+            "bytes": 1308296
+          },
+          "audit-faults.txt": {
+            "sha256": "825d14d086b819a6bfa25d42d9373f94e8ed7ab4e4a5d82d4290407c4c68ecf1",
+            "bytes": 11572
+          }
+        }
+      },
+      "final": {
+        "directory": "syverson2011what/finalize/audits/rev-506978-e0a5862a74cd",
+        "revision": 506978,
+        "files": {
+          "audit.json": {
+            "sha256": "14c9e0405aa6107d77b4899a0fedf4ca4a1d62b5423993c0143cfe3d57d7843e",
+            "bytes": 5957054
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "31c776402bcd4bc0b1453268892060a282bb4fa8aaecd80edd122c0c013e4ee0",
+            "bytes": 1308296
+          },
+          "audit-faults.txt": {
+            "sha256": "68df7a98a165eafa3e10919298e9392881ac6a3823c1a19bdbe47c9feae8b61f",
+            "bytes": 11463
+          }
+        }
+      },
+      "changed_cards": [
+        {
+          "card_id": "4e95cf7d-9ae8-4cf3-a4fd-4c538cf23276",
+          "address": "syverson2011what",
+          "fields": [
+            "body"
+          ]
+        }
+      ]
+    },
+    {
+      "citation_key": "wager2018estimation",
+      "run_id": "d578fcebc6929f56ae8c53bfb009992c",
+      "plan": {
+        "sha256": "47039b4c012808d6b77fd4aa685e681131019bfa82d419721478e1b436c99b4a",
+        "bytes": 38981
+      },
+      "final_report": {
+        "sha256": "551ca4a5c8fe83dfbced3a670496b25c158f9927c4ced8ff7cb814d7be566c17",
+        "bytes": 3385
+      },
+      "scheduled": {
+        "directory": "wager2018estimation/finalize/audits/schedule-rev-506968-808da3f327d9",
+        "revision": 506968,
+        "files": {
+          "audit.json": {
+            "sha256": "f62da74d887a5de8adec366c8da4ed9e5c110c5a620479b114c86445af534d86",
+            "bytes": 5951763
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "be016667da662e020fe2f8027f0cdebb6da5d29c882c097194b2e2a1a63ad85b",
+            "bytes": 1025805
+          },
+          "audit-faults.txt": {
+            "sha256": "0f35b9186e363c8b97fc87d3b43a7a8c2319320d48ce04c51f70d6c3ab6c645a",
+            "bytes": 8828
+          }
+        }
+      },
+      "final": {
+        "directory": "wager2018estimation/finalize/audits/rev-506977-dc2632f961e0",
+        "revision": 506977,
+        "files": {
+          "audit.json": {
+            "sha256": "429c808d5127580ec6e1977f09bf885f68ee4492d5bb34e0de0561307e61633d",
+            "bytes": 5951823
+          },
+          "audit-addresses.txt": {
+            "sha256": "f974e793957c5ef2305ad95f81caf4c3395903e85f3fd65fb784a2de5279b483",
+            "bytes": 6788565
+          },
+          "audit-cards.json": {
+            "sha256": "be016667da662e020fe2f8027f0cdebb6da5d29c882c097194b2e2a1a63ad85b",
+            "bytes": 1025805
+          },
+          "audit-faults.txt": {
+            "sha256": "0f35b9186e363c8b97fc87d3b43a7a8c2319320d48ce04c51f70d6c3ab6c645a",
+            "bytes": 8828
+          }
+        }
+      },
+      "changed_cards": []
+    }
+  ]
+}

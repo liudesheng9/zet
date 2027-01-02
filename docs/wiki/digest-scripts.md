@@ -310,6 +310,12 @@ A follow-up continues an earlier conversation and carries a fallback:
 
 Job ids by script: `card-compiler.ps1` `fix-NN`, `orphans-NN`, `fix-NN-r2`; `model-compiler.ps1` `<slug>:brief`, `<slug>:fNN` (fill), `<slug>:dNN` (derive), `<slug>:rNN` (review), `<job>+NN` (split follow-up), `<slug>:xNN` (explain), `<job>+2` (explain follow-up), where `<slug>` is the address with `/`, `\`, `|` replaced by `_`; `hub-compiler.ps1` `tNN`, `fNN`, `<id>-fix`; `event-compiler.ps1` `ev-NN`; `finding-compiler.ps1` `fd-NN`; `book-terms.ps1` `terms`; `book-skeleton.ps1` `skeleton`; `math-compiler.ps1` `notation`, `b-NN`, `v-b-NN`, `p-NN`, `t-NN`.
 
+### Cached evidence and final reports
+
+Both zero-row paths in `cited-steps.ps1` require successful native `cited -Step verify-absence -Staging <dir>` and a matching plan hash. A stale source, changed comparison file or missing proof stops settlement. Rerun plan and apply. `term-steps.ps1` searches same-round files in name order, checks full row bindings and refuses conflicting decisions. Current refusals survive sibling edits. An affirmative answer without its binding is unusable even at the expected file name.
+
+Use the native `book-validation` profile for a supplied final audit. Missing sidecar hashes, a stale correction revision or mismatches against current staging or the running checker prevent publication. Figure coverage consumes per-reference classifications, including when a caller supplies explicit coverage. Run the Cited, Term, Finalize and Bridge validation suites under PowerShell 7.
+
 ## Behaviour
 
 The Card compiler's quality inputs are scoped in `tools/zt-digest/src/card.rs`: a local group uses its owned manifest/anchors; a book cycle adds the book, declared owned external Topic Cards and previously attributed Topic members. It uses fresh titles, bounded body batches and indexed relationship addresses, with external carriers marked as context. Parent titles do not require parent bodies. Owned Cards with missing source attribution stay in the checks; another Literature tree, human ownership, unreadable staging or a missing required input is an error. `before`/`after` reports identify their checked group/book scope rather than claiming a global audit. The separate public audit still provides the global report.
@@ -909,6 +915,8 @@ Caption labels, image names, and mention patterns are Rust unit tests of `src/fi
 - `skills/zt-digest-protocol/references/scripts.md` does not list `event-compiler.ps1`, `finding-compiler.ps1`, or their tests; it now names the checker's full rule set (R2 to R19 with I, E, F, L), and the code (and `docs/zt-digest-framework.md`) has both layers.
 
 ## Change history
+
+- `2027-01-01` — Documented cached evidence and final reports.
 
 - `2026-12-19` — The Bridge and audit suites follow phase 2 (zt-digest 0.69.0). `seam-zt-mcp.mjs` gains the opt-in `ZT_SEAM_BATCH`, which injects the race and the read fault into `apply_batch` and `get_cards`, because the Bridge apply writes and verifies in bulk. `bridge-compiler.tests.ps1` requires an empty journal in `reports/<report_id>/state.json` before an accepted apply. `bridge-validation.tests.ps1` checks that a `-Books` filter refuses a target no book owns (P2A-22). `digest-audit.tests.ps1` leaves the new provenance fields out of the frozen comparison. Run the suites with the matching `zt`, `zt-digest` and `zt-check` first on PATH: a file without a `-Zt` parameter uses the installed `zt`.
 

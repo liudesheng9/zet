@@ -543,7 +543,7 @@ impl Server {
                         let preview = is_batch_preview(name, arguments);
                         let compact = self.compact_results
                             && (tool["annotations"]["readOnlyHint"] == true
-                                || (preview && value["complete"] != false));
+                                || (preview && value["complete"] == true));
                         tool_result(version, value, false, compact)
                     }
                     Err(error) => tool_result(
@@ -590,11 +590,33 @@ impl From<Value> for Reply {
     }
 }
 
+// Keep the caller's batch prefix untouched. Consume the complete encoding so
+// read_limit.actual remains exact, even after we stop retaining bytes.
+struct LimitedWriter<'a> {
+    buffer: &'a mut Vec<u8>,
+    limit: usize,
+    actual: usize,
+}
+
+impl std::io::Write for LimitedWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let keep = bytes.len().min(self.limit.saturating_sub(self.actual));
+        self.buffer.extend_from_slice(&bytes[..keep]);
+        self.actual += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 impl Reply {
     fn write(mut self, buffer: &mut Vec<u8>, limit: usize) -> serde_json::Result<()> {
         let start = buffer.len();
-        serde_json::to_writer(&mut *buffer, &self.value)?;
-        let actual = buffer.len() - start;
+        let mut writer = LimitedWriter {
+            buffer, limit: if self.bounded_version.is_some() { limit } else { usize::MAX }, actual: 0,
+        };
+        serde_json::to_writer(&mut writer, &self.value)?;
+        let actual = writer.actual;
         if let Some(version) = self.bounded_version
             && actual > limit
         {
@@ -3129,6 +3151,17 @@ mod tests {
                 tool_result(version, value, is_error, false),
             );
         }
+    }
+
+    #[test]
+    fn overflowing_writer_counts_without_retaining_the_tail() {
+        let mut prefix = b"[1,".to_vec();
+        let mut writer = LimitedWriter { buffer: &mut prefix, limit: 7, actual: 0 };
+        let text = "正文\n".repeat(1000);
+        serde_json::to_writer(&mut writer, &text).unwrap();
+        assert_eq!(writer.actual, serde_json::to_vec(&text).unwrap().len());
+        assert_eq!(prefix.len(), 10);
+        assert!(prefix.starts_with(b"[1,"));
     }
 
     #[test]

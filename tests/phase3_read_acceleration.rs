@@ -455,8 +455,7 @@ fn export_corpus_pages_by_row_id_under_the_serialized_byte_limit() {
             emitted.extend_from_slice(page_rows);
             cursor = page["next_cursor"].clone();
             if let Some(cursor) = cursor.as_str() {
-                assert!(cursor.starts_with(&format!("v1:{}:", full["archive_revision"])));
-                assert!(cursor.ends_with(&format!(":{}", full["total"])));
+                assert!(cursor.starts_with(&format!("v2:{}:{profile}:{}:", full["archive_identity"]["id"].as_str().unwrap(), full["archive_revision"])));
             }
         }
         assert!(cursor.is_null());
@@ -489,7 +488,7 @@ fn export_corpus_pages_by_row_id_under_the_serialized_byte_limit() {
 fn book_card_audit_inputs_joins_group_members_and_book_context() {
     let scratch = ScratchBox::up();
     let mut mcp = scratch.mcp(&[]);
-    for key in ["AuditBook", "PeerBook"] {
+    for key in ["AuditBook", "PeerBook", "UnrelatedBook"] {
         mcp.ok("create_literature", json!({"bibtex": format!("@book{{{key},title={{{key}}}}}")}));
     }
     let anchor = successor(&mut mcp, "AuditBook", json!({"title":"Anchor"}));

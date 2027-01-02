@@ -101,7 +101,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
     let names = ["Step", "Staging", "Heading", "Source", "Draft", "Token"];
     let a = Args::parse(&util::bind_positional(argv, &names)?, &names, &["Apply"])?;
     let p = Params {
-        step: a.choice("Step", &["plan", "precheck", "apply"])?,
+        step: a.choice("Step", &["plan", "precheck", "apply", "verify-absence"])?,
         staging: common::mandatory(&a, "Staging")?,
         heading: a.str("Heading"),
         source: a.str("Source"),
@@ -116,9 +116,22 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         bail!("the staging manifest names no citation_key");
     }
     let work = ps::join(&p.staging, "cited");
+    if p.step == "verify-absence" {
+        if p.apply || p.source_given || a.has("Heading") || a.has("Draft") || a.has("Token") {
+            bail!("verify-absence accepts only -Staging");
+        }
+        let plan = read_plan(&work)?;
+        let report = util::read_json(ps::join(&work, "apply.json"))?;
+        let scan = verified_absence(&plan, &report, &manifest)?;
+        util::print_line(&util::compact(&json!({
+            "ok": true, "verified": true, "book": key, "rows": 0, "disposition": "no_bibliography",
+            "plan_hash": plan["plan_hash"], "source_sha256": scan["source_sha256"]
+        })))?;
+        return Ok(0);
+    }
     std::fs::create_dir_all(&work)?;
     match p.step.as_str() {
-        "precheck" => precheck_step(&p, &work),
+        "precheck" => precheck_step(&p, &work, &manifest),
         step => {
             let mut zt = crate::zt::start()?;
             if step == "plan" || p.apply {
@@ -615,7 +628,11 @@ pub(crate) fn numbered_reference_spans(
     if number <= max_ref.min(999) {
         spans.extend(PAREN.captures_iter(line).filter_map(|m| {
             let list = m.get(1).or_else(|| m.get(2))?;
-            contains(list.as_str()).then(|| m.get(0).unwrap().range())
+            static NON_CITATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+                r"(?i)(?:\b(?:eqs?|equations?|tables?|figs?|figures?|sections?|secs?|props?|propositions?|theorems?|lemmas?|appendix)\.?|§|公式|(?:^|[^\p{Han}]|见|見|如|由|和|于|於|的|在|参考|参见|根据|参照|下|上)(?:式|表|图|圖|节|節)|命题|命題|定理|引理)\s*(?:no\.?\s*)?$"
+            ).unwrap());
+            let span = m.get(0)?.range();
+            (contains(list.as_str()) && !NON_CITATION.is_match(&line[..span.start])).then_some(span)
         }));
         spans.extend(EXPLICIT.captures_iter(line).filter_map(|m| {
             let span = m.get(0)?;
@@ -815,7 +832,6 @@ fn candidates(source: &CitationSource<'_>, entry: &Entry, ambiguous: bool, uniqu
     let title_word = entry.title.split(|c: char| !c.is_alphanumeric()).map(fold).find(|w| w.len() >= 5);
     let mut strong = Vec::new();
     let mut fallback = Vec::new();
-    let mut exact_year = false;
     let mut near = Vec::new();
     let mut weak = Vec::new();
     for (index, (number, line, inside)) in source.lines.iter().enumerate() {
@@ -828,10 +844,9 @@ fn candidates(source: &CitationSource<'_>, entry: &Entry, ambiguous: bool, uniqu
         });
         let names_possible = surname.first().is_some_and(|token| !token.is_ascii() || flat.contains(token.as_str()));
         let author = names_possible.then(|| surname_citation(line, &surname, &entry.year)).flatten();
-        exact_year |= author == Some(true);
         let title = entry.year.is_empty() && title_word.as_ref().is_some_and(|word| flat.contains(word.as_str()));
         let strong_hit = numbered || author == Some(true) || (author.is_some() && title);
-        let alternate = (unique_base_year && names_possible && !exact_year && !strong_hit
+        let alternate = (unique_base_year && names_possible && !strong_hit
             && fallback.len() < MAX_CANDIDATES)
             .then(|| suffix_fallback(line, &surname, &entry.year)).flatten();
         let other_year = (names_possible && !strong_hit && alternate.is_none() && strong.is_empty()
@@ -862,9 +877,8 @@ fn candidates(source: &CitationSource<'_>, entry: &Entry, ambiguous: bool, uniqu
             weak.push(hit);
         }
     }
-    if !exact_year {
-        strong.extend(fallback.into_iter().take(MAX_CANDIDATES - strong.len()));
-    }
+    strong.extend(fallback.into_iter().take(MAX_CANDIDATES - strong.len()));
+    strong.sort_by_key(|hit| hit["line"].as_u64());
     let keep_weak = strong.is_empty() || ambiguous;
     // A disputed date is useful when discovery has no exact hit.
     if strong.is_empty() {
@@ -1097,6 +1111,27 @@ fn read_source(path: &str) -> Result<Vec<u8>> {
     std::fs::read(path).with_context(|| format!("failed to read Cited source {path}"))
 }
 
+// This deliberately has no effect on extraction. A short terminal list needs review
+// even when it is too weak to establish the start of a headingless bibliography.
+fn terminal_entry(line: &str) -> Option<(usize, bool)> {
+    static MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"^\s*(?:\[(\d{1,3})\]|【(\d{1,3})】|(\d{1,3})[.)、。])\s*(.+)$").unwrap());
+    static STRUCTURE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?i)(?:\bdoi\b|10\.\d{4,9}/|\b(?:press|journal|review|proceedings|vol|pp)\b|\d+\s*[-–—]\s*\d+|[12]\d{3}[a-z]?\)?[.,:]\s*["“\p{L}].+[.!?"]$|\.\s*\(?[12]\d{3}\)?\.?$)"#).unwrap());
+    let line: String = line.chars().map(|c| match c {
+        '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+        _ => c,
+    }).collect();
+    let m = MARK.captures(&line)?;
+    let n = m.get(1).or(m.get(2)).or(m.get(3))?.as_str().parse().ok()?;
+    let body = m[4].trim();
+    static SURNAME_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"^\p{Lu}[\p{L}’'-]+[.,]?\s+\(?[12]\d{3}[a-z]?\)?[.,:]\s+\p{Lu}").unwrap());
+    if n == 0 || !ANY_YEAR.is_match(body)
+        || !(BIBLIOGRAPHY_AUTHOR.is_match(body) || SURNAME_DATE.is_match(body)) { return None; }
+    Some((n, STRUCTURE.is_match(body)))
+}
+
 fn suspicious_bibliography_candidates(source: &str, custom: &str) -> Vec<usize> {
     let mut headings = Vec::new();
     let mut numbered = Vec::new();
@@ -1109,6 +1144,16 @@ fn suspicious_bibliography_candidates(source: &str, custom: &str) -> Vec<usize> 
         if let Some((number, _)) = numbered_bibliography_entry(line) {
             numbered.push(index + 1);
             numbers.insert(number);
+        }
+    }
+    let mut tail = source.lines().rev().zip((1..=source.lines().count()).rev())
+        .filter(|(l, _)| !l.trim().is_empty() && !page_comment(l));
+    // Ignore blank lines and page markers when testing adjacency.
+    if let Some((line, i)) = tail.next() && let Some((last, strong)) = terminal_entry(line) {
+        let previous = tail.next().filter(|(l, _)| terminal_entry(l).is_some_and(|(n, _)| n + 1 == last));
+        if strong || previous.is_some() {
+            headings.push(i);
+            if let Some((_, j)) = previous { headings.push(j); }
         }
     }
     if numbers.len() >= 3 {
@@ -1145,35 +1190,105 @@ fn zero_row_scan(source: &str, heading: &str, found: &[Material], sha256: &str) 
     Ok(json!({ "checked": true, "source_sha256": sha256, "candidate_lines": 0 }))
 }
 
-fn plan_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -> Result<i32> {
-    let mut source_path = if p.source_given { p.source.clone() } else { pstr(manifest, "source") };
-    if source_path.is_empty() {
-        bail!("the staging manifest names no source; pass -Source");
-    }
-    source_path = std::path::absolute(&source_path)?.to_string_lossy().into_owned();
-    let mut bytes = read_source(&source_path)?;
-    let mut source = source_text(&bytes);
-    let mut found = material(&source, &p.heading);
-    if found.is_empty() && !p.source_given {
-        let original = pstr(&manifest["run_contract"]["source"], "path");
-        if !original.is_empty() {
-            let original = std::path::absolute(&original)?.to_string_lossy().into_owned();
-            if original != source_path {
-                let original_bytes = read_source(&original)?;
-                let original_source = source_text(&original_bytes);
-                let original_material = material(&original_source, &p.heading);
-                if original_material.is_empty() {
-                    // Check both sources before reporting the result of the original-source scan.
-                    zero_row_scan(&source, &p.heading, &found, &crate::canon::sha256_hex(&bytes))?;
-                }
-                source_path = original;
-                bytes = original_bytes;
-                source = original_source;
-                found = original_material;
+struct Selection {
+    path: String,
+    sha256: String,
+    source: String,
+    found: Vec<Material>,
+    binding: Value,
+}
+
+fn select_source(manifest: &Value, explicit: Option<&str>, heading: &str) -> Result<Selection> {
+    let load = |path: &str| -> Result<Selection> {
+        if path.is_empty() { bail!("the staging manifest names no source; pass -Source"); }
+        let path = std::path::absolute(path)?.to_string_lossy().into_owned();
+        let bytes = read_source(&path)?;
+        let source = source_text(&bytes);
+        let found = material(&source, heading);
+        let sha256 = crate::canon::sha256_hex(&bytes);
+        let binding = json!({"path":path, "sha256":sha256});
+        Ok(Selection {path, sha256, source, found, binding})
+    };
+    let mut chosen = load(explicit.unwrap_or(&pstr(manifest, "source")))?;
+    let original = pstr(&manifest["run_contract"]["source"], "path");
+    let mut binding = json!({"decision": if explicit.is_some() {"explicit"} else {"projection"},
+        "projection":chosen.binding});
+    if explicit.is_none() && !original.is_empty() {
+        if std::path::absolute(&original)? == std::path::Path::new(&chosen.path) {
+            binding["original"] = chosen.binding.clone();
+        } else {
+            let other = load(&original)?;
+            binding["original"] = other.binding.clone();
+            // Compare complete normalized entries with multiplicity. Surname/year alone
+            // would merge distinct same-year works. Never splice line-number spaces.
+            let coverage = |rows: &[Material]| {
+                let mut counts = HashMap::new();
+                for row in rows { *counts.entry(norm(&row.text)).or_insert(0usize) += 1; }
+                counts
+            };
+            let a = coverage(&chosen.found);
+            let b = coverage(&other.found);
+            let subset = a.iter().all(|(k,n)| b.get(k) >= Some(n));
+            let superset = b.iter().all(|(k,n)| a.get(k) >= Some(n));
+            if !subset && !superset {
+                bail!("Cited bibliography discrepancy between {} and {}; inspect both lists and pass -Source explicitly", chosen.path, other.path);
+            }
+            if a.is_empty() && b.is_empty() {
+                zero_row_scan(&chosen.source, heading, &chosen.found, &chosen.sha256)?;
+                zero_row_scan(&other.source, heading, &other.found, &other.sha256)?;
+            }
+            if subset && !superset {
+                binding["decision"] = json!("original_superset");
+                chosen = other;
             }
         }
     }
-    let sha256 = crate::canon::sha256_hex(&bytes);
+    if let Some(expected) = manifest["run_contract"]["source"]["sha256"].as_str()
+        && !expected.is_empty() && binding["original"].is_object() && binding["original"]["sha256"] != expected {
+        bail!("Cited original source SHA-256 does not match the run contract; refresh staging");
+    }
+    chosen.binding = binding;
+    Ok(chosen)
+}
+
+fn selection_hash(book: &str, binding: &Value, heading: &str, parts: &Value) -> String {
+    crate::canon::hash_value(&json!({"book":book,"selection":binding,"heading":heading,"parts":parts}))
+}
+
+pub(crate) fn checked_source(plan: &Value, manifest: &Value) -> Result<String> {
+    if plan.get("source_selection").is_none() { return bound_source(plan); }
+    let explicit = (plan["source_selection"]["decision"] == "explicit").then(|| pstr(plan, "source"));
+    let heading = pstr(plan, "heading");
+    let selected = select_source(manifest, explicit.as_deref(), &heading)?;
+    if plan["source_sha256"] != selected.sha256 || plan["source_selection"] != selected.binding
+        || plan["source"] != selected.path || plan["book"] != manifest["citation_key"]
+        || plan["plan_hash"] != selection_hash(&pstr(plan,"book"), &selected.binding, &heading, &plan["parts"])
+    {
+        bail!("Cited source SHA-256 does not match the plan or source selection changed; rerun -Step plan");
+    }
+    Ok(selected.source)
+}
+
+pub(crate) fn verified_absence(plan: &Value, report: &Value, manifest: &Value) -> Result<Value> {
+    if !plan["source_selection"].is_object() {
+        bail!("a legacy absence needs a fresh Cited plan and apply");
+    }
+    let source = checked_source(plan, manifest)?;
+    let heading = pstr(plan, "heading");
+    let scan = zero_row_scan(&source, &heading, &material(&source, &heading), &pstr(plan,"source_sha256"))?;
+    if plan["parts"] != json!([]) || plan["rows"] != json!([])
+        || report["schema_version"] != 1 || report["kind"] != "cited_apply" || report["ok"] != true
+        || report["applied"] != true || report["rows"] != 0 || !report["list"].is_null()
+        || report["book"] != plan["book"] || report["plan_hash"] != plan["plan_hash"]
+        || report["disposition"] != "no_bibliography" || plan["disposition"] != "no_bibliography"
+        || report["bibliography_scan"] != scan || plan["bibliography_scan"] != scan
+    { bail!("unverified no_bibliography evidence; rerun Cited plan and apply"); }
+    Ok(scan)
+}
+
+fn plan_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -> Result<i32> {
+    let Selection {path: source_path, sha256, source, found, binding} =
+        select_source(manifest, p.source_given.then_some(p.source.as_str()), &p.heading)?;
     let scan = found.is_empty().then(|| zero_row_scan(&source, &p.heading, &found, &sha256)).transpose()?;
     if !found.is_empty() {
         ensure_numbered_bibliography_covered(&source, &found.iter().map(|m| m.line).collect())?;
@@ -1191,13 +1306,15 @@ fn plan_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -
             "lines": part.iter().map(|m| m.line).collect::<Vec<_>>(),
         }));
     }
-    let plan_hash = crate::canon::hash_value(&json!({ "source": sha256, "heading": p.heading, "parts": plan_parts }));
+    let plan_parts = Value::Array(plan_parts);
+    let plan_hash = selection_hash(key, &binding, &p.heading, &plan_parts);
     let mut plan = json!({
         "schema_version": 2,
         "kind": "cited_plan",
         "book": key,
         "title": pstr(manifest, "book_title"),
         "source": source_path,
+        "source_selection": binding,
         "heading": p.heading,
         "source_sha256": sha256,
         "plan_hash": plan_hash,
@@ -1408,12 +1525,12 @@ fn part_faults(plan: &Value, material: &[Material], answer: &Value, answer_file:
     faults
 }
 
-fn precheck_step(p: &Params, work: &str) -> Result<i32> {
+fn precheck_step(p: &Params, work: &str, manifest: &Value) -> Result<i32> {
     if p.draft.is_empty() {
         bail!("-Draft is required for -Step precheck");
     }
     let plan = read_plan(work)?;
-    let source = bound_source(&plan)?;
+    let source = checked_source(&plan, manifest)?;
     let found = material(&source, &pstr(&plan, "heading"));
     let faults = answer_faults_for(&plan, &found, &p.draft);
     let mut lines = faults.clone();
@@ -1550,7 +1667,7 @@ pub fn existing_list(zt: &mut Zt, key: &str) -> Result<Option<Value>> {
 
 fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -> Result<i32> {
     let plan = read_plan(work)?;
-    let source = bound_source(&plan)?;
+    let source = checked_source(&plan, manifest)?;
     let heading = pstr(&plan, "heading");
     let found = material(&source, &heading);
     let (parsed, repeated, open) = read_rows(&plan, &found, work)?;
@@ -1763,6 +1880,38 @@ mod tests {
     }
 
     #[test]
+    fn terminal_suspicion_does_not_promote_prose_or_extract_short_lists() {
+        for text in ["[1] Smith, J. (2001). Research. University Press.",
+            "１） Smith, J. (2001). Research.\n２． Jones, A. (2002). Methods.",
+            "［１］ Smith, J. (2001). Tests. Journal of Economics 2: 1–10."] {
+            assert!(material(text, "").is_empty());
+            assert!(zero_row_scan(text, "", &[], "").is_err(), "{text}");
+        }
+        assert!(zero_row_scan("1. We use the 2001 survey.\n2. Regress on 2002 income.", "", &[], "").is_ok());
+        for prefix in ["Eq.", "equation", "Table", "Fig.", "section", "Proposition", "图"] {
+            assert!(numbered_reference_spans(&format!("{prefix} (9)"), "9", 12, &[]).is_empty());
+        }
+        assert_eq!(numbered_reference_spans("ref. 9 and (8–10)", "9", 12, &[]).len(), 2);
+    }
+
+    #[test]
+    fn compare_complete_same_year_works_and_bind_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("book.zh.md");
+        let b = dir.path().join("book.md");
+        let manifest = json!({"source":a,"run_contract":{"source":{"path":b}}});
+        let one = "# References\nHart, O. (1995). One.";
+        std::fs::write(&a, one).unwrap();
+        std::fs::write(&b, format!("{one}\nHart, O. (1995). Two.")).unwrap();
+        let chosen = select_source(&manifest, None, "").unwrap();
+        assert_eq!(chosen.found.len(), 2);
+        assert_eq!(chosen.binding["decision"], "original_superset");
+        std::fs::write(&a, "# References\nHart, O. (1995). Three.").unwrap();
+        assert!(select_source(&manifest, None, "").is_err());
+        assert_eq!(select_source(&manifest, a.to_str(), "").unwrap().found.len(), 1);
+    }
+
+    #[test]
     fn discovery_indexes_numbered_citations_but_ignores_pages_and_zet_links() {
         let source = r"# Opening [3]
 See [3].
@@ -1903,8 +2052,8 @@ See [13].
             assert!(hits[0]["match"].is_null());
         }
         let combined = format!("{bare}\n{a}");
-        assert_eq!(discovered_citation_lines(&combined, &[work("1978a")]), [2]);
-        assert_eq!(discovered_citation_lines(&combined, &[work("1978")]), [1]);
+        assert_eq!(discovered_citation_lines(&combined, &[work("1978a")]), [1, 2]);
+        assert_eq!(discovered_citation_lines(&combined, &[work("1978")]), [1, 2]);
         assert!(discovered_citations(bare, &[work("1978a"), work("1978b")]).is_empty());
         assert!(discovered_citations(a, &[work("1978b"), work("1978a")]).is_empty());
         assert!(discovered_citations(a, &[work("1978"), work("1978a"), work("1978b")]).is_empty());
@@ -1927,7 +2076,7 @@ See [13].
             parsed: true,
             ..Entry::default()
         };
-        assert_eq!(discovered_citation_lines(source, std::slice::from_ref(&entry)), vec![4]);
+        assert_eq!(discovered_citation_lines(source, std::slice::from_ref(&entry)), vec![4, 6]);
         let same_year = Entry {
             entry: "Smith (1999a). Prices.".into(),
             title: "Prices".into(),

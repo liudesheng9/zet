@@ -803,7 +803,7 @@ fn finalize_reattests_unrelated_edits_and_refreshes_zero_to_one_eligible_peer() 
 
 #[test]
 fn finalize_reattests_an_existing_peer_set_when_an_eligible_book_is_added() {
-    assert_finalization_refreshes_peer_count(2);
+    assert_finalization_refreshes_peer_count(100);
 }
 
 fn assert_finalization_refreshes_peer_count(initial: u64) {
@@ -841,6 +841,42 @@ fn assert_finalization_refreshes_peer_count(initial: u64) {
     let renewed = read_json(&current_path.with_file_name("effective-input-certificate.json"));
     assert_eq!(original["contract_sha256"], renewed["contract_sha256"]);
     assert_eq!(original["payload_sha256"], renewed["payload_sha256"]);
+}
+
+#[test]
+fn supplied_final_report_is_verified_against_current_inputs() {
+    let archive = RealArchive::new();
+    let mut batch = archive.batch();
+    let (out, retained) = schedule_clean_book(&mut batch);
+    let supplied = retained.with_file_name("supplied.json");
+    let good = read_json(&retained);
+    let args = ["-Step", "final", "-Out", out.to_str().unwrap(), "-Report", supplied.to_str().unwrap()];
+    for (path, replacement) in [
+        ("/archive_identity/id", json!("wrong")), ("/scope", json!("WrongBook")),
+        ("/gate/policy_hash", json!("wrong")), ("/limits/MaxSteps", json!(9)),
+        ("/profile", json!("public")), ("/complete", json!(false)), ("/skip_models", json!(true)),
+        ("/reset_gen", json!(99999)),
+    ] {
+        let mut bad = good.clone();
+        *bad.pointer_mut(path).unwrap() = replacement;
+        fs::write(&supplied, bad.to_string()).unwrap();
+        let result = batch.dispatch("finalize", &args);
+        assert_eq!(result["ok"], false, "{path}: {result}");
+    }
+    for hash in ["cards_sha256", "addresses_sha256", "faults_sha256"] {
+        let mut bad = good.clone();
+        bad["sidecars"].as_object_mut().unwrap().remove(hash);
+        fs::write(&supplied, bad.to_string()).unwrap();
+        assert_eq!(batch.dispatch("finalize", &args)["ok"], false);
+    }
+    fs::write(&supplied, good.to_string()).unwrap();
+    let extra = out.join("sections/s999.md");
+    fs::write(&extra, "changed\n").unwrap();
+    assert_eq!(batch.dispatch("finalize", &args)["ok"], false);
+    assert!(!out.join("finalize/final-report.json").exists());
+    fs::remove_file(extra).unwrap();
+    let result = batch.dispatch("finalize", &args);
+    assert_eq!(result["ok"], true, "{result}");
 }
 
 #[test]

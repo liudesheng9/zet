@@ -583,6 +583,7 @@ fn staged_figures(staging: &str) -> CiMap<Figure> {
                 cite: pstr(figure, "cite"),
                 stored: String::new(),
                 position: 0,
+                shared_bytes: false,
             },
         );
     }

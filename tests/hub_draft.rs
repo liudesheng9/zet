@@ -340,6 +340,7 @@ fn a_cross_tree_ask_spread_files_as_one_agent_field_hub() {
     let doc = keep_document(&base, &proposal, "kept-1");
     let kept = gui.post("/api/spreads", &json!({ "base": base, "doc": doc }));
     assert_eq!(kept["current"], json!("kept-1"));
+    gui.get("/api/broken"); // Pin the asynchronous broken-link count before comparing complete views.
     let before = gui.get("/api/overview");
     let members = proposal["spread"]["cards"]
         .as_array()
@@ -494,6 +495,7 @@ fn a_single_topic_ask_spread_rewrites_the_trees_topic_hub() {
         .map(|card| card["at"].as_str().expect("at").to_string())
         .collect::<Vec<_>>();
     assert_eq!(members.len(), 2, "{proposal}");
+    gui.get("/api/broken"); // Pin the asynchronous broken-link count before comparing complete views.
     let before = gui.get("/api/overview");
 
     let plan = gui.draft(&json!({
@@ -587,6 +589,7 @@ fn a_spread_without_a_register_asks_for_a_destination() {
     ));
     let book = book(&mut mcp, "bookA", "Book A", "策略互补", "策略互补解释多重均衡。\n\n来源：[[bookA]]");
     let gui = home.gui();
+    gui.get("/api/broken"); // Pin the asynchronous broken-link count before comparing complete views.
     let before = gui.get("/api/overview");
 
     let plan = gui.draft(&json!({

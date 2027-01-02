@@ -23,6 +23,7 @@ fn projections(scratch: &ScratchBox, mcp: &mut Mcp, hub: &str) -> Value {
     strip_revision(&mut hub);
     let mut broken = mcp.ok("list_broken_links", json!({}));
     broken.as_object_mut().unwrap().remove("missing_mounts");
+    strip_revision(&mut broken);
     let mut card = mcp.ok("get_card", json!({"at": "0/2"}));
     strip_revision(&mut card);
     let out = scratch.cmd().args(["status", "--check-links"]).output().expect("check links");

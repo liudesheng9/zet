@@ -865,7 +865,9 @@ impl GateCache {
         write()
     }
 
-    pub(crate) fn invalidate_anchor(&mut self, address: &str) {
+    // Only membership changes affect this count. Body edits still invalidate Term tables below.
+    pub(crate) fn invalidate_anchor(&mut self, tool: &str, address: &str) {
+        if tool == "edit_card" { return; }
         let Some((book, path)) = address.split_once('/') else { return };
         if is_anchor_path(path) {
             self.anchor_counts.remove(book);
@@ -1643,6 +1645,17 @@ fn edge(candidate: &Candidate) -> &'static str {
 mod tests {
     use super::*;
     use zt_check::policy::Setting;
+
+    #[test]
+    fn membership_neutral_edits_preserve_cached_anchor_counts() {
+        let mut cache = GateCache::default();
+        cache.anchor_counts.insert("Book".into(), 4);
+        cache.invalidate_anchor("edit_card", "Book/1");
+        cache.invalidate_anchor("create_successor", "Book/1|a");
+        assert_eq!(cache.anchor_counts.get("Book"), Some(&4));
+        cache.invalidate_anchor("create_successor", "Book/5");
+        assert!(!cache.anchor_counts.contains_key("Book"));
+    }
 
     /// The source lines of a native Card: the checker's label parser, a tab after the list mark,
     /// and a `+` list mark as the gate always read it.

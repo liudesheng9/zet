@@ -2255,8 +2255,12 @@ fn cited_finish(p: &Prepared, unit: &str, token: i64, path: &Path) -> Result<Val
             {
                 bail!("zero Cited rows need a verified no_bibliography disposition");
             }
-            crate::cited::bound_source(&plan)?;
-            scan.clone()
+            if plan.get("source_selection").is_some() {
+                let manifest = canon::read_json(&p.out.join("manifest.json").to_string_lossy())?;
+                crate::cited::verified_absence(&plan, &report, &manifest)?
+            } else {
+                crate::cited::verify_legacy_no_bibliography(&plan, field(&p.contract["source"], "path")?)?
+            }
         };
         Some(scan)
     } else {
@@ -5171,6 +5175,15 @@ fn verify_coverage(
         if entries.len() != recognized.len() {
             bail!("figure coverage must classify every recognized reference exactly once");
         }
+        let mut authoritative = BTreeMap::new();
+        if let Some(path) = artifacts.get("report").and_then(|record| record["path"].as_str()) {
+            let report = util::read_json(path)?;
+            if report.get("reference_classifications").is_some() {
+                for row in crate::finalize::figures_coverage(recognized, &report)? {
+                    authoritative.insert(field(&row, "ref")?.to_owned(), row);
+                }
+            }
+        }
         let mut checked = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for entry in entries {
@@ -5186,6 +5199,15 @@ fn verify_coverage(
                 })?;
             let outcome = field(entry, "outcome")?;
             let reason = entry["reason"].as_str().unwrap_or_default().trim().to_string();
+            if reason == "decorative_logo" && (outcome != "outside" || !crate::figures::is_decorative_logo_value(figure)) {
+                bail!("invalid decorative_logo classification for {reference}");
+            }
+            if let Some(expected) = authoritative.get(&reference) {
+                if expected["outcome"] != outcome || entry["sha256"] != figure["sha256"]
+                    || expected["reason"].as_str().unwrap_or_default() != reason {
+                    bail!("coverage contradicts figure report for {reference}");
+                }
+            }
             match outcome {
                 "shown" => {
                     // Artifact integrity: a shown reference must be the prepared one, unchanged.
@@ -25429,7 +25451,7 @@ mod term_completion_tests {
             "citation_key": "K",
             "groups": [],
             "options": {},
-            "source": {"path": "s"},
+            "source": {"path": out.join("source.md")},
         });
         let hash = canon::hash_value(&contract);
         let conn = connect(&out.join("ledger.sqlite3"), true).unwrap();

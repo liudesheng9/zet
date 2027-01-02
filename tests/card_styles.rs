@@ -788,7 +788,7 @@ fn combined_legacy_cards_table_upgrade_and_gen2_appearance_upgrade_succeeds() {
             .replacen("CREATE TABLE cards", "CREATE TABLE cards_legacy", 1)
             .replace(", 'term', 'cited'", "")
             .lines()
-            .filter(|line| !["term_name", "card_title", "is_restatement"].iter().any(|column| line.contains(*column)))
+            .filter(|line| !["term_name", "card_title", "is_restatement", "verified_quotes"].iter().any(|column| line.contains(*column)))
             .collect::<Vec<_>>()
             .join("\n")
             .replace("CHECK(math_form IS NULL OR (card_type = 'model' AND model_facet IS NULL)),",

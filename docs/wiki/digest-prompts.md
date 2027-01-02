@@ -175,6 +175,10 @@ A prompt names these lines and the compiler writes them into the job file. A cha
 | `## 本章注释（只读参考文本：读它，但不要为注释写卡片）`, with `出处`, `注释编号`, `注释文件`, `缺失的注释`, the inline note text or the labelled `notes\<chapter-id>-<part>.md` list | `prepare-book-digest.ps1` (end of every group file) and `zt-digest model-context` (model context pack) | `dsh-brief-instructions.zh.md` and `model-architect.md` (the brief and the plan read the notes as source) |
 | `source-faults: <n> recorded, <m> source faults in <report>`, then `source-review: complete\|incomplete N parts in <file>`, then the plan faults, then `faults: N` | `zt-digest model -Step validate` | `model-architect.md` (it fixes the plan until `faults: 0`; the two report lines are not faults) |
 
+### Term review evidence
+
+After the last `term-cards -Step precheck`, match `review_bindings` by job and row. Copy the full 64-character lowercase SHA-256 string into `{"ok":true,"binding":"<binding>"}`. The hash covers plan hash and revision, source fingerprint, job, row, term, draft hash and render hash. A sibling-only edit preserves it. A changed row, rendering, plan or source requires fresh review. Any explicit draft or render hash must also match. For a rejection use `ok:false` and the concrete `faults` array. This rule covers promoted concepts and independent reviews alike.
+
 ## Behaviour
 
 ### Building the digest and link prefixes
@@ -364,6 +368,8 @@ Gaps: no test covers the insert-before-`## 回复` step of `prepare-book-digest.
 - **Per-prompt command budgets** ("全程最多 7 条命令", and 12 for the digest group since S28) are part of the cost design: each extra DSH command re-reads the conversation. Do not add steps that read files back to confirm a write.
 
 ## Change history
+
+- `2027-01-01` — Documented term review evidence.
 
 - `2026-11-27` — **Math rendering fix Layer D (`model-architect.md`, `model-architect-empirical.md`, `dsh-fill-instructions.zh.md`, `docs/math-rendering-fix-design.md`)**: documented explicit KaTeX math-delimiter discipline (`$...$` for inline math, `$$...$$` for display math, no bare LaTeX commands/scripts in prose, `\tag{...}`/`\tag*{...}` only inside display `$$...$$`, and no unescaped `|` inside table cells unless protected) in the formal and empirical architect prompts and under `## 正文格式` in `dsh-fill-instructions.zh.md` (preserving the shared 5-bullet `## 通用写入规则` block verbatim; verified by `writer-guidance.tests.ps1`).
 - `2026-11-23` — `dsh-math-proof-review.zh.md`: premise and derivation parts are context; the reviewer writes one verdict for the proof plan, every `证明：…` step and the conclusion, none missing (the ledger's proof finish checks exactly these). thompson1914calculus pilot: the review skipped the premise and three derivations while the finish demanded them.

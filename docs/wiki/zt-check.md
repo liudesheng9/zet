@@ -560,6 +560,10 @@ pwsh -NoProfile -File scripts\install-zt-check.ps1 [-TargetDir D:\zt-check-targe
 
 It sets `CARGO_TARGET_DIR` to `-TargetDir`, runs `cargo build --release` in `tools/zt-check`, deletes the old `<BinDir>\zt-check.exe` or, when a running check holds it open, renames it to `zt-check.exe.old-<yyyyMMdd-HHmmss>`, copies the new one, and prints `installed <target> (on PATH: <found>)`. `-BinDir` defaults to the folder of the `zt` on PATH (normally `~\.cargo\bin`); the script fails when `zt` is not on PATH. It never stops the ZT service.
 
+### Digest client capabilities
+
+The MCP client requests `ztCompactResults`, `ztRestrictedBatch` and `ztCorpusExport` as independent `{"version":1}` experimental objects and checks the echoed objects. Consume structured results for negotiated compact reads and successful previews. Keep the text fallback for legacy servers. A restricted batch must also satisfy the connection scope. A client without this capability uses a separately scoped writer. Corpus pages must keep one archive identity, profile and revision. The book audit projection limits classification facts to the requested book and its relevant context. Bridge sentence validation runs against the frozen model setting and Term table using the in-process checker.
+
 ## Behaviour
 
 ### Exact corruption checks
@@ -845,6 +849,8 @@ Gaps: no unit test of `--model`, `--addresses`, or `--cards` (they need a live `
 - **R16 does not report an empty 思路 or 解读**, although [docs/derivation-explanations-proposal.md](../derivation-explanations-proposal.md) lists "an empty section" as an R16 fault; only too many sentences are reported.
 
 ## Change history
+
+- `2027-01-01` — Documented digest client capabilities.
 
 - `2026-12-25` — Rule version 12 adds semantic image projection across Card types, the image-only Idea Card waiver for I2 and the Artifact title rule.
 

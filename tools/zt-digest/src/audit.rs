@@ -2492,6 +2492,7 @@ fn run_in_staging(zt: &mut Zt, p: &Params, staging: &Path, profile: AuditProfile
     };
     if internal {
         report["profile"] = json!("book_validation");
+        report["reset_gen"] = contract_view["reset_gen"].clone();
         report["sidecars"]["addresses_ref"] = addresses.share(staging, &identity, revision)?;
         report["reused_book_computation"] = json!(reused.is_some());
         report["computed_at_revision"] = json!(reused.map_or(revision, RetainedBookComputation::computed_at));

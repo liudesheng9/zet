@@ -320,6 +320,14 @@ A plan result is `{ applied: false, confirm, plan: [lines], next: "nothing chang
 | `scholar_archive_artifact` | not RO, not destructive, open world | **`file_id`**, **`path`**, `caption` | `{ sha256, address, markdown, caption, work_id, file_id, path, media_type, bytes }` from `scholar::keep_artifact` | needs the service (it writes into the archive's `artifacts/`); bridge errors; SHA-256 mismatch |
 | `scholar_archive_export` | RO, open world | `scholar_id`, `format` (`json` default, `csv`, `bibtex`), `view` (`profile` default, `combined`) | `{ path, bytes, format }` plus `text` when the export is at most 1000000 bytes | write failure of the cache file |
 
+### Negotiated digest reads and previews
+
+In `initialize.params.capabilities.experimental`, request any subset of `{"ztCompactResults":{"version":1},"ztRestrictedBatch":{"version":1},"ztCorpusExport":{"version":1}}`. Check the returned `capabilities.experimental` for each object independently. A Boolean or floating-point version does not negotiate v1.
+
+With compact results, successful read-only calls and complete `apply_batch` previews carry the full value in `structuredContent` and the text `Structured result.`. Incomplete previews, errors and writes keep their ordinary envelope. The reply limit counts the complete encoded JSON-RPC message, including the ID and escaping. The encoder keeps at most the byte budget of a bounded reply before replacing an overflow with `read_limit` and the exact byte count in `actual`.
+
+`export_corpus` accepts `profile` (`link_corpus` or `bridge_corpus`), optional `cursor`, `max_rows` and `max_bytes`. Continue with `next_cursor` until `complete`. A v2 cursor binds archive ID, profile, revision, last row ID and total. Reject old, damaged or incompatible cursors and restart the export. The checksum detects accidental edits and carries no write authority. `book_card_audit_inputs` takes `tree`, optional `scope` (`book` or `group`), `declared_addresses` and `include_orphan_context`. Its coherent projection includes members, incoming sources, parents, the Term table, aliases and classification facts for the relevant Literature trees.
+
 ## Behaviour
 
 Ordinary and identified writes share the storage guard against an extra leading Card title in a newly supplied body. The one legitimate envelope heading is parsed first. A new bad write returns `duplicate leading title` and rolls back allocation/prior unseen batch writes. An unrelated metadata/type edit may preserve a legacy authored title/body fault for review; quality rules R18/R19 still report existing corruption. Public cases are in `tests/workspaces_mcp.rs`.
@@ -586,6 +594,8 @@ The Lock paragraph itself is checked end to end by `scripts/book-digest/tests/ag
 - **`INSTRUCTIONS` breaks its own Card-language rule** in one place ("use insert_card with `before`; A Hub Card"): a semicolon joins two sentences and the next one starts with a capital.
 
 ## Change history
+
+- `2027-01-01` — Documented negotiated digest reads and previews.
 
 - `2026-12-25` — Added `store_artifact` for local files and base64 images, the optional owner path policy and bounded JSON-RPC line reads.
 

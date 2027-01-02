@@ -129,11 +129,9 @@ function Read-Verdict([string]$Path) {
     catch { $null }
 }
 
-function Test-VerdictBinding($Verdict, $Job, [string]$Writer, [switch]$RequireBinding) {
-    if ($RequireBinding -and -not $Verdict.binding -and
-        (-not $Verdict.draft_sha256 -or -not $Verdict.render_sha256)) { return $false }
-    if ($Verdict.PSObject.Properties['binding'] -and
-        ($Verdict.binding -isnot [string] -or -not $Job.binding -or $Verdict.binding -cne $Job.binding)) { return $false }
+function Test-VerdictBinding($Verdict, $Job, [string]$Writer) {
+    if ($Verdict.binding -isnot [string] -or $Verdict.binding -cnotmatch '^[a-f0-9]{64}$' -or
+        $Verdict.binding -cne $Job.binding) { return $false }
     $checked = $null
     foreach ($field in @('draft_sha256', 'render_sha256')) {
         if (-not $Verdict.PSObject.Properties[$field]) { continue }
@@ -289,20 +287,30 @@ switch ($Step) {
         $bound = 0
         foreach ($j in @($rp.json.jobs | Where-Object { $_.delete_after_collect -eq $true -and $_.answer })) {
             $writer = "$($j.id)" -replace '-r\d+-review$', ''
-            if (Test-Path -LiteralPath $j.answer) {
-                $current = Read-Verdict $j.answer
-                if ($current -and $current.ok -is [bool] -and $current.ok -eq $true -and
-                    (Test-VerdictBinding $current $j $writer)) { continue }
-                # The native check leaves an invalid current answer pending for review.
-            }
+            $current = Read-Verdict $j.answer
+            if ($current -and $current.ok -is [bool] -and
+                (($current.ok -eq $false -and -not $current.binding) -or
+                 (Test-VerdictBinding $current $j $writer))) { continue }
+            if (-not $round) { continue }
             $stem = [IO.Path]::GetFileNameWithoutExtension("$($j.answer)")
             $prefix = $stem -replace '^(.+-r\d+-).*$', '$1'
-            $old = @(Get-ChildItem -LiteralPath $answersDir -Filter "$prefix*.json" -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -ne $stem } | Sort-Object LastWriteTime -Descending) | Select-Object -First 1
-            if (-not $old -or -not $round -or $old.LastWriteTime -lt $round.LastWriteTime) { continue }
-            $verdict = Read-Verdict $old.FullName
-            if (-not $verdict -or $verdict.ok -isnot [bool] -or $verdict.ok -ne $true -or
-                -not (Test-VerdictBinding $verdict $j $writer -RequireBinding)) { continue }
-            Copy-Item -LiteralPath $old.FullName -Destination $j.answer -Force
+            $approval = $null
+            $refused = $false
+            foreach ($file in @(Get-ChildItem -LiteralPath $answersDir -Filter "$prefix*.json" -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.BaseName -ne $stem -and $_.LastWriteTimeUtc -ge $round.LastWriteTimeUtc } |
+                    Sort-Object Name)) {
+                $verdict = Read-Verdict $file.FullName
+                if (-not $verdict -or $verdict.ok -isnot [bool] -or
+                    -not (Test-VerdictBinding $verdict $j $writer)) { continue }
+                if (-not $verdict.ok) { $refused = $true }
+                elseif (-not $approval) { $approval = $verdict }
+            }
+            if ($approval -and $refused) {
+                Fail 'review-plan' "conflicting verdicts for $($j.id)"
+                return
+            }
+            if (-not $approval) { continue }
+            $approval | ConvertTo-Json -Depth 64 -Compress | Set-Content -LiteralPath $j.answer -Encoding utf8
             $bound++
         }
         if ($bound) { Run @('term-cards', '-Step', 'check', '-Staging', $Out) | Out-Null }

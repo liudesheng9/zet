@@ -299,7 +299,7 @@ fn run_term_branch(zt: &Zt, staged: &Path) {
     ok_json(&zt.digest(&["term-cards", "-Step", "check", "-Staging", stage]), "term-cards check");
     let review = ok_json(&zt.digest(&["term-cards", "-Step", "review-plan", "-Staging", stage]), "review-plan");
     for job in review["jobs"].as_array().into_iter().flatten() {
-        std::fs::write(review_answer_path(job), "{\"ok\":true}").expect("write the review answer");
+        std::fs::write(review_answer_path(job), json!({"ok":true,"binding":job["binding"]}).to_string()).expect("write the review answer");
     }
     let readiness = ok_json(&zt.digest(&["term-cards", "-Step", "review-plan", "-Staging", stage]), "review-plan 2");
     assert_eq!(readiness["complete"], json!(true), "the fixture is not ready: {readiness}");

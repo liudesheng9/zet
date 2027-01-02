@@ -278,6 +278,7 @@ fn stdio_compacts_negotiated_reads_and_successful_previews_only() {
         let result = &response["result"];
         assert_eq!(result["isError"], error);
         if expected_compact {
+            assert_eq!(result["structuredContent"]["complete"], true);
             assert_eq!(result["content"][0]["text"], "Structured result.");
         } else {
             assert_eq!(result["content"][0]["text"],

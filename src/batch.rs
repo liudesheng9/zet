@@ -1547,7 +1547,7 @@ fn simulate(
                         // A structural write can refile Cards or rewrite a Term table in any book.
                         gate_cache.clear();
                     } else {
-                        gate_cache.invalidate_anchor(address);
+                        gate_cache.invalidate_anchor(tool, address);
                     }
                 }
                 let card_id = result["card_id"].as_str();

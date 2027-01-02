@@ -43,6 +43,11 @@ switch -Regex ($flat) {
         Write-Output (ConvertTo-Json -Compress @{ ok = $true; rows = 35; parts = 2; jobs = 1; file = $nf; plan = 'D:\x\cited\plan.json' })
         exit 0
     }
+    '^cited -Step verify-absence' {
+        if ($env:CS_STALE) { exit 1 }
+        Write-Output (ConvertTo-Json -Compress @{ ok = $true; verified = $true; plan_hash = 'b' * 64 })
+        exit 0
+    }
     '^cited -Step apply' {
         if ($env:CS_ZERO) {
             Write-Output (ConvertTo-Json -Compress @{ ok = $true; rows = 0; disposition = 'no_bibliography' })
@@ -328,6 +333,9 @@ $settledNone = Step (@('-Step', 'list-finish') + $common)
 Assert-Line $settledNone 'list-finish (no bibliography)'
 Assert ($settledNone.json.ok -eq $true -and $settledNone.json.unit -eq 'done' -and
     $settledNone.json.disposition -eq 'no_bibliography') "list-finish: matching plan and report settle zero rows ($($settledNone.text))"
+$env:CS_STALE = '1'
+Assert-ZeroRefused 'source changed on disk'
+Remove-Item Env:CS_STALE
 Remove-Item Env:CS_ZERO
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $none = Step (@('-Step', 'start') + $common)
