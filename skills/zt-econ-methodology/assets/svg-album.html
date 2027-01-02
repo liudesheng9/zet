@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="author" content="Xingtong Chen">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>经济学方法论 · SVG 图册</title>
+<style>
+:root{--sheet:#fcfbf8;--ink:#182b40;--navy:#1b477a;--sub:#53677b;--rail:#eff3f6;--line:#d3dfe6;--hi:#dae8f6;--card:#fff;--green:#126957;--frame:#faf7f2;--side:clamp(310px,25vw,388px);--top:67px;color-scheme:light}
+:root[data-theme=dark]{--sheet:#191f27;--ink:#e3e9eb;--navy:#accfff;--sub:#b0bfce;--rail:#1f2936;--line:#364557;--hi:#233f5c;--card:#202934;--green:#87d6c9;--frame:#22252b;color-scheme:dark}
+*{box-sizing:border-box} body{margin:0;background:var(--sheet);color:var(--ink);font:15px/1.58 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+a{color:var(--navy);text-decoration:none} button,select,input{font:inherit;min-width:0;color:inherit}button,select{cursor:pointer}
+button,.save{background:transparent;border:1px solid var(--line);border-radius:7px;padding:7px 11px;font-size:14px;color:var(--navy);line-height:1.35}
+button:hover,.save:hover,#list a:hover{background:var(--hi)}:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+header{height:var(--top);background:var(--sheet);display:flex;align-items:center;gap:16px;border-bottom:1px solid var(--line);padding:0 23px;position:sticky;top:0;z-index:3}
+h1{font-size:20px;color:var(--navy);margin:0;letter-spacing:.4px}header small,#meta{font-size:13px;color:var(--sub)}#theme{margin-left:auto}#toggle{display:none}
+aside{position:fixed;top:var(--top);left:0;bottom:0;width:var(--side);display:flex;flex-direction:column;z-index:2;background:var(--rail);border-right:1px solid var(--line)}
+form{padding:20px 18px 10px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center}form input,form select{width:100%;padding:9px 10px;background:var(--card);border:1px solid var(--line);border-radius:7px;font-size:14px}
+input{grid-column:1/-1}#sum{font-size:13px;color:var(--sub);padding-left:5px}
+#list{overflow-y:auto;padding:4px 12px 20px}#list a{padding:13px 12px;display:block;border-radius:7px;line-height:1.55;font-size:14px;color:var(--ink);overflow-wrap:anywhere}#list a[aria-current]{background:var(--hi);color:var(--navy)}
+#list small{display:block;font-weight:600;letter-spacing:.1px;color:var(--sub);font-size:12px;margin-bottom:4px}#list i{float:right;font-size:12px;font-style:normal;color:var(--sub);padding:0 0 1px 6px}#list p{padding:6px 10px;color:var(--sub)}
+main{margin-left:var(--side);padding:26px clamp(18px,4vw,72px) 42px}article{max-width:925px;margin:auto;overflow-wrap:anywhere}
+#meta{color:var(--green);font-weight:600;letter-spacing:.35px}h2{font-family:"Source Han Serif SC","Songti SC",STSong,"SimSun",serif;font-size:clamp(22px,2vw,30px);line-height:1.45;margin:8px 0;color:var(--ink)}#title{font-size:14px;color:var(--sub);margin:0 0 18px}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}nav button[aria-pressed=true]{color:var(--navy);font-weight:600;border-color:var(--navy);background:var(--hi)}
+figure{margin:0 auto;border:1px solid var(--line);background:var(--frame);border-radius:9px;overflow:hidden}
+#zoom{display:block}img{display:block;width:100%;height:auto;max-height:clamp(495px,68vh,810px);object-fit:contain}
+figcaption{padding:12px 16px;display:flex;align-items:center;gap:9px;flex-wrap:wrap;background:var(--card);border-top:1px solid var(--line);font-size:13px;color:var(--sub)}
+#source{margin-left:auto;font-size:14px}#source:hover{text-decoration:underline}.save{font-weight:600}footer{margin-top:16px;display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap;font-size:12px;color:var(--sub)}
+@media(max-width:870px){
+:root{--top:58px}header{padding:0 14px;gap:10px}h1{font-size:17px;letter-spacing:0}header small{display:none}#toggle{display:block}aside{display:none;width:min(420px,100%);box-shadow:20px 0 40px #16223025}body.open aside{display:flex}main{margin:0;padding:22px 16px 32px}button,.save{padding:7px 9px;font-size:13px}#state{width:100%}#source{margin-left:0}.save{margin-left:auto}}
+@media(max-width:440px){header{gap:6px;padding:0 10px}h1{font-size:15px}#theme,#toggle{font-size:12px;padding:7px}.spacer{display:none}h2{font-size:22px}#meta{font-size:12px}main{padding:16px 12px}nav{gap:6px}nav button{font-size:12px;padding:7px}.hint{display:none}}
+</style>
+</head>
+<body>
+<header>
+<button id="toggle" aria-controls="side" aria-expanded="false">目录</button>
+<h1>经济学方法论 · SVG 图册</h1>
+<small id="count"></small>
+<button id="theme" aria-pressed="false">深色</button>
+</header>
+<aside id="side">
+<form role="search">
+<input id="q" type="search" aria-label="搜索文献、问题和分图" placeholder="搜索作者、问题或分图标题">
+<select id="cat" aria-label="筛选研究主题"><option value="">全部主题</option></select>
+<output id="sum"></output>
+</form>
+<div id="list" aria-label="方法论卡"></div>
+</aside>
+<main>
+<article>
+<div id="meta"></div>
+<h2 id="heading"></h2>
+<p id="title"></p>
+<nav id="tabs" aria-label="分图"></nav>
+<figure>
+<a id="zoom" target="_blank" rel="noopener" title="在新标签页放大"><img id="image" alt=""></a>
+<figcaption>
+<span id="state" aria-live="polite"></span>
+<a id="source" target="_blank" rel="noopener">放大查看 ↗</a>
+<a id="download" class="save" download>↓ 保存 SVG</a>
+</figcaption>
+</figure>
+<footer><span class="hint">用 ← → 切换分图。保存的文件保留当前配色。</span><span>Owner: Xingtong Chen</span></footer>
+</article>
+</main>
+<script id="data" type="application/json">/*CATALOGUE*/</script>
+<script id="bundle" type="application/json">/*BUNDLE*/</script>
+<script>
+'use strict'
+const $=id=>document.getElementById(id)
+const album=JSON.parse($('data').textContent),rows=album.rows
+const subjects=new Set(rows.flatMap(r=>r.subjects))
+const byLabel=new Map(rows.map(r=>[r.label,r]))
+const words=new Map(rows.map(r=>[r.label,[r.key,r.label,r.heading,r.title,r.byline,r.kind,...r.subjects,...r.pages.flatMap(p=>[p.title,p.tab,p.state])].join(' ').toLowerCase()]))
+const mobile=window.matchMedia('(max-width:870px)')
+let current,index=0,dark=matchMedia('(prefers-color-scheme: dark)').matches
+$('count').textContent='文献 '+album.literature+'  ·  方法论卡 '+album.studies+'  ·  分图 '+album.pages
+for(const topic of subjects)$('cat').add(new Option(topic,topic))
+function panel(r){
+ const query=$('q').value.trim().toLowerCase().split(/\s+/).filter(Boolean)
+ if(!query.length)return 0
+ const i=r.pages.findIndex(p=>query.some(q=>(p.tab+' '+p.title).toLowerCase().includes(q)))
+ return Math.max(i,0)
+}
+function showList(){
+ const q=$('q').value.toLowerCase().trim().split(/\s+/).filter(Boolean),subject=$('cat').value
+ const list=$('list'),frag=document.createDocumentFragment()
+ let count=0
+ for(const r of rows){
+  if(subject&&!r.subjects.includes(subject)||!q.every(word=>words.get(r.label).includes(word)))continue
+  const a=document.createElement('a'),s=document.createElement('small'),i=document.createElement('i')
+  a.href='#'+r.label+'/'+(panel(r)+1)
+  a.dataset.label=r.label
+  i.textContent=r.pages.length+' 幅'
+  s.append(i,r.byline||r.key)
+  a.append(s,(r.main?'':'↳ ')+r.heading)
+  if(r===current)a.setAttribute('aria-current','page')
+  a.addEventListener('click',()=>{menu(false);window.scrollTo(0,0)})
+  frag.append(a);count++
+ }
+ if(!count){
+  const tip=document.createElement('p')
+  tip.textContent='没有匹配的图。可以换一个词或清除筛选。'
+  frag.append(tip)
+ }
+ list.replaceChildren(frag)
+ $('sum').textContent=count+' 张卡'
+}
+function menu(open){
+ document.body.classList.toggle('open',open)
+ $('toggle').textContent=open?'收起':'目录'
+ $('toggle').setAttribute('aria-expanded',String(open))
+ $('side').inert=mobile.matches&&!open
+ document.querySelector('main').inert=mobile.matches&&open
+ if(open)$('q').focus()
+}
+// Local SVG links may open in a tab even with the download attribute.
+// Decompress one article when needed. This also works with only the index file.
+const bundles=JSON.parse($('bundle').textContent),cache=new Map()
+let counter=0,lastURL
+async function unpack(label){
+ const bytes=Uint8Array.from(atob(bundles[label]),c=>c.charCodeAt(0))
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+ return new Response(stream).json()
+}
+async function preview(name,label){
+ const stamp=++counter
+ $('download').hidden=true
+ $('download').removeAttribute('href')
+ if('DecompressionStream' in window){
+  if(!cache.has(label))cache.set(label,unpack(label))
+  const data=await cache.get(label)
+  if(stamp!==counter)return
+  if(lastURL)URL.revokeObjectURL(lastURL)
+  lastURL=URL.createObjectURL(new Blob([data[name]],{type:'image/svg+xml'}))
+  $('download').href=lastURL
+  $('download').download=name
+  $('download').hidden=false
+ }
+ const url=lastURL||'svg/'+name
+ $('image').src=url
+ for(const id of ['source','zoom'])$(id).href=url
+}
+function paint(){
+ const p=current.pages[index],name=p[dark?'dark':'light']
+ document.documentElement.dataset.theme=dark?'dark':'light'
+ $('theme').setAttribute('aria-pressed',String(dark))
+ $('theme').textContent=dark?'浅色':'深色'
+ $('image').alt=p.title
+ $('image').width=p.w+24
+ $('image').height=p.h+24
+ preview(name,current.label)
+ $('state').textContent=(index+1)+' / '+current.pages.length+'  ·  '+(dark?'深色':'浅色')+(p.state?'  ·  '+p.state:'')
+ const buttons=$('tabs').children
+ for(let j=0;j<buttons.length;j++)buttons[j].setAttribute('aria-pressed',String(index===j))
+ document.title=p.title+' · 经济学方法论'
+}
+function go(j){
+ if(j>=0&&j<current.pages.length)location.hash=current.label+'/'+(j+1)
+}
+function readRoute(){selectStudy(...location.hash.slice(1).split('/'))}
+function selectStudy(label,n){
+ const r=byLabel.get(label)||rows[0],prev=current
+ current=r;index=Number.isInteger(+n)&&n>0&&n<=r.pages.length?n-1:0
+ if(r!==prev){
+  $('meta').textContent=[r.key,r.main?'方法论':'专著分支',...r.subjects].join('  ·  ')
+  $('heading').textContent=r.heading
+  $('title').textContent=[r.byline,r.title].filter(Boolean).join('  ·  ')
+  $('tabs').replaceChildren(...r.pages.map((p,i)=>{
+   const button=document.createElement('button')
+   button.textContent=p.tab;button.title=p.title
+   button.onclick=()=>go(i)
+   return button
+  }))
+  window.scrollTo(0,0)
+  for(const a of $('list').querySelectorAll('a')){
+   if(a.dataset.label===r.label){
+    a.setAttribute('aria-current','page')
+    if(!mobile.matches)a.scrollIntoView({block:'nearest'})
+   }else a.removeAttribute('aria-current')
+  }
+ }
+ paint()
+}
+$('theme').onclick=()=>{dark=!dark;paint()}
+$('toggle').onclick=()=>menu(!document.body.classList.contains('open'))
+$('q').oninput=showList;$('cat').onchange=showList
+document.querySelector('form').onsubmit=e=>{e.preventDefault();$('list').querySelector('a')?.click()}
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&mobile.matches&&document.body.classList.contains('open')){menu(false);$('toggle').focus();return}
+ if(['INPUT','SELECT'].includes(e.target.tagName)||e.altKey||e.metaKey||e.ctrlKey||document.body.classList.contains('open'))return
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();go(index+(e.key==='ArrowLeft'?-1:1))}
+})
+mobile.addEventListener('change',()=>menu(false))
+window.addEventListener('hashchange',readRoute)
+menu(false);showList();readRoute()
+</script>
+</body>
+</html>

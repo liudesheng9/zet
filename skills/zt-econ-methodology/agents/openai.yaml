@@ -1,0 +1,5 @@
+# Owner: Xingtong Chen
+interface:
+  display_name: "ZT 经济学方法论卡"
+  short_description: "为初读者讲清经济学研究，沿用方法论卡样式与 Model 的 D3 图解"
+  default_prompt: "请用 $zt-econ-methodology 逐篇核对原文，为指定的 econ littree 补写方法论卡。沿用方法论徽标和纸面，照同树 Model 的风格用 D3 画出概念之间的关系。用自然连贯的中文把关键推理讲透，少用成串四字词，不把写作指令带进文章或图注。按需为专著增加分支，核对排除清单和最终结果。"

@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="author" content="Xingtong Chen">
+<title>经济学方法论 · 阅读室</title>
+<style>
+/*ZT_PALETTE*/
+*{box-sizing:border-box}
+:root{--page:#fbfbf8;--aside:#f0f4f7;--focus:#164888;--border:#d5dfe7;--text:#14263a;--mute:#516277;--sel:#dbe6f6;--title:#193961;--wash:#eef6f4;--rule:#e0e4e7;--light:#fff;--head:68px;--side:clamp(330px,26vw,440px)}
+:root[data-theme=dark]{--page:#191f27;--aside:#1f2936;--focus:#9ec4ff;--border:#344457;--text:#e5e8e9;--mute:#abbacd;--sel:#253e60;--title:#b2cff7;--wash:#193c3c;--rule:#2c3d51;--light:#202b38}
+body{margin:0;background:var(--page);color:var(--text);font:15px/1.55 var(--zt-sans);-webkit-font-smoothing:antialiased}a{color:var(--focus);text-decoration:none}a:hover{text-decoration:underline}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{background:none;border:0;padding:5px 9px;border-radius:5px}button:hover,.btn:hover{background:var(--sel)}:focus-visible{outline:2px solid var(--zt-topic);outline-offset:3px}button:disabled{opacity:.35;cursor:default}svg{vertical-align:middle;display:block}
+header{height:var(--head);position:sticky;top:0;display:flex;align-items:center;gap:14px;padding:0 26px;background:var(--page);border-bottom:1px solid var(--border);z-index:3}
+h1{font-weight:710;font-size:21px;letter-spacing:.025em;line-height:1.25;margin:0;color:var(--title)}.sign{color:var(--title)}.hair{width:1px;height:21px;background:var(--border);margin:0 6px}.stats{font-size:13px;color:var(--mute);font-variant-numeric:tabular-nums}.sp{flex:1}.ico{font-size:13px;padding:7px 10px;color:var(--mute);display:flex;align-items:center;gap:7px}#contents{display:none}#left{position:fixed;top:var(--head);bottom:0;left:0;width:var(--side);background:var(--aside);border-right:1px solid var(--border);display:flex;flex-direction:column;z-index:2}
+.find{padding:24px 22px 12px}.box{border:1px solid var(--border);background:var(--light);border-radius:6px;display:flex;align-items:center;padding:0 12px;gap:10px;color:var(--mute)}input{border:0;min-width:0;width:100%;padding:10px 0;background:transparent;color:var(--text);font-size:14px}input[type=search]:focus-visible{outline:none}.box:focus-within{border-color:var(--zt-topic)}.filters{display:flex;gap:10px;align-items:center;margin-top:14px}select{background:var(--aside);border:1px solid var(--border);border-radius:5px;font-size:13px;height:33px;padding:0 5px;flex:1;min-width:0}#shelf{font-size:13px;color:var(--focus);white-space:nowrap;border:1px solid var(--border);height:33px}#shelf[aria-pressed=true]{background:var(--focus);color:var(--light);border-color:var(--focus)}
+.count{display:flex;align-items:center;color:var(--mute);padding:0 22px 8px;font-size:12px;line-height:24px}.count button{padding:0;color:var(--focus)}#list{overflow:auto;scrollbar-width:thin;flex:1;min-height:30px;border-top:1px solid var(--border);overscroll-behavior:contain;scroll-padding:12px 0}#list a{display:block;position:relative;padding:14px 23px 15px 23px;color:var(--text);text-decoration:none;border-bottom:1px solid var(--border)}#list a:hover{background:var(--light)}#list a.on{background:var(--sel);box-shadow:inset 4px 0 0 var(--focus);color:var(--title)}.key{display:flex;gap:8px;align-items:center;justify-content:space-between;font-size:12px;letter-spacing:.035em;color:var(--mute);margin-bottom:5px;font-family:var(--zt-mono)}.key span{font-size:11px;color:var(--zt-topic);font-family:var(--zt-sans);white-space:nowrap}#list .nm{font-size:14px;line-height:1.6;font-weight:550;text-wrap:balance;display:block;overflow-wrap:anywhere}#list .branch{padding-left:38px;background:color-mix(in srgb,var(--page) 50%,var(--aside))}#list .branch .nm{font-weight:400}#list .leaf{padding-left:54px}.branch:before{content:'↳';position:absolute;left:18px;top:12px;color:var(--zt-topic)}.leaf:before{left:34px}footer{font-size:11px;letter-spacing:.02em;color:var(--mute);border-top:1px solid var(--border);padding:12px 22px}
+main{margin-left:var(--side);padding:30px clamp(32px,5vw,100px) 52px}#read{max-width:780px;margin:auto;min-width:0}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.cap{color:var(--zt-topic);font-size:13px;letter-spacing:.03em;font-weight:600}.open{display:inline-flex;gap:8px;align-items:center;font-size:13px;white-space:nowrap;padding:7px 12px;border-radius:4px;border:1px solid var(--border)}.open:hover{background:var(--sel);text-decoration:none}.sub{font:12px/1.6 var(--zt-mono);color:var(--mute);overflow-wrap:anywhere}.brand{display:flex;gap:10px;align-items:center}.title{font:700 clamp(24px,2.15vw,34px)/1.45 var(--zt-serif);margin:12px 0 8px;text-wrap:balance;letter-spacing:.01em;color:var(--title)}.paper{color:var(--mute);font:italic 16.5px/1.5 Georgia,var(--zt-serif);margin:0 0 22px;border-bottom:1px solid var(--border);padding-bottom:17px;overflow-wrap:anywhere}.branchlist{margin:0 0 24px;border-left:2px solid var(--zt-topic);padding:3px 0 3px 18px}.branchlist a{display:block;padding:5px 0;font-size:14px}.branchlist a.on{font-weight:700;color:var(--zt-topic)}.branchlist .deep{padding-left:22px}.branchlist summary{color:var(--zt-topic);font-size:14px;cursor:pointer}.branchlist[open] summary{margin-bottom:8px}.pane{font-size:17px;line-height:1.94;text-wrap:pretty;overflow-wrap:anywhere}.pane p{margin:14px 0}.pane p:first-child{margin-top:0}.pane h3{color:var(--title);font-size:20px;font-weight:690;margin:34px 0 10px;line-height:1.55}.guide{background:var(--wash);border-left:3px solid var(--zt-topic);padding:12px 20px;font-size:16px;line-height:1.9}.pane a.term{color:var(--zt-topic);border-bottom:1px dotted currentColor}.ref{display:inline-block;line-height:1.45;font:12px/1.5 var(--zt-mono);padding:1px 5px;margin:0 1px;border-radius:4px;background:var(--sel);color:var(--focus);max-width:100%;vertical-align:1px}.source{border-top:1px solid var(--border);padding:17px 0;font-size:13px;color:var(--mute)}.doc{white-space:nowrap}.math{font-size:1.08em}.display{display:block;overflow:auto;max-width:100%;padding:10px 12px;text-wrap:nowrap;font-size:1.17em;scrollbar-width:thin}.display math{margin:auto;min-width:max-content}.katex-error{color:var(--zt-event)}figure{max-width:550px;margin:24px auto;background:var(--zt-paper);padding:13px 15px;border:1px solid var(--border);border-radius:6px;line-height:1.2}figure svg{width:100%;height:auto;max-width:100%;font-family:var(--zt-sans)}[data-zt]{cursor:pointer}[data-zt]:hover rect,[data-zt]:focus rect{stroke:var(--focus)}.fine{color:var(--mute);font-size:12px}.nav{border-top:1px solid var(--border);margin-top:24px;padding-top:15px}.nav button{color:var(--focus);font-size:14px}#empty{padding:18vh 0;text-align:center;color:var(--mute)}#empty strong{display:block;font-size:22px;color:var(--title);margin-bottom:12px}.reset{padding:9px 16px;color:var(--focus);background:var(--sel);margin-top:15px}::-webkit-scrollbar{height:8px;width:8px}::-webkit-scrollbar-thumb{background:var(--border);border-radius:8px}
+@media(max-width:900px){:root{--head:57px}header{padding:0 14px;gap:8px}h1{font-size:18px}#contents{display:flex}.sign{width:26px;height:26px}#left{width:min(420px,94vw);box-shadow:12px 8px 28px #10263A1A}body:not(.drawer) #left{display:none}body.drawer #veil{display:block;position:fixed;inset:var(--head) 0 0;background:#13244266;z-index:1}body.drawer{overflow:hidden}main{margin-left:0;padding:22px clamp(18px,5vw,40px)}.stats,.hair{display:none}.pane{font-size:16px}.pane h3{font-size:19px}.title{font-size:25px}.guide{padding:10px 13px;font-size:15px}.paper{font-size:16px}figure{padding:6px;overflow:auto}figure svg{min-width:353px}.row{gap:8px}.open{padding:5px 8px}.cap{font-size:12px}.sub{font-size:11px}.ico{padding:5px}.ico span{text-wrap:nowrap}}
+@media(max-width:450px){.ico#tone span{display:none}header{gap:5px}.brand{gap:6px}.title{font-size:23px}.sub{order:3;flex-basis:100%}figure{margin:20px -10px;padding:5px 3px}figure svg{min-width:0}.ref{font-size:11px}}
+@media print{body{background:#fff;color:#1d252b}header,#left,.nav,#veil,.open,.fine,.branchlist{display:none!important}main{margin:0;padding:0}.pane{font-size:11pt;line-height:1.6}figure,.display{break-inside:avoid}h2,h3{break-after:avoid}figure{max-width:440px}}
+.booknav{margin:0 0 23px;border-left:2px solid var(--zt-topic);padding:1px 0 1px 17px}.branchlist{margin:0;padding:0;border:0}.entries{max-height:min(48vh,500px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}.entries a{line-height:1.64;border-bottom:1px solid var(--rule);padding:8px 10px}.entries a:hover,.entries a.on{background:var(--wash);text-decoration:none}.entries a.deep{padding-left:30px}.parts,.trail{display:flex;align-items:center;flex-wrap:wrap;gap:6px 16px;font-size:13px;line-height:23px}.parts{margin-top:8px}.trail{margin:0 0 8px;gap:9px;color:var(--mute)}.parts a,.trail a{border-bottom:1px dotted var(--border)}.doc{margin:0 3px;border-bottom:1px dotted currentColor}.ref:hover,.doc:hover,.term:hover,.parts a:hover,.trail a:hover{background:var(--sel);text-decoration:none}.booknav:has(details[open]) .parts{display:none}.fine{line-height:1.7}#shelf[hidden],.filters[hidden]{display:none}
+@media print{.booknav{display:none}}
+#glossary{width:min(455px,calc(100vw - 30px));max-height:80dvh;overflow:auto;border:1px solid var(--border);border-radius:9px;padding:18px 26px 22px;background:var(--page);box-shadow:0 14px 70px #10263a29;color:var(--text)}#glossary::backdrop{background:#13244245}#termClose{font-size:24px;line-height:1;padding:4px 9px;color:var(--mute)}#termName{font:700 24px/1.4 var(--zt-serif);color:var(--title);margin:10px 0 3px;overflow-wrap:anywhere}#termEn{color:var(--mute);font:italic 16px/1.45 Georgia,var(--zt-serif);overflow-wrap:anywhere}#termDef{font-size:16px;line-height:1.9;margin:14px 0 20px;overflow-wrap:anywhere}.termSource{border-top:1px solid var(--rule);padding-top:15px;color:var(--mute);font-size:12px}#termAt{overflow-wrap:anywhere}.termSource a{font-size:13px}.pane a.term[data-term]{cursor:help}.pane a.term:hover{background:var(--wash)}@media(max-width:450px){#glossary{padding:14px 18px 18px}#termAt{flex-basis:100%}#termZt{margin-left:auto}}
+#routeOpen{color:var(--focus);border:1px solid var(--border);white-space:nowrap}#routeOpen[hidden]{display:none}#routeOpen[aria-pressed=true]{background:var(--sel)}#routeMenu{width:min(750px,calc(100vw - 26px));max-height:87dvh;overflow:auto;color:var(--text);margin:auto;padding:0 26px 22px;border-radius:9px;border:1px solid var(--border);background:var(--page);box-shadow:0 18px 78px #10263a29;overscroll-behavior:contain}#routeMenu::backdrop{background:#13244254}#routeMenu .row{position:sticky;top:0;padding:18px 0 13px;z-index:1;background:var(--page);border-bottom:1px solid var(--rule)}#routeMenu h2{font:700 24px/1.45 var(--zt-serif);color:var(--title);margin:0}#routeClose{font-size:23px;color:var(--mute);line-height:1.1}#routeGrid{display:grid;grid-template-columns:1fr 1fr;gap:0 24px}#routeGrid button{border-bottom:1px solid var(--border);padding:16px 10px 17px 6px;text-align:left;display:flex;gap:6px;flex-direction:column;align-items:stretch;overflow-wrap:anywhere;border-radius:0}#routeGrid button:hover,#routeGrid button[aria-current=true]{background:var(--wash)}#routeGrid .no{font-size:12px;letter-spacing:.025em;color:var(--zt-topic);font-variant-numeric:tabular-nums}#routeGrid b{font-size:16px;font-weight:650;line-height:1.52;color:var(--title)}#routeGrid span:last-child{color:var(--mute);font-size:14px;line-height:1.65}body:has(dialog[open]){overflow:hidden}.learning{margin:0 0 23px;padding:0 0 15px;border-bottom:1px solid var(--rule)}.learning .stepnote{color:var(--zt-topic);font-weight:600;font-size:13px}.learning p{font-size:15px;line-height:1.7;margin:8px 0 0}.learning .row{gap:4px 8px}.learning .index{color:var(--mute);font-size:12px;letter-spacing:.04em;white-space:nowrap}.learning button{font-size:13px;padding:3px 5px;color:var(--focus)}.learning #endRoute{color:var(--mute)}#list .stepname{font-size:12px;font-family:var(--zt-mono);margin-right:9px;color:var(--zt-topic);font-variant-numeric:tabular-nums}
+@media(max-width:690px){#routeMenu{padding:0 16px 12px}#routeMenu h2{font-size:21px}#routeGrid{grid-template-columns:1fr}#routeGrid button{padding:12px 6px}#routeOpen svg{display:none}.learning .stepnote{flex-basis:100%}.learning .row .sp{display:none}.learning #endRoute{margin-left:auto}}
+@media(max-width:365px){header{padding:0 9px}header h1{font-size:16px}#contents{gap:3px}#routeOpen{font-size:12px}.brand .sign{width:21px}.learning p{font-size:14px}}
+@media print{.learning,#routeMenu,#glossary{display:none!important}}
+.pane .math{display:inline-block;max-width:100%;vertical-align:middle;overflow-x:auto;line-height:1.5}
+.pane .math math{min-width:max-content}
+#citations{color:var(--focus);font-size:13px;white-space:nowrap;padding:7px 6px}
+#citations[aria-pressed=true]{background:var(--sel)}
+.cite-words,.cite .address{display:none}
+.cite .note-no{font:600 12px/1 var(--zt-sans);font-variant-numeric:tabular-nums}
+.pane .ref.cite{margin:0;vertical-align:super;font-size:11px;line-height:1;padding:2px 3px;background:none;white-space:nowrap}
+.pane .ref.cite:hover{background:var(--sel);text-decoration:none}
+.cite .note-no::before{content:"["}.cite .note-no::after{content:"]"}
+.open-citations .cite-words,.open-citations .cite .address{display:inline}
+.open-citations .cite .note-no{display:none}
+.open-citations .pane .ref.cite{margin:0 1px;vertical-align:1px;font:12px/1.45 var(--zt-mono);padding:1px 5px;background:var(--sel);white-space:normal}
+@media(max-width:370px){#read>.row:not(.nav){gap:6px}#citations{padding:6px 3px;font-size:12px}#read .row .open{font-size:12px;padding:6px}}
+.chartActions{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;margin-top:7px}
+.pane figure .chartActions .enlarge,.chartActions a{margin:0;font-size:13px;font-weight:570;line-height:1.5;padding:5px 10px}
+.chartActions a{border-left:1px solid var(--border);padding-left:19px;white-space:nowrap}
+.chartPair{display:grid;grid-template-columns:auto 1fr auto;align-items:baseline;gap:12px;margin:7px 3px 0;border-top:1px solid var(--border);font-size:14px;line-height:1.7;padding:13px 6px 4px}
+.chartPair small{white-space:nowrap;font-size:12px;color:var(--zt-topic);font-weight:630}
+.chartPair:hover{text-decoration:none;background:var(--wash)}.chartPair:hover span{text-decoration:underline}
+@media(max-width:450px){.chartActions{gap:6px}.chartActions a{padding-left:15px}.chartPair{gap:8px;font-size:13px;padding:10px 4px 6px}.chartPair small{font-size:11px}}
+@media print{.chartActions,.chartPair{display:none!important}}
+</style>
+</head><body>
+<header>
+<div class="brand"><svg class="sign" viewBox="0 0 36 36" fill="none" width="34" height="34" aria-hidden="true"><circle cx="18" cy="18" r="15.5" stroke="currentColor" stroke-width="1.5"/><path d="M18 1v5m0 24v5M1 18h5m24 0h5" stroke="currentColor" stroke-width="1.6"/><path d="m9 27 6-12L27 9l-6 12Z" fill="currentColor"/><path d="m15 15 6 6-12 6Z" fill="var(--zt-topic)"/><circle cx="18" cy="18" r="2" fill="var(--page)"/></svg><h1>经济学方法论</h1></div>
+<span class="hair"></span><span class="stats" id="stats"></span><span class="sp"></span>
+<button class="ico" id="routeOpen" aria-haspopup="dialog" aria-pressed="false" hidden><svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="1.35"><path d="M4 4h8a3 3 0 1 1 0 6H6a2.5 2.5 0 1 0 0 5h7"/><circle cx="3" cy="4" r="2" fill="var(--page)"/><path d="m11 12 3 3-3 2"/></svg><span>入门路线</span></button>
+<button class="ico" id="contents" aria-controls="left" aria-expanded="false"><svg width="17" height="17" viewBox="0 0 18 18"><path d="M1 4h16M1 9h16M1 14h16" stroke="currentColor" stroke-width="1.6"/></svg><span>目录</span></button>
+<button id="tone" class="ico" title="切换明暗配色"><svg width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M9 2a7 7 0 0 1 0 14Z" fill="currentColor"/></svg><span>深色</span></button>
+</header>
+<div id="veil"></div>
+<aside id="left">
+<div class="find"><div class="box"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="5.25"/><path d="m11 11 5 5"/></svg><input id="q" type="search" placeholder="查题名、引文键或正文" aria-label="搜索全文"></div>
+<div class="filters"><select id="scope" aria-label="选择主题"><option value="">全部主题</option></select><button id="shelf" aria-pressed="false">专著分支</button></div></div>
+<div class="count"><span id="total" role="status"></span><span class="sp"></span><button id="clear">清除筛选</button></div>
+<nav id="list" aria-label="卡片目录"></nav><footer>Owner: Xingtong Chen</footer>
+</aside>
+<main><div id="read"></div></main>
+<dialog id="routeMenu" aria-labelledby="routeTitle"><div class="row"><h2 id="routeTitle">从一个问题开始</h2><span class="sp"></span><button id="routeClose" aria-label="关闭入门路线" autofocus>×</button></div><div id="routeGrid"></div></dialog>
+<dialog id="glossary" aria-labelledby="termName">
+<div class="row"><span class="cap">本文术语</span><span class="sp"></span><button id="termClose" aria-label="关闭释义" autofocus>×</button></div>
+<h2 id="termName"></h2><div id="termEn"></div><p id="termDef"></p>
+<div class="row termSource"><span id="termAt"></span><span class="sp"></span><a id="termZt" class="open" target="_blank" rel="noopener">完整术语卡 ↗</a></div>
+</dialog>
+<script id="data" type="application/json">/*CONTENTS*/</script>
+<script>
+'use strict'
+/*FIGURE_VIEW*/
+const el=id=>document.getElementById(id),{rows,cats,start,service,gloss,routes=[]}=JSON.parse(el('data').textContent)
+const q=el('q'),scope=el('scope'),shelf=el('shelf'),list=el('list'),read=el('read'),stat=el('stats')
+const byId=new Map(rows.map(r=>[r.label,r]))
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const zt=a=>service+'/#/card/'+encodeURIComponent(a)
+const dictionary=new Map(gloss),dialog=el('glossary')
+el('termClose').onclick=()=>dialog.close()
+dialog.onclick=e=>{if(e.target===dialog){const b=dialog.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)dialog.close()}}
+function explain(node){
+ const d=dictionary.get(node.dataset.term)
+ if(!d)return
+ el('termName').textContent=d.name
+ el('termEn').textContent=d.en
+ el('termDef').innerHTML=d.html
+ el('termAt').textContent='释义节选　'+node.dataset.term
+ el('termZt').href=node.href
+ dialog.showModal()
+}
+function showNav(flag){document.body.classList.toggle('drawer',flag);el('contents').setAttribute('aria-expanded',String(flag))}
+function hashValue(h){try{return decodeURIComponent(h.slice(1))}catch{return ''}}
+function where(h){
+ const id=hashValue(h),m=/^learn\/(\d+)\/(.+)$/.exec(id)
+ if(m&&routes[+m[1]-1]?.steps.some(([k])=>k===m[2]))return [+m[1]-1,m[2]]
+ return [-1,byId.has(id)?id:start]
+}
+let [route,sel]=where(location.hash)
+const navHash=key=>'#'+(route<0?'':'learn/'+(route+1)+'/')+encodeURIComponent(key)
+const routeMenu=el('routeMenu'),routeButton=el('routeOpen')
+routeButton.hidden=!routes.length
+el('routeClose').onclick=()=>routeMenu.close()
+routeMenu.addEventListener('click',e=>{if(e.target===routeMenu){const b=routeMenu.getBoundingClientRect();if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)routeMenu.close()}})
+function pickRoute(){
+ showNav(false)
+ const menu=el('routeGrid')
+ menu.innerHTML=routes.map((p,i)=>'<button data-idx="'+i+'" aria-current="'+(i===route)+'"><span class="no">'+String(i+1).padStart(2,'0')+'　/　'+p.steps.length+' 张卡</span><b>'+esc(p.name)+'</b><span>'+esc(p.intro)+'</span></button>').join('')
+ menu.querySelectorAll('button').forEach((button,i)=>button.onclick=()=>{
+   routeMenu.close()
+   reset();route=i;sel=routes[i].steps[0][0];redraw(true)
+   if(location.hash!==navHash(sel))location.hash=navHash(sel)
+ })
+ routeMenu.showModal()
+ routeMenu.scrollTop=0
+}
+routeButton.onclick=pickRoute
+function lesson(index){
+ if(route<0)return ''
+ const path=routes[route]
+ return '<section class="learning" aria-label="入门路线"><div class="row"><span class="stepnote">'+esc(path.name)+'</span><span class="sp"></span><span class="index">第 '+(index+1)+' / '+path.steps.length+' 步</span><button id="routeBack" aria-label="上一步" '+(index?'':'disabled')+'>←</button><button id="routeNext">'+(index===path.steps.length-1?'选另一条路线':'下一步 →')+'</button><button id="endRoute">退出路线</button></div><p>'+esc(path.steps[index][1])+'</p></section>'
+}
+let shown=rows.slice()
+const count=rows.filter(r=>r.main).length
+stat.textContent=count+' 篇文献　/　'+(rows.length>count?(rows.length-count)+' 张专著详解　/　':'')+rows.length+' 幅逻辑图'
+shelf.hidden=count===rows.length
+if(cats.length<2){scope.hidden=true;shelf.textContent='只看专著'}
+if(scope.hidden&&shelf.hidden)shelf.parentElement.hidden=true
+cats.forEach(c=>{let opt=document.createElement('option');opt.textContent=c;opt.value=c;scope.append(opt)})
+function theme(d){document.documentElement.dataset.theme=d?'dark':'light';el('tone').lastElementChild.textContent=d?'浅色':'深色';el('tone').setAttribute('aria-label',d?'切换浅色':'切换深色')}
+theme(matchMedia('(prefers-color-scheme:dark)').matches)
+el('tone').onclick=()=>theme(document.documentElement.dataset.theme!=='dark')
+el('contents').onclick=()=>showNav(!document.body.classList.contains('drawer'))
+el('veil').onclick=()=>showNav(false)
+function short(r){return esc(r.byline||r.key.replace(/([12][0-9]{3}).*/,' $1').replace(/^./,c=>c.toUpperCase()))}
+function bookNav(r){
+ const family=rows.filter(t=>t.key===r.key)
+ const link=(t,title,cls='')=>'<a href="#'+encodeURIComponent(t.label)+'" class="'+cls+'" title="'+esc(t.heading)+'">'+esc(title)+'</a>'
+ const crumb=[]
+ if(!r.main)crumb.push(link(byId.get(r.key),'全书总览'))
+ if(r.parent&&r.parent!==r.key){
+   const parent=byId.get(r.parent)
+   crumb.push(link(parent,parent.heading.includes('｜')?parent.heading.split('｜')[0]:'上级详解'))
+ }
+ const children=family.filter(t=>t.parent===r.label)
+ const quick=children.filter(t=>t.heading.includes('｜'))
+ const jumps=quick.length&&quick.length===children.length?'<div class="parts">'+quick.map(t=>link(t,t.heading.split('｜')[0])).join('')+'</div>':''
+ const path=crumb.length?'<span class="trail">'+crumb.join('<span aria-hidden="true">/</span>')+'</span>':''
+ const caption='全书目录 · '+(family.length-1)+' 张详解'
+ const entries=family.map(t=>link(t,(t.main?'总览　':'↳　')+t.heading,(t===r?'on ':'')+(t.parent&&t.parent!==t.key?'deep':''))).join('')
+ return '<nav class="booknav" aria-label="专著章节">'+path+'<details class="branchlist"><summary>'+caption+'</summary><div class="entries">'+entries+'</div></details>'+jumps+'</nav>'
+}
+// Only fold a short, sentence-final citation. Keep embedded comparisons,
+// definitions, links to other methods and the full source line visible.
+let expanded=false
+function citations(){
+ let n=0
+ for(const a of read.querySelectorAll('.pane p:not(.source) a.ref[target="_blank"]')){
+   const prev=a.previousSibling,next=a.nextSibling
+   if(prev?.nodeType!==3||next?.nodeType!==3||!next.data.startsWith('。'))continue
+   const match=prev.data.match(/，(\p{Script=Han}{0,5})参照 $/u)
+   if(!match||!a.textContent.startsWith('§ '))continue
+   const words=document.createElement('span'),addr=document.createElement('span'),num=document.createElement('span')
+   words.className='cite-words'
+   words.textContent=match[0]
+   prev.data=prev.data.slice(0,match.index)
+   a.before(words)
+   addr.textContent=a.textContent
+   addr.className='address'
+   num.className='note-no'
+   num.textContent=String(++n)
+   a.replaceChildren(num,addr)
+   a.classList.add('cite')
+   a.title=[match[1]||'依据',a.title,addr.textContent].join(' · ')
+   a.setAttribute('aria-label','引注 '+n+'　'+a.title+'，在 ZT 打开')
+ }
+ const toggle=el('citations')
+ toggle.hidden=!n
+ const update=()=>{
+   read.classList.toggle('open-citations',expanded)
+   toggle.textContent=expanded?'收起引注':'展开引注'
+   toggle.setAttribute('aria-pressed',String(expanded))
+   toggle.title=expanded?'把句末引注收为上标':'显示本卡 '+n+' 处简写引注的原文与地址'
+ }
+ toggle.onclick=()=>{expanded=!expanded;update()}
+ update()
+}
+function catalogue(fig,entry){
+ if(!fig||!entry)return
+ const go=(id,text)=>{
+   const a=document.createElement('a')
+   a.href='EconDiagramAtlas.html#'+id
+   a.target='_blank';a.rel='noopener'
+   a.textContent=text
+   return a
+ }
+ const tools=document.createElement('div')
+ tools.className='chartActions'
+ tools.append(fig.querySelector('.enlarge'),go(entry.kind,'在图谱查看 ↗'))
+ fig.append(tools)
+ for(const pair of entry.pairs){
+   const link=go('compare/'+pair.id,'')
+   link.className='chartPair'
+   const tag=document.createElement('small'),title=document.createElement('span')
+   tag.textContent='两图对读';title.textContent=pair.question
+   link.append(tag,title,document.createTextNode('↗'))
+   fig.append(link)
+ }
+}
+function article(){
+ if(dialog.open)dialog.close()
+ if(el('detail')?.open)el('detail').close()
+ const r=byId.get(sel),index=shown.indexOf(r)
+ if(index<0||!r){
+   read.innerHTML='<div id="empty"><strong>没有找到相应的卡片</strong>可换用较短的词，或试试作者姓氏。<br><button class="reset">查看全部</button></div>'
+   read.querySelector('.reset').onclick=()=>{clearAll();showNav(false)};return
+ }
+ const b=r.hasBook?bookNav(r):''
+ read.innerHTML=lesson(index)+'<div class="row"><span class="cap">'+(r.main?'方法论':'方法详解')+'　/　'+esc(r.subjects[0])+'</span><span class="sp"></span><span class="sub">'+esc(r.ref)+'</span><button id="citations" hidden>展开引注</button><a class="open" target="_blank" rel="noopener" href="'+r.url+'">在 ZT 打开 ↗</a></div>'+
+ '<h2 class="title">'+esc(r.heading)+'</h2><div class="paper">'+esc(r.title)+'</div>'+b+
+ '<article class="pane">'+r.body+'</article>'+
+ '<div class="fine">正文、配图与公式支持离线阅读。点击带点线的词可读本文释义。句末引注、图中结论和原文链接在本机 ZT 打开。</div>'+
+ '<div class="row nav"><button id="prev" '+(index===0?'disabled':'')+'>← 上一张</button><span class="sp"></span><span class="sub">'+(index+1)+' / '+shown.length+'</span><span class="sp"></span><button id="next" '+(index===shown.length-1?'disabled':'')+'>下一张 →</button></div>'
+ const toc=read.querySelector('details')
+ if(toc){
+   toc.ontoggle=()=>{
+     if(!toc.open)return
+     const box=toc.querySelector('.entries'),here=box.querySelector('.on')
+     if(here)box.scrollTop=here.getBoundingClientRect().top-box.getBoundingClientRect().top+box.scrollTop-box.clientHeight*.28
+   }
+ }
+ if(route>=0){
+   el('routeBack').onclick=()=>jump(shown[index-1].label)
+   el('routeNext').onclick=index===shown.length-1?pickRoute:()=>jump(shown[index+1].label)
+   el('endRoute').onclick=clearAll
+ }
+ el('prev').onclick=()=>jump(shown[index-1].label)
+ el('next').onclick=()=>jump(shown[index+1].label)
+ read.querySelectorAll('a[data-term]').forEach(a=>{
+   if(!dictionary.has(a.dataset.term))return
+   a.setAttribute('aria-haspopup','dialog')
+   a.setAttribute('aria-controls','glossary')
+   a.title='查看本文对“'+a.textContent+'”的解释'
+   a.onclick=e=>{if(!e.ctrlKey&&!e.metaKey&&!e.shiftKey){e.preventDefault();explain(a)}}
+ })
+ if(r.evidence)read.querySelector('figure svg').dataset.evidence=JSON.stringify(r.evidence.map(group=>group.map(([address,title])=>[address,title,zt(address)])))
+ read.querySelectorAll('[data-zt]').forEach(node=>{
+  node.setAttribute('role','link');node.setAttribute('tabindex','0')
+  node.setAttribute('aria-label','在 ZT 查看依据　'+node.textContent)
+  node.onclick=function(){window.open(zt(this.dataset.zt),'_blank','noopener')}
+  node.onkeydown=ev=>{if(ev.key==='Enter'){ev.preventDefault();node.onclick()}}
+ })
+ citations()
+ prepareFigures(read)
+ catalogue(read.querySelector('.pane figure'),r.atlas)
+ document.title=r.heading+' · 经济学方法论'
+}
+function redraw(reset=false,scroll=false){
+ const tokens=q.value.trim().toLowerCase().split(/\s+/).filter(Boolean),s=scope.value,only=shelf.getAttribute('aria-pressed')==='true'
+ routeButton.setAttribute('aria-pressed',String(route>=0))
+ shown=route>=0?routes[route].steps.map(([k])=>byId.get(k)):rows.filter(r=>(!only||r.hasBook)&&(!s||r.subjects.includes(s))&&tokens.every(t=>r.text.includes(t)))
+ if(shown.length&&!shown.includes(byId.get(sel))){
+   sel=shown[0].label
+   history.replaceState(null,'',navHash(sel))
+ }
+ el('total').textContent=new Set(shown.map(r=>r.key)).size+' 篇文献 · '+shown.length+' 张卡'
+ el('clear').style.visibility=tokens.length||s||only||route>=0?'visible':'hidden'
+ list.innerHTML=shown.map((r,i)=>'<a href="'+navHash(r.label)+'" class="'+(sel===r.label?'on ':'')+(route>=0||r.main?'':r.parent===r.key?'branch':'branch leaf')+'" '+(sel===r.label?'aria-current="page"':'')+' title="'+esc(r.title)+'"><span class="key">'+(route<0?'':'<b class="stepname">'+String(i+1).padStart(2,'0')+'</b>')+short(r)+'<span>'+(r.hasBook?(r.main?'全书总览':r.parent===r.key?'详解':'延伸'):esc(r.subjects[0]))+'</span></span><span class="nm">'+esc(r.heading)+'</span></a>').join('')
+ if(!shown.length){let p=document.createElement('p');p.style.cssText='padding:6px 23px;font-size:14px;color:var(--mute)';p.textContent='没有命中。试试缩短搜索词或清除筛选。';list.append(p)}
+ if(reset)list.scrollTop=0
+ if(scroll){const chosen=list.querySelector('.on');if(chosen){const a=list.getBoundingClientRect(),b=chosen.getBoundingClientRect();if(b.top<a.top||b.bottom>a.bottom)list.scrollTop+=b.top-a.top-list.clientHeight*.28}}
+ article();window.scrollTo(0,0)
+}
+function reset(){route=-1;q.value='';scope.value='';shelf.setAttribute('aria-pressed','false')}
+function leaveRoute(){
+ if(route<0)return
+ route=-1
+ history.replaceState(null,'',navHash(sel))
+}
+function clearAll(){leaveRoute();reset();redraw(false,true)}
+function jump(label,push=true){
+ const next=byId.get(label)
+ if(!next)return
+ if(!shown.includes(next))reset()
+ sel=label;showNav(false)
+ redraw(false,true)
+ if(push&&navHash(sel)!==location.hash)location.hash=navHash(sel)
+}
+el('clear').onclick=clearAll
+shelf.onclick=()=>{leaveRoute();shelf.setAttribute('aria-pressed',String(shelf.getAttribute('aria-pressed')!=='true'));redraw(true)}
+q.oninput=scope.onchange=()=>{leaveRoute();redraw(true)}
+document.addEventListener('click',ev=>{
+ const anchor=ev.target.closest('a[href^="#"]')
+ if(!anchor||ev.ctrlKey||ev.metaKey||ev.shiftKey)return
+ ev.preventDefault();jump(where(anchor.hash)[1])
+})
+addEventListener('keydown',ev=>{
+ if(routeMenu.open||dialog.open||el('detail')?.open)return
+ if(ev.key==='Escape')showNav(false)
+ if(ev.key==='/'&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&ev.target!==q){
+ ev.preventDefault();if(matchMedia('(max-width:900px)').matches)showNav(true);q.focus()
+ }
+ if(ev.key==='Enter'&&ev.target===q&&shown.length&& !ev.isComposing)jump(shown[0].label)
+})
+addEventListener('hashchange',()=>{
+ const [idPath,key]=where(location.hash)
+ if(idPath===route&&key===sel)return
+ if(idPath!==route){reset();route=idPath;sel=key;showNav(false);redraw(false,true)}
+ else jump(key,false)
+})
+redraw(false,true)
+</script></body></html>
