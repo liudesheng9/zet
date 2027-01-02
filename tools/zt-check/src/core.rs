@@ -3086,6 +3086,13 @@ pub fn line_r2_faults(rendered: &str) -> Vec<String> {
     faults
 }
 
+/// Returns the rendered prose sentences that trigger R5 outside a Card context.
+pub fn line_r5_faults(rendered: &str) -> Vec<String> {
+    rendered_sentences(rendered)
+        .filter(|sentence| LIGHT_VERB.is_match(&plain(sentence)))
+        .map(|sentence| from_utf16_form(&sentence))
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -4916,6 +4923,7 @@ mod tests {
         };
         let hash = "a".repeat(64);
         let verified = entry(&wrapped, "价格保持稳定。", &hash);
+        assert_eq!(line_r5_faults(&wrapped).len(), 1);
         let report = check.report(&[verified.clone()]);
         for rule in ["R6", "R9", "T9", "T10"] {
             assert!(report.iter().any(|item| item.rule == rule && item.blocking()), "{rule}: {report:#?}");
@@ -5351,5 +5359,24 @@ mod tests {
         let idx_long = "- 第 2 组（二）：简单模型用敲竹杠扭曲、搜寻摩擦与纵向一体化的治理成本共同决定企业边界和组织模式。 → [[K/2]]";
         assert!(line_r2_faults(idx_ok).is_empty());
         assert_eq!(line_r2_faults(idx_long).len(), 1);
+    }
+
+    #[test]
+    fn line_r5_faults_returns_only_sentences_with_empty_verbs() {
+        let rendered = "- 价格保持稳定。企业对成本加以控制。管理层作出决定。";
+        assert_eq!(
+            line_r5_faults(rendered),
+            ["企业对成本加以控制。", "管理层作出决定。"]
+        );
+        assert!(line_r5_faults("- 企业控制成本。管理层决定扩大生产。").is_empty());
+    }
+
+    #[test]
+    fn line_r5_faults_checks_visible_prose() {
+        assert!(line_r5_faults("> 作者对成本加以控制。").is_empty());
+        assert!(line_r5_faults("- 参见 [[K/1|作出决定]]。").is_empty());
+        assert!(line_r5_faults("- 参见 `加以控制`。").is_empty());
+        let with_term = "- 企业[[作出决定@K/1]]。";
+        assert_eq!(line_r5_faults(with_term), ["企业[[作出决定@K/1]]。"]);
     }
 }

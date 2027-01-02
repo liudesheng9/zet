@@ -4121,7 +4121,11 @@ mod tests {
         for indexed in [true, false] {
             let sql = distinct_term_targets_sql(&conn).unwrap();
             let plan: String = conn.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3)).unwrap();
-            assert_eq!(plan.contains("links_term_target_source"), indexed, "{plan}");
+            assert_eq!(
+                plan.contains("COVERING INDEX links_term_target_source"),
+                indexed,
+                "{plan}"
+            );
             assert_eq!(sql.contains("NOT INDEXED"), !indexed);
             assert_eq!(conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap(), "target");
             if indexed {

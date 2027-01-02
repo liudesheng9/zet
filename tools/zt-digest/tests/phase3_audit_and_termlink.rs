@@ -48,6 +48,8 @@ let incident = [{source: 'Book2020/1|a', target: 'Peer2021/1|a', kind: 'correspo
 if (change) {
     const target = 'Book2020/1|a';
     const local = find(target);
+    // The later revision returns the replacement Card at the same address.
+    if (change === 'recreated') local.card_id = `recreated-${target}`;
     const root = 'Peer2021/1|m|a';
     const head = 'Book2020/1|m';
     local.body = change === 'local' ? '合同乙。' : '合同甲。';
@@ -583,6 +585,35 @@ fn audit_certificate_binds_equal_length_bodies_imports_labels_register_and_incid
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn audit_certificate_recomputes_when_an_identical_card_is_recreated_at_the_same_address() {
+    let mut batch = Batch::new();
+    let scheduled = batch.path("scheduled-recreated-card");
+    let out = batch.path("recreated-card");
+    let (baseline, original, _) = matrix_audit(&mut batch, &scheduled, "base", 7, "baseline", None);
+    assert_eq!(baseline["effective_input_certificate"]["reuse_eligible"], true);
+    assert_eq!(original["schema"], 1);
+    let retained = scheduled.join("audit.json");
+    let (control, unchanged, _) = matrix_audit(&mut batch, &out, "base", 8, "baseline", Some(&retained));
+    assert_eq!(control["reused_book_computation"], true, "{control}");
+    assert_eq!(original["members_sha256"], unchanged["members_sha256"]);
+
+    let (report, changed, _) = matrix_audit(&mut batch, &out, "recreated", 9, "baseline", Some(&retained));
+    assert_eq!(report["effective_input_certificate"]["reuse_eligible"], true);
+    assert_eq!(report["reused_book_computation"], false, "{report}");
+    assert_eq!(report["computed_at_revision"], 9);
+    assert_eq!(report["attested_at_revision"], 9);
+    assert_ne!(original["members_sha256"], changed["members_sha256"]);
+    let card_at = |dir: &Path| read_json(&dir.join("audit-cards.json")).as_array().unwrap().iter()
+        .find(|row| row["address"] == "Book2020/1|a").unwrap().clone();
+    let mut before = card_at(&scheduled);
+    let mut after = card_at(&out);
+    assert_eq!(before["inbound_kinded"], 1);
+    assert_eq!(before.as_object_mut().unwrap().remove("card_id"), Some(json!("id-Book2020/1|a")));
+    assert_eq!(after.as_object_mut().unwrap().remove("card_id"), Some(json!("recreated-Book2020/1|a")));
+    assert_eq!(before, after, "the replacement changes only the Card ID");
 }
 
 #[test]

@@ -108,14 +108,33 @@ switch -Regex ($flat) {
         $answers = Join-Path $env:TS_OUT 'term-cards\review\answers'
         if ($env:TS_REBIND -eq 'four_digit') {
             Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $true; jobs = @(
-                        @{ id = 't1000-r100-review'; row = 100; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r100-cccc0000-dddd0000.json'); writes = $answers },
-                        @{ id = 't1000-r999-review'; row = 999; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r999-cccc0000-dddd0000.json'); writes = $answers },
-                        @{ id = 't1000-r1000-review'; row = 1000; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r1000-cccc0000-dddd0000.json'); writes = $answers }); counts = @{ rows = 3; needs_review = 3 } })
+                        @{ id = 't1000-r100-review'; row = 100; binding = ('a' * 64); delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r100-cccc0000-dddd0000.json'); writes = $answers },
+                        @{ id = 't1000-r999-review'; row = 999; binding = ('b' * 64); delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r999-cccc0000-dddd0000.json'); writes = $answers },
+                        @{ id = 't1000-r1000-review'; row = 1000; binding = ('c' * 64); delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers 't1000-r1000-cccc0000-dddd0000.json'); writes = $answers }); counts = @{ rows = 3; needs_review = 3 } })
             exit 0
         }
+        $draftHash = 'cccc0000' + ('c' * 56)
+        $renderHash = 'dddd0000' + ('d' * 56)
+        $binding = 'a' * 64
         $stem = if ($env:TS_REBIND) { 't001-r001-cccc0000-dddd0000' } else { 't001-r001-aaaa0000-bbbb0000' }
+        if ($env:TS_REBIND -eq 'same_row') {
+            $draftHash = 'eeee0000' + ('e' * 56)
+            $renderHash = 'ffff0000' + ('f' * 56)
+            $binding = 'b' * 64
+            $stem = 't001-r001-eeee0000-ffff0000'
+        }
+        $review = @{ id = 't001-r001-review'; row = 1; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers "$stem.json"); writes = $answers; binding = $binding }
+        if ($env:TS_REBIND -eq 'check_file') {
+            $checkDir = Join-Path $env:TS_OUT 'term-cards\check'
+            New-Item -ItemType Directory -Force $checkDir | Out-Null
+            @{ terms = @(@{ row = 1; draft_sha256 = $draftHash; render_sha256 = $renderHash }) } |
+                ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $checkDir 't001.json') -Encoding utf8
+        } else {
+            $review.draft_sha256 = $draftHash
+            $review.render_sha256 = $renderHash
+        }
         Write-Output (ConvertTo-Json -Compress -Depth 8 @{ ok = $true; jobs = @(
-                    @{ id = 't001-r001-review'; row = 1; delete_after_collect = $true; files = @('instr.md', 'request.md'); prompt = 'p'; answer = (Join-Path $answers "$stem.json"); writes = $answers },
+                    $review,
                     @{ id = 'r2'; delete_after_collect = $false }); counts = @{ rows = 2; needs_review = 1 } })
         exit 0
     }
@@ -292,29 +311,80 @@ Assert ($rj.writes -eq (Join-Path $out 'term-cards') -and $rj.prompt -match '修
 $noFix = Step (@('-Step', 'fix') + $common)
 Assert (-not ($noFix.json -and $noFix.json.ok -eq $true)) 'review: no separate fix step remains'
 
-# 2b. finish binds the combined job's verdict to the draft it left: an ok answer written in this round (v10: after the
-# start listed the jobs, drive\jobs.json) is copied to the current draft's answer path, also when the job touched the
-# draft again after writing it (live 2026-10-26, acemoglu2025nobel row 15); an answer from before this round is never
-# carried over.
+# 2b. A verdict approves a row and its rendering. Edits to the shared draft may leave that row unchanged.
 $answersDir = Join-Path $out 'term-cards\review\answers'
 $outDir = Join-Path $out 'term-cards\out'
 $reviewsFile = Join-Path $out 'term-cards\drive\jobs.json'
 New-Item -ItemType Directory -Force $answersDir, $outDir | Out-Null
-Set-Content -LiteralPath (Join-Path $outDir 't001.json') -Value '{}' -Encoding utf8
-$oldAnswer = Join-Path $answersDir 't001-r001-aaaa0000-bbbb0000.json'
-Set-Content -LiteralPath $oldAnswer -Value '{"ok":true,"fixed":2}' -Encoding utf8
+$draft = Join-Path $outDir 't001.json'
+$oldAnswer = Join-Path $answersDir 't001-r001-self.json'
+$rowBinding = 'a' * 64
+Set-Content -LiteralPath $draft -Value '{"terms":[{"row":1,"math":"original"},{"row":2,"concept":"original"}]}' -Encoding utf8
+Set-Content -LiteralPath $oldAnswer -Value (@{ ok = $true; binding = $rowBinding } | ConvertTo-Json -Compress) -Encoding utf8
 (Get-Item $reviewsFile).LastWriteTime = (Get-Date).AddMinutes(-10)
 (Get-Item $oldAnswer).LastWriteTime = (Get-Date).AddMinutes(-5)
-(Get-Item (Join-Path $outDir 't001.json')).LastWriteTime = (Get-Date).AddMinutes(-2)
+Set-Content -LiteralPath $draft -Value '{"terms":[{"row":1,"math":"original"},{"row":2,"concept":"edited"}]}' -Encoding utf8
+(Get-Item $draft).LastWriteTime = (Get-Date).AddMinutes(-2)
 $env:TS_REBIND = '1'
 $bound = Step (@('-Step', 'finish') + $common)
 $newAnswer = Join-Path $answersDir 't001-r001-cccc0000-dddd0000.json'
-Assert ((Test-Path -LiteralPath $newAnswer) -and ((Get-Content -Raw $newAnswer | ConvertFrom-Json).ok -eq $true)) "finish: the combined job's ok verdict of this round is bound to the draft it left, even when it touched the draft afterwards ($($bound.text))"
+Assert ((Test-Path -LiteralPath $newAnswer) -and ((Get-Content -Raw $newAnswer | ConvertFrom-Json).binding -eq $rowBinding)) "finish: a newer sibling-row edit preserves the approved math row's binding ($($bound.text))"
+
+Set-Content -LiteralPath $newAnswer -Value (@{ ok = $true; binding = ('b' * 64) } | ConvertTo-Json -Compress) -Encoding utf8
+$null = Step (@('-Step', 'finish') + $common)
+Assert ((Get-Content -Raw $newAnswer | ConvertFrom-Json).binding -eq $rowBinding) 'finish: a mismatched verdict at the current answer path is replaced only by the matching approval'
 Remove-Item -LiteralPath $newAnswer
+
+Set-Content -LiteralPath $draft -Value '{"terms":[{"row":1,"math":"edited"},{"row":2,"concept":"edited"}]}' -Encoding utf8
+$env:TS_REBIND = 'same_row'
+$null = Step (@('-Step', 'finish') + $common)
+$changedAnswer = Join-Path $answersDir 't001-r001-eeee0000-ffff0000.json'
+Assert (-not (Test-Path -LiteralPath $changedAnswer)) 'finish: editing the reviewed math row changes its binding and rejects rebinding'
+
+$env:TS_REBIND = '1'
 (Get-Item $oldAnswer).LastWriteTime = (Get-Date).AddMinutes(-20)
 $null = Step (@('-Step', 'finish') + $common)
-$env:TS_REBIND = ''
 Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: a verdict from before this review round is never carried over'
+
+# The full draft/render hash pair is also an explicit row identity.
+$env:TS_REBIND = 'check_file'
+Set-Content -LiteralPath $oldAnswer -Value (@{
+    ok = $true; draft_sha256 = ('cccc0000' + ('c' * 56)); render_sha256 = ('dddd0000' + ('d' * 56))
+} | ConvertTo-Json -Compress) -Encoding utf8
+$null = Step (@('-Step', 'finish') + $common)
+Assert (Test-Path -LiteralPath $newAnswer) 'finish: full draft and render hashes from the native check bind a verdict without a binding field'
+Remove-Item -LiteralPath $newAnswer
+$env:TS_REBIND = '1'
+Set-Content -LiteralPath $oldAnswer -Value (@{
+    ok = $true; binding = $rowBinding; draft_sha256 = ('cccc0000' + ('c' * 56)); render_sha256 = ('f' * 64)
+} | ConvertTo-Json -Compress) -Encoding utf8
+$null = Step (@('-Step', 'finish') + $common)
+Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: a conflicting explicit render hash rejects rebinding'
+
+Set-Content -LiteralPath $oldAnswer -Value '{"ok":true}' -Encoding utf8
+(Get-Item $draft).LastWriteTime = (Get-Date).AddMinutes(-2)
+(Get-Item $oldAnswer).LastWriteTime = (Get-Date).AddMinutes(-1)
+$null = Step (@('-Step', 'finish') + $common)
+Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: a fresh unbound self-verdict cannot be rebound even when newer than the jobs list and draft'
+
+Set-Content -LiteralPath $oldAnswer -Value (@{
+    ok = $true; draft_sha256 = ('cccc0000' + ('c' * 56))
+} | ConvertTo-Json -Compress) -Encoding utf8
+$null = Step (@('-Step', 'finish') + $common)
+Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: a draft hash alone cannot bind a verdict'
+
+Set-Content -LiteralPath $oldAnswer -Value (@{
+    ok = $false; binding = $rowBinding; faults = @(@{ what = 'wrong' })
+} | ConvertTo-Json -Compress -Depth 4) -Encoding utf8
+$null = Step (@('-Step', 'finish') + $common)
+Assert (-not (Test-Path -LiteralPath $newAnswer)) 'finish: an explicit refusal cannot be rebound as an approval'
+
+Set-Content -LiteralPath $oldAnswer -Value (@{ ok = $true; binding = $rowBinding } | ConvertTo-Json -Compress) -Encoding utf8
+Set-Content -LiteralPath $newAnswer -Value '{"ok":true}' -Encoding utf8
+$null = Step (@('-Step', 'finish') + $common)
+$env:TS_REBIND = ''
+Assert ((Get-Content -LiteralPath $newAnswer -Raw).Trim() -ceq '{"ok":true}') 'finish: a legacy independent approval at the exact current answer path is preserved'
+Remove-Item -LiteralPath $oldAnswer, $newAnswer
 
 # 2c. B3: 4-digit Term row numbers (r1000+, e.g. mascolell1995microeconomic 1,266 terms) bind cleanly with job-prefixed `-self.json` filenames and two-way r100/r1000 isolation.
 $r999Self = Join-Path $answersDir 't1000-r999-self.json'
@@ -323,9 +393,9 @@ $r100Self = Join-Path $answersDir 't1000-r100-self.json'
 $r100New = Join-Path $answersDir 't1000-r100-cccc0000-dddd0000.json'
 $r1000Self = Join-Path $answersDir 't1000-r1000-self.json'
 $r1000New = Join-Path $answersDir 't1000-r1000-cccc0000-dddd0000.json'
-Set-Content -LiteralPath $r999Self -Value '{"ok":true,"row":999}' -Encoding utf8
-Set-Content -LiteralPath $r100Self -Value '{"ok":true,"row":100}' -Encoding utf8
-Set-Content -LiteralPath $r1000Self -Value '{"ok":true,"row":1000}' -Encoding utf8
+Set-Content -LiteralPath $r999Self -Value (@{ ok = $true; row = 999; binding = ('b' * 64) } | ConvertTo-Json -Compress) -Encoding utf8
+Set-Content -LiteralPath $r100Self -Value (@{ ok = $true; row = 100; binding = ('a' * 64) } | ConvertTo-Json -Compress) -Encoding utf8
+Set-Content -LiteralPath $r1000Self -Value (@{ ok = $true; row = 1000; binding = ('c' * 64) } | ConvertTo-Json -Compress) -Encoding utf8
 (Get-Item $reviewsFile).LastWriteTime = (Get-Date).AddMinutes(-10)
 (Get-Item $r999Self).LastWriteTime = (Get-Date).AddMinutes(-5)
 (Get-Item $r100Self).LastWriteTime = (Get-Date).AddMinutes(-4)

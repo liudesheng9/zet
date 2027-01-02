@@ -267,12 +267,12 @@ fn math_draft() -> Value {
     })
 }
 
-/// The precheck's own lines, without the trailing `faults: N`.
+/// The human precheck lines, including the trailing `faults: N`.
 fn fault_lines(output: &Output) -> Vec<String> {
     let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     stdout
         .lines()
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("{\"review_bindings\":"))
         .map(str::to_string)
         .collect()
 }
@@ -307,6 +307,103 @@ fn math_draft_with_unlisted_symbols() -> Value {
     draft["definition"]["formula"] = json!(r"x^*=u(x)+\zeta+\alpha+\zeta \tag{T1}");
     draft["derivations"][0]["steps"][0]["formula"] = json!(r"x^*=x+\alpha");
     draft
+}
+
+#[test]
+fn term_plan_distinguishes_currency_and_editorial_marks_from_defining_math() {
+    let zt = zt_with_term_table();
+    let holder = tempfile::tempdir().unwrap();
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let stage = staged.to_str().unwrap();
+    std::fs::write(staged.join("sections/s01.md"), concat!(
+        r"均衡是指双方都不改变选择，收入可为 \$100,000 或 \$7,500–\$9,999/月。", "\n",
+        r"均衡旁的脚注为 $^{20}$，外文为 $bakkā'ūn$。", "\n",
+        r"剩余控制权定义为满足 $x + y = 1$ 的选择。", "\n",
+        "剩余控制权也可以定义为下式：\n$$y = ax + b$$\n",
+    )).unwrap();
+    ok_json(&zt.digest(&["term-cards", "-Step", "plan", "-Staging", stage]), "plan");
+    let plan: Value = serde_json::from_str(&std::fs::read_to_string(work(&staged).join("plan.json")).unwrap()).unwrap();
+    let currency = &plan["rows"][0]["classification"];
+    assert_eq!(currency["kind"], "concept", "{currency}");
+    assert_eq!(currency["evidence"], json!([]));
+    assert_eq!(currency["candidates"]["formula_occurrences"], 0);
+    let math = &plan["rows"][1]["classification"];
+    assert_eq!(math["kind"], "math", "{math}");
+    let evidence: Vec<_> = math["evidence"].as_array().unwrap().iter()
+        .filter_map(|item| item["formula"].as_str()).collect();
+    assert_eq!(evidence, ["$x + y = 1$", "$$y = ax + b$$"]);
+}
+
+#[test]
+fn grouped_precheck_bindings_keep_a_sibling_edit_and_refuse_a_stale_promoted_verdict() {
+    let zt = zt_with_term_table();
+    let holder = tempfile::tempdir().unwrap();
+    let staged = staging(holder.path(), "book", "testbook2026");
+    let stage = staged.to_str().unwrap();
+    std::fs::write(staged.join("sections/s01.md"), "均衡是指双方都不改变选择的状态。\n").unwrap();
+    ok_json(&zt.digest(&[
+        "term-cards", "-Step", "plan", "-Staging", stage, "-PerJob", "2",
+    ]), "plan");
+    let term_work = work(&staged);
+    let precheck = || {
+        let output = zt.digest(&["term-cards", "-Step", "precheck", "-Staging", stage, "-Jobs", "t001"]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut lines = stdout.lines().rev();
+        assert_eq!(lines.next(), Some("faults: 0"), "{stdout}");
+        let summary: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let bindings = summary["review_bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 1, "{summary}");
+        bindings[0].clone()
+    };
+    let check = || {
+        ok_json(&zt.digest(&["term-cards", "-Step", "check", "-Staging", stage, "-Jobs", "t001"]), "check");
+        serde_json::from_str::<Value>(&std::fs::read_to_string(term_work.join("check/readiness.json")).unwrap()).unwrap()
+    };
+    let answer = |binding: &Value| term_work.join("review/answers")
+        .join(format!("{}.json", binding["answer_stem"].as_str().unwrap()));
+
+    let mut math = math_draft();
+    let mut sibling = json!({
+        "term": "剩余控制权",
+        "category": "concept",
+        "first_defined": "§2",
+        "explanation": ["它是对资产用途的决定权。", "它适用于合同没有写明的用途。", "它与经营权不同。"],
+        "book_definition": {"text": ["§2 把这个词定义为合同没有写明的决定权。"], "section": "§2", "quote": ""},
+        "distinctions": [{"term": "均衡", "text": "均衡指双方都不改变选择。"}],
+        "misreadings": ["§2 区分剩余控制权和收益。"],
+        "role_in_book": ["§2 用它解释企业边界。"]
+    });
+    write_output(&staged, "t001", &[math.clone(), sibling.clone()]);
+    let original = precheck();
+    assert_eq!(original["job"], "t001");
+    assert_eq!(original["row"], 1);
+    assert_eq!(original["term"], "均衡");
+    assert_eq!(original["promoted"], true);
+    let readiness = check();
+    let row = &readiness["terms"][0];
+    assert_eq!(row["review"]["binding"], original["binding"]);
+    assert_eq!(row["draft_sha256"], original["draft_sha256"]);
+    assert_eq!(row["render_sha256"], original["render_sha256"]);
+    let verdict = json!({"ok": true, "binding": original["binding"]});
+    std::fs::write(answer(&original), verdict.to_string()).unwrap();
+
+    sibling["explanation"][0] = json!("这项权利决定资产如何使用。");
+    write_output(&staged, "t001", &[math.clone(), sibling.clone()]);
+    assert_eq!(precheck(), original);
+    assert_eq!(check()["terms"][0]["review"]["status"], "approved");
+
+    math["explanation"][2] = json!("均衡不等于社会最优。");
+    write_output(&staged, "t001", &[math, sibling]);
+    let changed = precheck();
+    assert_ne!(original["binding"], changed["binding"]);
+    assert_ne!(original["answer_stem"], changed["answer_stem"]);
+    assert_eq!(check()["terms"][0]["review"]["status"], "stale");
+    std::fs::write(answer(&changed), verdict.to_string()).unwrap();
+    let readiness = check();
+    assert_eq!(readiness["terms"][0]["status"], "needs_review");
+    assert_eq!(readiness["terms"][0]["review"]["status"], "invalid");
+    assert_eq!(readiness["terms"][0]["review"]["reason"], "review binding does not match current draft/render");
 }
 
 #[test]

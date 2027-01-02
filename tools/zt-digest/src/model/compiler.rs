@@ -2367,6 +2367,42 @@ fn skip_shared_close_entries(
     out
 }
 
+fn settings_fault_symbols(fault: &Value) -> Vec<String> {
+    let mut symbols = list(&fault["symbols"]).into_iter().filter_map(Value::as_str)
+        .map(str::trim).filter(|symbol| !symbol.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    if symbols.is_empty()
+        && let Some(symbol) = fault["symbol"].as_str().map(str::trim).filter(|symbol| !symbol.is_empty())
+    {
+        symbols.push(symbol.to_owned());
+    }
+    symbols
+}
+
+const SETTINGS_NOTATION_FAULTS: [&str; 3] = ["first", "unused", "uncovered"];
+
+fn enrich_settings_notation(report: &mut Value, notation: &str, body: &str) {
+    let rows = body.lines().filter_map(|line| {
+        let parsed = zt_check::post_digest::settings::notation_rows(line);
+        (!parsed.is_empty()).then_some((line, parsed))
+    }).collect::<Vec<_>>();
+    for kind in SETTINGS_NOTATION_FAULTS {
+        if let Some(faults) = report[kind].as_array_mut() {
+            for fault in faults {
+                let symbols = settings_fault_symbols(fault);
+                let relevant = rows.iter().filter(|(_, parsed)| {
+                    parsed.iter().any(|row| row.symbols.iter().any(|symbol| symbols.contains(symbol)))
+                }).map(|(line, _)| *line).collect::<Vec<_>>();
+                fault["notation_rows"] = json!(relevant);
+                if kind == "uncovered" {
+                    fault["equation_card"] = fault["card"].clone();
+                    fault["symbols"] = json!(symbols);
+                    fault["notation_card"] = json!(notation);
+                }
+            }
+        }
+    }
+}
+
 /// Convert blocking faults from `zt-check --model <head> --settings --format json` into `close`
 /// 修正 notes (S7), routing every fault to an owned card (falling back to notation/setting/head)
 /// so no blocking `--settings` fault is silently dropped.
@@ -2440,7 +2476,21 @@ fn settings_close_entries(
             if *k == "cite" && let Some(line) = f["line"].as_str().filter(|line| !line.is_empty()) {
                 fix += &format!("。原句：{line}");
             }
-            for row in strings(&f["notation_rows"]) {
+            if *k == "uncovered" {
+                let equation = f["equation_card"].as_str().unwrap_or_else(|| f["card"].as_str().unwrap_or_default());
+                if !equation.is_empty() {
+                    fix += &format!("\n  方程卡：[[{equation}]]");
+                }
+                let symbols = settings_fault_symbols(f);
+                if !symbols.is_empty() {
+                    fix += &format!("\n  缺少符号：{}", symbols.iter().map(|symbol| format!("`{symbol}`")).collect::<Vec<_>>().join("、"));
+                }
+                let notation = f["notation_card"].as_str().unwrap_or(&notation_target);
+                if !notation.is_empty() {
+                    fix += &format!("\n  记号卡：[[{notation}]]");
+                }
+            }
+            for row in list(&f["notation_rows"]).into_iter().filter_map(Value::as_str) {
                 fix += &format!("\n  记号行：{row}");
             }
             let kind = match *k {
@@ -2676,17 +2726,26 @@ fn book_table_index(staging: &std::path::Path) -> Result<Value> {
         }
         Ok(index)
     };
-    if path.is_file() {
-        return read_index();
+    let replace_old = path.is_file();
+    if replace_old {
+        let index = read_index()?;
+        if index["parser_version"] == super::tables::PARSER_VERSION {
+            return Ok(index);
+        }
     }
     let sections: serde_json::Map<String, Value> = files.iter().map(|(file, source)| {
         (file.clone(), json!(super::tables::extract(source, file)))
     }).collect();
     let index = json!({
-        "version": 1, "source_sha256": source_sha, "staged_source_fingerprint": fingerprint, "sections": sections,
+        "version": 1, "parser_version": super::tables::PARSER_VERSION,
+        "source_sha256": source_sha, "staged_source_fingerprint": fingerprint, "sections": sections,
     });
     let parent = path.parent().expect("models directory");
     std::fs::create_dir_all(parent)?;
+    if replace_old {
+        util::write_atomic(&path, &serde_json::to_string_pretty(&index)?)?;
+        return Ok(index);
+    }
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(temp.as_file_mut(), &index)?;
     match temp.persist_noclobber(&path) {
@@ -2728,7 +2787,8 @@ fn model_table_view(index: &Value, model: &str, own: &[&str]) -> Value {
         append(file, 1);
     }
     append(back, 2);
-    json!({ "model": model, "staged_source_fingerprint": index["staged_source_fingerprint"], "tables": tables })
+    json!({ "model": model, "parser_version": index["parser_version"],
+        "staged_source_fingerprint": index["staged_source_fingerprint"], "tables": tables })
 }
 
 fn empirical_section_locator(staging: &str, tables: Option<&Value>) -> String {
@@ -3056,6 +3116,28 @@ impl Compiler {
         if ps::exists(&path) { util::read_json(&path).ok() } else { None }
     }
 
+    /// Resume review from current parser evidence, preserving the brief's section priorities.
+    fn review_tables_of(&self, model: &str) -> Result<Option<Value>> {
+        let Some(tables) = self.tables_of(model) else { return Ok(None) };
+        if tables["parser_version"].as_u64().is_some_and(|version| version >= super::tables::PARSER_VERSION) {
+            return Ok(Some(tables));
+        }
+        let staging = self.run_folder();
+        if staged_section_files(&staging, Vec::new()).is_empty() {
+            return Ok(Some(tables));
+        }
+        let own: Vec<_> = tables["tables"].as_array().into_iter().flatten()
+            .filter(|table| table["priority"].as_u64().unwrap_or(0) == 0)
+            .filter_map(|table| table["file"].as_str()?.strip_prefix("sections/"))
+            .collect();
+        let path = ps::join(&self.dir(model), "tables.json");
+        let index = book_table_index(std::path::Path::new(&staging))
+            .with_context(|| format!("refresh table evidence for {model}"))?;
+        let view = model_table_view(&index, model, &own);
+        util::write_atomic(&path, &serde_json::to_string_pretty(&view)?)?;
+        Ok(Some(view))
+    }
+
     /// The model's pinned `inventory.json` (a formal model's brief writes it), surfacing parse
     /// errors explicitly rather than silently skipping Layer 3 validation (Astra #12) and merging
     /// optional reader-curated `obligations.json` (Astra H3).
@@ -3204,10 +3286,10 @@ impl Compiler {
 
     /// Every number of the source lines the plan's parts name, and of the model's tables: what
     /// the evidence check reads an empirical card's numbers against.
-    fn source_numbers(&mut self, model: &str) -> Result<BTreeSet<String>> {
+    fn source_numbers(&mut self, model: &str, tables: Option<&Value>) -> Result<BTreeSet<String>> {
         let mut out: BTreeSet<String> = BTreeSet::new();
-        if let Some(tables) = self.tables_of(model) {
-            out.extend(super::tables::table_numbers(&tables));
+        if let Some(tables) = tables {
+            out.extend(super::tables::table_numbers(tables));
         }
         let plan = self.plan(model)?;
         for p in list(&plan["parts"]) {
@@ -3241,9 +3323,9 @@ impl Compiler {
 
     fn evidence_groups(&mut self, model: &str, st: &Value) -> Result<Vec<(String, FaultGroup)>> {
         let own: Vec<String> = self.m(model)["ids"].as_object().map(|ids| ids.values().map(s).collect()).unwrap_or_default();
-        let source = self.source_numbers(model)?;
+        let tables = self.review_tables_of(model)?;
+        let source = self.source_numbers(model, tables.as_ref())?;
         let plan = self.plan(model)?;
-        let tables = self.tables_of(model);
         let design = super::empirical::designs(&plan).join(",");
         let check = zt_check::core::Check::new(zt_check::core::Limits::default(), false, "");
         let mut out = Vec::new();
@@ -3255,14 +3337,19 @@ impl Compiler {
             let facet = s(&part["facet"]);
             let body = s(&part["body"]);
             let mut group = FaultGroup::default();
-            if let Some(tables) = tables.as_ref().filter(|tables| tables["staged_source_fingerprint"].is_string())
-                && let Some(planned) = list(&plan["parts"]).into_iter().find(|part| {
-                    part["cell"].is_object() && ps::eq(&self.id_address(model, &s(&part["id"])), &address)
-                })
-                && let Some(estimate) = text::get_section(&body, "估计")
-                && let Some(issue) = super::empirical::table_evidence_issue(planned, tables, &estimate)
-            {
-                group.push("number_fidelity", issue);
+            if let Some(planned) = list(&plan["parts"]).into_iter().find(|part| {
+                part["cell"].is_object() && ps::eq(&self.id_address(model, &s(&part["id"])), &address)
+            }) {
+                let issue = if let Some(tables) = tables.as_ref().filter(|tables| tables["tables"].is_array()) {
+                    let estimate = text::get_section(&body, "估计").unwrap_or_default();
+                    super::empirical::table_evidence_issue(planned, tables, &estimate)
+                } else {
+                    Some(format!("无法读取表格证据 `{}`。请重新生成表格证据后核对估计。",
+                        ps::join(&self.dir(model), "tables.json")))
+                };
+                if let Some(issue) = issue {
+                    group.push("number_fidelity", issue);
+                }
             }
             let wrong = super::empirical::unfaithful(&facet, &body, &source);
             if !wrong.is_empty() {
@@ -3437,11 +3524,11 @@ impl Compiler {
         };
         text += concat!(
             "以本任务所附的当前正文为核对依据。卡片读回、标题更正和数字问题的处理以本任务为准。\n",
-            "逐张核对后，只修改 ALLOW 中需要修正的正文或事实性标题，例如因果力度、方向和单位。保留分面、链接和脚本数字行。\n",
+            "只修改 ALLOW 内有原文依据的正文或事实性标题。原表与脚本解析的单元格一致时，可更正显著性、方向、单位和不确定性类型等措辞。保留分面、链接和脚本数字行。\n",
             "将下列工具调用数组一次传给 HELPER（`zt-digest call - -Allow \"<ALLOW 文件路径>\"`）。只提交需要修改的字段，例如只改标题时省略 body。\n\n",
             "```json\n[{\"tool\":\"edit_card\",\"arguments\":{\"at\":\"<分卡地址>\",\"body\":\"<完整正文>\",\"title\":\"<更正后的标题>\"}}]\n```\n\n",
             "改过卡时，用 CHECK 对改过的地址进行 `zt-check --addresses` 核对，直至 `faults: 0`。\n",
-            "无依据的数字（含无法核实的原书 OCR 或脚本数字行）、结构问题、缺卡、缺失原文或超出 ALLOW 范围的修复，均须计入 open（`open > 0`），并在 notes 说明。\n",
+            "数值不一致、无依据的数字、OCR 存疑、单元格有歧义、结构问题、缺卡、缺失原文或超出 ALLOW 的修复，均须计入 open（`open > 0`）。在 notes 写明卡地址、表号、行列和具体差异，供上游更正表格证据并重新生成相关估计。\n",
             "将一行 JSON 写入结果文件并回复同一行，其中 checked 是本次核对地址数，例如 `{\"checked\":1,\"fixed\":0,\"open\":0,\"notes\":\"\"}`。\n\n",
         );
         for ((address, card), source) in addresses.iter().zip(cards).zip(sources) {
@@ -3476,7 +3563,7 @@ impl Compiler {
             }
         }
         context["parts"] = json!(context_parts);
-        let tables = self.tables_of(model);
+        let tables = self.review_tables_of(model)?;
         text += &super::empirical::setting_text(&context, model, &|id| self.resolve(&json!(id), model), tables.as_ref())?;
         text += &appendix;
         let staging = self.run_folder();
@@ -5035,7 +5122,7 @@ impl Compiler {
             if part["cell"].is_object() && truthy(&part["specification"]) {
                 let spec = self.resolve(&part["specification"], model)?;
                 protected = super::empirical::kept_lines(part, self.tables_of(model).as_ref(), &spec);
-                line(&mut b, "- 保留下方当前正文中 **估计** 一节内脚本写好的数字行。");
+                line(&mut b, "- 保留下方当前正文中 **估计** 一节内脚本写好的数字行。正文的显著性、方向、单位和不确定性类型按原表及表注表述。若数字行与原表不符，报告表号、行列和差异，供上游更正表格证据并重新生成估计。");
             }
             if let Some(marker) = super::empirical::supplied_spec_marker(&plan, &s(&part["id"]))
                 && current.contains(marker)
@@ -8492,24 +8579,9 @@ impl Compiler {
         let raw = lines.join("\n");
         let mut report: Value = serde_json::from_str(&raw)?;
         let notation = if report["level"] == "empirical" { s(&report["variables"]) } else { s(&report["notation_card"]) };
-        if !notation.is_empty() && ["first", "unused"].iter().any(|kind| !list(&report[*kind]).is_empty()) {
+        if !notation.is_empty() && SETTINGS_NOTATION_FAULTS.iter().any(|kind| !list(&report[*kind]).is_empty()) {
             let card = self.repair_card(st, &notation)?;
-            let body = s(&card["body"]);
-            let rows = body.lines().filter_map(|line| {
-                let parsed = zt_check::post_digest::settings::notation_rows(line);
-                (!parsed.is_empty()).then_some((line, parsed))
-            }).collect::<Vec<_>>();
-            for kind in ["first", "unused"] {
-                if let Some(faults) = report[kind].as_array_mut() {
-                    for fault in faults {
-                        let symbol = s(&fault["symbol"]);
-                        let relevant = rows.iter().filter(|(_, parsed)| {
-                            parsed.iter().any(|row| row.symbols.contains(&symbol))
-                        }).map(|(line, _)| *line).collect::<Vec<_>>();
-                        fault["notation_rows"] = json!(relevant);
-                    }
-                }
-            }
+            enrich_settings_notation(&mut report, &notation, &s(&card["body"]));
         }
         Ok(settings_close_entries(model, own_addrs, &report))
     }
@@ -9964,11 +10036,19 @@ mod tests {
 
         let index = super::book_table_index(root).unwrap();
         let file = root.join("models/tables-index.json");
-        let saved = std::fs::read(&file).unwrap();
         assert_eq!(super::book_table_index(root).unwrap(), index);
+        let mut stale = index.clone();
+        stale.as_object_mut().unwrap().remove("parser_version");
+        stale["sections"][first] = json!([]);
+        std::fs::write(&file, stale.to_string()).unwrap();
+        assert_eq!(super::book_table_index(root).unwrap(), index);
+        let saved = std::fs::read(&file).unwrap();
+        let regenerated = crate::util::read_json(&file).unwrap();
+        assert_eq!(regenerated, index);
         assert_eq!(index["sections"][empty], serde_json::json!([]));
         let model_view = |names: &[&str]| super::model_table_view(&index, "test", names);
         let first_view = model_view(&["s01.md"]);
+        assert_eq!(first_view["parser_version"], super::super::tables::PARSER_VERSION);
         let resolve = super::super::tables::resolve_cell;
         let a = resolve(&first_view, "表 1", "X", "A").unwrap();
         let b = resolve(&model_view(&["s02.md"]), "Table 1", "X", "A").unwrap();
@@ -10852,6 +10932,64 @@ mod tests {
     }
 
     #[test]
+    fn evidence_check_reports_missing_or_unreadable_tables_for_cell_owned_parts() {
+        let work = tempfile::tempdir().unwrap();
+        let part = json!({"id": "A", "facet": "估计：企业规模",
+            "cell": {"table": "表 2", "row": "规模", "col": "1"}});
+        let mut compiler = packet_fixture(work.path(), "empirical", &[part]);
+        let table_path = std::path::PathBuf::from(compiler.dir(BUILD_HEAD)).join("tables.json");
+        let address = "K/1|a|a";
+        let state = json!({"parts": [{"address": address, "facet": "估计：企业规模",
+            "body": "**估计**\n\n- 值：0.014。"}]});
+        for content in [None, Some("not JSON"), Some(r#"{"tables":null}"#)] {
+            if let Some(content) = content {
+                std::fs::write(&table_path, content).unwrap();
+            }
+            let faults = compiler.evidence_check(BUILD_HEAD, &state).unwrap();
+            assert!(faults.iter().any(|fault| fault.address == address
+                && fault.kinds.contains(&"number_fidelity")
+                && fault.text.contains("无法读取表格证据")
+                && fault.text.contains("tables.json")), "{faults:?}");
+        }
+    }
+
+    #[test]
+    fn resumed_empirical_review_refreshes_legacy_tables_and_preserves_section_priority() {
+        let work = tempfile::tempdir().unwrap();
+        let part = json!({"id": "A", "facet": "估计：企业规模",
+            "cell": {"table": "表 2", "row": "规模", "col": "1"}});
+        let mut compiler = packet_fixture(work.path(), "empirical", &[part]);
+        let table_path = std::path::PathBuf::from(compiler.dir(BUILD_HEAD)).join("tables.json");
+        let old_source = "表 2\n| 变量 | (1) |\n| --- | --- |\n| 规模 | 0.42 |";
+        let mut old_tables = super::super::tables::extract(old_source, "sections/s02.md");
+        old_tables[0]["priority"] = json!(0);
+        let stale = json!({"model": BUILD_HEAD, "parser_version": 1, "tables": old_tables});
+        std::fs::write(&table_path, stale.to_string()).unwrap();
+        assert_eq!(compiler.review_tables_of(BUILD_HEAD).unwrap(), Some(stale.clone()));
+        assert_eq!(crate::util::read_json(&table_path).unwrap(), stale);
+
+        let sections = work.path().join("sections");
+        std::fs::create_dir_all(&sections).unwrap();
+        std::fs::write(sections.join("s01.md"), old_source.replace("0.42", "0.84")).unwrap();
+        std::fs::write(sections.join("s02.md"), format!("{old_source}\n| t value | (1.9) |")).unwrap();
+        let state = json!({"parts": [{"address": "K/1|a|a", "facet": "估计：企业规模",
+            "body": "**估计**\n\n- 值：0.42。\n- t 统计量：1.9。\n- 显著性：表中没有标星。"}]});
+        let mut unversioned = stale.clone();
+        unversioned.as_object_mut().unwrap().remove("parser_version");
+        for cached in [stale, unversioned] {
+            std::fs::write(&table_path, cached.to_string()).unwrap();
+            let faults = compiler.evidence_check(BUILD_HEAD, &state).unwrap();
+            assert!(!faults.iter().any(|fault| fault.kinds.contains(&"number_fidelity")), "{faults:?}");
+            let tables = crate::util::read_json(&table_path).unwrap();
+            assert_eq!(tables["parser_version"], super::super::tables::PARSER_VERSION);
+            let cell = super::super::tables::resolve_cell(&tables, "表 2", "规模", "1").unwrap();
+            assert_eq!(cell["file"], "sections/s02.md");
+            assert_eq!(cell["se"], "1.9");
+            assert_eq!(cell["uncertainty_kind"], "t");
+        }
+    }
+
+    #[test]
     fn initial_fill_inlines_the_full_head_and_exact_part_skeletons() {
         let work = tempfile::tempdir().unwrap();
         let parts = [
@@ -11292,6 +11430,36 @@ mod tests {
         }));
         let saddrs: Vec<&str> = settings.iter().map(|f| f.address.as_str()).collect();
         assert_eq!(saddrs, vec!["K/1|d|a", "K/1|d|a|a"]);
+    }
+
+    #[test]
+    fn settings_uncovered_faults_show_the_equation_symbols_and_relevant_notation_rows() {
+        let notation = "K/1|a|a";
+        let equation = "K/1|a|b";
+        let own = [notation.to_owned(), equation.to_owned()].into_iter().collect();
+        let alpha_row = r"| $\alpha$ | 截距 | [[K/1|a|c]] |";
+        let beta_row = r"| $\beta$ | 系数 | [[K/1|a|d]] |";
+        for fault in [
+            json!({"card": equation, "symbols": ["\\alpha", "\\beta"], "fix": "补齐符号。"}),
+            json!({"card": equation, "symbol": "\\alpha", "fix": "补齐符号。"}),
+        ] {
+            let plural = fault["symbols"].is_array();
+            let mut report = json!({"ok": false, "level": "formal", "notation_card": notation,
+                "uncovered": [fault]});
+            super::enrich_settings_notation(&mut report, notation,
+                &format!("{alpha_row}\n{beta_row}\n| $z$ | 无关符号 |"));
+            let entries = super::settings_close_entries(BUILD_HEAD, &own, &report);
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            for entry in entries {
+                for evidence in [format!("方程卡：[[{equation}]]"), format!("记号卡：[[{notation}]]"),
+                    r"缺少符号：`\alpha`".to_string(), format!("记号行：{alpha_row}")] {
+                    assert!(entry.text.contains(&evidence), "missing {evidence}: {}", entry.text);
+                }
+                assert_eq!(entry.text.contains(r"`\beta`"), plural);
+                assert_eq!(entry.text.contains(beta_row), plural);
+                assert!(!entry.text.contains("无关符号"));
+            }
+        }
     }
 
     #[test]

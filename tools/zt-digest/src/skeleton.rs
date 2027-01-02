@@ -414,6 +414,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
             for fault in zt_check::check::line_r4_faults(&line) {
                 problems.push(format!("{anchor}: R4 on index line {fault}"));
             }
+            for fault in zt_check::check::line_r5_faults(&line) {
+                problems.push(format!("{anchor}: R5 on index line {fault}"));
+            }
         }
     }
     for anchor in &b.anchors {
@@ -462,6 +465,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
         }
         for fault in zt_check::check::line_r4_faults(&rendered) {
             problems.push(format!("{anchor}: R4 on argument line {fault}"));
+        }
+        for fault in zt_check::check::line_r5_faults(&rendered) {
+            problems.push(format!("{anchor}: R5 on argument line {fault}"));
         }
         argument.push(Argument { anchor, adds, key });
     }
@@ -521,6 +527,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
             for fault in zt_check::check::line_r4_faults(&rendered) {
                 problems.push(format!("{address}: R4 on model line {fault}"));
             }
+            for fault in zt_check::check::line_r5_faults(&rendered) {
+                problems.push(format!("{address}: R5 on model line {fault}"));
+            }
             model_lines.push(rendered);
         }
     }
@@ -568,6 +577,9 @@ fn check(sk: &Value, b: &Book) -> Checked {
             }
             for fault in zt_check::check::line_r4_faults(&rendered) {
                 problems.push(format!("{address}: R4 on event line {fault}"));
+            }
+            for fault in zt_check::check::line_r5_faults(&rendered) {
+                problems.push(format!("{address}: R5 on event line {fault}"));
             }
             event_lines.push(rendered);
         }
@@ -862,6 +874,33 @@ mod tests {
             })
             .collect();
         assert!(missing.is_empty(), "missing R4 at {missing:?}: {:?}", checked.problems);
+    }
+
+    #[test]
+    fn skeleton_dry_run_checks_r5_on_all_rendered_lines() {
+        let mut b = book();
+        let mut sk = skeleton_for_prose_checks();
+        let clean = check(&sk, &b);
+        assert!(clean.problems.is_empty(), "{:?}", clean.problems);
+
+        sk["chapters"][0]["says"] = json!("作者对数据加以整理。");
+        sk["argument"][1]["adds"] = json!("作者对结果作出解释。");
+        sk["models"][0]["shows"] = json!("模型对效应加以说明。");
+        // Event prose is fixed. A synthetic support supplies the displayed Link label.
+        let support = "董事会作出决定@K/1";
+        b.known.insert(support.into());
+        sk["events"][0]["supports"] = json!([support]);
+
+        let checked = check(&sk, &b);
+        for prefix in [
+            "K/1: R5 on index line ",
+            "K/2: R5 on argument line ",
+            "K/1|a: R5 on model line ",
+            "K/2|a: R5 on event line ",
+        ] {
+            assert!(checked.problems.iter().any(|problem| problem.starts_with(prefix)),
+                "{prefix}: {:?}", checked.problems);
+        }
     }
 
     #[test]

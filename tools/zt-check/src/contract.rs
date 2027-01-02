@@ -112,6 +112,17 @@ impl Capabilities {
     }
 }
 
+/// The standalone checker's compiled-in versions and syntax capabilities.
+pub fn version_json() -> Value {
+    json!({
+        "checker": crate::VERSION,
+        "rule_version": RULE_VERSION,
+        "diagnostic_schema": DIAGNOSTIC_SCHEMA,
+        "applicability_version": APPLICABILITY_VERSION,
+        "capabilities": Capabilities::current().to_json(),
+    })
+}
+
 /// One check contract: the facts that decide whether two check answers are
 /// comparable at all.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -560,23 +560,13 @@ fn layer_jobs(out: &Path, name: &str) -> Result<Option<Value>> {
 fn retained_outputs(out: &Path) -> Result<Value> {
     let bridge = out.join("bridge");
     let pointer_path = bridge.join("current.json");
-    let pointer = if pointer_path.is_file() { util::read_json(&pointer_path)? } else { Value::Null };
-    let (report, proposal_plan, proposals) = if pointer.is_null() {
-        (Some(bridge.join("report.md")), bridge.join("plan.json"), Some(bridge.join("proposals.json")))
-    } else {
-        let plan = pointer["plan_path"].as_str().filter(|path| !path.is_empty())
-            .context("Bridge current.json omitted plan_path")?;
-        let plan = bridge.join(plan);
-        let proposals = match pointer.get("report_path") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(path)) if !path.is_empty() => Some(bridge.join(path)),
-            _ => bail!("Bridge current.json has an invalid report_path"),
-        };
-        if !plan.is_file() || proposals.as_ref().is_some_and(|path| !path.is_file()) {
-            bail!("Bridge current.json refers to an incomplete generation");
-        }
+    let (report, proposal_plan, proposals) = if pointer_path.is_file() {
+        let pointer = util::read_json(&pointer_path)?;
+        let (plan, proposals) = crate::bridge::current_artifact_paths(&bridge, &pointer)?;
         let report = proposals.as_ref().map(|path| path.with_file_name("report.md"));
         (report, plan, proposals)
+    } else {
+        (Some(bridge.join("report.md")), bridge.join("plan.json"), Some(bridge.join("proposals.json")))
     };
     let mut outputs = Map::new();
     for name in ["events", "findings"] {
@@ -2238,6 +2228,44 @@ pub(crate) fn cli(argv: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adoption_retains_legacy_bridge_reports_when_pointer_paths_are_null_or_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = dir.path().join("bridge");
+        std::fs::create_dir(&bridge).unwrap();
+        std::fs::write(bridge.join("plan.json"), r#"{"schema":1,"plan_id":"p1"}"#).unwrap();
+        let proposals = bridge.join("proposals.json");
+        std::fs::write(&proposals, r#"{"schema":1,"plan_id":"p1","report_id":"r1"}"#).unwrap();
+        let report = bridge.join("report.md");
+        std::fs::write(&report, "retained report").unwrap();
+        for pointer in [
+            json!({"schema": 1, "plan_id": "p1", "report_id": "r1"}),
+            json!({"schema": 1, "plan_id": "p1", "report_id": "r1", "plan_path": null, "report_path": null}),
+        ] {
+            std::fs::write(bridge.join("current.json"), pointer.to_string()).unwrap();
+            let retained = retained_outputs(dir.path()).unwrap();
+            assert_eq!(retained["bridge"]["proposals"]["sha256"], hash_file(&proposals).unwrap());
+            assert_eq!(retained["bridge"]["report"]["sha256"], hash_file(&report).unwrap());
+        }
+    }
+
+    #[test]
+    fn adoption_refuses_incomplete_schema_two_bridge_pointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = dir.path().join("bridge");
+        std::fs::create_dir(&bridge).unwrap();
+        std::fs::write(bridge.join("plan.json"), r#"{"schema":2,"plan_id":"p2"}"#).unwrap();
+        std::fs::write(bridge.join("proposals.json"), r#"{"schema":1,"report_id":"r1"}"#).unwrap();
+        for pointer in [
+            json!({"plan_id": "p2", "plan_path": null}),
+            json!({"plan_id": "p2", "plan_path": "plan.json", "report_id": "r1"}),
+        ] {
+            std::fs::write(bridge.join("current.json"), pointer.to_string()).unwrap();
+            let error = retained_outputs(dir.path()).unwrap_err();
+            assert!(error.to_string().contains("incomplete generation"), "{error:#}");
+        }
+    }
 
     #[test]
     fn a_legacy_index_names_the_key_the_source_and_each_groups_sections() {

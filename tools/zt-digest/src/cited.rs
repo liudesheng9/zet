@@ -41,7 +41,7 @@ use crate::zt::Zt;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -68,6 +68,8 @@ const REFERENCE_HEADINGS: &[&str] = &[
     "selected bibliography",
     "works cited",
     "参考文献",
+    "参考文献与注释",
+    "参考文献及注释",
     "参考文献选目",
     "参考",
     "文献",
@@ -89,6 +91,7 @@ struct Params {
     staging: String,
     heading: String,
     source: String,
+    source_given: bool,
     draft: String,
     token: String,
     apply: bool,
@@ -102,6 +105,7 @@ pub fn cli(argv: &[String]) -> Result<i32> {
         staging: common::mandatory(&a, "Staging")?,
         heading: a.str("Heading"),
         source: a.str("Source"),
+        source_given: a.has("Source"),
         draft: a.str("Draft"),
         token: a.str("Token"),
         apply: a.flag("Apply"),
@@ -163,6 +167,28 @@ static SECTION_NUMBER: LazyLock<Regex> =
 static NOTE_MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:\$\s*\^\s*\{?\s*[0-9]+\s*\}?\s*\$|\^[0-9]+|[¹²³⁴⁵⁶⁷⁸⁹⁰]+|[0-9]{1,3}\.\s)").unwrap());
 
+static NUMBERED_ENTRY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*([1-9][0-9]{0,2})\.\s+(.+)$").unwrap());
+
+/// Recognize the author prefix of a numbered entry, including initial-first and surname-first styles.
+static BIBLIOGRAPHY_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
+    let name = r"[\p{Lu}\p{Lt}][\p{L}\p{M}'’.-]+";
+    Regex::new(&format!(
+        r"^(?:(?:\p{{Lu}}\.\s*)+{name}|{name}(?:,\s*|\s+)\p{{Lu}}{{1,4}}(?:[.,\s(]|$)|(?:{name}\s+){{1,3}}[(（][12][0-9]{{3}}[a-z]?[)）]\.?\s+\p{{Lu}})"
+    )).unwrap()
+});
+
+fn numbered_bibliography_entry(line: &str) -> Option<(usize, &str)> {
+    let fields = NUMBERED_ENTRY.captures(line)?;
+    let body = fields.get(2)?.as_str();
+    (ANY_YEAR.is_match(body) && BIBLIOGRAPHY_AUTHOR.is_match(body))
+        .then(|| (fields[1].parse().expect("one to three digits"), body))
+}
+
+fn page_comment(line: &str) -> bool {
+    line.trim_start().starts_with("<!-- PDF page ")
+}
+
 /// A heading's words without the emphasis marks and escapes the OCR wrapped them in: `\* Select Bibliography \*`
 /// (cribiore2001gymnastics, 2026-12-14: the list was missed and the book had no Cited list) and a closing colon.
 fn bare_heading(text: &str) -> &str {
@@ -189,11 +215,13 @@ fn section_goes_on(lines: &[&str], from: usize) -> bool {
         .iter()
         .take_while(|line| heading_text(line).is_none())
         .copied()
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim().is_empty() && !page_comment(line))
         .collect();
     let prose = section.iter().filter(|line| translated(line)).count();
     let body: Vec<&str> = section.into_iter().filter(|line| !translated(line)).collect();
-    let dated = body.iter().filter(|line| ANY_YEAR.is_match(line) && !NOTE_MARK.is_match(line)).count();
+    let dated = body.iter().filter(|line| {
+        ANY_YEAR.is_match(line) && (!NOTE_MARK.is_match(line) || numbered_bibliography_entry(line).is_some())
+    }).count();
     dated * 2 >= body.len() && prose <= dated
 }
 
@@ -212,10 +240,14 @@ fn is_index_heading(text: &str) -> bool {
 }
 
 pub fn reference_lines(source: &str, custom: &str) -> Vec<(usize, String, bool)> {
+    reference_scan(source, custom).0
+}
+
+fn reference_scan(source: &str, custom: &str) -> (Vec<(usize, String, bool)>, HashSet<usize>) {
     let all: Vec<&str> = source.lines().collect();
     let mut inside = false;
     let mut notes = false;
-    all.iter()
+    let mut lines: Vec<_> = all.iter()
         .enumerate()
         .map(|(index, line)| {
             if let Some(text) = heading_text(line) {
@@ -230,7 +262,76 @@ pub fn reference_lines(source: &str, custom: &str) -> Vec<(usize, String, bool)>
             }
             (index + 1, line.to_string(), inside)
         })
-        .collect()
+        .collect();
+    let duplicates = mark_headingless_bibliography(&mut lines);
+    (lines, duplicates)
+}
+
+/// Group dated, author-shaped entries by printed number. One missing ordinal may be OCR damage.
+/// The positions are zero-based indexes into the original source, and intervening prose is omitted.
+fn numbered_bibliography_runs<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Vec<(usize, usize)>> {
+    let mut runs = Vec::new();
+    let mut run = Vec::new();
+    let mut previous_body = "";
+    let mut previous_number = 0;
+    let mut in_notes_or_index = false;
+    for (index, line) in lines.enumerate() {
+        if let Some(heading) = heading_text(line) {
+            in_notes_or_index = is_notes_heading(&heading) || is_index_heading(&heading)
+                || (in_notes_or_index && !is_reference_heading(&heading, ""));
+        }
+        if in_notes_or_index {
+            if !run.is_empty() {
+                runs.push(std::mem::take(&mut run));
+                previous_number = 0;
+            }
+            continue;
+        }
+        let Some((number, body)) = numbered_bibliography_entry(line) else { continue };
+        if number == previous_number && (HAN.is_match(body) || body == previous_body) {
+            continue; // The second language or an OCR copy repeats the printed number.
+        }
+        if !run.is_empty() && !(previous_number + 1..=previous_number + 2).contains(&number) {
+            runs.push(std::mem::take(&mut run));
+        }
+        run.push((index, number));
+        previous_number = number;
+        previous_body = body;
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    runs
+}
+
+fn mark_headingless_bibliography(lines: &mut [(usize, String, bool)]) -> HashSet<usize> {
+    let runs = numbered_bibliography_runs(lines.iter().map(|(_, line, _)| line.as_str()));
+    let mut duplicates = HashSet::new();
+    for (index, _) in runs.into_iter().filter(|run| run.len() >= 3 && run[0].1 == 1).flatten() {
+        let (number, body) = numbered_bibliography_entry(&lines[index].1).expect("numbered entry");
+        let body = norm(&clean(body));
+        lines[index].2 = true;
+        for (line, other, inside) in &mut lines[index + 1..] {
+            if other.trim().is_empty() || page_comment(other) {
+                continue;
+            }
+            let same_number_translation = NUMBERED_ENTRY.captures(other)
+                .is_some_and(|m| m[1].parse::<usize>() == Ok(number)
+                    && (HAN.is_match(&m[2]) || norm(&clean(&m[2])) == body));
+            let duplicate = norm(&clean(other)) == body;
+            // OCR may repeat the translation without its number as well.
+            let translated_duplicate = HAN.is_match(other)
+                && other.split_once(')').is_some_and(|(author_and_date, _)| {
+                    ANY_YEAR.is_match(author_and_date) && body.starts_with(&norm(author_and_date))
+                });
+            if !(same_number_translation || duplicate || translated_duplicate) {
+                break;
+            }
+            *inside = true;
+            duplicates.insert(*line);
+        }
+    }
+    duplicates
 }
 
 /// A raw reference line as text: the Markdown escapes and the line-break backslash undone, the
@@ -406,25 +507,21 @@ fn page_label(word: &str) -> bool {
         || word.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("pp."))
 }
 
-/// Numbered citations can list references or inclusive ranges. A page label starts a page list
-/// within its semicolon-delimited clause. A ZET Link is skipped as one unit.
-pub(crate) fn names_bracket_ref(text: &str, num: &str) -> bool {
-    bracket_reference_span(text, num).is_some()
-}
-
-pub(crate) fn bracket_reference_span(line: &str, num: &str) -> Option<Range<usize>> {
-    let number = num.parse::<u16>().ok()?;
+/// A page label starts a page list within its semicolon-delimited clause.
+/// A ZET Link is skipped as one unit.
+fn bracket_reference_spans(line: &str, number: u16) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
     let mut text = line;
-    while let Some(open) = text.find('[') {
+    'brackets: while let Some(open) = text.find('[') {
         let start = line.len() - text.len() + open;
         let (before, rest) = text.split_at(open);
         let rest = &rest[1..];
         if let Some(link) = rest.strip_prefix('[') {
-            let (_, after) = link.split_once("]]")?;
+            let Some((_, after)) = link.split_once("]]") else { break };
             text = after;
             continue;
         }
-        let (inner, after) = rest.split_once(']')?;
+        let Some((inner, after)) = rest.split_once(']') else { break };
         if inner.contains('[') {
             text = rest;
             continue;
@@ -444,7 +541,8 @@ pub(crate) fn bracket_reference_span(line: &str, num: &str) -> Option<Range<usiz
                 let Ok(first) = captures[1].parse::<u16>() else { continue };
                 let last = captures.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(first);
                 if (first..=last).contains(&number) {
-                    return Some(start..line.len() - after.len());
+                    spans.push(start..line.len() - after.len());
+                    continue 'brackets;
                 }
                 if captures.get(3).is_some() {
                     break;
@@ -452,7 +550,93 @@ pub(crate) fn bracket_reference_span(line: &str, num: &str) -> Option<Range<usiz
             }
         }
     }
-    None
+    spans
+}
+
+/// Math byte ranges on each original line, including the interior of multiline display math.
+pub(crate) fn source_math_ranges(source: &str) -> Vec<Vec<Range<usize>>> {
+    let math = zt_check::text::math_ranges(source);
+    let mut offset = 0;
+    let mut first = 0;
+    source.split_inclusive('\n').map(|line| {
+        let end = offset + line.len();
+        while first < math.len() && math[first].end <= offset {
+            first += 1;
+        }
+        let ranges = math[first..].iter().take_while(|span| span.start < end)
+            .map(|span| span.start.max(offset) - offset..span.end.min(end) - offset)
+            .collect();
+        offset = end;
+        ranges
+    }).collect()
+}
+
+/// The same spans feed Cited indexing, Cited Card excerpts, and location checks.
+pub(crate) fn numbered_reference_spans(
+    line: &str, num: &str, max_ref: u16, math: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let Ok(number) = num.parse::<u16>() else { return Vec::new() };
+    if number == 0 {
+        return Vec::new();
+    }
+    const ITEM: &str = r"[0-9]+(?:\s*[-–—]\s*[0-9]+)?";
+    const SEPARATOR: &str = r"(?:\s*[,，、]\s*(?:and\s+|[和与及]\s*)?|\s+and\s+|\s*[和与及]\s*)";
+    static PAREN: LazyLock<Regex> = LazyLock::new(|| {
+        let list = format!(r"{ITEM}(?:{SEPARATOR}{ITEM})*");
+        Regex::new(&format!(r"(?i)\(\s*({list})\s*\)|（\s*({list})\s*）")).unwrap()
+    });
+    static EXPLICIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(r"(?i)(?:\brefs?\.\s*|\breferences?\s+|参考文献\s*|文献\s*)({ITEM}(?:{SEPARATOR}{ITEM})*)")).unwrap()
+    });
+    static LIST_SEPARATOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i){SEPARATOR}")).unwrap());
+    static EQUATION_TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\tag\s*\{[^}]*\}").unwrap());
+    static ZET_LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[\[[^\]]*\]\]").unwrap());
+    let contains = |list: &str| {
+        let mut found = false;
+        for item in LIST_SEPARATOR.split(list) {
+            let read = |value: &str| {
+                let value = value.trim();
+                (value.len() <= 3).then(|| value.parse::<u16>().ok()).flatten()
+                    .filter(|n| (1..=max_ref).contains(n))
+            };
+            let range = match item.split_once(['-', '–', '—']) {
+                Some((first, last)) => read(first).zip(read(last)),
+                None => read(item).map(|n| (n, n)),
+            };
+            let Some((first, last)) = range.filter(|(first, last)| first <= last) else { return false };
+            found |= (first..=last).contains(&number);
+        }
+        found
+    };
+    let mut spans = bracket_reference_spans(line, number);
+    if number <= max_ref.min(999) {
+        spans.extend(PAREN.captures_iter(line).filter_map(|m| {
+            let list = m.get(1).or_else(|| m.get(2))?;
+            contains(list.as_str()).then(|| m.get(0).unwrap().range())
+        }));
+        spans.extend(EXPLICIT.captures_iter(line).filter_map(|m| {
+            let span = m.get(0)?;
+            let tail = &line[span.end()..];
+            if tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                || tail.strip_prefix('.').is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+                || tail.trim_start().starts_with(['-', '–', '—'])
+            {
+                return None;
+            }
+            contains(&m[1]).then(|| span.range())
+        }));
+    }
+    let excluded: Vec<_> = EQUATION_TAG.find_iter(line).chain(ZET_LINK.find_iter(line)).map(|m| m.range()).collect();
+    spans.retain(|span| !math.iter().chain(&excluded).any(|r| span.start < r.end && r.start < span.end));
+    spans.sort_unstable_by_key(|span| (span.start, span.end));
+    spans
+}
+
+pub(crate) fn reference_number(entry: &str, raw: &str) -> Option<String> {
+    leading_bracket_ref(entry).or_else(|| leading_bracket_ref(raw))
 }
 
 fn fold_name_token(token: &str) -> String {
@@ -502,22 +686,19 @@ pub(crate) fn surname_citation(line: &str, surname: &[String], year: &str) -> Op
     (year.is_empty() || !ANY_YEAR.is_match(line)).then_some(false)
 }
 
-/// A dated mention close enough to match the bibliography year provisionally.
-pub(crate) fn near_citation_year<'a>(line: &'a str, surname: &[String], year: &str) -> Option<&'a str> {
-    fn year_parts(year: &str) -> Option<(u16, &str)> {
-        let digits = year.get(..4)?;
-        let suffix = year.get(4..)?;
-        if !digits.bytes().all(|byte| byte.is_ascii_digit())
-            || suffix.len() > 1 || !suffix.bytes().all(|byte| byte.is_ascii_lowercase()) {
-            return None;
-        }
-        Some((digits.parse().ok()?, suffix))
-    }
-
-    let (expected, suffix) = year_parts(year)?;
-    if surname.is_empty() || cites_year(line, year) {
+fn year_parts(year: &str) -> Option<(u16, &str)> {
+    let digits = year.get(..4)?;
+    let suffix = year.get(4..)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || suffix.len() > 1 || !suffix.bytes().all(|byte| byte.is_ascii_lowercase()) {
         return None;
     }
+    Some((digits.parse().ok()?, suffix))
+}
+
+fn author_year_mention<'a>(
+    line: &'a str, surname: &[String], matches: impl Fn(u16, &str) -> bool,
+) -> Option<&'a str> {
     static DATED_MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[12][0-9]{3}[a-z]?").unwrap());
     static COAUTHOR_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
         let name = r"(?:\p{Han}{1,8}|[\p{Lu}\p{Lt}][\p{Latin}\p{M}]*(?:[-'’][\p{Latin}\p{M}]+)*)";
@@ -526,9 +707,7 @@ pub(crate) fn near_citation_year<'a>(line: &'a str, surname: &[String], year: &s
     });
     DATED_MENTION.find_iter(line).find_map(|date| {
         let (observed, observed_suffix) = year_parts(date.as_str())?;
-        let sibling = expected == observed && !suffix.is_empty()
-            && !observed_suffix.is_empty() && suffix != observed_suffix;
-        if (expected.abs_diff(observed) != 1 && !sibling)
+        if !matches(observed, observed_suffix)
             || line[..date.start()].ends_with(|ch: char| ch.is_ascii_alphanumeric())
             || line[date.end()..].starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
             return None;
@@ -548,6 +727,40 @@ pub(crate) fn near_citation_year<'a>(line: &'a str, surname: &[String], year: &s
             .is_some_and(|name| name.end == lead.len())
             .then_some(date.as_str())
     })
+}
+
+/// A dated mention close enough to report a possible disagreement with the bibliography.
+pub(crate) fn near_citation_year<'a>(line: &'a str, surname: &[String], year: &str) -> Option<&'a str> {
+    let (expected, suffix) = year_parts(year)?;
+    if surname.is_empty() || cites_year(line, year) {
+        return None;
+    }
+    author_year_mention(line, surname, |observed, observed_suffix| {
+        expected.abs_diff(observed) == 1 || (expected == observed && !suffix.is_empty()
+            && !observed_suffix.is_empty() && suffix != observed_suffix)
+    })
+}
+
+fn suffix_fallback<'a>(line: &'a str, surname: &[String], year: &str) -> Option<&'a str> {
+    let (base, suffix) = year_parts(year)?;
+    author_year_mention(line, surname, |observed, observed_suffix| {
+        base == observed && suffix.is_empty() != observed_suffix.is_empty()
+    })
+}
+
+/// Works have already been deduplicated. A printed surname must identify one work in the base year.
+fn unique_base_years(entries: &[Entry]) -> Vec<bool> {
+    let keys: Vec<_> = entries.iter().map(|entry| {
+        let surname = surname_tokens(&entry.surname);
+        year_parts(&entry.year)
+            .filter(|_| entry.parsed && !surname.is_empty())
+            .map(|(year, _)| (surname, year))
+    }).collect();
+    let mut counts = HashMap::new();
+    for key in keys.iter().flatten() {
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    keys.iter().map(|key| key.as_ref().is_some_and(|key| counts.get(&key) == Some(&1))).collect()
 }
 
 /// Count bibliography collisions using the same surname and suffixed year as discovery.
@@ -572,41 +785,64 @@ fn ambiguous_entries(entries: &[Entry]) -> Vec<bool> {
     ambiguous
 }
 
+struct CitationSource<'a> {
+    lines: &'a [(usize, String, bool)],
+    headings: &'a [(Option<String>, Option<String>)],
+    folded: Vec<String>,
+    math: Vec<Vec<Range<usize>>>,
+    max_ref: u16,
+}
+
+impl<'a> CitationSource<'a> {
+    fn new(
+        source: &str, lines: &'a [(usize, String, bool)], headings: &'a [(Option<String>, Option<String>)],
+        entries: &[Entry],
+    ) -> Self {
+        let max_ref = entries.iter().filter_map(|entry| reference_number(&entry.entry, &entry.raw)?.parse().ok())
+            .max().unwrap_or(0);
+        Self { lines, headings, folded: lines.iter().map(|(_, line, _)| fold(line)).collect(),
+            math: source_math_ranges(source), max_ref }
+    }
+}
+
 /// Strong matches come first, with source order preserved within each tier.
-fn candidates(
-    lines: &[(usize, String, bool)],
-    headings: &[(Option<String>, Option<String>)],
-    folded_lines: &[(String, String)],
-    entry: &Entry,
-    ambiguous: bool,
-) -> Vec<Value> {
-    let reference = leading_bracket_ref(&entry.entry).or_else(|| leading_bracket_ref(&entry.raw));
+fn candidates(source: &CitationSource<'_>, entry: &Entry, ambiguous: bool, unique_base_year: bool) -> Vec<Value> {
+    let reference = reference_number(&entry.entry, &entry.raw);
     if !entry.parsed && reference.is_none() {
         return Vec::new();
     }
     let surname = surname_tokens(&entry.surname);
     let title_word = entry.title.split(|c: char| !c.is_alphanumeric()).map(fold).find(|w| w.len() >= 5);
     let mut strong = Vec::new();
+    let mut fallback = Vec::new();
+    let mut exact_year = false;
     let mut near = Vec::new();
     let mut weak = Vec::new();
-    for (index, (number, line, inside)) in lines.iter().enumerate() {
+    for (index, (number, line, inside)) in source.lines.iter().enumerate() {
         if *inside || line.trim_start().starts_with('#') {
             continue;
         }
-        let (_, flat) = &folded_lines[index];
-        let numbered = reference.as_deref().is_some_and(|num| names_bracket_ref(line, num));
+        let flat = &source.folded[index];
+        let numbered = reference.as_deref().is_some_and(|num| {
+            !numbered_reference_spans(line, num, source.max_ref, &source.math[index]).is_empty()
+        });
         let names_possible = surname.first().is_some_and(|token| !token.is_ascii() || flat.contains(token.as_str()));
         let author = names_possible.then(|| surname_citation(line, &surname, &entry.year)).flatten();
+        exact_year |= author == Some(true);
         let title = entry.year.is_empty() && title_word.as_ref().is_some_and(|word| flat.contains(word.as_str()));
         let strong_hit = numbered || author == Some(true) || (author.is_some() && title);
-        let other_year = (names_possible && !strong_hit && strong.is_empty()
+        let alternate = (unique_base_year && names_possible && !exact_year && !strong_hit
+            && fallback.len() < MAX_CANDIDATES)
+            .then(|| suffix_fallback(line, &surname, &entry.year)).flatten();
+        let other_year = (names_possible && !strong_hit && alternate.is_none() && strong.is_empty()
             && author.is_none() && near.len() < MAX_CANDIDATES)
-            .then(|| near_citation_year(line, &surname, &entry.year)).flatten();
-        if !strong_hit && other_year.is_none()
+            .then(|| near_citation_year(line, &surname, &entry.year)).flatten()
+            .filter(|observed| unique_base_year || observed.get(..4) != entry.year.get(..4));
+        if !strong_hit && alternate.is_none() && other_year.is_none()
             && (author.is_none() || weak.len() == MAX_CANDIDATES || (!ambiguous && !strong.is_empty())) {
             continue;
         }
-        let (heading, anchor) = &headings[index];
+        let (heading, anchor) = &source.headings[index];
         let text: String = line.trim().chars().take(CANDIDATE_CHARS).collect();
         let mut hit = json!({ "line": number, "heading": heading, "anchor": anchor, "text": text });
         if strong_hit {
@@ -614,6 +850,9 @@ fn candidates(
             if strong.len() == MAX_CANDIDATES {
                 break;
             }
+        } else if let Some(alternate) = alternate {
+            hit["matched_year"] = json!(alternate);
+            fallback.push(hit);
         } else if let Some(other_year) = other_year {
             hit["match"] = json!("year_mismatch");
             hit["observed_year"] = json!(other_year);
@@ -622,6 +861,9 @@ fn candidates(
             hit["match"] = json!("surname");
             weak.push(hit);
         }
+    }
+    if !exact_year {
+        strong.extend(fallback.into_iter().take(MAX_CANDIDATES - strong.len()));
     }
     let keep_weak = strong.is_empty() || ambiguous;
     // A disputed date is useful when discovery has no exact hit.
@@ -759,7 +1001,7 @@ pub struct Material {
 /// original followed by its translation (Grossman 2002, Hart 1995): its Chinese lines are left out. A list
 /// that is all Chinese is the book's own.
 pub fn material(source: &str, custom: &str) -> Vec<Material> {
-    let lines = reference_lines(source, custom);
+    let (lines, duplicates) = reference_scan(source, custom);
     let han = |line: &str| HAN.find_iter(line).count() >= 2;
     let listed: Vec<&String> = lines.iter().filter(|(_, l, inside)| *inside && !l.trim().is_empty()).map(|(_, l, _)| l).collect();
     let mixed = listed.iter().any(|l| han(l)) && listed.iter().any(|l| !han(l));
@@ -776,7 +1018,8 @@ pub fn material(source: &str, custom: &str) -> Vec<Material> {
             let own = lines[index + 1..]
                 .iter()
                 .take_while(|(_, l, _)| heading_text(l).is_none())
-                .any(|(_, l, inside)| *inside && !l.trim().is_empty());
+                .find(|(_, l, _)| !l.trim().is_empty() && !page_comment(l))
+                .is_some_and(|(_, _, inside)| *inside);
             if running && own && !is_reference_heading(&text, custom) {
                 kept.push((*n, text, true));
                 continue;
@@ -785,7 +1028,8 @@ pub fn material(source: &str, custom: &str) -> Vec<Material> {
         kept.push((*n, line.clone(), *inside));
     }
     kept.into_iter()
-        .filter(|(_, line, inside)| *inside && !line.trim().is_empty() && !translated(line) && !(mixed && han(line)))
+        .filter(|(n, line, inside)| *inside && !duplicates.contains(n) && !line.trim().is_empty()
+            && !page_comment(line) && !translated(line) && !(mixed && han(line)))
         .map(|(n, line, _)| Material { line: n, text: clean(&line) })
         .filter(|m| !m.text.is_empty())
         .collect()
@@ -845,15 +1089,96 @@ fn answer_path(work: &str, id: &str) -> String {
 
 // --- plan ----------------------------------------------------------------------------------------
 
+fn source_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim_start_matches('\u{FEFF}').to_string()
+}
+
+fn read_source(path: &str) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("failed to read Cited source {path}"))
+}
+
+fn suspicious_bibliography_candidates(source: &str, custom: &str) -> Vec<usize> {
+    let mut headings = Vec::new();
+    let mut numbered = Vec::new();
+    let mut numbers = HashSet::new();
+    for (index, line) in source.lines().enumerate() {
+        let heading = heading_text(line);
+        if is_reference_heading(heading.as_deref().unwrap_or(line), custom) {
+            headings.push(index + 1);
+        }
+        if let Some((number, _)) = numbered_bibliography_entry(line) {
+            numbered.push(index + 1);
+            numbers.insert(number);
+        }
+    }
+    if numbers.len() >= 3 {
+        headings.extend(numbered);
+        headings.sort_unstable();
+    }
+    headings
+}
+
+fn ensure_numbered_bibliography_covered(source: &str, covered: &HashSet<usize>) -> Result<()> {
+    let runs = numbered_bibliography_runs(source.lines());
+    let has_numbered_material = runs.iter().flatten().any(|(index, _)| covered.contains(&(index + 1)));
+    let minimum = if has_numbered_material { 2 } else { 3 };
+    let missing: Vec<_> = runs.iter().filter(|run| run.len() >= minimum).flatten()
+        .map(|(index, _)| index + 1)
+        .filter(|line| !covered.contains(line))
+        .collect();
+    if !missing.is_empty() {
+        bail!("Cited has {} unconsumed numbered bibliography line(s), starting at {:?}",
+            missing.len(), &missing[..missing.len().min(12)]);
+    }
+    Ok(())
+}
+
+fn zero_row_scan(source: &str, heading: &str, found: &[Material], sha256: &str) -> Result<Value> {
+    let mut candidates = suspicious_bibliography_candidates(source, heading);
+    candidates.extend(found.iter().map(|entry| entry.line));
+    candidates.sort_unstable();
+    candidates.dedup();
+    if !candidates.is_empty() {
+        bail!("Cited cannot settle zero rows: {} unconsumed bibliography candidate line(s), starting at {:?}",
+            candidates.len(), &candidates[..candidates.len().min(12)]);
+    }
+    Ok(json!({ "checked": true, "source_sha256": sha256, "candidate_lines": 0 }))
+}
+
 fn plan_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -> Result<i32> {
-    let source_path = if p.source.is_empty() { pstr(manifest, "source") } else { p.source.clone() };
+    let mut source_path = if p.source_given { p.source.clone() } else { pstr(manifest, "source") };
     if source_path.is_empty() {
         bail!("the staging manifest names no source; pass -Source");
     }
-    let bytes = std::fs::read(&source_path).with_context(|| format!("failed to read {source_path}"))?;
-    let source = String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}').to_string();
+    source_path = std::path::absolute(&source_path)?.to_string_lossy().into_owned();
+    let mut bytes = read_source(&source_path)?;
+    let mut source = source_text(&bytes);
+    let mut found = material(&source, &p.heading);
+    if found.is_empty() && !p.source_given {
+        let original = pstr(&manifest["run_contract"]["source"], "path");
+        if !original.is_empty() {
+            let original = std::path::absolute(&original)?.to_string_lossy().into_owned();
+            if original != source_path {
+                let original_bytes = read_source(&original)?;
+                let original_source = source_text(&original_bytes);
+                let original_material = material(&original_source, &p.heading);
+                if original_material.is_empty() {
+                    // Check both sources before reporting the result of the original-source scan.
+                    zero_row_scan(&source, &p.heading, &found, &crate::canon::sha256_hex(&bytes))?;
+                }
+                source_path = original;
+                bytes = original_bytes;
+                source = original_source;
+                found = original_material;
+            }
+        }
+    }
+    let sha256 = crate::canon::sha256_hex(&bytes);
+    let scan = found.is_empty().then(|| zero_row_scan(&source, &p.heading, &found, &sha256)).transpose()?;
+    if !found.is_empty() {
+        ensure_numbered_bibliography_covered(&source, &found.iter().map(|m| m.line).collect())?;
+    }
     let raw: Vec<&str> = source.lines().collect();
-    let found = material(&source, &p.heading);
     let cut = parts(&found, &raw);
 
     // One job per PARTS_PER_JOB parts; part (job, k) is `rJJ-K`.
@@ -866,19 +1191,23 @@ fn plan_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -
             "lines": part.iter().map(|m| m.line).collect::<Vec<_>>(),
         }));
     }
-    let plan_hash = crate::canon::hash_value(&json!({ "source": crate::canon::sha256_hex(&bytes), "heading": p.heading, "parts": plan_parts }));
-    let plan = json!({
+    let plan_hash = crate::canon::hash_value(&json!({ "source": sha256, "heading": p.heading, "parts": plan_parts }));
+    let mut plan = json!({
         "schema_version": 2,
         "kind": "cited_plan",
         "book": key,
         "title": pstr(manifest, "book_title"),
         "source": source_path,
         "heading": p.heading,
-        "source_sha256": crate::canon::sha256_hex(&bytes),
+        "source_sha256": sha256,
         "plan_hash": plan_hash,
         "parts": plan_parts,
         "rows": [],
     });
+    if let Some(scan) = scan {
+        plan["disposition"] = json!("no_bibliography");
+        plan["bibliography_scan"] = scan;
+    }
     let plan_path = ps::join(work, "plan.json");
     // A new plan of other parts makes every old answer stale.
     let old = util::read_json(&plan_path).ok();
@@ -936,6 +1265,9 @@ fn plan_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -
         crate::ledger::cited_register(&prepared, key)?;
     }
     let mut line = json!({ "ok": true, "rows": found.len(), "parts": cut.len(), "jobs": jobs.len(), "plan": plan_path });
+    if found.is_empty() {
+        line["disposition"] = plan["disposition"].clone();
+    }
     if settled > 0 {
         line["settled"] = json!(settled);
     }
@@ -950,18 +1282,34 @@ fn plan_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -
 
 fn read_plan(work: &str) -> Result<Value> {
     let plan = util::read_json(ps::join(work, "plan.json")).context("no cited plan; run -Step plan first")?;
-    if plan["kind"] != "cited_plan" || plan["schema_version"] != 2 {
+    if plan["kind"] != "cited_plan" || plan["schema_version"] != 2 || !plan["parts"].is_array() {
         bail!("cited\\plan.json is not a reading plan; run -Step plan");
     }
     Ok(plan)
 }
 
-/// The plan's material, read again from its frozen source.
-fn plan_material(plan: &Value) -> Result<Vec<Material>> {
+/// Read the exact source bytes to which the plan's line numbers refer.
+pub(crate) fn bound_source(plan: &Value) -> Result<String> {
     let path = pstr(plan, "source");
-    let bytes = std::fs::read(&path).with_context(|| format!("failed to read {path}"))?;
-    let source = String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}').to_string();
-    Ok(material(&source, &pstr(plan, "heading")))
+    let bytes = read_source(&path)?;
+    let sha256 = crate::canon::sha256_hex(&bytes);
+    if plan["source_sha256"].as_str() != Some(sha256.as_str()) {
+        bail!("Cited source SHA-256 does not match the plan at {path}; rerun -Step plan");
+    }
+    Ok(source_text(&bytes))
+}
+
+/// Verify an explicit legacy zero-row report against the frozen source and any known original.
+pub(crate) fn verify_legacy_no_bibliography(plan: &Value, original: &str) -> Result<Value> {
+    let source = bound_source(plan)?;
+    let heading = pstr(plan, "heading");
+    let scan = zero_row_scan(&source, &heading, &material(&source, &heading), &pstr(plan, "source_sha256"))?;
+    if !original.is_empty() && std::path::absolute(original)? != std::path::absolute(pstr(plan, "source"))? {
+        let bytes = read_source(original)?;
+        let source = source_text(&bytes);
+        zero_row_scan(&source, &heading, &material(&source, &heading), &crate::canon::sha256_hex(&bytes))?;
+    }
+    Ok(scan)
 }
 
 /// The part an answer file belongs to: the one whose answer path it is.
@@ -1065,7 +1413,8 @@ fn precheck_step(p: &Params, work: &str) -> Result<i32> {
         bail!("-Draft is required for -Step precheck");
     }
     let plan = read_plan(work)?;
-    let found = plan_material(&plan)?;
+    let source = bound_source(&plan)?;
+    let found = material(&source, &pstr(&plan, "heading"));
     let faults = answer_faults_for(&plan, &found, &p.draft);
     let mut lines = faults.clone();
     lines.push(format!("faults: {}", faults.len()));
@@ -1099,15 +1448,14 @@ fn display(entry: &str, authors: &str) -> String {
 
 /// Every passing entry of the plan, in source order, with the repeated works removed, as list rows; or the
 /// parts whose answer is missing or faulty.
-fn read_rows(plan: &Value, work: &str) -> Result<(Vec<Entry>, usize, Vec<String>)> {
-    let found = plan_material(plan)?;
+fn read_rows(plan: &Value, found: &[Material], work: &str) -> Result<(Vec<Entry>, usize, Vec<String>)> {
     let text_of: HashMap<usize, &str> = found.iter().map(|m| (m.line, m.text.as_str())).collect();
     let mut open = Vec::new();
     let mut gathered: Vec<(usize, usize, Value)> = Vec::new();
     for part in plan["parts"].as_array().into_iter().flatten() {
         let id = pstr(part, "id");
         let answer = answer_path(work, &id);
-        let faults = answer_faults_for(plan, &found, &answer);
+        let faults = answer_faults_for(plan, found, &answer);
         if !faults.is_empty() {
             open.push(format!("{id} ({})", faults.len()));
             continue;
@@ -1202,16 +1550,31 @@ pub fn existing_list(zt: &mut Zt, key: &str) -> Result<Option<Value>> {
 
 fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) -> Result<i32> {
     let plan = read_plan(work)?;
-    let (parsed, repeated, open) = read_rows(&plan, work)?;
+    let source = bound_source(&plan)?;
+    let heading = pstr(&plan, "heading");
+    let found = material(&source, &heading);
+    let (parsed, repeated, open) = read_rows(&plan, &found, work)?;
     if !open.is_empty() {
         bail!("{} part(s) have no passing answer: {}", open.len(), open.join(", "));
     }
+    let scan = if parsed.is_empty() {
+        let scan = zero_row_scan(&source, &heading, &found, &pstr(&plan, "source_sha256"))?;
+        if plan["disposition"] != "no_bibliography" || plan["bibliography_scan"] != scan {
+            bail!("Cited zero rows need a verified no_bibliography plan; rerun -Step plan");
+        }
+        Some(scan)
+    } else {
+        let planned: HashSet<_> = plan["parts"].as_array().into_iter().flatten()
+            .flat_map(|part| line_numbers(&part["lines"]))
+            .collect();
+        let covered = found.iter().map(|m| m.line).filter(|line| planned.contains(line)).collect();
+        ensure_numbered_bibliography_covered(&source, &covered)?;
+        None
+    };
     let ids = ids(&parsed);
-    let bytes = std::fs::read(pstr(&plan, "source"))?;
-    let source = String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}').to_string();
-    let lines = reference_lines(&source, &pstr(&plan, "heading"));
+    let lines = reference_lines(&source, &heading);
     let headings = line_headings(&lines, &manifest["groups"]);
-    let folded_lines: Vec<(String, String)> = lines.iter().map(|(_, l, _)| { let lower = l.to_lowercase(); let flat = fold(&lower); (lower, flat) }).collect();
+    let citation_source = CitationSource::new(&source, &lines, &headings, &parsed);
 
     // The Literature trees of the box, for the works the box already holds.
     let listed = zt.call("list_trees", json!({ "zone": "literature" }))?;
@@ -1227,7 +1590,8 @@ fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) 
         .iter()
         .zip(&ids)
         .zip(ambiguous_entries(&parsed))
-        .map(|((e, id), ambiguous)| {
+        .zip(unique_base_years(&parsed))
+        .map(|(((e, id), ambiguous), unique_base_year)| {
             let in_box = (title_key(&e.title).len() >= 12).then(|| box_titles.get(&title_key(&e.title)).cloned()).flatten();
             json!({
                 "row": e.row,
@@ -1242,7 +1606,7 @@ fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) 
                 "parsed": e.parsed,
                 "box": in_box,
                 "ambiguous": ambiguous,
-                "candidates": candidates(&lines, &headings, &folded_lines, e, ambiguous),
+                "candidates": candidates(&citation_source, e, ambiguous, unique_base_year),
             })
         })
         .collect();
@@ -1285,7 +1649,7 @@ fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) 
             }
         }
     }
-    let report = json!({
+    let mut report = json!({
         "schema_version": 1,
         "kind": "cited_apply",
         "ok": true,
@@ -1300,10 +1664,16 @@ fn apply_step(p: &Params, manifest: &Value, key: &str, work: &str, zt: &mut Zt) 
         "refused": [],
         "changed": changed,
     });
+    let mut reply = json!({ "ok": true, "rows": table.len(), "card": card, "repeated": repeated });
+    if let Some(scan) = scan {
+        report["disposition"] = json!("no_bibliography");
+        report["bibliography_scan"] = scan;
+        reply["disposition"] = report["disposition"].clone();
+    }
     util::write_atomic(ps::join(work, "apply.json"), &ps::json_pretty(&report))?;
     // The rows the Cited Cards read (cited-cards reads them when their plan_hash is the plan's).
     util::write_atomic(ps::join(work, "merged.json"), &ps::json_pretty(&json!({ "plan_hash": plan["plan_hash"], "rows": rows })))?;
-    util::print_line(&util::compact(&json!({ "ok": true, "rows": table.len(), "card": card, "repeated": repeated })))?;
+    util::print_line(&util::compact(&reply))?;
     Ok(0)
 }
 
@@ -1381,8 +1751,8 @@ mod tests {
     fn discovered_citations(source: &str, entries: &[Entry]) -> Vec<Value> {
         let lines = reference_lines(source, "");
         let headings = line_headings(&lines, &json!([]));
-        let folded: Vec<(String, String)> = lines.iter().map(|(_, line, _)| (line.to_lowercase(), fold(line))).collect();
-        candidates(&lines, &headings, &folded, &entries[0], ambiguous_entries(entries)[0])
+        candidates(&CitationSource::new(source, &lines, &headings, entries), &entries[0],
+            ambiguous_entries(entries)[0], unique_base_years(entries)[0])
     }
 
     fn discovered_citation_lines(source: &str, entries: &[Entry]) -> Vec<u64> {
@@ -1418,6 +1788,131 @@ See [13].
                 ..Entry::default()
             };
             assert_eq!(discovered_citation_lines(source, &[entry]), expected, "reference [{number}]");
+        }
+    }
+
+    fn bibliography_fixture_rows(source: &str, expected: usize) -> Vec<Vec<u64>> {
+        let material = material(source, "");
+        assert_eq!(material.len(), expected, "{material:?}");
+        let raw: Vec<_> = source.lines().collect();
+        for (index, entry) in material.iter().enumerate() {
+            assert_eq!(clean(raw[entry.line - 1]), entry.text, "L{}", entry.line);
+            assert_eq!(leading_bracket_ref(&entry.text), Some((index + 1).to_string()));
+        }
+        let entries: Vec<_> = material.iter().map(|line| Entry { entry: line.text.clone(), ..Entry::default() }).collect();
+        let lines = reference_lines(source, "");
+        let headings = line_headings(&lines, &json!([]));
+        let citing = CitationSource::new(source, &lines, &headings, &entries);
+        entries.iter().map(|entry| {
+            candidates(&citing, entry, false, false).iter().map(|hit| {
+                let line = hit["line"].as_u64().unwrap();
+                assert!(!lines[line as usize - 1].2);
+                line
+            }).collect()
+        }).collect()
+    }
+
+    #[test]
+    fn kahneman2010high_headingless_bilingual_numbered_bibliography() {
+        let mut source = "# Results\nPrevious estimates (1–4).\n既有估计（1–4）。\nFurther surveys (5–8).\n其他调查（5–8）。\nReported elsewhere (15).\n另见（15）。\nRelated studies (9, 10, 11, 12).\n相关研究（9，10，11，12）。\n## Materials and Methods\n## 材料与方法\nACKNOWLEDGMENTS. We thank the survey authors.\n致谢。感谢调查作者。\n".to_string();
+        for i in 1..=23 {
+            source.push_str(&format!("\n{i}. Diener E, Biswas-Diener R (2002) Survey evidence {i} (15). Soc Indic Res 57:119–169.\n\n{i}. Diener E, Biswas-Diener R (2002) 调查证据（15）。载《社会指标研究》。\n"));
+        }
+        let rows = bibliography_fixture_rows(&source, 23);
+        assert_eq!(rows[14], [6, 7]);
+        assert_eq!(rows[4], [4, 5]);
+        assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), 26);
+    }
+
+    #[test]
+    fn damaged_headingless_entry_preserves_both_sides_and_coverage_refuses_a_missing_tail() {
+        let source = "# Methods\n1. Smith J (2002) Prices.\n2. Brown R (2003) Wages.\n3. Owen A (2004) Trade.\n4. [OCR damaged]\n5. Baker E (2005) Markets.\n6. Acosta A (2006) Work.\n";
+        let recovered: HashSet<_> = material(source, "").into_iter().map(|line| line.line).collect();
+        assert_eq!(recovered, HashSet::from([2, 3, 4, 6, 7]));
+        ensure_numbered_bibliography_covered(source, &recovered).unwrap();
+        let error = ensure_numbered_bibliography_covered(source, &HashSet::from([2, 3, 4]))
+            .unwrap_err().to_string();
+        assert!(error.contains("[6, 7]"), "{error}");
+
+        let detached = source.replace("5. Baker", "9. Baker").replace("6. Acosta", "10. Acosta");
+        let recovered: HashSet<_> = material(&detached, "").into_iter().map(|line| line.line).collect();
+        assert_eq!(recovered, HashSet::from([2, 3, 4]));
+        let error = ensure_numbered_bibliography_covered(&detached, &recovered).unwrap_err().to_string();
+        assert!(error.contains("[6, 7]"), "{error}");
+    }
+
+    #[test]
+    fn obermeyer2019dissecting_bilingual_references_and_notes() {
+        let mut body = "Prior work (21).\n先前研究（21）。\nPrior work (18, 19).\n先前研究（18, 19）。\nPrior work (1–15).\n先前研究（1–15）。\nAlso see (20).\n".to_string();
+        for i in 38..=45 {
+            body.push_str(&format!("Further evidence ({i}).\n其他证据（{i}）。\n"));
+        }
+        // Exercise the same continuation test when the duplicate heading is a reference subheading.
+        let mut list = String::new();
+        for i in 1..=45 {
+            list.push_str(&format!("\n{i}. J. Angwin, F. Larson, Study {i}, Science 366, 13 (2016).\n"));
+        }
+        for heading in ["参考文献与注释", "参考文献及注释", "Journal References"] {
+            let source = format!("{body}## REFERENCES AND NOTES\n\n## {heading}\n{list}\n## ACKNOWLEDGMENTS\nThanks to the reviewers.\n");
+            let rows = bibliography_fixture_rows(&source, 45);
+            assert_eq!(rows[20], [1, 2]);
+            assert_eq!(rows[17], [3, 4]);
+            assert_eq!(rows[44], [22, 23]);
+            assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), 53);
+        }
+    }
+
+    #[test]
+    fn schlenker2009nonlinear_interrupted_bibliography_ignores_ocr_duplicates_and_math() {
+        let mut source = "Related work (1–4).\n相关研究（1–4）。\nCompare refs. 5–8.\n比较文献 5–8。\nSee Refs. 9, 10, 11, 12.\nCompare ref. 23.\n比较文献 21。\nSee (18).\n参见（18）。\nSee (13, 14, 15, 16, 17, 19, 20).\n## Methods\n## 方法\n".to_string();
+        let mut interrupted_citation = 0;
+        for i in 1..=24 {
+            if i == 13 {
+                source.push_str("\n$$\ny = (1) + x \\tag {1}\n$$\n");
+                interrupted_citation = source.lines().count() as u64 + 1;
+                source.push_str("We estimate the variance using ref. 24.\n采用参考文献 24 的方法。\n$$y = (2) \\tag{2}$$\nACKNOWLEDGMENTS. We thank the reviewers.\n致谢。感谢审稿人。\n");
+            }
+            let original = format!("Mendelsohn R, Nordhaus WD, Shaw D (1994) Crop yields {i}, see (1). Am Econ Rev 84:753–771.");
+            let translation = "Mendelsohn R, Nordhaus WD, Shaw D (1994) 气温与农业单产（2）。载《美国经济评论》。";
+            source.push_str(&format!("\n{i}. {original}\n\n{i}. {translation}\n"));
+            if i <= 12 {
+                source.push_str(&format!("\n<!-- PDF page {i} -->\n\n{original}\n\n{translation}\n"));
+            }
+        }
+        let rows = bibliography_fixture_rows(&source, 24);
+        assert_eq!(rows[0], [1, 2]);
+        assert_eq!(rows[1], [1, 2]);
+        assert_eq!(rows[17], [8, 9]);
+        assert_eq!(rows[20], [7]);
+        assert_eq!(rows[22], [6]);
+        assert_eq!(rows[23], [interrupted_citation, interrupted_citation + 1]);
+        assert!(rows[21].is_empty());
+        assert_eq!(rows.iter().filter(|hits| hits.is_empty()).count(), 1);
+        assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), 33);
+    }
+
+    #[test]
+    fn year_suffix_fallback_requires_one_bibliographic_work_in_the_base_year() {
+        let work = |year: &str| Entry { surname: "Smith".into(), year: year.into(), parsed: true, ..Entry::default() };
+        let bare = "Smith (1978) reports a result.";
+        let a = "Smith (1978a) reports a result.";
+        for (line, year, observed) in [(bare, "1978a", "1978"), (a, "1978", "1978a")] {
+            let hits = discovered_citations(line, &[work(year)]);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert_eq!(hits[0]["matched_year"], observed);
+            assert!(hits[0]["match"].is_null());
+        }
+        let combined = format!("{bare}\n{a}");
+        assert_eq!(discovered_citation_lines(&combined, &[work("1978a")]), [2]);
+        assert_eq!(discovered_citation_lines(&combined, &[work("1978")]), [1]);
+        assert!(discovered_citations(bare, &[work("1978a"), work("1978b")]).is_empty());
+        assert!(discovered_citations(a, &[work("1978b"), work("1978a")]).is_empty());
+        assert!(discovered_citations(a, &[work("1978"), work("1978a"), work("1978b")]).is_empty());
+        let list = "Smith (1978a, b) reports both results.";
+        for year in ["1978a", "1978b"] {
+            let hits = discovered_citations(list, &[work(year)]);
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert!(hits[0]["matched_year"].is_null(), "{hits:?}");
         }
     }
 

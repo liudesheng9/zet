@@ -777,12 +777,28 @@ pub(crate) fn table_evidence_issue(part: &Value, tables: &Value, estimate: &str)
         Err(error) => return Some(format!("原表单元格未能定位：{error}")),
     };
     let expected = estimate_lines(part, Some(tables), "");
-    let mut missing = expected.lines().skip(1).filter(|expected| {
-        !estimate.lines().any(|line| line.trim() == *expected)
-    }).peekable();
-    missing.peek()?;
-    Some(format!("原表单元格 `{}`（uncertainty_kind=`{}`）要求保留数字行：{}",
-        cell_source(&cell, "source"), s(&cell["uncertainty_kind"]), missing.collect::<Vec<_>>().join(" ")))
+    let mut required = expected.lines().skip(1).collect::<Vec<_>>();
+    let mut unexpected = Vec::new();
+    for line in estimate.lines().map(str::trim) {
+        let field = line.trim_start_matches(['-', '*', '+']).trim_start()
+            .split_once(['：', ':']).map(|(label, _)| label.trim_matches(['*', ' ']));
+        if matches!(field, Some("值" | "不确定性" | "标准误" | "t 统计量" | "z 统计量"
+            | "置信区间" | "p 值" | "显著性" | "样本量"))
+        {
+            if let Some(i) = required.iter().position(|&expected| expected == line) {
+                required.remove(i);
+            } else {
+                unexpected.push(line);
+            }
+        }
+    }
+    if required.is_empty() && unexpected.is_empty() {
+        return None;
+    }
+    Some(format!("原表单元格 `{}`（uncertainty_kind=`{}`）的数字行须与原表一致。缺少：{}。重复或不符：{}。",
+        cell_source(&cell, "source"), s(&cell["uncertainty_kind"]),
+        if required.is_empty() { "无".into() } else { required.join(" ") },
+        if unexpected.is_empty() { "无".into() } else { unexpected.join(" ") }))
 }
 
 /// Number fidelity (proposal §8.2 step 6): the numbers of an estimate, parameter, test or table
@@ -903,6 +919,13 @@ mod tests {
         assert!(table_evidence_issue(&part, &tables, &unknown).is_none());
         let wrong = unknown.replace("- 值：0.84。", "- 值：0.42。");
         assert!(table_evidence_issue(&part, &tables, &wrong).unwrap().contains("sections/s02.md:2"));
+        for extra in ["- 值：0.42。", "- 值：0.84。", "- 标准误：0.19。", "- 显著性：5% 水平。"] {
+            let contradictory = format!("{unknown}\n{extra}");
+            let issue = table_evidence_issue(&part, &tables, &contradictory).unwrap();
+            assert!(issue.contains("sections/s02.md:2") && issue.contains(extra), "{issue}");
+        }
+        let missing = unknown.replace("- 值：0.84。\n", "");
+        assert!(table_evidence_issue(&part, &tables, &missing).unwrap().contains("缺少：- 值：0.84。"));
         let context = setting_text(&json!({"parts": [part.clone()]}), "K/5|c",
             &|id| Ok(id.into()), Some(&tables)).unwrap();
         assert!(context.contains("sections/s02.md:2") && context.contains("unknown"), "{context}");

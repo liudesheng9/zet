@@ -44,6 +44,10 @@ switch -Regex ($flat) {
         exit 0
     }
     '^cited -Step apply' {
+        if ($env:CS_ZERO) {
+            Write-Output (ConvertTo-Json -Compress @{ ok = $true; rows = 0; disposition = 'no_bibliography' })
+            exit 0
+        }
         Write-Output (ConvertTo-Json -Compress @{ ok = $true; rows = 35; card = 'K/1|b' })
         exit 0
     }
@@ -279,16 +283,58 @@ $null = Step (@('-Step', 'list') + $common)
 Assert ((Get-Content -LiteralPath $env:CS_SCRIPTS -Raw).Trim() -eq (Split-Path $here -Parent)) "a step names its own folder as the tool's scripts folder"
 Remove-Item Env:CS_SCRIPTS
 
-# 4. A book with no reference list (rudin1976principles pilot, 2026-11-23): the Cited list settled with zero rows, so the
-# Cited Cards start answers no_list and plans nothing; a list with rows plans as before.
+# 4. A zero-row apply report must agree with the frozen Cited plan at list-finish and start.
 New-Item -ItemType Directory -Force (Join-Path $out 'cited') | Out-Null
-'{"schema_version":1,"kind":"cited_apply","ok":true,"applied":true,"rows":0,"list":null}' | Set-Content -LiteralPath (Join-Path $out 'cited\apply.json') -Encoding utf8
+$applyPath = Join-Path $out 'cited\apply.json'
+$planPath = Join-Path $out 'cited\plan.json'
+$sourceHash = 'a' * 64
+$planHash = 'b' * 64
+$scan = @{ checked = $true; candidate_lines = 0; source_sha256 = $sourceHash }
+$zeroPlan = @{ schema_version = 2; kind = 'cited_plan'; parts = @(); disposition = 'no_bibliography';
+    plan_hash = $planHash; source_sha256 = $sourceHash; bibliography_scan = $scan }
+$zeroApply = @{ schema_version = 1; kind = 'cited_apply'; ok = $true; applied = $true; rows = 0; list = $null;
+    plan_hash = $planHash; disposition = 'no_bibliography'; bibliography_scan = $scan.Clone() }
+function Assert-ZeroRefused([string]$Reason) {
+    foreach ($stepName in @('start', 'list-finish')) {
+        Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
+        $failedZero = Step (@('-Step', $stepName) + $common)
+        Assert-Line $failedZero "$stepName ($Reason)"
+        Assert ($failedZero.json.ok -eq $false) "$stepName refuses $Reason ($($failedZero.text))"
+        Assert (-not (Test-Path -LiteralPath $calls) -or
+            (Get-Content -LiteralPath $calls -Raw) -notmatch 'cited-cards -Step plan|ledger done') "$stepName stops before planning or completing the unit"
+    }
+}
+$env:CS_ZERO = '1'
+'{"schema_version":1,"kind":"cited_apply","ok":true,"applied":true,"rows":0}' | Set-Content -LiteralPath $applyPath -Encoding utf8
+Assert-ZeroRefused 'an apply report with no disposition'
+ConvertTo-Json -Depth 8 $zeroApply | Set-Content -LiteralPath $applyPath -Encoding utf8
+Assert-ZeroRefused 'a missing plan.json'
+ConvertTo-Json -Depth 8 $zeroPlan | Set-Content -LiteralPath $planPath -Encoding utf8
+$zeroApply.plan_hash = 'c' * 64
+ConvertTo-Json -Depth 8 $zeroApply | Set-Content -LiteralPath $applyPath -Encoding utf8
+Assert-ZeroRefused 'a mismatched plan_hash'
+$zeroApply.plan_hash = $planHash
+$zeroApply.bibliography_scan.source_sha256 = 'd' * 64
+ConvertTo-Json -Depth 8 $zeroApply | Set-Content -LiteralPath $applyPath -Encoding utf8
+Assert-ZeroRefused 'a mismatched source_sha256'
+$zeroApply.bibliography_scan.source_sha256 = $sourceHash
+ConvertTo-Json -Depth 8 $zeroApply | Set-Content -LiteralPath $applyPath -Encoding utf8
+$zeroPlan.bibliography_scan.checked = $false
+ConvertTo-Json -Depth 8 $zeroPlan | Set-Content -LiteralPath $planPath -Encoding utf8
+Assert-ZeroRefused 'an unchecked plan scan'
+$zeroPlan.bibliography_scan.checked = $true
+ConvertTo-Json -Depth 8 $zeroPlan | Set-Content -LiteralPath $planPath -Encoding utf8
+$settledNone = Step (@('-Step', 'list-finish') + $common)
+Assert-Line $settledNone 'list-finish (no bibliography)'
+Assert ($settledNone.json.ok -eq $true -and $settledNone.json.unit -eq 'done' -and
+    $settledNone.json.disposition -eq 'no_bibliography') "list-finish: matching plan and report settle zero rows ($($settledNone.text))"
+Remove-Item Env:CS_ZERO
 Remove-Item -LiteralPath $calls -ErrorAction SilentlyContinue
 $none = Step (@('-Step', 'start') + $common)
 Assert-Line $none 'start (no list)'
-Assert ($none.json.ok -eq $true -and $none.json.no_list -eq $true -and -not $none.json.jobs) "start: a settled list with zero rows answers no_list ($($none.text))"
+Assert ($none.json.ok -eq $true -and $none.json.no_list -eq $true -and -not $none.json.jobs) "start: a verified no_bibliography list answers no_list ($($none.text))"
 Assert (-not (Test-Path -LiteralPath $calls) -or (Get-Content -LiteralPath $calls -Raw) -notmatch 'cited-cards -Step plan') 'start: no Cited Card plan without a list'
-'{"schema_version":1,"kind":"cited_apply","ok":true,"applied":true,"rows":3,"list":"K/1|b"}' | Set-Content -LiteralPath (Join-Path $out 'cited\apply.json') -Encoding utf8
+'{"schema_version":1,"kind":"cited_apply","ok":true,"applied":true,"rows":3,"list":"K/1|b"}' | Set-Content -LiteralPath $applyPath -Encoding utf8
 $some = Step (@('-Step', 'start') + $common)
 Assert ($some.json.ok -eq $true -and -not $some.json.no_list) "start: a list with rows plans as before ($($some.text))"
 

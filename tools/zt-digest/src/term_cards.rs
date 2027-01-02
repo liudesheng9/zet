@@ -225,11 +225,7 @@ static CHAPTER_CITED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"第[0-9一
 static BOOK_NARRATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"本书|(作者|书中|同一小节)(说|称|认为|指出|提到|写|记|用|把|讲|谈|论|主张|强调)").unwrap()
 });
-static FORMULA: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\$[^$]*\$\$|\$[^$\n]+\$").unwrap());
-static SENTENCE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"{}|[。；！？]|[.;]\s", FORMULA.as_str())).unwrap()
-});
+static SENTENCE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[。；！？]|[.;]\s").unwrap());
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 /// The legacy term table's title prefix (`术语表：《…》的 N 个术语`).
 static LEGACY_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^术语表").unwrap());
@@ -2182,7 +2178,6 @@ fn math_safe_slice(text: &str, window: Range<usize>, focus: Option<Range<usize>>
     text.get(start..end).unwrap_or_default()
 }
 
-/// The formula spans of one text, exactly as written.
 /// A footnote marker of the book's Markdown (`$^{20}$`): scheiner2022baghdad's text holds thousands, and each one read as a
 /// formula made 263 of 501 Term jobs of a history book mathematical.
 static FOOTNOTE_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\${1,2}\s*(\{\s*\})?\s*\^\s*\{?([\d,\s-]+|[a-z])\}?\s*\${1,2}$").unwrap());
@@ -2197,19 +2192,22 @@ fn word_in_math(formula: &str) -> bool {
     plain && (letters.len() >= 4 || letters.iter().any(|c| !c.is_ascii()))
 }
 
+/// The formula spans of one text, exactly as written.
 pub(crate) fn formulas(text: &str) -> Vec<String> {
-    FORMULA
-        .find_iter(text)
-        .map(|found| found.as_str().trim().to_string())
+    zt_check::text::math_ranges(text)
+        .into_iter()
+        .map(|range| text[range].trim())
         .filter(|formula| formula.len() > 2 && !FOOTNOTE_MARK.is_match(formula) && !word_in_math(formula))
+        .map(str::to_owned)
         .collect()
 }
 
 /// Split prose without treating punctuation inside an equation as a sentence boundary.
 fn source_sentences(line: &str) -> impl Iterator<Item = &str> {
+    let math = zt_check::text::math_ranges(line);
     let mut start = 0;
-    SENTENCE_TOKEN.find_iter(line)
-        .filter(|token| !token.as_str().starts_with('$'))
+    SENTENCE_END.find_iter(line)
+        .filter(move |token| !math.iter().any(|range| range.contains(&token.start())))
         .map(|token| token.end())
         .chain(std::iter::once(line.len()))
         .map(move |end| {
@@ -3572,10 +3570,9 @@ fn assigned_row_ranges(mut rows: Vec<u64>) -> String {
 
 /// `-Step precheck`: the writer's exact SELF-CHECK (S27, #166, design 14.5). It runs the same
 /// `check_job` the deterministic `check` runs on the job's output file and prints the result the way
-/// every writer's check prints it: individual faults, a summary per term for advisory T4, then
-/// `faults: N`, the number of blocking lines. It writes nothing, so a writer can
-/// run it as many times as it needs before it replies. A run that prints no `faults:` line did not
-/// check, exactly as `zt-check`'s own contract says.
+/// every writer's check prints it. Individual faults and advisory T4 summaries come first, followed
+/// by a JSON line with the passing math rows' review bindings and the `faults: N` trailer. The
+/// trailer counts blocking faults and confirms the check ran. The step writes nothing.
 fn precheck_step(p: &Params) -> Result<i32> {
     let compiled = Compiled::load(p)?;
     let documents = compiled
@@ -3584,6 +3581,7 @@ fn precheck_step(p: &Params) -> Result<i32> {
         .map(|job| check_job(&compiled, job))
         .collect::<Result<Vec<_>>>()?;
     let mut lines: Vec<String> = Vec::new();
+    let mut review_bindings = Vec::new();
     let mut blocking: usize = 0;
     for CheckedJob { document, parse_error } in &documents {
         let job = pstr(document, "job");
@@ -3596,6 +3594,21 @@ fn precheck_step(p: &Params) -> Result<i32> {
         for term in terms {
             let row = term["row"].as_u64().unwrap_or(0);
             let address = format!("{job}/r{row:03}");
+            if term["status"] == "ok" && term["category"] == "math" {
+                let name = pstr(term, "term");
+                let draft_sha = pstr(term, "draft_sha256");
+                let render_sha = pstr(term, "render_sha256");
+                review_bindings.push(json!({
+                    "job": job,
+                    "row": row,
+                    "term": name,
+                    "promoted": term["promoted"],
+                    "binding": canon::hash_value(&review_binding(&compiled, &job, row, &name, &draft_sha, &render_sha)),
+                    "draft_sha256": draft_sha,
+                    "render_sha256": render_sha,
+                    "answer_stem": review_stem(&job, row, &draft_sha, &render_sha),
+                }));
+            }
             if parse_error.is_none()
                 && let Some(reason) = term["reason"].as_str().filter(|reason| !reason.is_empty())
             {
@@ -3653,6 +3666,7 @@ fn precheck_step(p: &Params) -> Result<i32> {
     for line in &lines {
         util::print_line(line)?;
     }
+    util::print_line(&canon::canonical_json(&json!({"review_bindings": review_bindings})))?;
     util::print_line(&format!("faults: {blocking}"))?;
     Ok(0)
 }
@@ -3851,7 +3865,7 @@ enum Answer {
     Verdict { ok: bool, faults: Vec<Value> },
 }
 
-fn read_answer(path: &str) -> Answer {
+fn read_answer(path: &str, binding: &str, draft_sha: &str, render_sha: &str) -> Answer {
     if !std::path::Path::new(path).is_file() {
         return Answer::Absent;
     }
@@ -3866,6 +3880,12 @@ fn read_answer(path: &str) -> Answer {
     let Some(object) = value.as_object() else {
         return Answer::Invalid("the answer is no JSON object".to_string());
     };
+    // Hash-named answers can omit these fields. Any explicit field must match the current row.
+    for (field, expected) in [("binding", binding), ("draft_sha256", draft_sha), ("render_sha256", render_sha)] {
+        if object.get(field).is_some_and(|value| value.as_str() != Some(expected)) {
+            return Answer::Invalid("review binding does not match current draft/render".to_string());
+        }
+    }
     let Some(ok) = object.get("ok").and_then(Value::as_bool) else {
         return Answer::Invalid("the answer has no `ok` boolean".to_string());
     };
@@ -3933,13 +3953,14 @@ fn review_of(
     let stem = review_stem(job, row, draft_sha, render_sha);
     let answer_path = ps::join(&compiled.answer_dir(), &format!("{stem}.json"));
     let request_path = ps::join(&compiled.request_dir(), &format!("{stem}.md"));
-    let answer = read_answer(&answer_path);
+    let binding = canon::hash_value(&review_binding(compiled, job, row, term, draft_sha, render_sha));
+    let answer = read_answer(&answer_path, &binding, draft_sha, render_sha);
     let stale = stale_answers(compiled, job, row, &stem);
     match answer {
         Answer::Absent => json!({
             "required": true,
             "status": if stale.is_empty() { "pending" } else { "stale" },
-            "binding": canon::hash_value(&review_binding(compiled, job, row, term, draft_sha, render_sha)),
+            "binding": binding,
             "stem": stem,
             "request": request_path,
             "answer": answer_path,
@@ -3950,7 +3971,7 @@ fn review_of(
             "required": true,
             "status": "invalid",
             "reason": reason,
-            "binding": canon::hash_value(&review_binding(compiled, job, row, term, draft_sha, render_sha)),
+            "binding": binding,
             "stem": stem,
             "request": request_path,
             "answer": answer_path,
@@ -3960,7 +3981,7 @@ fn review_of(
         Answer::Verdict { ok, faults } => json!({
             "required": true,
             "status": if ok { "approved" } else { "refused" },
-            "binding": canon::hash_value(&review_binding(compiled, job, row, term, draft_sha, render_sha)),
+            "binding": binding,
             "stem": stem,
             "request": request_path,
             "answer": answer_path,
@@ -5072,6 +5093,28 @@ mod tests {
         let mut economics = vec![classified("math")];
         no_math_in_a_history_book("econ", &mut economics);
         assert_eq!(economics[0].classification.kind, "math");
+    }
+
+    #[test]
+    fn formula_scanning_distinguishes_math_from_currency_and_code() {
+        let mixed = r"价格为 \$100,000 或 \$7,500–\$9,999/月。注 $^{20}$。词 $bakkā'ūn$。代码 `$ignored=1$`。有 $x + y = 1$ 与 $$y = ax + b$$。";
+        assert_eq!(formulas(mixed), ["$x + y = 1$", "$$y = ax + b$$"]);
+        assert!(formulas(r"价格为 $100,000，字面美元符号是 \$。").is_empty());
+    }
+
+    #[test]
+    fn source_sentences_split_currency_prose_and_preserve_math_punctuation() {
+        let source = r"收入为 \$7,500–\$9,999/月；关系 $x=1; y=2。z=3$ 成立. 又有 $$a=1; b=2$$。";
+        assert_eq!(source_sentences(source).collect::<Vec<_>>(), [
+            r"收入为 \$7,500–\$9,999/月；",
+            "关系 $x=1; y=2。z=3$ 成立.",
+            "又有 $$a=1; b=2$$。",
+        ]);
+        let source = r"收入为 $100,000。字面符号是 \$。";
+        assert_eq!(source_sentences(source).collect::<Vec<_>>(), [
+            "收入为 $100,000。",
+            r"字面符号是 \$。",
+        ]);
     }
 
     #[test]
@@ -6501,6 +6544,77 @@ mod tests {
         let readiness = s19_readiness(&compiled);
         assert_eq!(readiness["terms"][0]["status"], "needs_review");
         assert_eq!(readiness["terms"][0]["review"]["required"], true);
+    }
+
+    #[test]
+    fn precheck_and_verdicts_bind_the_passing_promoted_row_within_a_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let compiled = s19_compiled(dir.path(), vec![
+            s19_row(1, "均衡", "t001", "concept"),
+            s19_row(2, "剩余控制权", "t001", "concept"),
+        ]);
+        let staging = dir.path().to_str().unwrap();
+        let precheck = || {
+            let capture = util::begin_capture(8192);
+            precheck_step(&s19_params("precheck", staging)).unwrap();
+            let output = capture.finish();
+            assert_eq!(output.stdout.lines().last(), Some("faults: 0"), "{}", output.stdout);
+            let summary = output.last_json.unwrap();
+            let bindings = summary["review_bindings"].as_array().unwrap();
+            assert_eq!(bindings.len(), 1, "{summary}");
+            bindings[0].clone()
+        };
+        let mut math = s19_math_draft();
+        let mut sibling = s19_concept_draft("剩余控制权", "均衡");
+        s19_write_output(&compiled, "t001", &[math.clone(), sibling.clone()]);
+        let original = precheck();
+        assert_eq!(original["promoted"], true);
+        assert_eq!(original["row"], 1);
+
+        let check = s19_params("check", staging);
+        check_step(&check).unwrap();
+        assert_eq!(s19_readiness(&compiled)["terms"][0]["review"]["binding"], original["binding"]);
+        let answer_path = |row: &Value| ps::join(&compiled.answer_dir(), &format!("{}.json", pstr(row, "answer_stem")));
+        let verdict = json!({"ok": true, "binding": original["binding"]});
+        util::write_atomic(answer_path(&original), &verdict.to_string()).unwrap();
+
+        sibling["explanation"][0] = json!("这个词指决定资产用途的权利。");
+        s19_write_output(&compiled, "t001", &[math.clone(), sibling.clone()]);
+        assert_eq!(precheck(), original);
+        check_step(&check).unwrap();
+        assert_eq!(s19_readiness(&compiled)["terms"][0]["review"]["status"], "approved");
+
+        math["explanation"][2] = json!("均衡不等于社会最优。");
+        s19_write_output(&compiled, "t001", &[math, sibling]);
+        let changed = precheck();
+        assert_ne!(original["binding"], changed["binding"]);
+        assert_ne!(original["answer_stem"], changed["answer_stem"]);
+        util::write_atomic(answer_path(&changed), &verdict.to_string()).unwrap();
+        check_step(&check).unwrap();
+        let ready = s19_readiness(&compiled);
+        assert_eq!(ready["terms"][0]["review"]["status"], "invalid");
+        assert_eq!(ready["terms"][0]["review"]["reason"], "review binding does not match current draft/render");
+    }
+
+    #[test]
+    fn verdict_checks_each_explicit_hash_and_accepts_hash_named_legacy_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = review_stem("t001", 1, "12345678-draft", "87654321-render");
+        let path = dir.path().join(format!("{stem}.json"));
+        let read = |verdict: &Value| {
+            util::write_atomic(&path, &verdict.to_string()).unwrap();
+            read_answer(path.to_str().unwrap(), "current", "12345678-draft", "87654321-render")
+        };
+        let complete = json!({"ok": true, "binding": "current", "draft_sha256": "12345678-draft", "render_sha256": "87654321-render"});
+        for verdict in [json!({"ok": true}), complete.clone()] {
+            assert!(matches!(read(&verdict), Answer::Verdict { ok: true, .. }), "{verdict}");
+        }
+        for field in ["binding", "draft_sha256", "render_sha256"] {
+            let mut verdict = complete.clone();
+            verdict[field] = json!("stale");
+            assert!(matches!(read(&verdict), Answer::Invalid(reason)
+                if reason == "review binding does not match current draft/render"), "{verdict}");
+        }
     }
 
     #[test]

@@ -124,6 +124,33 @@ function Review-Job($j) {
     $j
 }
 
+function Read-Verdict([string]$Path) {
+    try { Get-Content -LiteralPath $Path -Raw -Encoding utf8 | ConvertFrom-Json }
+    catch { $null }
+}
+
+function Test-VerdictBinding($Verdict, $Job, [string]$Writer, [switch]$RequireBinding) {
+    if ($RequireBinding -and -not $Verdict.binding -and
+        (-not $Verdict.draft_sha256 -or -not $Verdict.render_sha256)) { return $false }
+    if ($Verdict.PSObject.Properties['binding'] -and
+        ($Verdict.binding -isnot [string] -or -not $Job.binding -or $Verdict.binding -cne $Job.binding)) { return $false }
+    $checked = $null
+    foreach ($field in @('draft_sha256', 'render_sha256')) {
+        if (-not $Verdict.PSObject.Properties[$field]) { continue }
+        $expected = $Job.$field
+        if (-not $expected) {
+            if (-not $checked) {
+                # review-plan validates the check file for the current writer output.
+                $check = Read-Verdict (Join-Path $Work "check\$Writer.json")
+                $checked = $check.terms | Where-Object { $_.row -eq $Job.row } | Select-Object -First 1
+            }
+            $expected = $checked.$field
+        }
+        if (-not $expected -or $Verdict.$field -isnot [string] -or $Verdict.$field -cne $expected) { return $false }
+    }
+    return $true
+}
+
 switch ($Step) {
     'start' {
         # A start begins the branch: release any Term-card claim a stopped run held in one command.
@@ -206,11 +233,12 @@ switch ($Step) {
         $reviewText = Join-Path $PSScriptRoot 'dsh-term-review-instructions.zh.md'
         $reviewCopy = Join-Path $Work 'dsh-term-review-instructions.zh.md'
         if (Test-Path -LiteralPath $reviewText) { Copy-Item -LiteralPath $reviewText -Destination $reviewCopy -Force }
+        $verdictRule = '通过时写 {"ok":true,"binding":"…"}。从最终自查的 review_bindings 中按任务 ID 和术语表行号复制 binding。拒绝时写 {"ok":false,"faults":[{"where":"…","what":"…","fix":"…"}]}。'
         # Each concept message names its own verdict files. The first promotion in the conversation loads the review instructions.
         $promote = {
             param($j)
             $verdicts = @(@($j.rows) | ForEach-Object { Join-Path $answersDir ('{0}-r{1:D3}-self.json' -f $j.id, [int]$_) })
-            $j | Add-Member -Force prompt ("$($j.prompt)" + ' 如果你把其中某个术语提升为数学概念：写完并自查通过后，仅在本对话首次提升时读取一次审查与修正说明 ' + $reviewCopy + '。后续提升沿用已读的说明。按说明像独立审查者那样核对并修正这个术语，再运行自查直到通过，然后把审查结论写入它对应的文件（按术语表行号：' + ($verdicts -join '、') + '；通过：{"ok":true}；不通过：{"ok":false,"faults":[{"where":"…","what":"…","fix":"…"}]}）。没有提升的术语不写结论文件。')
+            $j | Add-Member -Force prompt ("$($j.prompt)" + ' 如果你把其中某个术语提升为数学概念：写完并自查通过后，仅在本对话首次提升时读取一次审查与修正说明 ' + $reviewCopy + '。后续提升沿用已读的说明。按说明像独立审查者那样核对并修正这个术语，再运行自查直到通过。按术语表行号写入对应的结论文件 ' + ($verdicts -join '、') + '。' + $verdictRule + '没有提升的术语不写结论文件。')
             $j | Add-Member -Force verdicts $verdicts
         }
         foreach ($j in @($writerJobs | Where-Object { $_.kind -ne 'math' })) {
@@ -221,7 +249,7 @@ switch ($Step) {
             $verdicts = @(@($j.rows) | ForEach-Object { Join-Path $answersDir ('{0}-r{1:D3}-self.json' -f $j.id, [int]$_) })
             $files = @($j.files)
             $j | Add-Member -Force files (@($files[0], $reviewCopy) + @($files | Select-Object -Skip 1))
-            $j | Add-Member -Force prompt ('按共享说明和任务文件写好本组术语的 JSON 草稿，运行任务文件里的自查直到通过。然后按审查与修正说明，像一位独立审查者那样逐项核对你自己的草稿（对照原文小节），把错误直接改在草稿文件里，再运行自查直到通过。最后把审查结论写入 ' + ($verdicts -join '、') + '（每个数学术语一个文件；通过：{"ok":true}；不通过：{"ok":false,"faults":[{"where":"…","what":"…","fix":"…"}]}）。只写任务文件指定的输出文件和这些结论文件，最后只回复一行 JSON。')
+            $j | Add-Member -Force prompt ('按共享说明和任务文件写好本组术语的 JSON 草稿，运行任务文件里的自查直到通过。然后按审查与修正说明，像一位独立审查者那样逐项核对你自己的草稿（对照原文小节），把错误直接改在草稿文件里，再运行自查直到通过。每个数学术语的结论文件为 ' + ($verdicts -join '、') + '。' + $verdictRule + '只写任务文件指定的输出文件和这些结论文件，最后只回复一行 JSON。')
             $j | Add-Member -Force verdicts $verdicts
         }
         $reviewJobs = @()
@@ -253,24 +281,29 @@ switch ($Step) {
     }
     'finish' {
         Run @('term-cards', '-Step', 'check', '-Staging', $Out) | Out-Null
-        # The combined job's verdict is bound to the draft it left: when its fix changed the draft, the review the
-        # current draft needs has no answer yet, and the job's own `ok` answer of this round is that answer. After
-        # the start no one but that job changes the draft, so an answer written after this round's job list
-        # (drive\jobs.json, v10) binds, even when the job touched the draft again afterwards (live 2026-10-26,
-        # acemoglu2025nobel row 15); an answer from before this round is never carried over.
+        # The current row binding survives edits to siblings in the same draft file.
+        # Rebinding requires an explicit row identity and a verdict from this round.
         $round = Get-Item -LiteralPath (Join-Path $Drive 'jobs.json') -ErrorAction SilentlyContinue
         $rp = Run @('term-cards', '-Step', 'review-plan', '-Staging', $Out)
         $answersDir = Join-Path $Work 'review\answers'
         $bound = 0
         foreach ($j in @($rp.json.jobs | Where-Object { $_.delete_after_collect -eq $true -and $_.answer })) {
-            if (Test-Path -LiteralPath $j.answer) { continue }
+            $writer = "$($j.id)" -replace '-r\d+-review$', ''
+            if (Test-Path -LiteralPath $j.answer) {
+                $current = Read-Verdict $j.answer
+                if ($current -and $current.ok -is [bool] -and $current.ok -eq $true -and
+                    (Test-VerdictBinding $current $j $writer)) { continue }
+                # The native check leaves an invalid current answer pending for review.
+            }
             $stem = [IO.Path]::GetFileNameWithoutExtension("$($j.answer)")
             $prefix = $stem -replace '^(.+-r\d+-).*$', '$1'
             $old = @(Get-ChildItem -LiteralPath $answersDir -Filter "$prefix*.json" -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -ne $stem } | Sort-Object LastWriteTime -Descending) | Select-Object -First 1
             if (-not $old -or -not $round -or $old.LastWriteTime -lt $round.LastWriteTime) { continue }
-            $verdict = $null
-            try { $verdict = Get-Content -LiteralPath $old.FullName -Raw -Encoding utf8 | ConvertFrom-Json } catch { $verdict = $null }
-            if ($verdict -and $verdict.ok -eq $true) { Copy-Item -LiteralPath $old.FullName -Destination $j.answer; $bound++ }
+            $verdict = Read-Verdict $old.FullName
+            if (-not $verdict -or $verdict.ok -isnot [bool] -or $verdict.ok -ne $true -or
+                -not (Test-VerdictBinding $verdict $j $writer -RequireBinding)) { continue }
+            Copy-Item -LiteralPath $old.FullName -Destination $j.answer -Force
+            $bound++
         }
         if ($bound) { Run @('term-cards', '-Step', 'check', '-Staging', $Out) | Out-Null }
         $done = @(); $failed = @(); $late = @(); $retried = @(); $retryCandidates = @(); $retryBlocked = @()

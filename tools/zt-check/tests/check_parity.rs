@@ -134,6 +134,28 @@ fn the_executable_states_the_library_version() {
     assert_eq!(lines, [format!("zt-check {}", zt_check::VERSION)]);
 }
 
+#[test]
+fn the_executable_states_the_library_capability_contract() {
+    use zt_check::contract::{APPLICABILITY_VERSION, DIAGNOSTIC_SCHEMA, RULE_VERSION, version_json};
+
+    let expected = serde_json::json!({
+        "checker": zt_check::VERSION,
+        "rule_version": RULE_VERSION,
+        "diagnostic_schema": DIAGNOSTIC_SCHEMA,
+        "applicability_version": APPLICABILITY_VERSION,
+        "capabilities": {"term_links": true, "term_cards": true},
+    });
+    for flag in ["--version-json", "--VeRsIoN-JsOn"] {
+        let (lines, code) = binary_run(&[flag]);
+        assert_eq!(code, 0, "{flag}: {lines:#?}");
+        assert_eq!(lines.len(), 1);
+        let value: Value = serde_json::from_str(&lines[0]).expect("version answer is JSON");
+        assert_eq!(value, expected);
+        assert_eq!(value, version_json());
+        assert_eq!(lines[0], serde_json::to_string(&value).unwrap());
+    }
+}
+
 /// S02 (#144): a draft bundle that carries both versions prints the same ordered
 /// report through the executable and the library adapter. The retained faults
 /// are advice, the duplicate occurrence is gone, and the two newly applicable

@@ -14,6 +14,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
+pub(super) const PARSER_VERSION: u64 = 2;
+
 // A caption: 表 2, Table 3.1, A1, or a Roman numeral (表 VI, autor2004will).
 static CAPTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:\*\*)?(表|Table)\s*([A-Za-z]?\d+(?:[.\-]\d+)*[A-Za-z]?|[A-Z]?[IVXLCDM]+)(?:\b|[：:])").unwrap()
@@ -60,8 +62,8 @@ static LEVEL_PERCENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d*\.?\d+
 static LETTER_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\s*(?:[,，、]\s*(?:and\s+)?|and\s+|和\s*)\s*").unwrap()
 });
-static T_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"t\s*(统计量|值|比率)|\bt[- ]?(?:stat|ratio)\b|\bt[- ]statistics?\b|\bt[- ]stats\b").unwrap());
-static Z_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"z\s*(统计量|值)|\bz[- ]?(?:stat|stats|statistic|statistics)\b").unwrap());
+static T_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"t\s*(统计量|值|比率)|\bt[- ]?(?:stats?|statistics?|ratio|values?)\b").unwrap());
+static Z_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"z\s*(统计量|值)|\bz[- ]?(?:stats?|statistics?|values?)\b").unwrap());
 static CONFIDENCE_INTERVAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"置信区间|\bconfidence intervals?\b").unwrap());
 static STANDARD_ERROR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"标准误|\bstandard errors?\b|\bstd\.?\s*err\b|\bs\.?e\.?\b").unwrap());
 static P_STAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bp[- ]?values?\b|p\s*值").unwrap());
@@ -78,7 +80,7 @@ static BARE_SE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^\s*[\(\[]?\s*([-−–]?\s*{NUMBER_MAGNITUDE})\s*[\)\]]?\s*$")).unwrap()
 });
 static STAT_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:(?:bootstrap(?:ped)?|robust|clustered|asymptotic)\s+)?(?:standard\s+errors?|std\.?\s*err\.?s?|s\.?e\.?s?|标准误|自助法标准误|稳健标准误|t|z|[tz][- ]?stat(?:istic)?s?|[tz]\s*(?:统计量|值)|p[- ]?values?|p\s*值|(?:\d+%\s*)?confidence intervals?|(?:\d+%\s*)?置信区间)(?:\s*[\(（][^\)）]*[\)）])?\s*$").unwrap()
+    Regex::new(r"(?i)^\s*(?:(?:bootstrap(?:ped)?|robust|clustered|asymptotic)\s+)?(?:standard\s+errors?|std\.?\s*err\.?s?|s\.?e\.?s?|标准误|自助法标准误|稳健标准误|t|z|[tz][- ]?(?:stat(?:istic)?s?|values?)|[tz]\s*(?:统计量|值)|p[- ]?values?|p\s*值|(?:\d+%\s*)?confidence intervals?|(?:\d+%\s*)?置信区间)(?:\s*[\(（][^\)）]*[\)）])?\s*$").unwrap()
 });
 // Scan the entire digit run before deciding whether its commas group thousands.
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
@@ -418,9 +420,15 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
             .skip_while(|&k| lines[k].trim().is_empty())
             .take_while(|&k| !lines[k].trim().is_empty() && !CAPTION.is_match(lines[k]))
             .last().unwrap_or(at);
-        let prose_start = paragraph_start(caption_at.unwrap_or(i));
+        let mut prose_start = paragraph_start(i);
+        if prose_start == i && let Some(caption_at) = caption_at {
+            prose_start = paragraph_start(caption_at);
+        }
         let pre_lines: Vec<_> = above.iter().copied().rev()
-            .filter(|&k| caption_at != Some(k) && !lines[k].trim().is_empty())
+            .filter(|&k| {
+                let line = lines[k].trim();
+                caption_at != Some(k) && !line.is_empty() && !line.starts_with("<!--")
+            })
             .filter(|&k| match CAPTION.captures(lines[k]) {
                 // Explanatory prose can begin with the same table number as the caption.
                 Some(reference) => table_label(&reference[2]) == table_label(&label) && is_table_note(lines[k]),
@@ -439,9 +447,31 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
             })
         }).count() };
         let remaining = &rows[title_count..];
-        let head_count = title_count + remaining.iter().position(|row| is_data_row(row)).unwrap_or_else(|| {
+        let year_heading = |label: &str| matches!(norm(label).as_str(), "year" | "years" | "年" | "年份" | "年度");
+        let mut year_row = None;
+        let first_data = remaining.iter().enumerate().position(|(r, row)| {
+            let has_year_heading = year_heading(row.first().map_or("", grid_text))
+                || r.checked_sub(1).is_some_and(|prior| {
+                    remaining[prior].iter().skip(1).any(|cell| year_heading(grid_text(cell)))
+                });
+            if !has_year_heading {
+                return is_data_row(row);
+            }
+            let fields = row.iter().skip(1).map(grid_text).filter(|text| !text.is_empty()).collect::<Vec<_>>();
+            // A lower group header can follow the actual year labels.
+            if fields.len() > 1 && fields.iter().all(|text| {
+                text.len() == 4 && text.parse::<u16>().is_ok_and(|year| (1000..=2999).contains(&year))
+            }) {
+                year_row = Some(r);
+                false
+            } else {
+                is_data_row(row)
+            }
+        });
+        let head_count = title_count + first_data.unwrap_or_else(|| {
             remaining.iter().take_while(|row| row.iter().flatten().any(|cell| cell.heading)).count()
                 .max(usize::from(!remaining.is_empty()))
+                .max(year_row.map_or(0, |r| r + 1))
         });
         let titles = rows[..title_count].iter().map(|row| grid_text(&row[0])).collect::<Vec<_>>();
         let paths: Vec<Vec<&str>> = (0..width).map(|col| {
@@ -483,7 +513,10 @@ pub(crate) fn extract(text: &str, file: &str) -> Vec<Value> {
             "notes_line": notes_line,
             "notes_end_line": notes_end_line,
             "titles": titles,
-            "header": paths.iter().skip(1).map(|p| p.last().copied().unwrap_or("")).collect::<Vec<_>>(),
+            "header": paths.iter().enumerate().skip(1).map(|(col, path)| {
+                year_row.map(|r| grid_text(&remaining[r][col])).filter(|year| !year.is_empty())
+                    .or_else(|| path.last().copied()).unwrap_or("")
+            }).collect::<Vec<_>>(),
             "header_paths": paths.iter().skip(1).collect::<Vec<_>>(),
             "grid": grid,
             "rows": body,
@@ -680,6 +713,19 @@ fn paren_kind(notes: &str, delimiter: char) -> &'static str {
     uncertainty_convention(notes, delimiter).0
 }
 
+fn statistic_kind(label: &str) -> &'static str {
+    let label = label.to_lowercase();
+    let heading = label.split(['(', '（']).next().unwrap_or_default().trim();
+    match heading {
+        _ if heading == "t" || T_STAT.is_match(heading) => "t",
+        _ if heading == "z" || Z_STAT.is_match(heading) => "z",
+        _ if STANDARD_ERROR.is_match(heading) => "se",
+        _ if CONFIDENCE_INTERVAL.is_match(heading) => "ci",
+        _ if P_STAT.is_match(heading) => "p",
+        _ => "unknown",
+    }
+}
+
 fn uncertainty_convention(notes: &str, delimiter: char) -> (&'static str, bool) {
     let lower = plain_note(notes).to_lowercase();
     let mut scoped = Vec::new();
@@ -774,10 +820,12 @@ fn read_cell(found: &Value, r: usize, c: usize) -> Value {
     let mut uncertainty_source = (r, c);
     let mut unparsed_uncertainty = false;
     let mut uncertainty = parsed.as_ref().and_then(|p| p.name("uncertainty")).and_then(|m| parenthetical(m.as_str()));
-    // An unlabeled row below the coefficient can hold either a statistic or an interval.
-    if uncertainty.is_none()
+    // An explicit statistic label takes precedence over the table's general note.
+    let mut row_kind = None;
+    if parsed.is_some() && uncertainty.is_none()
         && let Some(next) = rows.get(r + 1)
-        && (next["label"].as_str().unwrap_or_default().trim().is_empty()
+        && let label = next["label"].as_str().unwrap_or_default().trim()
+        && (STAT_HEADER.is_match(label) || label.is_empty()
             || row_label_origin(found, next).is_some_and(|origin| rows[r]["source"]["row_index"] == origin))
         && let Some(below) = next["cells"].get(c).and_then(Value::as_str)
     {
@@ -785,6 +833,9 @@ fn read_cell(found: &Value, r: usize, c: usize) -> Value {
         if uncertainty.is_some() || below.trim_start().starts_with(['(', '[']) {
             uncertainty_source = (r + 1, c);
             unparsed_uncertainty = uncertainty.is_none();
+            if STAT_HEADER.is_match(label) {
+                row_kind = Some(statistic_kind(label));
+            }
         }
     }
     // An adjacent statistic column belongs to the estimate only within its header group.
@@ -793,7 +844,8 @@ fn read_cell(found: &Value, r: usize, c: usize) -> Value {
     let (se, mut kind, ambiguous) = if let Some((value, shape)) = uncertainty {
         let (kind, ambiguous) = match shape {
             UncertaintyShape::Interval => ("ci", false),
-            UncertaintyShape::Scalar(delimiter) => uncertainty_convention(&notes, delimiter),
+            UncertaintyShape::Scalar(delimiter) => row_kind.map_or_else(
+                || uncertainty_convention(&notes, delimiter), |kind| (kind, false)),
         };
         (Some(value), kind, ambiguous)
     } else if let Some(next_head) = found["header"].get(c + 1).and_then(Value::as_str)
@@ -804,11 +856,7 @@ fn read_cell(found: &Value, r: usize, c: usize) -> Value {
         && !adj.trim().is_empty()
     {
         uncertainty_source = (r, c + 1);
-        let header = next_head.to_lowercase();
-        let kind = if header == "t" || header.starts_with("t(") { "t" }
-            else if header == "z" || header.starts_with("z(") { "z" }
-            else if CONFIDENCE_INTERVAL.is_match(&header) { "ci" }
-            else { paren_kind(next_head, '(') };
+        let kind = statistic_kind(next_head);
         let value = if kind == "ci" {
             parenthetical(adj).and_then(|(value, shape)| matches!(shape, UncertaintyShape::Interval).then_some(value))
         } else {
@@ -919,6 +967,63 @@ mod tests {
         assert_eq!(estimate["source"]["row_index"], 1);
         assert_eq!(estimate["uncertainty_source"]["row_index"], 2);
         assert_eq!(estimate["uncertainty_kind"], "se");
+    }
+
+    #[test]
+    fn kahneman_table_2_uses_labeled_t_values_even_when_the_note_mentions_standard_errors() {
+        let raw = r#"表 2. 生活评价与情绪福祉收入饱和的检验
+
+<table><tr><td></td><td>Positive affect</td><td>Blue affect</td><td>Stress</td><td>Ladder</td></tr><tr><td>Top vs. second</td><td>0.0035</td><td>0.0013</td><td>0.0055</td><td>0.2264</td></tr><tr><td>t value</td><td>(1.9)</td><td>(0.6)</td><td>(1.5)</td><td>(19.4)</td></tr><tr><td>Second vs. third</td><td>0.0082</td><td>-0.0131</td><td>0.0016</td><td>0.2268</td></tr><tr><td>t value</td><td>(4.4)</td><td>(5.7)</td><td>(0.4)</td><td>(19.7)</td></tr><tr><td colspan="5">Observations</td></tr><tr><td>Top group</td><td>72,744</td><td>73,104</td><td>73,109</td><td>73,068</td></tr><tr><td>Second group</td><td>40,136</td><td>40,291</td><td>40,301</td><td>40,283</td></tr><tr><td>Third group</td><td>88,887</td><td>89,278</td><td>89,290</td><td>89,245</td></tr></table>
+
+所报告的系数为两个指定收入类别之间平均结果变量的差异。最高类别为 >\$10,000/月，第二类别为 \$7,500–\$9,999/月，第三类别为 \$5,000–\$7,499/月。标准误经邮政编码内的空间聚类修正。"#;
+        let tables = json!({"tables": extract(raw, "sections/s02.md")});
+        let estimate = cell(&tables, "2", "Top vs. second", "Positive affect").unwrap();
+        assert_eq!(estimate["value"], "0.0035");
+        assert_eq!(estimate["se"], "1.9");
+        assert_eq!(estimate["uncertainty_kind"], "t");
+        assert_eq!(estimate["uncertainty_source"]["row_index"], 2);
+        assert_eq!(tables["tables"][0]["grid"][2][1]["text"], "(1.9)");
+    }
+
+    #[test]
+    fn labeled_uncertainty_rows_name_their_printed_statistic() {
+        for (label, kind) in [
+            ("t-stat", "t"), ("t-statistic", "t"), ("SE", "se"), ("Std. Err.", "se"),
+            ("z value", "z"), ("p value", "p"), ("t 值", "t"), ("标准误", "se"),
+        ] {
+            let raw = format!("表 2\n| Variable | A |\n| --- | --- |\n| X | 0.42 |\n| {label} | (0.19) |");
+            let tables = json!({"tables": extract(&raw, "sections/s02.md")});
+            let estimate = cell(&tables, "2", "X", "A").unwrap();
+            assert_eq!(estimate["se"], "0.19", "{label}");
+            assert_eq!(estimate["uncertainty_kind"], kind, "{label}");
+        }
+    }
+
+    #[test]
+    fn rajan_table_9_keeps_year_headers_and_the_pre_table_scale_and_error_note() {
+        let raw = r#"<!-- PDF page 30 -->
+
+表 9
+
+金融发展与开放度的时间演变
+
+每次回归的被解释变量为金融发展衡量指标（股票市场总市值占 GDP 比率和每百万居民公司数量）。解释变量为常数项（系数未报告）、工业化指标（系数未报告）以及该工业化指标与开放度的交互项（唯一报告的系数）。1913—1980 年期间的工业化指标为 Bairoch（1982）工业化指数，1981—1997 年期间为《世界发展指标》报告的按购买力平价（PPP）美元计的人均 GDP 对数。人均工业化指数与开放度交互项的系数估计值及相应标准误均乘以 1,000。括号内为标准误。加粗系数表示在 10% 水平上统计显著异于零。
+
+<table><tr><td rowspan="2">Dependent variable</td><td colspan="9">Year</td></tr><tr><td>1913</td><td>1929</td><td>1938</td><td>1950</td><td>1960</td><td>1970</td><td>1980</td><td>1981</td><td>1997</td></tr><tr><td></td><td colspan="7">Coefficient of Interaction Term(Demand = Index of Industrialization)</td><td colspan="2">Coefficient of Interaction Term(Demand = Log Per Capita GDP)</td></tr><tr><td>Equity market capitalization to GDP</td><td>4.76(2.03)</td><td>7.02(4.94)</td><td>5.53(14.25)</td><td>1.76(3.19)</td><td>-1.90(2.85)</td><td>-1.39(2.28)</td><td>-0.65(0.89)</td><td>0.036(0.05)</td><td>0.046(0.01)</td></tr><tr><td>Adjusted \( R^2 \)</td><td>0.45</td><td>0.13</td><td>-0.14</td><td>-0.07</td><td>-0.14</td><td>-0.13</td><td>-0.09</td><td>0.56</td><td>0.46</td></tr><tr><td>N</td><td>18</td><td>10</td><td>12</td><td>13</td><td>13</td><td>16</td><td>18</td><td>45</td><td>45</td></tr><tr><td>Number of Companies per Million</td><td>924.1(138.1)</td><td>1741.7(531.6)</td><td>1627.5(675.8)</td><td>552.3(388.5)</td><td>190.6(181.9)</td><td>128.5(63.8)</td><td>35.7(68.3)</td><td>1.78(0.72)</td><td>2.71(0.53)</td></tr><tr><td>Adjusted \( R^2 \)</td><td>0.74</td><td>0.45</td><td>0.26</td><td>0.00</td><td>-0.07</td><td>0.17</td><td>-0.06</td><td>0.21</td><td>0.53</td></tr><tr><td>N</td><td>18</td><td>12</td><td>12</td><td>15</td><td>14</td><td>15</td><td>18</td><td>49</td><td>49</td></tr></table>"#;
+        let tables = json!({"tables": extract(raw, "sections/s14.md")});
+        let table = &tables["tables"][0];
+        assert_eq!(table["header"], json!(["1913", "1929", "1938", "1950", "1960", "1970", "1980", "1981", "1997"]));
+        assert_eq!(table["rows"][0]["label"], "Equity market capitalization to GDP");
+        let note = raw.lines().nth(6).unwrap();
+        assert_eq!(table["pre_notes"], note);
+        assert!(note.contains("均乘以 1,000。括号内为标准误。"));
+        assert_eq!(table["pre_notes_line"], 7);
+        let estimate = cell(&tables, "9", "Equity market capitalization to GDP", "1913").unwrap();
+        assert_eq!(estimate["text"], "4.76(2.03)");
+        assert_eq!(estimate["value"], "4.76");
+        assert_eq!(estimate["se"], "2.03");
+        assert_eq!(estimate["uncertainty_kind"], "se");
+        assert_eq!(estimate["unresolved"], false);
     }
 
     #[test]

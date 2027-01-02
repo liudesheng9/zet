@@ -199,6 +199,50 @@ pub(super) fn bridge_schema(value: &Value) -> bool {
     !ne_one(&value["schema"]) || value["schema"].as_u64() == Some(2)
 }
 
+fn pointer_field<'a>(pointer: &'a Value, name: &str) -> Result<&'a str> {
+    match pointer.get(name) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(value)) => Ok(value),
+        _ => Err(refuse(format!("invalid Bridge current.json {name}"))),
+    }
+}
+
+/// Resolve the active plan and report for both Bridge and ledger adoption.
+pub(crate) fn current_artifact_paths(work: &Path, pointer: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
+    if !pointer.is_object() {
+        return Err(refuse("invalid Bridge current.json"));
+    }
+    let plan_path = pointer_field(pointer, "plan_path")?;
+    let report_path = pointer_field(pointer, "report_path")?;
+    let report_id = pointer_field(pointer, "report_id")?;
+    let legacy_plan = plan_path.is_empty();
+    let legacy_report = report_path.is_empty() && !report_id.is_empty();
+    let plan = work.join(if legacy_plan { "plan.json" } else { plan_path });
+    let report = if legacy_report {
+        Some(work.join("proposals.json"))
+    } else {
+        // A plan-only pointer can coexist with a stale root report.
+        (!report_path.is_empty()).then(|| work.join(report_path))
+    };
+    let incomplete = || refuse("Bridge current.json refers to an incomplete generation");
+    if !plan.is_file() || report.as_ref().is_some_and(|path| !path.is_file()) {
+        return Err(incomplete());
+    }
+    // A fallback is valid only when the selected artifacts belong to a legacy generation.
+    if legacy_plan || legacy_report {
+        if pointer["schema"] == 2 {
+            return Err(incomplete());
+        }
+        for path in std::iter::once(&plan).chain(report.iter()) {
+            let artifact = canon::read_json(&path.display().to_string())?;
+            if artifact["schema"] != 1 {
+                return Err(incomplete());
+            }
+        }
+    }
+    Ok((plan, report))
+}
+
 /// Resolve compact evidence at the point of use, leaving the fingerprinted JSON untouched.
 fn frozen_model<'a>(artifact: &'a Value, card: &'a Value) -> &'a Value {
     if artifact["schema"] == 2 {
@@ -2008,33 +2052,13 @@ impl Bridge {
     }
 
     fn bind_current_paths(&mut self) -> Result<()> {
-        let current = self.current.as_object().ok_or_else(|| refuse("invalid Bridge current.json"))?;
-        let field = |name: &str| match current.get(name) {
-            None | Some(Value::Null) => Ok(""),
-            Some(Value::String(value)) => Ok(value.as_str()),
-            _ => Err(refuse(format!("invalid Bridge current.json {name}"))),
-        };
         let work = Path::new(&self.work);
-        let resolve = |raw: &str| {
-            let path = Path::new(raw);
-            if path.is_absolute() { path.to_path_buf() } else { work.join(path) }
-        };
-        let plan_path = field("plan_path")?;
-        let report_path = field("report_path")?;
-        let report_id = field("report_id")?;
-        let state_path = field("state_path")?;
-        let plan = resolve(plan_path);
-        let report = (!report_path.is_empty()).then(|| resolve(report_path));
-        if plan_path.is_empty() || !plan.is_file()
-            || report.as_ref().is_some_and(|path| !path.is_file())
-            || (report.is_none() && !report_id.is_empty())
-        {
-            return Err(refuse("Bridge current.json refers to an incomplete generation"));
-        }
-        self.pointer_plan_id = field("plan_id")?.to_owned();
-        self.pointer_report_id = report_id.to_owned();
+        let (plan, report) = current_artifact_paths(work, &self.current)?;
+        let state_path = pointer_field(&self.current, "state_path")?;
+        self.pointer_plan_id = pointer_field(&self.current, "plan_id")?.to_owned();
+        self.pointer_report_id = pointer_field(&self.current, "report_id")?.to_owned();
         self.pointer_has_plan = true;
-        self.pointer_state_path = (!state_path.is_empty()).then(|| resolve(state_path).display().to_string());
+        self.pointer_state_path = (!state_path.is_empty()).then(|| work.join(state_path).display().to_string());
         self.plan_file = plan.display().to_string();
         self.proposal_file = report.map(|path| path.display().to_string()).unwrap_or_default();
         Ok(())
@@ -3093,6 +3117,61 @@ mod tests {
             .map(str::to_owned);
         assert_eq!(answer::with_sentence_lines(&[advice], || cli(&argv)).unwrap(), 0);
         assert_eq!(answer::with_sentence_lines(&[fault], || cli(&argv)).unwrap(), 1);
+    }
+
+    #[test]
+    fn current_pointer_falls_back_to_legacy_plan_and_report_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().to_str().unwrap();
+        let plan_path = dir.path().join("plan.json");
+        let report_path = dir.path().join("proposals.json");
+        let mut plan = json!({"schema": 1, "citation_key": "Book2020"});
+        stamp_plan(&mut plan);
+        canon::save_json(plan_path.to_str().unwrap(), &plan).unwrap();
+        canon::save_json(report_path.to_str().unwrap(), &json!({"schema": 1,
+            "plan_id": plan["plan_id"], "report_id": "r1"})).unwrap();
+        for pointer in [
+            json!({"schema": 1, "plan_id": plan["plan_id"], "report_id": "r1"}),
+            json!({"schema": 1, "plan_id": plan["plan_id"], "report_id": "r1",
+                "plan_path": null, "report_path": null}),
+        ] {
+            canon::save_json(dir.path().join("current.json").to_str().unwrap(), &pointer).unwrap();
+            let bridge = Bridge::frozen_work(work, "Book2020").unwrap();
+            assert_eq!(bridge.load_plan().unwrap()["plan_id"], plan["plan_id"]);
+            assert_eq!(Path::new(&bridge.proposal_file).canonicalize().unwrap(), report_path.canonicalize().unwrap());
+        }
+
+        let plan_only = json!({"plan_id": plan["plan_id"], "plan_path": "plan.json"});
+        canon::save_json(dir.path().join("current.json").to_str().unwrap(), &plan_only).unwrap();
+        assert!(Bridge::frozen_work(work, "Book2020").unwrap().proposal_file.is_empty());
+    }
+
+    #[test]
+    fn current_pointer_refuses_schema_two_generations_with_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().to_str().unwrap();
+        let save = |name: &str, value: Value| {
+            canon::save_json(dir.path().join(name).to_str().unwrap(), &value).unwrap();
+        };
+        save("plan.json", json!({"schema": 2}));
+        save("current.json", json!({"plan_path": null}));
+        let error = Bridge::frozen_work(work, "Book2020").err().unwrap();
+        assert!(message(&error).contains("incomplete generation"));
+
+        save("proposals.json", json!({"schema": 1}));
+        save("current.json", json!({"plan_path": "plan.json", "report_id": "r1"}));
+        let error = Bridge::frozen_work(work, "Book2020").err().unwrap();
+        assert!(message(&error).contains("incomplete generation"));
+
+        save("plan.json", json!({"schema": 1}));
+        save("proposals.json", json!({"schema": 2}));
+        let error = Bridge::frozen_work(work, "Book2020").err().unwrap();
+        assert!(message(&error).contains("incomplete generation"));
+
+        save("proposals.json", json!({"schema": 1}));
+        save("current.json", json!({"schema": 2, "report_id": "r1"}));
+        let error = Bridge::frozen_work(work, "Book2020").err().unwrap();
+        assert!(message(&error).contains("incomplete generation"));
     }
 
     #[test]

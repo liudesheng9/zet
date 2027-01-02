@@ -8,6 +8,7 @@
 //! on a temporary archive. `ZT_TEST_ZT` overrides the binary.
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
@@ -227,6 +228,10 @@ fn merged_rows(staging: &Path) -> Vec<Value> {
     )
     .expect("merged JSON");
     merged["rows"].as_array().expect("rows").clone()
+}
+
+fn cited_artifact(staging: &Path, file: &str) -> Value {
+    serde_json::from_slice(&std::fs::read(staging.join("cited").join(file)).unwrap()).unwrap()
 }
 
 fn row<'a>(rows: &'a [Value], id: &str) -> &'a Value {
@@ -468,6 +473,262 @@ fn an_explicit_source_and_extra_headings_reach_the_frozen_plan() {
     last_json(&zt.digest(&["cited-cards", "-Step", "plan", "-Staging", s]));
     let job = std::fs::read_to_string(staging.join("cited-cards").join("jobs").join("t001.md")).unwrap();
     assert!(job.contains(&whole.to_string_lossy().to_string()), "the writer reads the frozen whole source:\n{job}");
+}
+
+#[test]
+fn a_genuine_no_bibliography_source_records_scan_evidence_in_plan_and_apply() {
+    let Some(program) = zt_program() else { return };
+    let zt = Zt::new(program);
+    let mut mcp = zt.mcp();
+    let key = "empty2026";
+    book(&mut mcp, key, "A Paper Without a Bibliography");
+    let dir = tempfile::tempdir().unwrap();
+    let source = "# Introduction\n# 引言\nThe data were collected in 2002.\n调查数据采集于 2002 年。\n";
+    let staging = staging(dir.path(), key, "A Paper Without a Bibliography", source, json!([]));
+    let s = staging.to_str().unwrap();
+    let planned = last_json(&zt.digest(&["cited", "-Step", "plan", "-Staging", s]));
+    let before = mcp.revision();
+    let applied = last_json(&zt.digest(&["cited", "-Step", "apply", "-Staging", s, "-Apply"]));
+    let sha256 = format!("{:x}", Sha256::digest(source.as_bytes()));
+    for reply in [&planned, &applied] {
+        assert_eq!(reply["rows"], 0);
+        assert_eq!(reply["disposition"], "no_bibliography");
+    }
+    for name in ["plan.json", "apply.json"] {
+        let artifact = cited_artifact(&staging, name);
+        assert_eq!(artifact["disposition"], "no_bibliography");
+        assert_eq!(artifact["bibliography_scan"], json!({ "checked": true, "source_sha256": sha256, "candidate_lines": 0 }));
+    }
+    assert_eq!(cited_artifact(&staging, "apply.json")["applied"], true);
+    assert!(merged_rows(&staging).is_empty());
+    assert_eq!(before, mcp.revision());
+}
+
+#[test]
+fn plan_and_apply_refuse_to_settle_unconsumed_bibliography_candidates() {
+    let Some(program) = zt_program() else { return };
+    let zt = Zt::new(program);
+    let mut mcp = zt.mcp();
+    let key = "partial2026";
+    book(&mut mcp, key, "An Interrupted Source");
+    let dir = tempfile::tempdir().unwrap();
+    let entries = "4. Smith, J. (2002). Information quality.\n6. Miller, T. (2004). Market design.\n8. Jones, A. (2005). Survey design.\n";
+    let staging = staging(dir.path(), key, "An Interrupted Source", &format!("# Methods\n{entries}"), json!([]));
+    let s = staging.to_str().unwrap();
+    let plan = zt.digest(&["cited", "-Step", "plan", "-Staging", s]);
+    assert!(!plan.status.success());
+    let error = String::from_utf8_lossy(&plan.stderr);
+    assert!(error.contains("unconsumed bibliography") && error.contains("[2, 3, 4]"), "{error}");
+    assert!(!staging.join("cited").join("plan.json").exists());
+
+    std::fs::write(staging.join("book.md"), format!("# Methods\n# References\n{entries}")).unwrap();
+    let planned = last_json(&zt.digest(&["cited", "-Step", "plan", "-Staging", s]));
+    assert_eq!(planned["rows"], 3);
+    let answers = cited_read::answer_parts(&staging, &|_| None);
+    assert!(precheck(&zt, &staging, &answers[0]).trim_end().ends_with("faults: 0"));
+    let before = mcp.revision();
+    let apply = zt.digest(&["cited", "-Step", "apply", "-Staging", s, "-Apply"]);
+    assert!(!apply.status.success());
+    let error = String::from_utf8_lossy(&apply.stderr);
+    assert!(error.contains("unconsumed bibliography") && error.contains("[2, 3, 4, 5]"), "{error}");
+    assert!(!staging.join("cited").join("apply.json").exists());
+    assert_eq!(before, mcp.revision());
+}
+
+#[test]
+fn adopted_projection_falls_back_to_the_original_and_readers_check_its_hash() {
+    let Some(program) = zt_program() else { return };
+    let zt = Zt::new(program);
+    let mut mcp = zt.mcp();
+    let key = "adopted2026";
+    book(&mut mcp, key, "An Adopted Paper");
+    let dir = tempfile::tempdir().unwrap();
+    let staging = staging(dir.path(), key, "An Adopted Paper", "# 引言\n参见相关研究。\n", json!([]));
+    let s = staging.to_str().unwrap();
+    let bilingual = "# Introduction\n# 引言\nEarlier work (2) measures the difference.\n以往研究（2）测量了这种差异。\n## Methods\n## 方法\nACKNOWLEDGMENTS. We thank the reviewers.\n致谢。感谢审稿人。\n1. Smith, J. (2002). Information quality.\n1. Smith, J. (2002). 信息质量。\n2. Miller, T. (2004). Market design.\n2. Miller, T. (2004). 市场设计。\n3. Jones, A. (2005). Survey design.\n3. Jones, A. (2005). 调查设计。\n";
+    let whole = dir.path().join("bilingual.md");
+    std::fs::write(&whole, bilingual).unwrap();
+    let hash = format!("{:x}", Sha256::digest(bilingual.as_bytes()));
+    let manifest_path = staging.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["run_contract"] = json!({ "source": { "path": whole.to_string_lossy(), "sha256": hash } });
+    std::fs::write(manifest_path, manifest.to_string()).unwrap();
+
+    let projected = staging.join("book.md");
+    let explicit = last_json(&zt.digest(&["cited", "-Step", "plan", "-Staging", s, "-Source", projected.to_str().unwrap()]));
+    assert_eq!(explicit["disposition"], "no_bibliography");
+    let planned = last_json(&zt.digest(&["cited", "-Step", "plan", "-Staging", s]));
+    assert_eq!(planned["rows"], 3);
+    let plan = cited_artifact(&staging, "plan.json");
+    assert_eq!(plan["source"], json!(whole.to_string_lossy()));
+    assert_eq!(plan["source_sha256"], hash);
+    assert_eq!(plan["parts"][0]["lines"], json!([9, 11, 13]));
+    let answers = cited_read::answer_parts(&staging, &|text: &str| {
+        cited_read::default_fields(text.split_once(". ")?.1)
+    });
+    let check = ["cited", "-Step", "precheck", "-Staging", s, "-Draft", answers[0].to_str().unwrap()];
+    let apply = ["cited", "-Step", "apply", "-Staging", s, "-Apply"];
+    std::fs::write(&whole, format!("{bilingual}\n")).unwrap();
+    for failure in [zt.digest(&check), zt.digest(&apply)] {
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains("SHA-256 does not match"), "{failure:?}");
+    }
+    std::fs::write(&whole, bilingual).unwrap();
+    assert!(String::from_utf8_lossy(&zt.digest(&check).stdout).trim_end().ends_with("faults: 0"));
+    assert_eq!(last_json(&zt.digest(&apply))["rows"], 3);
+    let rows = merged_rows(&staging);
+    assert_eq!(lines_of(row(&rows, "miller2004")), [3, 4]);
+    assert!(lines_of(row(&rows, "jones2005")).is_empty());
+}
+
+fn historical_numbered_citations(
+    key: &str,
+    source: &str,
+    reference_lines: &[u64],
+    bilingual_places: &[(u64, &[usize])],
+    places_per_language: usize,
+    adopted: bool,
+) {
+    let Some(program) = zt_program() else { return };
+    let zt = Zt::new(program);
+    let mut mcp = zt.mcp();
+    book(&mut mcp, key, "Historical Cited Fixture");
+    let dir = tempfile::tempdir().unwrap();
+    let staging = staging(dir.path(), key, "Historical Cited Fixture", source, json!([]));
+    let frozen_source = if adopted {
+        let original = staging.join("book.md");
+        let projection = staging.join("book.zh.md");
+        std::fs::write(&projection, "# 讨论\n参见前述研究结果。\n").unwrap();
+        let manifest_path = staging.join("manifest.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["source"] = json!(projection.to_string_lossy());
+        manifest["run_contract"] = json!({ "source": {
+            "path": original.to_string_lossy(),
+            "sha256": format!("{:x}", Sha256::digest(source.as_bytes())),
+        } });
+        std::fs::write(manifest_path, manifest.to_string()).unwrap();
+        original
+    } else {
+        staging.join("book.md")
+    };
+    let s = staging.to_str().unwrap();
+    let output = zt.digest(&["cited", "-Step", "plan", "-Staging", s]);
+    assert_eq!(last_json(&output)["rows"], reference_lines.len());
+    let plan = cited_artifact(&staging, "plan.json");
+    assert_eq!(plan["source"], json!(frozen_source.to_string_lossy()));
+    assert_eq!(plan["source_sha256"], format!("{:x}", Sha256::digest(source.as_bytes())));
+    let planned: Vec<_> = plan["parts"].as_array().unwrap().iter()
+        .flat_map(|part| part["lines"].as_array().unwrap().iter())
+        .map(|line| line.as_u64().unwrap())
+        .collect();
+    assert_eq!(planned, reference_lines, "{key}");
+
+    // Stand in for the reading worker. Copy every extracted reference and its printed year verbatim
+    // and omit the author metadata so these assertions measure numbered discovery alone.
+    let year = regex::Regex::new(r"\([^()]*\b((?:1[5-9]|20)[0-9]{2})\b[^()]*\)").unwrap();
+    let answers = cited_read::answer_parts(&staging, &move |text: &str| {
+        let (number, body) = text.split_once(". ").expect("numbered bibliography entry");
+        number.parse::<usize>().expect("printed reference number");
+        let printed = year.captures(body).unwrap_or_else(|| panic!("no printed year in {text}"));
+        Some((String::new(), printed[1].to_string(), body.to_string()))
+    });
+    for answer in answers {
+        let checked = precheck(&zt, &staging, &answer);
+        assert!(checked.trim_end().ends_with("faults: 0"), "{key}: {checked}");
+    }
+    let report = last_json(&zt.digest(&["cited", "-Step", "apply", "-Staging", s, "-Apply"]));
+    assert_eq!(report["rows"], reference_lines.len(), "{key}: {report}");
+    assert_eq!(report["repeated"], 0, "{key}: {report}");
+    let rows = merged_rows(&staging);
+    let mut expected = vec![Vec::new(); reference_lines.len()];
+    for &(en, references) in bilingual_places {
+        for &reference in references {
+            expected[reference - 1].extend([en, en + 2]);
+        }
+    }
+    assert_eq!(expected.iter().map(Vec::len).sum::<usize>(), places_per_language * 2);
+    for (index, (row, expected)) in rows.iter().zip(&expected).enumerate() {
+        let number = index + 1;
+        assert!(row["entry"].as_str().unwrap().starts_with(&format!("{number}. ")), "{key}: {row}");
+        assert_eq!(lines_of(row), *expected, "{key} reference {number}");
+    }
+    if key == "schlenker2009nonlinear" {
+        let uncited: Vec<_> = rows.iter().enumerate().filter(|(_, row)| lines_of(row).is_empty())
+            .map(|(i, _)| i + 1).collect();
+        assert_eq!(uncited, [22], "Snyder remains a bibliography-only row");
+    }
+}
+
+#[test]
+fn historical_kahneman2010high_recovers_23_references_and_26_bilingual_places() {
+    let source = include_str!("fixtures/cited/kahneman2010high.md");
+    assert_eq!(source.lines().count(), 309);
+    historical_numbered_citations("kahneman2010high", source,
+        &[217, 221, 225, 229, 233, 237, 241, 247, 251, 255, 259, 263, 267, 271, 275, 279, 283, 287, 291, 295, 299, 303, 307],
+        &[(27, &[1, 2, 3, 4]), (31, &[5, 6, 7, 8, 9]), (35, &[10]), (43, &[11, 12, 13, 14]),
+          (65, &[15]), (109, &[16]), (113, &[6, 17, 18, 19, 20]), (169, &[21]), (181, &[8, 22, 23]), (205, &[15])],
+        26, false);
+}
+
+#[test]
+fn historical_obermeyer2019dissecting_falls_back_and_recovers_45_references_and_53_bilingual_places() {
+    let source = include_str!("fixtures/cited/obermeyer2019dissecting.md");
+    assert_eq!(source.lines().count(), 529);
+    let reference_lines: Vec<_> = (365..=453).step_by(2).collect();
+    historical_numbered_citations("obermeyer2019dissecting", source, &reference_lines,
+        &[(83, &[1, 2, 3, 4, 5, 6, 7, 8, 9]), (91, &[10, 11, 12, 13]), (95, &[14, 15, 16, 17, 18, 19]),
+          (99, &[20]), (107, &[21]), (141, &[2, 3, 10, 22, 23]), (153, &[24, 25]), (185, &[18, 26, 27, 28]),
+          (215, &[29, 30, 31, 32, 33, 34, 35, 36]), (219, &[37]), (257, &[18, 19, 21]), (265, &[38]),
+          (345, &[2, 39, 40, 41, 42, 43, 44]), (357, &[45])],
+        53, true);
+}
+
+#[test]
+fn historical_schlenker2009nonlinear_recovers_24_references_and_33_bilingual_places() {
+    let source = include_str!("fixtures/cited/schlenker2009nonlinear.md");
+    assert_eq!(source.lines().count(), 437);
+    historical_numbered_citations("schlenker2009nonlinear", source,
+        &[259, 267, 271, 279, 287, 291, 295, 303, 307, 315, 319, 323, 367, 371, 379, 383, 391, 399, 407, 415, 423, 427, 431, 435],
+        &[(29, &[1, 2, 3, 4, 5, 6, 7, 8]), (37, &[9]), (103, &[1, 4, 8]), (167, &[13, 14, 15, 16, 17]),
+          (181, &[10, 11, 12]), (185, &[1, 4, 6]), (189, &[18]), (193, &[7, 8, 19]), (209, &[12, 20]),
+          (221, &[21]), (229, &[18]), (251, &[23]), (339, &[24])],
+        33, false);
+}
+
+#[test]
+fn cited_card_plan_revision_changes_when_discovery_adds_a_place_to_the_same_work() {
+    let Some(program) = zt_program() else { return };
+    let zt = Zt::new(program);
+    let mut mcp = zt.mcp();
+    let key = "occurrences2026";
+    book(&mut mcp, key, "Repeated Citations");
+    let dir = tempfile::tempdir().unwrap();
+    let source = "# Introduction\nSmith (1999) explains the framework.\nSmith (1999) also provides an estimate.\n# References\nSmith, J. (1999). Bargaining. Journal of Tests.\n";
+    let staging = staging(dir.path(), key, "Repeated Citations", source, json!([]));
+    let s = staging.to_str().unwrap();
+    assert_eq!(last_json(&zt.digest(&["cited", "-Step", "plan", "-Staging", s]))["rows"], 1);
+    cited_read::answer_parts(&staging, &cited_read::default_fields);
+    assert_eq!(last_json(&zt.digest(&["cited", "-Step", "apply", "-Staging", s, "-Apply"]))["rows"], 1);
+    let merged = cited_artifact(&staging, "merged.json");
+    assert_eq!(lines_of(&merged["rows"][0]), [2, 3]);
+    let merged_path = staging.join("cited").join("merged.json");
+    let mut earlier = merged.clone();
+    earlier["rows"][0]["candidates"].as_array_mut().unwrap().truncate(1);
+    std::fs::write(&merged_path, earlier.to_string()).unwrap();
+    let plan_call = ["cited-cards", "-Step", "plan", "-Staging", s];
+    let plan_path = staging.join("cited-cards").join("plan.json");
+    let read_plan = || serde_json::from_slice::<Value>(&std::fs::read(&plan_path).unwrap()).unwrap();
+    assert_eq!(last_json(&zt.digest(&plan_call))["revision"], 1);
+    let before = read_plan();
+    assert_eq!(before["rows"][0]["occurrence_lines"], json!([2]));
+
+    std::fs::write(&merged_path, merged.to_string()).unwrap();
+    assert_eq!(last_json(&zt.digest(&plan_call))["revision"], 2);
+    let after = read_plan();
+    assert_ne!(before["plan_hash"], after["plan_hash"]);
+    assert_eq!(before["rows"][0]["entry"], after["rows"][0]["entry"]);
+    assert_eq!(after["rows"][0]["occurrence_lines"], json!([2, 3]));
+    assert_eq!(last_json(&zt.digest(&plan_call))["revision"], 2);
 }
 
 /// Live backfill of morony2005iraq (2026-11-07): an author index names the author once and lists the works after

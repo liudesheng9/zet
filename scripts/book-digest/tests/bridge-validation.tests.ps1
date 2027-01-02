@@ -1,4 +1,4 @@
-#Requires -Version 7.5
+﻿#Requires -Version 7.5
 # Public precheck against a hand-authored frozen plan. No service is started or needed.
 $ErrorActionPreference='Stop'
 $scratch=Join-Path ([IO.Path]::GetTempPath()) "bridge-validation-test-$PID"
@@ -52,13 +52,14 @@ node -e 'const f=require("fs"),c=require("crypto"),p=process.argv[1],v=JSON.pars
 if($LASTEXITCODE){throw 'unfiltered fixture hash failed'}
 $openPlan=Get-Content -LiteralPath $openFile -Raw|ConvertFrom-Json -AsHashtable -DateKind String
 $plan=Get-Content -LiteralPath $planFile -Raw|ConvertFrom-Json -AsHashtable -DateKind String
-function Check($name,$source,$carrier,$target,$word,$expected,$suffix='两张卡讨论相同的决策机制。',$gap=' ',$plan=$script:plan,$work=$script:work){
+function Check($name,$source,$carrier,$target,$word,$expected,$suffix='两张卡讨论相同的决策机制。',$gap=' ',$plan=$script:plan,$work=$script:work,[switch]$Advisory){
  $job=$plan.jobs[[Array]::IndexOf($sourceIds,$source)].id
  $a=@{schema=1;plan_id=$plan.plan_id;job=$job;sources=@(@{source=$source;none='';bridges=@(@{carrier=$carrier;target=$target;word=$word;sentence="$word$gap[[$target]]：$suffix";why='说明两张卡片的具体关系。'})})}
  Save (Join-Path $work "out\$job.json") $a
  $r=Compile @('-Step','precheck','-Staging',$scratch,'-Work',$work,'-CitationKey','New2026','-Job',$job)
- if($expected){Assert ($Code -eq 1 -and @($Lines|Where-Object{$_ -match "^$expected\b"}).Count) "$name is refused by $expected ($($Lines -join ' | '))"}
- else{Assert ($Code -eq 0 -and $r.ok) "$name passes without any archive connection ($($Lines -join ' | '))"}
+ if($Advisory){Assert ($Code -eq 0 -and $r.ok -and $r.faults -eq 0 -and $r.advisories -ge 1 -and @($Lines|Where-Object{$_ -match "^$expected\b.*\(advisory\)"}).Count) "$name emits advisory $expected ($($Lines -join ' | '))"}
+ elseif($expected){Assert ($Code -eq 1 -and @($Lines|Where-Object{$_ -match "^$expected\b"}).Count) "$name is refused by $expected ($($Lines -join ' | '))"}
+ else{Assert ($Code -eq 0 -and $r.ok -and $r.advisories -eq 0) "$name passes without any archive connection ($($Lines -join ' | '))"}
 }
 Check 'human target outside the target-book filter' '0/1' '0/1' '1/1' '对应' 'BR3'
 Check 'human target without a target-book filter' '0/1' '0/1' '1/1' '对应' '' -plan $openPlan -work $openWork
@@ -78,8 +79,8 @@ foreach($type in @('event','finding')){Check "earlier $type carrier" 'New2026/1|
 foreach($at in @('Old2020/1|t','Old2020/1|notation','Old2020/2|r','Old2020/2|a','Old2020/2|h','Old2020/2|s')){Check "navigation carrier $at" 'New2026/1|a' $at 'New2026/1|a' '依赖' 'BR3'}
 foreach($at in @('Old2020/1|t','Old2020/2|r','Old2020/2|a','Old2020/2|h','Old2020/2|s')){Check "navigation target $at" '0/1' '0/1' $at '对应' 'BR3'}
 Check 'own-book candidate' '0/1' '0/1' 'New2026/1|b' '对应' 'BR3'
-Check 'earlier carrier uses its book terminology' 'New2026/1|a' 'Old2020/1|a' 'New2026/1|a' '依赖' 'BR9' '控制权力决定经济模型中的投资激励。'
-Check 'model setting terminology has priority' 'New2026/1|a' 'Old2020/1|b' 'New2026/1|a' '依赖' 'BR9' '净值决定经济模型中的投资激励。'
+Check 'earlier carrier uses its book terminology' 'New2026/1|a' 'Old2020/1|a' 'New2026/1|a' '依赖' 'BR9' '控制权力决定经济模型中的投资激励。' -Advisory
+Check 'model setting terminology has priority' 'New2026/1|a' 'Old2020/1|b' 'New2026/1|a' '依赖' 'BR9' '净值决定经济模型中的投资激励。' -Advisory
 Check 'model setting does not use a different book table' 'New2026/1|a' 'Old2020/1|b' 'New2026/1|a' '依赖' '' '控制权力决定经济模型中的投资激励。'
 Check 'a Model sentence receives Link checks' '0/2' '0/2' 'Old2020/1|e' '对应' 'BR9' ''
 Check 'unknown relation kind' '0/1' '0/1' 'Old2020/1|a' '引出' 'BR4'

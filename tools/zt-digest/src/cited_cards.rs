@@ -20,7 +20,7 @@
 //!             {"ok","rows","committed","complete"}.
 
 use crate::args::Args;
-use crate::cited::{self, leading_bracket_ref, names_bracket_ref};
+use crate::cited::{self, leading_bracket_ref, numbered_reference_spans};
 use crate::organize::common::{self, pstr};
 use crate::ps;
 use crate::util;
@@ -69,6 +69,8 @@ struct Book {
     source_path: String,
     lines: Vec<(usize, String, bool)>,
     headings: Vec<(Option<String>, Option<String>)>,
+    math: Vec<Vec<Range<usize>>>,
+    max_ref: u16,
     cited: Value,
     work: String,
     /// The section anchors that exist in the box, when apply has checked them: a reorganized tree moves its
@@ -132,13 +134,22 @@ fn read_book(staging: &str) -> Result<Book> {
         frozen if !frozen.is_empty() => frozen,
         _ => pstr(&manifest, "source"),
     };
-    let bytes = std::fs::read(&source_path).with_context(|| format!("failed to read the source {source_path}"))?;
-    let source = String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}').to_string();
+    let source = if cited["source_sha256"].is_string() {
+        cited::bound_source(&cited)?
+    } else {
+        let bytes = std::fs::read(&source_path).with_context(|| format!("failed to read the source {source_path}"))?;
+        String::from_utf8_lossy(&bytes).trim_start_matches('\u{FEFF}').to_string()
+    };
     let lines = cited::reference_lines(&source, &pstr(&cited, "heading"));
     let headings = cited::line_headings(&lines, &manifest["groups"]);
+    let math = cited::source_math_ranges(&source);
+    let max_ref = cited["rows"].as_array().into_iter().flatten()
+        .filter_map(|row| cited::reference_number(&pstr(row, "entry"), &pstr(row, "raw"))?.parse().ok())
+        .max().unwrap_or(999);
     let work = ps::join(staging, "cited-cards");
     std::fs::create_dir_all(ps::join(&work, "drafts"))?;
-    Ok(Book { key, title: pstr(&manifest, "book_title"), source_path, lines, headings, cited, work, live: std::cell::RefCell::new(None) })
+    Ok(Book { key, title: pstr(&manifest, "book_title"), source_path, lines, headings, math, max_ref,
+        cited, work, live: std::cell::RefCell::new(None) })
 }
 
 fn plan_path(book: &Book) -> String {
@@ -160,6 +171,15 @@ fn read_plan(book: &Book) -> Result<Value> {
 /// The Cited plan's row `n`.
 fn cited_row(book: &Book, n: u64) -> Option<&Value> {
     book.cited["rows"].as_array().and_then(|rows| rows.iter().find(|row| row["row"].as_u64() == Some(n)))
+}
+
+fn occurrence_lines(discovery: &Value) -> Vec<u64> {
+    let mut lines: Vec<_> = discovery["candidates"].as_array().into_iter().flatten()
+        .filter_map(|hit| hit["line"].as_u64().filter(|&line| line > 0))
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    lines
 }
 
 /// The book's Term list body (for R6 and the writer's spellings), if it has one.
@@ -194,6 +214,7 @@ fn plan_step(p: &Params, book: &Book, zt: &mut Zt) -> Result<i32> {
                 "year": planned["year"],
                 "title": planned["title"],
                 "box": planned["box"],
+                "occurrence_lines": occurrence_lines(&planned),
             })
         })
         .collect();
@@ -202,9 +223,8 @@ fn plan_step(p: &Params, book: &Book, zt: &mut Zt) -> Result<i32> {
     }
     let list_address = pstr(&list, "list");
     let terms = term_body(zt, &book.key);
-    // The same list keeps its jobs and drafts. A changed list (a new reading of the reference material) moves
-    // the old drafts aside, carries every live Cited Card whose work the new list still holds, and gives only
-    // the other rows to writers (2026-11-07: the agentic Cited list replaced the parser on every finished book).
+    // Row identity and occurrence lines both bind the jobs. When either changes, carry only drafts and
+    // live Cards whose work and occurrence evidence are still current.
     let same = util::read_json(plan_path(book))
         .ok()
         .is_some_and(|old| pstr(&old, "list") == list_address && old["rows"].as_array().map(Vec::as_slice) == Some(rows.as_slice()));
@@ -299,6 +319,7 @@ fn carry(p: &Params, book: &Book, zt: &mut Zt, list: &Value, rows: &[Value], ter
     // read again after its writers ran (morony2005iraq, 2026-11-07: authors filled in, 1,549 drafts ready)
     // keeps that work. They come before the live Cards, being newer.
     let mut old: HashMap<String, Value> = HashMap::new();
+    let mut previous_occurrences: HashMap<String, Value> = HashMap::new();
     if let Ok(previous) = util::read_json(plan_path(book)) {
         let entry_of: HashMap<u64, String> = previous["rows"]
             .as_array()
@@ -306,6 +327,9 @@ fn carry(p: &Params, book: &Book, zt: &mut Zt, list: &Value, rows: &[Value], ter
             .flatten()
             .filter_map(|r| r["row"].as_u64().map(|n| (n, pstr(r, "entry"))))
             .collect();
+        for row in previous["rows"].as_array().into_iter().flatten() {
+            previous_occurrences.insert(cited::fold(&pstr(row, "entry")), row["occurrence_lines"].clone());
+        }
         for job in previous["jobs"].as_array().into_iter().flatten() {
             for item in read_items(&draft_path(book, &pstr(job, "id"))) {
                 if let Some(entry) = item["row"].as_u64().and_then(|n| entry_of.get(&n)) {
@@ -335,7 +359,15 @@ fn carry(p: &Params, book: &Book, zt: &mut Zt, list: &Value, rows: &[Value], ter
     let mut carried_items: Vec<Value> = Vec::new();
     let mut open: Vec<Value> = Vec::new();
     for row in rows {
-        let mut item = old.remove(&cited::fold(&pstr(row, "entry"))).unwrap_or(Value::Null);
+        let entry = cited::fold(&pstr(row, "entry"));
+        if previous_occurrences.get(&entry).is_some_and(|lines| {
+            lines.as_array().map(Vec::as_slice).unwrap_or_default()
+                != row["occurrence_lines"].as_array().map(Vec::as_slice).unwrap_or_default()
+        }) {
+            open.push(row.clone());
+            continue;
+        }
+        let mut item = old.remove(&entry).unwrap_or(Value::Null);
         if item.is_object() {
             item["row"] = row["row"].clone();
             if item_faults(book, &provisional, &item, terms).iter().all(|(_, blocking)| !blocking) {
@@ -392,7 +424,7 @@ fn next_file(book: &Book, id: &str) -> String {
 fn reference_number(book: &Book, row: &Value) -> Option<String> {
     leading_bracket_ref(&pstr(row, "entry")).or_else(|| {
         let frozen = cited_row(book, row["row"].as_u64()?)?;
-        leading_bracket_ref(&pstr(frozen, "entry")).or_else(|| leading_bracket_ref(&pstr(frozen, "raw")))
+        cited::reference_number(&pstr(frozen, "entry"), &pstr(frozen, "raw"))
     })
 }
 
@@ -414,7 +446,9 @@ struct CitationWindow {
     ambiguous: bool,
 }
 
-fn citation_windows(line: &str, reference: Option<&str>, surname: &[String], year: &str) -> Vec<CitationWindow> {
+fn citation_windows(
+    line: &str, reference: Option<&str>, surname: &[String], year: &str, max_ref: u16, math: &[Range<usize>],
+) -> Vec<CitationWindow> {
     static EXPLANATION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(?:however\b|because\b|thus\b|therefore\b|in particular\b|that is\b|this (?:means|implies)\b|但|因此|也就是说|具体而言|这是因为)").unwrap()
     });
@@ -424,9 +458,10 @@ fn citation_windows(line: &str, reference: Option<&str>, surname: &[String], yea
     let cuts: Vec<_> = SENTENCE_END.find_iter(line).filter(|boundary| {
         let token = line[..boundary.start()].split_whitespace().next_back().unwrap_or_default();
         !boundary.as_str().starts_with('.') || !(matches!(token, "al" | "e.g" | "i.e" | "p" | "pp" | "cf" | "Fig" | "No")
+            || token.eq_ignore_ascii_case("ref") || token.eq_ignore_ascii_case("refs")
             || (token.len() == 1 && token.as_bytes()[0].is_ascii_uppercase()))
     }).map(|boundary| boundary.end()).collect();
-    let mut anchors: Vec<_> = citation_spans(line, |tail| reference.and_then(|num| cited::bracket_reference_span(tail, num)))
+    let mut anchors: Vec<_> = reference.map_or_else(Vec::new, |num| numbered_reference_spans(line, num, max_ref, math))
         .into_iter().map(|span| (span, false)).collect();
     let names = citation_spans(line, |tail| cited::surname_span(tail, surname, None));
     let dates = citation_spans(line, |tail| cited::cited_year_span(tail, year));
@@ -555,7 +590,8 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
             if number.is_none() && let Some(line) = supplied {
                 unreadable.push(format!("`{}:{line}`", book.source_path));
             }
-            number.filter(|&n| seen.insert(n)).map(|n| (n, is_weak(hit), hit["observed_year"].as_str()))
+            number.filter(|&n| !book.lines[n - 1].2 && seen.insert(n))
+                .map(|n| (n, is_weak(hit), hit["observed_year"].as_str(), hit["matched_year"].as_str()))
         })
         .collect();
     let year = pstr(row, "year");
@@ -565,10 +601,12 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
     let truncated = discovery["truncated"] == true || candidates.len() >= cited::MAX_CANDIDATES || missing_line;
     let ambiguous = discovery["ambiguous"] == true
         || candidates.iter().any(is_weak)
-        || (!year.is_empty() && hits.iter().any(|&(n, _, _)| {
+        || (!year.is_empty() && hits.iter().any(|&(n, _, _, matched)| {
             let line = &book.lines[n - 1].1;
-            !cited::cites_year(line, &year)
-                && !reference.as_deref().is_some_and(|num| names_bracket_ref(line, num))
+            !cited::cites_year(line, matched.unwrap_or(&year))
+                && !reference.as_deref().is_some_and(|num| {
+                    !numbered_reference_spans(line, num, book.max_ref, &book.math[n - 1]).is_empty()
+                })
         }));
     if unparseable {
         text.push_str(&format!("[unresolved] 本条文献的作者姓氏缺失或无法解析。请在 `{}` 用题名或编号补查。\n", book.source_path));
@@ -594,14 +632,14 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
         return;
     }
 
-    let observed_years: HashMap<_, _> = hits.iter().filter_map(|&(number, weak, observed)| {
+    let observed_years: HashMap<_, _> = hits.iter().filter_map(|&(number, weak, observed, _)| {
         let observed = observed.or_else(|| {
             weak.then(|| cited::near_citation_year(&book.lines[number - 1].1, &surname, &year)).flatten()
         })?;
         Some((number, observed))
     }).collect();
     let mut disagreements = BTreeMap::<&str, Vec<String>>::new();
-    for &(number, _, _) in &hits {
+    for &(number, _, _, _) in &hits {
         if let Some(&observed) = observed_years.get(&number) {
             disagreements.entry(observed).or_default().push(number.to_string());
         }
@@ -610,10 +648,11 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
         text.push_str(&format!("第 {} 行的年份或后缀与书目不符（书目 {year}，原文 {observed}）。\n", lines.join("、")));
     }
 
-    let tiers: HashMap<_, _> = hits.iter().map(|&(number, weak, _)| (number, weak)).collect();
-    let windows: HashMap<_, _> = hits.iter().map(|&(number, weak, _)| {
-        let date = observed_years.get(&number).copied().unwrap_or(if weak { "" } else { year.as_str() });
-        (number, citation_windows(&book.lines[number - 1].1, reference.as_deref(), &surname, date))
+    let tiers: HashMap<_, _> = hits.iter().map(|&(number, weak, _, _)| (number, weak)).collect();
+    let windows: HashMap<_, _> = hits.iter().map(|&(number, weak, _, matched)| {
+        let date = observed_years.get(&number).copied().or(matched).unwrap_or(if weak { "" } else { year.as_str() });
+        (number, citation_windows(&book.lines[number - 1].1, reference.as_deref(), &surname, date,
+            book.max_ref, &book.math[number - 1]))
     }).collect();
     let mut shown = HashSet::new();
     let render = |number: usize, occurrence: usize, unaligned: bool| {
@@ -637,7 +676,7 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
     };
     text.push_str("候选行摘录：\n");
     let mut slots = 0;
-    'lines: for &(number, weak, _) in &hits {
+    'lines: for &(number, weak, _, _) in &hits {
         let partner = bilingual_partner(&book.lines, number, |other| {
             tiers.get(&other) == Some(&weak) && observed_years.get(&number) == observed_years.get(&other)
         });
@@ -659,11 +698,11 @@ fn write_candidate_windows(text: &mut String, book: &Book, row: &Value, discover
             }
         }
     }
-    let overflow: Vec<_> = hits.iter().filter(|(number, _, _)| {
+    let overflow: Vec<_> = hits.iter().filter(|(number, _, _, _)| {
         (0..windows[number].len().max(1)).any(|occurrence| !shown.contains(&(*number, occurrence)))
     }).collect();
     if !overflow.is_empty() {
-        let index = overflow.iter().map(|&&(number, weak, _)| {
+        let index = overflow.iter().map(|&&(number, weak, _, _)| {
             let tier = if weak { "surname" } else { "strong" };
             format!("{number}:{tier}")
         }).collect::<Vec<_>>().join(", ");
@@ -999,6 +1038,10 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
         .collect();
     let year = pstr(row, "year");
     let ref_num = reference_number(book, row);
+    let matched_years: HashMap<_, _> = cited_row(book, n).and_then(|row| row["candidates"].as_array())
+        .into_iter().flatten().filter_map(|hit| {
+            Some((hit["line"].as_u64()? as usize, hit["matched_year"].as_str()?))
+        }).collect();
     let raw = item["locations"].as_array().cloned().unwrap_or_default();
     if raw.len() > MAX_LOCATIONS {
         faults.push((format!("{tag} C3 {} locations; list at most {MAX_LOCATIONS}", raw.len()), true));
@@ -1013,7 +1056,8 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
             faults.push((format!("{tag} C3 line {line} is the reference list itself, not a use"), true));
             continue;
         }
-        let near_raw: Vec<&str> = book.lines[line.saturating_sub(2)..(line + 1).min(book.lines.len())]
+        let neighbors = &book.lines[line.saturating_sub(2)..(line + 1).min(book.lines.len())];
+        let near_raw: Vec<&str> = neighbors
             .iter()
             .filter(|(_, _, inside)| !inside)
             .map(|(_, text, _)| text.as_str())
@@ -1042,9 +1086,11 @@ fn item_faults(book: &Book, plan: &Value, item: &Value, terms: Option<&str>) -> 
             && cited::cites_year(own_line, &year)
             && own_line.split(|c: char| !c.is_alphanumeric()).map(cited::fold)
                 .any(|word| one_edit(&word, &surname) || cited::squeeze(&word) == cited::squeeze(&surname));
-        let named = near_spelling || near_raw.iter().any(|text| {
-            ref_num.as_deref().is_some_and(|num| names_bracket_ref(text, num))
-                || names.iter().any(|tokens| cited::surname_citation(text, tokens, &year).is_some())
+        let named = near_spelling || neighbors.iter().filter(|(_, _, inside)| !inside).any(|(line, text, _)| {
+            let date = matched_years.get(line).copied().unwrap_or(&year);
+            ref_num.as_deref().is_some_and(|num| {
+                !numbered_reference_spans(text, num, book.max_ref, &book.math[line - 1]).is_empty()
+            }) || names.iter().any(|tokens| cited::surname_citation(text, tokens, date).is_some())
         })
             // An anonymous work may be named by one title word. Preserve the spelling allowance for long words.
             || words.iter()
@@ -1499,7 +1545,7 @@ mod tests {
     fn merged_citation_window_keeps_the_ambiguity_of_an_adjacent_surname_only_mention() {
         let line = "Smith (1999) estimates the average effect. However, Smith qualifies the result for rural markets.";
         let surname = cited::surname_tokens("Smith");
-        let windows = citation_windows(line, None, &surname, "1999");
+        let windows = citation_windows(line, None, &surname, "1999", 0, &[]);
         assert_eq!(windows.len(), 1);
         assert!(windows[0].ambiguous);
 
@@ -1584,6 +1630,8 @@ mod tests {
             source_path: "book.md".into(),
             lines,
             headings,
+            math: cited::source_math_ranges(source),
+            max_ref: 999,
             cited: json!({ "rows": rows }),
             work: "cited-cards".into(),
             live: std::cell::RefCell::new(None),
@@ -1887,6 +1935,54 @@ mod tests {
     }
 
     #[test]
+    fn numbered_windows_and_c3_share_parentheses_reference_words_and_math_exclusions() {
+        let cases = [
+            ("Earlier work (15) estimates the difference.", Some("(15)")),
+            ("参见（15）。", Some("（15）")),
+            ("See (12, 14–16, 19) for estimates.", Some("(12, 14–16, 19)")),
+            ("See (14-16) for estimates.", Some("(14-16)")),
+            ("See Ref. 15 for estimates.", Some("Ref. 15")),
+            ("See Refs. 14, 15 for estimates.", Some("Refs. 14, 15")),
+            ("See refs. 2, 9, and 15 for estimates.", Some("refs. 2, 9, and 15")),
+            ("See (2, 9, and 15) for estimates.", Some("(2, 9, and 15)")),
+            ("See reference 15 for estimates.", Some("reference 15")),
+            ("See references 14–16 for estimates.", Some("references 14–16")),
+            ("比较文献15的结果。", Some("文献15")),
+            ("参见文献 14–16。", Some("文献 14–16")),
+            ("参见文献 2、9 和 15。", Some("文献 2、9 和 15")),
+            ("参见文献 2 与 15。", Some("文献 2 与 15")),
+            ("参见文献 2 及 15。", Some("文献 2 及 15")),
+            ("参见（2、9 及 15）。", Some("（2、9 及 15）")),
+            ("参见参考文献 15。", Some("参考文献 15")),
+            ("Estimated from $f(15)$ and $[15]$.", None),
+            (r"Equation \tag{15} and equation \tag {(15)}.", None),
+            ("See (2002), (0.003), (p. 15), (table 15), (fig. 15), (i), and (ii).", None),
+            ("Compare (15, 24), ref. 15.7 and [p. 15].", None),
+            ("See refs. 2, 15, and 24.", None),
+        ];
+        let rows = json!([{ "row": 1, "entry": "15. Miller (2001). Estimation.", "surname": "Miller",
+            "year": "2001", "title": "Estimation" }]);
+        let plan = json!({ "list": "paper2026/1|a", "rows": rows });
+        for (line, expected) in cases {
+            let mut book = cited_job_book(line, json!([]));
+            book.max_ref = 23;
+            let windows = citation_windows(line, Some("15"), &[], "", book.max_ref, &book.math[0]);
+            assert_eq!(windows.len(), usize::from(expected.is_some()), "{line}");
+            if let Some(span) = expected {
+                assert_eq!(&line[windows[0].anchor.clone()], span, "{line}");
+                assert_eq!(line[windows[0].span.clone()].trim(), line);
+            }
+            let item = json!({
+                "row": 1, "short_title": "估算", "why": "沿用该估算方法。", "role": "提供估算方法。",
+                "relationship": "本书沿用其方法。", "relations": ["依赖"],
+                "locations": [{ "line": 1, "use": "本书在此沿用该方法。" }]
+            });
+            let faults = item_faults(&book, &plan, &item, None);
+            assert_eq!(!faults.iter().any(|(fault, _)| fault.contains(" C3 ")), expected.is_some(), "{line}: {faults:?}");
+        }
+    }
+
+    #[test]
     fn r6_letter_prefix_exemption_is_limited_to_generated_locations() {
         let titles = vec!["B. Do These Results Apply As Well to Large Stocks?".to_string()];
         let message = |line: &str| format!("uses `B` for `账面市值比`: {line}");
@@ -1908,6 +2004,7 @@ mod tests {
 
     #[test]
     fn numbered_bracket_citations_match_without_matching_pages() {
+        let names_bracket_ref = |line, num| !numbered_reference_spans(line, num, 999, &[]).is_empty();
         assert_eq!(leading_bracket_ref("[1] BERGE, C.: Topological Spaces."), Some("1".into()));
         assert_eq!(leading_bracket_ref("1. BESSLER, S. A.: Theory."), Some("1".into()));
         assert_eq!(leading_bracket_ref("1970. Not a ref number."), None);

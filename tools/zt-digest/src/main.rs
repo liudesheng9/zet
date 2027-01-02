@@ -176,14 +176,25 @@ fn main() {
     if let Some(started) = started {
         use std::io::Write;
         let wall_ms = started.elapsed().as_millis();
+        let cache_state = if tool.eq_ignore_ascii_case("batch") { "warm" } else { "cold" };
         let _ = writeln!(
             std::io::stderr().lock(),
-            "{{\"telemetry\":\"zt-digest\",\"command\":{},\"wall_ms\":{wall_ms},\"exit_code\":{code}}}",
+            "{{\"telemetry\":\"zt-digest\",\"command\":{},\"wall_ms\":{wall_ms},\"exit_code\":{code},\"version\":\"{}\",\"cache_state\":\"{cache_state}\"}}",
             serde_json::Value::String(tool),
+            env!("CARGO_PKG_VERSION"),
         );
     }
     std::process::exit(code);
 }
+
+pub(crate) const CAPABILITIES: &[&str] = &[
+    "bridge-grouped-cli-v1",
+    "term-cards-evidence-v2",
+    "empirical-tables-index-v1",
+    "formal-authored-base-v1",
+    "cited-completeness-v1",
+    "bridge-v3-projection-v1",
+];
 
 pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
     // R269: a write-capable step gives its child `zt mcp` long edit patience; a read
@@ -277,6 +288,8 @@ pub(crate) fn run_one(tool: &str, rest: &[String]) -> i32 {
                     "econ": version(include_str!("../../../scripts/book-digest/workflow/zt-econ-digest.blueprint.json")),
                     "math": version(include_str!("../../../scripts/book-digest/workflow/zt-math-digest.blueprint.json")),
                     "history": version(include_str!("../../../scripts/book-digest/workflow/zt-history-digest.blueprint.json")),
+                    "zt_check": zt_check::contract::version_json(),
+                    "capabilities": CAPABILITIES,
                 });
                 util::print_line(&util::compact(&json))?;
             } else {
@@ -371,5 +384,33 @@ mod scope_tests {
         assert!(!literature_scope("organize-apply", &["-Work".into(), "w".into(), "-Open".into()]));
         assert!(!literature_scope("organize-apply", &["-Work".into(), "w".into(), "-Open:true".into()]));
         assert!(!literature_scope("organize-apply", &["-Work".into(), "w".into(), "-Open:$true".into()]));
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn workflow_version_exposes_embedded_checker_and_digest_capabilities() {
+        let capture = crate::util::begin_capture(4096);
+        assert_eq!(super::run_one("version", &["-Workflows".into()]), 0);
+        let version = capture.finish().last_json.unwrap();
+        assert_eq!(version["zt_digest"], env!("CARGO_PKG_VERSION"));
+        for workflow in ["base", "econ", "math", "history"] {
+            assert!(version[workflow].as_str().is_some_and(|v| !v.is_empty()), "{version}");
+        }
+        assert_eq!(version["zt_check"], zt_check::contract::version_json());
+        assert_eq!(version["zt_check"]["capabilities"]["term_links"], true);
+        assert_eq!(version["zt_check"]["capabilities"]["term_cards"], true);
+        let capabilities = version["capabilities"].as_array().unwrap();
+        for required in [
+            "bridge-grouped-cli-v1",
+            "term-cards-evidence-v2",
+            "empirical-tables-index-v1",
+            "formal-authored-base-v1",
+            "cited-completeness-v1",
+            "bridge-v3-projection-v1",
+        ] {
+            assert!(capabilities.iter().any(|capability| capability == required), "{required}: {version}");
+        }
     }
 }

@@ -18,7 +18,7 @@ paths:
   - "tests/phase3_read_acceleration.rs"
   - ".mcp.json"
 synced: cbd3c82ebe3b
-updated: 2026-12-30
+updated: 2027-01-01
 ---
 
 # MCP server
@@ -41,7 +41,7 @@ Owner: Xingtong Chen
 | Key files | `src/mcp.rs` — the whole server: transport loop, JSON-RPC dispatch, `INSTRUCTIONS`, `tool_definitions()`, argument parsers, tool handlers, unit tests. `tests/workspaces_mcp.rs` — integration tests that run a real service and a real `zt mcp` child process. `.mcp.json` — project-scope Claude Code config that launches `zt mcp` as the stdio server `zt` |
 | Depends on | [Card operations](card-operations.md) (`ops::create_topic`, `create_literature`, `create_successor`, `edit`, `edit_metadata`, `delete`, `move_card`, `insert_card`, `Snapshot`), [Cards, Workspaces and Links](cards-and-links.md) (`Access`, `Workspace`, `CardType`, `workspace::counts`, and the computed Term structure `term::structure`, `term::facts`, `term::Placement`), [Models and math](models-and-math.md) (`model::Part`, `Facet`, `Emphasis`, `Level`, `math::MathForm`), [Hub Cards](hub-cards.md) (`hub::Graph`, `hub::Limits`, `hub::hubs_of`, `entry::EntryArgs`, `entry::View`), [Scholar bridge](scholar-bridge.md) (`scholar::Bridge`, `keep_artifact`, `READ_TOOLS`, `document_markdown`, `export_path`; `artifact::require_present`), [Service, CLI and storage](service-and-cli.md) (`require_service_up`, `compose_card_text`, `parse_card_text`, `open_existing_db`, `load_card`, `VERSION`); crates `serde_json`, `anyhow` |
 | Used by | [Agent skills](agent-skills.md) (`skills/zt/SKILL.md`, `skills/zt/scripts/zt-mcp.ps1`, `scripts/install-agent-integrations.ps1`), [Digest scripts](digest-scripts.md) (`scripts/book-digest/zt-calls.ps1` and the compilers call tools through `zt-mcp.ps1`, including `get_register`), [Digest workflows](digest-workflows.md) (`scripts/book-digest/workflow/modules/zt-digest-lib.js`) |
-| Tests | `src/mcp.rs` (`mod tests`), `tests/workspaces_mcp.rs`, `tests/term_structure.rs`, `tests/term_editing.rs` (the reads and writes an editor uses: `outbound`/`list_links` Term kind and label, tree counts and summaries, CLI and GUI authoring, the batch enum, and the write/preview check replies); tool-specific MCP coverage also in `tests/card_types.rs`, `tests/hub_cards.rs`, `tests/register_entries.rs`, `tests/math_units.rs`, `tests/model_levels.rs`, `tests/model_structure.rs`, `tests/self_sufficient_models.rs`, `tests/scholar_bridge.rs` |
+| Tests | `src/mcp.rs` (`mod tests`), `src/read.rs` (`mod tests`, including `EXPLAIN QUERY PLAN` assertion for `COVERING INDEX links_term_target_source` and `NOT INDEXED` fallback), `tests/workspaces_mcp.rs`, `tests/term_structure.rs`, `tests/term_editing.rs` (the reads and writes an editor uses: `outbound`/`list_links` Term kind and label, tree counts and summaries, CLI and GUI authoring, the batch enum, and the write/preview check replies); tool-specific MCP coverage also in `tests/card_types.rs`, `tests/hub_cards.rs`, `tests/register_entries.rs`, `tests/math_units.rs`, `tests/model_levels.rs`, `tests/model_structure.rs`, `tests/self_sufficient_models.rs`, `tests/scholar_bridge.rs` |
 
 ## Concepts
 

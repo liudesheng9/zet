@@ -2235,11 +2235,37 @@ fn cited_finish(p: &Prepared, unit: &str, token: i64, path: &Path) -> Result<Val
     if report["book"] != inputs["book"] {
         bail!("the Cited list report belongs to another book");
     }
-    let rows = report["rows"].as_u64().unwrap_or(0);
+    let rows = report["rows"].as_u64().context("the Cited list report needs an explicit nonnegative integer row count")?;
+    let zero_scan = if rows == 0 {
+        let plan = canon::read_json(&p.out.join("cited").join("plan.json").to_string_lossy())
+            .context("zero Cited rows need the matching source-bound plan")?;
+        if plan["kind"] != "cited_plan" || plan["schema_version"] != 2 || plan["book"] != report["book"]
+            || plan["plan_hash"].as_str().is_none_or(str::is_empty) || plan["plan_hash"] != report["plan_hash"]
+            || !plan["parts"].as_array().is_some_and(Vec::is_empty)
+        {
+            bail!("zero Cited rows need a matching Cited plan with no bibliography parts");
+        }
+        let scan = if report.get("disposition").is_none() && report.get("bibliography_scan").is_none() {
+            crate::cited::verify_legacy_no_bibliography(&plan, field(&p.contract["source"], "path")?)?
+        } else {
+            let scan = &report["bibliography_scan"];
+            if report["disposition"] != "no_bibliography" || plan["disposition"] != report["disposition"]
+                || scan != &plan["bibliography_scan"] || scan["checked"] != true
+                || scan["candidate_lines"].as_u64() != Some(0) || scan["source_sha256"] != plan["source_sha256"]
+            {
+                bail!("zero Cited rows need a verified no_bibliography disposition");
+            }
+            crate::cited::bound_source(&plan)?;
+            scan.clone()
+        };
+        Some(scan)
+    } else {
+        None
+    };
     if rows > 0 && report["list"].as_str().is_none_or(str::is_empty) {
         bail!("the Cited list report names no list Card");
     }
-    let result = json!({
+    let mut result = json!({
         "schema_version": 1,
         "kind": "cited_completion",
         "unit": unit,
@@ -2250,6 +2276,11 @@ fn cited_finish(p: &Prepared, unit: &str, token: i64, path: &Path) -> Result<Val
         "noop": rows == 0,
         "report": {"path": path_to_string(path), "sha256": canon::sha256_hex(&std::fs::read(path)?)},
     });
+    if let Some(scan) = zero_scan {
+        result["plan_hash"] = report["plan_hash"].clone();
+        result["disposition"] = json!("no_bibliography");
+        result["bibliography_scan"] = scan;
+    }
     complete_verified(p, unit, token, path, result)
 }
 
@@ -7186,6 +7217,22 @@ fn bridge_facts(units: &[Value]) -> Result<Value> {
     }))
 }
 
+fn resolve_sibling_or_path_binary(name: &str) -> (Option<String>, Option<String>) {
+    let file_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::current_exe().ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&file_name)))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(&file_name))
+                .find(|path| path.is_file())
+        });
+    let Some(path) = path else { return (None, None) };
+    let sha256 = std::fs::read(&path).ok().map(|bytes| canon::sha256_hex(&bytes));
+    (Some(path.display().to_string()), sha256)
+}
+
 /// R331/R332: the run report, from the ledger and the verified reads, with its two files.
 ///
 /// Rendering is read-only with respect to Cards: the two files under the prepared output
@@ -7196,6 +7243,12 @@ fn run_report(p: &Prepared, verified: Value) -> Result<Value> {
     let manifest = util::read_json(p.out.join("manifest.json")).unwrap_or(Value::Null);
     let contract = &p.contract;
     let observed = zt_check::mcp::observed_service();
+    let digest_path = std::env::current_exe().ok();
+    let digest_sha256 = digest_path.as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .map(|bytes| canon::sha256_hex(&bytes));
+    let (check_path, check_sha256) = resolve_sibling_or_path_binary("zt-check");
+    let (zt_path, zt_sha256) = resolve_sibling_or_path_binary("zt");
     let verified_read = verified["status"] == json!("verified");
     let revision = if verified_read {
         verified["revision"].clone()
@@ -7251,7 +7304,15 @@ fn run_report(p: &Prepared, verified: Value) -> Result<Value> {
         "binaries": {
             "zt_digest": env!("CARGO_PKG_VERSION"),
             "zt_check": zt_check::VERSION,
-            "zt": observed.as_ref().and_then(|facts| facts.version.clone())
+            "zt": observed.as_ref().and_then(|facts| facts.version.clone()),
+            "zt_digest_path": digest_path.as_ref().map(|path| path.display().to_string()),
+            "zt_digest_sha256": digest_sha256,
+            "zt_digest_capabilities": crate::CAPABILITIES,
+            "zt_check_rule_version": zt_check::contract::RULE_VERSION,
+            "zt_check_path": check_path,
+            "zt_check_sha256": check_sha256,
+            "zt_path": zt_path,
+            "zt_sha256": zt_sha256
         },
         "settings": base["settings"],
         "enabled_layers": base["enabled_layers"],
@@ -25878,6 +25939,75 @@ mod term_completion_tests {
         assert_eq!(result["kind"], json!("cited_completion"));
         assert_eq!(result["list"], json!("K/1|b"));
         assert_eq!(fixture.state("cited/book@1").0, "done");
+    }
+
+    #[test]
+    fn a_zero_row_cited_completion_keeps_scan_evidence_and_the_run_report_binds_its_binary() {
+        let unit = "cited/book@1";
+        let fixture = fixture(&[(unit, json!({"schema_version":1,"kind":"cited_book","book":"K"}))]);
+        let prepared = fixture.prepared();
+        let source = fixture.out.join("source.md");
+        let bytes = b"# Introduction\nA short paper with no bibliography.\n";
+        std::fs::write(&source, bytes).unwrap();
+        let sha256 = canon::sha256_hex(bytes);
+        let scan = json!({"checked":true,"candidate_lines":0,"source_sha256":sha256});
+        let plan = json!({
+            "kind":"cited_plan","schema_version":2,"book":"K","plan_hash":"p","parts":[],
+            "source":source.to_string_lossy(),"source_sha256":sha256,
+            "disposition":"no_bibliography","bibliography_scan":scan,
+        });
+        fixture.write("cited/plan.json", &plan);
+        assert_eq!(crate::cited::verify_legacy_no_bibliography(&plan, "").unwrap(), scan);
+        let mut report = cited_report(3);
+        report.as_object_mut().unwrap().remove("rows");
+        let path = fixture.write("cited/apply.json", &report);
+        assert!(cited_finish(&prepared, unit, 3, &path).unwrap_err().to_string().contains("explicit"));
+
+        report["rows"] = json!(0);
+        report["list"] = Value::Null;
+        report["disposition"] = json!("no_bibliography");
+        report["bibliography_scan"] = scan.clone();
+        fixture.write("cited/apply.json", &report);
+        cited_finish(&prepared, unit, 3, &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (state, retained) = fixture.state(unit);
+        assert_eq!(state, "done");
+        assert_eq!(retained["rows"], 0);
+        assert_eq!(retained["plan_hash"], plan["plan_hash"]);
+        assert_eq!(retained["disposition"], "no_bibliography");
+        assert_eq!(retained["bibliography_scan"], scan);
+
+        let mut conn = connect(&fixture.out.join("ledger.sqlite3"), true).unwrap();
+        let target_value = target(&fixture.contract).unwrap();
+        let tx = conn.transaction().unwrap();
+        put_meta(&tx, "resume_count", &json!(0)).unwrap();
+        put_meta(&tx, "settings", &json!({})).unwrap();
+        for layer in target_value["enabled"].as_array().unwrap() {
+            let layer = layer.as_str().unwrap();
+            put_meta(&tx, &format!("barrier/{layer}"), &json!({"sealed": true})).unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+        let facts = run_report(&prepared, json!({"status":"unverified"})).unwrap();
+        let binaries = &facts["identity"]["binaries"];
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(binaries["zt_digest"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(binaries["zt_check"], zt_check::VERSION);
+        assert!(binaries.get("zt").is_some());
+        assert_eq!(binaries["zt_digest_path"], exe.display().to_string());
+        assert_eq!(binaries["zt_digest_sha256"], canon::sha256_hex(&std::fs::read(exe).unwrap()));
+        assert_eq!(binaries["zt_check_rule_version"], zt_check::contract::RULE_VERSION);
+        assert_eq!(binaries["zt_digest_capabilities"], json!(crate::CAPABILITIES));
+        for (path_key, hash_key) in [("zt_check_path", "zt_check_sha256"), ("zt_path", "zt_sha256")] {
+            let path = binaries.get(path_key).unwrap_or_else(|| panic!("missing {path_key}"));
+            let sha256 = binaries.get(hash_key).unwrap_or_else(|| panic!("missing {hash_key}"));
+            if path.is_null() {
+                assert!(sha256.is_null(), "{hash_key} has no corresponding path");
+            } else {
+                let bytes = std::fs::read(path.as_str().unwrap()).unwrap();
+                assert_eq!(sha256, &json!(canon::sha256_hex(&bytes)), "{hash_key}");
+            }
+        }
     }
 
     #[test]

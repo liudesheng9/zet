@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 // The public library surface the digest and reports already call. The items now
 // live in `core` and `text`; these re-exports keep every existing caller working.
-pub use crate::core::{line_r2_faults, source_evidence};
+pub use crate::core::{line_r2_faults, line_r5_faults, source_evidence};
 pub use crate::text::{
     TITLE_SIMILARITY, TermRow, sentence_fits, term_table, title_bigrams, title_fits, title_key,
     title_similarity,
@@ -41,6 +41,7 @@ pub fn line_r4_faults(line: &str) -> Vec<String> {
 
 const USAGE: &str = "usage:
   zt-check --version
+  zt-check --version-json
   zt-check --json <file> [--setting <address>] [--level concept|formal|empirical] [--require-explain] [limits]
   zt-check --draft <file> [--report <file>] [--workspace human|agent] [--setting <address>] [limits]
   zt-check --model <address> [--skip-shared] [--setting <address>] [--level concept|formal|empirical] [--require-explain] [limits]
@@ -2327,11 +2328,22 @@ fn unverified(options: &Options, reason: &str) -> Run {
 
 /// `zt-check …`: the lines, the optional `--report` document, and the exit code.
 pub fn run_cli(args: &[String]) -> Result<u8> {
-    // `--version` is answered before any archive is read: a review records the checker
-    // that produced its lines, and a copied binary must be able to state which one it is.
-    if args.len() == 1 && matches!(args[0].to_ascii_lowercase().as_str(), "--version" | "-v") {
-        println!("{}", version());
-        return Ok(0);
+    // Version probes report the checker build's own facts before reading any archive.
+    if let [arg] = args {
+        match arg.to_ascii_lowercase().as_str() {
+            "--version" | "-v" => {
+                println!("{}", version());
+                return Ok(0);
+            }
+            "--version-json" => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&crate::contract::version_json())?
+                );
+                return Ok(0);
+            }
+            _ => {}
+        }
     }
     let options = Options::parse(args)?;
     let run = run(args, None)?;

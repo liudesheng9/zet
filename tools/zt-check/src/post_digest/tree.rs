@@ -517,12 +517,12 @@ fn tree_view_matches(
     closing_revision: u64,
     closing_identity: Option<&Value>,
 ) -> bool {
-    // Older broken-link replies omit both fields, so the closing read still fences the view.
+    // Older broken-link replies may omit fence fields. Opening and closing reads still agree.
     tree_revision == closing_revision
         && broken_reply
             .get("archive_revision")
             .is_none_or(|revision| revision.as_u64() == Some(tree_revision))
-        && tree_identity.is_none_or(|identity| Some(identity) == closing_identity)
+        && tree_identity.is_some_and(|identity| Some(identity) == closing_identity)
         && broken_reply
             .get("archive_identity")
             .is_none_or(|identity| Some(identity) == closing_identity)
@@ -636,18 +636,25 @@ mod tests {
     use crate::mcp::stub_tool_exchange;
     use serde_json::json;
 
-    fn stub_tree(mut broken: impl FnMut(&Value) -> Value + Send + 'static) -> Zt {
+    fn stub_tree(
+        mut opening_identity: impl FnMut() -> Option<Value> + Send + 'static,
+        mut broken: impl FnMut(&Value) -> Value + Send + 'static,
+    ) -> Zt {
         stub_tool_exchange(move |request| {
             assert_eq!(request["method"], "tools/call");
             let args = &request["params"]["arguments"];
             let result = match request["params"]["name"].as_str() {
                 Some("get_tree") => {
                     assert_eq!(*args, json!({"tree": "K/1"}));
-                    json!({
+                    let mut result = json!({
                         "tree": "K", "root": "K", "zone": "literature", "complete": true,
-                        "archive_revision": 7, "archive_identity": {"id": "A"},
+                        "archive_revision": 7,
                         "cards": [card("K", None, "root", "idea", "Book")]
-                    })
+                    });
+                    if let Some(identity) = opening_identity() {
+                        result["archive_identity"] = identity;
+                    }
+                    result
                 }
                 Some("list_broken_links") => return broken(args),
                 Some("get_cards") => {
@@ -665,7 +672,7 @@ mod tests {
 
     #[test]
     fn live_tree_scopes_broken_links_to_the_canonical_tree() {
-        let mut zt = stub_tree(|args| {
+        let mut zt = stub_tree(|| Some(json!({"id": "A"})), |args| {
             assert_eq!(*args, json!({"tree": "K"}));
             json!({"result": {"structuredContent": {
                 "broken": [], "archive_revision": 7, "archive_identity": {"id": "A"}
@@ -673,6 +680,45 @@ mod tests {
         });
         assert_eq!(run_live(&mut zt, "K/1", None, false).unwrap(),
             (vec!["no fault".to_owned()], 0, 0));
+    }
+
+    #[test]
+    fn live_tree_reports_same_revision_drift_for_missing_or_changed_opening_identity() {
+        for opening_identity in [None, Some(Value::Null), Some(json!({"id": "B"}))] {
+            let mut zt = stub_tree(
+                move || opening_identity.clone(),
+                |args| {
+                    assert_eq!(*args, json!({"tree": "K"}));
+                    json!({"result": {"structuredContent": {
+                        "broken": [], "archive_revision": 7, "archive_identity": {"id": "A"}
+                    }}})
+                },
+            );
+            assert_eq!(
+                run_live(&mut zt, "K/1", None, false).unwrap_err().to_string(),
+                "incomplete checker inputs: changing read view"
+            );
+        }
+    }
+
+    #[test]
+    fn live_tree_retries_when_opening_identity_returns_on_the_next_read() {
+        let mut identities = [None, Some(json!({"id": "A"}))].into_iter();
+        let mut broken = [json!([{"source": "K", "target": "Missing/1"}]), json!([])].into_iter();
+        let mut zt = stub_tree(
+            move || identities.next().expect("at most two opening reads"),
+            move |args| {
+                assert_eq!(*args, json!({"tree": "K"}));
+                json!({"result": {"structuredContent": {
+                    "broken": broken.next().expect("at most two broken-link reads"),
+                    "archive_revision": 7
+                }}})
+            },
+        );
+        assert_eq!(
+            run_live(&mut zt, "K/1", None, false).unwrap(),
+            (vec!["no fault".to_owned()], 0, 0)
+        );
     }
 
     #[test]
@@ -691,7 +737,7 @@ mod tests {
             let link = json!({"source": "K", "target": "Missing/1"});
             let expected = format!("broken: {link}");
             let mut scoped = false;
-            let mut zt = stub_tree(move |args| {
+            let mut zt = stub_tree(|| Some(json!({"id": "A"})), move |args| {
                 if !scoped {
                     assert_eq!(*args, json!({"tree": "K"}));
                     scoped = true;
@@ -707,7 +753,7 @@ mod tests {
 
     #[test]
     fn live_tree_returns_unrelated_broken_link_errors() {
-        let mut zt = stub_tree(|args| {
+        let mut zt = stub_tree(|| Some(json!({"id": "A"})), |args| {
             assert_eq!(*args, json!({"tree": "K"}));
             json!({"error": {"code": -32603, "message": "archive unavailable"}})
         });

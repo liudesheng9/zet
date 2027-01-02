@@ -102,6 +102,32 @@ function Reconcile-Units([object[]]$TargetUnits) {
     }
     return $map
 }
+function Test-RowCount($Rows) { ($Rows -is [long] -or $Rows -is [int]) -and $Rows -ge 0 }
+function Test-EmptyBibliographyScan($Scan, [string]$SourceHash) {
+    return ($Scan.checked -is [bool] -and $Scan.checked -and (Test-RowCount $Scan.candidate_lines) -and
+        $Scan.candidate_lines -eq 0 -and $Scan.source_sha256 -is [string] -and $Scan.source_sha256 -ceq $SourceHash)
+}
+function Test-NoBibliography($Report) {
+    if ($Report.kind -isnot [string] -or $Report.kind -cne 'cited_apply' -or
+        -not (Test-RowCount $Report.schema_version) -or $Report.schema_version -ne 1 -or
+        $Report.ok -isnot [bool] -or -not $Report.ok -or $Report.applied -isnot [bool] -or -not $Report.applied -or
+        -not (Test-RowCount $Report.rows) -or $Report.rows -ne 0 -or $Report.plan_hash -isnot [string] -or
+        $Report.disposition -isnot [string] -or $Report.disposition -cne 'no_bibliography') {
+        return $false
+    }
+    $planPath = Join-Path $Work 'plan.json'
+    if (-not (Test-Path -LiteralPath $planPath -PathType Leaf)) { return $false }
+    try { $saved = Get-Content -LiteralPath $planPath -Raw -Encoding utf8 | ConvertFrom-Json -Depth 64 }
+    catch { return $false }
+    return ($saved.kind -is [string] -and $saved.kind -ceq 'cited_plan' -and
+        (Test-RowCount $saved.schema_version) -and $saved.schema_version -eq 2 -and
+        $saved.parts -is [array] -and $saved.parts.Count -eq 0 -and
+        $saved.plan_hash -is [string] -and -not [string]::IsNullOrWhiteSpace($saved.plan_hash) -and
+        $saved.plan_hash -ceq $Report.plan_hash -and $saved.disposition -is [string] -and $saved.disposition -ceq 'no_bibliography' -and
+        $saved.source_sha256 -is [string] -and $saved.source_sha256 -cmatch '^[0-9a-f]{64}$' -and
+        (Test-EmptyBibliographyScan $saved.bibliography_scan $saved.source_sha256) -and
+        (Test-EmptyBibliographyScan $Report.bibliography_scan $saved.source_sha256))
+}
 function Fail-Unit($Unit, [string]$Cause) {
     $fault = @{ schema_version = 1; unit = $Unit.id; input_hash = $Unit.input_hash; cause = $Cause.Substring(0, [Math]::Min(400, $Cause.Length)) } | ConvertTo-Json -Compress
     Run @('ledger', 'fail', '-Out', $Out, '-Unit', $Unit.id, '-Token', "$($Unit.token)", '-Fault', $fault) | Out-Null
@@ -127,7 +153,16 @@ switch ($Step) {
         # no plan, no reading job and no list-finish, which would write the list again without a claim.
         if ($SkipDone -and $HasLedger) {
             $listed = @((Run @('ledger', 'status', '-Out', $Out, '-Layer', 'cited')).json.units)
-            if ($listed.Count -and -not @($listed | Where-Object { $_.state -ne 'done' }).Count) { Reply @{ ok = $true; settled = $true }; break }
+            if ($listed.Count -and -not @($listed | Where-Object { $_.state -ne 'done' }).Count) {
+                $reply = @{ ok = $true; settled = $true }
+                $planPath = Join-Path $Work 'plan.json'
+                if (Test-Path -LiteralPath $planPath) {
+                    $saved = Get-Content -LiteralPath $planPath -Raw -Encoding utf8 | ConvertFrom-Json -Depth 64
+                    if ($saved.disposition) { $reply.disposition = $saved.disposition }
+                }
+                Reply $reply
+                break
+            }
         }
         $planArgs = @('cited', '-Step', 'plan', '-Staging', $Out)
         if ($Heading) { $planArgs += @('-Heading', $Heading) }
@@ -138,7 +173,9 @@ switch ($Step) {
         if ("$($plan.json.file)" -and (Test-Path -LiteralPath "$($plan.json.file)")) {
             $chunks = Save-Chunks 'read' @(Get-Content -LiteralPath "$($plan.json.file)" -Raw -Encoding utf8 | ConvertFrom-Json -Depth 64)
         }
-        Reply @{ ok = $true; rows = [int]$plan.json.rows; parts = [int]$plan.json.parts; jobs = [int]$plan.json.jobs; chunks = $chunks; file = "$($plan.json.file)" } @{ plan = $plan.json }
+        $reply = @{ ok = $true; rows = [int]$plan.json.rows; parts = [int]$plan.json.parts; jobs = [int]$plan.json.jobs; chunks = $chunks; file = "$($plan.json.file)" }
+        if ($plan.json.disposition) { $reply.disposition = $plan.json.disposition }
+        Reply $reply @{ plan = $plan.json }
     }
     'list-finish' {
         # donner2026industry (2026-11-11): a list-finish that failed (a part had no answer) left cited/book@1 failed.
@@ -151,30 +188,61 @@ switch ($Step) {
             }
         }
         $unit = if ($HasLedger) { Claim-One 'cited' 'cited/book@' 'cited list' } else { $null }
+        $applyArgs = @('cited', '-Step', 'apply', '-Staging', $Out)
+        if ($unit) { $applyArgs += @('-Token', "$($unit.token)") }
+        $applyArgs += '-Apply'
+        $a = Run $applyArgs
+        $aStop = Planning-Stop $a
+        if ($aStop) { Fail-PlanningStop 'apply' $aStop @{ unit = $unit; refusal = $aStop.refusal }; break }
+        if ($a.code -ne 0 -or -not $a.json -or $a.json.ok -ne $true -or -not (Test-RowCount $a.json.rows)) {
+            if ($unit) { Fail-Unit $unit "the Cited list apply failed: $($a.tail)" }
+            Fail 'apply' $a.tail
+            break
+        }
+        if ($a.json.rows -eq 0) {
+            $listApply = Join-Path $Work 'apply.json'
+            $la = $null
+            if (Test-Path -LiteralPath $listApply -PathType Leaf) {
+                try { $la = Get-Content -LiteralPath $listApply -Raw -Encoding utf8 | ConvertFrom-Json -Depth 64 }
+                catch { $la = $null }
+            }
+            if (-not (Test-NoBibliography $la)) {
+                $reason = 'Zero Cited rows need matching no_bibliography evidence in plan.json and apply.json. Run list and list-finish again.'
+                if ($unit) { Fail-Unit $unit $reason }
+                Fail 'apply' $reason @{ list = $la }
+                break
+            }
+        }
         if ($unit) {
-            $a = Run @('cited', '-Step', 'apply', '-Staging', $Out, '-Token', "$($unit.token)", '-Apply')
-            $aStop = Planning-Stop $a
-            if ($aStop) { Fail-PlanningStop 'apply' $aStop @{ unit = $unit; refusal = $aStop.refusal }; break }
-            if (-not $a.json -or $a.json.ok -ne $true) { Fail-Unit $unit "the Cited list apply failed: $($a.tail)"; Fail 'apply' $a.tail; break }
             $c = Run @('ledger', 'done', '-Out', $Out, '-Unit', $unit.id, '-Token', "$($unit.token)", '-Outputs', (Join-Path $Work 'apply.json'))
             if ($c.code -ne 0) { Fail-Unit $unit "the Cited list completion was refused: $($c.tail)"; Fail 'done' $c.tail; break }
             $state = 'done'
         } else {
-            $a = Run @('cited', '-Step', 'apply', '-Staging', $Out, '-Apply')
-            $aStop = Planning-Stop $a
-            if ($aStop) { Fail-PlanningStop 'apply' $aStop @{ refusal = $aStop.refusal }; break }
-            if (-not $a.json -or $a.json.ok -ne $true) { Fail 'apply' $a.tail; break }
             $state = 'unclaimed'
         }
-        Reply @{ ok = $true; rows = [int]$a.json.rows; card = "$($a.json.card)"; repeated = [int]$a.json.repeated; unit = $state } @{ apply = $a.json; unit = $unit }
+        $reply = @{ ok = $true; rows = [int]$a.json.rows; card = "$($a.json.card)"; repeated = [int]$a.json.repeated; unit = $state }
+        if ($a.json.rows -eq 0) { $reply.disposition = $la.disposition }
+        Reply $reply @{ apply = $a.json; unit = $unit }
     }
     'start' {
         # A book with no reference list (rudin1976principles pilot, 2026-11-23): the Cited list settled with zero rows
         # and wrote no Card, so there is no Cited Card to write.
         $listApply = Join-Path $Out 'cited\apply.json'
         if (Test-Path -LiteralPath $listApply) {
-            $la = Get-Content -LiteralPath $listApply -Raw -Encoding utf8 | ConvertFrom-Json
-            if ($la.applied -eq $true -and [int]$la.rows -eq 0) { Reply @{ ok = $true; jobs = 0; no_list = $true } @{ list = $la }; break }
+            try { $la = Get-Content -LiteralPath $listApply -Raw -Encoding utf8 | ConvertFrom-Json }
+            catch { Fail 'start' 'The Cited apply report is unreadable. Run list-finish again.'; break }
+            if (-not (Test-RowCount $la.rows)) {
+                Fail 'start' 'The Cited apply report needs an explicit nonnegative integer row count.' @{ list = $la }
+                break
+            }
+            if ($la.rows -eq 0) {
+                if (Test-NoBibliography $la) {
+                    Reply @{ ok = $true; jobs = 0; no_list = $true; disposition = $la.disposition } @{ list = $la }
+                } else {
+                    Fail 'start' 'Zero Cited rows need matching no_bibliography evidence in plan.json and apply.json. Run list and list-finish again.' @{ list = $la }
+                }
+                break
+            }
         }
         if ($HasLedger) {
             # A start begins the branch: release any Cited Card claim a stopped run held in one command.

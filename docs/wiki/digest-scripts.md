@@ -22,7 +22,7 @@ paths:
   - "!scripts/book-digest/tests/math-steps.tests.ps1"
   - "!scripts/book-digest/tests/grow-steps.tests.ps1"
 synced: cbd3c82ebe3b
-updated: 2026-12-19
+updated: 2027-01-01
 ---
 
 # Digest scripts
@@ -120,7 +120,7 @@ The digest scripts are the deterministic half of the book digest workflows (`zt-
 | | `scripts/book-digest/tests/resolve.tests.ps1` — the scratch-archive test of `zt-digest resolve` (#122, S29): the two qualified reports turned into one batch, its deferred and declined dispositions, the approved backup and the per-report selections, one transfer and one move executed in that order, the receipt replay, the stale base, the changed protected Model Card and an edited batch refused. Its human Topic and Card are created through the GUI, as the owner creates them |
 | Depends on | [zt-digest](zt-digest.md) (the tools every script forwards to, on PATH or in `ZT_DIGEST`), which starts `zt mcp` ([MCP server](mcp-server.md)); `skills/zt/scripts/zt-mcp.ps1` (the zt helper path, [Agent skills](agent-skills.md)); `zt-check` on PATH ([zt-check](zt-check.md)); `zt scholar keep-figures`, `zt scholar sql`, `zt scholar file` ([Scholar bridge](scholar-bridge.md)); `get_model`, `get_hub`, `list_hubs` reports ([Models and math](models-and-math.md), [Hub Cards](hub-cards.md)); the instruction files in `scripts/book-digest/*.md` ([Digest prompts](digest-prompts.md)); `zt-digest` on PATH or in `ZT_DIGEST` for the forwarders ([zt-digest](zt-digest.md)); PowerShell 7 (`ForEach-Object -Parallel`, `Add-Type`, `Start-ThreadJob` in a test) |
 | Used by | [Digest workflows](digest-workflows.md) (the modules in `scripts/book-digest/workflow/modules/`); the DeepSeek writers, through the `SELF-CHECK:` lines of their job files; [Agent skills](agent-skills.md) (`skills/zt-digest-protocol/references/scripts.md` describes them) |
-| Tests | `scripts/book-digest/tests/*.tests.ps1` (one per script or helper, run one by one) |
+| Tests | `scripts/book-digest/tests/*.tests.ps1` (one per script or helper, run one by one; `bridge-validation.tests.ps1` verifies advisory `BR9` R6 diagnostics exit 0 with `advisories >= 1` while blocking `BR9` rules fail; `term-steps.tests.ps1` verifies per-row self-verdict binding enforcement and sibling-edit preservation; `cited-steps.tests.ps1` verifies zero-row `no_bibliography` plan/apply provenance) |
 
 ## Concepts
 
